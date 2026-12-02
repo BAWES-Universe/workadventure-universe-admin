@@ -1,0 +1,170 @@
+{
+  "serpapi": {
+    "slug": "serpapi",
+    "auth_config_details": [
+      {
+        "name": "serpapi_auth",
+        "mode": "API_KEY",
+        "required_scopes": [],
+        "fields": {
+          "auth_config_creation": {
+            "required": [],
+            "optional": []
+          },
+          "connected_account_initiation": {
+            "required": [
+              {
+                "name": "generic_api_key",
+                "displayName": "API Key",
+                "type": "string",
+                "description": "Your SerpApi private API key, a 64-character string. Sign in and copy it from your Dashboard under 'Your Private API Key' at serpapi.com/manage-api-key.",
+                "required": true,
+                "is_secret": true,
+                "legacy_template_name": "apikey",
+                "user_visible": true
+              }
+            ],
+            "optional": []
+          }
+        },
+        "auth_hint_url": null,
+        "is_connection_revoke_supported": false
+      }
+    ],
+    "auth_guide_url": null,
+    "docs_url": "https://serpapi.com/search-api"
+  },
+  "buffer": {
+    "slug": "buffer",
+    "auth_config_details": [
+      {
+        "name": "buffer_oauth",
+        "mode": "OAUTH2",
+        "required_scopes": [],
+        "fields": {
+          "auth_config_creation": {
+            "required": [
+              {
+                "name": "client_id",
+                "displayName": "Client id",
+                "type": "string",
+                "description": "Client id of the app",
+                "required": true,
+                "user_visible": true
+              },
+              {
+                "name": "client_secret",
+                "displayName": "Client secret",
+                "type": "string",
+                "description": "Client secret of the app",
+                "required": true,
+                "user_visible": true
+              }
+            ],
+            "optional": [
+              {
+                "name": "oauth_redirect_uri",
+                "displayName": "Redirect URI",
+                "type": "string",
+                "default": "https://backend.composio.dev/api/v1/auth-apps/add",
+                "description": "Add this Redirect URL to your app's OAuth allow list.",
+                "required": false,
+                "user_visible": true
+              },
+              {
+                "name": "scopes",
+                "displayName": "Scopes",
+                "type": "string",
+                "default": "account:read,posts:read,posts:write,ideas:read,ideas:write,offline_access",
+                "description": "Scopes to request from the user, comma separated",
+                "required": false,
+                "user_visible": true
+              }
+            ]
+          },
+          "connected_account_initiation": {
+            "required": [],
+            "optional": []
+          }
+        },
+        "deprecated_auth_provider_details": {
+          "token_url": "https://auth.buffer.com/token",
+          "authorization_url": "https://auth.buffer.com/auth"
+        },
+        "auth_hint_url": null,
+        "is_connection_revoke_supported": false
+      }
+    ],
+    "auth_guide_url": null,
+    "docs_url": "https://developers.buffer.com"
+  },
+  "twitter": {
+    "slug": "twitter",
+    "auth_config_details": [
+      {
+        "name": "twitter_oauth",
+        "mode": "OAUTH2",
+        "required_scopes": [],
+        "fields": {
+          "auth_config_creation": {
+            "required": [
+              {
+                "name": "client_id",
+                "displayName": "Client id",
+                "type": "string",
+                "description": "Client id of the app",
+                "required": true,
+                "user_visible": true
+              },
+              {
+                "name": "client_secret",
+                "displayName": "Client secret",
+                "type": "string",
+                "description": "Client secret of the app",
+                "required": true,
+                "user_visible": true
+              },
+              {
+                "name": "generic_id",
+                "displayName": "Application Bearer Token",
+                "type": "string",
+                "description": "Bearer Token from the developer app (same app as the OAuth Client ID/Secret). Needed for app-only actions.",
+                "required": true,
+                "user_visible": true,
+                "is_secret": true
+              }
+            ],
+            "optional": [
+              {
+                "name": "oauth_redirect_uri",
+                "displayName": "Redirect URI",
+                "type": "string",
+                "description": "Add this Redirect URL to your app's OAuth allow list.",
+                "required": false,
+                "user_visible": true,
+                "default": "https://backend.composio.dev/api/v1/auth-apps/add"
+              },
+              {
+                "name": "scopes",
+                "displayName": "Scopes",
+                "type": "string",
+                "description": "Scopes to request from the user, comma separated",
+                "required": false,
+                "user_visible": true,
+                "default": "tweet.read,tweet.write,offline.access"
+              }
+            ]
+          },
+          "connected_account_initiation": {
+            "required": [],
+            "optional": []
+          }
+        },
+        "auth_hint_url": null,
+        "is_connection_revoke_supported": false
+      }
+    ],
+    "auth_guide_url": null,
+    "docs_url": "https://developer.x.com"
+  }
+}

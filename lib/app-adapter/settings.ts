@@ -1,36 +1,16 @@
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { APP_KEY } from '@/lib/provider-apps/key';
 
 /**
- * The ready-made apps: a built-in list (DEFAULT_READY_MADE_APPS), every one on, signing in through the provider's own pages with
- * its own managed sign-in setup, so nothing has to be set for them to work. A super admin MAY change that, never must:
+ * What a super admin changed about the ready-made Apps. The Apps themselves are every App the provider lists (lib/provider-apps), each
+ * on and signing in the way the provider says, so nothing has to be set for any of them to work. A super admin MAY change that, never must:
  *   app_settings 'ready-made-apps' = { apps: { [key]: { name?, authConfigId?, enabled? } } }
- * adds an app, renames one, turns one off, or points one at a sign-in setup of their own.
+ * renames an App, turns it off, points it at a sign-in setup of their own, or (with a name) adds one the provider does not list.
  */
 
 const SETTING_KEY = 'ready-made-apps';
-const KEY = /^[a-z0-9][a-z0-9_-]{0,59}$/;
-
-/** The provider's app names (its toolkit slugs) and what people call them. */
-export const DEFAULT_READY_MADE_APPS: { key: string; name: string }[] = [
-  { key: 'gmail', name: 'Gmail' },
-  { key: 'googlecalendar', name: 'Google Calendar' },
-  { key: 'googledrive', name: 'Google Drive' },
-  { key: 'googledocs', name: 'Google Docs' },
-  { key: 'googlesheets', name: 'Google Sheets' },
-  { key: 'outlook', name: 'Outlook' },
-  { key: 'notion', name: 'Notion' },
-  { key: 'slack', name: 'Slack' },
-  { key: 'github', name: 'GitHub' },
-  { key: 'linear', name: 'Linear' },
-  { key: 'asana', name: 'Asana' },
-  { key: 'trello', name: 'Trello' },
-  { key: 'airtable', name: 'Airtable' },
-  { key: 'hubspot', name: 'HubSpot' },
-  { key: 'dropbox', name: 'Dropbox' },
-  { key: 'todoist', name: 'Todoist' },
-];
 
 export const readyMadeAppSchema = z
   .object({
@@ -41,7 +21,7 @@ export const readyMadeAppSchema = z
   })
   .strict();
 
-export const readyMadeSettingsSchema = z.object({ apps: z.record(z.string().regex(KEY), readyMadeAppSchema.nullable()) }).strict();
+export const readyMadeSettingsSchema = z.object({ apps: z.record(z.string().regex(APP_KEY), readyMadeAppSchema.nullable()) }).strict();
 
 export interface ReadyMadeApp {
   key: string;
@@ -51,27 +31,65 @@ export interface ReadyMadeApp {
   enabled: boolean;
 }
 
-/** The built-in list with whatever a super admin changed laid over it. Always has the built-in apps, so it needs no setup. */
-export async function readReadyMadeApps(): Promise<ReadyMadeApp[]> {
-  const row = await prisma.appSetting.findUnique({ where: { key: SETTING_KEY } });
-  const value = row?.value;
+/** What a super admin saved for one App. A field that is not there is not changed from what the provider's list says. */
+export interface AppOverride {
+  name?: string;
+  authConfigId?: string;
+  enabled?: boolean;
+}
+
+/** How long what was read stays in memory (a switch made by a super admin reaches every process within this long, and at once in the one that saved it). Not at all while testing. */
+const KEEP_MS = process.env.JEST_WORKER_ID ? 0 : 10_000;
+let kept: { at: number; apps: Map<string, AppOverride> } | null = null;
+
+/** For tests and for a save: what is kept is read again next time. */
+export function forgetOverrides(): void {
+  kept = null;
+}
+
+function readOverridesOf(value: unknown): Map<string, AppOverride> {
   const saved = value && typeof value === 'object' && !Array.isArray(value) ? (value as { apps?: unknown }).apps : null;
-  const apps = new Map<string, ReadyMadeApp>(DEFAULT_READY_MADE_APPS.map((app) => [app.key, { ...app, authConfigId: null, enabled: true }]));
+  const apps = new Map<string, AppOverride>();
   if (saved && typeof saved === 'object') {
     for (const [key, raw] of Object.entries(saved as Record<string, unknown>)) {
       const parsed = readyMadeAppSchema.safeParse(raw);
-      if (!parsed.success || !KEY.test(key)) continue;
-      const base = apps.get(key);
-      // An app that is not built in needs a name to be listed
-      const name = parsed.data.name ?? base?.name;
-      if (!name) continue;
-      apps.set(key, { key, name, authConfigId: parsed.data.authConfigId ?? base?.authConfigId ?? null, enabled: parsed.data.enabled ?? base?.enabled ?? true });
+      if (!parsed.success || !APP_KEY.test(key)) continue;
+      const { name, authConfigId, enabled } = parsed.data;
+      apps.set(key, { ...(name ? { name } : {}), ...(authConfigId ? { authConfigId } : {}), ...(enabled !== undefined ? { enabled } : {}) });
     }
   }
-  return [...apps.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return apps;
 }
 
-/** A super admin's change: each key set, or removed with null (a built-in app then goes back to its built-in form). Only the keys it names change, and within a key only the fields it names (null clears one). */
+/** Everything a super admin changed, by App key: one small row of settings, kept in memory for a few seconds, never a scan of the list. */
+export async function readOverrides(): Promise<Map<string, AppOverride>> {
+  if (kept && Date.now() - kept.at < KEEP_MS) return kept.apps;
+  const row = await prisma.appSetting.findUnique({ where: { key: SETTING_KEY } });
+  const apps = readOverridesOf(row?.value);
+  kept = { at: Date.now(), apps };
+  return apps;
+}
+
+/**
+ * The Apps a super admin changed or added, with their names (from the change, else from the provider's list): [] when none. Not the list
+ * of Apps people see (that is the provider's list, in lib/provider-apps): only what is set by hand.
+ */
+export async function readReadyMadeApps(): Promise<ReadyMadeApp[]> {
+  const overrides = await readOverrides();
+  if (overrides.size === 0) return [];
+  const rows = await prisma.providerApp.findMany({ where: { key: { in: [...overrides.keys()] } }, select: { key: true, name: true } });
+  const names = new Map(rows.map((row) => [row.key, row.name]));
+  const apps: ReadyMadeApp[] = [];
+  for (const [key, override] of overrides) {
+    const name = override.name ?? names.get(key);
+    // An App that is not on the provider's list needs a name to be listed
+    if (!name) continue;
+    apps.push({ key, name, authConfigId: override.authConfigId ?? null, enabled: override.enabled ?? true });
+  }
+  return apps.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** A super admin's change: each key set, or removed with null (an App then goes back to what the provider's list says). Only the keys it names change, and within a key only the fields it names (null clears one). */
 export async function saveReadyMadeApps(change: z.infer<typeof readyMadeSettingsSchema>, userId: string): Promise<ReadyMadeApp[]> {
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('ready-made-apps'))`;
@@ -91,8 +109,11 @@ export async function saveReadyMadeApps(change: z.infer<typeof readyMadeSettings
     const value = { apps } as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: SETTING_KEY }, create: { key: SETTING_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
   });
+  forgetOverrides();
   return readReadyMadeApps();
 }
 
-export const authConfigFor = async (key: string): Promise<string | null> => (await readReadyMadeApps()).find((app) => app.key === key && app.enabled)?.authConfigId ?? null;
-
+export const authConfigFor = async (key: string): Promise<string | null> => {
+  const override = (await readOverrides()).get(key);
+  return override && override.enabled !== false ? (override.authConfigId ?? null) : null;
+};

@@ -145,7 +145,56 @@ export interface ProviderAction {
   deprecated?: boolean;
 }
 
+/** One field a person types to connect an App with their own key (name is what the provider calls it; the value is never kept by Orbit). */
+export interface KeyField {
+  name: string;
+  label: string;
+  /** A secret: shown as dots and never read back. */
+  secret: boolean;
+  required: boolean;
+  /** The provider's own hint on where to find it, with its own name taken out. */
+  hint: string | null;
+}
+
+/** One more thing a super admin types for an App's one-time setup besides the client ID and secret (the provider asks for it by name). */
+export interface SetupField {
+  name: string;
+  label: string;
+  /** Typed as dots and never read back. */
+  secret: boolean;
+  hint: string | null;
+}
+
+/** What the provider says about how one App signs in, as far as Orbit reads it. */
+export interface ProviderAppDetail {
+  /** The scheme a person's own key goes through (API_KEY, BEARER_TOKEN or BASIC), when the App has one. */
+  keyScheme: 'API_KEY' | 'BEARER_TOKEN' | 'BASIC' | null;
+  keyFields: KeyField[];
+  /** The address a super admin registers at the App's developer page for a one-time sign-in setup (the provider's own, never an Orbit address); null when the provider does not say. */
+  oauthCallbackUrl: string | null;
+  /** The App has a sign-in a super admin can set up with a client id and secret. */
+  canSetUpOAuth: boolean;
+  /** What else the provider requires for that setup (an App's bearer token, for example), by name. Empty for most Apps. */
+  setupFields: SetupField[];
+  guideUrl: string | null;
+}
+
 export interface ReadyMadeAdapter {
+  /** Every App the provider lists, as it sends them (every page). Throws when any page cannot be read, so a cut list is never taken for all of them. Reading costs nothing. */
+  providerApps?(): Promise<unknown[]>;
+  /** How one App signs in (its key fields, the callback address of a sign-in setup). Null when the provider has no such App. */
+  providerAppDetail?(toolkit: string): Promise<ProviderAppDetail | null>;
+  /**
+   * Connects a person to an App with their OWN key: the fields go straight to the provider as typed and are never kept, logged or echoed. Finds
+   * or makes the provider's key setup for the App (it holds no secret of Universe's). `active` when the provider took the connection.
+   */
+  connectWithKey?(input: { person: string; toolkit: string; scheme: 'API_KEY' | 'BEARER_TOKEN' | 'BASIC'; fields: Record<string, string> }): Promise<{ providerAccountId: string; active: boolean }>;
+  /** Makes the App's sign-in setup from a super admin's own developer app (client id and secret). Answers the setup's id; the secret is sent to the provider and nowhere else. */
+  makeOAuthConfig?(input: { toolkit: string; clientId: string; clientSecret: string; extra?: Record<string, string> }): Promise<{ authConfigId: string }>;
+  /** Whether a sign-in setup is there and on at the provider. */
+  authConfigIsOn?(authConfigId: string): Promise<boolean>;
+  /** Removes a sign-in setup made a moment ago (a save that failed after it was made). Never throws. */
+  dropAuthConfig?(authConfigId: string): Promise<void>;
   /** The code jobs' side of the provider (the bounded Workbench). Absent on an adapter that cannot run them. */
   workbench?: WorkbenchAdapter;
   /** The Instant executor's side of the provider. Absent on an adapter that cannot run Instant. */

@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
-import { readReadyMadeApps } from '@/lib/app-adapter/settings';
+import { resolveApp } from '@/lib/provider-apps/resolve';
+import { APP_KEY } from '@/lib/provider-apps/key';
 import { ownVersionFor, whyNotReady, type OwnAppVersion } from '@/lib/app-routes/own-versions';
 
 /**
@@ -21,7 +22,8 @@ export interface RouteState {
   changedAt: Date | null;
 }
 
-export const KEY = /^[a-z0-9][a-z0-9_-]{0,59}$/;
+/** An App's key: the provider's own name for it, which may start with an underscore (`_1password`). */
+export const KEY = APP_KEY;
 
 export async function readRoute(appKey: string, db: Pick<typeof prisma, 'appRoute'> = prisma): Promise<RouteState> {
   const row = await db.appRoute.findUnique({ where: { appKey } });
@@ -57,7 +59,7 @@ export async function saveRoute(input: { appKey: string; route: AppRouteName; ex
   if (!KEY.test(input.appKey)) return { status: 'unknown_app' };
   // An App must be on the list to be moved to our own version. Moving one BACK to Composio is always allowed when it has a route of
   // its own, even if the App has since left the list: otherwise a route left on `universe` could never be undone.
-  const known = (await readReadyMadeApps()).some((app) => app.key === input.appKey);
+  const known = (await resolveApp(input.appKey)) !== null;
   if (!known && (input.route === 'universe' || (await readRoute(input.appKey)).version === 0)) return { status: 'unknown_app' };
   if (input.route === 'universe') {
     const why = whyNotReady(input.appKey);
