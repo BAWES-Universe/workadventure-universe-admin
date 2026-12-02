@@ -236,8 +236,8 @@ function drawn(text: string, breaks: boolean): string {
       return '<code/>';
     })
     .replace(/<br\s*\/?>\n?/g, '<br>')
-    .replace(/\s*(<[^>]+>)\s*/g, '$1')
     .replace(/\s+/g, ' ')
+    .replace(/ ?(<[^>]+>) ?/g, '$1')
     .trim();
   return level + '\u0000' + codes.join('\u0000');
 }
