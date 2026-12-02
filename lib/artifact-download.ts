@@ -144,8 +144,8 @@ function hardenParagraph(raw: string): string {
   return kept.join('\n') + raw.slice(body.length);
 }
 
-/** The start of a quoted line: up to three spaces, the ">" and one space after it. */
-const QUOTE_START = /^ {0,3}> ?/;
+/** The start of a quoted line: up to three spaces, the ">" and one space (or tab) after it. */
+const QUOTE_START = /^ {0,3}>[ \t]?/;
 /** The start of a list item's first line: the mark (a bullet, or a number and a dot or bracket) and the spaces after it. */
 const ITEM_START = /^( {0,3})([*+-]|\d{1,9}[.)])( +|$)/;
 
@@ -157,6 +157,8 @@ const ITEM_START = /^( {0,3})([*+-]|\d{1,9}[.)])( +|$)/;
 function hardenInside(raw: string, startOf: (line: string, index: number) => string): string {
   const lines = raw.split('\n');
   const fronts = lines.map(startOf);
+  // Nothing to take off means the same text would be handled again, for ever
+  if (fronts.every((front) => front === '')) return raw;
   const inside = lines.map((line, index) => line.slice(fronts[index].length)).join('\n');
   const done = hardenBreaks(inside).split('\n');
   return done.length === lines.length ? done.map((line, index) => fronts[index] + line).join('\n') : raw;
@@ -212,8 +214,23 @@ function hardenBreaks(markdown: string): string {
 */
 export function withHardBreaks(markdown: string): string {
   const text = markdown.replace(/\r\n?/g, '\n');
-  const done = hardenBreaks(text);
-  return done === text ? markdown : done;
+  try {
+    const done = hardenBreaks(text);
+    // A last check with the page's own reader: if the file would not be drawn exactly as the page draws the document, the
+    // text is given as it is (a form of Markdown not taken apart right is never made worse)
+    return done === text || drawn(done, false) !== drawn(text, true) ? markdown : done;
+  } catch {
+    return markdown;
+  }
+}
+
+/** What the page draws for a text, with the line breaks written the same way whichever way they came about, to compare two texts. */
+function drawn(text: string, breaks: boolean): string {
+  return (marked.parse(text, { gfm: true, breaks, async: false }) as string)
+    .replace(/<br\s*\/?>\n?/g, '<br>')
+    .replace(/\s*(<[^>]+>)\s*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /** The Markdown file: the document's text, with the new lines it keeps written so every reader keeps them. */

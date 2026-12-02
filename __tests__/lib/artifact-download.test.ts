@@ -257,6 +257,15 @@ describe('hard breaks in the Markdown file', () => {
     expect(html(withHardBreaks(doc), false)).toBe(html(doc, true));
   });
 
+  it('gives a text it cannot take apart as it is, never failing and never changing how it is drawn', () => {
+    // A tab after a list mark (the page's reader reads the item's text differently from its lines), a tab in a quote's mark,
+    // a mark with nothing after it, and a link reference definition
+    for (const doc of ['-\tfoo\n\tbar\n', '1.\tfoo\n-\tbar\n', '- \n  foo\n', '[ref]: http://x\n\ntext\nmore [ref]\n']) {
+      expect(withHardBreaks(doc)).toBe(doc);
+    }
+    expect(withHardBreaks('>\tq\n>\tr\n')).toBe('>\tq  \n>\tr\n');
+  });
+
   it('is what the Markdown file holds', async () => {
     expect(await markdownFile('Owner: Sara\nStatus: done\n').text()).toBe('Owner: Sara  \nStatus: done\n');
   });
