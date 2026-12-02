@@ -95,6 +95,30 @@ function answerIn(frame: string, expectedId: string): Record<string, unknown> | 
 const normalizeNewlines = (text: string) => text.replace(/\r\n?/g, '\n');
 
 /**
+ * What a person is told when the address they typed for a custom App is not an MCP server. This is the one screen where "MCP" is said (the
+ * Advanced path, "Add a custom App"); plain short words, and never the answer of the address itself.
+ */
+export const NOT_AN_MCP_SERVER = {
+  website: 'That’s a website, not an MCP server URL.',
+  notReached: 'We couldn’t reach this MCP server. Check the URL is complete.',
+  notMcp: 'This address answered, but it isn’t an MCP server.',
+} as const;
+
+/** Errors that mean the address could not be reached at all (no such name, refused, cut off, a certificate that does not fit), not that it answered. */
+const UNREACHED_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT', 'EPIPE', 'ERR_INVALID_URL']);
+const UNREACHED_CERT = /^(ERR_TLS_|ERR_SSL_|CERT_|DEPTH_ZERO_|SELF_SIGNED_|UNABLE_TO_|HOSTNAME_MISMATCH)/;
+
+function wasNotReached(error: Record<string, unknown>): boolean {
+  const code = typeof error.code === 'string' ? error.code : '';
+  if (UNREACHED_CODES.has(code) || UNREACHED_CERT.test(code)) return true;
+  const message = typeof error.message === 'string' ? error.message : '';
+  // The guard's own words for a name that does not resolve, and the platform's for an address that is not one
+  return /^DNS resolution failed/.test(message) || (error.name === 'TypeError' && /Invalid URL/i.test(message));
+}
+
+const isWebPage = (contentType: string | null, text?: string): boolean => /text\/html|application\/xhtml/i.test(contentType ?? '') || (text !== undefined && /^\s*<(!doctype html|html|head|body)\b/i.test(text));
+
+/**
  * Parse an MCP server HTTP response, handling both standard JSON-RPC and Streamable HTTP (SSE via text/event-stream) response
  * formats (Linear's MCP endpoint needs the second). In an event stream the answer is the message with the id of the request: a
  * notification the server sends first is not mistaken for it. An event stream is read as it arrives and closed once the answer is
@@ -160,15 +184,16 @@ async function parseMcpResponseBody(response: Response, expectedId: string): Pro
     }
     throw new Error('No answer to the request found in the event stream');
   }
-  // Fixed words for anything that is not the answer to this request: the body of a reply that is not JSON is never quoted back
+  // A web page is said to be one; anything else that is not the answer to this request has fixed words too: the body of a reply that is not JSON is never quoted back
+  if (isWebPage(contentType, text)) throw new Error(NOT_AN_MCP_SERVER.website);
   let message: unknown;
   try {
     message = JSON.parse(text);
   } catch {
-    throw new Error('The app did not answer in JSON');
+    throw new Error(NOT_AN_MCP_SERVER.notMcp);
   }
   if (!message || typeof message !== 'object' || Array.isArray(message) || (message as { id?: unknown }).id !== expectedId) {
-    throw new Error('The app did not answer this request');
+    throw new Error(NOT_AN_MCP_SERVER.notMcp);
   }
   return message as Record<string, unknown>;
 }
@@ -481,6 +506,8 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
       errorCode?: string | null;
       wwwAuthenticate?: string | null;
       errorBody?: string | null;
+      /** `error` is words for the person as they are (no "Initialize failed" before them). */
+      plain?: boolean;
     }> {
       const res = await pinnedFetch(server.serverUrl, {
         method: 'POST',
@@ -521,7 +548,9 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
       }
 
       if (!res.ok) {
-        return await describeFailure(res, secrets);
+        const failure = await describeFailure(res, secrets);
+        // A web page that has nothing at this address (not found, or no POST here) is a website, not a server that refused
+        return [404, 405, 410].includes(res.status) && isWebPage(res.headers.get('content-type'), failure.errorBody ?? '') ? { ...failure, error: NOT_AN_MCP_SERVER.website, plain: true } : failure;
       }
 
       const resHeaders: Record<string, string> = {};
@@ -553,7 +582,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         success: false,
         toolCount: 0,
         toolNames: [],
-        error: `Initialize failed: ${initResult.error}`,
+        error: initResult.plain ? initResult.error ?? NOT_AN_MCP_SERVER.website : `Initialize failed: ${initResult.error}`,
         ...failureFields(initResult),
       };
     }
@@ -671,6 +700,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         error: 'Connection timed out after 10 seconds',
       };
     }
+    if (wasNotReached(err)) return { success: false, toolCount: 0, toolNames: [], error: NOT_AN_MCP_SERVER.notReached };
     return {
       success: false,
       toolCount: 0,
