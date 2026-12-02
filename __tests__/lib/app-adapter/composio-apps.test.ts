@@ -81,6 +81,50 @@ describe('reading the provider’s list of Apps', () => {
     expect(JSON.parse(String(calls[1].init.body)).auth_config).toEqual({ id: 'ac_found' });
   });
 
+  it('looks a kept key setup up again when the provider no longer takes it, and sends the fields again only to a different one', async () => {
+    const adapter = make([
+      answer({ items: [{ id: 'ac_old', auth_scheme: 'API_KEY' }] }),
+      answer({ id: 'ca_1', status: 'ACTIVE' }),
+      // The kept setup was removed at the provider
+      answer({ error: { message: 'Auth config not found' } }, 404),
+      answer({ items: [{ id: 'ac_new', auth_scheme: 'API_KEY' }] }),
+      answer({ id: 'ca_2', status: 'ACTIVE' }),
+      // The next person: the new setup is the one kept
+      answer({ id: 'ca_3', status: 'ACTIVE' }),
+    ]);
+    await adapter.connectWithKey!({ person: 'p1', toolkit: 'serpapi', scheme: 'API_KEY', fields: { generic_api_key: 'k1' } });
+    expect(await adapter.connectWithKey!({ person: 'p2', toolkit: 'serpapi', scheme: 'API_KEY', fields: { generic_api_key: 'k2' } })).toEqual({ providerAccountId: 'ca_2', active: true });
+    expect(JSON.parse(String(calls[4].init.body)).auth_config).toEqual({ id: 'ac_new' });
+    await adapter.connectWithKey!({ person: 'p3', toolkit: 'serpapi', scheme: 'API_KEY', fields: { generic_api_key: 'k3' } });
+    expect(calls).toHaveLength(6);
+    expect(JSON.parse(String(calls[5].init.body)).auth_config).toEqual({ id: 'ac_new' });
+  });
+
+  it('does not send the fields twice when the kept key setup is still the one: it was the key that was refused', async () => {
+    const adapter = make([
+      answer({ items: [{ id: 'ac_k', auth_scheme: 'API_KEY' }] }),
+      answer({ id: 'ca_1', status: 'ACTIVE' }),
+      answer({ error: {} }, 422),
+      answer({ items: [{ id: 'ac_k', auth_scheme: 'API_KEY' }] }),
+    ]);
+    await adapter.connectWithKey!({ person: 'p1', toolkit: 'serpapi', scheme: 'API_KEY', fields: { generic_api_key: 'k1' } });
+    await expect(adapter.connectWithKey!({ person: 'p2', toolkit: 'serpapi', scheme: 'API_KEY', fields: { generic_api_key: 'bad' } })).rejects.toMatchObject({ status: 422 });
+    expect(calls.filter((call) => call.url.endsWith('/connected_accounts'))).toHaveLength(2);
+  });
+
+  it('looks a kept managed sign-in setup up again when the provider no longer takes it', async () => {
+    const adapter = make([
+      answer({ items: [{ id: 'ac_m1' }] }),
+      answer({ redirect_url: 'https://login.example/a', connected_account_id: 'ca_1' }),
+      answer({ error: {} }, 400),
+      answer({ items: [{ id: 'ac_m2' }] }),
+      answer({ redirect_url: 'https://login.example/b', connected_account_id: 'ca_2' }),
+    ]);
+    await adapter.startConnect({ person: 'p1', toolkit: 'gmail', returnUrl: 'https://orbit.example/back', authConfigId: null });
+    expect(await adapter.startConnect({ person: 'p2', toolkit: 'gmail', returnUrl: 'https://orbit.example/back', authConfigId: null })).toMatchObject({ providerAccountId: 'ca_2' });
+    expect(JSON.parse(String(calls[4].init.body)).auth_config_id).toBe('ac_m2');
+  });
+
   it('never puts the typed fields in an error, whatever the provider answers', async () => {
     const adapter = make([answer({ items: [{ id: 'ac_k', auth_scheme: 'API_KEY' }] }), answer({ error: { message: 'bad key KEY-SECRET-9' } }, 422)]);
     const failure = await adapter.connectWithKey!({ person: 'p', toolkit: 'serpapi', scheme: 'API_KEY', fields: { generic_api_key: 'KEY-SECRET-9' } }).catch((error) => error);

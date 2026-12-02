@@ -122,6 +122,11 @@ export function forgetKeyAuthConfigs(): void {
   keyAuthConfigs.clear();
 }
 
+/** The provider turned the call down (a 4xx other than "too many"): a setup kept from before may be the reason. */
+function refusedByProvider(error: unknown): boolean {
+  return error instanceof AdapterError && error.status !== undefined && error.status >= 400 && error.status < 500 && error.status !== 429;
+}
+
 /** The setup fields every App has (typed in their own boxes, or never asked for): the others are asked for by the name the provider gives. */
 const OWN_SETUP_FIELDS = new Set(['client_id', 'client_secret', 'oauth_redirect_uri', 'scopes']);
 
@@ -579,21 +584,36 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
 
     async connectWithKey({ person, toolkit, scheme, fields }) {
       const slot = `${toolkit}:${scheme}`;
-      let authConfigId = keyAuthConfigs.get(slot) ?? null;
-      if (!authConfigId) {
+      const findKeySetup = async (): Promise<string> => {
         const found = await call(`/auth_configs?toolkit_slug=${encodeURIComponent(toolkit)}&is_composio_managed=false&limit=50`, null);
         const items = Array.isArray(found.items) ? found.items.filter(isObject) : [];
-        authConfigId = str(items.find((item) => item.auth_scheme === scheme && (item.status === undefined || item.status === 'ENABLED'))?.id);
-        if (!authConfigId) {
+        let id = str(items.find((item) => item.auth_scheme === scheme && (item.status === undefined || item.status === 'ENABLED'))?.id);
+        if (!id) {
           // Our own key setup for the App: it holds nothing of Universe's, the person's key goes in their own connected account
           const made = await call('/auth_configs', { toolkit: { slug: toolkit }, auth_config: { type: 'use_custom_auth', authScheme: scheme, credentials: {} } });
-          authConfigId = str(isObject(made.auth_config) ? made.auth_config.id : null);
+          id = str(isObject(made.auth_config) ? made.auth_config.id : null);
         }
-        if (!authConfigId) throw new AdapterError('provider', `Provider has no key setup for ${toolkit}`);
-        keyAuthConfigs.set(slot, authConfigId);
-      }
+        if (!id) throw new AdapterError('provider', `Provider has no key setup for ${toolkit}`);
+        return id;
+      };
       // The fields go in the body as typed; nothing of the answer or the body is kept, logged or put in an error
-      const json = await call('/connected_accounts', { auth_config: { id: authConfigId }, connection: { user_id: person, state: { authScheme: scheme, val: fields } } });
+      const open = (authConfigId: string) => call('/connected_accounts', { auth_config: { id: authConfigId }, connection: { user_id: person, state: { authScheme: scheme, val: fields } } });
+      const kept = keyAuthConfigs.get(slot) ?? null;
+      const authConfigId = kept ?? (await findKeySetup());
+      keyAuthConfigs.set(slot, authConfigId);
+      let json: Record<string, unknown>;
+      try {
+        json = await open(authConfigId);
+      } catch (error) {
+        // A setup kept from before may have been removed or switched off at the provider since: it is looked up again, and the fields are
+        // sent once more only to a different setup (the same one again means the setup is fine and it was the fields that were refused)
+        if (!kept || !refusedByProvider(error)) throw error;
+        keyAuthConfigs.delete(slot);
+        const fresh = await findKeySetup();
+        keyAuthConfigs.set(slot, fresh);
+        if (fresh === kept) throw error;
+        json = await open(fresh);
+      }
       const providerAccountId = str(json.id);
       if (!providerAccountId) throw new AdapterError('provider', 'Provider made no connection');
       return { providerAccountId, active: typeof json.status === 'string' && json.status.toUpperCase() === 'ACTIVE' };
@@ -629,8 +649,21 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
     async startConnect({ person, toolkit, returnUrl, authConfigId: given }): Promise<ConnectStart> {
       // A caller that already read the setting passes it (undefined: read it here), so a caller inside a database transaction never
       // takes a second pooled connection for it
-      const authConfigId = (given !== undefined ? given : await options.authConfigFor(toolkit)) ?? (await managedAuthConfig(toolkit));
-      const json = await call('/connected_accounts/link', { auth_config_id: authConfigId, user_id: person, callback_url: returnUrl });
+      const own = given !== undefined ? given : await options.authConfigFor(toolkit);
+      const kept = own ? null : managedAuthConfigs.get(toolkit) ?? null;
+      const authConfigId = own ?? (await managedAuthConfig(toolkit));
+      const link = (id: string) => call('/connected_accounts/link', { auth_config_id: id, user_id: person, callback_url: returnUrl });
+      let json: Record<string, unknown>;
+      try {
+        json = await link(authConfigId);
+      } catch (error) {
+        // A managed setup kept from before may have been removed or switched off at the provider since: it is looked up again, once
+        if (!kept || !refusedByProvider(error)) throw error;
+        managedAuthConfigs.delete(toolkit);
+        const fresh = await managedAuthConfig(toolkit);
+        if (fresh === kept) throw error;
+        json = await link(fresh);
+      }
       const redirectUrl = str(json.redirect_url);
       const providerAccountId = str(json.connected_account_id);
       if (!redirectUrl || !providerAccountId) throw new AdapterError('provider', 'Provider sent no sign-in page');
