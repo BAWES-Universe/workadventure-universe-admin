@@ -108,6 +108,10 @@ describe('reading the provider’s list of Apps', () => {
     await adapter.dropAuthConfig!('ac_1');
     expect(calls[0]).toMatchObject({ url: 'https://backend.composio.dev/api/v3.1/auth_configs/ac_1', init: { method: 'DELETE' } });
     await expect(make([]).dropAuthConfig!('ac_1')).resolves.toBeUndefined();
+    calls.length = 0;
+    await make([answer({ success: true })]).dropConnectedAccount!('ca_1');
+    expect(calls[0]).toMatchObject({ url: 'https://backend.composio.dev/api/v3.1/connected_accounts/ca_1', init: { method: 'DELETE' } });
+    await expect(make([]).dropConnectedAccount!('ca_1')).resolves.toBeUndefined();
   });
 
   it('signs a person in to a self-registering App through a setup of its own kind with no credentials, when the provider has no managed one', async () => {

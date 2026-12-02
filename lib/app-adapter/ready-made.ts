@@ -169,8 +169,12 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
 
   const scheme = detail.keyScheme;
   let createFailed = false;
+  // The account made at the provider with these fields, until it is saved: one that is not saved holds the person's key and nothing uses it,
+  // so it is removed again. And the account a new key replaced, removed once the new one is saved.
+  let madeAccount: string | null = null;
+  let replacedAccount: string | null = null;
   try {
-    return await prisma.$transaction(
+    const outcome = await prisma.$transaction(
       async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
         const existing = await tx.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
@@ -186,9 +190,11 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           console.error('[ReadyMade] Could not connect with a key:', error instanceof AdapterError ? `provider answered ${status ?? 'nothing'}` : 'failed');
           return { status: 'unavailable' as const };
         }
+        madeAccount = made.providerAccountId;
         const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: made.providerAccountId } });
         const confirmedAt = made.active ? new Date() : null;
         if (existing) {
+          if (existing.providerAccountId && existing.providerAccountId !== made.providerAccountId) replacedAccount = existing.providerAccountId;
           await tx.appConnection.update({
             where: { id: existing.id },
             data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
@@ -206,10 +212,14 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
       },
       { maxWait: 15_000, timeout: 90_000 },
     );
+    if (replacedAccount) await adapter.dropConnectedAccount?.(replacedAccount);
+    return outcome;
   } catch (error) {
-    if (!createFailed) throw error;
-    const again = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
-    if (again) return { status: 'done', id: again.id, created: false };
+    // Nothing was saved, so the account just made is removed, unless the row names it after all (a commit can fail after it went
+    // through); a row that cannot be read back is not proof either way, and the account is kept rather than removed on a guess
+    const again = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key } }).then((row) => row, () => undefined);
+    if (madeAccount && again !== undefined && again?.providerAccountId !== madeAccount) await adapter.dropConnectedAccount?.(madeAccount);
+    if (createFailed && again) return { status: 'done', id: again.id, created: false };
     throw error;
   }
 }
