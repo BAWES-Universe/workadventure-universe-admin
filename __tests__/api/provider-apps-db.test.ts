@@ -5,6 +5,8 @@
  * throwaway database. The real provider is never called.
  */
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { NextRequest } from 'next/server';
 import sample from '../fixtures/provider-apps-sample.json';
 import details from '../fixtures/provider-app-details.json';
@@ -1260,6 +1262,19 @@ run('every App the provider lists, in a real database', () => {
       await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: 'hackernews' }, data: { connectKind: null, signInLostAt: new Date() } });
       await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }));
       expect((await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara, providerToolkit: 'hackernews' } })).connectKind).toBe('none');
+    });
+
+    it('gives connections from before the kind was kept the kind they were priced by then (the migration)', async () => {
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261202120000_provider_apps/migration.sql'), 'utf8');
+      const backfill = sql.slice(sql.lastIndexOf('UPDATE "app_connections" c SET "connect_kind"'));
+      await saveReadyMadeApps({ apps: { linear: { authConfigId: 'ac_lin' }, notion: { name: 'Notes' } } }, boss);
+      const made = (toolkit: string, connectKind: string | null) =>
+        prisma.appConnection.create({ data: { ownerId: sara, name: toolkit, serverUrl: `https://example.test/${toolkit}`, source: 'ready_made', providerToolkit: toolkit, connectKind } });
+      const [slack, linear, notion, keyed] = await Promise.all([made('slack', null), made('linear', null), made('notion', null), made('serpapi', 'key')]);
+      const link = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/mine', source: 'link' } });
+      await prisma.$executeRawUnsafe(backfill);
+      const kinds = Object.fromEntries((await prisma.appConnection.findMany({ where: { id: { in: [slack.id, linear.id, notion.id, keyed.id, link.id] } } })).map((row) => [row.name, row.connectKind]));
+      expect(kinds).toEqual({ slack: 'signIn', linear: 'setup', notion: 'signIn', serpapi: 'key', Mine: null });
     });
 
     describe('an App that needs no sign-in', () => {

@@ -89,3 +89,12 @@ CREATE INDEX "app_connections_provider_toolkit_idx" ON "app_connections"("provid
 
 -- How a ready-made App was connected (none, signIn, key or setup): pricing and the monthly ceiling follow the connection, not the App's current kind.
 ALTER TABLE "app_connections" ADD COLUMN "connect_kind" VARCHAR(10);
+
+-- Connections made before this kind was kept: until now, every ready-made App was connected by signing in, and it was priced as the
+-- universe's own setup only while a super admin's setup of that App stood (app_settings 'ready-made-apps', apps.<key>.authConfigId).
+-- They are given that kind now, so a later change of the App (to a key, or to a setup) never moves an older connection's price or cap.
+UPDATE "app_connections" c SET "connect_kind" = CASE
+    WHEN NULLIF((SELECT s."value" -> 'apps' -> c."provider_toolkit" ->> 'authConfigId' FROM "app_settings" s WHERE s."key" = 'ready-made-apps'), '') IS NOT NULL THEN 'setup'
+    ELSE 'signIn'
+  END
+WHERE c."source" = 'ready_made' AND c."provider_toolkit" IS NOT NULL AND c."connect_kind" IS NULL;
