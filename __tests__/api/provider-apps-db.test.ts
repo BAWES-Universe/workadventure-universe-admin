@@ -46,6 +46,7 @@ import { GET as setupInfoRoute, POST as setupRoute } from '@/app/api/admin/provi
 import { POST as refreshRoute, GET as refreshState } from '@/app/api/admin/provider-apps/refresh/route';
 import { PUT as adminPut } from '@/app/api/admin/ready-made-apps/route';
 import { POST as runApp } from '@/app/api/ready-made/use/route';
+import { POST as linkApp } from '@/app/api/ready-made/link/route';
 import { grantToBrick } from '@/lib/app-connections';
 import { saveMeterSettings } from '@/lib/meter';
 import { createBrick } from '@/lib/brick-create';
@@ -1093,6 +1094,69 @@ run('every App the provider lists, in a real database', () => {
       await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: 'hackernews' }, data: { connectKind: null, signInLostAt: new Date() } });
       await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }));
       expect((await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara, providerToolkit: 'hackernews' } })).connectKind).toBe('none');
+    });
+
+    describe('an App that needs no sign-in', () => {
+      it('stays one with a setup saved for it: it connects with no sign-in started, and is not priced as an own sign-in', async () => {
+        await load();
+        await saveReadyMadeApps({ apps: { hackernews: { authConfigId: 'ac_stray' } } }, boss);
+        forget();
+        expect((await resolveApp('hackernews'))).toMatchObject({ connect: 'none', authConfigId: null });
+        const adapter = fake();
+        setAdapterForTests(adapter);
+        asSara();
+        const made = await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }));
+        expect(made.status).toBe(201);
+        expect(adapter.startConnect).not.toHaveBeenCalled();
+        expect((await directoryPage({ ownerId: sara, q: 'hackernews' })).apps[0]).toMatchObject({ key: 'hackernews', connect: 'none' });
+      });
+
+      it('refuses a sign-in setup for it by hand, in plain words, and saves nothing; another App is still accepted', async () => {
+        await load();
+        asBoss();
+        const refused = await adminPut(request('/api/admin/ready-made-apps', { method: 'PUT', body: { apps: { hackernews: { authConfigId: 'ac_1' }, gmail: { authConfigId: 'ac_2' } } } }));
+        expect(refused.status).toBe(400);
+        expect(await refused.json()).toMatchObject({ error: 'no_setup_needed', message: expect.stringContaining('no sign-in'), apps: ['hackernews'] });
+        expect(await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } })).toBeNull();
+        expect((await adminPut(request('/api/admin/ready-made-apps', { method: 'PUT', body: { apps: { hackernews: { name: 'HN' }, gmail: { authConfigId: 'ac_2' } } } }))).status).toBe(200);
+      });
+
+      it('cannot be set up with "Save and test", and the setup page says it cannot', async () => {
+        await load();
+        setAdapterForTests(fake());
+        await expect(saveSetup({ key: 'hackernews', clientId: 'c', clientSecret: CLIENT_SECRET, userId: boss })).rejects.toMatchObject({ code: 'not_possible' });
+        const { setupInfo } = await import('@/lib/provider-apps/setup');
+        expect(await setupInfo('hackernews')).toMatchObject({ canSetUp: false });
+      });
+    });
+
+    describe('when the check of the limits itself fails', () => {
+      const failTheCheck = () => {
+        const real = prisma.$transaction.bind(prisma);
+        const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => (String(args[0]).includes('app-use:cap') ? Promise.reject(new Error('books down')) : (real as (...a: unknown[]) => unknown)(...args))) as never);
+        spied.push(spy);
+      };
+
+      it('says Apps are busy, not that the limit was reached, on a use and on a link; nothing runs, and asking again works', async () => {
+        quiet();
+        const managed = await connected('slack');
+        failTheCheck();
+        const use = await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json();
+        expect(use).toMatchObject({ ok: false, data: { busy: true, error: expect.stringContaining('busy') } });
+        expect(JSON.stringify(use)).not.toMatch(/limit|stopped/i);
+        expect(managed.adapter.use).not.toHaveBeenCalled();
+        const link = await linkApp(serviceRequest('/api/ready-made/link', { botId: saraBrick, serverId: managed.serverId, requesterKey: `sara-${tag}`, callId: `call-${randomUUID()}`, message: { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'SLACK_LIST_CHANNELS', arguments: {} } } }));
+        const text = JSON.stringify(await link.json());
+        expect(text).toContain('busy');
+        expect(text).not.toMatch(/limit/i);
+        expect(managed.adapter.callLink).not.toHaveBeenCalled();
+        // The month's limit still has its own words
+        jest.restoreAllMocks();
+        await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
+          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('limit') } });
+        });
+        expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toEqual({ ok: true, data: { fine: true } });
+      });
     });
   });
 

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
+import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { adapterIsOn, getAdapter } from '@/lib/app-adapter';
@@ -31,6 +32,12 @@ export async function PUT(request: NextRequest) {
   if (!adapterIsOn()) return off();
   const parsed = readyMadeSettingsSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'Invalid input data', details: z.treeifyError(parsed.error) }, { status: 400 });
+  // A sign-in setup for an App that needs no sign-in would make connecting it fail: refused, in plain words, before anything is saved
+  const setting = Object.entries(parsed.data.apps).filter(([, app]) => app && typeof app.authConfigId === 'string' && app.authConfigId).map(([key]) => key);
+  if (setting.length > 0) {
+    const none = await prisma.providerApp.findMany({ where: { key: { in: setting }, connect: 'none' }, select: { key: true } });
+    if (none.length > 0) return NextResponse.json({ error: 'no_setup_needed', message: 'This App needs no sign-in, so there is nothing to set up for it.', apps: none.map((row) => row.key) }, { status: 400 });
+  }
   try {
     const apps = await saveReadyMadeApps(parsed.data, user.id);
     // A sign-in setup put in place, changed or cleared by hand: who did it is written down (the id of the setup is never a secret, and is not written either)

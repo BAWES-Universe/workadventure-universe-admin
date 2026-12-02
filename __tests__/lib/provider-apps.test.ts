@@ -157,6 +157,9 @@ describe('how each App connects', () => {
   it('makes a super admin’s own sign-in setup one tap, and leaves a key App a key App', () => {
     expect(effectiveConnect('setup', true)).toBe('signIn');
     expect(effectiveConnect('setup', false)).toBe('setup');
+    // An App that needs no sign-in stays that, and a key App stays a key App, whatever setup is saved
+    expect(effectiveConnect('none', true)).toBe('none');
+    expect(effectiveConnect('key', true)).toBe('key');
     expect(effectiveConnect('key', true)).toBe('key');
     expect(effectiveConnect('none', false)).toBe('none');
   });

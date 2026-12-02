@@ -88,9 +88,9 @@ export function connectOf(item: { noAuth: boolean; managed: readonly string[]; a
 
 /**
  * What a super admin's own sign-in setup (an auth config id) makes of an App's way to connect: a one-tap sign-in, or still a key for an App
- * that is a key App.
+ * that is a key App. An App that needs no sign-in stays one whatever is set: it has no sign-in setup at the provider to use, and starting one fails.
  */
-export const effectiveConnect = (base: string, hasAuthConfig: boolean): Connect => (hasAuthConfig ? (base === 'key' ? 'key' : 'signIn') : (base as Connect));
+export const effectiveConnect = (base: string, hasAuthConfig: boolean): Connect => (hasAuthConfig && base !== 'key' && base !== 'none' ? 'signIn' : (base as Connect));
 
 /** One App of the provider's list as a row, or null when it is not one Orbit can use (no usable key). `index` is its place in the provider's own order. */
 export function rowFrom(raw: unknown, index: number): AppRowValues | null {

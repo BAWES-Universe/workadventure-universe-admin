@@ -86,8 +86,9 @@ export function resolveFrom(key: string, row: Row | null, override: { name?: str
   const name = override?.name ?? row?.name;
   // An App the provider does not list needs a name (a super admin's) to be one
   if (!name) return null;
-  const authConfigId = override?.authConfigId ?? null;
   const baseConnect = ((row?.connect as Connect | undefined) ?? 'signIn') as Connect;
+  // An App that needs no sign-in has no sign-in setup to put in place: one saved for it before is not used (no sign-in is started, no own rate)
+  const authConfigId = baseConnect === 'none' ? null : (override?.authConfigId ?? null);
   return {
     key,
     name,

@@ -898,7 +898,7 @@ run('ready-made apps through the adapter, in a real database', () => {
       try {
         const held = await useIt({ serverId });
         expect(held.status).toBe(200);
-        expect(await held.json()).toMatchObject({ ok: false, data: { stopped: true } });
+        expect(await held.json()).toMatchObject({ ok: false, data: { busy: true, error: expect.stringContaining('busy') } });
         expect(adapter.use).not.toHaveBeenCalled();
         expect(await paidUses()).toBe(0);
       } finally {

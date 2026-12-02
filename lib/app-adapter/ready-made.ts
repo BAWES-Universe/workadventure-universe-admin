@@ -332,6 +332,12 @@ async function appIsOn(toolkit: string): Promise<boolean> {
 /** What a person is told when the month's spending stop holds a use back: plain words, and nothing was asked of the App. */
 export const APP_STOPPED_WORDS = 'Apps are resting right now: the month’s limit for using them has been reached. Nothing was done. Try again later.';
 
+/** What a person is told when the check of the limits could not be made (the books did not answer): not the limit's words, since no limit was reached. Nothing was done; asking again works. */
+export const APP_BUSY_WORDS = 'Apps are busy right now. Nothing was done. Try again in a moment.';
+
+/** The words for a use that was held back, by why: the limit's own, or "busy" when the check itself failed. */
+const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : APP_STOPPED_WORDS);
+
 export type ReadyMadeLinkOutcome =
   | { status: 'done'; answer: LinkAnswer }
   | { status: 'off' | 'gone' | 'not_owner' | 'already_asked' | 'unavailable' | 'refused' | 'paused' };
@@ -399,7 +405,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: connection.connectKind });
-    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id) };
+    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
     if (!written.recorded) return { status: 'already_asked' };
   }
   try {
@@ -422,8 +428,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
 }
 
 /** The answer of a link to a call that was held back: a tool result that says so (an error the Brick reads and tells the person), as the link itself would send one. */
-function stoppedAnswer(id: unknown): LinkAnswer {
-  const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: APP_STOPPED_WORDS }], isError: true } };
+function stoppedAnswer(id: unknown, why: string): LinkAnswer {
+  const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: heldWords(why) }], isError: true } };
   return { status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify(body) };
 }
 
@@ -492,7 +498,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   if (route.provider === 'universe' && !route.own) return { status: 'unavailable' };
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
-  if (written.stopped) return { status: 'done', ok: false, data: { error: APP_STOPPED_WORDS, stopped: true } };
+  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {

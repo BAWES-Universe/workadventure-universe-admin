@@ -39,7 +39,7 @@ export async function setupInfo(key: string): Promise<SetupInfo | null> {
     key,
     name: app.name,
     callbackUrl: detail?.oauthCallbackUrl ?? null,
-    canSetUp: !!detail?.canSetUpOAuth,
+    canSetUp: app.baseConnect !== 'none' && !!detail?.canSetUpOAuth,
     extraFields: detail?.setupFields ?? [],
     done: app.authConfigId !== null,
     guideUrl: detail?.guideUrl ?? null,
@@ -83,6 +83,8 @@ export async function saveSetup(input: { key: string; clientId: unknown; clientS
   if (!clientId || !clientSecret || clientId.length > FIELD_MAX || clientSecret.length > FIELD_MAX) throw new SetupError('invalid');
   const app = await resolveApp(input.key);
   if (!app) throw new SetupError('not_found');
+  // An App that needs no sign-in has nothing to set up
+  if (app.baseConnect === 'none') throw new SetupError('not_possible');
   const detail = await providerDetail(input.key);
   if (!detail) throw new SetupError('unavailable');
   if (!detail.canSetUpOAuth) throw new SetupError('not_possible');

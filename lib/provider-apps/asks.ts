@@ -84,7 +84,8 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
       name: names.get(row.appKey) ?? row.appKey,
       people: row._count._all,
       waiting: waits.get(row.appKey) ?? 0,
-      setupKind: (schemes.get(row.appKey) ?? []).includes('OAUTH2') ? ('oauth' as const) : ('other' as const),
+      // No setup is offered for an App that needs no sign-in
+      setupKind: resolved[index]?.baseConnect !== 'none' && (schemes.get(row.appKey) ?? []).includes('OAUTH2') ? ('oauth' as const) : ('other' as const),
       done: resolved[index]?.authConfigId != null,
     }))
     .sort((a, b) => b.people - a.people || a.name.localeCompare(b.name))
