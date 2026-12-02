@@ -1,0 +1,848 @@
+/**
+ * Every App the provider lists (lib/provider-apps), against a real database and a FAKE adapter: the cached list and its guard against a
+ * short answer, the directory (search, groups, paging), asks, connecting with a key (nothing kept), a super admin's sign-in setup (no
+ * secret anywhere), pricing and the spending stop for own-key Apps. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated
+ * throwaway database. The real provider is never called.
+ */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+import sample from '../fixtures/provider-apps-sample.json';
+import details from '../fixtures/provider-app-details.json';
+
+const mockUser: { current: { id: string; email?: string | null; isGuest?: boolean } | null } = { current: null };
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
+jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
+
+import { prisma } from '@/lib/db';
+import { AdapterError, setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
+import { readAppDetail } from '@/lib/app-adapter/composio';
+import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
+import { refreshProviderApps, SHRINK_BELIEVED_AFTER_MS, SHRINK_BELIEVED_READS } from '@/lib/provider-apps/refresh';
+import { forgetProviderRows, resolveOnApp } from '@/lib/provider-apps/resolve';
+import { forgetNames } from '@/lib/provider-apps/directory';
+import { forgetDetails } from '@/lib/provider-apps/detail';
+import { readyMadeToOffer } from '@/lib/provider-apps/offers';
+import { logoOf, forgetLogos, LOGO_MAX_BYTES } from '@/lib/provider-apps/logo';
+import { recordAppAsk } from '@/lib/app-demand';
+import { GET as directory } from '@/app/api/me/apps/directory/route';
+import { GET as groups } from '@/app/api/me/apps/directory/groups/route';
+import { GET as detailRoute } from '@/app/api/me/apps/directory/[key]/route';
+import { POST as askRoute } from '@/app/api/me/apps/directory/[key]/ask/route';
+import { GET as myAsksRoute } from '@/app/api/me/apps/asks/route';
+import { GET as listReadyMade, POST as connectReadyMadeApp } from '@/app/api/me/apps/ready-made/route';
+import { GET as adminAsks } from '@/app/api/admin/app-asks/route';
+import { GET as setupInfoRoute, POST as setupRoute } from '@/app/api/admin/provider-apps/[key]/setup/route';
+import { POST as refreshRoute, GET as refreshState } from '@/app/api/admin/provider-apps/refresh/route';
+import { PUT as adminPut } from '@/app/api/admin/ready-made-apps/route';
+import { POST as runApp } from '@/app/api/ready-made/use/route';
+import { grantToBrick } from '@/lib/app-connections';
+import { saveMeterSettings } from '@/lib/meter';
+import { createBrick } from '@/lib/brick-create';
+import { refreshAppActions } from '@/lib/app-actions/catalog';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const tag = randomUUID().slice(0, 8);
+const SERVICE_TOKEN = `service-${tag}`;
+const SECRET = `sk-live-${tag}-do-not-keep`;
+const CLIENT_SECRET = `client-secret-${tag}-do-not-keep`;
+const request = (path: string, init: { method?: string; body?: unknown } = {}) =>
+  new NextRequest(`http://localhost${path}`, {
+    method: init.method ?? 'GET',
+    headers: { 'content-type': 'application/json' },
+    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+  });
+const params = <T extends Record<string, string>>(value: T) => ({ params: Promise.resolve(value) });
+const serviceRequest = (path: string, body: unknown) =>
+  new NextRequest(`http://localhost${path}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${SERVICE_TOKEN}` }, body: JSON.stringify(body) });
+
+let sara = '';
+let omar = '';
+let boss = '';
+let saraBrick = '';
+const envBefore = { service: process.env.BOT_SERVICE_TOKEN, key: process.env.ENCRYPTION_KEY };
+const keyOf = (item: unknown) => (item as { slug: string }).slug;
+// What the provider sends, and what Orbit keeps of it (the provider's own App about itself is not one for people)
+const everything = sample as unknown[];
+const items = everything.filter((item) => keyOf(item) !== 'composio');
+
+const fake = (list: unknown[] = everything) => {
+  const adapter = {
+    providerApps: jest.fn(async (): Promise<unknown[]> => list),
+    providerAppDetail: jest.fn(async (toolkit: string) => (toolkit === 'serpapi' || toolkit === 'buffer' || toolkit === 'twitter' ? readAppDetail((details as unknown as Record<string, Record<string, unknown>>)[toolkit]) : null)),
+    connectWithKey: jest.fn(async (_input: { person: string; toolkit: string; scheme: string; fields: Record<string, string> }) => ({ providerAccountId: `ca_${tag}`, active: true })),
+    makeOAuthConfig: jest.fn(async (_input: { toolkit: string; clientId: string; clientSecret: string; extra?: Record<string, string> }) => ({ authConfigId: `ac_${tag}` })),
+    authConfigIsOn: jest.fn(async (): Promise<boolean> => true),
+    dropAuthConfig: jest.fn(async () => undefined),
+    startConnect: jest.fn(async () => ({ redirectUrl: 'https://connect.example/sign-in', providerAccountId: `ca_${tag}`, expiresAt: null })),
+    connectionStatus: jest.fn(async (): Promise<'active' | 'pending' | 'failed'> => 'active'),
+    appLink: jest.fn(async () => ({ url: `https://mcp.example/${tag}/mcp` })),
+    callLink: jest.fn(async () => ({ status: 200, contentType: 'application/json', sessionId: null, body: '{}' })),
+    use: jest.fn(async () => ({ ok: true, data: { fine: true }, error: null, providerCallId: 'log_1' })),
+    actions: jest.fn(async (): Promise<{ slug: string; description: string | null; tags: string[]; version: string | null }[]> => []),
+  } satisfies ReadyMadeAdapter;
+  return adapter;
+};
+
+const forget = () => {
+  forgetOverrides();
+  forgetProviderRows();
+  forgetNames();
+  forgetDetails();
+  forgetLogos();
+};
+
+run('every App the provider lists, in a real database', () => {
+  beforeAll(async () => {
+    process.env.BOT_SERVICE_TOKEN = SERVICE_TOKEN;
+    process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
+    const person = (name: string, email?: string) => prisma.user.create({ data: { uuid: `${name}-${tag}`, email: email ?? `${name}-${tag}@example.test`, name } });
+    sara = (await person('sara')).id;
+    omar = (await person('omar')).id;
+    boss = (await person('boss', 'boss@example.test')).id;
+    saraBrick = (await createBrick({ ownerId: sara, name: 'Brick' })).id;
+  });
+  beforeEach(async () => {
+    forget();
+    await prisma.providerApp.deleteMany({});
+    await prisma.providerAppSync.deleteMany({});
+    await saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: 1_000_000_000 }, boss);
+  });
+  afterEach(async () => {
+    setAdapterForTests(undefined);
+    mockUser.current = null;
+    await prisma.meterEvent.deleteMany({ where: { personId: { in: [sara, omar] } } });
+    await prisma.appConnection.deleteMany({ where: { ownerId: { in: [sara, omar] } } });
+    await prisma.appSetupAsk.deleteMany({ where: { personId: { in: [sara, omar] } } });
+    await prisma.appSetupAudit.deleteMany({ where: { userId: boss } });
+    await prisma.appAsk.deleteMany({ where: { name: { startsWith: `zz${tag}` } } });
+    await prisma.appSetting.deleteMany({ where: { key: { in: ['ready-made-apps', 'composio-billing', 'composio-invoices'] } } });
+    await prisma.appAction.deleteMany({ where: { toolkit: { in: ['stripe', 'twitter', 'serpapi'] } } });
+    await prisma.appActionCatalog.deleteMany({ where: { toolkit: { in: ['stripe', 'twitter', 'serpapi'] } } });
+  });
+  afterAll(async () => {
+    if (envBefore.service === undefined) delete process.env.BOT_SERVICE_TOKEN; else process.env.BOT_SERVICE_TOKEN = envBefore.service;
+    if (envBefore.key === undefined) delete process.env.ENCRYPTION_KEY; else process.env.ENCRYPTION_KEY = envBefore.key;
+    await prisma.providerApp.deleteMany({});
+    await prisma.providerAppSync.deleteMany({});
+    await prisma.user.deleteMany({ where: { id: { in: [sara, omar, boss] } } });
+    await prisma.$disconnect();
+  });
+
+  const asSara = () => (mockUser.current = { id: sara, email: `sara-${tag}@example.test` });
+  const asBoss = () => (mockUser.current = { id: boss, email: 'boss@example.test' });
+  const load = async (adapter = fake()) => {
+    setAdapterForTests(adapter);
+    const outcome = await refreshProviderApps(true);
+    forget();
+    return { adapter, outcome };
+  };
+  const dir = async (query = '') => (await directory(request(`/api/me/apps/directory${query}`))).json();
+
+  describe('the cached list', () => {
+    it('keeps every App with how it connects, its groups and a cleaned name, and shows one for one name', async () => {
+      const { outcome } = await load();
+      expect(outcome).toMatchObject({ status: 'refreshed', count: items.length });
+      const rows = await prisma.providerApp.findMany();
+      expect(rows).toHaveLength(items.length);
+      const by = (key: string) => rows.find((row) => row.key === key)!;
+      expect(by('gmail')).toMatchObject({ name: 'Gmail', connect: 'signIn', groups: ['email-chat'], logoUrl: 'https://logos.composio.dev/api/gmail', missingSince: null, duplicateOf: null });
+      expect(by('buffer')).toMatchObject({ connect: 'setup', groups: expect.arrayContaining(['social']) });
+      expect(by('serpapi').connect).toBe('key');
+      expect(by('hackernews').connect).toBe('none');
+      // The provider's own App about itself is not one for people, and is not kept
+      expect(rows.some((row) => row.key === 'composio')).toBe(false);
+      expect(outcome).toMatchObject({ count: items.length });
+      expect(by('_1password')).toMatchObject({ key: '_1password', connect: 'key' });
+      expect(by('metricool_mcp').name).toBe('Metricool');
+      expect(by('github_mcp').duplicateOf).toBe('github');
+      expect(by('notion_mcp').duplicateOf).toBe('notion');
+      expect(by('github_mcp').key).toBe('github_mcp');
+      expect(by('gmail').actionsCount).toBeGreaterThan(0);
+    });
+
+    it('reads every page, and a page that fails leaves the list exactly as it was', async () => {
+      await load();
+      const before = await prisma.providerApp.findMany({ orderBy: { key: 'asc' } });
+      const broken = fake();
+      broken.providerApps.mockRejectedValue(new AdapterError('provider', 'Provider answered 500', 500));
+      setAdapterForTests(broken);
+      expect((await refreshProviderApps(true)).status).toBe('failed');
+      expect(await prisma.providerApp.findMany({ orderBy: { key: 'asc' } })).toEqual(before);
+      // And the next ordinary read waits (it does not ask the provider at every request)
+      expect((await refreshProviderApps(false)).status).toBe('busy');
+    });
+
+    it('holds back a list much shorter than the one kept: nothing is deleted or marked, and it is logged', async () => {
+      await load();
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const { outcome } = await load(fake(items.slice(0, 10)));
+      expect(outcome).toMatchObject({ status: 'held_back', count: 10, kept: items.length });
+      expect(await prisma.providerApp.count()).toBe(items.length);
+      expect(await prisma.providerApp.count({ where: { missingSince: { not: null } } })).toBe(0);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('kept as it was'));
+      log.mockRestore();
+      // An empty answer is held back too
+      await prisma.providerAppSync.update({ where: { id: 'main' }, data: { retryAfter: null } });
+      expect((await load(fake([]))).outcome.status).toBe('held_back');
+      expect(await prisma.providerApp.count({ where: { missingSince: { not: null } } })).toBe(0);
+    });
+
+    it('believes a shorter list only after it was the answer on enough reads in a row over enough time, and still deletes nothing', async () => {
+      await load();
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const short = items.slice(0, 10);
+      await load(fake(short));
+      await prisma.providerAppSync.update({ where: { id: 'main' }, data: { shrunkSince: new Date(Date.now() - SHRINK_BELIEVED_AFTER_MS - 1000), shrunkReads: SHRINK_BELIEVED_READS - 1, retryAfter: null } });
+      const { outcome } = await load(fake(short));
+      expect(outcome.status).toBe('refreshed');
+      log.mockRestore();
+      expect(await prisma.providerApp.count()).toBe(items.length);
+      expect(await prisma.providerApp.count({ where: { missingSince: { not: null } } })).toBe(items.length - 10);
+    });
+
+    it('marks an App that is missing from a read as missing, keeps it listed and usable, and clears the mark when it is back', async () => {
+      await load();
+      const kept = items.filter((item) => keyOf(item) !== 'telegram');
+      const { outcome } = await load(fake(kept));
+      expect(outcome).toMatchObject({ status: 'refreshed', missing: 1 });
+      const gone = await prisma.providerApp.findUniqueOrThrow({ where: { key: 'telegram' } });
+      expect(gone.missingSince).not.toBeNull();
+      asSara();
+      expect((await dir('?q=telegram')).apps.map((app: { key: string }) => app.key)).toContain('telegram');
+      await load();
+      expect((await prisma.providerApp.findUniqueOrThrow({ where: { key: 'telegram' } })).missingSince).toBeNull();
+    });
+
+    it('lets one reader at a time in, and a reader whose claim ran out writes nothing', async () => {
+      setAdapterForTests(fake());
+      await prisma.providerAppSync.create({ data: { id: 'main', claimedUntil: new Date(Date.now() + 60_000) } });
+      expect((await refreshProviderApps(true)).status).toBe('busy');
+      expect(await prisma.providerApp.count()).toBe(0);
+    });
+
+    it('is off without the adapter, and a super admin can refresh now', async () => {
+      setAdapterForTests(null);
+      expect((await refreshProviderApps(true)).status).toBe('off');
+      setAdapterForTests(fake());
+      mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
+      expect((await refreshRoute(request('/api/admin/provider-apps/refresh', { method: 'POST' }))).status).toBe(403);
+      asBoss();
+      const done = await (await refreshRoute(request('/api/admin/provider-apps/refresh', { method: 'POST' }))).json();
+      expect(done).toMatchObject({ outcome: { status: 'refreshed' }, count: items.length, total: items.length });
+      expect(await (await refreshState(request('/api/admin/provider-apps/refresh'))).json()).toMatchObject({ total: items.length, heldBackCount: null });
+    });
+
+    it('reads the list first when an App is asked for before it was ever read, so a connected App does not stop until someone opens the directory', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      expect(await prisma.providerApp.count()).toBe(0);
+      expect(await resolveOnApp('gmail')).toMatchObject({ key: 'gmail', connect: 'signIn' });
+      expect(adapter.providerApps).toHaveBeenCalledTimes(1);
+      // Read once: an App that is not on the list is just not there, and the provider is not asked again for it
+      forget();
+      expect(await resolveOnApp('not_an_app_zz')).toBeNull();
+      expect(adapter.providerApps).toHaveBeenCalledTimes(1);
+      // A provider that cannot be read leaves it not there, without an error
+      await prisma.providerApp.deleteMany({});
+      await prisma.providerAppSync.deleteMany({});
+      forget();
+      const down = fake();
+      down.providerApps.mockRejectedValue(new AdapterError('provider', 'Provider answered 500', 500));
+      setAdapterForTests(down);
+      expect(await resolveOnApp('gmail')).toBeNull();
+    });
+
+    it('reads the provider once when two asks come at the same moment in one process', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const [one, two] = await Promise.all([refreshProviderApps(true), refreshProviderApps(true)]);
+      expect([one.status, two.status]).toEqual(['refreshed', 'refreshed']);
+      expect(adapter.providerApps).toHaveBeenCalledTimes(1);
+      expect(await prisma.providerApp.count()).toBe(items.length);
+    });
+  });
+
+  describe('the directory', () => {
+    beforeEach(async () => {
+      await load();
+      asSara();
+    });
+
+    it('lists every App a page at a time, the most connected first, with the provider’s order after', async () => {
+      const first = await dir('?limit=5');
+      expect(first.total).toBe(items.length - (await prisma.providerApp.count({ where: { duplicateOf: { not: null } } })));
+      expect(first.apps).toHaveLength(5);
+      expect(first.nextCursor).toBe('5');
+      expect(first.apps[0]).toEqual({ key: 'gmail', name: 'Gmail', blurb: expect.any(String), groups: ['email-chat'], connect: 'signIn', logo: '/api/me/apps/logo/gmail', actions: expect.any(Number), connectionId: null, asked: false });
+      const second = await dir(`?limit=5&cursor=${first.nextCursor}`);
+      expect(second.apps.map((app: { key: string }) => app.key)).not.toEqual(expect.arrayContaining(first.apps.map((app: { key: string }) => app.key)));
+      const seen = new Set<string>();
+      let cursor: string | null = '0';
+      while (cursor !== null) {
+        const page: { apps: { key: string }[]; nextCursor: string | null } = await dir(`?limit=7&cursor=${cursor}`);
+        for (const app of page.apps) {
+          expect(seen.has(app.key)).toBe(false);
+          seen.add(app.key);
+        }
+        cursor = page.nextCursor;
+      }
+      expect(seen.size).toBe(first.total);
+      // Popularity: an App more people connected comes first
+      await prisma.appConnection.create({ data: { ownerId: omar, connectedById: omar, name: 'Telegram', serverUrl: 'https://x.example/mcp', authType: 'none', source: 'ready_made', providerToolkit: 'telegram' } });
+      expect((await dir('?limit=1')).apps[0].key).toBe('telegram');
+    });
+
+    it('searches the name first (starts with, then holds), then the description, and is not fooled by wildcards', async () => {
+      const slack = await dir('?q=sla');
+      expect(slack.apps[0].key).toBe('slack');
+      const calendar = await dir('?q=calendar');
+      expect(calendar.apps[0].key).toBe('googlecalendar');
+      expect((await dir('?q=%25')).total).toBe(0);
+      expect((await dir('?q=_')).total).toBe(0);
+      expect((await dir(`?q=${encodeURIComponent("x'; drop table provider_apps; --")}`)).total).toBe(0);
+      expect(await prisma.providerApp.count()).toBe(items.length);
+      expect((await dir('?q=google%20calendar')).apps[0].key).toBe('googlecalendar');
+      expect((await dir('?q=calendar%20google')).apps[0].key).toBe('googlecalendar');
+    });
+
+    it('forgives a typo, only when nothing else is found', async () => {
+      expect((await dir('?q=gogle%20calender')).apps[0].key).toBe('googlecalendar');
+      expect((await dir('?q=notoin')).apps[0].key).toBe('notion');
+      expect((await dir('?q=qwertyzz')).total).toBe(0);
+    });
+
+    it('filters by group and refuses a group or a limit that is not one', async () => {
+      const social = await dir('?group=social');
+      expect(social.apps.length).toBeGreaterThan(0);
+      for (const app of social.apps) expect(app.groups).toContain('social');
+      expect((await directory(request('/api/me/apps/directory?group=nonsense'))).status).toBe(400);
+      expect((await directory(request('/api/me/apps/directory?limit=101'))).status).toBe(400);
+      expect((await directory(request('/api/me/apps/directory?limit=0'))).status).toBe(400);
+      expect((await directory(request(`/api/me/apps/directory?q=${'a'.repeat(101)}`))).status).toBe(400);
+    });
+
+    it('leaves out an App a super admin turned off, shows a new name, and finds it by it', async () => {
+      await saveReadyMadeApps({ apps: { slack: { enabled: false }, linear: { name: 'Plan Board' } } }, boss);
+      const all = await dir('?limit=100');
+      expect(all.apps.map((app: { key: string }) => app.key)).not.toContain('slack');
+      expect((await dir('?q=slack')).total).toBe(0);
+      expect((await dir('?q=plan%20board')).apps[0]).toMatchObject({ key: 'linear', name: 'Plan Board' });
+      // Switched back on, it is there again
+      await saveReadyMadeApps({ apps: { slack: null } }, boss);
+      expect((await dir('?q=slack')).apps[0].key).toBe('slack');
+    });
+
+    it('makes an App one tap once a super admin gave it a sign-in setup, and counts groups and the most connected', async () => {
+      expect((await dir('?q=buffer')).apps[0].connect).toBe('setup');
+      await saveReadyMadeApps({ apps: { buffer: { authConfigId: 'ac_buffer' } } }, boss);
+      expect((await dir('?q=buffer')).apps[0].connect).toBe('signIn');
+      const summary = await (await groups(request('/api/me/apps/directory/groups'))).json();
+      expect(summary.total).toBe(items.length - (await prisma.providerApp.count({ where: { duplicateOf: { not: null } } })));
+      expect(summary.groups.map((group: { key: string }) => group.key)).toEqual(expect.arrayContaining(['email-chat', 'social', 'money']));
+      expect(summary.groups.every((group: { count: number }) => group.count > 0)).toBe(true);
+      expect(summary.popular.length).toBeLessThanOrEqual(12);
+      expect(summary.popular[0].key).toBe('gmail');
+      await prisma.appConnection.create({ data: { ownerId: omar, connectedById: omar, name: 'Telegram', serverUrl: 'https://x.example/mcp', authType: 'none', source: 'ready_made', providerToolkit: 'telegram' } });
+      expect((await (await groups(request('/api/me/apps/directory/groups'))).json()).popular[0]).toMatchObject({ key: 'telegram' });
+    });
+
+    it('shows the person’s own connection and whether they asked, and nobody else’s', async () => {
+      const mine = await prisma.appConnection.create({ data: { ownerId: sara, connectedById: sara, name: 'Slack', serverUrl: 'https://x.example/mcp', authType: 'none', source: 'ready_made', providerToolkit: 'slack' } });
+      await askRoute(request('/api/me/apps/directory/buffer/ask', { method: 'POST' }), params({ key: 'buffer' }));
+      expect((await dir('?q=slack')).apps[0]).toMatchObject({ key: 'slack', connectionId: mine.id });
+      expect((await dir('?q=buffer')).apps[0]).toMatchObject({ key: 'buffer', asked: true, connectionId: null });
+      mockUser.current = { id: omar, email: `omar-${tag}@example.test` };
+      expect((await dir('?q=slack')).apps[0].connectionId).toBeNull();
+      expect((await dir('?q=buffer')).apps[0].asked).toBe(false);
+    });
+
+    it('is not there while the adapter is off, and needs a signed-in person', async () => {
+      setAdapterForTests(null);
+      expect((await directory(request('/api/me/apps/directory'))).status).toBe(404);
+      setAdapterForTests(fake());
+      mockUser.current = null;
+      expect((await directory(request('/api/me/apps/directory'))).status).toBe(401);
+    });
+
+    it('gives an App’s page: what it can do (null until read), five sample actions, and key fields for a key App', async () => {
+      const adapter = fake();
+      adapter.actions.mockResolvedValue([
+        { slug: 'SERPAPI_GET_RESULTS', description: null, tags: ['readOnlyHint'], version: null },
+        { slug: 'SERPAPI_CREATE_THING', description: null, tags: ['createHint'], version: null },
+        { slug: 'SERPAPI_DELETE_THING', description: null, tags: [], version: null },
+      ]);
+      // No list of actions to read yet (the adapter has none to give): the page says so with null, never with zeros
+      setAdapterForTests({ ...adapter, actions: undefined });
+      const before = await (await detailRoute(request('/api/me/apps/directory/serpapi'), params({ key: 'serpapi' }))).json();
+      expect(before).toMatchObject({ key: 'serpapi', connect: 'key', actionsByHeading: null, sampleActions: [], guideUrl: 'https://serpapi.com/search-api' });
+      expect(before.keyFields).toEqual([expect.objectContaining({ name: 'generic_api_key', label: 'API Key', secret: true, required: true })]);
+      setAdapterForTests(adapter);
+      await refreshAppActions('serpapi');
+      const after = await (await detailRoute(request('/api/me/apps/directory/serpapi'), params({ key: 'serpapi' }))).json();
+      expect(after.actionsByHeading).toEqual({ looksUp: 1, makesNew: 0, changesThings: 1, deletesOrSends: 1 });
+      expect(after.sampleActions).toEqual([{ name: 'Get results', heading: 'looksUp' }, { name: 'Create thing', heading: 'changesThings' }, { name: 'Delete thing', heading: 'deletesOrSends' }]);
+      await prisma.appAction.deleteMany({ where: { toolkit: 'serpapi' } });
+      await prisma.appActionCatalog.deleteMany({ where: { toolkit: 'serpapi' } });
+      // Not listed, and turned off, answer as an App that does not exist
+      expect((await detailRoute(request('/api/me/apps/directory/nothing'), params({ key: 'nothing' }))).status).toBe(404);
+      await saveReadyMadeApps({ apps: { serpapi: { enabled: false } } }, boss);
+      expect((await detailRoute(request('/api/me/apps/directory/serpapi'), params({ key: 'serpapi' }))).status).toBe(404);
+    });
+  });
+
+  describe('asking for an App that needs a setup', () => {
+    beforeEach(async () => {
+      await load();
+      asSara();
+    });
+    const ask = (key: string) => askRoute(request(`/api/me/apps/directory/${key}/ask`, { method: 'POST' }), params({ key }));
+
+    it('counts one ask for a person and an App however often they ask, and apart from the names asked for that are not on the list', async () => {
+      expect(await (await ask('buffer')).json()).toEqual({ asked: true });
+      expect(await (await ask('buffer')).json()).toEqual({ asked: true });
+      expect(await prisma.appSetupAsk.count({ where: { personId: sara, appKey: 'buffer' } })).toBe(1);
+      mockUser.current = { id: omar, email: `omar-${tag}@example.test` };
+      await ask('buffer');
+      expect(await prisma.appSetupAsk.count({ where: { appKey: 'buffer' } })).toBe(2);
+      // Not the table of names that are not there
+      expect(await prisma.appAsk.count({ where: { nameKey: { in: ['buffer'] } } })).toBe(0);
+      // And asking for the name of a listed App by free text does not count: it is there
+      expect(await recordAppAsk({ name: 'Buffer', personKey: `person:${sara}` })).toEqual({ counted: false, reason: 'exists' });
+      expect(await recordAppAsk({ name: 'Telegram', personKey: `person:${sara}` })).toEqual({ counted: false, reason: 'exists' });
+      // A name that is not an App still counts, in its own place
+      expect(await recordAppAsk({ name: `zz${tag} crm`, personKey: `person:${sara}` })).toEqual({ counted: true });
+    });
+
+    it('has nothing to ask for on an App that connects without a setup, or one that does not exist', async () => {
+      expect((await ask('gmail')).status).toBe(409);
+      expect((await ask('serpapi')).status).toBe(409);
+      expect((await ask('hackernews')).status).toBe(409);
+      expect((await ask('nothing')).status).toBe(404);
+      expect((await ask('Bad%20Key')).status).toBe(404);
+      expect(await prisma.appSetupAsk.count()).toBe(0);
+    });
+
+    it('tells a super admin who asked, most asked first, and the names that are not Apps', async () => {
+      await ask('buffer');
+      await ask('twitter');
+      mockUser.current = { id: omar, email: `omar-${tag}@example.test` };
+      await ask('buffer');
+      await recordAppAsk({ name: `zz${tag} crm`, personKey: `person:${omar}` });
+      asBoss();
+      const report = await (await adminAsks(request('/api/admin/app-asks'))).json();
+      expect(report.needsSetup).toEqual([
+        { key: 'buffer', name: 'Buffer', people: 2, waiting: 2, setupKind: 'oauth', done: false },
+        { key: 'twitter', name: 'Twitter', people: 1, waiting: 1, setupKind: 'oauth', done: false },
+      ]);
+      expect(report.unknown).toEqual([{ name: `zz${tag} crm`, people: 1 }]);
+      mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
+      expect((await adminAsks(request('/api/admin/app-asks'))).status).toBe(403);
+    });
+  });
+
+  describe('a super admin’s one-time sign-in setup', () => {
+    const save = (body: unknown, key = 'buffer') => setupRoute(request(`/api/admin/provider-apps/${key}/setup`, { method: 'POST', body }), params({ key }));
+    beforeEach(async () => {
+      await load();
+    });
+
+    it('shows the provider’s own callback address, never an Orbit address', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      asBoss();
+      const info = await (await setupInfoRoute(request('/api/admin/provider-apps/buffer/setup'), params({ key: 'buffer' }))).json();
+      expect(info).toMatchObject({ key: 'buffer', name: 'Buffer', canSetUp: true, done: false, callbackUrl: 'https://backend.composio.dev/api/v1/auth-apps/add' });
+      expect(info.callbackUrl).not.toMatch(/orbit|apps\/return/);
+      mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
+      expect((await setupInfoRoute(request('/api/admin/provider-apps/buffer/setup'), params({ key: 'buffer' }))).status).toBe(403);
+    });
+
+    it('saves only the id of the setup, writes who did it, marks the asks ready, and keeps the secret out of everything', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      asSara();
+      await askRoute(request('/api/me/apps/directory/buffer/ask', { method: 'POST' }), params({ key: 'buffer' }));
+      asBoss();
+      const response = await save({ clientId: 'client-1', clientSecret: CLIENT_SECRET });
+      expect(response.status).toBe(200);
+      const text = JSON.stringify(await response.json());
+      expect(JSON.parse(text)).toEqual({ ok: true, readyFor: 1 });
+      expect(adapter.makeOAuthConfig).toHaveBeenCalledWith({ toolkit: 'buffer', clientId: 'client-1', clientSecret: CLIENT_SECRET, extra: {} });
+      // Only the id is saved; the audit has who, when, which App, what, and no secret
+      const setting = await prisma.appSetting.findUniqueOrThrow({ where: { key: 'ready-made-apps' } });
+      expect(setting.value).toEqual({ apps: { buffer: { authConfigId: `ac_${tag}` } } });
+      const audits = await prisma.appSetupAudit.findMany({ where: { userId: boss } });
+      expect(audits).toEqual([expect.objectContaining({ appKey: 'buffer', userId: boss, action: 'setup_saved', createdAt: expect.any(Date) })]);
+      for (const stored of [JSON.stringify(setting), JSON.stringify(audits), JSON.stringify(await prisma.appSetupAsk.findMany())]) expect(stored).not.toContain(CLIENT_SECRET);
+      expect(text).not.toContain(CLIENT_SECRET);
+      // Everyone who asked can be told
+      asSara();
+      expect(await (await myAsksRoute(request('/api/me/apps/asks'))).json()).toEqual({ asks: [{ key: 'buffer', name: 'Buffer', readyAt: expect.any(String) }] });
+      // It now connects with one tap, and uses the own sign-in rate
+      expect((await dir('?q=buffer')).apps[0].connect).toBe('signIn');
+      asBoss();
+      expect((await adminAsks(request('/api/admin/app-asks'))).status).toBe(200);
+      expect((await (await adminAsks(request('/api/admin/app-asks'))).json()).needsSetup[0]).toMatchObject({ key: 'buffer', waiting: 0, done: true });
+    });
+
+    it('asks for what else the provider requires for an App (a bearer token), by name, and keeps that out of everything too', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      asBoss();
+      const info = await (await setupInfoRoute(request('/api/admin/provider-apps/twitter/setup'), params({ key: 'twitter' }))).json();
+      expect(info.extraFields).toEqual([expect.objectContaining({ name: 'generic_id', secret: true })]);
+      expect((await setupInfoRoute(request('/api/admin/provider-apps/buffer/setup'), params({ key: 'buffer' }))).status).toBe(200);
+      // Missing, or a name the App did not ask for: nothing is made
+      expect((await save({ clientId: 'c', clientSecret: CLIENT_SECRET }, 'twitter')).status).toBe(400);
+      expect((await save({ clientId: 'c', clientSecret: CLIENT_SECRET, extra: { generic_id: 'BEARER-1', other: 'x' } }, 'twitter')).status).toBe(400);
+      expect((await save({ clientId: 'c', clientSecret: CLIENT_SECRET, extra: { generic_id: 5 } }, 'twitter')).status).toBe(400);
+      expect(adapter.makeOAuthConfig).not.toHaveBeenCalled();
+      const done = await save({ clientId: 'c', clientSecret: CLIENT_SECRET, extra: { generic_id: 'BEARER-1' } }, 'twitter');
+      expect(done.status).toBe(200);
+      expect(adapter.makeOAuthConfig).toHaveBeenCalledWith({ toolkit: 'twitter', clientId: 'c', clientSecret: CLIENT_SECRET, extra: { generic_id: 'BEARER-1' } });
+      const kept = JSON.stringify([await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } }), await prisma.appSetupAudit.findMany()]);
+      expect(kept).not.toContain('BEARER-1');
+      expect(kept).not.toContain(CLIENT_SECRET);
+    });
+
+    it('saves nothing and says so in plain words when the provider turns the secret down, or the setup does not turn on', async () => {
+      const refused = fake();
+      refused.makeOAuthConfig.mockRejectedValue(new AdapterError('provider', 'Provider answered 400', 400));
+      setAdapterForTests(refused);
+      asBoss();
+      const first = await save({ clientId: 'client-1', clientSecret: CLIENT_SECRET });
+      expect(first.status).toBe(422);
+      expect(JSON.stringify(await first.json())).not.toContain(CLIENT_SECRET);
+      const off = fake();
+      off.authConfigIsOn.mockResolvedValue(false);
+      setAdapterForTests(off);
+      expect((await save({ clientId: 'client-1', clientSecret: CLIENT_SECRET })).status).toBe(422);
+      expect(off.dropAuthConfig).toHaveBeenCalledWith(`ac_${tag}`);
+      expect(await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } })).toBeNull();
+      expect((await prisma.appSetupAudit.findMany({ where: { userId: boss } })).map((row) => row.action)).toEqual(['setup_failed', 'setup_failed']);
+    });
+
+    it('refuses what is not a setup: empty fields, an App it cannot be done for, an unknown App, anyone but a super admin', async () => {
+      setAdapterForTests(fake());
+      asBoss();
+      expect((await save({ clientId: '', clientSecret: 'x' })).status).toBe(400);
+      expect((await save({ clientId: 'x' })).status).toBe(400);
+      expect((await save({ clientId: 'x'.repeat(1001), clientSecret: 'y' })).status).toBe(400);
+      expect((await save({ clientId: 'x', clientSecret: 'y' }, 'serpapi')).status).toBe(409);
+      // The provider could not say how it signs in
+      expect((await save({ clientId: 'x', clientSecret: 'y' }, 'telegram')).status).toBe(503);
+      expect((await save({ clientId: 'x', clientSecret: 'y' }, 'nothing')).status).toBe(404);
+      mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
+      expect((await save({ clientId: 'x', clientSecret: 'y' })).status).toBe(403);
+      expect(await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } })).toBeNull();
+    });
+
+    it('writes who changed a setup by hand through the older route too', async () => {
+      setAdapterForTests(fake());
+      asBoss();
+      await adminPut(request('/api/admin/ready-made-apps', { method: 'PUT', body: { apps: { buffer: { authConfigId: 'ac_by_hand' } } } }));
+      await adminPut(request('/api/admin/ready-made-apps', { method: 'PUT', body: { apps: { slack: { enabled: false } } } }));
+      expect((await prisma.appSetupAudit.findMany({ where: { userId: boss } })).map((row) => `${row.appKey}:${row.action}`)).toEqual(['buffer:setup_changed']);
+    });
+  });
+
+  describe('connecting with the person’s own key', () => {
+    beforeEach(async () => {
+      await load();
+      asSara();
+    });
+    const connect = (body: unknown) => connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body }));
+
+    it('sends the typed fields straight to the provider and keeps them nowhere', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const response = await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } });
+      expect(response.status).toBe(201);
+      const body = await response.json();
+      expect(JSON.stringify(body)).not.toContain(SECRET);
+      expect(adapter.connectWithKey).toHaveBeenCalledWith({ person: sara, toolkit: 'serpapi', scheme: 'API_KEY', fields: { generic_api_key: SECRET } });
+      // Nothing about it in any row of ours
+      const tables = JSON.stringify([
+        await prisma.appConnection.findMany({ where: { ownerId: sara } }),
+        await prisma.meterEvent.findMany({ where: { personId: sara } }),
+        await prisma.appSetupAsk.findMany(),
+        await prisma.appSetupAudit.findMany(),
+        await prisma.appSetting.findMany(),
+      ]);
+      expect(tables).not.toContain(SECRET);
+      const row = await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara, providerToolkit: 'serpapi' } });
+      expect(row).toMatchObject({ source: 'ready_made', authType: 'none', authConfig: null, providerAccountId: `ca_${tag}`, name: 'SerpApi' === row.name ? row.name : row.name });
+      expect(row.providerConfirmedAt).not.toBeNull();
+      // The person's own copy of the App is theirs alone
+      expect(row.ownerId).toBe(sara);
+    });
+
+    it('never writes the fields to a log, even when the provider fails', async () => {
+      const spies = (['log', 'error', 'warn', 'info'] as const).map((level) => jest.spyOn(console, level).mockImplementation(() => undefined));
+      const adapter = fake();
+      adapter.connectWithKey.mockRejectedValueOnce(new AdapterError('provider', 'Provider answered 500', 500));
+      setAdapterForTests(adapter);
+      expect((await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } })).status).toBe(503);
+      adapter.connectWithKey.mockRejectedValueOnce(new AdapterError('provider', 'Provider answered 422', 422));
+      const refused = await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } });
+      expect(refused.status).toBe(422);
+      expect(await refused.json()).toMatchObject({ error: 'key_refused' });
+      const logged = JSON.stringify(spies.flatMap((spy) => spy.mock.calls));
+      spies.forEach((spy) => spy.mockRestore());
+      expect(logged).not.toContain(SECRET);
+      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
+    });
+
+    it('asks for what the App asks for: missing, empty, extra or oversize fields are named, never echoed', async () => {
+      setAdapterForTests(fake());
+      for (const fields of [undefined, {}, { generic_api_key: '   ' }, { generic_api_key: 5 }, { generic_api_key: SECRET, other: SECRET }, { generic_api_key: 'x'.repeat(4001) }, [SECRET]]) {
+        const response = await connect({ key: 'serpapi', fields });
+        expect(response.status).toBe(400);
+        const text = JSON.stringify(await response.json());
+        // A name the App does not ask for is refused and never echoed
+        if (!(fields && !Array.isArray(fields) && 'other' in fields)) expect(text).toContain('generic_api_key');
+        expect(text).not.toContain(SECRET);
+        expect(text).not.toContain('other');
+      }
+      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
+    });
+
+    it('answers a connected key App as it is, without sending anything again, and makes a lost one again with the new fields', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const first = await (await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } })).json();
+      const again = await connect({ key: 'serpapi', fields: { generic_api_key: 'another-key' } });
+      expect(again.status).toBe(200);
+      expect((await again.json()).id).toBe(first.id);
+      expect(adapter.connectWithKey).toHaveBeenCalledTimes(1);
+      // No fields at all is fine for one that already works
+      expect((await connect({ key: 'serpapi' })).status).toBe(200);
+      await prisma.appConnection.update({ where: { id: first.id }, data: { signInLostAt: new Date() } });
+      adapter.connectWithKey.mockResolvedValueOnce({ providerAccountId: `ca_new_${tag}`, active: true });
+      const fixed = await connect({ key: 'serpapi', fields: { generic_api_key: 'new-key' } });
+      expect(fixed.status).toBe(200);
+      expect((await fixed.json()).id).toBe(first.id);
+      expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: first.id } })).toMatchObject({ providerAccountId: `ca_new_${tag}`, signInLostAt: null });
+      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(1);
+    });
+
+    it('opens one account when two taps come at once', async () => {
+      const adapter = fake();
+      adapter.connectWithKey.mockImplementation(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return { providerAccountId: `ca_${tag}`, active: true };
+      });
+      setAdapterForTests(adapter);
+      const [one, two] = await Promise.all([connect({ key: 'serpapi', fields: { generic_api_key: SECRET } }), connect({ key: 'serpapi', fields: { generic_api_key: SECRET } })]);
+      expect([one.status, two.status].sort()).toEqual([200, 201]);
+      expect(adapter.connectWithKey).toHaveBeenCalledTimes(1);
+    });
+
+    it('answers by how the App connects: setup says so, one tap works as before, a missing App is not found', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const setup = await connect({ key: 'buffer' });
+      expect(setup.status).toBe(409);
+      expect(await setup.json()).toMatchObject({ error: 'needs_setup' });
+      expect((await connect({ key: 'gmail' })).status).toBe(201);
+      expect(adapter.startConnect).toHaveBeenCalledTimes(1);
+      // Fields sent to a one tap App are not used
+      expect((await connect({ key: 'slack', fields: { generic_api_key: SECRET } })).status).toBe(201);
+      expect(JSON.stringify(adapter.startConnect.mock.calls)).not.toContain(SECRET);
+      expect((await connect({ key: 'nothing' })).status).toBe(404);
+      expect((await connect({})).status).toBe(400);
+      await saveReadyMadeApps({ apps: { serpapi: { enabled: false } } }, boss);
+      expect((await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } })).status).toBe(404);
+    });
+
+    it('says the provider could not be asked when it cannot say what the App needs', async () => {
+      const adapter = fake();
+      adapter.providerAppDetail.mockResolvedValue(null as never);
+      setAdapterForTests(adapter);
+      expect((await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } })).status).toBe(503);
+    });
+  });
+
+  describe('the short list for older game clients', () => {
+    it('is the Apps that connect with one tap or with nothing, plus the person’s own connections, minus the ones turned off', async () => {
+      await load();
+      asSara();
+      await prisma.appConnection.create({ data: { ownerId: sara, connectedById: sara, name: 'SerpApi', serverUrl: 'https://x.example/mcp', authType: 'none', source: 'ready_made', providerToolkit: 'serpapi' } });
+      await saveReadyMadeApps({ apps: { slack: { enabled: false }, buffer: { authConfigId: 'ac_1' } } }, boss);
+      const list: { key: string; name: string; connectionId: string | null }[] = (await (await listReadyMade(request('/api/me/apps/ready-made'))).json()).apps;
+      const keys = list.map((app) => app.key);
+      expect(keys).toEqual(expect.arrayContaining(['gmail', 'hackernews', 'buffer', 'serpapi']));
+      expect(keys).not.toContain('slack');
+      expect(keys).not.toContain('twitter');
+      expect(keys).not.toContain('telegram');
+      expect(keys).not.toContain('github_mcp');
+      expect(list.find((app) => app.key === 'serpapi')?.connectionId).not.toBeNull();
+      expect(Object.keys(list[0]).sort()).toEqual(['connectionId', 'key', 'name']);
+      expect([...list].map((app) => app.name)).toEqual([...list].map((app) => app.name).sort((a, b) => a.localeCompare(b)));
+    });
+  });
+
+  describe('what a use costs, and the spending stop', () => {
+    async function connected(key: string, fields?: Record<string, string>) {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      asSara();
+      const made = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key, fields } }))).json();
+      const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
+      return { adapter, serverId: grant.id };
+    }
+    const callApp = (serverId: string, tool: string) => runApp(serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId, requesterKey: `sara-${tag}`, tool, arguments: {}, callId: `call-${randomUUID()}` }));
+    const withLimits = async (limits: { appUseCeilingMicros: number | null; appUseMemberCeilingMicros: number | null }, body: () => Promise<void>) => {
+      const before = await prisma.appSetting.findUnique({ where: { key: 'meter' } });
+      try {
+        await saveMeterSettings(limits, boss);
+        await body();
+      } finally {
+        if (before) await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: before.value as never } });
+        else await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
+      }
+    };
+
+    beforeEach(async () => {
+      await load();
+    });
+
+    it('prices an App on the person’s own key at the own rate and a managed App at the managed rate', async () => {
+      const own = await connected('serpapi', { generic_api_key: SECRET });
+      expect((await callApp(own.serverId, 'SERPAPI_GET_RESULTS')).status).toBe(200);
+      const managed = await connected('slack');
+      expect((await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).status).toBe(200);
+      const events = await prisma.meterEvent.findMany({ where: { personId: sara, kind: 'app_use' }, orderBy: { recordedAt: 'asc' } });
+      expect(events).toHaveLength(2);
+      expect(events[0].detail).toMatchObject({ toolkit: 'serpapi', tier: 'own', ownAuth: true, capExempt: true });
+      expect(events[0]).toMatchObject({ costMicros: BigInt(400), payerKind: 'universe' });
+      expect(events[1].detail).toMatchObject({ toolkit: 'slack', tier: 'managed_listed', ownAuth: false });
+      expect((events[1].detail as Record<string, unknown>).capExempt).toBeUndefined();
+      expect(events[1]).toMatchObject({ costMicros: BigInt(2_100) });
+      expect(JSON.stringify(events, (_key, value) => (typeof value === 'bigint' ? value.toString() : value))).not.toContain(SECRET);
+    });
+
+    it('prices an App on a super admin’s own sign-in setup at the own rate', async () => {
+      await saveReadyMadeApps({ apps: { slack: { authConfigId: 'ac_own' } } }, boss);
+      const own = await connected('slack');
+      await callApp(own.serverId, 'SLACK_LIST_CHANNELS');
+      const event = await prisma.meterEvent.findFirstOrThrow({ where: { personId: sara, kind: 'app_use' } });
+      expect(event.detail).toMatchObject({ tier: 'own', ownAuth: true });
+      expect((event.detail as Record<string, unknown>).capExempt).toBeUndefined();
+    });
+
+    it('never stops an App on the person’s own key at the month’s limit, still meters it, and does not eat the room of others', async () => {
+      const own = await connected('serpapi', { generic_api_key: SECRET });
+      await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
+        for (let i = 0; i < 3; i += 1) expect(await (await callApp(own.serverId, 'SERPAPI_GET_RESULTS')).json()).toEqual({ ok: true, data: { fine: true } });
+        expect(own.adapter.use).toHaveBeenCalledTimes(3);
+        expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(3);
+        // The same limits do stop a managed App
+        const managed = await connected('slack');
+        expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true } });
+        expect(managed.adapter.use).not.toHaveBeenCalled();
+      });
+      // The own-key uses are not counted toward a limit: a limit of exactly one managed use still lets it through after three own-key uses
+      await withLimits({ appUseCeilingMicros: 2_100, appUseMemberCeilingMicros: 2_100 }, async () => {
+        const managed = await connected('slack');
+        expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toEqual({ ok: true, data: { fine: true } });
+      });
+    });
+  });
+
+  describe('what a Brick may offer in chat', () => {
+    it('is the person’s own Apps and at most 20 popular ones (or the first matches), never the whole list', async () => {
+      const many = Array.from({ length: 60 }, (_, index) => ({ slug: `filler${index}`, name: `Filler ${index}`, auth_schemes: ['OAUTH2'], composio_managed_auth_schemes: ['OAUTH2'], no_auth: false, meta: { categories: [{ name: 'email' }], tools_count: 3, description: 'x' } }));
+      await load(fake([...items, ...many]));
+      asSara();
+      const offered = await readyMadeToOffer(['serpapi']);
+      expect(offered.length).toBeLessThanOrEqual(21);
+      expect(offered[0]).toMatchObject({ key: 'serpapi', enabled: true });
+      // Their own, and 20 more that may include it again: 20 or 21 in all, out of 90 Apps
+      expect(offered.length).toBeGreaterThanOrEqual(20);
+      // Apps that need a setup are not offered; popular ones come first
+      expect(offered.map((app) => app.key)).not.toContain('buffer');
+      expect(offered.map((app) => app.key)).toContain('gmail');
+      const found = await readyMadeToOffer([], 'filler 1');
+      expect(found.length).toBeLessThanOrEqual(20);
+      expect(found.every((app) => /^filler \d*1\d*$|^filler 1/i.test(app.name))).toBe(true);
+      // One a super admin turned off is not offered, and an own one that is off is marked so
+      await saveReadyMadeApps({ apps: { gmail: { enabled: false } } }, boss);
+      expect((await readyMadeToOffer(['gmail'])).find((app) => app.key === 'gmail')).toMatchObject({ enabled: false });
+      expect((await readyMadeToOffer([])).map((app) => app.key)).not.toContain('gmail');
+    });
+  });
+
+  describe('logos', () => {
+    const png = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
+    const answer = (body: Uint8Array, type: string, extra: Record<string, string> = {}) => new Response(body as never, { status: 200, headers: { 'content-type': type, ...extra } });
+
+    beforeEach(async () => {
+      await load();
+    });
+
+    it('gives a logo from the provider’s logo host, a picture only, from Orbit’s own copy', async () => {
+      const fetcher = jest.fn(async () => answer(png, 'image/png'));
+      const logo = await logoOf('gmail', fetcher as never);
+      expect(logo).toEqual({ bytes: png, contentType: 'image/png' });
+      expect(fetcher).toHaveBeenCalledWith('https://logos.composio.dev/api/gmail', expect.objectContaining({ redirect: 'manual' }));
+    });
+
+    it('refuses a page, a script, a huge file, an empty one, an App with no logo and a key that is not one', async () => {
+      expect(await logoOf('gmail', (async () => answer(png, 'text/html')) as never)).toBeNull();
+      expect(await logoOf('gmail', (async () => answer(png, 'application/javascript')) as never)).toBeNull();
+      expect(await logoOf('gmail', (async () => answer(new Uint8Array(LOGO_MAX_BYTES + 1), 'image/png')) as never)).toBeNull();
+      expect(await logoOf('gmail', (async () => answer(png, 'image/png', { 'content-length': String(LOGO_MAX_BYTES + 1) })) as never)).toBeNull();
+      expect(await logoOf('gmail', (async () => answer(new Uint8Array(), 'image/png')) as never)).toBeNull();
+      expect(await logoOf('gmail', (async () => new Response('x', { status: 500 })) as never)).toBeNull();
+      expect(await logoOf('nothing', (async () => answer(png, 'image/png')) as never)).toBeNull();
+      expect(await logoOf('../etc', (async () => answer(png, 'image/png')) as never)).toBeNull();
+      await prisma.providerApp.update({ where: { key: 'slack' }, data: { logoUrl: null } });
+      forget();
+      expect(await logoOf('slack', (async () => answer(png, 'image/png')) as never)).toBeNull();
+    });
+
+    it('never goes to a host that is not the logo host, even if the row says so', async () => {
+      await prisma.providerApp.update({ where: { key: 'slack' }, data: { logoUrl: 'https://evil.example/logo.png' } });
+      await prisma.providerApp.update({ where: { key: 'linear' }, data: { logoUrl: 'http://logos.composio.dev/api/linear' } });
+      forget();
+      const fetcher = jest.fn(async () => answer(png, 'image/png'));
+      expect(await logoOf('slack', fetcher as never)).toBeNull();
+      expect(await logoOf('linear', fetcher as never)).toBeNull();
+      expect(fetcher).not.toHaveBeenCalled();
+    });
+
+    it('follows a redirect only to a public https address, a few hops', async () => {
+      let hops = 0;
+      const endless = jest.fn(async () => {
+        hops += 1;
+        return new Response(null, { status: 302, headers: { location: `https://cdn.example/${hops}` } });
+      });
+      expect(await logoOf('gmail', endless as never)).toBeNull();
+      expect(hops).toBeLessThanOrEqual(4);
+      forget();
+      const toInternal = jest.fn(async () => new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/secret.png' } }));
+      expect(await logoOf('gmail', toInternal as never)).toBeNull();
+      expect(toInternal).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('money and posting Apps ask first, in the saved list of actions', () => {
+    it('saves a read-only tagged charge as one that asks, in a money App, and leaves a plain look-up alone', async () => {
+      await load();
+      const adapter = fake();
+      adapter.actions.mockResolvedValue([
+        { slug: 'STRIPE_GET_CHARGE', description: null, tags: ['readOnlyHint'], version: null },
+        { slug: 'STRIPE_GET_BALANCE', description: null, tags: ['readOnlyHint'], version: null },
+        { slug: 'STRIPE_CREATE_REFUND', description: null, tags: ['createHint'], version: null },
+      ]);
+      setAdapterForTests(adapter);
+      expect(await refreshAppActions('stripe')).toBe(true);
+      const saved = Object.fromEntries((await prisma.appAction.findMany({ where: { toolkit: 'stripe' } })).map((row) => [row.slug, row.heading]));
+      expect(saved).toEqual({ STRIPE_GET_CHARGE: 'changesThings', STRIPE_GET_BALANCE: 'looksUp', STRIPE_CREATE_REFUND: 'changesThings' });
+      adapter.actions.mockResolvedValue([{ slug: 'TWITTER_GET_POST', description: null, tags: ['readOnlyHint'], version: null }]);
+      expect(await refreshAppActions('twitter')).toBe(true);
+      expect((await prisma.appAction.findFirstOrThrow({ where: { toolkit: 'twitter' } })).heading).toBe('changesThings');
+    });
+  });
+});
