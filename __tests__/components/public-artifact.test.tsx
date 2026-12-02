@@ -189,6 +189,16 @@ describe('the public artifact page', () => {
       expect(body('A sentence that a writer wrapped\nby hand at the window edge.\n')).toContain('wrapped<br>by hand');
     });
 
+    it('keeps every line break of a paragraph whose lines are all 55 or more characters (no hand-wrap detection)', () => {
+      const lines = [
+        'Owner: the person who asked for this document and who can change it later on',
+        'Read from: the three shared calendars of the whole team, all of them at once',
+        'Range read: from the twenty-eighth of October to the twenty-eighth of December',
+      ];
+      expect(lines.every((line) => line.length >= 55)).toBe(true);
+      expect(body(lines.join('\n'))).toBe(`<p>${lines.join('<br>')}</p>\n`);
+    });
+
     it('keeps a new line inside a list item and inside a quote as a line break', () => {
       const list = body('- one\n  continued\n- two\n');
       expect(list.match(/<li>/g)).toHaveLength(2);
