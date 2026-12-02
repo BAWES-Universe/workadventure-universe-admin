@@ -65,8 +65,22 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
       async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
         const existing = await tx.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
-        if (existing) return await restartIfNotSignedIn(ownerId, existing, key, returnUrl, adapter, tx, app.authConfigId);
+        if (existing) return await restartIfNotSignedIn(ownerId, existing, key, returnUrl, adapter, tx, app.authConfigId, app.connect === 'none');
         if (ownGitHub) return null;
+
+        // An App that needs no sign-in has no sign-in setup at the provider (asking for one is refused for it) and no account: its link is made
+        // with no account named, and the connection is confirmed at once, with nothing to send the person to
+        if (app.connect === 'none') {
+          const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
+          try {
+            const connection = await createConnection(ownerId, { name: app.name, serverUrl: link.url, authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: key, providerAccountId: null }, tx);
+            await tx.appConnection.update({ where: { id: connection.id }, data: { providerConfirmedAt: new Date() } });
+            return { id: connection.id, redirectUrl: null, created: true as boolean };
+          } catch (error) {
+            createFailed = true;
+            throw error;
+          }
+        }
 
         const start = await adapter.startConnect({ person: ownerId, toolkit: key, returnUrl, authConfigId: app.authConfigId });
         const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
@@ -206,7 +220,18 @@ async function restartIfNotSignedIn(
   adapter: NonNullable<ReturnType<typeof getAdapter>>,
   db: Prisma.TransactionClient | typeof prisma = prisma,
   authConfigId?: string | null,
+  noSignIn = false,
 ): Promise<{ id: string; redirectUrl: string | null; created: false }> {
+  // An App that needs no sign-in: nothing to sign in to. It reads connected; one that was marked lost is made again with a new link and confirmed.
+  if (noSignIn) {
+    if (existing.providerConfirmedAt && !existing.signInLostAt) return { id: existing.id, redirectUrl: null, created: false };
+    const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
+    await db.appConnection.update({
+      where: { id: existing.id },
+      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date() },
+    });
+    return { id: existing.id, redirectUrl: null, created: false };
+  }
   // Signed in and not lost: nothing to do. A sign-in the bot server saw lost (`signInLostAt`) is asked for again even though it was
   // once confirmed, otherwise it could never be recovered.
   if (!existing.signInLostAt && (await confirmReadyMade(existing, db))) return { id: existing.id, redirectUrl: null, created: false };
@@ -468,7 +493,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
 
   try {
     const request = { person: input.ownerId, tool: input.tool, arguments: input.arguments, providerAccountId: connection.providerAccountId, callId: input.callId };
-    const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit });
+    const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount: !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none' });
     await recordOutcome(written.eventId, toolkit, written.provider, result.ok);
     return { status: 'done', ok: result.ok, data: result.data };
   } catch (error) {

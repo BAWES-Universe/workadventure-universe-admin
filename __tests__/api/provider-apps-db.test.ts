@@ -21,6 +21,7 @@ import { AdapterError, setAdapterForTests, type ReadyMadeAdapter } from '@/lib/a
 import { readAppDetail } from '@/lib/app-adapter/composio';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
 import { refreshProviderApps, SHRINK_BELIEVED_AFTER_MS, SHRINK_BELIEVED_READS } from '@/lib/provider-apps/refresh';
+import { saveSetup } from '@/lib/provider-apps/setup';
 import { forgetProviderRows, resolveOnApp } from '@/lib/provider-apps/resolve';
 import { forgetNames } from '@/lib/provider-apps/directory';
 import { forgetDetails } from '@/lib/provider-apps/detail';
@@ -29,6 +30,8 @@ import { logoOf, forgetLogos, LOGO_MAX_BYTES } from '@/lib/provider-apps/logo';
 import { recordAppAsk } from '@/lib/app-demand';
 import { GET as directory } from '@/app/api/me/apps/directory/route';
 import { GET as groups } from '@/app/api/me/apps/directory/groups/route';
+import { POST as claimRoute } from '@/app/api/bots/[id]/apps/ready-asks/claim/route';
+import { POST as releaseRoute } from '@/app/api/bots/[id]/apps/ready-asks/release/route';
 import { GET as detailRoute } from '@/app/api/me/apps/directory/[key]/route';
 import { POST as askRoute } from '@/app/api/me/apps/directory/[key]/ask/route';
 import { GET as myAsksRoute, POST as askByNameRoute } from '@/app/api/me/apps/asks/route';
@@ -551,6 +554,84 @@ run('every App the provider lists, in a real database', () => {
     });
   });
 
+  describe('telling a person in chat that an App they asked for is ready', () => {
+    const claim = (userId: string, brick = saraBrick) => claimRoute(serviceRequest(`/api/bots/${brick}/apps/ready-asks/claim`, { userId }), params({ id: brick }));
+    const release = (userId: string, keys: string[], brick = saraBrick) => releaseRoute(serviceRequest(`/api/bots/${brick}/apps/ready-asks/release`, { userId, keys }), params({ id: brick }));
+    const asked = async (keys: string[], person = sara) => prisma.appSetupAsk.createMany({ data: keys.map((appKey) => ({ appKey, personId: person, readyAt: new Date() })) });
+    beforeEach(async () => {
+      await load();
+    });
+
+    it('gives the ready Apps once, with their clean names, and the second claim is empty', async () => {
+      await asked(['buffer', 'metricool_mcp']);
+      await prisma.appSetupAsk.create({ data: { appKey: 'twitter', personId: sara } });
+      const first = await claim(`sara-${tag}`);
+      expect(first.status).toBe(200);
+      const apps = (await first.json()).apps as { key: string; name: string }[];
+      expect(apps.map((app) => [app.key, app.name]).sort()).toEqual([['buffer', 'Buffer'], ['metricool_mcp', 'Metricool']]);
+      expect((await (await claim(`sara-${tag}`)).json()).apps).toEqual([]);
+      // Not ready (no readyAt) is never told
+      expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'twitter', personId: sara } })).notifiedAt).toBeNull();
+    });
+
+    it('is atomic: two claims at once share the Apps and none is told twice', async () => {
+      await asked(['buffer', 'twitter', 'shopify']);
+      const both = await Promise.all([claim(`sara-${tag}`), claim(`sara-${tag}`), claim(`sara-${tag}`)]);
+      const keys = (await Promise.all(both.map((one) => one.json()))).flatMap((one) => (one.apps as { key: string }[]).map((app) => app.key));
+      expect(keys.sort()).toEqual(['buffer', 'shopify', 'twitter']);
+    });
+
+    it('gives an App back after a release, only that person’s and only the keys named', async () => {
+      await asked(['buffer', 'twitter']);
+      await asked(['buffer'], omar);
+      await claim(`sara-${tag}`);
+      // Omar's own ask is untouched by sara's claim and release
+      expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer', personId: omar } })).notifiedAt).toBeNull();
+      expect(await (await release(`sara-${tag}`, ['buffer', 'nothing'])).json()).toEqual({ released: 1 });
+      expect((await (await claim(`sara-${tag}`)).json()).apps).toEqual([{ key: 'buffer', name: 'Buffer' }]);
+      // A release for someone else's person does nothing to sara's
+      await release(`omar-${tag}`, ['twitter']);
+      expect((await (await claim(`sara-${tag}`)).json()).apps).toEqual([]);
+    });
+
+    it('is told again when the App is set up again (readyAt set again resets it)', async () => {
+      await prisma.appSetupAsk.create({ data: { appKey: 'buffer', personId: sara } });
+      const { markAsksReady } = await import('@/lib/provider-apps/asks');
+      await markAsksReady('buffer');
+      expect((await (await claim(`sara-${tag}`)).json()).apps).toHaveLength(1);
+      await prisma.appSetupAsk.updateMany({ where: { appKey: 'buffer' }, data: { readyAt: null } });
+      await markAsksReady('buffer');
+      expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer', personId: sara } })).notifiedAt).toBeNull();
+      expect((await (await claim(`sara-${tag}`)).json()).apps).toHaveLength(1);
+    });
+
+    it('leaves out Apps a super admin turned off or that are no longer listed, and tells them once they are back', async () => {
+      await asked(['buffer', 'twitter', 'gone_app']);
+      await saveReadyMadeApps({ apps: { twitter: { enabled: false } } }, boss);
+      expect((await (await claim(`sara-${tag}`)).json()).apps).toEqual([{ key: 'buffer', name: 'Buffer' }]);
+      await saveReadyMadeApps({ apps: { twitter: { enabled: true } } }, boss);
+      expect((await (await claim(`sara-${tag}`)).json()).apps).toEqual([{ key: 'twitter', name: 'Twitter' }]);
+    });
+
+    it('tells at most 5 at a time, oldest first', async () => {
+      const keys = ['buffer', 'twitter', 'shopify', 'tiktok', 'stripe', 'salesforce', 'quickbooks'];
+      await asked(keys);
+      expect(((await (await claim(`sara-${tag}`)).json()).apps as unknown[]).length).toBe(5);
+      expect(((await (await claim(`sara-${tag}`)).json()).apps as unknown[]).length).toBeGreaterThan(0);
+    });
+
+    it('gives nothing to a guest, an unknown person, someone else’s Brick, and needs the bot service', async () => {
+      await asked(['buffer']);
+      expect((await (await claim(`nobody-${tag}`)).json()).apps).toEqual([]);
+      // omar does not own sara's Brick
+      expect((await (await claim(`omar-${tag}`)).json()).apps).toEqual([]);
+      expect(await (await release(`omar-${tag}`, ['buffer'])).json()).toEqual({ released: 0 });
+      expect((await claimRoute(request(`/api/bots/${saraBrick}/apps/ready-asks/claim`, { method: 'POST', body: { userId: `sara-${tag}` } }), params({ id: saraBrick }))).status).toBe(401);
+      expect((await claim('')).status).toBe(400);
+      expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer', personId: sara } })).notifiedAt).toBeNull();
+    });
+  });
+
   describe('asking for an App that needs a setup', () => {
     beforeEach(async () => {
       await load();
@@ -664,6 +745,41 @@ run('every App the provider lists, in a real database', () => {
       const kept = JSON.stringify([await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } }), await prisma.appSetupAudit.findMany()]);
       expect(kept).not.toContain('BEARER-1');
       expect(kept).not.toContain(CLIENT_SECRET);
+    });
+
+    it('keeps one setup when two saves of one App come at once: the other is removed at the provider', async () => {
+      const adapter = fake();
+      let made = 0;
+      adapter.makeOAuthConfig.mockImplementation(async () => {
+        made += 1;
+        // Slow enough that, without the lock, both would be made before either is saved
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return { authConfigId: `ac_${tag}_${made}` };
+      });
+      setAdapterForTests(adapter);
+      const results = await Promise.all([saveSetup({ key: 'buffer', clientId: 'c1', clientSecret: CLIENT_SECRET, userId: boss }), saveSetup({ key: 'buffer', clientId: 'c2', clientSecret: CLIENT_SECRET, userId: boss })]);
+      expect(results).toHaveLength(2);
+      const saved = ((await prisma.appSetting.findUniqueOrThrow({ where: { key: 'ready-made-apps' } })).value as { apps: { buffer: { authConfigId: string } } }).apps.buffer.authConfigId;
+      expect(adapter.makeOAuthConfig).toHaveBeenCalledTimes(2);
+      const dropped = adapter.dropAuthConfig.mock.calls.map((call) => (call as unknown as string[])[0]);
+      expect(dropped).toHaveLength(1);
+      expect(dropped[0]).not.toBe(saved);
+      expect([saved, dropped[0]].sort()).toEqual([`ac_${tag}_1`, `ac_${tag}_2`]);
+      // One first save, and the one that waited wrote nothing more
+      expect((await prisma.appSetupAudit.findMany({ where: { appKey: 'buffer' } })).map((row) => row.action)).toEqual(['setup_saved']);
+    });
+
+    it('does not remove the earlier setup when one already in place is changed on purpose, and writes it as a change', async () => {
+      const adapter = fake();
+      let made = 0;
+      adapter.makeOAuthConfig.mockImplementation(async () => ({ authConfigId: `ac_${tag}_${(made += 1)}` }));
+      setAdapterForTests(adapter);
+      await saveSetup({ key: 'buffer', clientId: 'c1', clientSecret: CLIENT_SECRET, userId: boss });
+      await saveSetup({ key: 'buffer', clientId: 'c2', clientSecret: CLIENT_SECRET, userId: boss });
+      const saved = ((await prisma.appSetting.findUniqueOrThrow({ where: { key: 'ready-made-apps' } })).value as { apps: { buffer: { authConfigId: string } } }).apps.buffer.authConfigId;
+      expect(saved).toBe(`ac_${tag}_2`);
+      expect(adapter.dropAuthConfig).not.toHaveBeenCalled();
+      expect((await prisma.appSetupAudit.findMany({ where: { appKey: 'buffer' }, orderBy: { createdAt: 'asc' } })).map((row) => row.action)).toEqual(['setup_saved', 'setup_changed']);
     });
 
     it('saves nothing and says so in plain words when the provider turns the secret down, or the setup does not turn on', async () => {
@@ -866,6 +982,38 @@ run('every App the provider lists, in a real database', () => {
 
     beforeEach(async () => {
       await load();
+    });
+
+    it('connects an App that needs no sign-in without ever asking for a sign-in setup, reads connected at once, and runs with no account named', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      asSara();
+      const first = await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }));
+      expect(first.status).toBe(201);
+      const made = await first.json();
+      expect(made.redirectUrl).toBeUndefined();
+      expect(adapter.startConnect).not.toHaveBeenCalled();
+      expect(adapter.appLink).toHaveBeenCalledWith({ person: sara, toolkits: ['hackernews'] });
+      const row = await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara, providerToolkit: 'hackernews' } });
+      expect(row).toMatchObject({ providerAccountId: null, source: 'ready_made' });
+      expect(row.providerConfirmedAt).not.toBeNull();
+      // The person's list says connected, not waiting for a sign-in
+      const mine = (await (await myAppsRoute(request('/api/me/apps'))).json()).apps as { id: string; connected: boolean; reconnectRequired: boolean }[];
+      expect(mine.find((app) => app.id === made.id)).toMatchObject({ connected: true, reconnectRequired: false });
+      // Asked again: the same connection, nothing started
+      const again = await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }));
+      expect(again.status).toBe(200);
+      expect((await again.json()).id).toBe(made.id);
+      // A sign-in marked lost is put right the same way, with no sign-in page
+      await prisma.appConnection.update({ where: { id: made.id }, data: { signInLostAt: new Date(), signInLostStatus: 401 } });
+      const fixed = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }))).json();
+      expect(fixed).toEqual({ id: made.id });
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: made.id } })).signInLostAt).toBeNull();
+      expect(adapter.startConnect).not.toHaveBeenCalled();
+      // A use names no account, and only for this kind of App
+      const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
+      expect((await callApp(grant.id, 'HACKERNEWS_GET_ITEM')).status).toBe(200);
+      expect(adapter.use).toHaveBeenCalledWith(expect.objectContaining({ providerAccountId: null, noAccount: true }));
     });
 
     it('prices an App on the person’s own key at the own rate and a managed App at the managed rate', async () => {

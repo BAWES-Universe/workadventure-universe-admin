@@ -39,11 +39,20 @@ export interface AppOverride {
 }
 
 /** How long what was read stays in memory (a switch made by a super admin reaches every process within this long, and at once in the one that saved it). Not at all while testing. */
-const KEEP_MS = process.env.JEST_WORKER_ID ? 0 : 10_000;
+let keepMs = process.env.JEST_WORKER_ID ? 0 : 10_000;
+
+/** For tests of how long what was read is kept. */
+export function keepOverridesForTests(ms: number): void {
+  keepMs = ms;
+}
 let kept: { at: number; apps: Map<string, AppOverride> } | null = null;
 
-/** For tests and for a save: what is kept is read again next time. */
+// Bumped by every forget: a read that began before one is out of date when it ends and is not kept
+let generation = 0;
+
+/** For tests and for a save: what is kept is read again next time, and a read still under way is not kept. */
 export function forgetOverrides(): void {
+  generation += 1;
   kept = null;
 }
 
@@ -63,10 +72,12 @@ function readOverridesOf(value: unknown): Map<string, AppOverride> {
 
 /** Everything a super admin changed, by App key: one small row of settings, kept in memory for a few seconds, never a scan of the list. */
 export async function readOverrides(): Promise<Map<string, AppOverride>> {
-  if (kept && Date.now() - kept.at < KEEP_MS) return kept.apps;
+  if (kept && Date.now() - kept.at < keepMs) return kept.apps;
+  const before = generation;
   const row = await prisma.appSetting.findUnique({ where: { key: SETTING_KEY } });
   const apps = readOverridesOf(row?.value);
-  kept = { at: Date.now(), apps };
+  // A save (or a forget) while this read was under way: what it read may be older than the save, so it is used once and not kept
+  if (before === generation) kept = { at: Date.now(), apps };
   return apps;
 }
 

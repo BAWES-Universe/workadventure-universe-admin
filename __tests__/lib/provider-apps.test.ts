@@ -234,6 +234,21 @@ describe('what the provider says about signing in', () => {
     expect(twitter.setupFields).toEqual([{ name: 'generic_id', label: 'Application Bearer Token', secret: true, hint: expect.stringContaining('Bearer Token') }]);
   });
 
+  it('reads the setup from the OAuth 2 mode even when OAuth 1 is listed first, and from nothing when there is none', () => {
+    const creation = (required: string[], redirect: string) => ({ auth_config_creation: { required: required.map((name) => ({ name, displayName: name, required: true })), optional: [{ name: 'oauth_redirect_uri', default: redirect }] } });
+    const detail = readAppDetail({
+      auth_config_details: [
+        { mode: 'OAUTH1', fields: creation(['consumer_key', 'consumer_secret', 'one_only'], 'https://one.example/cb') },
+        { mode: 'OAUTH2', fields: creation(['client_id', 'client_secret', 'two_only'], 'https://two.example/cb') },
+      ],
+    });
+    expect(detail.canSetUpOAuth).toBe(true);
+    expect(detail.oauthCallbackUrl).toBe('https://two.example/cb');
+    expect(detail.setupFields.map((field) => field.name)).toEqual(['two_only']);
+    const onlyOne = readAppDetail({ auth_config_details: [{ mode: 'OAUTH1', fields: creation(['consumer_key'], 'https://one.example/cb') }] });
+    expect(onlyOne).toMatchObject({ canSetUpOAuth: false, oauthCallbackUrl: null, setupFields: [] });
+  });
+
   it('survives an answer it cannot read', () => {
     expect(readAppDetail({})).toEqual({ keyScheme: null, keyFields: [], oauthCallbackUrl: null, canSetUpOAuth: false, setupFields: [], guideUrl: null });
     expect(readAppDetail({ auth_config_details: 'x', docs_url: 'http://insecure.example' }).guideUrl).toBeNull();

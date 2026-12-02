@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { getAdapter, type SetupField } from '@/lib/app-adapter';
-import { saveReadyMadeApps } from '@/lib/app-adapter/settings';
+import { forgetOverrides, readOverrides, saveReadyMadeApps } from '@/lib/app-adapter/settings';
 import { markAsksReady } from '@/lib/provider-apps/asks';
 import { providerDetail } from '@/lib/provider-apps/detail';
 import { resolveApp } from '@/lib/provider-apps/resolve';
@@ -82,31 +82,52 @@ export async function saveSetup(input: { key: string; clientId: unknown; clientS
   }
   if (Object.keys(given).some((name) => !detail.setupFields.some((field) => field.name === name))) throw new SetupError('invalid');
 
-  let authConfigId: string;
-  try {
-    authConfigId = (await adapter.makeOAuthConfig({ toolkit: input.key, clientId, clientSecret, extra })).authConfigId;
-  } catch {
-    await auditSetup(input.key, input.userId, 'setup_failed');
-    throw new SetupError('refused');
-  }
-  let working = false;
-  try {
-    working = await adapter.authConfigIsOn(authConfigId);
-  } catch {
-    working = false;
-  }
-  if (!working) {
-    await adapter.dropAuthConfig?.(authConfigId);
-    await auditSetup(input.key, input.userId, 'setup_failed');
-    throw new SetupError('not_working');
-  }
-  try {
-    await saveReadyMadeApps({ apps: { [input.key]: { authConfigId } } }, input.userId);
-  } catch (error) {
-    await adapter.dropAuthConfig?.(authConfigId);
-    await auditSetup(input.key, input.userId, 'setup_failed');
-    throw error;
-  }
-  await auditSetup(input.key, input.userId, 'setup_saved');
-  return { readyFor: await markAsksReady(input.key) };
+  // What the setting held when this was asked for; read again under the lock, once any other save of this App has finished
+  const heldBefore = (await readOverrides()).get(input.key)?.authConfigId ?? null;
+  // One save at a time for one App (a lock held for the transaction, which is long enough for the provider's answers): two taps of "Save and
+  // test" at once would each make a setup at the provider, and the one saved over would stay there with its client secret.
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`app-setup:${input.key}`}, 0))`;
+      forgetOverrides();
+      const heldNow = (await readOverrides()).get(input.key)?.authConfigId ?? null;
+      let authConfigId: string;
+      try {
+        authConfigId = (await adapter.makeOAuthConfig!({ toolkit: input.key, clientId, clientSecret, extra })).authConfigId;
+      } catch {
+        await auditSetup(input.key, input.userId, 'setup_failed');
+        throw new SetupError('refused');
+      }
+      let working = false;
+      try {
+        working = await adapter.authConfigIsOn!(authConfigId);
+      } catch {
+        working = false;
+      }
+      if (!working) {
+        await adapter.dropAuthConfig?.(authConfigId);
+        await auditSetup(input.key, input.userId, 'setup_failed');
+        throw new SetupError('not_working');
+      }
+      // Another save of this App finished while this one waited: that one stands. This setup is not the saved one, so it is removed again (it
+      // holds the client secret and nothing uses it).
+      if (heldNow !== heldBefore && heldNow !== null) {
+        await adapter.dropAuthConfig?.(authConfigId);
+        return { readyFor: await markAsksReady(input.key) };
+      }
+      try {
+        await saveReadyMadeApps({ apps: { [input.key]: { authConfigId } } }, input.userId);
+      } catch (error) {
+        await adapter.dropAuthConfig?.(authConfigId);
+        await auditSetup(input.key, input.userId, 'setup_failed');
+        throw error;
+      }
+      // A deliberate change of a setup already in place: the earlier setup is NOT removed at the provider. People's connections to this App were
+      // made through it, and Orbit does not record which setup a connection used (app_connections holds only the provider's account id), so none can
+      // be shown to be unused. It is written as a change, not a first save.
+      await auditSetup(input.key, input.userId, heldNow !== null && heldNow !== authConfigId ? 'setup_changed' : 'setup_saved');
+      return { readyFor: await markAsksReady(input.key) };
+    },
+    { maxWait: 15_000, timeout: 120_000 },
+  );
 }

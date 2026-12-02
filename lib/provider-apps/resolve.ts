@@ -29,9 +29,12 @@ export interface ResolvedApp {
 const KEEP_MS = process.env.JEST_WORKER_ID ? 0 : 30_000;
 const MAX_KEPT = 5_000;
 const kept = new Map<string, { at: number; row: Awaited<ReturnType<typeof read>> }>();
+// Bumped by every forget: a read that began before one may be older than the refresh that forgot, so it is used once and not kept
+let generation = 0;
 
 /** For tests and a refresh: rows kept in memory are read again. */
 export function forgetProviderRows(): void {
+  generation += 1;
   kept.clear();
 }
 
@@ -58,7 +61,9 @@ async function readFirstTime(key: string) {
 async function rowOf(key: string) {
   const hit = kept.get(key);
   if (hit && Date.now() - hit.at < KEEP_MS) return hit.row;
+  const before = generation;
   const row = await readFirstTime(key);
+  if (before !== generation) return row;
   if (kept.size >= MAX_KEPT) kept.clear();
   kept.set(key, { at: Date.now(), row });
   return row;

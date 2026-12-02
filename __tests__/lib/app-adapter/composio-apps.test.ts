@@ -135,4 +135,11 @@ describe('reading the provider’s list of Apps', () => {
     expect(JSON.parse(String(calls[3].init.body))).toMatchObject({ auth_config_id: 'ac_dcr_old' });
     await expect(make([answer({ items: [] }), answer({ error: {} }, 500)]).startConnect({ person: 'p', toolkit: 'other_mcp', returnUrl: 'https://orbit.example/back', authConfigId: null })).rejects.toBeInstanceOf(AdapterError);
   });
+
+  it('runs a tool of an App that needs no sign-in with no account named, and refuses any other run without one', async () => {
+    const adapter = make([answer({ successful: true, data: { ok: 1 }, log_id: 'l1' })]);
+    expect(await adapter.use({ person: 'p', toolkit: 'hackernews', tool: 'HACKERNEWS_GET_ITEM', arguments: {}, providerAccountId: null, callId: 'c', noAccount: true })).toMatchObject({ ok: true });
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({ user_id: 'p', arguments: {} });
+    await expect(make([]).use({ person: 'p', toolkit: 'gmail', tool: 'GMAIL_X', arguments: {}, providerAccountId: null, callId: 'c' })).rejects.toThrow('connected account');
+  });
 });

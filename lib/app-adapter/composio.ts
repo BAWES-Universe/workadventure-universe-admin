@@ -150,7 +150,8 @@ export function readAppDetail(json: Record<string, unknown>): ProviderAppDetail 
       }
     }
   }
-  const oauthMode = modes.find((mode) => mode.mode === 'OAUTH2' || mode.mode === 'OAUTH1');
+  // OAuth 2 only: it is the one a setup is made for (makeOAuthConfig), so what is asked and the address to register are its own, whatever mode is listed first
+  const oauthMode = modes.find((mode) => mode.mode === 'OAUTH2');
   let oauthCallbackUrl: string | null = null;
   const setupFields: SetupField[] = [];
   if (oauthMode && isObject(oauthMode.fields) && isObject(oauthMode.fields.auth_config_creation)) {
@@ -168,7 +169,7 @@ export function readAppDetail(json: Record<string, unknown>): ProviderAppDetail 
     if (/^https:\/\/[^\s]+$/.test(value)) oauthCallbackUrl = value;
   }
   const guide = [json.auth_guide_url, json.docs_url].find((value): value is string => typeof value === 'string' && /^https:\/\//.test(value)) ?? null;
-  return { keyScheme, keyFields, oauthCallbackUrl, canSetUpOAuth: modes.some((mode) => mode.mode === 'OAUTH2') && !!oauthMode, setupFields, guideUrl: guide };
+  return { keyScheme, keyFields, oauthCallbackUrl, canSetUpOAuth: !!oauthMode, setupFields, guideUrl: guide };
 }
 
 export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapter {
@@ -688,13 +689,13 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       };
     },
 
-    async use({ person, toolkit, tool, arguments: args, providerAccountId }): Promise<UseResult> {
+    async use({ person, toolkit, tool, arguments: args, providerAccountId, noAccount }): Promise<UseResult> {
       void toolkit;
-      // No account named is a call the provider may serve from Instant (its order is the person's, then a shared one, then Instant)
-      if (!providerAccountId) throw new AdapterError('provider', 'A tool run needs the connected account it is for');
+      // An App that needs no sign-in has no account to name; any other run without one is refused (the provider would pick an account of its own)
+      if (!providerAccountId && !noAccount) throw new AdapterError('provider', 'A tool run needs the connected account it is for');
       const json = await call(`/tools/execute/${encodeURIComponent(tool)}`, {
         user_id: person,
-        connected_account_id: providerAccountId,
+        ...(providerAccountId ? { connected_account_id: providerAccountId } : {}),
         arguments: args,
       });
       return { ok: json.successful === true, data: json.data ?? null, error: str(json.error), providerCallId: str(json.log_id) };

@@ -212,7 +212,9 @@ export interface ReadyMadeAdapter {
    */
   callLink(input: { url: string; message: Record<string, unknown>; sessionId: string | null }): Promise<LinkAnswer>;
   /** One use of one app tool for one person. `callId` makes a retry the same call. */
-  use(input: { person: string; toolkit: string; tool: string; arguments: Record<string, unknown>; providerAccountId: string | null; callId: string }): Promise<UseResult>;
+  use(input: { person: string; toolkit: string; tool: string; arguments: Record<string, unknown>; providerAccountId: string | null; callId: string;
+    /** An App that needs no sign-in has no account: the run is sent with no account named. Never set for any other App. */
+    noAccount?: boolean }): Promise<UseResult>;
   /**
    * Every action one App offers, as the provider lists them (every page), so Universe can sort them under the four headings
    * (lib/app-actions). Listing is not a use and costs nothing. Deprecated actions are kept and marked. Optional: an adapter without it
