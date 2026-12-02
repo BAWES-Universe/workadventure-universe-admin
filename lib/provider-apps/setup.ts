@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
-import { getAdapter, type SetupField } from '@/lib/app-adapter';
-import { forgetOverrides, readOverrides, saveReadyMadeApps } from '@/lib/app-adapter/settings';
+import { AdapterError, getAdapter, type SetupField } from '@/lib/app-adapter';
+import { changeReadyMadeApps, forgetOverrides, readOverrides } from '@/lib/app-adapter/settings';
 import { markAsksReady } from '@/lib/provider-apps/asks';
 import { providerDetail } from '@/lib/provider-apps/detail';
 import { resolveApp } from '@/lib/provider-apps/resolve';
@@ -58,10 +58,24 @@ export async function auditSetup(appKey: string, userId: string, action: 'setup_
 }
 
 /**
+ * Marks everyone who asked as ready. The setup is saved by now, so a failure here never undoes or hides it: the answer says the asks are
+ * still waiting, and they are marked ready the next time the super admin's list of asks is read (lib/provider-apps/asks.ts, `askedReport`),
+ * from the setup that is there, without making another one.
+ */
+async function tellAskers(key: string): Promise<{ readyFor: number; readyPending?: true }> {
+  try {
+    return { readyFor: await markAsksReady(key) };
+  } catch (error) {
+    console.error('[AppSetup] The setup is saved, but the people who asked could not be marked ready yet:', error instanceof Error ? error.message : 'unknown');
+    return { readyFor: 0, readyPending: true };
+  }
+}
+
+/**
  * "Save and test": makes the sign-in setup at the provider from the client id and secret, checks the provider has it on, saves only its id,
  * writes the audit line, and marks everyone who asked for the App as ready. A setup that does not work is removed again and nothing is saved.
  */
-export async function saveSetup(input: { key: string; clientId: unknown; clientSecret: unknown; extra?: unknown; userId: string }): Promise<{ readyFor: number }> {
+export async function saveSetup(input: { key: string; clientId: unknown; clientSecret: unknown; extra?: unknown; userId: string }): Promise<{ readyFor: number; readyPending?: true }> {
   const adapter = getAdapter();
   if (!adapter?.makeOAuthConfig || !adapter.authConfigIsOn) throw new SetupError('off');
   const clientId = typeof input.clientId === 'string' ? input.clientId.trim() : '';
@@ -94,9 +108,11 @@ export async function saveSetup(input: { key: string; clientId: unknown; clientS
       let authConfigId: string;
       try {
         authConfigId = (await adapter.makeOAuthConfig!({ toolkit: input.key, clientId, clientSecret, extra })).authConfigId;
-      } catch {
+      } catch (error) {
         await auditSetup(input.key, input.userId, 'setup_failed');
-        throw new SetupError('refused');
+        // The provider could not do it just now (busy, too many requests, payment needed on Orbit's side, no answer) is not the secret being turned down
+        const status = error instanceof AdapterError ? error.status : undefined;
+        throw new SetupError(status === undefined || status === 402 || status === 408 || status === 429 || status >= 500 ? 'unavailable' : 'refused');
       }
       let working = false;
       try {
@@ -113,20 +129,28 @@ export async function saveSetup(input: { key: string; clientId: unknown; clientS
       // holds the client secret and nothing uses it).
       if (heldNow !== heldBefore && heldNow !== null) {
         await adapter.dropAuthConfig?.(authConfigId);
-        return { readyFor: await markAsksReady(input.key) };
+        return await tellAskers(input.key);
       }
+      // Only the write is guarded: once it has committed, the setup is the App's, and nothing after it may remove it at the provider
       try {
-        await saveReadyMadeApps({ apps: { [input.key]: { authConfigId } } }, input.userId);
+        await changeReadyMadeApps({ apps: { [input.key]: { authConfigId } } }, input.userId);
       } catch (error) {
-        await adapter.dropAuthConfig?.(authConfigId);
-        await auditSetup(input.key, input.userId, 'setup_failed');
-        throw error;
+        // An answer of "failed" does not prove nothing was committed (a commit can time out after it went through): the setting is looked at
+        // again, and a setup it names is the App's now, whatever the answer said. Only a setup it does not name is removed.
+        forgetOverrides();
+        const stored = await readOverrides().then((all) => all.get(input.key)?.authConfigId ?? null, () => undefined);
+        if (stored !== authConfigId) {
+          // Not read back (undefined) is not proof either way: the config is kept, never removed on a guess
+          if (stored !== undefined) await adapter.dropAuthConfig?.(authConfigId);
+          await auditSetup(input.key, input.userId, 'setup_failed');
+          throw error;
+        }
       }
       // A deliberate change of a setup already in place: the earlier setup is NOT removed at the provider. People's connections to this App were
       // made through it, and Orbit does not record which setup a connection used (app_connections holds only the provider's account id), so none can
       // be shown to be unused. It is written as a change, not a first save.
       await auditSetup(input.key, input.userId, heldNow !== null && heldNow !== authConfigId ? 'setup_changed' : 'setup_saved');
-      return { readyFor: await markAsksReady(input.key) };
+      return await tellAskers(input.key);
     },
     { maxWait: 15_000, timeout: 120_000 },
   );

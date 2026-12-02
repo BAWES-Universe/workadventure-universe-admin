@@ -97,6 +97,16 @@ describe('names, keys and descriptions', () => {
     }
   });
 
+  it('measures the logo address as it is written down, not as the provider sent it', () => {
+    // 200 accented letters are 231 characters as sent and about 1,200 once written with %-escapes: too long to keep, so no logo
+    const sent = `https://logos.composio.dev/api/${'é'.repeat(200)}`;
+    expect(sent.length).toBeLessThanOrEqual(500);
+    expect(rowFrom({ slug: 'x', name: 'X', meta: { logo: sent } }, 0)!.logoUrl).toBeNull();
+    const fits = rowFrom({ slug: 'x', name: 'X', meta: { logo: `https://logos.composio.dev/api/${'é'.repeat(20)}` } }, 0)!.logoUrl;
+    expect(fits).toBe(new URL(`https://logos.composio.dev/api/${'é'.repeat(20)}`).toString());
+    expect(fits!.length).toBeLessThanOrEqual(500);
+  });
+
   it('does not take the provider’s deprecated object for a flag, and leaves out what is not an App', () => {
     expect(rowFrom({ slug: 'old', name: 'Old', meta: {}, deprecated: { toolkitId: 'x' } }, 0)).not.toBeNull();
     expect(rowFrom(null, 0)).toBeNull();

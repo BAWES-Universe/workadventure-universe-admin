@@ -172,6 +172,27 @@ describe('testMcpConnection', () => {
       return new Response(null, { status: 202 });
     });
 
+  describe('a redirect, then the answer', () => {
+    const html = (status: number) => new Response('<!doctype html><html><body>Not here</body></html>', { status, headers: { 'content-type': 'text/html' } });
+
+    it('says a website when the address a redirect led to is a page with nothing there, and leaves another failure as it is', async () => {
+      pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: '/mcp/' } }) : html(404)));
+      expect(await testMcpConnection(base)).toMatchObject({ success: false, error: NOT_AN_MCP_SERVER.website });
+      pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: '/mcp/' } }) : html(401)));
+      const refused = await testMcpConnection(base);
+      expect(refused.success).toBe(false);
+      expect(refused.error).not.toBe(NOT_AN_MCP_SERVER.website);
+    });
+
+    it('words a redirect it cannot follow as any other failure of reaching the app, never as a made-up answer of 502', async () => {
+      pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: 'http://127.0.0.1/mcp' } }) : new Response('ok')));
+      const result = await testMcpConnection(base);
+      expect(result.success).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('502');
+      expect(JSON.stringify(result)).not.toContain('127.0.0.1');
+    });
+  });
+
   describe('review findings on the connection test', () => {
     it('keeps a required input that the schema does not declare in its properties', async () => {
       listing([{ name: 'search', inputSchema: { type: 'object', properties: { limit: {} }, required: ['query'] } }]);

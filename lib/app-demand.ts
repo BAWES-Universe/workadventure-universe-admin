@@ -324,7 +324,7 @@ const slugOf = (key: string) => key.replace(/[^a-z0-9]+/g, '');
  * on, a ready-made App a super admin added by hand, and an entry of the super admin's list that is on. Only while the provider is: with it off
  * it cannot be used, so asking for one still counts.
  */
-async function availableAsks(ready: { name: string; key: string; enabled: boolean }[]): Promise<{ keys: string[]; slugs: string[] }> {
+export async function availableAsks(ready: { name: string; key: string; enabled: boolean }[]): Promise<{ keys: string[]; slugs: string[] }> {
   const [entries, listed, overrides] = await Promise.all([
     prisma.appCatalogEntry.findMany({ where: { enabled: true }, select: { key: true, name: true } }),
     // The provider's list counts only while the provider is on (with it off nothing of it can be used)

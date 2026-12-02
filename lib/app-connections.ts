@@ -247,7 +247,7 @@ export const addConnectionSchema = createMcpServerSchema
 export const addLinkSchema = addConnectionSchema.safeExtend({ requestKey: z.string().trim().min(1, 'requestKey must not be empty').max(200, 'requestKey must be at most 200 characters').nullish() });
 
 /** A connection made from a person's own input is "link"; the list (lib/app-catalog.ts) adds `catalogKey` for its own. */
-type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null };
+type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null; connectKind?: 'none' | 'signIn' | 'key' | 'setup' | null };
 
 /** The person connects an app. The way in is stored encrypted and never read back by a screen. */
 export async function createConnection(ownerId: string, input: NewConnection, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<AppConnection> {
@@ -265,6 +265,7 @@ export async function createConnection(ownerId: string, input: NewConnection, db
       requestKey: input.requestKey ?? null,
       providerToolkit: input.providerToolkit ?? null,
       providerAccountId: input.providerAccountId ?? null,
+      connectKind: input.connectKind ?? null,
     },
   });
 }

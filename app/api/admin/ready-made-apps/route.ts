@@ -2,9 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { adapterIsOn } from '@/lib/app-adapter';
+import { adapterIsOn, getAdapter } from '@/lib/app-adapter';
 import { readReadyMadeApps, readyMadeSettingsSchema, saveReadyMadeApps } from '@/lib/app-adapter/settings';
 import { auditSetup } from '@/lib/provider-apps/setup';
+import { markAsksReady } from '@/lib/provider-apps/asks';
 
 export const runtime = 'nodejs';
 
@@ -34,6 +35,13 @@ export async function PUT(request: NextRequest) {
     const apps = await saveReadyMadeApps(parsed.data, user.id);
     // A sign-in setup put in place, changed or cleared by hand: who did it is written down (the id of the setup is never a secret, and is not written either)
     for (const [key, app] of Object.entries(parsed.data.apps)) if (app === null || app.authConfigId !== undefined) await auditSetup(key, user.id, 'setup_changed');
+    // A setup put in place by hand makes the App ready for everyone who asked for it, as "Save and test" does. Clearing one tells no one. The save
+    // is done by now: a failure here never turns it into an error (the asks are marked when they are next read, lib/provider-apps/asks.ts).
+    for (const [key, app] of Object.entries(parsed.data.apps)) {
+      // Only a setup the provider says is on: an id typed wrong tells no one
+      const on = app && typeof app.authConfigId === 'string' && app.authConfigId ? await getAdapter()?.authConfigIsOn?.(app.authConfigId).catch(() => false) : false;
+      if (on) await markAsksReady(key).catch((error) => console.error('[ReadyMade] Could not mark the asks ready:', error instanceof Error ? error.message : 'unknown'));
+    }
     return NextResponse.json({ apps });
   } catch (error) {
     console.error('[ReadyMade] Could not save:', error);

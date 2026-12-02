@@ -85,3 +85,6 @@ ALTER TABLE "app_setup_asks" ADD CONSTRAINT "app_setup_asks_person_id_fkey" FORE
 
 -- The directory counts how many people connected each App.
 CREATE INDEX "app_connections_provider_toolkit_idx" ON "app_connections"("provider_toolkit");
+
+-- How a ready-made App was connected (none, signIn, key or setup): pricing and the monthly ceiling follow the connection, not the App's current kind.
+ALTER TABLE "app_connections" ADD COLUMN "connect_kind" VARCHAR(10);

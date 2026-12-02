@@ -15,6 +15,8 @@ export const PAGE_DEFAULT = 50;
 export const PAGE_MAX = 100;
 export const POPULAR_MAX = 12;
 /** A person typing a word the search finds nothing for: the names are read once and kept for a few minutes, to forgive a typo. */
+/** How many near names a forgiven search weighs at most (all of them can be paged). */
+const CLOSE_MAX = 500;
 const NAMES_KEEP_MS = process.env.JEST_WORKER_ID ? 0 : 5 * 60_000;
 
 export interface DirectoryApp {
@@ -72,10 +74,10 @@ async function mineFor(ownerId: string, keys: readonly string[]) {
   return { connections: new Map(connections.flatMap((row) => (row.providerToolkit ? [[row.providerToolkit, row.id] as const] : []))), asked: new Set(asks.map((row) => row.appKey)) };
 }
 
-let namesKept: { at: number; names: { key: string; nameKey: string }[] } | null = null;
+let namesKept: { at: number; names: { key: string; nameKey: string; groups: string[] }[] } | null = null;
 async function allNames() {
   if (namesKept && Date.now() - namesKept.at < NAMES_KEEP_MS) return namesKept.names;
-  const names = await prisma.providerApp.findMany({ where: { duplicateOf: null }, select: { key: true, nameKey: true } });
+  const names = await prisma.providerApp.findMany({ where: { duplicateOf: null }, select: { key: true, nameKey: true, groups: true } });
   namesKept = { at: Date.now(), names };
   return names;
 }
@@ -111,8 +113,7 @@ export async function directoryPage(query: DirectoryQuery): Promise<{ total: num
   const overrides = await readOverrides();
   const limit = Math.min(Math.max(Math.trunc(query.limit ?? PAGE_DEFAULT) || PAGE_DEFAULT, 1), PAGE_MAX);
   const offset = offsetOf(query.cursor);
-  const rows = await searchRows({ q: query.q ?? '', group: query.group, offset, limit }, overrides);
-  const total = rows.length > 0 ? Number(rows[0].total) : 0;
+  const { rows, total } = await searchRows({ q: query.q ?? '', group: query.group, offset, limit }, overrides);
   const mine = await mineFor(query.ownerId, rows.map((row) => row.key));
   const apps = rows.map((row) => present(row, overrides, mine));
   const next = offset + rows.length;
@@ -120,7 +121,7 @@ export async function directoryPage(query: DirectoryQuery): Promise<{ total: num
 }
 
 /** The rows of one page: the search itself (see directoryPage), with no person's own data on them. */
-async function searchRows(query: { q: string; group?: string; offset: number; limit: number; skipSetup?: boolean }, overrides: Map<string, AppOverride>): Promise<Row[]> {
+async function searchRows(query: { q: string; group?: string; offset: number; limit: number; skipSetup?: boolean }, overrides: Map<string, AppOverride>): Promise<{ rows: Row[]; total: number }> {
   const { offset, limit } = query;
   const off = disabledKeys(overrides);
   const { phrase, tokens } = queryWords(query.q);
@@ -132,12 +133,17 @@ async function searchRows(query: { q: string; group?: string; offset: number; li
     base.push(Prisma.sql`(p."connect" <> 'setup' OR p."key" = ANY(${withSetup}::text[]))`);
   }
 
-  const run = async (extra: Prisma.Sql[], rank: Prisma.Sql | null, order: Prisma.Sql) => {
+  // A page and how many Apps match in all. The total comes with the rows; a page with none (a cursor past the end, or Apps gone since) reads it by
+  // itself, so it is the number of matches and not 0
+  const run = async (extra: Prisma.Sql[], rank: Prisma.Sql | null, order: Prisma.Sql): Promise<{ rows: Row[]; total: number }> => {
     const where = Prisma.join([...base, ...extra], ' AND ');
-    return prisma.$queryRaw<Row[]>(Prisma.sql`
+    const rows = await prisma.$queryRaw<Row[]>(Prisma.sql`
       SELECT p."key", p."name", p."blurb", p."groups", p."connect", p."logo_url", p."actions_count", ${used} AS used, COUNT(*) OVER() AS total
       FROM "provider_apps" p ${usedJoin} WHERE ${where}
       ORDER BY ${rank ? Prisma.sql`${rank}, ${order}` : order} LIMIT ${limit} OFFSET ${offset}`);
+    if (rows.length > 0) return { rows, total: Number(rows[0].total) };
+    const counted = await prisma.$queryRaw<{ n: bigint }[]>(Prisma.sql`SELECT COUNT(*) AS n FROM "provider_apps" p WHERE ${where}`);
+    return { rows, total: Number(counted[0]?.n ?? 0) };
   };
   const popularity = Prisma.sql`${used} DESC, p."provider_order" ASC, p."key" ASC`;
 
@@ -153,20 +159,22 @@ async function searchRows(query: { q: string; group?: string; offset: number; li
     WHEN p."slug_key" LIKE ${like(phrase.replace(/[^a-z0-9]+/g, ''))} THEN 3
     WHEN lower(p."blurb") LIKE ${like(phrase)} THEN 4
     ELSE 5 END`;
-  let rows = await run([match], rank, popularity);
-  if (rows.length === 0 && offset === 0) {
-    // Nothing holds it: a typo is forgiven, nearest name first
-    const close = closeNames(phrase, await allNames());
-    if (close.length > 0) rows = await run([Prisma.sql`p."key" = ANY(${close}::text[])`], Prisma.sql`array_position(${close}::text[], p."key")`, popularity);
+  const found = await run([match], rank, popularity);
+  // Nothing holds it (on any page: the page is empty and the matches are none): a typo is forgiven, nearest name first, and the pages are of
+  // that same list. Only Apps that can be shown are weighed, so ones turned off or in another group never take the places of those that can.
+  if (found.total === 0) {
+    const shown = (await allNames()).filter((app) => !off.includes(app.key) && (!query.group || app.groups.includes(query.group)));
+    const close = closeNames(phrase, shown, CLOSE_MAX);
+    if (close.length > 0) return run([Prisma.sql`p."key" = ANY(${close}::text[])`], Prisma.sql`array_position(${close}::text[], p."key")`, popularity);
   }
-  return rows;
+  return found;
 }
 
 /** The first Apps of a search (or the most connected, with none): for a short offer in chat. Apps that need a setup are left out. Names carry what a super admin changed. */
 export async function topApps(q: string, limit: number): Promise<{ key: string; name: string }[]> {
   await ensureProviderApps(25_000);
   const overrides = await readOverrides();
-  const rows = await searchRows({ q, offset: 0, limit, skipSetup: true }, overrides);
+  const { rows } = await searchRows({ q, offset: 0, limit, skipSetup: true }, overrides);
   return rows
     .map((row) => ({ key: row.key, name: overrides.get(row.key)?.name ?? row.name }));
 }
@@ -212,7 +220,9 @@ export async function connectableForPerson(ownerId: string): Promise<{ key: stri
   });
   const found = new Map<string, string>(rows.map((row) => [row.key, row.name]));
   // Added by hand, under the name given
-  for (const [key, override] of overrides) if (override.name && !found.has(key) && (override.enabled ?? true)) found.set(key, override.name);
+  // (not an App the provider lists: one it lists and that is left out above, such as one that needs a setup that is not done, stays left out)
+  const listed = new Set((await prisma.providerApp.findMany({ where: { key: { in: [...overrides.keys()] } }, select: { key: true } })).map((row) => row.key));
+  for (const [key, override] of overrides) if (override.name && !found.has(key) && !listed.has(key) && (override.enabled ?? true)) found.set(key, override.name);
   const apps: { key: string; name: string; connectionId: string | null }[] = [];
   for (const [key, listedName] of found) {
     const override = overrides.get(key);

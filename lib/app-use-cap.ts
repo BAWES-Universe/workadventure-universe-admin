@@ -24,11 +24,12 @@ export type AppUseWritten = RecordedEvent & { stopped?: 'month' | 'person' | 'no
  */
 export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = new Date(), options: { exempt?: boolean } = {}): Promise<AppUseWritten> {
   const price = event.costMicros;
-  if (options.exempt || price === null || price <= 0 || event.payerKind !== 'universe') return recordMeterEvent(event);
   try {
+    // A free step, one on the person's own key and one not paid by Universe are written as they are, with no check of the Limits
+    if (options.exempt || price === null || price <= 0 || event.payerKind !== 'universe') return await recordMeterEvent(event);
     return await countedUnderLock(event, price, now);
   } catch (error) {
-    // The lock or the books did not answer in time: the use is held back (nothing was called), never let through unchecked and never a server error
+    // The lock or the books did not answer in time (or the write itself failed): the use is held back (nothing was called), never let through unchecked and never a server error
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
     return { recorded: false, conflict: false, stopped: 'busy' };
   }

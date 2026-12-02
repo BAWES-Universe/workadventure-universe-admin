@@ -61,9 +61,13 @@ export default function AppsAskedPage() {
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch('/api/admin/provider-apps/refresh', { method: 'POST' });
-      const body = (await response.json().catch(() => null)) as { outcome?: { status?: string } } | null;
+      const body = (await response.json().catch(() => null)) as { outcome?: { status?: string; count?: number; kept?: number } } | null;
       const status = body?.outcome?.status;
-      setRefreshNote(!response.ok || status === 'failed' ? askedWords.refreshFailed : status === 'held_back' ? askedWords.refreshHeld : status === 'busy' ? askedWords.refreshBusy : askedWords.refreshDone);
+      setRefreshNote(
+        !response.ok || status === 'failed' ? askedWords.refreshFailed : status === 'held_back' ? askedWords.refreshHeld(body?.outcome?.count, body?.outcome?.kept) : status === 'busy' ? askedWords.refreshBusy : askedWords.refreshDone,
+      );
+      // Only a list that was really read changes names and what needs setup: the report is read again then, not after a held back, busy or failed read
+      if (response.ok && status === 'refreshed') await load();
     } catch {
       setRefreshNote(askedWords.refreshFailed);
     } finally {
@@ -82,7 +86,7 @@ export default function AppsAskedPage() {
         stats={
           report && (
             <Figures>
-              <Figure value={report.needsSetup.length.toLocaleString('en')} label="Apps need setup" />
+              <Figure value={report.needsSetup.filter((row) => !row.done).length.toLocaleString('en')} label="Apps need setup" />
               <Figure value={report.unknown.length.toLocaleString('en')} label="names not in the list" />
             </Figures>
           )

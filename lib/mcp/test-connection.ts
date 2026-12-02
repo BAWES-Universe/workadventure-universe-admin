@@ -494,6 +494,13 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
 
     // Helper to send a single MCP JSON-RPC POST request to the server URL,
     // handling redirects with SSRF-safe redirect validation.
+    // A failed answer in words; a web page that has nothing at this address (not found, or no POST here) is a website, not a server that refused.
+    // The same for the address asked and the one a redirect led to.
+    async function describeStatusFailure(res: Response) {
+      const failure = await describeFailure(res, secrets);
+      return [404, 405, 410].includes(res.status) && isWebPage(res.headers.get('content-type'), failure.errorBody ?? '') ? { ...failure, error: NOT_AN_MCP_SERVER.website, plain: true } : failure;
+    }
+
     async function sendMcpRequest(body: string, expectedId: string | null): Promise<{
       success: boolean;
       data?: Record<string, unknown>;
@@ -533,14 +540,10 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
           };
         }
         const redirectUrl = new URL(location, server.serverUrl).toString();
-        const reached = await followRedirect(redirectUrl, headersForRedirect(server.serverUrl, redirectUrl, headers), body).catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : 'Redirect failure';
-          return { response: new Response(null, { status: 502, statusText: msg }), url: redirectUrl };
-        });
+        // A redirect that cannot be followed (refused address, no answer) throws to the catch below, which words it and tells "not reached" apart
+        const reached = await followRedirect(redirectUrl, headersForRedirect(server.serverUrl, redirectUrl, headers), body);
         const followed = reached.response;
-        if (!followed.ok) {
-          return await describeFailure(followed, secrets);
-        }
+        if (!followed.ok) return await describeStatusFailure(followed);
         const resHeaders: Record<string, string> = {};
         followed.headers.forEach((v: string, k: string) => { resHeaders[k] = v; });
         if (expectedId === null) await followed.body?.cancel().catch(() => undefined);
@@ -548,9 +551,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
       }
 
       if (!res.ok) {
-        const failure = await describeFailure(res, secrets);
-        // A web page that has nothing at this address (not found, or no POST here) is a website, not a server that refused
-        return [404, 405, 410].includes(res.status) && isWebPage(res.headers.get('content-type'), failure.errorBody ?? '') ? { ...failure, error: NOT_AN_MCP_SERVER.website, plain: true } : failure;
+        return await describeStatusFailure(res);
       }
 
       const resHeaders: Record<string, string> = {};

@@ -28,7 +28,13 @@ export function forgetLogos(): void {
 
 type Fetch = typeof fetch;
 
-async function download(first: string, doFetch: Fetch): Promise<Logo | null> {
+/** The provider could not answer right now (too many requests, busy, timed out): not a verdict on the logo, so it is not kept. */
+const TRANSIENT = Symbol('transient');
+
+/** A status that says "try again later", not "there is no such logo". */
+const isTransient = (status: number): boolean => status === 408 || status === 425 || status === 429 || status >= 500;
+
+async function download(first: string, doFetch: Fetch): Promise<Logo | null | typeof TRANSIENT> {
   let url = first;
   for (let hop = 0; hop <= MAX_HOPS; hop += 1) {
     const parsed = new URL(url);
@@ -42,7 +48,7 @@ async function download(first: string, doFetch: Fetch): Promise<Logo | null> {
       url = new URL(next, url).toString();
       continue;
     }
-    if (!response.ok) return null;
+    if (!response.ok) return isTransient(response.status) ? TRANSIENT : null;
     const contentType = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
     if (!TYPES.has(contentType)) return null;
     const declared = Number(response.headers.get('content-length'));
@@ -75,18 +81,27 @@ async function download(first: string, doFetch: Fetch): Promise<Logo | null> {
 
 /** The logo of a listed App, or null (not listed, no logo, not a picture, too big, not reachable). Never throws. */
 export async function logoOf(key: string, doFetch: Fetch = fetch): Promise<Logo | null> {
-  if (!isAppKey(key)) return null;
+  return (await logoResult(key, doFetch)).logo;
+}
+
+/**
+ * The logo, and whether a missing one is only for now. What is kept is a logo, or a verdict that does not change (not listed, no logo, not a
+ * picture, too big); a failure of the provider (busy, too many requests, no answer) is never kept, so the next ask tries again.
+ */
+export async function logoResult(key: string, doFetch: Fetch = fetch): Promise<{ logo: Logo | null; transient: boolean }> {
+  if (!isAppKey(key)) return { logo: null, transient: false };
   const hit = kept.get(key);
-  if (hit && Date.now() - hit.at < KEEP_MS) return hit.logo;
-  let logo: Logo | null = null;
+  if (hit && Date.now() - hit.at < KEEP_MS) return { logo: hit.logo, transient: false };
+  let logo: Logo | null | typeof TRANSIENT = null;
   try {
     const row = await prisma.providerApp.findUnique({ where: { key }, select: { logoUrl: true } });
     if (row?.logoUrl) logo = await download(row.logoUrl, doFetch);
   } catch (error) {
     console.error('[ProviderApps] Could not read a logo:', error instanceof Error ? error.message : 'unknown');
-    return null;
+    return { logo: null, transient: true };
   }
+  if (logo === TRANSIENT) return { logo: null, transient: true };
   if (kept.size >= MAX_KEPT) kept.clear();
   kept.set(key, { at: Date.now(), logo });
-  return logo;
+  return { logo, transient: false };
 }

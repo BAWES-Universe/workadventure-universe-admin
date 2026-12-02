@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter, AdapterError, type LinkAnswer } from '@/lib/app-adapter';
-import { resolveApp, resolveOnApp, pricedOwn } from '@/lib/provider-apps/resolve';
+import { resolveApp, resolveOnApp, pricedOwn, capExemptConnection } from '@/lib/provider-apps/resolve';
 import { connectableForPerson } from '@/lib/provider-apps/directory';
 import { providerDetail } from '@/lib/provider-apps/detail';
 import { createConnection } from '@/lib/app-connections';
@@ -65,7 +65,7 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
       async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
         const existing = await tx.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
-        if (existing) return await restartIfNotSignedIn(ownerId, existing, key, returnUrl, adapter, tx, app.authConfigId, app.connect === 'none');
+        if (existing) return await restartIfNotSignedIn(ownerId, existing, key, returnUrl, adapter, tx, app.authConfigId, app.connect);
         if (ownGitHub) return null;
 
         // An App that needs no sign-in has no sign-in setup at the provider (asking for one is refused for it) and no account: its link is made
@@ -73,7 +73,7 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
         if (app.connect === 'none') {
           const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
           try {
-            const connection = await createConnection(ownerId, { name: app.name, serverUrl: link.url, authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: key, providerAccountId: null }, tx);
+            const connection = await createConnection(ownerId, { name: app.name, serverUrl: link.url, authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: key, providerAccountId: null, connectKind: 'none' }, tx);
             await tx.appConnection.update({ where: { id: connection.id }, data: { providerConfirmedAt: new Date() } });
             return { id: connection.id, redirectUrl: null, created: true as boolean };
           } catch (error) {
@@ -95,6 +95,8 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
             source: 'ready_made',
             providerToolkit: key,
             providerAccountId: start.providerAccountId,
+            // How it was made: later pricing and the monthly ceiling follow this, whatever the App's kind becomes
+            connectKind: app.connect,
           }, tx);
           return { id: connection.id, redirectUrl: start.redirectUrl, created: true as boolean };
         } catch (error) {
@@ -178,9 +180,9 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
         try {
           made = await adapter.connectWithKey!({ person: ownerId, toolkit: key, scheme, fields: clean });
         } catch (error) {
-          // The provider answered no to these fields (a 4xx other than "too many"): said to the person; anything else is the provider being unavailable. Only the status is read, never a body.
+          // The provider answered no to these fields (a 4xx other than "too many", "payment required" and a refused key of Orbit's own): said to the person; anything else is the provider being unavailable. Only the status is read, never a body.
           const status = error instanceof AdapterError ? error.status : undefined;
-          if (status !== undefined && status >= 400 && status < 500 && status !== 429 && status !== 401 && status !== 403) return { status: 'refused' as const };
+          if (status !== undefined && status >= 400 && status < 500 && status !== 429 && status !== 402 && status !== 401 && status !== 403) return { status: 'refused' as const };
           console.error('[ReadyMade] Could not connect with a key:', error instanceof AdapterError ? `provider answered ${status ?? 'nothing'}` : 'failed');
           return { status: 'unavailable' as const };
         }
@@ -189,12 +191,12 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
         if (existing) {
           await tx.appConnection.update({
             where: { id: existing.id },
-            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date() },
+            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
           });
           return { status: 'done' as const, id: existing.id, created: false };
         }
         try {
-          const connection = await createConnection(ownerId, { name: app.name, serverUrl: link.url, authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: key, providerAccountId: made.providerAccountId }, tx);
+          const connection = await createConnection(ownerId, { name: app.name, serverUrl: link.url, authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: key, providerAccountId: made.providerAccountId, connectKind: 'key' }, tx);
           if (confirmedAt) await tx.appConnection.update({ where: { id: connection.id }, data: { providerConfirmedAt: confirmedAt } });
           return { status: 'done' as const, id: connection.id, created: true };
         } catch (error) {
@@ -220,15 +222,15 @@ async function restartIfNotSignedIn(
   adapter: NonNullable<ReturnType<typeof getAdapter>>,
   db: Prisma.TransactionClient | typeof prisma = prisma,
   authConfigId?: string | null,
-  noSignIn = false,
+  connectKind: 'none' | 'signIn' | 'key' | 'setup' = 'signIn',
 ): Promise<{ id: string; redirectUrl: string | null; created: false }> {
   // An App that needs no sign-in: nothing to sign in to. It reads connected; one that was marked lost is made again with a new link and confirmed.
-  if (noSignIn) {
+  if (connectKind === 'none') {
     if (existing.providerConfirmedAt && !existing.signInLostAt) return { id: existing.id, redirectUrl: null, created: false };
     const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
     await db.appConnection.update({
       where: { id: existing.id },
-      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date() },
+      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
     });
     return { id: existing.id, redirectUrl: null, created: false };
   }
@@ -243,7 +245,7 @@ async function restartIfNotSignedIn(
   const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
   await db.appConnection.update({
     where: { id: existing.id },
-    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date() },
+    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
   });
   return { id: existing.id, redirectUrl: start.redirectUrl, created: false };
 }
@@ -256,9 +258,11 @@ async function restartIfNotSignedIn(
  * month's free calls and the plan's credit are taken off at the account level (lib/composio-billing.ts), not here. A price a super
  * admin saved (`appUseMicros`) replaces the list price of each paid step.
  */
-async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute }) {
+async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
   const [settings, app, billing] = await Promise.all([getMeterSettings(), resolveApp(input.toolkit), readComposioBilling()]);
-  const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app), zdrOn: billing.zdrOn, direct: input.direct === true });
+  const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app, input.connectKind), zdrOn: billing.zdrOn, direct: input.direct === true });
+  // How the connection was made decides this, not what the App's kind is now (it can change at the provider); an older connection that recorded none follows the App
+  const exempt = capExemptConnection(app, input.connectKind);
   const steps = priced.executions + priced.sandboxRuns;
   // Which route this run takes (spec section 21), written on its line. What a PERSON is priced is never read from here: `listMicros`
   // is the same figure on either route, so a move changes only what the run costs us.
@@ -296,15 +300,15 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
       listMicros: priced.listMicros,
       tier: priced.tier,
       tierVerified: priced.tierVerified,
-      ownAuth: pricedOwn(app),
-      ...(app?.connect === 'key' ? { capExempt: true } : {}),
+      ownAuth: pricedOwn(app, input.connectKind),
+      ...(exempt ? { capExempt: true } : {}),
       executions: priced.executions,
       sandboxRuns: priced.sandboxRuns,
       zdrCalls: priced.zdrCalls,
       directCalls: priced.directCalls,
       ...(Object.keys(priced.inner).length > 0 ? { inner: priced.inner } : {}),
     },
-  }, new Date(), { exempt: app?.connect === 'key' });
+  }, new Date(), { exempt });
   return { ...recorded, eventId, provider: provider as 'composio' | 'universe', steps };
 }
 
@@ -394,7 +398,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
-    written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route });
+    written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: connection.connectKind });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id) };
     if (!written.recorded) return { status: 'already_asked' };
   }
@@ -487,7 +491,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   const route = await routeForRun(toolkit);
   if (route.provider === 'universe' && !route.own) return { status: 'unavailable' };
 
-  const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route });
+  const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
   if (written.stopped) return { status: 'done', ok: false, data: { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 

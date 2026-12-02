@@ -114,7 +114,9 @@ export function rowFrom(raw: unknown, index: number): AppRowValues | null {
   let logoUrl: string | null = null;
   try {
     const url = new URL(logo);
-    if (url.protocol === 'https:' && url.hostname === LOGO_HOST && !url.username && !url.password && !url.port && logo.length <= 500) logoUrl = url.toString();
+    // The address as it is written down (what is stored and later fetched) is the one measured, not the one the provider sent
+    const written = url.toString();
+    if (url.protocol === 'https:' && url.hostname === LOGO_HOST && !url.username && !url.password && !url.port && written.length <= 500) logoUrl = written;
   } catch {
     // Not a link: no logo
   }

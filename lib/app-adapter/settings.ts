@@ -82,6 +82,15 @@ export async function readOverrides(): Promise<Map<string, AppOverride>> {
 }
 
 /**
+ * Whether a super admin has turned the App off, read from the database now and not from what is kept (which is up to a few seconds old in
+ * another process). For an App whose use moves money or posts in public: turning it off must stop a connect or a use at once, everywhere.
+ */
+export async function isTurnedOffNow(key: string): Promise<boolean> {
+  const row = await prisma.appSetting.findUnique({ where: { key: SETTING_KEY } });
+  return readOverridesOf(row?.value).get(key)?.enabled === false;
+}
+
+/**
  * The Apps a super admin changed or added, with their names (from the change, else from the provider's list): [] when none. Not the list
  * of Apps people see (that is the provider's list, in lib/provider-apps): only what is set by hand.
  */
@@ -102,6 +111,15 @@ export async function readReadyMadeApps(): Promise<ReadyMadeApp[]> {
 
 /** A super admin's change: each key set, or removed with null (an App then goes back to what the provider's list says). Only the keys it names change, and within a key only the fields it names (null clears one). */
 export async function saveReadyMadeApps(change: z.infer<typeof readyMadeSettingsSchema>, userId: string): Promise<ReadyMadeApp[]> {
+  await changeReadyMadeApps(change, userId);
+  return readReadyMadeApps();
+}
+
+/**
+ * Only the change: once this answers, it is committed (and the cached read is dropped). Reading the settings back is a separate step
+ * (`saveReadyMadeApps`), so a caller that must tell "not saved" from "saved, but the read after it failed" can.
+ */
+export async function changeReadyMadeApps(change: z.infer<typeof readyMadeSettingsSchema>, userId: string): Promise<void> {
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('ready-made-apps'))`;
     const row = await tx.appSetting.findUnique({ where: { key: SETTING_KEY } });
@@ -121,7 +139,6 @@ export async function saveReadyMadeApps(change: z.infer<typeof readyMadeSettings
     await tx.appSetting.upsert({ where: { key: SETTING_KEY }, create: { key: SETTING_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
   });
   forgetOverrides();
-  return readReadyMadeApps();
 }
 
 export const authConfigFor = async (key: string): Promise<string | null> => {

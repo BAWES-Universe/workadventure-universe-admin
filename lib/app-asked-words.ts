@@ -21,7 +21,8 @@ export const askedWords = {
   refresh: 'Read the list now',
   refreshing: 'Reading the list…',
   refreshFailed: 'Could not read the list. Try again in a moment.',
-  refreshHeld: 'The list came back much shorter than the one kept, so it was not used. Nothing changed.',
+  refreshHeld: (listed?: number, kept?: number) =>
+    `The list came back much shorter${typeof listed === 'number' && typeof kept === 'number' ? ` (${listed.toLocaleString('en')} Apps, against ${kept.toLocaleString('en')} kept)` : ''} than the one kept, so it was not used and nothing changed. If it stays short for 6 hours and 3 reads in a row, it is taken.`,
   refreshBusy: 'The list is being read already. Try again in a moment.',
   refreshDone: 'The list is up to date.',
   oneTime: 'Once, for everyone in Universe.',

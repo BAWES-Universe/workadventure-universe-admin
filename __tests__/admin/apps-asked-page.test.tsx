@@ -132,4 +132,35 @@ describe('Apps people asked for', () => {
     fireEvent.click(screen.getByTestId('apps-asked-refresh'));
     expect(await screen.findByTestId('apps-asked-refresh-note')).toHaveTextContent('much shorter');
   });
+
+  it('counts only the Apps still waiting for a setup in the figure, and keeps the finished ones in the list', async () => {
+    const done = { needsSetup: [...report.needsSetup, { key: 'shopify', name: 'Shopify', people: 2, waiting: 0, setupKind: 'oauth', done: true }], unknown: [] };
+    fetchMock.mockImplementation((url: string) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url === '/api/admin/app-asks' ? done : {}) }));
+    render(<AppsAskedPage />);
+    expect(await screen.findByTestId('apps-asked-row-shopify')).toBeInTheDocument();
+    expect(screen.getByText('Apps need setup').parentElement).toHaveTextContent(/^2\s*Apps need setup/);
+  });
+
+  it('reads the report again only after a list that was really read, and says how short a held back list was', async () => {
+    serve();
+    render(<AppsAskedPage />);
+    await screen.findByTestId('apps-asked-row-buffer');
+    const reads = () => fetchMock.mock.calls.filter(([url]) => url === '/api/admin/app-asks').length;
+    expect(reads()).toBe(1);
+    const answer = (outcome: Record<string, unknown>) =>
+      fetchMock.mockImplementation((url: string) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url.endsWith('/refresh') ? { outcome } : report) }));
+    for (const outcome of [{ status: 'held_back', count: 10, kept: 2000 }, { status: 'busy' }, { status: 'failed' }]) {
+      answer(outcome);
+      fireEvent.click(screen.getByTestId('apps-asked-refresh'));
+      await waitFor(() => expect(screen.getByTestId('apps-asked-refresh')).not.toBeDisabled());
+    }
+    expect(reads()).toBe(1);
+    answer({ status: 'held_back', count: 10, kept: 2000 });
+    fireEvent.click(screen.getByTestId('apps-asked-refresh'));
+    expect(await screen.findByTestId('apps-asked-refresh-note')).toHaveTextContent('10 Apps, against 2,000 kept');
+    answer({ status: 'refreshed', count: 2000 });
+    fireEvent.click(screen.getByTestId('apps-asked-refresh'));
+    await waitFor(() => expect(reads()).toBe(2));
+    expect(await screen.findByTestId('apps-asked-refresh-note')).toHaveTextContent('up to date');
+  });
 });

@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db';
-import { askKey, hashOf, recordAppAsk } from '@/lib/app-demand';
+import { askKey, availableAsks, hashOf, recordAppAsk } from '@/lib/app-demand';
 import { readOverrides } from '@/lib/app-adapter/settings';
 import { namesOf, resolveApp } from '@/lib/provider-apps/resolve';
 
@@ -17,6 +17,10 @@ export async function askForSetup(personId: string, key: string): Promise<AskFor
   // An App a person can already connect has nothing to ask for
   if (app.connect !== 'setup') return { asked: false, reason: 'no_setup_needed' };
   await prisma.appSetupAsk.createMany({ data: [{ appKey: key, personId }], skipDuplicates: true });
+  // The setup may have been saved between the check above and the insert (its "mark everyone ready" ran before this row was there): the App
+  // is read again, and one that no longer needs setup has its asks marked ready now, this one included, so no ask is left waiting for good
+  const now = await resolveApp(key);
+  if (now && now.connect !== 'setup') await markAsksReady(key);
   return { asked: true };
 }
 
@@ -51,18 +55,29 @@ const SHOWN = 100;
 
 export async function askedReport(now: Date = new Date()): Promise<AskedReport> {
   const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - UNKNOWN_DAYS * 24 * 60 * 60 * 1000);
+  // A name that is an App on a list now (its cleaned name or its key, the same rule as the demand page) was asked for before it was there, or
+  // while Apps were off: it is no missing App any more, and is left out
+  const there = await availableAsks([]);
   const [asks, unknown] = await Promise.all([
     prisma.appSetupAsk.groupBy({ by: ['appKey'], _count: { _all: true } }),
     prisma.$queryRaw<{ name: string; people: number }[]>`
-      SELECT MIN("name") AS name, COUNT(DISTINCT "person_key")::int AS people FROM "app_asks" WHERE "day" >= ${since}
+      SELECT MIN("name") AS name, COUNT(DISTINCT "person_key")::int AS people FROM "app_asks"
+      WHERE "day" >= ${since} AND "name_key" <> ALL(${there.keys}::text[]) AND regexp_replace("name_key", '[^a-z0-9]+', '', 'g') <> ALL(${there.slugs}::text[])
       GROUP BY "name_key" ORDER BY people DESC, MIN("name") ASC LIMIT ${SHOWN}`,
   ]);
-  const waiting = await prisma.appSetupAsk.groupBy({ by: ['appKey'], where: { readyAt: null }, _count: { _all: true } });
-  const waits = new Map(waiting.map((row) => [row.appKey, row._count._all]));
+  let waiting = await prisma.appSetupAsk.groupBy({ by: ['appKey'], where: { readyAt: null }, _count: { _all: true } });
   const keys = asks.map((row) => row.appKey);
   const [names, rows] = await Promise.all([namesOf(keys), prisma.providerApp.findMany({ where: { key: { in: keys } }, select: { key: true, authSchemes: true } })]);
   const schemes = new Map(rows.map((row) => [row.key, row.authSchemes]));
   const resolved = await Promise.all(keys.map((key) => resolveApp(key)));
+  // An App that is set up has no one waiting: asks left waiting by a save that could not mark them (lib/provider-apps/setup.ts) are marked now, from the setup that is there
+  const stuck = waiting.filter((row) => resolved[keys.indexOf(row.appKey)]?.authConfigId != null).map((row) => row.appKey);
+  if (stuck.length > 0) {
+    const marked = await Promise.all(stuck.map((key) => markAsksReady(key, now).then(() => true, () => false)));
+    const cleared = new Set(stuck.filter((_, index) => marked[index]));
+    waiting = waiting.filter((row) => !cleared.has(row.appKey));
+  }
+  const waits = new Map(waiting.map((row) => [row.appKey, row._count._all]));
   const needsSetup = asks
     .map((row, index) => ({
       key: row.appKey,

@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getAdapter, type ProviderAction } from '@/lib/app-adapter';
 import type { Heading } from '@/lib/mcp-tool-policy';
 import { acceptSorterPick, actionTitle, sortAction, withoutProvider } from '@/lib/app-actions/sort';
+import { readOverrides } from '@/lib/app-adapter/settings';
 import { ownActionList, type OwnAction } from '@/lib/github/actions';
 
 /**
@@ -52,6 +53,9 @@ const fromOwnList = (list: readonly OwnAction[]): ListedAction[] =>
 
 /** The reader's claim ran out and another reader took the App's list: what this one read is not written. */
 class ClaimLost extends Error {}
+
+/** The provider's list of Apps does not hold this App yet, so its groups are not known: nothing of the read is written. */
+class NoProviderRow extends Error {}
 
 /** Whether the list was read and saved now. False when another reader holds it, or the provider could not be asked (the list stays as it was). */
 export function refreshAppActions(toolkit: string): Promise<boolean> {
@@ -117,6 +121,11 @@ async function readAndSave(toolkit: string): Promise<boolean> {
       console.error('[AppActions] A read of an App’s actions ended after its claim ran out: nothing of it is written');
       return false;
     }
+    if (error instanceof NoProviderRow) {
+      console.error('[AppActions] The provider’s list of Apps does not hold this App yet: its actions are not saved until it does');
+      await backOff();
+      return false;
+    }
     Sentry.captureException(error, { tags: { area: 'app-actions' } });
     console.error('[AppActions] Could not save the actions of an App:', error instanceof Error ? error.message : 'unknown');
     await backOff();
@@ -125,13 +134,19 @@ async function readAndSave(toolkit: string): Promise<boolean> {
 }
 
 async function save(toolkit: string, listed: readonly ListedAction[], claim: Date): Promise<void> {
-  // The App's groups (money and social media Apps ask first, lib/app-actions/sort.ts): read from the cached list, none for an App it does not hold
-  const groups = (await prisma.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } }))?.groups;
   await prisma.$transaction(
     async (tx) => {
       // Only while this reader still holds the list: the row stays locked to the end, so no other reader can take it in between
       const held = await tx.appActionCatalog.updateMany({ where: { toolkit, claimedUntil: { equals: claim, gt: new Date() } }, data: { claimedUntil: claim } });
       if (held.count !== 1) throw new ClaimLost();
+      // The App's groups (money and social media Apps ask first, lib/app-actions/sort.ts), read here, with the App's list held: a read of
+      // the provider's list that changes them waits for this save (it needs this row too) and then makes the list read again, so a heading
+      // is never left sorted by groups that are no longer the App's. An App the cached list does not hold yet is not saved at all: a heading
+      // decided without its groups could let a money action run without asking, and the next read, once the row is there, saves the right one.
+      const providerRow = await tx.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } });
+      // (An App a super admin added by hand, which the provider's list does not hold and never will, has no groups to wait for.)
+      if (!providerRow && listed.some((action) => !action.own) && !(await readOverrides()).get(toolkit)?.name) throw new NoProviderRow();
+      const groups = providerRow?.groups;
       const before = await tx.appAction.findMany({ where: { toolkit }, select: { id: true, slug: true, title: true, description: true, heading: true, source: true, catalogVersion: true, position: true } });
       const bySlug = new Map(before.map((row) => [row.slug, row]));
       const fresh: { toolkit: string; slug: string; title: string; description: string | null; heading: string; source: string; catalogVersion: string | null; position: number }[] = [];

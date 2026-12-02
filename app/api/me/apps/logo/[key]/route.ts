@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adapterIsOn } from '@/lib/app-adapter';
-import { logoOf } from '@/lib/provider-apps/logo';
+import { logoResult } from '@/lib/provider-apps/logo';
 
 export const runtime = 'nodejs';
 
@@ -16,8 +16,9 @@ const answer = (status: number) => new NextResponse(null, { status, headers: { '
 export async function GET(_request: NextRequest, { params }: Params) {
   if (!adapterIsOn()) return answer(404);
   const { key } = await params;
-  const logo = await logoOf(key);
-  if (!logo) return answer(404);
+  const { logo, transient } = await logoResult(key);
+  // The provider could not answer just now: not a 404 that browsers and caches would keep, so the logo comes the next time it is asked for
+  if (!logo) return answer(transient ? 503 : 404);
   return new NextResponse(Buffer.from(logo.bytes), {
     status: 200,
     headers: {

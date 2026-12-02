@@ -34,7 +34,7 @@ export async function GET(request: NextRequest, { params }: Params) {
 
 /**
  * POST /api/admin/provider-apps/:key/setup { clientId, clientSecret, extra? } (`extra`: { [name]: value } for what `extraFields` of the GET lists) - "Save and test". The secret goes to the provider and nowhere else: it
- * is never saved, returned, logged or written to the audit. Answers { ok: true, readyFor } (how many people who asked are now told).
+ * is never saved, returned, logged or written to the audit. Answers { ok: true, readyFor } (how many people who asked are now told; `readyPending: true` when the setup is saved but they could not be marked yet: they are marked when the asks are next read).
  */
 export async function POST(request: NextRequest, { params }: Params) {
   const user = await superAdmin(request);
@@ -46,7 +46,7 @@ export async function POST(request: NextRequest, { params }: Params) {
   if (!body || typeof body !== 'object') return quiet(NextResponse.json({ error: 'Invalid input data' }, { status: 400 }));
   try {
     const done = await saveSetup({ key, clientId: body.clientId, clientSecret: body.clientSecret, extra: body.extra, userId: user.id });
-    return quiet(NextResponse.json({ ok: true, readyFor: done.readyFor }));
+    return quiet(NextResponse.json({ ok: true, readyFor: done.readyFor, ...(done.readyPending ? { readyPending: true } : {}) }));
   } catch (error) {
     if (error instanceof SetupError) {
       const words: Record<SetupError['code'], [number, string]> = {

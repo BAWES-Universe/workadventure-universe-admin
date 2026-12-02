@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import { duplicatesOf, rowFrom, type AppRowValues } from '@/lib/provider-apps/values';
+import { asksFirstApp } from '@/lib/app-actions/sort';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
 
 /**
@@ -111,7 +112,8 @@ async function save(fresh: readonly AppRowValues[], claim: Date, now: Date): Pro
       // Only while this reader still holds the list; the row stays locked to the end
       const held = await tx.providerAppSync.updateMany({ where: { id: 'main', claimedUntil: { equals: claim, gt: new Date() } }, data: { claimedUntil: claim } });
       if (held.count !== 1) throw new ClaimLost();
-      const before = new Set((await tx.providerApp.findMany({ select: { key: true } })).map((row) => row.key));
+      const oldRows = await tx.providerApp.findMany({ select: { key: true, groups: true } });
+      const before = new Set(oldRows.map((row) => row.key));
       // One statement for the whole list: every App is added or brought up to date, and seen now (so no longer missing)
       const json = JSON.stringify(
         fresh.map((row) => ({
@@ -138,6 +140,14 @@ async function save(fresh: readonly AppRowValues[], claim: Date, now: Date): Pro
           "categories" = EXCLUDED."categories", "groups" = EXCLUDED."groups", "connect" = EXCLUDED."connect", "auth_schemes" = EXCLUDED."auth_schemes",
           "logo_url" = EXCLUDED."logo_url", "actions_count" = EXCLUDED."actions_count", "provider_order" = EXCLUDED."provider_order",
           "last_seen_at" = EXCLUDED."last_seen_at", "missing_since" = NULL`;
+      // An App that now asks first (or no longer does) has its actions sorted again. The row of its list is locked here, so a save of its
+      // actions that is under way ends first (it reads the groups with the list held); the list is then read again (a day old counts as stale)
+      // and sorted by the new groups. No stored heading is left from the old ones.
+      const wasAskFirst = new Map(oldRows.map((row) => [row.key, asksFirstApp(row.groups)]));
+      const flipped = fresh.filter((row) => before.has(row.key) && wasAskFirst.get(row.key) !== asksFirstApp(row.groups)).map((row) => row.key);
+      if (flipped.length > 0) {
+        await tx.$executeRaw`UPDATE "app_action_catalogs" SET "refreshed_at" = to_timestamp(0), "retry_after" = NULL WHERE "toolkit" = ANY(${flipped}::text[]) AND "refreshed_at" IS NOT NULL`;
+      }
       // Not in this read: marked, never deleted
       const seen = fresh.map((row) => row.key);
       const marked = await tx.$executeRaw`UPDATE "provider_apps" SET "missing_since" = ${now} WHERE "missing_since" IS NULL AND "key" <> ALL(${seen}::text[])`;
