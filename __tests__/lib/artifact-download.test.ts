@@ -266,6 +266,13 @@ describe('hard breaks in the Markdown file', () => {
     expect(withHardBreaks('>\tq\n>\tr\n')).toBe('>\tq  \n>\tr\n');
   });
 
+  it('leaves a paragraph as it is when a code span runs over two lines, and still changes the paragraphs around it', () => {
+    // The two spaces would become part of the code, which the page draws with one space where the new line was
+    expect(withHardBreaks('`a\nb`\n')).toBe('`a\nb`\n');
+    expect(withHardBreaks('x\ny\n\nHas `a\nb` here\n\nz\nw\n')).toBe('x  \ny\n\nHas `a\nb` here\n\nz  \nw\n');
+    expect(withHardBreaks('- p\n  q\n- `a\n  b`\n')).toBe('- p  \n  q\n- `a\n  b`\n');
+  });
+
   it('is what the Markdown file holds', async () => {
     expect(await markdownFile('Owner: Sara\nStatus: done\n').text()).toBe('Owner: Sara  \nStatus: done\n');
   });

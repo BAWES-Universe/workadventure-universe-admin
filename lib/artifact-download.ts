@@ -141,7 +141,9 @@ function hardenParagraph(raw: string): string {
   const lines = body.split('\n');
   const last = lines.length - 1;
   const kept = lines.map((line, index) => (index === last || endsInHardBreak(line) ? line : line.replace(/[ \t]+$/, '') + HARD_BREAK));
-  return kept.join('\n') + raw.slice(body.length);
+  const hardened = kept.join('\n') + raw.slice(body.length);
+  // A paragraph that would be drawn differently (a `code span` over two lines would hold the two spaces) stays as it is
+  return drawn(hardened, false) === drawn(raw, true) ? hardened : raw;
 }
 
 /** The start of a quoted line: up to three spaces, the ">" and one space (or tab) after it. */
@@ -226,11 +228,18 @@ export function withHardBreaks(markdown: string): string {
 
 /** What the page draws for a text, with the line breaks written the same way whichever way they came about, to compare two texts. */
 function drawn(text: string, breaks: boolean): string {
-  return (marked.parse(text, { gfm: true, breaks, async: false }) as string)
+  // Code keeps every space it has, so it is compared as it is, outside the text that is made level
+  const codes: string[] = [];
+  const level = (marked.parse(text, { gfm: true, breaks, async: false }) as string)
+    .replace(/<code[\s\S]*?<\/code>/g, (code) => {
+      codes.push(code);
+      return '<code/>';
+    })
     .replace(/<br\s*\/?>\n?/g, '<br>')
     .replace(/\s*(<[^>]+>)\s*/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
+  return level + '\u0000' + codes.join('\u0000');
 }
 
 /** The Markdown file: the document's text, with the new lines it keeps written so every reader keeps them. */
