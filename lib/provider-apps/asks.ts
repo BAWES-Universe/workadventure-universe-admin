@@ -70,8 +70,10 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
   const [names, rows] = await Promise.all([namesOf(keys), prisma.providerApp.findMany({ where: { key: { in: keys } }, select: { key: true, authSchemes: true } })]);
   const schemes = new Map(rows.map((row) => [row.key, row.authSchemes]));
   const resolved = await Promise.all(keys.map((key) => resolveApp(key)));
-  // An App that is set up has no one waiting: asks left waiting by a save that could not mark them (lib/provider-apps/setup.ts) are marked now, from the setup that is there
-  const stuck = waiting.filter((row) => resolved[keys.indexOf(row.appKey)]?.authConfigId != null).map((row) => row.appKey);
+  // An App that is set up, or that no longer needs a setup at all (the list now says it connects another way), has no one waiting: asks left
+  // waiting by a save that could not mark them (lib/provider-apps/setup.ts) are marked now, from what is there
+  const settled = (app: (typeof resolved)[number]) => app != null && (app.authConfigId != null || app.connect !== 'setup');
+  const stuck = waiting.filter((row) => settled(resolved[keys.indexOf(row.appKey)])).map((row) => row.appKey);
   if (stuck.length > 0) {
     const marked = await Promise.all(stuck.map((key) => markAsksReady(key, now).then(() => true, () => false)));
     const cleared = new Set(stuck.filter((_, index) => marked[index]));
@@ -90,7 +92,7 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
       told: told.get(row.appKey) ?? 0,
       // No setup is offered for an App that needs no sign-in
       setupKind: resolved[index]?.baseConnect !== 'none' && (schemes.get(row.appKey) ?? []).includes('OAUTH2') ? ('oauth' as const) : ('other' as const),
-      done: resolved[index]?.authConfigId != null,
+      done: settled(resolved[index]),
     }))
     .sort((a, b) => b.people - a.people || a.name.localeCompare(b.name))
     .slice(0, SHOWN);

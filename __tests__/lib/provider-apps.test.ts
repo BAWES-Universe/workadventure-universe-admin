@@ -188,6 +188,15 @@ describe('one App shown for one name', () => {
     expect(duplicatesOf([a]).size).toBe(0);
   });
 
+  it('shows one the provider’s list still holds before one it dropped, whatever the dropped one was', () => {
+    const gone = { key: 'xx', nameKey: 'xx', connect: 'signIn', mcpName: false, providerOrder: 1, missing: true };
+    const live = { key: 'xx_mcp', nameKey: 'xx', connect: 'key', mcpName: true, providerOrder: 9, missing: false };
+    expect(duplicatesOf([gone, live]).get('xx')).toBe('xx_mcp');
+    expect(duplicatesOf([gone, live]).has('xx_mcp')).toBe(false);
+    // Both dropped: the usual order
+    expect(duplicatesOf([gone, { ...live, missing: true }]).get('xx_mcp')).toBe('xx');
+  });
+
   it('is stable whatever order the rows come in', () => {
     const forward = duplicatesOf(rows);
     const backward = duplicatesOf([...rows].reverse());

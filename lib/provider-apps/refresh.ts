@@ -168,14 +168,17 @@ async function save(fresh: readonly AppRowValues[], claim: Date, now: Date): Pro
       if (flipped.length > 0) {
         await tx.$executeRaw`UPDATE "app_action_catalogs" SET "refreshed_at" = TIMESTAMP 'epoch', "retry_after" = NULL WHERE "toolkit" = ANY(${flipped}::text[]) AND "refreshed_at" IS NOT NULL`;
       }
+      // An App the list no longer says needs a setup (it now connects by a sign-in, a key or nothing): whoever asked for it is told it is ready
+      const ready = fresh.filter((row) => row.connect !== 'setup').map((row) => row.key);
+      await tx.$executeRaw`UPDATE "app_setup_asks" SET "ready_at" = ${now}, "notified_at" = NULL, "claimed_at" = NULL WHERE "ready_at" IS NULL AND "app_key" = ANY(${ready}::text[])`;
       // Not in this read: marked, never deleted
       const seen = fresh.map((row) => row.key);
       const marked = await tx.$executeRaw`UPDATE "provider_apps" SET "missing_since" = ${now} WHERE "missing_since" IS NULL AND "key" <> ALL(${seen}::text[])`;
 
       // Two Apps with one cleaned name show once (the ones not seen now are weighed too: they still work)
-      const all = await tx.providerApp.findMany({ select: { key: true, nameKey: true, connect: true, providerOrder: true, duplicateOf: true } });
+      const all = await tx.providerApp.findMany({ select: { key: true, nameKey: true, connect: true, providerOrder: true, duplicateOf: true, missingSince: true } });
       const flags = new Map(fresh.map((row) => [row.key, row.mcpName]));
-      const hidden = duplicatesOf(all.map((row) => ({ ...row, mcpName: flags.get(row.key) ?? /(^|_)mcp$/.test(row.key) })));
+      const hidden = duplicatesOf(all.map((row) => ({ ...row, mcpName: flags.get(row.key) ?? /(^|_)mcp$/.test(row.key), missing: row.missingSince !== null })));
       const changes = all.filter((row) => (hidden.get(row.key) ?? null) !== row.duplicateOf).map((row) => ({ key: row.key, duplicate_of: hidden.get(row.key) ?? null }));
       if (changes.length > 0) {
         await tx.$executeRaw`

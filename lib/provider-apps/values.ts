@@ -143,7 +143,7 @@ export function rowFrom(raw: unknown, index: number): AppRowValues | null {
  * then the one that is not an "MCP" one, then the earlier in the provider's order. Returns, for each App that is NOT shown, the key of the one
  * that is. Keys never change: the hidden one still works by its key.
  */
-export function duplicatesOf(rows: readonly { key: string; nameKey: string; connect: string; mcpName: boolean; providerOrder: number }[]): Map<string, string> {
+export function duplicatesOf(rows: readonly { key: string; nameKey: string; connect: string; mcpName: boolean; providerOrder: number; missing?: boolean }[]): Map<string, string> {
   const byName = new Map<string, typeof rows[number][]>();
   for (const row of rows) {
     const list = byName.get(row.nameKey);
@@ -155,6 +155,8 @@ export function duplicatesOf(rows: readonly { key: string; nameKey: string; conn
     if (list.length < 2) continue;
     const ordered = [...list].sort(
       (a, b) =>
+        // One the provider's list still holds is shown before one it dropped (whose kind and place are as they were when it was last seen)
+        Number(a.missing === true) - Number(b.missing === true) ||
         (CONNECT_RANK[a.connect as Connect] ?? 9) - (CONNECT_RANK[b.connect as Connect] ?? 9) ||
         Number(a.mcpName) - Number(b.mcpName) ||
         a.providerOrder - b.providerOrder ||

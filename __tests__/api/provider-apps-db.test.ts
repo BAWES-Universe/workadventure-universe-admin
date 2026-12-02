@@ -1459,6 +1459,31 @@ run('every App the provider lists, in a real database', () => {
       expect(await headings()).toEqual({ STRIPE_GET_CHARGE: 'changesThings', STRIPE_GET_BALANCE: 'looksUp' });
     });
 
+    it('shows the twin the list still holds, not one it dropped', async () => {
+      await load();
+      expect((await prisma.providerApp.findUniqueOrThrow({ where: { key: 'github_mcp' } })).duplicateOf).toBe('github');
+      await load(fake(everything.filter((item) => keyOf(item) !== 'github')));
+      expect((await prisma.providerApp.findUniqueOrThrow({ where: { key: 'github' } })).missingSince).not.toBeNull();
+      expect((await prisma.providerApp.findUniqueOrThrow({ where: { key: 'github_mcp' } })).duplicateOf).toBeNull();
+      expect((await prisma.providerApp.findUniqueOrThrow({ where: { key: 'github' } })).duplicateOf).toBe('github_mcp');
+    });
+
+    it('tells whoever asked for an App that needed a setup once the list says it no longer does', async () => {
+      await load();
+      expect(await askForSetup(sara, 'buffer')).toEqual({ asked: true });
+      const asked = () => prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer', personId: sara } });
+      expect((await asked()).readyAt).toBeNull();
+      // The provider now signs people in to it itself
+      const managed = everything.map((item) => (keyOf(item) === 'buffer' ? { ...(item as object), composio_managed_auth_schemes: ['OAUTH2'] } : item));
+      await load(fake(managed));
+      expect((await asked()).readyAt).not.toBeNull();
+      // An ask left waiting anyway (a save that could not mark it) is marked by the report, and the App is shown as done
+      await prisma.appSetupAsk.updateMany({ where: { appKey: 'buffer' }, data: { readyAt: null } });
+      const row = (await askedReport()).needsSetup.find((entry) => entry.key === 'buffer');
+      expect(row).toMatchObject({ waiting: 0, done: true });
+      expect((await asked()).readyAt).not.toBeNull();
+    });
+
     it('sorts the actions of an App named by hand again once the list holds it as a money App', async () => {
       // No list of Apps yet: the App a super admin named is saved with no groups known, so its tagged look-up is not asked first
       await saveReadyMadeApps({ apps: { stripe: { name: 'Pay' } } }, boss);
