@@ -35,7 +35,7 @@ export async function myAsks(personId: string): Promise<MyAsk[]> {
 
 /** The super admin has set the App up: everyone who asked for it is marked ready. Answers how many. */
 export async function markAsksReady(key: string, now: Date = new Date()): Promise<number> {
-  const done = await prisma.appSetupAsk.updateMany({ where: { appKey: key, readyAt: null }, data: { readyAt: now } });
+  const done = await prisma.appSetupAsk.updateMany({ where: { appKey: key, readyAt: null }, data: { readyAt: now, notifiedAt: null } });
   return done.count;
 }
 
@@ -100,4 +100,39 @@ export async function askForAppByName(personId: string, name: string): Promise<A
   if (outcome.reason === 'not_a_name') return { asked: false, error: 'not_a_name' };
   // Already there (a name on a list that is not the provider's: no App page to open) or the day's limit: nothing to count
   return outcome.reason === 'limit' ? { asked: true } : { asked: false, key: null };
+}
+
+const CLAIM_MAX = 5;
+
+/**
+ * The Apps this person asked for that are ready and that nobody has told them about yet, each marked as told in the same statement (a
+ * conditional update that returns only the rows it changed), so two Bricks answering at once never both say it. Apps a super admin has since
+ * turned off, or that are no longer listed, are left alone (still not told). At most 5 at a time, oldest first.
+ */
+export async function claimReadyAsks(personId: string, now: Date = new Date()): Promise<{ key: string; name: string }[]> {
+  const waiting = await prisma.appSetupAsk.findMany({ where: { personId, readyAt: { not: null }, notifiedAt: null }, orderBy: [{ readyAt: 'asc' }, { appKey: 'asc' }], select: { id: true, appKey: true } });
+  if (waiting.length === 0) return [];
+  const usable: { id: string; appKey: string }[] = [];
+  for (const row of waiting) {
+    const app = await resolveApp(row.appKey);
+    if (app?.enabled) usable.push(row);
+    if (usable.length >= CLAIM_MAX) break;
+  }
+  if (usable.length === 0) return [];
+  const claimed = await prisma.$queryRaw<{ app_key: string }[]>`
+    UPDATE "app_setup_asks" SET "notified_at" = ${now}
+    WHERE "person_id" = ${personId} AND "ready_at" IS NOT NULL AND "notified_at" IS NULL AND "id" = ANY(${usable.map((row) => row.id)}::text[])
+    RETURNING "app_key"`;
+  const names = await namesOf(claimed.map((row) => row.app_key));
+  const order = new Map(usable.map((row, index) => [row.appKey, index]));
+  return claimed
+    .map((row) => ({ key: row.app_key, name: names.get(row.app_key) ?? row.app_key }))
+    .sort((a, b) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0));
+}
+
+/** A note that did not get out: these Apps of this person (and no one else's) are told again on the next reply. */
+export async function releaseReadyAsks(personId: string, keys: readonly string[]): Promise<number> {
+  const clean = keys.filter((key) => typeof key === 'string' && key.length > 0 && key.length <= 60).slice(0, 50);
+  if (clean.length === 0) return 0;
+  return (await prisma.appSetupAsk.updateMany({ where: { personId, appKey: { in: clean }, readyAt: { not: null } }, data: { notifiedAt: null } })).count;
 }

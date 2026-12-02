@@ -4603,6 +4603,8 @@ model AppSetupAsk {
   person    User      @relation("AppSetupAskPerson", fields: [personId], references: [id], onDelete: Cascade)
   createdAt DateTime  @default(now()) @map("created_at")
   readyAt   DateTime? @map("ready_at")
+  // When the person was told in chat that it is ready (a claim by a Brick sets it; a note that did not get out clears it). Null: not told yet.
+  notifiedAt DateTime? @map("notified_at")
 
   @@unique([appKey, personId])
   @@index([personId])

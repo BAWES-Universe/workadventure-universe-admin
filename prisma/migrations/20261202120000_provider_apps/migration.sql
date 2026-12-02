@@ -42,6 +42,7 @@ CREATE TABLE "app_setup_asks" (
     "person_id" TEXT NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "ready_at" TIMESTAMP(3),
+    "notified_at" TIMESTAMP(3),
 
     CONSTRAINT "app_setup_asks_pkey" PRIMARY KEY ("id")
 );
