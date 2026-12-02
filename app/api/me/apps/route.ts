@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { unsendableIssueMessage } from '@/lib/mcp/server-input';
 import { addLinkSchema, connectByLink, listConnections, ownBricks, NOT_FOUND } from '@/lib/app-connections';
 import { connectFromCatalog } from '@/lib/app-catalog';
+import { checkLink } from '@/lib/app-link-check';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
 
 export const runtime = 'nodejs';
@@ -32,6 +33,10 @@ export async function GET(request: NextRequest) {
  * `requestKey` (optional, up to 200 characters) makes a repeat safe: the game sends one key per attempt, and the same key from the
  * same person answers the app it first made with 200 instead of making another (201 is the first time). A key that comes back with a
  * different link, name or sign-in kind is refused with 409. Without a key every request makes an app, as before.
+ *
+ * `check: true` (the game's "Add a custom App", Advanced) tries the address first and saves nothing when it is not an MCP server: 422
+ * { error: <code>, message: <plain words> }. Codes (stable): website, not_reached, not_mcp, needs_key, key_refused, private_address,
+ * not_working (lib/app-link-check.ts). A sign-in through the browser (authType oauth) cannot be tried before signing in, so it is saved.
  */
 export async function POST(request: NextRequest) {
   return appsRoute(request, METHODS, 'adding an app', async (user, respond) => {
@@ -47,6 +52,10 @@ export async function POST(request: NextRequest) {
     const parsed = addLinkSchema.safeParse(body);
     if (!parsed.success) return respond({ error: unsendableIssueMessage(parsed.error.issues) ?? 'Invalid input data', details: z.treeifyError(parsed.error) }, 400);
     const { requestKey, ...input } = parsed.data;
+    if (body && typeof body === 'object' && (body as { check?: unknown }).check === true) {
+      const failed = await checkLink({ serverUrl: input.serverUrl, authType: input.authType, authConfig: input.authConfig, headers: input.headers });
+      if (failed) return respond({ error: failed.code, message: failed.message }, 422);
+    }
     const made = await connectByLink(user.id, input, requestKey);
     return respond({ id: made.id, name: made.name }, made.created ? 201 : 200);
   });

@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/db';
 import { getAdapter, type KeyField, type ProviderAppDetail } from '@/lib/app-adapter';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
+import { MAX_ACTION_ROWS } from '@/lib/app-actions/grant';
 import { withoutProvider } from '@/lib/app-actions/sort';
 import { logoPath, type DirectoryApp } from '@/lib/provider-apps/directory';
 import { resolveApp } from '@/lib/provider-apps/resolve';
@@ -50,13 +51,16 @@ export interface DirectoryDetail extends DirectoryApp {
   /** How many actions are under each heading, or null while the list is not read yet. */
   actionsByHeading: Record<ActionHeading, number> | null;
   sampleActions: { name: string; heading: ActionHeading }[];
+  /** Only when asked for (`all`): every action, in the provider's order; null while the list is not read yet. `cut` is true when the App has more than the most that are given. */
+  allActions?: { name: string; heading: ActionHeading }[] | null;
+  cut?: boolean;
   /** Only for an App connected with the person's own key; null while the provider could not say. */
   keyFields: { name: string; label: string; secret: boolean; required: boolean; hint: string | null }[] | null;
   guideUrl: string | null;
 }
 
 /** The App's page for a person, or null when it is not listed or is turned off. */
-export async function directoryDetail(ownerId: string, key: string): Promise<DirectoryDetail | null> {
+export async function directoryDetail(ownerId: string, key: string, options: { all?: boolean } = {}): Promise<DirectoryDetail | null> {
   const app = await resolveApp(key);
   if (!app || !app.enabled) return null;
   // The list of what it can do: read in the background when it is not there or is a day old; never waited for
@@ -71,6 +75,8 @@ export async function directoryDetail(ownerId: string, key: string): Promise<Dir
     prisma.appSetupAsk.findUnique({ where: { appKey_personId: { appKey: key, personId: ownerId } }, select: { id: true } }),
     app.connect === 'key' ? providerDetail(key) : Promise.resolve(null),
   ]);
+  // "See all": the first MAX_ACTION_ROWS in the provider's order (one more is read to know whether it was cut); only from the list already kept
+  const every = options.all && read ? await prisma.appAction.findMany({ where: { toolkit: key }, orderBy: [{ position: 'asc' }], take: MAX_ACTION_ROWS + 1, select: { title: true, heading: true } }) : [];
   const counts: Record<ActionHeading, number> = { looksUp: 0, makesNew: 0, changesThings: 0, deletesOrSends: 0 };
   for (const row of grouped) if ((HEADINGS as readonly string[]).includes(row.heading)) counts[row.heading as ActionHeading] = row._count._all;
   return {
@@ -86,6 +92,12 @@ export async function directoryDetail(ownerId: string, key: string): Promise<Dir
     asked: !!ask,
     actionsByHeading: read ? counts : null,
     sampleActions: read ? sample.filter((row) => (HEADINGS as readonly string[]).includes(row.heading)).map((row) => ({ name: row.title, heading: row.heading as ActionHeading })) : [],
+    ...(options.all
+      ? {
+          allActions: read ? every.slice(0, MAX_ACTION_ROWS).filter((row) => (HEADINGS as readonly string[]).includes(row.heading)).map((row) => ({ name: row.title, heading: row.heading as ActionHeading })) : null,
+          cut: every.length > MAX_ACTION_ROWS,
+        }
+      : {}),
     keyFields: app.connect === 'key' ? (detail ? detail.keyFields.map((field: KeyField) => ({ ...field, label: withoutProvider(field.label) || field.name, hint: field.hint ? withoutProvider(field.hint) || null : null })) : null) : null,
     guideUrl: app.connect === 'key' ? (detail?.guideUrl ?? null) : null,
   };

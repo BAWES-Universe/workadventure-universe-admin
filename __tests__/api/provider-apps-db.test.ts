@@ -13,6 +13,9 @@ const mockUser: { current: { id: string; email?: string | null; isGuest?: boolea
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
 
+const mockLinkTest = jest.fn();
+jest.mock('@/lib/mcp/test-connection', () => ({ ...jest.requireActual('@/lib/mcp/test-connection'), testMcpConnection: (...args: unknown[]) => mockLinkTest(...args) }));
+
 import { prisma } from '@/lib/db';
 import { AdapterError, setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { readAppDetail } from '@/lib/app-adapter/composio';
@@ -28,7 +31,9 @@ import { GET as directory } from '@/app/api/me/apps/directory/route';
 import { GET as groups } from '@/app/api/me/apps/directory/groups/route';
 import { GET as detailRoute } from '@/app/api/me/apps/directory/[key]/route';
 import { POST as askRoute } from '@/app/api/me/apps/directory/[key]/ask/route';
-import { GET as myAsksRoute } from '@/app/api/me/apps/asks/route';
+import { GET as myAsksRoute, POST as askByNameRoute } from '@/app/api/me/apps/asks/route';
+import { GET as myAppsRoute, POST as addAppRoute } from '@/app/api/me/apps/route';
+import { NOT_AN_MCP_SERVER } from '@/lib/mcp/test-connection';
 import { GET as listReadyMade, POST as connectReadyMadeApp } from '@/app/api/me/apps/ready-made/route';
 import { GET as adminAsks } from '@/app/api/admin/app-asks/route';
 import { GET as setupInfoRoute, POST as setupRoute } from '@/app/api/admin/provider-apps/[key]/setup/route';
@@ -387,6 +392,162 @@ run('every App the provider lists, in a real database', () => {
       expect((await detailRoute(request('/api/me/apps/directory/nothing'), params({ key: 'nothing' }))).status).toBe(404);
       await saveReadyMadeApps({ apps: { serpapi: { enabled: false } } }, boss);
       expect((await detailRoute(request('/api/me/apps/directory/serpapi'), params({ key: 'serpapi' }))).status).toBe(404);
+    });
+  });
+
+  describe('asking for an App by a typed name', () => {
+    beforeEach(async () => {
+      await load();
+      asSara();
+    });
+    const askName = (name: unknown) => askByNameRoute(request('/api/me/apps/asks', { method: 'POST', body: { name } }));
+
+    it('counts a name that is not on the list once for a person, apart from the asks for Apps that need a setup', async () => {
+      const first = await askName(`  Zz${tag} Crm  `);
+      expect(first.status).toBe(200);
+      expect(await first.json()).toEqual({ asked: true });
+      expect(await (await askName(`zz${tag} CRM`)).json()).toEqual({ asked: true });
+      const rows = await prisma.appAsk.findMany({ where: { nameKey: `zz${tag} crm` } });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ times: 1, name: `Zz${tag} Crm` });
+      // Another person is another ask; the asks for Apps that need a setup are not touched
+      mockUser.current = { id: omar, email: `omar-${tag}@example.test` };
+      await askName(`Zz${tag} Crm`);
+      expect(await prisma.appAsk.count({ where: { nameKey: `zz${tag} crm` } })).toBe(2);
+      expect(await prisma.appSetupAsk.count()).toBe(0);
+      asBoss();
+      const report = await (await adminAsks(request('/api/admin/app-asks'))).json();
+      expect(report.unknown).toEqual([{ name: `Zz${tag} Crm`, people: 2 }]);
+      expect(report.needsSetup).toEqual([]);
+      await prisma.appAsk.deleteMany({ where: { nameKey: `zz${tag} crm` } });
+    });
+
+    it('does not count a name that is an App on the list, and says which one so the game can open it', async () => {
+      expect(await (await askName('gmail')).json()).toEqual({ asked: false, key: 'gmail' });
+      expect(await (await askName('  GMAIL ')).json()).toEqual({ asked: false, key: 'gmail' });
+      // Cleaned name: "Metricool MCP" is shown as Metricool
+      expect(await (await askName('Metricool')).json()).toEqual({ asked: false, key: 'metricool_mcp' });
+      // Two Apps with one name: the one that is shown
+      expect(await (await askName('github')).json()).toEqual({ asked: false, key: 'github' });
+      expect(await prisma.appAsk.count({ where: { nameKey: { in: ['gmail', 'metricool', 'github'] } } })).toBe(0);
+    });
+
+    it('counts a name of an App a super admin turned off, since nobody can open it', async () => {
+      await saveReadyMadeApps({ apps: { slack: { enabled: false } } }, boss);
+      expect(await (await askName('Slack')).json()).toEqual({ asked: true });
+      await prisma.appAsk.deleteMany({ where: { nameKey: 'slack' } });
+    });
+
+    it('refuses no name, a name over 100 characters, and text that is not an App name, and needs a person and Apps on', async () => {
+      for (const name of [undefined, '', '   ', 'x'.repeat(101), 42]) {
+        const response = await askName(name);
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ error: 'invalid_name' });
+      }
+      const link = await askName('https://example.com/app');
+      expect(link.status).toBe(400);
+      expect(await link.json()).toMatchObject({ error: 'not_a_name' });
+      expect(await prisma.appAsk.count({ where: { nameKey: { startsWith: 'https' } } })).toBe(0);
+      mockUser.current = null;
+      expect((await askName('Anything')).status).toBe(401);
+      asSara();
+      setAdapterForTests(null);
+      expect((await askName('Anything')).status).toBe(404);
+    });
+  });
+
+  describe('what the person’s own list says about an App switched off, and the full list of actions', () => {
+    beforeEach(async () => {
+      await load();
+      asSara();
+    });
+    const mine = async () => (await (await myAppsRoute(request('/api/me/apps'))).json()).apps as { name: string; switchedOff: boolean }[];
+
+    it('marks a connection whose App a super admin turned off, and no other', async () => {
+      await prisma.appConnection.create({ data: { ownerId: sara, connectedById: sara, name: 'SerpApi', serverUrl: 'https://x.example/mcp', authType: 'none', source: 'ready_made', providerToolkit: 'serpapi', providerConfirmedAt: new Date() } });
+      await prisma.appConnection.create({ data: { ownerId: sara, connectedById: sara, name: 'Slack', serverUrl: 'https://y.example/mcp', authType: 'none', source: 'ready_made', providerToolkit: 'slack', providerConfirmedAt: new Date() } });
+      await prisma.appConnection.create({ data: { ownerId: sara, connectedById: sara, name: 'Own link', serverUrl: 'https://z.example/mcp', authType: 'none', source: 'link' } });
+      expect((await mine()).map((app) => [app.name, app.switchedOff])).toEqual([['SerpApi', false], ['Slack', false], ['Own link', false]]);
+      await saveReadyMadeApps({ apps: { slack: { enabled: false } } }, boss);
+      expect((await mine()).map((app) => [app.name, app.switchedOff])).toEqual([['SerpApi', false], ['Slack', true], ['Own link', false]]);
+      // Switched on again
+      await saveReadyMadeApps({ apps: { slack: { enabled: true } } }, boss);
+      expect((await mine()).every((app) => !app.switchedOff)).toBe(true);
+    });
+
+    it('gives every action with ?actions=all (null until read, never on the plain page), and says when it was cut', async () => {
+      const adapter = fake();
+      adapter.actions.mockResolvedValue([
+        { slug: 'SERPAPI_GET_RESULTS', description: null, tags: ['readOnlyHint'], version: null },
+        { slug: 'SERPAPI_DELETE_THING', description: null, tags: [], version: null },
+      ]);
+      const page = async (all = true) => (await detailRoute(request(`/api/me/apps/directory/serpapi${all ? '?actions=all' : ''}`), params({ key: 'serpapi' }))).json();
+      setAdapterForTests({ ...adapter, actions: undefined });
+      expect(await page()).toMatchObject({ allActions: null, cut: false });
+      setAdapterForTests(adapter);
+      await refreshAppActions('serpapi');
+      const full = await page();
+      expect(full.allActions).toEqual([{ name: 'Get results', heading: 'looksUp' }, { name: 'Delete thing', heading: 'deletesOrSends' }]);
+      expect(full.cut).toBe(false);
+      expect(await page(false)).not.toHaveProperty('allActions');
+      // More than the most that are given
+      await prisma.appAction.createMany({ data: Array.from({ length: 501 }, (_, i) => ({ toolkit: 'serpapi', slug: `SERPAPI_X_${i}`, title: `X ${i}`, heading: 'looksUp', source: 'tag', position: 10 + i })) });
+      const cut = await page();
+      expect(cut.allActions).toHaveLength(500);
+      expect(cut.cut).toBe(true);
+      await prisma.appAction.deleteMany({ where: { toolkit: 'serpapi' } });
+      await prisma.appActionCatalog.deleteMany({ where: { toolkit: 'serpapi' } });
+    });
+  });
+
+  describe('adding a custom App by its MCP server URL, with the plain words when it is not one', () => {
+    beforeEach(async () => {
+      await load();
+      asSara();
+      mockLinkTest.mockReset();
+    });
+    const add = (body: Record<string, unknown>) => addAppRoute(request('/api/me/apps', { method: 'POST', body: { name: 'Mine', serverUrl: 'https://mcp.example.com/mcp', authType: 'none', ...body } }));
+    const failing = (error: string, status?: number) => mockLinkTest.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error, ...(status ? { status } : {}) });
+
+    it('answers 422 { error, message } with the plain words for each way it can fail, and saves nothing', async () => {
+      const cases: [string, string, number | undefined, string][] = [
+        [NOT_AN_MCP_SERVER.website, 'website', undefined, 'That’s a website, not an MCP server URL.'],
+        [NOT_AN_MCP_SERVER.notReached, 'not_reached', undefined, 'We couldn’t reach this MCP server. Check the URL is complete.'],
+        ['Connection timed out after 10 seconds', 'not_reached', undefined, 'We couldn’t reach this MCP server. Check the URL is complete.'],
+        [NOT_AN_MCP_SERVER.notMcp, 'not_mcp', undefined, 'This address answered, but it isn’t an MCP server.'],
+        ['Initialize failed: HTTP 401: Unauthorized', 'needs_key', 401, 'This MCP server needs a key. Add its key and try again.'],
+        ['Server URL points to an internal or private address', 'private_address', undefined, 'That address is on a private network, so it can’t be used.'],
+        ['Initialize failed: HTTP 500: Server Error — oops-secret', 'not_working', 500, 'We couldn’t use this MCP server. Check the URL and try again.'],
+      ];
+      for (const [found, code, status, words] of cases) {
+        failing(found, status);
+        const response = await add({ check: true });
+        expect(response.status).toBe(422);
+        const body = await response.json();
+        expect(body).toEqual({ error: code, message: words });
+        // What the server said is never passed on
+        expect(JSON.stringify(body)).not.toContain('oops-secret');
+      }
+      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
+    });
+
+    it('says the key was not accepted when one was given, and the key is sent encrypted to the check, never as typed', async () => {
+      failing('Initialize failed: HTTP 403: Forbidden', 403);
+      const response = await add({ check: true, authType: 'bearer', authConfig: 'tok-123' });
+      expect(await response.json()).toMatchObject({ error: 'key_refused' });
+      const sent = mockLinkTest.mock.calls[0][0] as { authConfig: string };
+      expect(sent.authConfig).not.toContain('tok-123');
+    });
+
+    it('saves it when the check works, and when the check is not asked for, or the sign-in is through the browser', async () => {
+      mockLinkTest.mockResolvedValue({ success: true, toolCount: 1, toolNames: ['a'] });
+      expect((await add({ check: true })).status).toBe(201);
+      mockLinkTest.mockClear();
+      failing(NOT_AN_MCP_SERVER.website);
+      expect((await add({ name: 'No check' })).status).toBe(201);
+      expect((await add({ name: 'Oauth', check: true, authType: 'oauth' })).status).toBe(201);
+      expect(mockLinkTest).not.toHaveBeenCalled();
+      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(3);
     });
   });
 

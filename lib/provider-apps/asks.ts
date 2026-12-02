@@ -1,4 +1,6 @@
 import { prisma } from '@/lib/db';
+import { askKey, hashOf, recordAppAsk } from '@/lib/app-demand';
+import { readOverrides } from '@/lib/app-adapter/settings';
 import { namesOf, resolveApp } from '@/lib/provider-apps/resolve';
 
 /**
@@ -73,4 +75,29 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
     .sort((a, b) => b.people - a.people || a.name.localeCompare(b.name))
     .slice(0, SHOWN);
   return { needsSetup, unknown };
+}
+
+export type AskByNameOutcome = { asked: true } | { asked: false; key: string | null } | { asked: false; error: 'not_a_name' };
+
+/**
+ * A person asks for an App by a name they typed that they did not find. A name that is a listed App (its cleaned name, any case or accents) is
+ * not an ask: the answer says which App, so the game can open it. Anything else is one ask in the names-not-on-the-list counting
+ * (lib/app-demand.ts), apart from the asks for Apps that need a setup. The same person asking the same name again changes nothing.
+ */
+export async function askForAppByName(personId: string, name: string): Promise<AskByNameOutcome> {
+  const key = askKey(name.normalize('NFKC').replace(/\s+/g, ' ').trim());
+  const row = key ? await prisma.providerApp.findFirst({ where: { nameKey: key }, select: { key: true, duplicateOf: true }, orderBy: [{ duplicateOf: { sort: 'asc', nulls: 'first' } }, { providerOrder: 'asc' }] }) : null;
+  if (row) {
+    // An App shown once for one name: the one that is shown. One a super admin turned off is not offered, so it is asked for like any other missing one.
+    const shown = row.duplicateOf ?? row.key;
+    if ((await readOverrides()).get(shown)?.enabled !== false) return { asked: false, key: shown };
+  }
+  const person = hashOf(`person:${personId}`);
+  // Asked before, on any day still kept: nothing more is counted
+  if (key && (await prisma.appAsk.findFirst({ where: { nameKey: key, personKey: person }, select: { day: true } }))) return { asked: true };
+  const outcome = await recordAppAsk({ name, personKey: `person:${personId}` });
+  if (outcome.counted) return { asked: true };
+  if (outcome.reason === 'not_a_name') return { asked: false, error: 'not_a_name' };
+  // Already there (a name on a list that is not the provider's: no App page to open) or the day's limit: nothing to count
+  return outcome.reason === 'limit' ? { asked: true } : { asked: false, key: null };
 }

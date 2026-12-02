@@ -288,7 +288,7 @@ export function askKey(name: string): string {
   return Array.from(name.normalize('NFKC').toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').normalize('NFC')).slice(0, ASK_NAME_MAX).join('');
 }
 
-const hashOf = (personKey: string) => createHash('sha256').update(`app-ask:${personKey}`).digest('hex').slice(0, 32);
+export const hashOf = (personKey: string) => createHash('sha256').update(`app-ask:${personKey}`).digest('hex').slice(0, 32);
 
 export type AskOutcome = { counted: true } | { counted: false; reason: 'not_a_name' | 'exists' | 'limit' };
 
