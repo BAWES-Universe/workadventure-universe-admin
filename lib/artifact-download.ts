@@ -127,9 +127,98 @@ export function sheetNamesOf(tables: DocumentTable[], fallback: (number: number)
   });
 }
 
-/** The Markdown file, as it is. */
+/** Two spaces at the end of a line: a hard line break, drawn as a break by every Markdown reader there is. */
+const HARD_BREAK = '  ';
+
+/** Whether a line already ends in a hard break: two spaces or more, or one backslash that is not itself escaped. */
+function endsInHardBreak(line: string): boolean {
+  return / {2,}$/.test(line) || (/\\+$/.exec(line)?.[0].length ?? 0) % 2 === 1;
+}
+
+/** A paragraph with each of its single new lines written as a hard break, so a reader that joins plain new lines still shows them. */
+function hardenParagraph(raw: string): string {
+  const body = raw.replace(/\n+$/, '');
+  const lines = body.split('\n');
+  const last = lines.length - 1;
+  const kept = lines.map((line, index) => (index === last || endsInHardBreak(line) ? line : line.replace(/[ \t]+$/, '') + HARD_BREAK));
+  return kept.join('\n') + raw.slice(body.length);
+}
+
+/** The start of a quoted line: up to three spaces, the ">" and one space after it. */
+const QUOTE_START = /^ {0,3}> ?/;
+/** The start of a list item's first line: the mark (a bullet, or a number and a dot or bracket) and the spaces after it. */
+const ITEM_START = /^( {0,3})([*+-]|\d{1,9}[.)])( +|$)/;
+
+/**
+* A block that holds others (a quote, a list item), with the Markdown inside it handled the same way: what stands in front of
+* each line (the ">" or the item's mark and indent) is taken off, the lines inside are handled, and it is put back.
+* `startOf` gives what to take off the front of each line. The inside never changes its number of lines, so each line gets its own front back.
+*/
+function hardenInside(raw: string, startOf: (line: string, index: number) => string): string {
+  const lines = raw.split('\n');
+  const fronts = lines.map(startOf);
+  const inside = lines.map((line, index) => line.slice(fronts[index].length)).join('\n');
+  const done = hardenBreaks(inside).split('\n');
+  return done.length === lines.length ? done.map((line, index) => fronts[index] + line).join('\n') : raw;
+}
+
+/** What a list item's lines start with: the mark and its spaces on the first line, then the same width of indent. */
+function itemStart(line: string, index: number, width: { value: number }): string {
+  if (index === 0) {
+    const mark = ITEM_START.exec(line);
+    if (!mark) return '';
+    // Five spaces or more after the mark are code inside the item: the item's text starts one space after the mark
+    const spaces = mark[3].length >= 5 ? 1 : mark[3].length;
+    width.value = mark[1].length + mark[2].length + spaces;
+    return line.slice(0, width.value);
+  }
+  return (/^ */.exec(line)?.[0] ?? '').slice(0, width.value);
+}
+
+/** The text of a document with each of its single new lines written as a hard break; every other block is left as it is. */
+function hardenBreaks(markdown: string): string {
+  const tokens = marked.lexer(markdown, { gfm: true });
+  // The blocks must add up to the very same text, or the text is not safe to take apart
+  if (tokens.map((token) => token.raw).join('') !== markdown) return markdown;
+  return tokens
+    .map((token) => {
+      if (token.type === 'paragraph') return hardenParagraph(token.raw);
+      if (token.type === 'blockquote') return hardenInside(token.raw, (line) => QUOTE_START.exec(line)?.[0] ?? '');
+      if (token.type === 'list') {
+        const items = (token as Tokens.List).items;
+        const itemsText = items.map((item) => item.raw).join('');
+        // The last item leaves off the list's closing new line, which is kept after it
+        if (!token.raw.startsWith(itemsText)) return token.raw;
+        return (
+          items
+            .map((item) => {
+              const width = { value: 0 };
+              return hardenInside(item.raw, (line, index) => itemStart(line, index, width));
+            })
+            .join('') + token.raw.slice(itemsText.length)
+        );
+      }
+      return token.raw;
+    })
+    .join('');
+}
+
+/**
+* The text of a Document as a file: each single new line the document keeps (the page draws it as a line break) is written as a
+* hard break (two spaces at the end of the line), so the file reads the same on GitHub, in Obsidian, in VS Code and in any other
+* app that joins plain new lines. Two spaces are the oldest form and every reader knows them: the other form, a backslash, shows
+* as a stray "\" in a reader that does not know it, while a reader that drops the spaces only joins the lines as it did before.
+* Lists, code blocks and tables are not changed, and a document with no such line comes back exactly as it was.
+*/
+export function withHardBreaks(markdown: string): string {
+  const text = markdown.replace(/\r\n?/g, '\n');
+  const done = hardenBreaks(text);
+  return done === text ? markdown : done;
+}
+
+/** The Markdown file: the document's text, with the new lines it keeps written so every reader keeps them. */
 export function markdownFile(markdown: string): Blob {
-  return new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+  return new Blob([withHardBreaks(markdown)], { type: 'text/markdown;charset=utf-8' });
 }
 
 /**
