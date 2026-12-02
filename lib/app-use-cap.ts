@@ -17,9 +17,14 @@ import { monthOf, type MeterEventInput } from '@/lib/meter-values';
 
 export type AppUseWritten = RecordedEvent & { stopped?: 'month' | 'person' | 'not_set' | 'busy' };
 
-export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = new Date()): Promise<AppUseWritten> {
+/**
+ * An App used with the person's OWN key (`exempt`) is never stopped here and is not counted toward either Limit (decision D4, from the
+ * 26 Nov rule that own keys are never limited): Universe still pays the small per-use fee, so it is written to the books in full, priced
+ * at the own-sign-in rate, and marked (`detail.capExempt`) so the totals below leave it out.
+ */
+export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = new Date(), options: { exempt?: boolean } = {}): Promise<AppUseWritten> {
   const price = event.costMicros;
-  if (price === null || price <= 0 || event.payerKind !== 'universe') return recordMeterEvent(event);
+  if (options.exempt || price === null || price <= 0 || event.payerKind !== 'universe') return recordMeterEvent(event);
   try {
     return await countedUnderLock(event, price, now);
   } catch (error) {
@@ -36,13 +41,19 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
   const settings = await getMeterSettings(tx);
   if (settings.appUseCeilingMicros === null || settings.appUseMemberCeilingMicros === null) return 'not_set';
   const month = monthOf(now);
-  const where = { pool: 'chat', kind: 'app_use', route: 'app', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } };
-  const [all, mine] = await Promise.all([
-    tx.meterEvent.aggregate({ where, _sum: { costMicros: true } }),
-    personId ? tx.meterEvent.aggregate({ where: { ...where, personKey: `person:${personId}` }, _sum: { costMicros: true } }) : Promise.resolve(null),
-  ]);
-  if (Number(all._sum.costMicros ?? 0) + price > settings.appUseCeilingMicros) return 'month';
-  if (mine && Number(mine._sum.costMicros ?? 0) + price > settings.appUseMemberCeilingMicros) return 'person';
+  // The books' own total of this month's paid App uses, without the ones on a person's own key (marked on the line when it was written)
+  const sum = async (personKey: string | null): Promise<number> => {
+    const rows = await tx.$queryRaw<{ total: bigint | null }[]>`
+      SELECT COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
+      WHERE "pool" = 'chat' AND "kind" = 'app_use' AND "route" = 'app' AND "payer_kind" = 'universe'
+        AND "occurred_at" >= ${month.start} AND "occurred_at" < ${month.end}
+        AND COALESCE("detail"->>'capExempt', 'false') <> 'true'
+        AND (${personKey}::text IS NULL OR "person_key" = ${personKey})`;
+    return Number(rows[0]?.total ?? 0);
+  };
+  const [all, mine] = await Promise.all([sum(null), personId ? sum(`person:${personId}`) : Promise.resolve(null)]);
+  if (all + price > settings.appUseCeilingMicros) return 'month';
+  if (mine !== null && mine + price > settings.appUseMemberCeilingMicros) return 'person';
   return null;
 }
 

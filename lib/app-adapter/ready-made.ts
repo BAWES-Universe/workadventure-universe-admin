@@ -1,7 +1,9 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter, AdapterError, type LinkAnswer } from '@/lib/app-adapter';
-import { readReadyMadeApps } from '@/lib/app-adapter/settings';
+import { resolveApp, resolveOnApp, pricedOwn } from '@/lib/provider-apps/resolve';
+import { connectableForPerson } from '@/lib/provider-apps/directory';
+import { providerDetail } from '@/lib/provider-apps/detail';
 import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { getMeterSettings } from '@/lib/meter';
@@ -27,17 +29,17 @@ import { actionsOfCall, offActions, offWords, refusalAnswer, withoutOffActions }
  * Which apps, and the adapter's sign-in setup for each, are a super admin setting (settings.ts), never in code.
  */
 
-/** What a person may know of the ready-made apps: the name, and their own connection when they have one. Empty while the adapter is off. */
+/**
+ * What a person may know of the ready-made apps, for game clients that ask for the short list: the Apps that connect with one tap or
+ * with nothing (a key or a setup needs the directory's page), and the person's own connection when they have one, whatever the App is.
+ * Empty while the adapter is off.
+ */
 export async function listReadyMadeForPerson(ownerId: string): Promise<{ key: string; name: string; connectionId: string | null }[]> {
   if (!getAdapter()) return [];
-  const [apps, mine] = await Promise.all([
-    readReadyMadeApps(),
-    prisma.appConnection.findMany({ where: { ownerId, providerToolkit: { not: null } }, select: { id: true, providerToolkit: true } }),
-  ]);
-  const connectionOf = new Map(mine.map((row) => [row.providerToolkit, row.id]));
+  const apps = await connectableForPerson(ownerId);
   // Once Universe's own GitHub App is made, GitHub is connected through it (game #2041), not offered here any more
   const ownGitHub = !!(await getGitHubApp());
-  return apps.filter((app) => app.enabled && !(ownGitHub && app.key === 'github')).map((app) => ({ key: app.key, name: app.name, connectionId: connectionOf.get(app.key) ?? null }));
+  return apps.filter((app) => !(ownGitHub && app.key === 'github'));
 }
 
 /**
@@ -49,7 +51,7 @@ export async function listReadyMadeForPerson(ownerId: string): Promise<{ key: st
 export async function connectReadyMade(ownerId: string, key: string, returnUrl: string): Promise<{ id: string; redirectUrl: string | null; created: boolean } | null> {
   const adapter = getAdapter();
   if (!adapter) return null;
-  const app = (await readReadyMadeApps()).find((entry) => entry.key === key && entry.enabled);
+  const app = await resolveOnApp(key);
   if (!app) return null;
   // Once Universe's own GitHub App is made, no NEW ready-made GitHub connection is started (game #2041); an older one is still
   // looked up below, so a person whose sign-in was lost can still recover it
@@ -99,6 +101,103 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
   }
 }
 
+/** How the App connects for a person now (`null`: not listed, turned off, or the adapter is off). One row read by its key. */
+export async function connectKindOf(key: string): Promise<'none' | 'signIn' | 'key' | 'setup' | null> {
+  if (!getAdapter()) return null;
+  return (await resolveOnApp(key))?.connect ?? null;
+}
+
+export type KeyConnectOutcome =
+  | { status: 'done'; id: string; created: boolean }
+  /** Not listed or turned off, or not an App that takes a person's own key. */
+  | { status: 'gone' | 'wrong_kind' | 'unavailable' | 'refused' }
+  /** The fields do not fit what the App asks for: only the fields' NAMES come back, never a value. */
+  | { status: 'invalid'; fields: string[] };
+
+const FIELD_VALUE_MAX = 4_000;
+const FIELDS_MAX = 10;
+
+/**
+ * "Connect" on an App the person uses with their OWN key (or token, or login). The typed fields go straight to the provider as they are:
+ * they are never written to a row, a log, an error or an answer, here or anywhere (the route's body is also kept out of error reports,
+ * lib/sentry-private.ts). The connection that is made is theirs alone, like any ready-made one; its link is the person's own at the provider.
+ * Asked again for an App already connected and working, the connection is returned and the fields are not sent anywhere; one that was lost
+ * (the key was refused) is made again with the new fields.
+ */
+export async function connectReadyMadeWithKey(ownerId: string, key: string, fields: unknown): Promise<KeyConnectOutcome> {
+  const adapter = getAdapter();
+  if (!adapter?.connectWithKey) return { status: 'gone' };
+  const app = await resolveOnApp(key);
+  if (!app) return { status: 'gone' };
+  if (app.connect !== 'key') return { status: 'wrong_kind' };
+  // Working already: nothing is asked of the person or sent to the provider
+  const had = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
+  if (had && !had.signInLostAt && (await confirmReadyMade(had))) return { status: 'done', id: had.id, created: false };
+  const detail = await providerDetail(key);
+  if (!detail || !detail.keyScheme) return { status: 'unavailable' };
+  // Only the fields the App asks for, each text, the required ones filled in
+  const given = fields && typeof fields === 'object' && !Array.isArray(fields) ? (fields as Record<string, unknown>) : null;
+  if (!given || Object.keys(given).length > FIELDS_MAX) return { status: 'invalid', fields: detail.keyFields.filter((field) => field.required).map((field) => field.name) };
+  const known = new Set(detail.keyFields.map((field) => field.name));
+  const problems = new Set<string>();
+  let unknownGiven = false;
+  const clean: Record<string, string> = {};
+  for (const [name, value] of Object.entries(given)) {
+    // A name the App does not ask for is refused too, but never echoed (it is typed text)
+    if (!known.has(name)) unknownGiven = true;
+    else if (typeof value !== 'string' || value.length > FIELD_VALUE_MAX) problems.add(name);
+    else if (value.trim()) clean[name] = value.trim();
+  }
+  for (const field of detail.keyFields) if (field.required && !clean[field.name]) problems.add(field.name);
+  if (problems.size > 0 || unknownGiven) return { status: 'invalid', fields: [...problems] };
+
+  const scheme = detail.keyScheme;
+  let createFailed = false;
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        const existing = await tx.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
+        // Working already: nothing is sent to the provider
+        if (existing && !existing.signInLostAt && (await confirmReadyMade(existing, tx))) return { status: 'done' as const, id: existing.id, created: false };
+        let made: { providerAccountId: string; active: boolean };
+        try {
+          made = await adapter.connectWithKey!({ person: ownerId, toolkit: key, scheme, fields: clean });
+        } catch (error) {
+          // The provider answered no to these fields (a 4xx other than "too many"): said to the person; anything else is the provider being unavailable. Only the status is read, never a body.
+          const status = error instanceof AdapterError ? error.status : undefined;
+          if (status !== undefined && status >= 400 && status < 500 && status !== 429 && status !== 401 && status !== 403) return { status: 'refused' as const };
+          console.error('[ReadyMade] Could not connect with a key:', error instanceof AdapterError ? `provider answered ${status ?? 'nothing'}` : 'failed');
+          return { status: 'unavailable' as const };
+        }
+        const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: made.providerAccountId } });
+        const confirmedAt = made.active ? new Date() : null;
+        if (existing) {
+          await tx.appConnection.update({
+            where: { id: existing.id },
+            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date() },
+          });
+          return { status: 'done' as const, id: existing.id, created: false };
+        }
+        try {
+          const connection = await createConnection(ownerId, { name: app.name, serverUrl: link.url, authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: key, providerAccountId: made.providerAccountId }, tx);
+          if (confirmedAt) await tx.appConnection.update({ where: { id: connection.id }, data: { providerConfirmedAt: confirmedAt } });
+          return { status: 'done' as const, id: connection.id, created: true };
+        } catch (error) {
+          createFailed = true;
+          throw error;
+        }
+      },
+      { maxWait: 15_000, timeout: 90_000 },
+    );
+  } catch (error) {
+    if (!createFailed) throw error;
+    const again = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
+    if (again) return { status: 'done', id: again.id, created: false };
+    throw error;
+  }
+}
+
 async function restartIfNotSignedIn(
   ownerId: string,
   existing: { id: string; source: string; providerAccountId: string | null; providerConfirmedAt: Date | null; signInLostAt: Date | null },
@@ -133,8 +232,8 @@ async function restartIfNotSignedIn(
  * admin saved (`appUseMicros`) replaces the list price of each paid step.
  */
 async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute }) {
-  const [settings, app, billing] = await Promise.all([getMeterSettings(), readyMadeApp(input.toolkit), readComposioBilling()]);
-  const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: !!app?.authConfigId, zdrOn: billing.zdrOn, direct: input.direct === true });
+  const [settings, app, billing] = await Promise.all([getMeterSettings(), resolveApp(input.toolkit), readComposioBilling()]);
+  const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app), zdrOn: billing.zdrOn, direct: input.direct === true });
   const steps = priced.executions + priced.sandboxRuns;
   // Which route this run takes (spec section 21), written on its line. What a PERSON is priced is never read from here: `listMicros`
   // is the same figure on either route, so a move changes only what the run costs us.
@@ -142,6 +241,7 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
   const ownTop = input.route?.provider === 'universe' ? input.route.own?.topPriceMicros ?? null : null;
   const cost = provider === 'universe' ? (ownTop === null ? null : steps * ownTop) : settings.appUseMicros === null ? priced.listMicros : steps * settings.appUseMicros;
   const eventId = `app:${input.botId}:${input.callId}`;
+  // An App on the person's own key is never stopped by the month's spending stop (decision D4); it is still metered, at the own-sign-in rate
   const recorded = await recordAppUseWithinCap({
     // Per Brick: a call id is only known to be unique for the one that made it, so two Bricks never count as one call
     eventId,
@@ -171,14 +271,15 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
       listMicros: priced.listMicros,
       tier: priced.tier,
       tierVerified: priced.tierVerified,
-      ownAuth: !!app?.authConfigId,
+      ownAuth: pricedOwn(app),
+      ...(app?.connect === 'key' ? { capExempt: true } : {}),
       executions: priced.executions,
       sandboxRuns: priced.sandboxRuns,
       zdrCalls: priced.zdrCalls,
       directCalls: priced.directCalls,
       ...(Object.keys(priced.inner).length > 0 ? { inner: priced.inner } : {}),
     },
-  });
+  }, new Date(), { exempt: app?.connect === 'key' });
   return { ...recorded, eventId, provider: provider as 'composio' | 'universe', steps };
 }
 
@@ -194,14 +295,9 @@ async function recordOutcome(eventId: string, appKey: string, provider: 'composi
   }
 }
 
-/** The app as listed, or null when it is not on the list. */
-async function readyMadeApp(toolkit: string) {
-  return (await readReadyMadeApps()).find((app) => app.key === toolkit) ?? null;
-}
-
-/** Whether the app is on the list and not turned off: a super admin turning one off stops every use of it at once, connections included. */
+/** Whether the app is listed and not turned off: a super admin turning one off stops every use of it at once, connections included. One row read by its key, never the whole list. */
 async function appIsOn(toolkit: string): Promise<boolean> {
-  return (await readyMadeApp(toolkit))?.enabled === true;
+  return (await resolveOnApp(toolkit)) !== null;
 }
 
 /** What a person is told when the month's spending stop holds a use back: plain words, and nothing was asked of the App. */

@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { adapterIsOn } from '@/lib/app-adapter';
-import { readReadyMadeApps } from '@/lib/app-adapter/settings';
+import { readOverrides, readReadyMadeApps } from '@/lib/app-adapter/settings';
+import { namesOf } from '@/lib/provider-apps/resolve';
 import { readRoute, type AppRouteName } from '@/lib/app-routes';
 import { ownVersionFor, whyNotReady } from '@/lib/app-routes/own-versions';
 import { instantReportingGaps, instantRunsUnsettled } from '@/lib/instant/report';
@@ -176,7 +177,10 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
       WHERE day >= ${from}::date AND name_key <> ALL(${there.keys}::text[]) AND regexp_replace(name_key, '[^a-z0-9]+', '', 'g') <> ALL(${there.slugs}::text[])`),
   ]);
 
-  const names = new Map(listed.map((app) => [app.key, app.name]));
+  // Every App the provider lists is an App people can pick (about two thousand): the page shows the ones used in these days and the ones a
+  // super admin changed, never the whole list (an App nobody used has nothing to say here). Names come from the cached list by key.
+  const names = await namesOf([...groups.map((group) => group.key), ...listed.map((app) => app.key)]);
+  for (const app of listed) names.set(app.key, app.name);
   const byKey = new Map(groups.map((group) => [group.key, group]));
   const keys = new Set<string>([...byKey.keys(), ...pickable.filter((app) => app.enabled).map((app) => app.key)]);
 
@@ -280,7 +284,7 @@ export function cleanAskName(raw: unknown): { name: string; key: string } | null
 }
 
 /** The grouping key of an App name: lower case, no accents or marks, cut to the column width in whole characters. */
-function askKey(name: string): string {
+export function askKey(name: string): string {
   return Array.from(name.normalize('NFKC').toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').normalize('NFC')).slice(0, ASK_NAME_MAX).join('');
 }
 
@@ -316,17 +320,37 @@ export async function recordAppAsk(input: { name: unknown; personKey: string }, 
 const slugOf = (key: string) => key.replace(/[^a-z0-9]+/g, '');
 
 /**
- * The names (as ask keys) and keys (without marks) of the Apps a person can use now: a ready-made App that is on (only while the
- * provider is: with it off it cannot be used, so asking for one still counts), and an entry of the super admin's list that is on.
+ * The names (as ask keys) and keys (without marks) of the Apps a person can use now, for the demand page: an App of the provider's list that is
+ * on, a ready-made App a super admin added by hand, and an entry of the super admin's list that is on. Only while the provider is: with it off
+ * it cannot be used, so asking for one still counts.
  */
 async function availableAsks(ready: { name: string; key: string; enabled: boolean }[]): Promise<{ keys: string[]; slugs: string[] }> {
-  const entries = await prisma.appCatalogEntry.findMany({ where: { enabled: true }, select: { key: true, name: true } });
+  const [entries, listed, overrides] = await Promise.all([
+    prisma.appCatalogEntry.findMany({ where: { enabled: true }, select: { key: true, name: true } }),
+    // The provider's list counts only while the provider is on (with it off nothing of it can be used)
+    adapterIsOn() ? prisma.providerApp.findMany({ select: { key: true, nameKey: true, slugKey: true } }) : Promise.resolve([]),
+    readOverrides(),
+  ]);
+  const off = new Set([...overrides].filter(([, override]) => override.enabled === false).map(([key]) => key));
   const there = [...ready.filter((app) => app.enabled), ...entries];
-  return { keys: there.map((app) => askKey(app.name)), slugs: there.map((app) => slugOf(app.key)) };
+  return {
+    keys: [...listed.filter((app) => !off.has(app.key)).map((app) => app.nameKey), ...there.map((app) => askKey(app.name))],
+    slugs: [...listed.filter((app) => !off.has(app.key)).map((app) => app.slugKey), ...there.map((app) => slugOf(app.key))],
+  };
 }
 
-/** Whether an App of that name or key is already on a list a person can use. */
+/** Whether an App of that name or key is already on a list a person can use: one indexed look at the cached list, never the whole of it. */
 async function appExists(key: string): Promise<boolean> {
-  const there = await availableAsks(adapterIsOn() ? await readReadyMadeApps() : []);
-  return there.keys.includes(key) || there.slugs.includes(slugOf(key));
+  const on = adapterIsOn();
+  const [overrides, entries] = await Promise.all([readOverrides(), prisma.appCatalogEntry.findMany({ where: { enabled: true }, select: { key: true, name: true } })]);
+  const slug = slugOf(key);
+  // The provider's list and what a super admin added by hand count only while the provider is on (with it off they cannot be used)
+  if (on) {
+    const off = [...overrides].filter(([, override]) => override.enabled === false).map(([appKey]) => appKey);
+    const listed = await prisma.providerApp.findFirst({ where: { OR: [{ nameKey: key }, ...(slug ? [{ slugKey: slug }] : [])], key: { notIn: off } }, select: { key: true } });
+    if (listed) return true;
+  }
+  // An App a super admin added by hand, and the entries of their own list
+  const byHand = [...(on ? (await readReadyMadeApps()).filter((app) => app.enabled) : []), ...entries];
+  return byHand.some((app) => askKey(app.name) === key || slugOf(app.key) === slug);
 }

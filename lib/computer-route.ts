@@ -2,7 +2,7 @@ import { prisma } from '@/lib/db';
 import { RATE_MICROS, tierOf } from '@/lib/composio-rates';
 import { connectedState } from '@/lib/app-connections';
 import { appUseHasRoom } from '@/lib/app-use-cap';
-import { readReadyMadeApps } from '@/lib/app-adapter/settings';
+import { pricedOwn, resolveApp } from '@/lib/provider-apps/resolve';
 import { isOwnApp, isReadyMade, ownCopyWorks, sameApp } from '@/lib/app-same';
 import { BRICK_SHAPE, awakeMicrosPerMinute as publishedAwakeMicrosPerMinute, keptDiskMonthMicros } from '@/lib/agent37/rates';
 
@@ -111,8 +111,9 @@ export async function connectedApp(botId: string, name: string): Promise<{ name:
     if (!connectedState(connection).connected) continue;
     // Only a ready-made app is paid for by us at the provider's rate; any other connected app costs us no call (its step is still a model turn)
     if (connection.source !== 'ready_made' || !connection.providerToolkit) return { name: grant.name, stepMicros: connection.source === 'ready_made' ? null : 0 };
-    const listed = (await readReadyMadeApps()).find((app) => app.key === connection.providerToolkit);
-    return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, !!listed?.authConfigId).tier] };
+    // Priced by how the App signs in (a key App or a super admin's own setup is the own-sign-in rate), read from the cached list by its key
+    const listed = await resolveApp(connection.providerToolkit);
+    return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, pricedOwn(listed)).tier] };
   }
   return null;
 }
