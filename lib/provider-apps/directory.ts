@@ -4,7 +4,7 @@ import { readOverrides, type AppOverride } from '@/lib/app-adapter/settings';
 import { GROUPS } from '@/lib/provider-apps/groups';
 import { closeNames, likeEscape, queryWords } from '@/lib/provider-apps/search';
 import { effectiveConnect, type Connect } from '@/lib/provider-apps/values';
-import { ensureProviderApps } from '@/lib/provider-apps/refresh';
+import { ensureProviderApps, forgetAfterRefresh } from '@/lib/provider-apps/refresh';
 
 /**
  * What a person sees of the Apps: one directory of every App on the provider's list (cached in `provider_apps`), searched, grouped and
@@ -17,7 +17,7 @@ export const POPULAR_MAX = 12;
 /** A person typing a word the search finds nothing for: the names are read once and kept for a few minutes, to forgive a typo. */
 /** How many near names a forgiven search weighs at most (all of them can be paged). */
 const CLOSE_MAX = 500;
-const NAMES_KEEP_MS = process.env.JEST_WORKER_ID ? 0 : 5 * 60_000;
+let namesKeepMs = process.env.JEST_WORKER_ID ? 0 : 5 * 60_000;
 
 export interface DirectoryApp {
   key: string;
@@ -76,12 +76,18 @@ async function mineFor(ownerId: string, keys: readonly string[]) {
 
 let namesKept: { at: number; names: { key: string; nameKey: string; groups: string[] }[] } | null = null;
 async function allNames() {
-  if (namesKept && Date.now() - namesKept.at < NAMES_KEEP_MS) return namesKept.names;
+  if (namesKept && Date.now() - namesKept.at < namesKeepMs) return namesKept.names;
   const names = await prisma.providerApp.findMany({ where: { duplicateOf: null }, select: { key: true, nameKey: true, groups: true } });
   namesKept = { at: Date.now(), names };
   return names;
 }
 export function forgetNames(): void {
+  namesKept = null;
+}
+forgetAfterRefresh(forgetNames);
+/** Tests only: how long the names are kept (0 in a test worker unless set). */
+export function keepNamesForTests(ms: number): void {
+  namesKeepMs = ms;
   namesKept = null;
 }
 

@@ -28,7 +28,7 @@ import { resolveApp } from '@/lib/provider-apps/resolve';
 import { refreshProviderApps, SHRINK_BELIEVED_AFTER_MS, SHRINK_BELIEVED_READS } from '@/lib/provider-apps/refresh';
 import { saveSetup } from '@/lib/provider-apps/setup';
 import { forgetProviderRows, resolveOnApp } from '@/lib/provider-apps/resolve';
-import { forgetNames } from '@/lib/provider-apps/directory';
+import { forgetNames, keepNamesForTests } from '@/lib/provider-apps/directory';
 import { forgetDetails } from '@/lib/provider-apps/detail';
 import { readyMadeToOffer } from '@/lib/provider-apps/offers';
 import { logoOf, logoResult, forgetLogos, keepLogosForTests, LOGO_MAX_BYTES } from '@/lib/provider-apps/logo';
@@ -1657,6 +1657,20 @@ run('every App the provider lists, in a real database', () => {
         expect(past.total).toBeGreaterThan(10);
         // A search that finds nothing is still 0
         expect((await directoryPage({ ownerId: sara, q: 'zzzzzzzzqq' })).total).toBe(0);
+      });
+
+      it('forgives a typo against the list just read, not the names kept from before it', async () => {
+        keepNamesForTests(60_000);
+        try {
+          await load(fake(items));
+          expect((await directoryPage({ ownerId: sara, q: 'fillr' })).total).toBe(0);
+          // Read again the way the server does (nothing of this process is let go by hand)
+          setAdapterForTests(fake([...items, ...many.slice(0, 3)]));
+          expect((await refreshProviderApps(true)).status).toBe('refreshed');
+          expect((await directoryPage({ ownerId: sara, q: 'fillr' })).total).toBe(3);
+        } finally {
+          keepNamesForTests(0);
+        }
       });
 
       it('forgives a typo on every page, of the same list', async () => {

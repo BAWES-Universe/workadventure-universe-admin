@@ -5,6 +5,7 @@ import { MAX_ACTION_ROWS } from '@/lib/app-actions/grant';
 import { withoutProvider } from '@/lib/app-actions/sort';
 import { logoPath, type DirectoryApp } from '@/lib/provider-apps/directory';
 import { resolveApp } from '@/lib/provider-apps/resolve';
+import { forgetAfterRefresh } from '@/lib/provider-apps/refresh';
 import type { Connect } from '@/lib/provider-apps/values';
 
 /**
@@ -21,6 +22,7 @@ const detailKept = new Map<string, { at: number; detail: ProviderAppDetail | nul
 export function forgetDetails(): void {
   detailKept.clear();
 }
+forgetAfterRefresh(forgetDetails);
 
 /** How the provider says the App signs in (key fields, callback address), kept for a while; null when it could not be asked in time. */
 export async function providerDetail(key: string): Promise<ProviderAppDetail | null> {

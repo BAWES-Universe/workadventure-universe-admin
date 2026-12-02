@@ -6,6 +6,15 @@ import { asksFirstApp } from '@/lib/app-actions/sort';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
 
 /**
+ * What this process keeps from the list (names for a typo search, the provider's word on how an App signs in) is let go once a read of the
+ * list is saved, so nothing older than the list is used. Each keeper registers here (they import this file; this file never imports them).
+ */
+const afterSave = new Set<() => void>();
+export function forgetAfterRefresh(forget: () => void): void {
+  afterSave.add(forget);
+}
+
+/**
  * The provider's list of Apps, kept in `provider_apps` and read again about once a day. The way an App's actions are kept
  * (lib/app-actions/catalog.ts): one reader at a time across Orbit's processes (a claim on the one `provider_app_syncs` row), a read that
  * fails leaves the list as it was, and a list much shorter than the one kept is not believed at once.
@@ -105,6 +114,7 @@ async function readAndSave(force: boolean): Promise<RefreshOutcome> {
     try {
       const result = await save(fresh, claim, now);
       forgetProviderRows();
+      for (const forget of afterSave) forget();
       return { status: 'refreshed', ...result };
     } catch (error) {
       if (error instanceof ClaimLost) {
