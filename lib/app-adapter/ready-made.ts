@@ -56,6 +56,9 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
   // Once Universe's own GitHub App is made, no NEW ready-made GitHub connection is started (game #2041); an older one is still
   // looked up below, so a person whose sign-in was lost can still recover it
   const ownGitHub = key === 'github' && !!(await getGitHubApp());
+  // How the connection is made, kept on it so that its price follows that and not a setup a super admin puts in place (or takes away) later:
+  // a sign-in through a super admin's own setup is 'setup'
+  const madeKind = app.connect === 'signIn' && app.authConfigId !== null ? ('setup' as const) : app.connect;
   // One person's connect of one app at a time: the lock is taken before looking for an existing connection and held until the
   // connection is saved, so a second tap at the same moment waits, then finds the first one's connection, instead of opening a
   // second account at the provider that nothing would ever use
@@ -65,7 +68,7 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
       async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
         const existing = await tx.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
-        if (existing) return await restartIfNotSignedIn(ownerId, existing, key, returnUrl, adapter, tx, app.authConfigId, app.connect);
+        if (existing) return await restartIfNotSignedIn(ownerId, existing, key, returnUrl, adapter, tx, app.authConfigId, madeKind);
         if (ownGitHub) return null;
 
         // An App that needs no sign-in has no sign-in setup at the provider (asking for one is refused for it) and no account: its link is made
@@ -96,7 +99,7 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
             providerToolkit: key,
             providerAccountId: start.providerAccountId,
             // How it was made: later pricing and the monthly ceiling follow this, whatever the App's kind becomes
-            connectKind: app.connect,
+            connectKind: madeKind,
           }, tx);
           return { id: connection.id, redirectUrl: start.redirectUrl, created: true as boolean };
         } catch (error) {

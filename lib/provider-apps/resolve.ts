@@ -121,9 +121,13 @@ export async function resolveOnApp(key: string): Promise<ResolvedApp | null> {
   return app;
 }
 
-/** Whether a use of the App is priced at the own-sign-in rate: the person's own key, or a super admin's own sign-in setup. Managed otherwise. */
+/**
+ * Whether a use of the App is priced at the own-sign-in rate: the person's own key, or a sign-in through a super admin's own setup. Managed
+ * otherwise. It follows how the connection was made ('key' or 'setup'), so a setup put in place or taken away later never changes the price of
+ * a connection made before; the App as it is now only for an older connection that recorded nothing.
+ */
 export const pricedOwn = (app: Pick<ResolvedApp, 'connect' | 'authConfigId'> | null, connectKind?: string | null): boolean =>
-  (connectKind ?? app?.connect) === 'key' || (!!app && app.authConfigId !== null);
+  connectKind ? connectKind === 'key' || connectKind === 'setup' : app?.connect === 'key' || (!!app && app.authConfigId !== null);
 
 /** Whether a use of a connection stays out of the monthly and per-person ceilings (decision D4): a connection made with the person's own key. It follows how the connection was made, the App's current kind only for an older connection that recorded none. */
 export const capExemptConnection = (app: Pick<ResolvedApp, 'connect'> | null, connectKind?: string | null): boolean => (connectKind ?? app?.connect) === 'key';

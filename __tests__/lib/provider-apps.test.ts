@@ -280,6 +280,12 @@ describe('what a use costs', () => {
     expect(pricedOwn(null)).toBe(false);
     expect(tierOf('serpapi', pricedOwn(listed('key'))).tier).toBe('own');
     expect(tierOf('gmail', pricedOwn(listed('signIn'))).tier).toBe('managed_listed');
+    // How the connection was made wins over the App as it is now; an older connection that recorded nothing follows the App
+    expect(pricedOwn(listed('signIn', 'ac_1'), 'signIn')).toBe(false);
+    expect(pricedOwn(listed('signIn'), 'setup')).toBe(true);
+    expect(pricedOwn(listed('signIn'), 'key')).toBe(true);
+    expect(pricedOwn(listed('key'), 'signIn')).toBe(false);
+    expect(pricedOwn(listed('signIn', 'ac_1'), null)).toBe(true);
   });
 
   it('turns an App off or renames it from what a super admin set, without a row for an App the provider does not list', () => {

@@ -610,9 +610,13 @@ run('ready-made apps through the adapter, in a real database', () => {
         // No sign-in setup of the super admin's own: Composio's own sign-in, which the add-on does not cover on Pro
         await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
         await saveReadyMadeApps({ apps: { [KEY]: { name: 'Gmail' } } }, boss);
+        // The connection here was made through Composio's own sign-in
+        await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: KEY }, data: { connectKind: 'signIn' } });
         expect((await useIt({ serverId })).status).toBe(200);
-        // Our own sign-in with the switch on: the lower rate, and the add-on
+        // Our own sign-in with the switch on: the lower rate, and the add-on. The price follows how the connection was made, so the
+        // person's connection is one made through that setup (as signing in again after it was put in place makes it)
         await saveReadyMadeApps({ apps: { [KEY]: { name: 'Gmail', authConfigId: 'ac_own' } } }, boss);
+        await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: KEY }, data: { connectKind: 'setup' } });
         expect((await useIt({ serverId })).status).toBe(200);
         // The same with the switch off: no add-on
         await saveComposioBilling({ zdrOn: false }, boss);

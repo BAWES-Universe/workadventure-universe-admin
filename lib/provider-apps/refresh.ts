@@ -46,6 +46,7 @@ class ClaimLost extends Error {}
 async function readAndSave(force: boolean): Promise<RefreshOutcome> {
   const adapter = getAdapter();
   if (!adapter?.providerApps) return { status: 'off' };
+  const readList = adapter.providerApps.bind(adapter);
   const now = new Date();
   await prisma.providerAppSync.createMany({ data: [{ id: 'main' }], skipDuplicates: true });
   const claim = new Date(now.getTime() + CLAIM_MS);
@@ -58,56 +59,67 @@ async function readAndSave(force: boolean): Promise<RefreshOutcome> {
   const release = (data: Prisma.ProviderAppSyncUpdateManyMutationInput) =>
     prisma.providerAppSync.updateMany({ where: { id: 'main', claimedUntil: mine() }, data: { claimedUntil: null, ...data } }).catch(() => undefined);
 
-  let raw: unknown[];
-  try {
-    raw = await adapter.providerApps();
-  } catch (error) {
-    console.error('[ProviderApps] Could not read the list of Apps:', error instanceof Error ? error.message : 'unknown');
-    await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
-    return { status: 'failed' };
-  }
-
-  // The same key twice: the first stands. A row that is not an App Orbit can use is left out.
-  const byKey = new Map<string, AppRowValues>();
-  raw.forEach((item, index) => {
-    const row = rowFrom(item, index);
-    if (row && !byKey.has(row.key)) byKey.set(row.key, row);
-  });
-  const fresh = [...byKey.values()];
-
-  const kept = await prisma.providerApp.count({ where: { missingSince: null } });
-  // The first read of all (nothing kept yet) that lists no App Orbit can use is not a catalog: nothing is saved, so the list stays out of date
-  // and is read again after a short wait, never a whole day later
-  if (kept === 0 && fresh.length === 0) {
-    console.error('[ProviderApps] The provider listed no Apps Orbit can use and none are kept yet: nothing is saved, and the list is read again soon');
-    await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
-    return { status: 'failed' };
-  }
-  if (kept > 0 && (fresh.length === 0 || fresh.length < kept * SHRINK_LIMIT)) {
-    const bumped = await prisma.providerAppSync.updateMany({ where: { id: 'main', claimedUntil: mine() }, data: { shrunkReads: { increment: 1 }, heldBackCount: fresh.length } }).catch(() => null);
-    if (bumped?.count === 0) return { status: 'busy' };
-    const state = await prisma.providerAppSync.findUnique({ where: { id: 'main' }, select: { shrunkSince: true, shrunkReads: true } }).catch(() => null);
-    const since = state?.shrunkSince ?? null;
-    const believed = !!state && !!since && fresh.length > 0 && Date.now() - since.getTime() >= SHRINK_BELIEVED_AFTER_MS && state.shrunkReads >= SHRINK_BELIEVED_READS;
-    if (!believed) {
-      console.error(`[ProviderApps] The provider listed ${fresh.length} Apps and ${kept} were kept: the list is kept as it was for now`);
-      if (state && !since) await prisma.providerAppSync.updateMany({ where: { id: 'main', claimedUntil: mine(), shrunkSince: null }, data: { shrunkSince: now } }).catch(() => undefined);
-      await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_HELD_BACK_MS) });
-      return { status: 'held_back', count: fresh.length, kept };
+  // Whatever goes wrong once the list is claimed (a read of the database that fails, say) gives the claim back, so the next refresh
+  // does not wait for it to run out
+  const whileClaimed = async (): Promise<RefreshOutcome> => {
+    let raw: unknown[];
+    try {
+      raw = await readList();
+    } catch (error) {
+      console.error('[ProviderApps] Could not read the list of Apps:', error instanceof Error ? error.message : 'unknown');
+      await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
+      return { status: 'failed' };
     }
-    console.error(`[ProviderApps] The provider has listed ${fresh.length} Apps for ${kept} kept, on ${state.shrunkReads} reads in a row: the shorter list is taken (the others are marked missing, never deleted)`);
-  }
 
-  try {
-    const result = await save(fresh, claim, now);
-    forgetProviderRows();
-    return { status: 'refreshed', ...result };
-  } catch (error) {
-    if (error instanceof ClaimLost) {
-      console.error('[ProviderApps] A read of the list ended after its claim ran out: nothing of it is written');
-      return { status: 'busy' };
+    // The same key twice: the first stands. A row that is not an App Orbit can use is left out.
+    const byKey = new Map<string, AppRowValues>();
+    raw.forEach((item, index) => {
+      const row = rowFrom(item, index);
+      if (row && !byKey.has(row.key)) byKey.set(row.key, row);
+    });
+    const fresh = [...byKey.values()];
+
+    const kept = await prisma.providerApp.count({ where: { missingSince: null } });
+    // The first read of all (nothing kept yet) that lists no App Orbit can use is not a catalog: nothing is saved, so the list stays out of date
+    // and is read again after a short wait, never a whole day later
+    if (kept === 0 && fresh.length === 0) {
+      console.error('[ProviderApps] The provider listed no Apps Orbit can use and none are kept yet: nothing is saved, and the list is read again soon');
+      await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
+      return { status: 'failed' };
     }
-    console.error('[ProviderApps] Could not save the list of Apps:', error instanceof Error ? error.message : 'unknown');
+    if (kept > 0 && (fresh.length === 0 || fresh.length < kept * SHRINK_LIMIT)) {
+      const bumped = await prisma.providerAppSync.updateMany({ where: { id: 'main', claimedUntil: mine() }, data: { shrunkReads: { increment: 1 }, heldBackCount: fresh.length } }).catch(() => null);
+      if (bumped?.count === 0) return { status: 'busy' };
+      const state = await prisma.providerAppSync.findUnique({ where: { id: 'main' }, select: { shrunkSince: true, shrunkReads: true } }).catch(() => null);
+      const since = state?.shrunkSince ?? null;
+      const believed = !!state && !!since && fresh.length > 0 && Date.now() - since.getTime() >= SHRINK_BELIEVED_AFTER_MS && state.shrunkReads >= SHRINK_BELIEVED_READS;
+      if (!believed) {
+        console.error(`[ProviderApps] The provider listed ${fresh.length} Apps and ${kept} were kept: the list is kept as it was for now`);
+        if (state && !since) await prisma.providerAppSync.updateMany({ where: { id: 'main', claimedUntil: mine(), shrunkSince: null }, data: { shrunkSince: now } }).catch(() => undefined);
+        await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_HELD_BACK_MS) });
+        return { status: 'held_back', count: fresh.length, kept };
+      }
+      console.error(`[ProviderApps] The provider has listed ${fresh.length} Apps for ${kept} kept, on ${state.shrunkReads} reads in a row: the shorter list is taken (the others are marked missing, never deleted)`);
+    }
+
+    try {
+      const result = await save(fresh, claim, now);
+      forgetProviderRows();
+      return { status: 'refreshed', ...result };
+    } catch (error) {
+      if (error instanceof ClaimLost) {
+        console.error('[ProviderApps] A read of the list ended after its claim ran out: nothing of it is written');
+        return { status: 'busy' };
+      }
+      console.error('[ProviderApps] Could not save the list of Apps:', error instanceof Error ? error.message : 'unknown');
+      await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
+      return { status: 'failed' };
+    }
+  };
+  try {
+    return await whileClaimed();
+  } catch (error) {
+    console.error('[ProviderApps] The refresh stopped:', error instanceof Error ? error.message : 'unknown');
     await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
     return { status: 'failed' };
   }

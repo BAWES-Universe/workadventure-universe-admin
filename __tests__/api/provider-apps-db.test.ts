@@ -219,6 +219,23 @@ run('every App the provider lists, in a real database', () => {
       expect((await load()).outcome).toMatchObject({ status: 'refreshed', count: items.length });
     });
 
+    it('gives the claim back when something fails once the list is claimed, so the next refresh does not wait for it to run out', async () => {
+      const [log] = quiet();
+      const count = jest.spyOn(prisma.providerApp, 'count').mockRejectedValueOnce(new Error('the database went away'));
+      try {
+        expect((await load()).outcome.status).toBe('failed');
+      } finally {
+        count.mockRestore();
+      }
+      const sync = await prisma.providerAppSync.findUniqueOrThrow({ where: { id: 'main' } });
+      expect(sync.claimedUntil).toBeNull();
+      expect(sync.retryAfter).not.toBeNull();
+      expect(log).toHaveBeenCalledWith('[ProviderApps] The refresh stopped:', 'the database went away');
+      // Once the wait is over the next refresh goes ahead at once
+      await prisma.providerAppSync.update({ where: { id: 'main' }, data: { retryAfter: null } });
+      expect((await load()).outcome).toMatchObject({ status: 'refreshed', count: items.length });
+    });
+
     it('believes a shorter list only after it was the answer on enough reads in a row over enough time, and still deletes nothing', async () => {
       await load();
       quiet();
@@ -1170,6 +1187,28 @@ run('every App the provider lists, in a real database', () => {
       const event = await prisma.meterEvent.findFirstOrThrow({ where: { personId: sara, kind: 'app_use' } });
       expect(event.detail).toMatchObject({ tier: 'own', ownAuth: true });
       expect((event.detail as Record<string, unknown>).capExempt).toBeUndefined();
+      expect((await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara, providerToolkit: 'slack' } })).connectKind).toBe('setup');
+    });
+
+    it('prices a connection by how it was made: a setup put in place or taken away later does not change it', async () => {
+      // Made on the managed sign-in, before a super admin's own setup
+      const managed = await connected('slack');
+      await saveReadyMadeApps({ apps: { slack: { authConfigId: 'ac_own' } } }, boss);
+      forget();
+      await callApp(managed.serverId, 'SLACK_LIST_CHANNELS');
+      // Made through a super admin's own setup, which is then taken away
+      await saveReadyMadeApps({ apps: { linear: { authConfigId: 'ac_lin' } } }, boss);
+      forget();
+      const own = await connected('linear');
+      expect((await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara, providerToolkit: 'linear' } })).connectKind).toBe('setup');
+      await saveReadyMadeApps({ apps: { linear: null } }, boss);
+      forget();
+      await callApp(own.serverId, 'LINEAR_LIST_ISSUES');
+      const events = await prisma.meterEvent.findMany({ where: { personId: sara, kind: 'app_use' }, orderBy: { recordedAt: 'asc' } });
+      expect(events.map((event) => [(event.detail as { toolkit: string }).toolkit, (event.detail as { ownAuth: boolean }).ownAuth])).toEqual([
+        ['slack', false],
+        ['linear', true],
+      ]);
     });
 
     it('never stops an App on the person’s own key at the month’s limit, still meters it, and does not eat the room of others', async () => {
