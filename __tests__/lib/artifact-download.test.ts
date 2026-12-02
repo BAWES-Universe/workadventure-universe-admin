@@ -273,6 +273,12 @@ describe('hard breaks in the Markdown file', () => {
     expect(withHardBreaks('- p\n  q\n- `a\n  b`\n')).toBe('- p  \n  q\n- `a\n  b`\n');
   });
 
+  it('leaves a paragraph as it is when a new line sits inside the spaces of an HTML tag', () => {
+    // The page keeps a tag's attribute as written, so two spaces added there would change it
+    const doc = 'before <span title="a\nb">x</span>\n';
+    expect(withHardBreaks(doc)).toBe(doc);
+  });
+
   it('gives a text with a very long run of spaces as it is, without stalling', () => {
     for (const doc of ['a\nb\n\nx' + ' '.repeat(64000) + 'y\nz\n', 'a\nb\n\n```\n' + ' '.repeat(64000) + 'x\n```\n']) {
       const started = Date.now();

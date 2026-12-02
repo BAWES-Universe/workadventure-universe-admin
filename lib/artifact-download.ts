@@ -242,20 +242,27 @@ export function withHardBreaks(markdown: string): string {
   }
 }
 
-/** What the page draws for a text, with the line breaks written the same way whichever way they came about, to compare two texts. */
+/**
+ * What the page draws for a text, written so that two texts drawn the same way compare equal: the line breaks are written one way and
+ * the spaces between tags are made level. Code and every tag (with the spaces inside its attributes) are compared exactly as they are.
+ */
 function drawn(text: string, breaks: boolean): string {
-  // Code keeps every space it has, so it is compared as it is, outside the text that is made level
   const codes: string[] = [];
+  const tags: string[] = [];
   const level = (marked.parse(text, { gfm: true, breaks, async: false }) as string)
     .replace(/<code[\s\S]*?<\/code>/g, (code) => {
       codes.push(code);
       return '<code/>';
     })
     .replace(/<br\s*\/?>\n?/g, '<br>')
+    .replace(/<[^>]+>/g, (tag) => {
+      tags.push(tag);
+      return '\u0001';
+    })
     .replace(/\s+/g, ' ')
-    .replace(/ ?(<[^>]+>) ?/g, '$1')
+    .replace(/ ?\u0001 ?/g, '\u0001')
     .trim();
-  return level + '\u0000' + codes.join('\u0000');
+  return [level, ...tags, ...codes].join('\u0000');
 }
 
 /** The Markdown file: the document's text, with the new lines it keeps written so every reader keeps them. */
