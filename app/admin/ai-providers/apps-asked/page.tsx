@@ -32,9 +32,10 @@ export default function AppsAskedPage() {
 
   const load = useCallback(async (): Promise<boolean> => {
     const mine = ++latest.current;
-    setFailed(false);
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
+      // Cleared only after the first wait, so a load started from an effect never sets state while the effect runs
+      if (mine === latest.current) setFailed(false);
       const response = await authenticatedFetch('/api/admin/app-asks');
       if (mine !== latest.current) return true;
       if (response.status === 401 || response.status === 403) {

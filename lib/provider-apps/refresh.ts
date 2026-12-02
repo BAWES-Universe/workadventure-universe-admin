@@ -146,7 +146,7 @@ async function save(fresh: readonly AppRowValues[], claim: Date, now: Date): Pro
       const wasAskFirst = new Map(oldRows.map((row) => [row.key, asksFirstApp(row.groups)]));
       const flipped = fresh.filter((row) => before.has(row.key) && wasAskFirst.get(row.key) !== asksFirstApp(row.groups)).map((row) => row.key);
       if (flipped.length > 0) {
-        await tx.$executeRaw`UPDATE "app_action_catalogs" SET "refreshed_at" = to_timestamp(0), "retry_after" = NULL WHERE "toolkit" = ANY(${flipped}::text[]) AND "refreshed_at" IS NOT NULL`;
+        await tx.$executeRaw`UPDATE "app_action_catalogs" SET "refreshed_at" = TIMESTAMP 'epoch', "retry_after" = NULL WHERE "toolkit" = ANY(${flipped}::text[]) AND "refreshed_at" IS NOT NULL`;
       }
       // Not in this read: marked, never deleted
       const seen = fresh.map((row) => row.key);
