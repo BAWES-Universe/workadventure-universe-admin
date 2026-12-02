@@ -22,8 +22,8 @@ import AppsAskedPage from '@/app/admin/ai-providers/apps-asked/page';
 
 const report = {
   needsSetup: [
-    { key: 'buffer', name: 'Buffer', people: 3, waiting: 2, setupKind: 'oauth', done: false },
-    { key: 'telegram_x', name: 'Odd App', people: 1, waiting: 1, setupKind: 'other', done: false },
+    { key: 'buffer', name: 'Buffer', people: 3, waiting: 2, told: 0, setupKind: 'oauth', done: false },
+    { key: 'telegram_x', name: 'Odd App', people: 1, waiting: 1, told: 0, setupKind: 'other', done: false },
   ],
   unknown: [{ name: 'Talabat', people: 5 }],
 };
@@ -134,7 +134,7 @@ describe('Apps people asked for', () => {
   });
 
   it('counts only the Apps still waiting for a setup in the figure, and keeps the finished ones in the list', async () => {
-    const done = { needsSetup: [...report.needsSetup, { key: 'shopify', name: 'Shopify', people: 2, waiting: 0, setupKind: 'oauth', done: true }], unknown: [] };
+    const done = { needsSetup: [...report.needsSetup, { key: 'shopify', name: 'Shopify', people: 2, waiting: 0, told: 0, setupKind: 'oauth', done: true }], unknown: [] };
     fetchMock.mockImplementation((url: string) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url === '/api/admin/app-asks' ? done : {}) }));
     render(<AppsAskedPage />);
     expect(await screen.findByTestId('apps-asked-row-shopify')).toBeInTheDocument();

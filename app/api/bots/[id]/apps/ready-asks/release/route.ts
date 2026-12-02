@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 
 /**
  * POST /api/bots/:id/apps/ready-asks/release { userId, keys }  ->  { released: number }
- * Gives back Apps a claim marked as told when the note did not get out, so the next reply says it. Only that person's own asks, only for the
+ * Gives back Apps a claim took when the note did not get out (the lease is cleared), so the next reply says it at once. Only that person's own asks, only for the
  * owner of Brick :id; anyone else changes nothing ({ released: 0 }).
  *
  * Auth: service token only.

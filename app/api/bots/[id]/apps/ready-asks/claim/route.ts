@@ -8,8 +8,9 @@ export const runtime = 'nodejs';
 
 /**
  * POST /api/bots/:id/apps/ready-asks/claim { userId }  ->  { apps: [{ key, name }] }
- * The Apps the owner of Brick :id asked for that a super admin has since set up, and that nobody has told them about yet. Each one is marked as
- * told in the same step, so two Bricks answering at once never both say it (a note that did not get out is given back with /release). At most 5.
+ * The Apps the owner of Brick :id asked for that a super admin has since set up, and that nobody has told them about yet. Each one is leased
+ * in the same step (10 minutes), so two Bricks answering at once never both take it. The Brick calls /confirm once the note really went out (only then is it
+ * told for good), or /release when it did not; a lease nobody answers ends by itself and the ask is offered again. At most 5.
  * Only for the owner of Brick :id (`userId` is their game uuid or email); anyone else, a guest, an unknown person or a room bot gets { apps: [] }.
  *
  * Auth: service token only.

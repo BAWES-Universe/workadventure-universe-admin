@@ -35,6 +35,7 @@ import { GET as directory } from '@/app/api/me/apps/directory/route';
 import { GET as groups } from '@/app/api/me/apps/directory/groups/route';
 import { POST as claimRoute } from '@/app/api/bots/[id]/apps/ready-asks/claim/route';
 import { POST as releaseRoute } from '@/app/api/bots/[id]/apps/ready-asks/release/route';
+import { POST as confirmRoute } from '@/app/api/bots/[id]/apps/ready-asks/confirm/route';
 import { GET as detailRoute } from '@/app/api/me/apps/directory/[key]/route';
 import { POST as askRoute } from '@/app/api/me/apps/directory/[key]/ask/route';
 import { GET as myAsksRoute, POST as askByNameRoute } from '@/app/api/me/apps/asks/route';
@@ -562,6 +563,8 @@ run('every App the provider lists, in a real database', () => {
 
   describe('telling a person in chat that an App they asked for is ready', () => {
     const claim = (userId: string, brick = saraBrick) => claimRoute(serviceRequest(`/api/bots/${brick}/apps/ready-asks/claim`, { userId }), params({ id: brick }));
+    const confirm = (userId: string, keys: string[], brick = saraBrick) => confirmRoute(serviceRequest(`/api/bots/${brick}/apps/ready-asks/confirm`, { userId, keys }), params({ id: brick }));
+    const ask = (key: string, person = sara) => prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: key, personId: person } });
     const release = (userId: string, keys: string[], brick = saraBrick) => releaseRoute(serviceRequest(`/api/bots/${brick}/apps/ready-asks/release`, { userId, keys }), params({ id: brick }));
     const asked = async (keys: string[], person = sara) => prisma.appSetupAsk.createMany({ data: keys.map((appKey) => ({ appKey, personId: person, readyAt: new Date() })) });
     beforeEach(async () => {
@@ -626,6 +629,73 @@ run('every App the provider lists, in a real database', () => {
       expect(((await (await claim(`sara-${tag}`)).json()).apps as unknown[]).length).toBeGreaterThan(0);
     });
 
+    describe('a lease, then a confirm', () => {
+      it('holds a claimed ask for 10 minutes, offers it again after that, and never again once confirmed', async () => {
+        await asked(['buffer', 'twitter']);
+        expect(((await (await claim(`sara-${tag}`)).json()).apps as unknown[]).length).toBe(2);
+        expect((await ask('buffer')).claimedAt).not.toBeNull();
+        expect((await ask('buffer')).notifiedAt).toBeNull();
+        // Claimed, answer lost: not offered again inside the lease
+        expect((await (await claim(`sara-${tag}`)).json()).apps).toEqual([]);
+        // The lease ends: offered again, with a new lease
+        await prisma.appSetupAsk.updateMany({ where: { personId: sara }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
+        expect((await (await claim(`sara-${tag}`)).json()).apps.map((app: { key: string }) => app.key).sort()).toEqual(['buffer', 'twitter']);
+        // Confirmed: told for good, also after any lease
+        expect(await (await confirm(`sara-${tag}`, ['buffer', 'nothing'])).json()).toEqual({ confirmed: 1 });
+        expect((await ask('buffer')).notifiedAt).not.toBeNull();
+        await prisma.appSetupAsk.updateMany({ where: { personId: sara }, data: { claimedAt: new Date(Date.now() - 60 * 60_000) } });
+        expect((await (await claim(`sara-${tag}`)).json()).apps).toEqual([{ key: 'twitter', name: 'Twitter' }]);
+      });
+
+      it('confirms only what was claimed, and only that person’s', async () => {
+        await asked(['buffer']);
+        await asked(['buffer'], omar);
+        // Not claimed yet: nothing to confirm
+        expect(await (await confirm(`sara-${tag}`, ['buffer'])).json()).toEqual({ confirmed: 0 });
+        await claim(`sara-${tag}`);
+        expect(await (await confirm(`omar-${tag}`, ['buffer'])).json()).toEqual({ confirmed: 0 });
+        expect((await ask('buffer')).notifiedAt).toBeNull();
+        expect(await (await confirm(`sara-${tag}`, ['buffer'])).json()).toEqual({ confirmed: 1 });
+        // Omar's is untouched (not claimed, not told)
+        expect(await ask('buffer', omar)).toMatchObject({ notifiedAt: null, claimedAt: null });
+        // Confirmed twice counts once; a guest, an unknown person and a missing token change nothing
+        expect(await (await confirm(`sara-${tag}`, ['buffer'])).json()).toEqual({ confirmed: 0 });
+        expect(await (await confirm(`nobody-${tag}`, ['buffer'])).json()).toEqual({ confirmed: 0 });
+        expect((await confirmRoute(request(`/api/bots/${saraBrick}/apps/ready-asks/confirm`, { method: 'POST', body: { userId: `sara-${tag}`, keys: ['buffer'] } }), params({ id: saraBrick }))).status).toBe(401);
+        expect((await confirm(`sara-${tag}`, undefined as never)).status).toBe(400);
+      });
+
+      it('gives an ask back at once on a release, clears only the lease, and cannot give back one already told', async () => {
+        await asked(['buffer', 'twitter']);
+        await claim(`sara-${tag}`);
+        await confirm(`sara-${tag}`, ['twitter']);
+        expect(await (await release(`sara-${tag}`, ['buffer', 'twitter'])).json()).toEqual({ released: 1 });
+        expect(await ask('buffer')).toMatchObject({ claimedAt: null, notifiedAt: null });
+        expect((await ask('twitter')).notifiedAt).not.toBeNull();
+        expect((await (await claim(`sara-${tag}`)).json()).apps).toEqual([{ key: 'buffer', name: 'Buffer' }]);
+      });
+
+      it('is told again when the App is set up again: both the lease and the told mark are cleared', async () => {
+        await asked(['buffer']);
+        await claim(`sara-${tag}`);
+        await confirm(`sara-${tag}`, ['buffer']);
+        const { markAsksReady } = await import('@/lib/provider-apps/asks');
+        await prisma.appSetupAsk.updateMany({ where: { appKey: 'buffer' }, data: { readyAt: null } });
+        await markAsksReady('buffer');
+        expect(await ask('buffer')).toMatchObject({ claimedAt: null, notifiedAt: null });
+        expect((await (await claim(`sara-${tag}`)).json()).apps).toHaveLength(1);
+      });
+
+      it('counts as told in the report of the asks only once confirmed', async () => {
+        await asked(['buffer']);
+        await claim(`sara-${tag}`);
+        const { askedReport } = await import('@/lib/provider-apps/asks');
+        expect((await askedReport()).needsSetup.find((row) => row.key === 'buffer')?.told).toBe(0);
+        await confirm(`sara-${tag}`, ['buffer']);
+        expect((await askedReport()).needsSetup.find((row) => row.key === 'buffer')?.told).toBe(1);
+      });
+    });
+
     it('gives nothing to a guest, an unknown person, someone else’s Brick, and needs the bot service', async () => {
       await asked(['buffer']);
       expect((await (await claim(`nobody-${tag}`)).json()).apps).toEqual([]);
@@ -679,8 +749,8 @@ run('every App the provider lists, in a real database', () => {
       asBoss();
       const report = await (await adminAsks(request('/api/admin/app-asks'))).json();
       expect(report.needsSetup).toEqual([
-        { key: 'buffer', name: 'Buffer', people: 2, waiting: 2, setupKind: 'oauth', done: false },
-        { key: 'twitter', name: 'Twitter', people: 1, waiting: 1, setupKind: 'oauth', done: false },
+        { key: 'buffer', name: 'Buffer', people: 2, waiting: 2, told: 0, setupKind: 'oauth', done: false },
+        { key: 'twitter', name: 'Twitter', people: 1, waiting: 1, told: 0, setupKind: 'oauth', done: false },
       ]);
       expect(report.unknown).toEqual([{ name: `zz${tag} crm`, people: 1 }]);
       mockUser.current = { id: sara, email: `sara-${tag}@example.test` };

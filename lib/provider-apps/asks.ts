@@ -39,13 +39,13 @@ export async function myAsks(personId: string): Promise<MyAsk[]> {
 
 /** The super admin has set the App up: everyone who asked for it is marked ready. Answers how many. */
 export async function markAsksReady(key: string, now: Date = new Date()): Promise<number> {
-  const done = await prisma.appSetupAsk.updateMany({ where: { appKey: key, readyAt: null }, data: { readyAt: now, notifiedAt: null } });
+  const done = await prisma.appSetupAsk.updateMany({ where: { appKey: key, readyAt: null }, data: { readyAt: now, notifiedAt: null, claimedAt: null } });
   return done.count;
 }
 
 export interface AskedReport {
   /** Apps that need a one-time setup, most asked first. */
-  needsSetup: { key: string; name: string; people: number; waiting: number; setupKind: 'oauth' | 'other'; done: boolean }[];
+  needsSetup: { key: string; name: string; people: number; waiting: number; told: number; setupKind: 'oauth' | 'other'; done: boolean }[];
   /** Names asked for that are not Apps on the list, most asked first (names only). */
   unknown: { name: string; people: number }[];
 }
@@ -78,12 +78,16 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
     waiting = waiting.filter((row) => !cleared.has(row.appKey));
   }
   const waits = new Map(waiting.map((row) => [row.appKey, row._count._all]));
+  // "Told" means the Brick confirmed the note went out (notifiedAt): a claim alone is not
+  const toldRows = await prisma.appSetupAsk.groupBy({ by: ['appKey'], where: { notifiedAt: { not: null } }, _count: { _all: true } });
+  const told = new Map(toldRows.map((row) => [row.appKey, row._count._all]));
   const needsSetup = asks
     .map((row, index) => ({
       key: row.appKey,
       name: names.get(row.appKey) ?? row.appKey,
       people: row._count._all,
       waiting: waits.get(row.appKey) ?? 0,
+      told: told.get(row.appKey) ?? 0,
       // No setup is offered for an App that needs no sign-in
       setupKind: resolved[index]?.baseConnect !== 'none' && (schemes.get(row.appKey) ?? []).includes('OAUTH2') ? ('oauth' as const) : ('other' as const),
       done: resolved[index]?.authConfigId != null,
@@ -120,13 +124,23 @@ export async function askForAppByName(personId: string, name: string): Promise<A
 
 const CLAIM_MAX = 5;
 
+/** How long a claim holds an ask for the Brick that took it: past this, with no confirm, another Brick may take it (the note or its answer may have been lost). */
+export const CLAIM_LEASE_MS = 10 * 60_000;
+
 /**
- * The Apps this person asked for that are ready and that nobody has told them about yet, each marked as told in the same statement (a
- * conditional update that returns only the rows it changed), so two Bricks answering at once never both say it. Apps a super admin has since
- * turned off, or that are no longer listed, are left alone (still not told). At most 5 at a time, oldest first.
+ * The Apps this person asked for that are ready and that nobody has told them about yet, each leased in the same statement (a conditional
+ * update that returns only the rows it changed), so two Bricks answering at once never both take it. Taken: ready, not confirmed told, and not
+ * leased in the last 10 minutes. The Brick says `confirmReadyAsks` once the note really went out; until then the ask stays, and comes back
+ * after the lease if the answer was lost. Apps a super admin has since turned off, or that are no longer listed, are left alone. At most 5 at
+ * a time, oldest first.
  */
 export async function claimReadyAsks(personId: string, now: Date = new Date()): Promise<{ key: string; name: string }[]> {
-  const waiting = await prisma.appSetupAsk.findMany({ where: { personId, readyAt: { not: null }, notifiedAt: null }, orderBy: [{ readyAt: 'asc' }, { appKey: 'asc' }], select: { id: true, appKey: true } });
+  const expired = new Date(now.getTime() - CLAIM_LEASE_MS);
+  const waiting = await prisma.appSetupAsk.findMany({
+    where: { personId, readyAt: { not: null }, notifiedAt: null, OR: [{ claimedAt: null }, { claimedAt: { lt: expired } }] },
+    orderBy: [{ readyAt: 'asc' }, { appKey: 'asc' }],
+    select: { id: true, appKey: true },
+  });
   if (waiting.length === 0) return [];
   const usable: { id: string; appKey: string }[] = [];
   for (const row of waiting) {
@@ -136,8 +150,8 @@ export async function claimReadyAsks(personId: string, now: Date = new Date()): 
   }
   if (usable.length === 0) return [];
   const claimed = await prisma.$queryRaw<{ app_key: string }[]>`
-    UPDATE "app_setup_asks" SET "notified_at" = ${now}
-    WHERE "person_id" = ${personId} AND "ready_at" IS NOT NULL AND "notified_at" IS NULL AND "id" = ANY(${usable.map((row) => row.id)}::text[])
+    UPDATE "app_setup_asks" SET "claimed_at" = ${now}
+    WHERE "person_id" = ${personId} AND "ready_at" IS NOT NULL AND "notified_at" IS NULL AND ("claimed_at" IS NULL OR "claimed_at" < ${expired}) AND "id" = ANY(${usable.map((row) => row.id)}::text[])
     RETURNING "app_key"`;
   const names = await namesOf(claimed.map((row) => row.app_key));
   const order = new Map(usable.map((row, index) => [row.appKey, index]));
@@ -146,9 +160,18 @@ export async function claimReadyAsks(personId: string, now: Date = new Date()): 
     .sort((a, b) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0));
 }
 
-/** A note that did not get out: these Apps of this person (and no one else's) are told again on the next reply. */
-export async function releaseReadyAsks(personId: string, keys: readonly string[]): Promise<number> {
-  const clean = keys.filter((key) => typeof key === 'string' && key.length > 0 && key.length <= 60).slice(0, 50);
+const cleanKeys = (keys: readonly string[]) => keys.filter((key) => typeof key === 'string' && key.length > 0 && key.length <= 60).slice(0, 50);
+
+/** The note really went out: these Apps of this person (and no one else's) that were claimed are told for good. Answers how many. */
+export async function confirmReadyAsks(personId: string, keys: readonly string[], now: Date = new Date()): Promise<number> {
+  const clean = cleanKeys(keys);
   if (clean.length === 0) return 0;
-  return (await prisma.appSetupAsk.updateMany({ where: { personId, appKey: { in: clean }, readyAt: { not: null } }, data: { notifiedAt: null } })).count;
+  return (await prisma.appSetupAsk.updateMany({ where: { personId, appKey: { in: clean }, readyAt: { not: null }, claimedAt: { not: null }, notifiedAt: null }, data: { notifiedAt: now } })).count;
+}
+
+/** A note that did not get out: these Apps of this person (and no one else's) can be taken again at once. */
+export async function releaseReadyAsks(personId: string, keys: readonly string[]): Promise<number> {
+  const clean = cleanKeys(keys);
+  if (clean.length === 0) return 0;
+  return (await prisma.appSetupAsk.updateMany({ where: { personId, appKey: { in: clean }, readyAt: { not: null }, notifiedAt: null }, data: { claimedAt: null } })).count;
 }
