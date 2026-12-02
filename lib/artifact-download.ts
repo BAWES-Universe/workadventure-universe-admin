@@ -207,6 +207,20 @@ function hardenBreaks(markdown: string): string {
     .join('');
 }
 
+/** Longest run of spaces or tabs, in a text, that is still taken apart: the page's reader slows down on longer ones (a line of tens of thousands of spaces takes seconds). */
+const LONGEST_SPACE_RUN = 2000;
+
+/** Whether a text has a run of spaces or tabs longer than `limit`, found in one pass. */
+function hasLongSpaceRun(text: string, limit: number): boolean {
+  let run = 0;
+  for (let index = 0; index < text.length; index++) {
+    const mark = text.charCodeAt(index);
+    run = mark === 32 || mark === 9 ? run + 1 : 0;
+    if (run > limit) return true;
+  }
+  return false;
+}
+
 /**
 * The text of a Document as a file: each single new line the document keeps (the page draws it as a line break) is written as a
 * hard break (two spaces at the end of the line), so the file reads the same on GitHub, in Obsidian, in VS Code and in any other
@@ -216,6 +230,8 @@ function hardenBreaks(markdown: string): string {
 */
 export function withHardBreaks(markdown: string): string {
   const text = markdown.replace(/\r\n?/g, '\n');
+  // A text with such a run is given as it is
+  if (hasLongSpaceRun(text, LONGEST_SPACE_RUN)) return markdown;
   try {
     const done = hardenBreaks(text);
     // A last check with the page's own reader: if the file would not be drawn exactly as the page draws the document, the

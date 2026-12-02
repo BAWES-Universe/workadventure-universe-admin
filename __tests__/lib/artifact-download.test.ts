@@ -273,11 +273,16 @@ describe('hard breaks in the Markdown file', () => {
     expect(withHardBreaks('- p\n  q\n- `a\n  b`\n')).toBe('- p  \n  q\n- `a\n  b`\n');
   });
 
-  it('takes a long run of spaces in a text without stalling', () => {
-    const doc = 'a\nb\n\n```\n' + ' '.repeat(64000) + 'x\n```\n';
-    const started = Date.now();
-    expect(withHardBreaks(doc)).toBe('a  \nb\n\n```\n' + ' '.repeat(64000) + 'x\n```\n');
-    expect(Date.now() - started).toBeLessThan(2000);
+  it('gives a text with a very long run of spaces as it is, without stalling', () => {
+    for (const doc of ['a\nb\n\nx' + ' '.repeat(64000) + 'y\nz\n', 'a\nb\n\n```\n' + ' '.repeat(64000) + 'x\n```\n']) {
+      const started = Date.now();
+      expect(withHardBreaks(doc)).toBe(doc);
+      expect(Date.now() - started).toBeLessThan(1000);
+    }
+  });
+
+  it('still takes apart a text with a long, but not very long, run of spaces', () => {
+    expect(withHardBreaks('a\nb\n\nx' + ' '.repeat(1000) + 'y\nz\n')).toBe('a  \nb\n\nx' + ' '.repeat(1000) + 'y  \nz\n');
   });
 
   it('is what the Markdown file holds', async () => {
