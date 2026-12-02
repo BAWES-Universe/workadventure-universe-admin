@@ -161,9 +161,10 @@ async function save(fresh: readonly AppRowValues[], claim: Date, now: Date): Pro
           "last_seen_at" = EXCLUDED."last_seen_at", "missing_since" = NULL`;
       // An App that now asks first (or no longer does) has its actions sorted again. The row of its list is locked here, so a save of its
       // actions that is under way ends first (it reads the groups with the list held); the list is then read again (a day old counts as stale)
-      // and sorted by the new groups. No stored heading is left from the old ones.
+      // and sorted by the new groups. No stored heading is left from the old ones. An App new to the list whose actions are already saved
+      // (one a super admin named by hand, saved with no groups known) is sorted again the same way, now that its groups are known.
       const wasAskFirst = new Map(oldRows.map((row) => [row.key, asksFirstApp(row.groups)]));
-      const flipped = fresh.filter((row) => before.has(row.key) && wasAskFirst.get(row.key) !== asksFirstApp(row.groups)).map((row) => row.key);
+      const flipped = fresh.filter((row) => !before.has(row.key) || wasAskFirst.get(row.key) !== asksFirstApp(row.groups)).map((row) => row.key);
       if (flipped.length > 0) {
         await tx.$executeRaw`UPDATE "app_action_catalogs" SET "refreshed_at" = TIMESTAMP 'epoch', "retry_after" = NULL WHERE "toolkit" = ANY(${flipped}::text[]) AND "refreshed_at" IS NOT NULL`;
       }

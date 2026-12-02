@@ -1444,6 +1444,21 @@ run('every App the provider lists, in a real database', () => {
       expect(await headings()).toEqual({ STRIPE_GET_CHARGE: 'changesThings', STRIPE_GET_BALANCE: 'looksUp' });
     });
 
+    it('sorts the actions of an App named by hand again once the list holds it as a money App', async () => {
+      // No list of Apps yet: the App a super admin named is saved with no groups known, so its tagged look-up is not asked first
+      await saveReadyMadeApps({ apps: { stripe: { name: 'Pay' } } }, boss);
+      const adapter = fake();
+      adapter.actions.mockResolvedValue(stripeActions);
+      setAdapterForTests(adapter);
+      expect(await refreshAppActions('stripe')).toBe(true);
+      expect((await headings()).STRIPE_GET_CHARGE).toBe('looksUp');
+      // The list arrives with it as a money App: its saved actions are stale at once, and the next read asks first
+      await load(adapter);
+      expect((await prisma.appActionCatalog.findUniqueOrThrow({ where: { toolkit: 'stripe' } })).refreshedAt!.getTime()).toBe(0);
+      expect(await refreshAppActions('stripe')).toBe(true);
+      expect(await headings()).toEqual({ STRIPE_GET_CHARGE: 'changesThings', STRIPE_GET_BALANCE: 'looksUp' });
+    });
+
     it('sorts an App’s actions again when a read of the list moves it in or out of the money Apps', async () => {
       const adapter = fake();
       adapter.actions.mockResolvedValue(stripeActions);
