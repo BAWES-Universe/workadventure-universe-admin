@@ -31,7 +31,7 @@ import { forgetProviderRows, resolveOnApp } from '@/lib/provider-apps/resolve';
 import { forgetNames } from '@/lib/provider-apps/directory';
 import { forgetDetails } from '@/lib/provider-apps/detail';
 import { readyMadeToOffer } from '@/lib/provider-apps/offers';
-import { logoOf, logoResult, forgetLogos, LOGO_MAX_BYTES } from '@/lib/provider-apps/logo';
+import { logoOf, logoResult, forgetLogos, keepLogosForTests, LOGO_MAX_BYTES } from '@/lib/provider-apps/logo';
 import { recordAppAsk } from '@/lib/app-demand';
 import { GET as directory } from '@/app/api/me/apps/directory/route';
 import { GET as groups } from '@/app/api/me/apps/directory/groups/route';
@@ -1710,6 +1710,30 @@ run('every App the provider lists, in a real database', () => {
         const again = jest.fn(async () => new Response(png as never, { status: 200, headers: { 'content-type': 'image/png' } }));
         // Kept as it is (only in a worker with no wait; here the wait is 0, so it is asked again)
         expect((await logoResult('gmail', again as never)).transient).toBe(false);
+      });
+
+      it('keeps a logo only while the App’s row names the same address: a new logo from a read of the list is followed at once', async () => {
+        await load();
+        keepLogosForTests(60_000);
+        try {
+          const gone = jest.fn(async () => new Response(null, { status: 404 }));
+          expect((await logoResult('gmail', gone as never)).logo).toBeNull();
+          const fine = jest.fn(async () => new Response(png as never, { status: 200, headers: { 'content-type': 'image/png' } }));
+          // Same address: the kept answer stands, the provider is not asked again
+          expect((await logoResult('gmail', fine as never)).logo).toBeNull();
+          expect(fine).not.toHaveBeenCalled();
+          // The list now names another address for it: read at once
+          await prisma.providerApp.update({ where: { key: 'gmail' }, data: { logoUrl: 'https://logos.composio.dev/api/gmail-new' } });
+          expect((await logoResult('gmail', fine as never)).logo).toEqual({ bytes: png, contentType: 'image/png' });
+          expect(fine).toHaveBeenCalledWith('https://logos.composio.dev/api/gmail-new', expect.anything());
+          // An App with no row yet is not kept past the read that adds it
+          expect((await logoResult('brandnew', fine as never)).logo).toBeNull();
+          const row = await prisma.providerApp.findUniqueOrThrow({ where: { key: 'gmail' } });
+          await prisma.providerApp.create({ data: { ...row, key: 'brandnew', logoUrl: 'https://logos.composio.dev/api/brandnew' } });
+          expect((await logoResult('brandnew', fine as never)).logo).toEqual({ bytes: png, contentType: 'image/png' });
+        } finally {
+          keepLogosForTests(0);
+        }
       });
     });
 

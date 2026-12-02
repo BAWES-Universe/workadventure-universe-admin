@@ -13,9 +13,10 @@ export const LOGO_MAX_BYTES = 256 * 1024;
 const TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/svg+xml']);
 const MAX_HOPS = 3;
 /** Kept in memory so a page of 50 cards does not ask the provider 50 times (the answer is also cached by the browser and any cache in front). */
-const KEEP_MS = process.env.JEST_WORKER_ID ? 0 : 6 * 60 * 60_000;
+let keepMs = process.env.JEST_WORKER_ID ? 0 : 6 * 60 * 60_000;
 const MAX_KEPT = 300;
-const kept = new Map<string, { at: number; logo: Logo | null }>();
+// By App, with the address the logo was read from: a read of the list that gives the App a new logo (or its first) is followed at once
+const kept = new Map<string, { at: number; url: string | null; logo: Logo | null }>();
 
 export interface Logo {
   bytes: Uint8Array;
@@ -23,6 +24,12 @@ export interface Logo {
 }
 
 export function forgetLogos(): void {
+  kept.clear();
+}
+
+/** Tests only: how long a logo is kept (0 in a test worker unless set). */
+export function keepLogosForTests(ms: number): void {
+  keepMs = ms;
   kept.clear();
 }
 
@@ -90,18 +97,20 @@ export async function logoOf(key: string, doFetch: Fetch = fetch): Promise<Logo 
  */
 export async function logoResult(key: string, doFetch: Fetch = fetch): Promise<{ logo: Logo | null; transient: boolean }> {
   if (!isAppKey(key)) return { logo: null, transient: false };
-  const hit = kept.get(key);
-  if (hit && Date.now() - hit.at < KEEP_MS) return { logo: hit.logo, transient: false };
   let logo: Logo | null | typeof TRANSIENT = null;
+  let url: string | null = null;
   try {
-    const row = await prisma.providerApp.findUnique({ where: { key }, select: { logoUrl: true } });
-    if (row?.logoUrl) logo = await download(row.logoUrl, doFetch);
+    // The App's row is read each time (one row by its key); only the picture is kept, and only while the row still names the same address
+    url = (await prisma.providerApp.findUnique({ where: { key }, select: { logoUrl: true } }))?.logoUrl ?? null;
+    const hit = kept.get(key);
+    if (hit && hit.url === url && Date.now() - hit.at < keepMs) return { logo: hit.logo, transient: false };
+    if (url) logo = await download(url, doFetch);
   } catch (error) {
     console.error('[ProviderApps] Could not read a logo:', error instanceof Error ? error.message : 'unknown');
     return { logo: null, transient: true };
   }
   if (logo === TRANSIENT) return { logo: null, transient: true };
   if (kept.size >= MAX_KEPT) kept.clear();
-  kept.set(key, { at: Date.now(), logo });
+  kept.set(key, { at: Date.now(), url, logo });
   return { logo, transient: false };
 }
