@@ -125,6 +125,8 @@ async function readAndSave(toolkit: string): Promise<boolean> {
 }
 
 async function save(toolkit: string, listed: readonly ListedAction[], claim: Date): Promise<void> {
+  // The App's groups (money and social media Apps ask first, lib/app-actions/sort.ts): read from the cached list, none for an App it does not hold
+  const groups = (await prisma.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } }))?.groups;
   await prisma.$transaction(
     async (tx) => {
       // Only while this reader still holds the list: the row stays locked to the end, so no other reader can take it in between
@@ -139,9 +141,9 @@ async function save(toolkit: string, listed: readonly ListedAction[], claim: Dat
       for (const [position, action] of ordered.entries()) {
         const old = bySlug.get(action.slug);
         // Universe's own list comes sorted, with its own words ('universe': never handed to the sorter)
-        let sorted: { heading: Heading; source: string } = action.own ? { heading: action.own.heading, source: 'universe' } : sortAction(toolkit, action.slug, action.tags);
+        let sorted: { heading: Heading; source: string } = action.own ? { heading: action.own.heading, source: 'universe' } : sortAction(toolkit, action.slug, action.tags, groups);
         // The sorter's answer stands while the provider still says nothing more than it did when the sorter read it
-        if (sorted.source === 'fallback' && old?.source === 'sorter') sorted = { heading: old.heading as Heading, source: 'sorter' };
+        if (sorted.source === 'fallback' && old?.source === 'sorter') sorted = { heading: acceptSorterPick(toolkit, action.slug, old.heading as Heading, groups), source: 'sorter' };
         const row = {
           toolkit,
           slug: action.slug.slice(0, 255),
@@ -275,13 +277,14 @@ export async function saveSorterPicks(picks: readonly { toolkit: string; slug: s
       // The Apps' lists are held first, as a read of the provider holds them before it writes their actions: the two never wait on each other
       const toolkits = [...new Set(picks.map((pick) => pick.toolkit.toLowerCase()))].sort();
       if (toolkits.length > 0) await tx.$queryRaw`SELECT 1 AS one FROM "app_action_catalogs" WHERE "toolkit" = ANY(${toolkits}) ORDER BY "toolkit" FOR UPDATE`;
+      const groupsOf = new Map((await tx.providerApp.findMany({ where: { key: { in: toolkits } }, select: { key: true, groups: true } })).map((row) => [row.key, row.groups]));
       let changed = 0;
       const touched = new Set<string>();
       for (const pick of picks) {
         const toolkit = pick.toolkit.toLowerCase();
         const done = await tx.appAction.updateMany({
           where: { toolkit, slug: pick.slug, source: 'fallback' },
-          data: { heading: acceptSorterPick(toolkit, pick.slug, pick.heading), source: 'sorter' },
+          data: { heading: acceptSorterPick(toolkit, pick.slug, pick.heading, groupsOf.get(toolkit)), source: 'sorter' },
         });
         changed += done.count;
         if (done.count > 0) touched.add(toolkit);
