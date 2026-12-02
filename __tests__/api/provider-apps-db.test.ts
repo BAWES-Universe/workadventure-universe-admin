@@ -19,7 +19,7 @@ jest.mock('@/lib/mcp/test-connection', () => ({ ...jest.requireActual('@/lib/mcp
 import { prisma } from '@/lib/db';
 import { AdapterError, setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { readAppDetail } from '@/lib/app-adapter/composio';
-import { saveReadyMadeApps, forgetOverrides, keepOverridesForTests } from '@/lib/app-adapter/settings';
+import { saveReadyMadeApps, forgetOverrides, keepOverridesForTests, readOverrides } from '@/lib/app-adapter/settings';
 import { directoryPage, connectableForPerson } from '@/lib/provider-apps/directory';
 import { askedReport, askForSetup } from '@/lib/provider-apps/asks';
 import { resolveApp } from '@/lib/provider-apps/resolve';
@@ -201,6 +201,21 @@ run('every App the provider lists, in a real database', () => {
       await prisma.providerAppSync.update({ where: { id: 'main' }, data: { retryAfter: null } });
       expect((await load(fake([]))).outcome.status).toBe('held_back');
       expect(await prisma.providerApp.count({ where: { missingSince: { not: null } } })).toBe(0);
+    });
+
+    it('saves nothing from a first read that lists no App, and reads again soon (never a day later)', async () => {
+      const [log] = quiet();
+      const { outcome } = await load(fake([]));
+      expect(outcome.status).toBe('failed');
+      expect(await prisma.providerApp.count()).toBe(0);
+      const sync = await prisma.providerAppSync.findUniqueOrThrow({ where: { id: 'main' } });
+      expect(sync.refreshedAt).toBeNull();
+      expect(sync.claimedUntil).toBeNull();
+      expect(sync.retryAfter!.getTime() - Date.now()).toBeLessThanOrEqual(5 * 60_000);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('read again soon'));
+      // Once the wait is over, a real answer is saved
+      await prisma.providerAppSync.update({ where: { id: 'main' }, data: { retryAfter: null } });
+      expect((await load()).outcome).toMatchObject({ status: 'refreshed', count: items.length });
     });
 
     it('believes a shorter list only after it was the answer on enough reads in a row over enough time, and still deletes nothing', async () => {
@@ -856,6 +871,30 @@ run('every App the provider lists, in a real database', () => {
       expect(saved).toBe(`ac_${tag}_2`);
       expect(adapter.dropAuthConfig).not.toHaveBeenCalled();
       expect((await prisma.appSetupAudit.findMany({ where: { appKey: 'buffer' }, orderBy: { createdAt: 'asc' } })).map((row) => row.action)).toEqual(['setup_saved', 'setup_changed']);
+    });
+
+    it('reads what is saved from the database, not from a few-seconds-old memory, so a change after another server saved is kept as a change', async () => {
+      const adapter = fake();
+      adapter.makeOAuthConfig.mockResolvedValue({ authConfigId: `ac_${tag}_mine` });
+      setAdapterForTests(adapter);
+      keepOverridesForTests(60_000);
+      try {
+        // This server remembers buffer with no setup...
+        expect((await readOverrides()).get('buffer')?.authConfigId).toBeUndefined();
+        // ...and another server saves one in the meantime
+        await prisma.appSetting.upsert({
+          where: { key: 'ready-made-apps' },
+          create: { key: 'ready-made-apps', value: { apps: { buffer: { authConfigId: `ac_${tag}_other` } } } },
+          update: { value: { apps: { buffer: { authConfigId: `ac_${tag}_other` } } } },
+        });
+        await saveSetup({ key: 'buffer', clientId: 'c2', clientSecret: CLIENT_SECRET, userId: boss });
+      } finally {
+        keepOverridesForTests(0);
+      }
+      const saved = ((await prisma.appSetting.findUniqueOrThrow({ where: { key: 'ready-made-apps' } })).value as { apps: { buffer: { authConfigId: string } } }).apps.buffer.authConfigId;
+      expect(saved).toBe(`ac_${tag}_mine`);
+      expect(adapter.dropAuthConfig).not.toHaveBeenCalled();
+      expect((await prisma.appSetupAudit.findMany({ where: { appKey: 'buffer' } })).map((row) => row.action)).toEqual(['setup_changed']);
     });
 
     it('saves nothing and says so in plain words when the provider turns the secret down, or the setup does not turn on', async () => {

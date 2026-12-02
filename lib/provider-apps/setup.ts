@@ -98,7 +98,9 @@ export async function saveSetup(input: { key: string; clientId: unknown; clientS
   }
   if (Object.keys(given).some((name) => !detail.setupFields.some((field) => field.name === name))) throw new SetupError('invalid');
 
-  // What the setting held when this was asked for; read again under the lock, once any other save of this App has finished
+  // What the setting held when this was asked for, read from the database now (what is kept in memory can be a few seconds old, and another
+  // Orbit server may have saved since); read again under the lock, once any other save of this App has finished
+  forgetOverrides();
   const heldBefore = (await readOverrides()).get(input.key)?.authConfigId ?? null;
   // One save at a time for one App (a lock held for the transaction, which is long enough for the provider's answers): two taps of "Save and
   // test" at once would each make a setup at the provider, and the one saved over would stay there with its client secret.
@@ -130,6 +132,7 @@ export async function saveSetup(input: { key: string; clientId: unknown; clientS
       // Another save of this App finished while this one waited: that one stands. This setup is not the saved one, so it is removed again (it
       // holds the client secret and nothing uses it).
       if (heldNow !== heldBefore && heldNow !== null) {
+        console.error(`[AppSetup] Another save of ${input.key} finished first and stands: this setup is removed again`);
         await adapter.dropAuthConfig?.(authConfigId);
         return await tellAskers(input.key);
       }

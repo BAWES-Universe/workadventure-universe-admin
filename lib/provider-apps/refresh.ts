@@ -76,6 +76,13 @@ async function readAndSave(force: boolean): Promise<RefreshOutcome> {
   const fresh = [...byKey.values()];
 
   const kept = await prisma.providerApp.count({ where: { missingSince: null } });
+  // The first read of all (nothing kept yet) that lists no App Orbit can use is not a catalog: nothing is saved, so the list stays out of date
+  // and is read again after a short wait, never a whole day later
+  if (kept === 0 && fresh.length === 0) {
+    console.error('[ProviderApps] The provider listed no Apps Orbit can use and none are kept yet: nothing is saved, and the list is read again soon');
+    await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
+    return { status: 'failed' };
+  }
   if (kept > 0 && (fresh.length === 0 || fresh.length < kept * SHRINK_LIMIT)) {
     const bumped = await prisma.providerAppSync.updateMany({ where: { id: 'main', claimedUntil: mine() }, data: { shrunkReads: { increment: 1 }, heldBackCount: fresh.length } }).catch(() => null);
     if (bumped?.count === 0) return { status: 'busy' };
