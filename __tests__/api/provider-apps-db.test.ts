@@ -1249,6 +1249,9 @@ run('every App the provider lists, in a real database', () => {
       for (const [name, args] of [
         ['GMAIL_FETCH_EMAILS', {}],
         ['COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'GMAIL_FETCH_EMAILS', arguments: {} }] }],
+        ['COMPOSIO_MANAGE_CONNECTIONS', {}],
+        ['COMPOSIO_WAIT_FOR_CONNECTIONS', {}],
+        ['COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'COMPOSIO_SEARCH_TOOLS', arguments: {} }] }],
       ] as const) {
         const refused = await viaLink(name, args);
         expect(refused.status).toBe(200);
@@ -1258,6 +1261,14 @@ run('every App the provider lists, in a real database', () => {
       expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(counted);
       expect((await viaLink('HACKERNEWS_GET_ITEM')).status).toBe(200);
       expect(adapter.callLink).toHaveBeenCalledTimes(1);
+      adapter.callLink.mockClear();
+      // The link's two look-ups (find the App's actions, read what one takes), each the whole call, reach the link
+      for (const name of ['COMPOSIO_SEARCH_TOOLS', 'COMPOSIO_GET_TOOL_SCHEMAS']) {
+        const looked = await viaLink(name, { queries: [{ use_case: 'top stories' }] });
+        expect(looked.status).toBe(200);
+        expect(await looked.text()).not.toContain('not one of this App');
+      }
+      expect(adapter.callLink).toHaveBeenCalledTimes(2);
       adapter.callLink.mockClear();
       // Another App whose key starts with this one's (one that needs a sign-in): its actions are its own, not this App's, even by the prefix
       await prisma.providerApp.create({ data: { key: 'hackernews_pro', name: 'Hacker News Pro', nameKey: 'hacker news pro', slugKey: 'hackernewspro', blurb: '', categories: [], groups: ['other'], connect: 'signIn', authSchemes: ['OAUTH2'], actionsCount: 1, providerOrder: 9999 } });

@@ -420,8 +420,9 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
     }
     // An App that needs no sign-in names no account: its link runs only the App's own actions, as a use does (see runReadyMade), alone or
-    // in a batch, before anything is counted or sent
-    if (route.provider !== 'universe' && !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none') {
+    // in a batch, before anything is counted or sent. The link's two look-ups (finding the App's actions and reading what one takes) reach
+    // no account and are what a Brick asks first, so each runs when it is the whole call; inside a batch, or any other link tool, it does not
+    if (!LINK_LOOKUPS.has(params.name) && route.provider !== 'universe' && !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none') {
       const named = toolsOfCall(params.name, params.arguments);
       if (!(await allActionsOfApp(toolkit, named.length > 0 ? named : [params.name]))) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_THIS_APP_WORDS) };
     }
@@ -485,6 +486,9 @@ async function answerFromOwnVersion(
 export type ReadyMadeUseOutcome =
   | { status: 'done'; ok: boolean; data: unknown }
   | { status: 'off' | 'gone' | 'not_owner' | 'already_asked' | 'unavailable' | 'paused' };
+
+/** The link's own look-ups: they search the provider's list of actions and read an action's inputs, and reach no one's account. */
+const LINK_LOOKUPS = new Set(['COMPOSIO_SEARCH_TOOLS', 'COMPOSIO_GET_TOOL_SCHEMAS']);
 
 const NOT_THIS_APP_WORDS = 'That action is not one of this App’s, so it was not run.';
 
