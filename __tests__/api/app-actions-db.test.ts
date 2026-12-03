@@ -437,6 +437,41 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       }
     });
 
+    it('holds the ask-first floor of every spelling kept for an action the list dropped, whichever spelling stays', async () => {
+      const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
+      await prisma.botMcpServer.update({ where: { id: serverId }, data: { changeSetting: 'asksFirst', deleteSendSetting: 'rightAway' } });
+      const fields = await prisma.botMcpTool.findFirstOrThrow({
+        where: { serverId, name: `${U}_GET_CHARGE` },
+        select: { serverId: true, title: true, description: true, fingerprint: true, suggestedHeading: true, suggestionSource: true, confirmedAt: true },
+      });
+      await prisma.appAction.deleteMany({ where: { toolkit: KEY, slug: `${U}_GET_CHARGE` } });
+      await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 1, providerOrder: 0 } });
+      try {
+        // Two spellings of the action both chose Right away: one under Looks things up (raised to Changes things, which asks first), one
+        // under Deletes or sends (set Right away here). Each order, so either can be the row that stays
+        const looks = { ...fields, name: `${U}_GET_CHARGE`, heading: 'looksUp', setting: 'rightAway', settingByPerson: true };
+        const sends = { ...fields, name: `${U}_GET_CHARGE`.toLowerCase(), heading: 'deletesOrSends', setting: 'rightAway', settingByPerson: true };
+        for (const pair of [[sends, looks], [looks, sends]]) {
+          await prisma.botMcpTool.deleteMany({ where: { serverId, name: { in: [looks.name, sends.name] } } });
+          for (const row of pair) await prisma.botMcpTool.create({ data: row });
+          await ensureAppActionTools(serverId, 0, true);
+          const left = await prisma.botMcpTool.findMany({ where: { serverId, name: { in: [looks.name, sends.name] } } });
+          expect(left).toHaveLength(1);
+          expect(left[0]).toMatchObject({ setting: 'asksFirst', settingByPerson: true });
+          expect((await actionJudgeFor(saraBrick, connectionId))!.judge(left[0].name)).toMatchObject({ setting: 'asksFirst' });
+          // Stays so: the next read has nothing left to change
+          expect(await ensureAppActionTools(serverId)).toBe(false);
+        }
+        // Off on either spelling stays Off
+        await prisma.botMcpTool.deleteMany({ where: { serverId, name: { in: [looks.name, sends.name] } } });
+        await prisma.botMcpTool.createMany({ data: [{ ...looks, setting: 'off' }, sends] });
+        await ensureAppActionTools(serverId, 0, true);
+        expect(await prisma.botMcpTool.findMany({ where: { serverId, name: { in: [looks.name, sends.name] } } })).toEqual([expect.objectContaining({ setting: 'off' })]);
+      } finally {
+        await prisma.providerApp.deleteMany({ where: { key: KEY } });
+      }
+    });
+
     it('never loosens a money action through the sync when its list moves it under a heading set looser (Deletes or sends set Right away)', async () => {
       const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_ORDER', ['readOnlyHint'])]);
       expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
