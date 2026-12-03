@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import type { Heading, Setting } from '@/lib/mcp-tool-policy';
 import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
-import { effectiveSetting, nameRule, stricterHeading, withAskFirst } from '@/lib/app-actions/sort';
+import { asksFirstApp, effectiveSetting, nameRule, stricterHeading, withAskFirst } from '@/lib/app-actions/sort';
 import { GITHUB_ACTIONS_KEY, ownActionList, startsOn } from '@/lib/github/actions';
 
 /**
@@ -85,6 +85,18 @@ async function startingChoicesOff(serverId: string, toolkit: string): Promise<bo
   return server.tools.some((tool) => !!tool.heading && (tool.setting ?? null) !== startingChoice(toolkit, tool.name, settings[tool.heading as Heading]));
 }
 
+/**
+ * Whether a row of this grant sits under a heading looser than the ask-first rule (D2) gives it under the App's groups now: the App became
+ * a money or social App after the rows were saved, and its list was not saved again since (a failed read retries later). The bot server
+ * decides Asks first from these rows, so such a grant is synced at once, not when the list is next saved.
+ */
+async function askFirstRowsOff(serverId: string, toolkit: string): Promise<boolean> {
+  const groups = (await prisma.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } }))?.groups;
+  if (!asksFirstApp(groups)) return false;
+  const tools = await prisma.botMcpTool.findMany({ where: { serverId, heading: { in: ['looksUp', 'makesNew'] } }, select: { name: true, heading: true } });
+  return tools.some((tool) => !!tool.heading && withAskFirst(tool.heading as Heading, tool.name, groups) !== tool.heading);
+}
+
 const settingsOfGrant = (server: { lookUpSetting: string; makeSetting: string; changeSetting: string; deleteSendSetting: string }): Record<Heading, Setting> => ({
   looksUp: server.lookUpSetting as Setting,
   makesNew: server.makeSetting as Setting,
@@ -128,8 +140,9 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
   const catalog = await ensureAppActions(toolkit, attempt === 0 && head.appActionsVersion === null ? FIRST_READ_WAIT_MS : 0);
   // Never read (or Orbit could not check): the grant stays as it is, and the next read tries again
   if (!catalog?.refreshedAt) return false;
-  // Up to date with the list: only an action whose starting choice no longer matches its heading (the person moved the heading) is synced
-  if (!force && head.appActionsVersion === catalog.version && !(await startingChoicesOff(serverId, toolkit))) return false;
+  // Up to date with the list: only an action whose starting choice no longer matches its heading (the person moved the heading), or one the
+  // ask-first rule now raises (the App became a money or social App), is synced
+  if (!force && head.appActionsVersion === catalog.version && !(await startingChoicesOff(serverId, toolkit)) && !(await askFirstRowsOff(serverId, toolkit))) return false;
   if (head.appActionsVersion === catalog.version) force = true;
 
   try {

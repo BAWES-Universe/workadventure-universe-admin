@@ -381,20 +381,40 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       }
     });
 
+    it('serves a money action to the bot server under Asks first as soon as the App becomes a money App, with no forced sync and no new list', async () => {
+      const { serverId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_REFUND', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
+      expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
+      expect((await patch(serverId, await toolId(serverId, 'GET_REFUND'), { setting: 'off' })).status).toBe(200);
+      const version = (await prisma.botMcpServer.findUniqueOrThrow({ where: { id: serverId } })).appActionsVersion;
+      // Only the App's groups change: its list is not read or saved again
+      await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 3, providerOrder: 0 } });
+      try {
+        const served = await readServerTools(saraBrick, serverId, { appActions: true });
+        const row = (name: string) => served.tools.find((tool) => tool.name === `${U}_${name}`) as unknown as { heading: string; setting: string | null };
+        expect(row('GET_CHARGE')).toMatchObject({ heading: 'changesThings', setting: null });
+        expect(row('GET_REFUND')).toMatchObject({ heading: 'changesThings', setting: 'off' });
+        expect(row('GET_PROFILE')).toMatchObject({ heading: 'looksUp' });
+        expect(served.settings.changesThings).toBe('asksFirst');
+        expect((await prisma.botMcpServer.findUniqueOrThrow({ where: { id: serverId } })).appActionsVersion).toBe(version);
+        // Read again: nothing more to do
+        expect(await ensureAppActionTools(serverId)).toBe(false);
+      } finally {
+        await prisma.providerApp.deleteMany({ where: { key: KEY } });
+      }
+    });
+
     it('never loosens a money action through the sync when its list moves it under a heading set looser (Deletes or sends set Right away)', async () => {
       const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_ORDER', ['readOnlyHint'])]);
       expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
       await prisma.botMcpServer.update({ where: { id: serverId }, data: { deleteSendSetting: 'rightAway' } });
       await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 2, providerOrder: 0 } });
       try {
-        // Before the sync: judged by the ask-first rule
-        let judge = await actionJudgeFor(saraBrick, connectionId);
-        expect(judge!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'changesThings', setting: 'asksFirst' });
-        expect(judge!.judge(`${U}_GET_ORDER`)).toMatchObject({ heading: 'changesThings', setting: 'asksFirst' });
-        // The list, sorted again, now puts both under Deletes or sends, which this Brick's owner set Right away
+        // Before anything reads the grant again, the list, sorted again, puts both under Deletes or sends, which this Brick's owner set
+        // Right away (the rows still hold the old Looks things up, judged Asks first by the ask-first rule)
         await prisma.appAction.updateMany({ where: { toolkit: KEY, slug: { in: [`${U}_GET_CHARGE`, `${U}_GET_ORDER`] } }, data: { heading: 'deletesOrSends' } });
+        expect((await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).heading).toBe('looksUp');
         expect(await ensureAppActionTools(serverId, 0, true)).toBe(true);
-        judge = await actionJudgeFor(saraBrick, connectionId);
+        let judge = await actionJudgeFor(saraBrick, connectionId);
         expect(judge!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst' });
         expect(judge!.judge(`${U}_GET_ORDER`)).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst' });
         // ...and stays so through the next sync

@@ -21,7 +21,7 @@ import { routeForRun, type RunRoute } from '@/lib/app-routes';
 import type { OwnAppVersion } from '@/lib/app-routes/own-versions';
 import { actionJudgeFor, slugKey } from '@/lib/app-actions/grant';
 import { ownActionList } from '@/lib/github/actions';
-import { actionsOfCall, offActions, offWords, refusalAnswer, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
 /**
  * Ready-made apps through the adapter (game #2001, step 8). Everything here answers "not there" while the adapter is off (no
@@ -58,8 +58,9 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
   // looked up below, so a person whose sign-in was lost can still recover it
   const ownGitHub = key === 'github' && !!(await getGitHubApp());
   // How the connection is made, kept on it so that its price follows that and not a setup a super admin puts in place (or takes away) later:
-  // a sign-in through a super admin's own setup is 'setup'
-  const madeKind = app.connect === 'signIn' && app.authConfigId !== null ? ('setup' as const) : app.connect;
+  // a sign-in through a super admin's own setup is 'setup'. This is never the key path (connectReadyMadeWithKey is): an App that reads as a key
+  // App here (its kind changed after the route checked) is still connected by a sign-in, and is never saved as 'key' (which is never capped)
+  const madeKind = app.connect === 'none' ? ('none' as const) : app.authConfigId !== null ? ('setup' as const) : ('signIn' as const);
   // One person's connect of one app at a time: the lock is taken before looking for an existing connection and held until the
   // connection is saved, so a second tap at the same moment waits, then finds the first one's connection, instead of opening a
   // second account at the provider that nothing would ever use
@@ -481,15 +482,23 @@ export type ReadyMadeUseOutcome =
 const NOT_THIS_APP_WORDS = 'That action is not one of this App’s, so it was not run.';
 
 /**
- * Whether an action is one of this App's: named with the App's own prefix (HACKERNEWS_…), on the App's saved list, or on Universe's own
- * list of it. Anything else (another App's action, or a tool of the provider's own) is not. Checked only for an App with no account named.
+ * Whether an action is one of this App's: on Universe's own list of it, on the App's saved list, or named with the App's own prefix
+ * (HACKERNEWS_…) where no other App's key is a longer match for the name (ORGX_MCP_… is the orgx_mcp App's, not orgx's, even through orgx).
+ * Anything else (another App's action, or a tool of the provider's own) is not. Checked only for an App with no account named.
  */
 async function isActionOfApp(toolkit: string, tool: string): Promise<boolean> {
   const key = slugKey(tool);
-  if (key.startsWith(`${slugKey(toolkit)}_`)) return true;
   if (ownActionList(toolkit)?.some((action) => slugKey(action.slug) === key)) return true;
   const listed = await prisma.appAction.findMany({ where: { toolkit, slug: { equals: tool.trim(), mode: 'insensitive' } }, select: { slug: true }, take: 1 });
-  return listed.some((row) => slugKey(row.slug) === key);
+  if (listed.some((row) => slugKey(row.slug) === key)) return true;
+  const own = slugKey(toolkit);
+  if (!key.startsWith(`${own}_`)) return false;
+  // Another App whose key starts the same way and is a longer prefix of the name: the action is that App's
+  const longer = await prisma.providerApp.findMany({ where: { key: { startsWith: toolkit, not: toolkit } }, select: { key: true } });
+  return !longer.some((other) => {
+    const theirs = slugKey(other.key);
+    return theirs.length > own.length && key.startsWith(`${theirs}_`);
+  });
 }
 
 /** Every action a call names (the call itself, and each one inside a batch) is one of this App's. */
@@ -534,9 +543,10 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   // An App that needs no sign-in runs with no account named, so the provider would answer any tool from the person's own accounts there (a
   // Gmail tool through it would read their mail): only an action of this App runs, and one its list does not hold yet waits for the list
   const noAccount = route.provider !== 'universe' && !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none';
-  // Each action the call runs is checked (a batch is its actions, not its own wrapper); a call that names no action is checked by its own name
-  const actions = actionsOfCall(input.tool, input.arguments);
-  if (noAccount && !(await allActionsOfApp(toolkit, actions.length > 0 ? actions : [input.tool]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
+  // Each tool the call names is checked (a batch is its tools, not its own wrapper), the link's own tools too (they are not this App's, so a
+  // batch holding one is refused); an empty batch is checked by its own name
+  const named = toolsOfCall(input.tool, input.arguments);
+  if (noAccount && !(await allActionsOfApp(toolkit, named.length > 0 ? named : [input.tool]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };

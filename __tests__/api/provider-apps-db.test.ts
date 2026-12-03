@@ -1233,13 +1233,40 @@ run('every App the provider lists, in a real database', () => {
       expect(await own.json()).toMatchObject({ ok: true });
       expect(adapter.use).toHaveBeenCalledWith(expect.objectContaining({ tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', noAccount: true }));
       adapter.use.mockClear();
+      // The link's own tools inside a batch are not this App's either (its search, its connection steps): refused with the rest
+      const withLinkTool = await runApp(
+        serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'COMPOSIO_MANAGE_CONNECTIONS', arguments: {} }] }, callId: `call-${randomUUID()}` }),
+      );
+      expect(await withLinkTool.json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+      expect(adapter.use).not.toHaveBeenCalled();
       const empty = await runApp(serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: {}, callId: `call-${randomUUID()}` }));
       expect(await empty.json()).toMatchObject({ ok: false, data: { notThisApp: true } });
       expect(adapter.use).not.toHaveBeenCalled();
+      // Another App whose key starts with this one's (one that needs a sign-in): its actions are its own, not this App's, even by the prefix
+      await prisma.providerApp.create({ data: { key: 'hackernews_pro', name: 'Hacker News Pro', nameKey: 'hacker news pro', slugKey: 'hackernewspro', blurb: '', categories: [], groups: ['other'], connect: 'signIn', authSchemes: ['OAUTH2'], actionsCount: 1, providerOrder: 9999 } });
+      try {
+        expect(await (await callApp(grant.id, 'HACKERNEWS_PRO_GET_FEED')).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+        expect(adapter.use).not.toHaveBeenCalled();
+        expect(await (await callApp(grant.id, 'HACKERNEWS_GET_USER')).json()).toMatchObject({ ok: true });
+        adapter.use.mockClear();
+      } finally {
+        await prisma.providerApp.deleteMany({ where: { key: 'hackernews_pro' } });
+      }
       // An action on the App's saved list runs even when its name has another prefix
       await prisma.appAction.create({ data: { toolkit: 'hackernews', slug: 'HN_SEARCH_POSTS', title: 'Search posts', heading: 'looksUp', source: 'tag', position: 0 } });
       expect(await (await callApp(grant.id, 'HN_SEARCH_POSTS')).json()).toMatchObject({ ok: true });
       await prisma.appAction.deleteMany({ where: { toolkit: 'hackernews', slug: 'HN_SEARCH_POSTS' } });
+    });
+
+    it('never saves a sign-in as a key, even for an App that reads as a key App by the time the sign-in starts (its kind changed after the check)', async () => {
+      setAdapterForTests(fake());
+      const { connectReadyMade } = await import('@/lib/app-adapter/ready-made');
+      expect((await resolveApp('serpapi'))?.connect).toBe('key');
+      const made = await connectReadyMade(sara, 'serpapi', 'https://example.test/back');
+      expect(made).not.toBeNull();
+      const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: made!.id } });
+      expect(row.connectKind).toBe('signIn');
+      await prisma.appConnection.deleteMany({ where: { id: made!.id } });
     });
 
     it('prices an App on the person’s own key at the own rate and a managed App at the managed rate', async () => {
