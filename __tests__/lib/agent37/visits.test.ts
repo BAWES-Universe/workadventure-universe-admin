@@ -168,7 +168,8 @@ describe('the record of where the browser went (the listener on the computer)', 
       // The pretend browser closes after its page is done: the listener writes what it held and says the connection ended
       await until(() => existsSync(log) && readFileSync(log, 'utf8').includes('"k":"off"'));
       listener.kill('SIGKILL');
-      const raw = readFileSync(log, 'utf8');
+      // The times are left out of the look: a time in milliseconds can hold "4242" by chance (as 1796242428521 does)
+      const raw = readFileSync(log, 'utf8').replace(/"at":\d+/g, '"at":0');
       for (const secret of ['hunter2', 'user:', 'item=1', 'token=abc', '#top', 'card=4242', '4242', 'secretbody', 'secretcookie', 'AbCdEfGhIjKlMnOpQrStUvWx12345', 'id=77', 'x=1', 'ok=1', '#done', 'secret', 'hidden', 'ads.example', 'socket.example']) {
         expect(raw).not.toContain(secret);
       }

@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getAdapter, type ProviderAction } from '@/lib/app-adapter';
 import type { Heading } from '@/lib/mcp-tool-policy';
 import { acceptSorterPick, actionTitle, sortAction, withoutProvider } from '@/lib/app-actions/sort';
+import { readOverrides } from '@/lib/app-adapter/settings';
 import { ownActionList, type OwnAction } from '@/lib/github/actions';
 
 /**
@@ -52,6 +53,9 @@ const fromOwnList = (list: readonly OwnAction[]): ListedAction[] =>
 
 /** The reader's claim ran out and another reader took the App's list: what this one read is not written. */
 class ClaimLost extends Error {}
+
+/** The provider's list of Apps does not hold this App yet, so its groups are not known: nothing of the read is written. */
+class NoProviderRow extends Error {}
 
 /** Whether the list was read and saved now. False when another reader holds it, or the provider could not be asked (the list stays as it was). */
 export function refreshAppActions(toolkit: string): Promise<boolean> {
@@ -117,6 +121,11 @@ async function readAndSave(toolkit: string): Promise<boolean> {
       console.error('[AppActions] A read of an App’s actions ended after its claim ran out: nothing of it is written');
       return false;
     }
+    if (error instanceof NoProviderRow) {
+      console.error('[AppActions] The provider’s list of Apps does not hold this App yet: its actions are not saved until it does');
+      await backOff();
+      return false;
+    }
     Sentry.captureException(error, { tags: { area: 'app-actions' } });
     console.error('[AppActions] Could not save the actions of an App:', error instanceof Error ? error.message : 'unknown');
     await backOff();
@@ -130,6 +139,14 @@ async function save(toolkit: string, listed: readonly ListedAction[], claim: Dat
       // Only while this reader still holds the list: the row stays locked to the end, so no other reader can take it in between
       const held = await tx.appActionCatalog.updateMany({ where: { toolkit, claimedUntil: { equals: claim, gt: new Date() } }, data: { claimedUntil: claim } });
       if (held.count !== 1) throw new ClaimLost();
+      // The App's groups (money and social media Apps ask first, lib/app-actions/sort.ts), read here, with the App's list held: a read of
+      // the provider's list that changes them waits for this save (it needs this row too) and then makes the list read again, so a heading
+      // is never left sorted by groups that are no longer the App's. An App the cached list does not hold yet is not saved at all: a heading
+      // decided without its groups could let a money action run without asking, and the next read, once the row is there, saves the right one.
+      const providerRow = await tx.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } });
+      // (An App a super admin added by hand, which the provider's list does not hold and never will, has no groups to wait for.)
+      if (!providerRow && listed.some((action) => !action.own) && !(await readOverrides()).get(toolkit)?.name) throw new NoProviderRow();
+      const groups = providerRow?.groups;
       const before = await tx.appAction.findMany({ where: { toolkit }, select: { id: true, slug: true, title: true, description: true, heading: true, source: true, catalogVersion: true, position: true } });
       const bySlug = new Map(before.map((row) => [row.slug, row]));
       const fresh: { toolkit: string; slug: string; title: string; description: string | null; heading: string; source: string; catalogVersion: string | null; position: number }[] = [];
@@ -139,9 +156,9 @@ async function save(toolkit: string, listed: readonly ListedAction[], claim: Dat
       for (const [position, action] of ordered.entries()) {
         const old = bySlug.get(action.slug);
         // Universe's own list comes sorted, with its own words ('universe': never handed to the sorter)
-        let sorted: { heading: Heading; source: string } = action.own ? { heading: action.own.heading, source: 'universe' } : sortAction(toolkit, action.slug, action.tags);
+        let sorted: { heading: Heading; source: string } = action.own ? { heading: action.own.heading, source: 'universe' } : sortAction(toolkit, action.slug, action.tags, groups);
         // The sorter's answer stands while the provider still says nothing more than it did when the sorter read it
-        if (sorted.source === 'fallback' && old?.source === 'sorter') sorted = { heading: old.heading as Heading, source: 'sorter' };
+        if (sorted.source === 'fallback' && old?.source === 'sorter') sorted = { heading: acceptSorterPick(toolkit, action.slug, old.heading as Heading, groups), source: 'sorter' };
         const row = {
           toolkit,
           slug: action.slug.slice(0, 255),
@@ -275,13 +292,14 @@ export async function saveSorterPicks(picks: readonly { toolkit: string; slug: s
       // The Apps' lists are held first, as a read of the provider holds them before it writes their actions: the two never wait on each other
       const toolkits = [...new Set(picks.map((pick) => pick.toolkit.toLowerCase()))].sort();
       if (toolkits.length > 0) await tx.$queryRaw`SELECT 1 AS one FROM "app_action_catalogs" WHERE "toolkit" = ANY(${toolkits}) ORDER BY "toolkit" FOR UPDATE`;
+      const groupsOf = new Map((await tx.providerApp.findMany({ where: { key: { in: toolkits } }, select: { key: true, groups: true } })).map((row) => [row.key, row.groups]));
       let changed = 0;
       const touched = new Set<string>();
       for (const pick of picks) {
         const toolkit = pick.toolkit.toLowerCase();
         const done = await tx.appAction.updateMany({
           where: { toolkit, slug: pick.slug, source: 'fallback' },
-          data: { heading: acceptSorterPick(toolkit, pick.slug, pick.heading), source: 'sorter' },
+          data: { heading: acceptSorterPick(toolkit, pick.slug, pick.heading, groupsOf.get(toolkit)), source: 'sorter' },
         });
         changed += done.count;
         if (done.count > 0) touched.add(toolkit);

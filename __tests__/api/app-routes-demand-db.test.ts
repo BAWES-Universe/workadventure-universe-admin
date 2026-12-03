@@ -77,6 +77,14 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
     omar = (await person('omar')).id;
     boss = (await person('boss', 'boss@example.test')).id;
     saraBrick = (await createBrick({ ownerId: sara, name: 'Brick' })).id;
+    // The provider's list, as Orbit keeps it: the two Apps these tests call "already there"
+    await prisma.providerApp.deleteMany({});
+    await prisma.providerApp.createMany({
+      data: [
+        { key: 'gmail', name: 'Gmail', nameKey: 'gmail', slugKey: 'gmail', connect: 'signIn', providerOrder: 1, groups: ['email-chat'], categories: ['email'], authSchemes: ['OAUTH2'] },
+        { key: 'notion', name: 'Notion', nameKey: 'notion', slugKey: 'notion', connect: 'signIn', providerOrder: 2, groups: ['docs'], categories: ['notes'], authSchemes: ['OAUTH2'] },
+      ],
+    });
   });
   beforeEach(async () => {
     // Paid use of an App is held against two Limits (lib/app-use-cap.ts): other suites change the shared meter setting, so this suite states its own
@@ -96,6 +104,7 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
   afterAll(async () => {
     if (envBefore.service === undefined) delete process.env.BOT_SERVICE_TOKEN; else process.env.BOT_SERVICE_TOKEN = envBefore.service;
     if (envBefore.key === undefined) delete process.env.ENCRYPTION_KEY; else process.env.ENCRYPTION_KEY = envBefore.key;
+    await prisma.providerApp.deleteMany({});
     await prisma.user.deleteMany({ where: { id: { in: [sara, omar, boss] } } });
     await prisma.$disconnect();
   });

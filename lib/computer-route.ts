@@ -2,7 +2,7 @@ import { prisma } from '@/lib/db';
 import { RATE_MICROS, tierOf } from '@/lib/composio-rates';
 import { connectedState } from '@/lib/app-connections';
 import { appUseHasRoom } from '@/lib/app-use-cap';
-import { readReadyMadeApps } from '@/lib/app-adapter/settings';
+import { capExemptConnection, pricedOwn, resolveApp } from '@/lib/provider-apps/resolve';
 import { isOwnApp, isReadyMade, ownCopyWorks, sameApp } from '@/lib/app-same';
 import { BRICK_SHAPE, awakeMicrosPerMinute as publishedAwakeMicrosPerMinute, keptDiskMonthMicros } from '@/lib/agent37/rates';
 
@@ -87,7 +87,7 @@ const gaveSteps = (value: unknown): value is number => typeof value === 'number'
 const plain = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
 /** The app this Brick really has connected and switched on that this name means: its name as connected, and what one step of it costs us (null: not known). */
-export async function connectedApp(botId: string, name: string): Promise<{ name: string; stepMicros: number | null } | null> {
+export async function connectedApp(botId: string, name: string): Promise<{ name: string; stepMicros: number | null; capExempt?: boolean } | null> {
   const wanted = plain(name);
   if (!wanted) return null;
   const found = await prisma.botMcpServer.findMany({ where: { botId, enabled: true, NOT: { connectionId: null } }, include: { connection: true }, orderBy: { createdAt: 'asc' } });
@@ -111,8 +111,11 @@ export async function connectedApp(botId: string, name: string): Promise<{ name:
     if (!connectedState(connection).connected) continue;
     // Only a ready-made app is paid for by us at the provider's rate; any other connected app costs us no call (its step is still a model turn)
     if (connection.source !== 'ready_made' || !connection.providerToolkit) return { name: grant.name, stepMicros: connection.source === 'ready_made' ? null : 0 };
-    const listed = (await readReadyMadeApps()).find((app) => app.key === connection.providerToolkit);
-    return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, !!listed?.authConfigId).tier] };
+    // Priced by how the App signs in (a key App or a super admin's own setup is the own-sign-in rate), read from the cached list by its key
+    // and by how THIS connection was made, not the App's kind now: an App that moves from key to sign-in at the provider keeps the own-key rate and
+    // stays out of the spending stop for those who connected with their key (decision D4); a super admin's own sign-in setup stays under it
+    const listed = await resolveApp(connection.providerToolkit);
+    return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, pricedOwn(listed, connection.connectKind)).tier], capExempt: capExemptConnection(listed, connection.connectKind) };
   }
   return null;
 }
@@ -142,7 +145,7 @@ export async function routeJob(input: { botId: string; personId?: string | null;
     if (app) {
       const best = chooseRoute([appQuote({ app: app.name, steps: plan.steps, stepMicros: app.stepMicros }), computer]);
       // An App whose paid steps the spending stop would refuse (the month's or this person's Limit is used up) is no way at all: the computer does it
-      const stopped = best.route === 'app' && app.stepMicros !== null && app.stepMicros > 0 && !(await appUseHasRoom(input.personId ?? null, app.stepMicros * cleanSteps(plan.steps), now));
+      const stopped = best.route === 'app' && !app.capExempt && app.stepMicros !== null && app.stepMicros > 0 && !(await appUseHasRoom(input.personId ?? null, app.stepMicros * cleanSteps(plan.steps), now));
       if (best.route === 'app' && !stopped) return { ok: false, app: app.name };
     }
   }

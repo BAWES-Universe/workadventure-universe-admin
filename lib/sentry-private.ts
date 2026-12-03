@@ -59,10 +59,12 @@ export function scrubPrivateAddress<E extends object>(event: E): E {
 
 
 /**
- * A key is typed into the safe form of Keys for Apps (game #2044) and posted to /api/me/apps/key-forms/:id/key. The key is only ever the
- * body of that request, so an error report about it is sent without the body, the cookies and the headers, whatever the SDK captured.
+ * A key is typed into the safe form of Keys for Apps (game #2044) and posted to /api/me/apps/key-forms/:id/key, or typed on an App's page
+ * and posted with the App's connect (/api/me/apps/ready-made, its `fields`); a super admin's developer app secret is posted to
+ * /api/admin/provider-apps/:key/setup. The key is only ever the
+ * body of those requests, so an error report about it is sent without the body, the cookies and the headers, whatever the SDK captured.
  */
-const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key/;
+const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup/;
 
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;

@@ -35,7 +35,7 @@ async function sara(): Promise<{ id: string; brickId: string }> {
 }
 
 /** A ready-made app this person connected and gave to the Brick. */
-async function connect(owner: string, botId: string, over: { name?: string; toolkit?: string; confirmed?: boolean; enabled?: boolean } = {}) {
+async function connect(owner: string, botId: string, over: { name?: string; toolkit?: string; confirmed?: boolean; enabled?: boolean; connectKind?: string } = {}) {
   const connection = await prisma.appConnection.create({
     data: {
       ownerId: owner,
@@ -45,6 +45,7 @@ async function connect(owner: string, botId: string, over: { name?: string; tool
       providerToolkit: over.toolkit ?? 'notion',
       providerAccountId: 'acct',
       providerConfirmedAt: over.confirmed === false ? null : new Date(),
+      connectKind: over.connectKind ?? null,
     },
   });
   await prisma.botMcpServer.create({ data: { botId, name: over.name ?? 'Notion', serverUrl: 'https://app.example.test/link', authType: 'none', connectionId: connection.id, enabled: over.enabled ?? true } });
@@ -184,6 +185,22 @@ run('choosing the way by expected cost, in a real database', () => {
     await prisma.meterReservation.deleteMany({});
     // No Limit set at all: nothing is let through, so nothing is sent to an App
     await saveMeterSettings({ memberAllowanceMicros: 1_000_000, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10, appUseCeilingMicros: null, appUseMemberCeilingMicros: null }, 'admin');
+    expect((await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).ok).toBe(true);
+  });
+
+  it('does not hold an App on the person’s own key to the spending stop (it is exempt), and does hold one on a super admin’s sign-in setup, by how the connection was made', async () => {
+    const person = await sara();
+    await connect(person.id, person.brickId, { connectKind: 'key' });
+    const plan = { app: 'Notion', steps: 3 };
+    // The person's Limit is used up and no Limit is set at all: the App is still the way, because its uses never count toward them
+    await prisma.meterEvent.create({
+      data: { eventId: `ev-${randomUUID()}`, kind: 'app_use', pool: 'chat', occurredAt: NOW, personKey: `person:${person.id}`, personId: person.id, botId: person.brickId, brick: true, payerKind: 'universe', route: 'app', quantity: BigInt(1), unit: 'call', costMicros: BigInt(5_000_000), basis: 'measured' },
+    });
+    expect((await connectedApp(person.brickId, 'Notion'))?.capExempt).toBe(true);
+    expect(await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).toEqual({ ok: false, reason: 'cheaper_route', app: 'Notion' });
+    // The same connection on a sign-in setup of a super admin's is under the stop, and a connection from before the kind was recorded follows the App
+    await prisma.appConnection.updateMany({ where: { ownerId: person.id }, data: { connectKind: 'signIn' } });
+    expect((await connectedApp(person.brickId, 'Notion'))?.capExempt).toBe(false);
     expect((await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).ok).toBe(true);
   });
 
