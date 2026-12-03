@@ -1258,6 +1258,32 @@ run('every App the provider lists, in a real database', () => {
       await prisma.appAction.deleteMany({ where: { toolkit: 'hackernews', slug: 'HN_SEARCH_POSTS' } });
     });
 
+    it('refuses another App’s action through a no-sign-in App when their keys normalize to a longer prefix (orgx__mcp and orgx_mcp_pro)', async () => {
+      const own = `zz${tag}__mcp`;
+      const other = `zz${tag}_mcp_pro`;
+      const compact = (key: string) => key.replace(/[^a-z0-9]+/g, '');
+      await prisma.providerApp.createMany({
+        data: [
+          { key: own, name: `Zz ${tag} Mcp`, nameKey: `zz ${tag} mcp`, slugKey: compact(own), blurb: '', categories: [], groups: ['other'], connect: 'none', authSchemes: [], actionsCount: 1, providerOrder: 9998 },
+          { key: other, name: `Zz ${tag} Mcp Pro`, nameKey: `zz ${tag} mcp pro`, slugKey: compact(other), blurb: '', categories: [], groups: ['other'], connect: 'signIn', authSchemes: ['OAUTH2'], actionsCount: 1, providerOrder: 9999 },
+        ],
+      });
+      try {
+        const adapter = fake();
+        setAdapterForTests(adapter);
+        asSara();
+        const made = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: own } }))).json();
+        const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
+        const prefix = own.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+        expect(await (await callApp(grant.id, `${prefix}_PRO_GET_FEED`)).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+        expect(adapter.use).not.toHaveBeenCalled();
+        expect(await (await callApp(grant.id, `${prefix}_GET_FEED`)).json()).toMatchObject({ ok: true });
+      } finally {
+        await prisma.appConnection.deleteMany({ where: { ownerId: sara, providerToolkit: own } });
+        await prisma.providerApp.deleteMany({ where: { key: { in: [own, other] } } });
+      }
+    });
+
     it('never saves a sign-in as a key, even for an App that reads as a key App by the time the sign-in starts (its kind changed after the check)', async () => {
       setAdapterForTests(fake());
       const { connectReadyMade } = await import('@/lib/app-adapter/ready-made');

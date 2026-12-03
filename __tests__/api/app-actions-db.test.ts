@@ -403,6 +403,33 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       }
     });
 
+    it('raises a row kept for an action the list dropped once, and does not sync again on every read after', async () => {
+      const { serverId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_REFUND', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
+      expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
+      expect((await patch(serverId, await toolId(serverId, 'GET_REFUND'), { setting: 'off' })).status).toBe(200);
+      // The list drops both: their rows stay for the person's choices
+      await prisma.appAction.deleteMany({ where: { toolkit: KEY, slug: { in: [`${U}_GET_CHARGE`, `${U}_GET_REFUND`] } } });
+      await ensureAppActionTools(serverId, 0, true);
+      expect(await prisma.botMcpTool.count({ where: { serverId, name: { in: [`${U}_GET_CHARGE`, `${U}_GET_REFUND`] } } })).toBe(2);
+      await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 1, providerOrder: 0 } });
+      try {
+        expect(await ensureAppActionTools(serverId)).toBe(true);
+        // The Right away made before the rule is not kept (no choice left: the row goes); Off stays, under the raised heading
+        expect(await prisma.botMcpTool.findFirst({ where: { serverId, name: `${U}_GET_CHARGE` } })).toBeNull();
+        expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_REFUND` } })).toMatchObject({ heading: 'changesThings', setting: 'off' });
+        // Nothing left to raise: a later read opens no transaction
+        const spy = jest.spyOn(prisma, '$transaction');
+        try {
+          expect(await ensureAppActionTools(serverId)).toBe(false);
+          expect(spy).not.toHaveBeenCalled();
+        } finally {
+          spy.mockRestore();
+        }
+      } finally {
+        await prisma.providerApp.deleteMany({ where: { key: KEY } });
+      }
+    });
+
     it('never loosens a money action through the sync when its list moves it under a heading set looser (Deletes or sends set Right away)', async () => {
       const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_ORDER', ['readOnlyHint'])]);
       expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);

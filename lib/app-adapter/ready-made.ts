@@ -493,8 +493,11 @@ async function isActionOfApp(toolkit: string, tool: string): Promise<boolean> {
   if (listed.some((row) => slugKey(row.slug) === key)) return true;
   const own = slugKey(toolkit);
   if (!key.startsWith(`${own}_`)) return false;
-  // Another App whose key starts the same way and is a longer prefix of the name: the action is that App's
-  const longer = await prisma.providerApp.findMany({ where: { key: { startsWith: toolkit, not: toolkit } }, select: { key: true } });
+  // Another App whose key is a longer prefix of the name once both are normalized: the action is that App's. Its key, with every separator
+  // taken out (the stored slug key), starts with this App's the same way, so only those are read (a raw prefix of the key would miss
+  // keys that normalize alike, such as orgx__mcp and orgx_mcp_pro)
+  const compact = toolkit.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 60);
+  const longer = await prisma.providerApp.findMany({ where: { slugKey: { startsWith: compact }, key: { not: toolkit } }, select: { key: true } });
   return !longer.some((other) => {
     const theirs = slugKey(other.key);
     return theirs.length > own.length && key.startsWith(`${theirs}_`);
