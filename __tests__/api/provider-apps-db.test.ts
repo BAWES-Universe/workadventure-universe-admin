@@ -40,6 +40,7 @@ import { forgetDetails, detailTimesForTests, providerDetail } from '@/lib/provid
 import { readyMadeToOffer } from '@/lib/provider-apps/offers';
 import { logoOf, logoResult, forgetLogos, keepLogosForTests, LOGO_MAX_BYTES } from '@/lib/provider-apps/logo';
 import { recordAppAsk } from '@/lib/app-demand';
+import { nameKeyOf } from '@/lib/provider-apps/values';
 import { GET as directory } from '@/app/api/me/apps/directory/route';
 import { GET as groups } from '@/app/api/me/apps/directory/groups/route';
 import { POST as claimRoute } from '@/app/api/bots/[id]/apps/ready-asks/claim/route';
@@ -490,6 +491,20 @@ run('every App the provider lists, in a real database', () => {
       // Two Apps with one name: the one that is shown
       expect(await (await askName('github')).json()).toEqual({ asked: false, key: 'github' });
       expect(await prisma.appAsk.count({ where: { nameKey: { in: ['gmail', 'metricool', 'github'] } } })).toBe(0);
+    });
+
+    it('opens the App whose whole name was typed when two Apps share their first 60 characters (both are shown)', async () => {
+      const short = `Zz${tag}`.padEnd(60, 'a');
+      const long = `${short} Plus`;
+      const row = (key: string, name: string, connect: string, providerOrder: number) => ({ key, name, nameKey: nameKeyOf(name), slugKey: key, blurb: '', categories: [], groups: ['other'], connect, authSchemes: [], actionsCount: 0, providerOrder });
+      await prisma.providerApp.createMany({ data: [row(`zzlong${tag}`, long, 'setup', 0), row(`zzshort${tag}`, short, 'none', 1)] });
+      try {
+        expect(nameKeyOf(long)).toBe(nameKeyOf(short));
+        expect(await (await askName(short)).json()).toEqual({ asked: false, key: `zzshort${tag}` });
+        expect(await prisma.appAsk.count({ where: { nameKey: nameKeyOf(short) } })).toBe(0);
+      } finally {
+        await prisma.providerApp.deleteMany({ where: { key: { in: [`zzlong${tag}`, `zzshort${tag}`] } } });
+      }
     });
 
     it('counts a name of an App a super admin turned off, since nobody can open it', async () => {
@@ -1838,6 +1853,30 @@ run('every App the provider lists, in a real database', () => {
         } finally {
           keepOverridesForTests(0);
           keepProviderRowsForTests(0);
+          forget();
+        }
+      });
+
+      it('leaves the ask waiting when a setup saved by another server meanwhile is not one the provider says is on (the report’s rule)', async () => {
+        await load();
+        const off = fake();
+        off.authConfigIsOn.mockResolvedValue(false);
+        setAdapterForTests(off);
+        const before = await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } });
+        const real = prisma.appSetupAsk.createMany.bind(prisma.appSetupAsk);
+        spied.push(
+          jest.spyOn(prisma.appSetupAsk, 'createMany').mockImplementation((async (args: never) => {
+            const written = await real(args);
+            const apps = { ...(((before?.value as { apps?: object } | undefined)?.apps ?? {}) as object), buffer: { authConfigId: 'ac_typo' } };
+            await prisma.appSetting.upsert({ where: { key: 'ready-made-apps' }, create: { key: 'ready-made-apps', value: { apps } }, update: { value: { apps } } });
+            return written;
+          }) as never),
+        );
+        try {
+          expect(await askForSetup(sara, 'buffer')).toEqual({ asked: true });
+          expect(off.authConfigIsOn).toHaveBeenCalledWith('ac_typo');
+          expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer', personId: sara } })).readyAt).toBeNull();
+        } finally {
           forget();
         }
       });

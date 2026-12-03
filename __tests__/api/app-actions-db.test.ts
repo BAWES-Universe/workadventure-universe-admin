@@ -354,6 +354,33 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       }
     });
 
+    it('keeps the ask-first rule through the background sync: a looser choice made before it is dropped, Off stays, and a choice made after it is kept', async () => {
+      const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_REFUND', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
+      expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
+      expect((await patch(serverId, await toolId(serverId, 'GET_REFUND'), { setting: 'off' })).status).toBe(200);
+      await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 3, providerOrder: 0 } });
+      try {
+        // The grant is brought up to date (as the background sync does) while the App's list still holds the old headings
+        expect(await ensureAppActionTools(serverId, 0, true)).toBe(true);
+        expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).toMatchObject({ heading: 'changesThings', setting: null, settingByPerson: false });
+        expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_REFUND` } })).toMatchObject({ heading: 'changesThings', setting: 'off' });
+        let judge = await actionJudgeFor(saraBrick, connectionId);
+        expect(judge!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'changesThings', setting: 'asksFirst' });
+        expect(judge!.judge(`${U}_GET_REFUND`)).toMatchObject({ setting: 'off' });
+        expect(judge!.judge(`${U}_GET_PROFILE`)).toMatchObject({ heading: 'looksUp', setting: 'rightAway' });
+        // Synced again: nothing comes back
+        await ensureAppActionTools(serverId, 0, true);
+        expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'asksFirst' });
+        // The person chooses Right away under the raised heading: that choice is theirs and stays through the next sync
+        expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
+        await ensureAppActionTools(serverId, 0, true);
+        judge = await actionJudgeFor(saraBrick, connectionId);
+        expect(judge!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'changesThings', setting: 'rightAway' });
+      } finally {
+        await prisma.providerApp.deleteMany({ where: { key: KEY } });
+      }
+    });
+
     it('reads the list again once it is a day old: new actions come, gone ones go, and a person’s own choice stays', async () => {
       let list = GMAIL_LIKE();
       const { adapter, serverId, connectionId } = await granted(() => list);

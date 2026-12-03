@@ -158,6 +158,10 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           headingOf.set(key, before ? stricterHeading(before, row.heading as Heading) : (row.heading as Heading));
         }
         const keys = [...firstSlug.keys()];
+        // The App's groups as they are now (decision D2): a money or posting action of a money or social App is saved under at least
+        // "Changes things" even while its list has not been sorted again since the App became one (the judge reads it the same way)
+        const appGroups = (await tx.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } }))?.groups;
+        for (const key of keys) headingOf.set(key, withAskFirst(headingOf.get(key)!, firstSlug.get(key)!, appGroups));
         const groups = new Map<string, ToolRow[]>();
         for (const tool of server.tools) {
           const key = slugKey(tool.name);
@@ -213,7 +217,13 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           const chosen = persons.reduce<Setting | null>((acc, tool) => stricterSetting(acc, tool.setting as Setting | null), null);
           const byPerson = chosen !== null && rows.some((tool) => tool.settingByPerson && tool.setting !== null);
           const own = start && chosen === null ? startingChoice(toolkit, entry.slug, settings[entry.heading]) : chosen;
-          const setting = carried(rows, entry.heading, own);
+          const kept = carried(rows, entry.heading, own);
+          // A choice made while the action sat under a heading the ask-first rule now raises (the App became a money or social App) was made
+          // before that rule held for it: one looser than the raised heading's setting is not carried over, so the action follows its heading
+          // (Asks first by default) and the judge's clamp is never undone by this sync. A stricter one (Off) stays. A choice made after this
+          // sync is made under the raised heading, so it is the person's and is kept from then on.
+          const raised = rows.some((tool) => !!tool.heading && withAskFirst(tool.heading as Heading, tool.name, appGroups) !== tool.heading);
+          const setting = raised && kept !== null && stricterSetting(kept, settings[entry.heading]) !== kept ? null : kept;
           // A stricter choice carried from before the grant was brought over is the person's too (it is what their older headings said)
           const settingByPerson = setting !== null && ((byPerson && setting === chosen) || (firstTime && setting !== own));
           for (const tool of rows) if (tool !== keeper) drop.push(tool.id);
