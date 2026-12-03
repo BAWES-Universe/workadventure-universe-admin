@@ -426,6 +426,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     if (!LINK_LOOKUPS.has(params.name) && route.provider !== 'universe' && !connection.providerAccountId) {
       const named = toolsOfCall(params.name, params.arguments);
       if (!(await allActionsOfApp(toolkit, named.length > 0 ? named : [params.name]))) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_THIS_APP_WORDS) };
+      // Made while the App needed no sign-in, and the App needs one now: never run with no account (see runReadyMade), the person connects again
+      if ((await resolveApp(toolkit))?.connect !== 'none') return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: connection.connectKind });
@@ -490,6 +492,8 @@ export type ReadyMadeUseOutcome =
 
 /** The link's own look-ups: they search the provider's list of actions and read an action's inputs, and reach no one's account. */
 const LINK_LOOKUPS = new Set(['COMPOSIO_SEARCH_TOOLS', 'COMPOSIO_GET_TOOL_SCHEMAS']);
+
+const SIGN_IN_NEEDED_WORDS = 'This App now needs a sign-in. Connect it again in Apps, then try once more.';
 
 const NOT_THIS_APP_WORDS = 'That action is not one of this App’s, so it was not run.';
 
@@ -577,6 +581,9 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   // batch holding one is refused); an empty batch is checked by its own name
   const named = toolsOfCall(input.tool, input.arguments);
   if (accountless && !(await allActionsOfApp(toolkit, named.length > 0 ? named : [input.tool]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
+  // A connection made while the App needed no sign-in, after the App comes to need one: it is never run with no account (the provider would
+  // pick an account of its own), so the person is told to connect it again, before anything is counted
+  if (accountless && !noAccount) return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };

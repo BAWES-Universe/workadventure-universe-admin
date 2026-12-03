@@ -1277,8 +1277,13 @@ run('every App the provider lists, in a real database', () => {
       try {
         expect(await (await viaLink('GMAIL_FETCH_EMAILS')).text()).toContain('not one of this App');
         expect(await (await callApp(grant.id, 'GMAIL_FETCH_EMAILS')).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+        // Its own action is not run with no account either (the provider would pick an account of its own): connect it again, nothing counted
+        const before = await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } });
+        expect(await (await callApp(grant.id, 'HACKERNEWS_GET_ITEM')).json()).toMatchObject({ ok: false, data: { signInNeeded: true } });
+        expect(await (await viaLink('HACKERNEWS_GET_ITEM')).text()).toContain('needs a sign-in');
         expect(adapter.callLink).not.toHaveBeenCalled();
         expect(adapter.use).not.toHaveBeenCalled();
+        expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(before);
       } finally {
         await prisma.providerApp.update({ where: { key: 'hackernews' }, data: asListed });
       }
