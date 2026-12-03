@@ -483,7 +483,8 @@ const NOT_THIS_APP_WORDS = 'That action is not one of this App’s, so it was no
 
 /**
  * Whether an action is one of this App's: on Universe's own list of it, on the App's saved list, or named with the App's own prefix
- * (HACKERNEWS_…) where no other App's key is a longer match for the name (ORGX_MCP_… is the orgx_mcp App's, not orgx's, even through orgx).
+ * (HACKERNEWS_…, in either spelling) where no other App's prefix is as long a match for the name (ORGX_MCP_… is the orgx_mcp App's, not
+ * orgx's, even through orgx).
  * Anything else (another App's action, or a tool of the provider's own) is not. Checked only for an App with no account named.
  */
 async function isActionOfApp(toolkit: string, tool: string): Promise<boolean> {
@@ -491,18 +492,21 @@ async function isActionOfApp(toolkit: string, tool: string): Promise<boolean> {
   if (ownActionList(toolkit)?.some((action) => slugKey(action.slug) === key)) return true;
   const listed = await prisma.appAction.findMany({ where: { toolkit, slug: { equals: tool.trim(), mode: 'insensitive' } }, select: { slug: true }, take: 1 });
   if (listed.some((row) => slugKey(row.slug) === key)) return true;
-  const own = slugKey(toolkit);
-  if (!key.startsWith(`${own}_`)) return false;
-  // Another App whose key is a longer prefix of the name once both are normalized: the action is that App's. Its key, with every separator
-  // taken out (the stored slug key), starts with this App's the same way, so only those are read (a raw prefix of the key would miss
-  // keys that normalize alike, such as orgx__mcp and orgx_mcp_pro)
+  // The App's prefix in both spellings the provider uses (HACKER_NEWS_… and HACKERNEWS_… for hacker_news), the same as the link's guard
+  const own = prefixesOf(toolkit).filter((prefix) => key.startsWith(prefix));
+  if (own.length === 0) return false;
+  const matched = Math.max(...own.map((prefix) => prefix.length));
+  // Another App whose prefix also starts the name and is as long or longer: the action is that App's, or no one can tell whose, so it is
+  // not this one's (ORGX_MCP_… is orgx_mcp's, not orgx's). Such an App's key, with every separator taken out (the stored slug key), starts
+  // with this App's the same way, so only those are read (a raw prefix of the key would miss keys that normalize alike, such as orgx__mcp
+  // and orgx_mcp_pro)
   const compact = toolkit.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 60);
-  const longer = await prisma.providerApp.findMany({ where: { slugKey: { startsWith: compact }, key: { not: toolkit } }, select: { key: true } });
-  return !longer.some((other) => {
-    const theirs = slugKey(other.key);
-    return theirs.length > own.length && key.startsWith(`${theirs}_`);
-  });
+  const others = await prisma.providerApp.findMany({ where: { slugKey: { startsWith: compact }, key: { not: toolkit } }, select: { key: true } });
+  return !others.some((other) => prefixesOf(other.key).some((prefix) => prefix.length >= matched && key.startsWith(prefix)));
 }
+
+/** An App's action prefixes: its key with each run of separators as one underscore, and with them taken out. */
+const prefixesOf = (toolkit: string): string[] => [...new Set([`${slugKey(toolkit)}_`, `${toolkit.toUpperCase().replace(/[^A-Z0-9]/g, '')}_`])];
 
 /** Every action a call names (the call itself, and each one inside a batch) is one of this App's. */
 async function allActionsOfApp(toolkit: string, tools: readonly string[]): Promise<boolean> {

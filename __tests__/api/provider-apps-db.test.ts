@@ -1284,6 +1284,34 @@ run('every App the provider lists, in a real database', () => {
       }
     });
 
+    it('runs a no-sign-in App’s action named without its key’s separators, unless another App’s key spells the same prefix', async () => {
+      const own = `zz${tag}_news`;
+      const twin = `zz${tag}news`;
+      const compact = (key: string) => key.replace(/[^a-z0-9]+/g, '');
+      const row = (key: string, connect: string, providerOrder: number) => ({ key, name: `Zz ${key}`, nameKey: `zz ${key}`, slugKey: compact(key), blurb: '', categories: [], groups: ['other'], connect, authSchemes: [], actionsCount: 1, providerOrder });
+      await prisma.providerApp.create({ data: row(own, 'none', 9998) });
+      try {
+        const adapter = fake();
+        setAdapterForTests(adapter);
+        asSara();
+        const made = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: own } }))).json();
+        const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
+        const joined = compact(own).toUpperCase();
+        // Both spellings of its prefix are its own
+        expect(await (await callApp(grant.id, `${joined}_GET_TOP`)).json()).toMatchObject({ ok: true });
+        expect(await (await callApp(grant.id, `ZZ${tag.toUpperCase()}_NEWS_GET_TOP`)).json()).toMatchObject({ ok: true });
+        // Another App whose key is that same spelling: no one can tell whose the action is, so it is not run through this App
+        await prisma.providerApp.create({ data: { ...row(twin, 'signIn', 9999), authSchemes: ['OAUTH2'] } });
+        adapter.use.mockClear();
+        expect(await (await callApp(grant.id, `${joined}_GET_TOP`)).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+        expect(adapter.use).not.toHaveBeenCalled();
+        expect(await (await callApp(grant.id, `ZZ${tag.toUpperCase()}_NEWS_GET_TOP`)).json()).toMatchObject({ ok: true });
+      } finally {
+        await prisma.appConnection.deleteMany({ where: { ownerId: sara, providerToolkit: own } });
+        await prisma.providerApp.deleteMany({ where: { key: { in: [own, twin] } } });
+      }
+    });
+
     it('never saves a sign-in as a key, even for an App that reads as a key App by the time the sign-in starts (its kind changed after the check)', async () => {
       setAdapterForTests(fake());
       const { connectReadyMade } = await import('@/lib/app-adapter/ready-made');
