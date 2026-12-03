@@ -414,7 +414,7 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
         await prisma.appAction.updateMany({ where: { toolkit: KEY, slug: { in: [`${U}_GET_CHARGE`, `${U}_GET_ORDER`] } }, data: { heading: 'deletesOrSends' } });
         expect((await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).heading).toBe('looksUp');
         expect(await ensureAppActionTools(serverId, 0, true)).toBe(true);
-        let judge = await actionJudgeFor(saraBrick, connectionId);
+        const judge = await actionJudgeFor(saraBrick, connectionId);
         expect(judge!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst' });
         expect(judge!.judge(`${U}_GET_ORDER`)).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst' });
         // ...and stays so through the next sync
