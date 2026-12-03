@@ -403,8 +403,8 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       }
     });
 
-    it('raises a row kept for an action the list dropped once, and does not sync again on every read after', async () => {
-      const { serverId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_REFUND', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
+    it('raises a row kept for an action the list dropped once, holds the floor when it comes back, and does not sync again on every read after', async () => {
+      const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_REFUND', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
       expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
       expect((await patch(serverId, await toolId(serverId, 'GET_REFUND'), { setting: 'off' })).status).toBe(200);
       // The list drops both: their rows stay for the person's choices
@@ -414,8 +414,8 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 1, providerOrder: 0 } });
       try {
         expect(await ensureAppActionTools(serverId)).toBe(true);
-        // The Right away made before the rule is not kept (no choice left: the row goes); Off stays, under the raised heading
-        expect(await prisma.botMcpTool.findFirst({ where: { serverId, name: `${U}_GET_CHARGE` } })).toBeNull();
+        // The Right away made before the rule is not kept: the row holds the raised heading's Asks first as its own choice; Off stays
+        expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).toMatchObject({ heading: 'changesThings', setting: 'asksFirst', settingByPerson: true });
         expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_REFUND` } })).toMatchObject({ heading: 'changesThings', setting: 'off' });
         // Nothing left to raise: a later read opens no transaction
         const spy = jest.spyOn(prisma, '$transaction');
@@ -425,6 +425,13 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
         } finally {
           spy.mockRestore();
         }
+        // The list holds the action again, now under Deletes or sends, which this Brick's owner set Right away: it still asks first
+        await prisma.botMcpServer.update({ where: { id: serverId }, data: { deleteSendSetting: 'rightAway' } });
+        await prisma.appAction.create({ data: { toolkit: KEY, slug: `${U}_GET_CHARGE`, title: 'Get charge', heading: 'deletesOrSends', source: 'tag', position: 0 } });
+        await ensureAppActionTools(serverId, 0, true);
+        expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst' });
+        await ensureAppActionTools(serverId, 0, true);
+        expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'asksFirst' });
       } finally {
         await prisma.providerApp.deleteMany({ where: { key: KEY } });
       }

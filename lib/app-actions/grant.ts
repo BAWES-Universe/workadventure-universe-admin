@@ -299,15 +299,16 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           const keeper = chosen.find((tool) => tool.setting === setting)!;
           const others = rows.filter((tool) => tool !== keeper);
           drop.push(...others.map((tool) => tool.id));
-          // The ask-first rule (D2) on the row kept: its heading is raised like a listed action's, and a choice made before the rule that is
-          // looser than the raised heading is not kept (with no choice left, the row goes, as one with no choice does); Off stays
+          // The ask-first rule (D2) on the row kept: its heading is raised like a listed action's. A choice made before the rule that is
+          // looser than the raised heading is not kept: the row holds that floor as its own choice instead, as a listed action does when its
+          // heading is set looser, so the action never comes back looser (listed again under Deletes or sends set Right away). Off stays
           const raised = keeper.heading ? withAskFirst(keeper.heading as Heading, keeper.name, appGroups) : null;
           if (raised && raised !== keeper.heading) {
-            if (stricterSetting(setting, settings[raised]) !== setting) {
-              drop.push(keeper.id);
-              continue;
-            }
-            const moved = await tx.botMcpTool.updateMany({ where: { id: keeper.id, heading: keeper.heading }, data: { heading: raised } });
+            const floor = stricterSetting(setting, settings[raised]);
+            const moved = await tx.botMcpTool.updateMany({
+              where: { id: keeper.id, heading: keeper.heading },
+              data: { heading: raised, ...(floor !== setting ? { setting: floor, settingByPerson: true } : {}) },
+            });
             if (moved.count !== 1) throw new StaleRows();
             rowsUpToDate = false;
           }
