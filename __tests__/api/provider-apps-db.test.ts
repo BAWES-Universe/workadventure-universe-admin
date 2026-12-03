@@ -1270,6 +1270,18 @@ run('every App the provider lists, in a real database', () => {
       }
       expect(adapter.callLink).toHaveBeenCalledTimes(2);
       adapter.callLink.mockClear();
+      // The App comes to need a sign-in: the connection made before still names no account, so another App's action is still refused,
+      // through the link and as a use
+      const asListed = await prisma.providerApp.findUniqueOrThrow({ where: { key: 'hackernews' }, select: { connect: true, authSchemes: true } });
+      await prisma.providerApp.update({ where: { key: 'hackernews' }, data: { connect: 'signIn', authSchemes: ['OAUTH2'] } });
+      try {
+        expect(await (await viaLink('GMAIL_FETCH_EMAILS')).text()).toContain('not one of this App');
+        expect(await (await callApp(grant.id, 'GMAIL_FETCH_EMAILS')).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+        expect(adapter.callLink).not.toHaveBeenCalled();
+        expect(adapter.use).not.toHaveBeenCalled();
+      } finally {
+        await prisma.providerApp.update({ where: { key: 'hackernews' }, data: asListed });
+      }
       // Another App whose key starts with this one's (one that needs a sign-in): its actions are its own, not this App's, even by the prefix
       await prisma.providerApp.create({ data: { key: 'hackernews_pro', name: 'Hacker News Pro', nameKey: 'hacker news pro', slugKey: 'hackernewspro', blurb: '', categories: [], groups: ['other'], connect: 'signIn', authSchemes: ['OAUTH2'], actionsCount: 1, providerOrder: 9999 } });
       try {

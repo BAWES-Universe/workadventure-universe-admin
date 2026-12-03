@@ -419,10 +419,11 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       const off = offActions(judge, actionsOfCall(params.name, params.arguments));
       if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
     }
-    // An App that needs no sign-in names no account: its link runs only the App's own actions, as a use does (see runReadyMade), alone or
-    // in a batch, before anything is counted or sent. The link's two look-ups (finding the App's actions and reading what one takes) reach
-    // no account and are what a Brick asks first, so each runs when it is the whole call; inside a batch, or any other link tool, it does not
-    if (!LINK_LOOKUPS.has(params.name) && route.provider !== 'universe' && !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none') {
+    // A connection that names no account (an App that needs no sign-in, or one made while it needed none): its link runs only the App's
+    // own actions, as a use does (see runReadyMade), alone or in a batch, before anything is counted or sent. The link's two look-ups
+    // (finding the App's actions and reading what one takes) reach no account and are what a Brick asks first, so each runs when it is the
+    // whole call; inside a batch, or any other link tool, it does not
+    if (!LINK_LOOKUPS.has(params.name) && route.provider !== 'universe' && !connection.providerAccountId) {
       const named = toolsOfCall(params.name, params.arguments);
       if (!(await allActionsOfApp(toolkit, named.length > 0 ? named : [params.name]))) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_THIS_APP_WORDS) };
     }
@@ -568,11 +569,14 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
 
   // An App that needs no sign-in runs with no account named, so the provider would answer any tool from the person's own accounts there (a
   // Gmail tool through it would read their mail): only an action of this App runs, and one its list does not hold yet waits for the list
-  const noAccount = route.provider !== 'universe' && !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none';
+  // The check is kept to the connection itself (it names no account), not to what the App's list says now: a connection made while the App
+  // needed no sign-in keeps no account after the App comes to need one, and must still run only the App's own actions
+  const accountless = route.provider !== 'universe' && !connection.providerAccountId;
+  const noAccount = accountless && (await resolveApp(toolkit))?.connect === 'none';
   // Each tool the call names is checked (a batch is its tools, not its own wrapper), the link's own tools too (they are not this App's, so a
   // batch holding one is refused); an empty batch is checked by its own name
   const named = toolsOfCall(input.tool, input.arguments);
-  if (noAccount && !(await allActionsOfApp(toolkit, named.length > 0 ? named : [input.tool]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
+  if (accountless && !(await allActionsOfApp(toolkit, named.length > 0 ? named : [input.tool]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
