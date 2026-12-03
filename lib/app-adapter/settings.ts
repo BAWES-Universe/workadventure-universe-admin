@@ -81,6 +81,11 @@ export async function readOverrides(): Promise<Map<string, AppOverride>> {
   return apps;
 }
 
+/** Everything a super admin changed, read from the database now (not what this process kept a few seconds ago). */
+export async function readOverridesNow(): Promise<Map<string, AppOverride>> {
+  return readOverridesOf((await prisma.appSetting.findUnique({ where: { key: SETTING_KEY } }))?.value);
+}
+
 /**
  * Whether a super admin has turned the App off, read from the database now and not from what is kept (which is up to a few seconds old in
  * another process). For an App whose use moves money or posts in public: turning it off must stop a connect or a use at once, everywhere.

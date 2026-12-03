@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import type { Heading, Setting } from '@/lib/mcp-tool-policy';
 import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
-import { effectiveSetting, nameRule, stricterHeading } from '@/lib/app-actions/sort';
+import { effectiveSetting, nameRule, stricterHeading, withAskFirst } from '@/lib/app-actions/sort';
 import { GITHUB_ACTIONS_KEY, ownActionList, startsOn } from '@/lib/github/actions';
 
 /**
@@ -338,6 +338,9 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
     if (!server) return null;
   }
   const toolkit = actionsKeyOf(grant.connection!);
+  // The App's groups as they are now: a stored heading from before the App became a money or social App (its list is sorted again in the
+  // background, and a read can fail) is judged by the ask-first rule at once, so a money or posting action is never looser for a moment
+  const groups = (await prisma.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } }))?.groups;
   const settings: Record<Heading, Setting> = {
     looksUp: server.lookUpSetting as Setting,
     makesNew: server.makeSetting as Setting,
@@ -349,13 +352,16 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
   const rows = new Map<string, { title: string; heading: Heading; setting: Setting }>();
   for (const tool of server.tools) {
     if (!tool.heading) continue;
-    const heading = tool.heading as Heading;
+    const stored = tool.heading as Heading;
+    const heading = withAskFirst(stored, tool.name, groups);
     // A row with no choice of its own: an action Universe starts on its own choice (Run a workflow asks first) is judged by it here too,
     // so a heading moved since the rows were last brought up to date never makes it looser for a moment
     // Universe's starting choice is worked out from the heading read with it (never the one saved before the heading last moved); a
     // person's choice is theirs as saved
     const own = startsOn(toolkit, tool.name) && !tool.settingByPerson ? startingChoice(toolkit, tool.name, settings[heading]) : (tool.setting as Setting | null);
-    const verdict = { title: tool.title ?? tool.name, heading, setting: effectiveSetting(own, heading, settings) };
+    // A heading the rule made stricter than the stored one: never looser than that heading's setting, whatever was chosen under the old one
+    const setting = heading === stored ? effectiveSetting(own, heading, settings) : stricterSetting(effectiveSetting(own, heading, settings), settings[heading])!;
+    const verdict = { title: tool.title ?? tool.name, heading, setting };
     const key = slugKey(tool.name);
     const before = rows.get(key);
     rows.set(key, before ? { title: before.title, heading: stricterHeading(before.heading, heading), setting: stricterSetting(before.setting, verdict.setting)! } : verdict);
@@ -366,7 +372,8 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
     for (const row of await prisma.appAction.findMany({ where: { toolkit }, select: { slug: true, title: true, heading: true }, orderBy: [{ position: 'asc' }, { slug: 'asc' }] })) {
       const key = slugKey(row.slug);
       const before = listed.get(key);
-      listed.set(key, before ? { title: before.title, heading: stricterHeading(before.heading, row.heading as Heading) } : { title: row.title, heading: row.heading as Heading });
+      const heading = withAskFirst(row.heading as Heading, row.slug, groups);
+      listed.set(key, before ? { title: before.title, heading: stricterHeading(before.heading, heading) } : { title: row.title, heading });
     }
   }
   let noted = false;
@@ -384,7 +391,10 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
       if (known) return { slug, title: known.title, heading: known.heading, setting: startingChoice(toolkit, slug, settings[known.heading]) ?? settings[known.heading] };
       // Universe's own list knows it even when the saved list does not have it yet (a release's new action, before its list is saved)
       const ownAction = ownActionList(toolkit)?.find((action) => slugKey(action.slug) === key);
-      if (ownAction) return { slug, title: ownAction.title, heading: ownAction.heading, setting: startingChoice(toolkit, ownAction.slug, settings[ownAction.heading]) ?? settings[ownAction.heading] };
+      if (ownAction) {
+        const heading = withAskFirst(ownAction.heading, ownAction.slug, groups);
+        return { slug, title: ownAction.title, heading, setting: startingChoice(toolkit, ownAction.slug, settings[heading]) ?? settings[heading] };
+      }
       if (!noted) {
         noted = true;
         void noteUnknownAction(toolkit);

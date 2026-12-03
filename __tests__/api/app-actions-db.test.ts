@@ -337,6 +337,23 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       expect(judge!.judge(`${U}_SOMETHING`)).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst' });
     });
 
+    it('judges a stored heading by the ask-first rule as soon as the App becomes a money App, before its list is sorted again', async () => {
+      const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
+      expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'looksUp', setting: 'rightAway' });
+      // A person's own choice made under the old heading
+      expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
+      // The list of Apps now says it moves money; the stored headings are still the old ones
+      await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 2, providerOrder: 0 } });
+      try {
+        expect((await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).heading).toBe('looksUp');
+        const judge = await actionJudgeFor(saraBrick, connectionId);
+        expect(judge!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'changesThings', setting: 'asksFirst' });
+        expect(judge!.judge(`${U}_GET_PROFILE`)).toMatchObject({ heading: 'looksUp', setting: 'rightAway' });
+      } finally {
+        await prisma.providerApp.deleteMany({ where: { key: KEY } });
+      }
+    });
+
     it('reads the list again once it is a day old: new actions come, gone ones go, and a person’s own choice stays', async () => {
       let list = GMAIL_LIKE();
       const { adapter, serverId, connectionId } = await granted(() => list);

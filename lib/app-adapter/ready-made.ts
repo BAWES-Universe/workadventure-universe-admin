@@ -19,7 +19,8 @@ import { getGitHubApp } from '@/lib/github/app';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { routeForRun, type RunRoute } from '@/lib/app-routes';
 import type { OwnAppVersion } from '@/lib/app-routes/own-versions';
-import { actionJudgeFor } from '@/lib/app-actions/grant';
+import { actionJudgeFor, slugKey } from '@/lib/app-actions/grant';
+import { ownActionList } from '@/lib/github/actions';
 import { actionsOfCall, offActions, offWords, refusalAnswer, withoutOffActions } from '@/lib/app-actions/link-guard';
 
 /**
@@ -273,9 +274,9 @@ async function restartIfNotSignedIn(
  */
 async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
   const [settings, app, billing] = await Promise.all([getMeterSettings(), resolveApp(input.toolkit), readComposioBilling()]);
-  const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app, input.connectKind), zdrOn: billing.zdrOn, direct: input.direct === true });
+  const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app, input.connectKind ?? null), zdrOn: billing.zdrOn, direct: input.direct === true });
   // How the connection was made decides this, not what the App's kind is now (it can change at the provider); an older connection that recorded none follows the App
-  const exempt = capExemptConnection(app, input.connectKind);
+  const exempt = capExemptConnection(input.connectKind ?? null);
   const steps = priced.executions + priced.sandboxRuns;
   // Which route this run takes (spec section 21), written on its line. What a PERSON is priced is never read from here: `listMicros`
   // is the same figure on either route, so a move changes only what the run costs us.
@@ -313,7 +314,7 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
       listMicros: priced.listMicros,
       tier: priced.tier,
       tierVerified: priced.tierVerified,
-      ownAuth: pricedOwn(app, input.connectKind),
+      ownAuth: pricedOwn(app, input.connectKind ?? null),
       ...(exempt ? { capExempt: true } : {}),
       executions: priced.executions,
       sandboxRuns: priced.sandboxRuns,
@@ -477,6 +478,26 @@ export type ReadyMadeUseOutcome =
   | { status: 'done'; ok: boolean; data: unknown }
   | { status: 'off' | 'gone' | 'not_owner' | 'already_asked' | 'unavailable' | 'paused' };
 
+const NOT_THIS_APP_WORDS = 'That action is not one of this App’s, so it was not run.';
+
+/**
+ * Whether an action is one of this App's: named with the App's own prefix (HACKERNEWS_…), on the App's saved list, or on Universe's own
+ * list of it. Anything else (another App's action, or a tool of the provider's own) is not. Checked only for an App with no account named.
+ */
+async function isActionOfApp(toolkit: string, tool: string): Promise<boolean> {
+  const key = slugKey(tool);
+  if (key.startsWith(`${slugKey(toolkit)}_`)) return true;
+  if (ownActionList(toolkit)?.some((action) => slugKey(action.slug) === key)) return true;
+  const listed = await prisma.appAction.findMany({ where: { toolkit, slug: { equals: tool.trim(), mode: 'insensitive' } }, select: { slug: true }, take: 1 });
+  return listed.some((row) => slugKey(row.slug) === key);
+}
+
+/** Every action a call names (the call itself, and each one inside a batch) is one of this App's. */
+async function allActionsOfApp(toolkit: string, tools: readonly string[]): Promise<boolean> {
+  for (const tool of new Set(tools)) if (!(await isActionOfApp(toolkit, tool))) return false;
+  return true;
+}
+
 /**
  * One use of a ready-made app for the person who owns it. The meter is written FIRST, under an event id taken from the call's
  * own id, so a retry never counts twice and never runs twice: a call id seen before answers `already_asked` and the provider is
@@ -510,13 +531,18 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   const route = await routeForRun(toolkit);
   if (route.provider === 'universe' && !route.own) return { status: 'unavailable' };
 
+  // An App that needs no sign-in runs with no account named, so the provider would answer any tool from the person's own accounts there (a
+  // Gmail tool through it would read their mail): only an action of this App runs, and one its list does not hold yet waits for the list
+  const noAccount = route.provider !== 'universe' && !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none';
+  if (noAccount && !(await allActionsOfApp(toolkit, [input.tool, ...actionsOfCall(input.tool, input.arguments)]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
+
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {
     const request = { person: input.ownerId, tool: input.tool, arguments: input.arguments, providerAccountId: connection.providerAccountId, callId: input.callId };
-    const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount: !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none' });
+    const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount });
     await recordOutcome(written.eventId, toolkit, written.provider, result.ok);
     return { status: 'done', ok: result.ok, data: result.data };
   } catch (error) {

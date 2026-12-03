@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db';
-import { isTurnedOffNow, readOverrides } from '@/lib/app-adapter/settings';
+import { isTurnedOffNow, readOverrides, readOverridesNow } from '@/lib/app-adapter/settings';
 import { asksFirstApp } from '@/lib/app-actions/sort';
 import { effectiveConnect, type Connect } from '@/lib/provider-apps/values';
 
@@ -27,7 +27,7 @@ export interface ResolvedApp {
   fromProvider: boolean;
 }
 
-const KEEP_MS = process.env.JEST_WORKER_ID ? 0 : 30_000;
+let keepMs = process.env.JEST_WORKER_ID ? 0 : 30_000;
 const MAX_KEPT = 5_000;
 const kept = new Map<string, { at: number; row: Awaited<ReturnType<typeof read>> }>();
 // Bumped by every forget: a read that began before one may be older than the refresh that forgot, so it is used once and not kept
@@ -37,6 +37,12 @@ let generation = 0;
 export function forgetProviderRows(): void {
   generation += 1;
   kept.clear();
+}
+
+/** Tests only: how long a row is kept (0 in a test worker unless set). */
+export function keepProviderRowsForTests(ms: number): void {
+  keepMs = ms;
+  forgetProviderRows();
 }
 
 const read = (key: string) => prisma.providerApp.findUnique({ where: { key } });
@@ -69,12 +75,14 @@ const listWasRead = async (): Promise<boolean> => {
 
 async function rowOf(key: string) {
   const hit = kept.get(key);
-  if (hit && Date.now() - hit.at < KEEP_MS) return hit.row;
+  if (hit && Date.now() - hit.at < keepMs) return hit.row;
   const before = generation;
   const row = await readFirstTime(key);
   if (before !== generation) return row;
   // Not found, and the list was never read (or could not be): the answer is only for now. Kept, it would hide an App for the whole of KEEP_MS after the list arrives.
   if (!row && !(await listWasRead())) return row;
+  // A refresh while that was being asked: what was read may be from before it, so it is used once and not kept
+  if (before !== generation) return row;
   if (kept.size >= MAX_KEPT) kept.clear();
   kept.set(key, { at: Date.now(), row });
   return row;
@@ -111,6 +119,12 @@ export async function resolveApp(key: string): Promise<ResolvedApp | null> {
   return resolveFrom(key, row, overrides.get(key));
 }
 
+/** The App with this key, read from the database now: its row and what a super admin set (never what this process kept). */
+export async function resolveAppNow(key: string): Promise<ResolvedApp | null> {
+  const [row, overrides] = await Promise.all([read(key), readOverridesNow()]);
+  return resolveFrom(key, row, overrides.get(key));
+}
+
 /** The App with this key when it is listed and not turned off. */
 export async function resolveOnApp(key: string): Promise<ResolvedApp | null> {
   const app = await resolveApp(key);
@@ -124,13 +138,14 @@ export async function resolveOnApp(key: string): Promise<ResolvedApp | null> {
 /**
  * Whether a use of the App is priced at the own-sign-in rate: the person's own key, or a sign-in through a super admin's own setup. Managed
  * otherwise. It follows how the connection was made ('key' or 'setup'), so a setup put in place or taken away later never changes the price of
- * a connection made before; the App as it is now only for an older connection that recorded nothing.
+ * a connection made before. A connection that recorded nothing was made before keys existed (or by the release before, while both ran): it was
+ * a sign-in, own only while a super admin's setup of the App stands (the rule the migration used), and never a key, whatever the App is now.
  */
-export const pricedOwn = (app: Pick<ResolvedApp, 'connect' | 'authConfigId'> | null, connectKind?: string | null): boolean =>
-  connectKind ? connectKind === 'key' || connectKind === 'setup' : app?.connect === 'key' || (!!app && app.authConfigId !== null);
+export const pricedOwn = (app: Pick<ResolvedApp, 'authConfigId'> | null, connectKind: string | null): boolean =>
+  connectKind ? connectKind === 'key' || connectKind === 'setup' : !!app && app.authConfigId !== null;
 
-/** Whether a use of a connection stays out of the monthly and per-person ceilings (decision D4): a connection made with the person's own key. It follows how the connection was made, the App's current kind only for an older connection that recorded none. */
-export const capExemptConnection = (app: Pick<ResolvedApp, 'connect'> | null, connectKind?: string | null): boolean => (connectKind ?? app?.connect) === 'key';
+/** Whether a use of a connection stays out of the monthly and per-person ceilings (decision D4): only a connection made with the person's own key, as recorded when it was made (one that recorded nothing is never one). */
+export const capExemptConnection = (connectKind: string | null): boolean => connectKind === 'key';
 
 /** Names of Apps by key (for showing a use under its name): the cached name, or a super admin's own. Keys that are not listed are missing from the answer. */
 export async function namesOf(keys: readonly string[]): Promise<Map<string, string>> {

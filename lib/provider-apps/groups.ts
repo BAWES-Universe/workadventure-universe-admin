@@ -33,7 +33,7 @@ const WHOLE_WORD = new Set(['ads', 'ai', 'seo', 'crm', 'lead']);
 
 interface Rule {
   group: Exclude<GroupKey, 'other'>;
-  /** A category name matches when it holds one of these words (whole word for the short ones). `^` at the start means "starts with". */
+  /** A category name matches when it holds one of these words (whole word for the short ones). `^` at the start means "starts with" (as a whole word). */
   words: string[];
 }
 
@@ -49,7 +49,7 @@ const RULES: Rule[] = [
   { group: 'money', words: ['accounting', 'payment', 'invoic', 'ecommerce', 'finance', 'expense'] },
   { group: 'support', words: ['customer support', 'help desk', 'forms & surveys'] },
   { group: 'data', words: ['analytics', 'business intelligence', 'databases', 'server monitoring', 'it operations'] },
-  { group: 'ai', words: ['artificial intelligence', '^ai '] },
+  { group: 'ai', words: ['artificial intelligence', '^ai'] },
   { group: 'developer', words: ['developer tools', 'security & identity', 'model context protocol'] },
 ];
 
@@ -58,7 +58,8 @@ const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const COMPILED = RULES.map((rule) => ({
   group: rule.group,
   tests: rule.words.map((word) => {
-    if (word.startsWith('^')) return new RegExp(`^${escape(word.slice(1))}`);
+    // Starts with the word, as a whole word ("ai", "ai agents"; never "aim")
+    if (word.startsWith('^')) return new RegExp(`^${escape(word.slice(1))}\\b`);
     return WHOLE_WORD.has(word) ? new RegExp(`\\b${escape(word)}\\b`) : new RegExp(escape(word));
   }),
 }));

@@ -5,6 +5,7 @@
  * throwaway database. The real provider is never called.
  */
 import { randomUUID } from 'node:crypto';
+import type { Prisma } from '@prisma/client';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NextRequest } from 'next/server';
@@ -17,6 +18,12 @@ jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => 
 
 const mockLinkTest = jest.fn();
 jest.mock('@/lib/mcp/test-connection', () => ({ ...jest.requireActual('@/lib/mcp/test-connection'), testMcpConnection: (...args: unknown[]) => mockLinkTest(...args) }));
+// The outbound guard as it is, unless a test sets its own answer
+const mockOutbound: { check: ((url: string) => Promise<{ allowed: boolean }>) | null } = { check: null };
+jest.mock('@/lib/mcp/outbound-guard', () => {
+  const actual = jest.requireActual('@/lib/mcp/outbound-guard');
+  return { ...actual, checkOutboundUrl: (url: string) => (mockOutbound.check ? mockOutbound.check(url) : actual.checkOutboundUrl(url)) };
+});
 
 import { prisma } from '@/lib/db';
 import { AdapterError, setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
@@ -27,9 +34,9 @@ import { askedReport, askForSetup } from '@/lib/provider-apps/asks';
 import { resolveApp } from '@/lib/provider-apps/resolve';
 import { refreshProviderApps, SHRINK_BELIEVED_AFTER_MS, SHRINK_BELIEVED_READS } from '@/lib/provider-apps/refresh';
 import { saveSetup } from '@/lib/provider-apps/setup';
-import { forgetProviderRows, resolveOnApp } from '@/lib/provider-apps/resolve';
+import { forgetProviderRows, keepProviderRowsForTests, resolveOnApp } from '@/lib/provider-apps/resolve';
 import { forgetNames, keepNamesForTests } from '@/lib/provider-apps/directory';
-import { forgetDetails } from '@/lib/provider-apps/detail';
+import { forgetDetails, detailTimesForTests, providerDetail } from '@/lib/provider-apps/detail';
 import { readyMadeToOffer } from '@/lib/provider-apps/offers';
 import { logoOf, logoResult, forgetLogos, keepLogosForTests, LOGO_MAX_BYTES } from '@/lib/provider-apps/logo';
 import { recordAppAsk } from '@/lib/app-demand';
@@ -43,6 +50,7 @@ import { POST as askRoute } from '@/app/api/me/apps/directory/[key]/ask/route';
 import { GET as myAsksRoute, POST as askByNameRoute } from '@/app/api/me/apps/asks/route';
 import { GET as myAppsRoute, POST as addAppRoute } from '@/app/api/me/apps/route';
 import { NOT_AN_MCP_SERVER } from '@/lib/mcp/test-connection';
+import { isAllowedServerUrl } from '@/lib/mcp/outbound-guard';
 import { GET as listReadyMade, POST as connectReadyMadeApp } from '@/app/api/me/apps/ready-made/route';
 import { GET as adminAsks } from '@/app/api/admin/app-asks/route';
 import { GET as setupInfoRoute, POST as setupRoute } from '@/app/api/admin/provider-apps/[key]/setup/route';
@@ -108,7 +116,11 @@ const forget = () => {
 };
 
 run('every App the provider lists, in a real database', () => {
+  // Settings shared with every other suite on this database: put back as they were once this one ends
+  const SHARED_SETTINGS = ['meter', 'ready-made-apps'];
+  let settingsBefore: { key: string; value: Prisma.InputJsonValue; updatedById: string | null }[] = [];
   beforeAll(async () => {
+    settingsBefore = (await prisma.appSetting.findMany({ where: { key: { in: SHARED_SETTINGS } } })).map((row) => ({ key: row.key, value: row.value as Prisma.InputJsonValue, updatedById: row.updatedById }));
     process.env.BOT_SERVICE_TOKEN = SERVICE_TOKEN;
     process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
     const person = (name: string, email?: string) => prisma.user.create({ data: { uuid: `${name}-${tag}`, email: email ?? `${name}-${tag}@example.test`, name } });
@@ -144,6 +156,9 @@ run('every App the provider lists, in a real database', () => {
     if (envBefore.key === undefined) delete process.env.ENCRYPTION_KEY; else process.env.ENCRYPTION_KEY = envBefore.key;
     await prisma.providerApp.deleteMany({});
     await prisma.providerAppSync.deleteMany({});
+    await prisma.appSetting.deleteMany({ where: { key: { in: SHARED_SETTINGS } } });
+    // updatedById names a person of this suite, about to be removed: the value is what is put back
+    for (const row of settingsBefore) await prisma.appSetting.create({ data: { key: row.key, value: row.value, updatedById: [sara, omar, boss].includes(row.updatedById ?? '') ? null : row.updatedById } });
     await prisma.user.deleteMany({ where: { id: { in: [sara, omar, boss] } } });
     await prisma.$disconnect();
   });
@@ -483,8 +498,8 @@ run('every App the provider lists, in a real database', () => {
       await prisma.appAsk.deleteMany({ where: { nameKey: 'slack' } });
     });
 
-    it('refuses no name, a name over 100 characters, and text that is not an App name, and needs a person and Apps on', async () => {
-      for (const name of [undefined, '', '   ', 'x'.repeat(101), 42]) {
+    it('refuses no name, a name over 60 characters (the one limit names are counted by), and text that is not an App name, and needs a person and Apps on', async () => {
+      for (const name of [undefined, '', '   ', 'x'.repeat(61), `Long ${'name '.repeat(15)}`, 42]) {
         const response = await askName(name);
         expect(response.status).toBe(400);
         expect(await response.json()).toMatchObject({ error: 'invalid_name' });
@@ -593,6 +608,23 @@ run('every App the provider lists, in a real database', () => {
       expect((await add({ name: 'Oauth', check: true, authType: 'oauth' })).status).toBe(201);
       expect(mockLinkTest).not.toHaveBeenCalled();
       expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(3);
+    });
+
+    it('answers a repeat of a request that made the App with that App, without trying the link again (which may not answer now)', async () => {
+      mockLinkTest.mockResolvedValue({ success: true, toolCount: 1, toolNames: ['a'] });
+      const first = await add({ check: true, requestKey: `rk-${tag}` });
+      expect(first.status).toBe(201);
+      const made = await first.json();
+      mockLinkTest.mockClear();
+      failing(NOT_AN_MCP_SERVER.notReached);
+      const again = await add({ check: true, requestKey: `rk-${tag}` });
+      expect(again.status).toBe(200);
+      expect(await again.json()).toEqual({ id: made.id, name: 'Mine' });
+      expect(mockLinkTest).not.toHaveBeenCalled();
+      // The same key for a different App is still refused, before any check
+      expect((await add({ check: true, requestKey: `rk-${tag}`, serverUrl: 'https://other.example.com/mcp' })).status).toBe(409);
+      expect(mockLinkTest).not.toHaveBeenCalled();
+      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(1);
     });
   });
 
@@ -733,10 +765,13 @@ run('every App the provider lists, in a real database', () => {
 
     it('gives nothing to a guest, an unknown person, someone else’s Brick, and needs the bot service', async () => {
       await asked(['buffer']);
+      // omar has a ready ask of his own, so an empty answer below shows it is refused, not that there is nothing
+      await asked(['buffer'], omar);
       expect((await (await claim(`nobody-${tag}`)).json()).apps).toEqual([]);
-      // omar does not own sara's Brick
+      // omar does not own sara's Brick: nothing of his is given through it, and his ask stays untaken
       expect((await (await claim(`omar-${tag}`)).json()).apps).toEqual([]);
       expect(await (await release(`omar-${tag}`, ['buffer'])).json()).toEqual({ released: 0 });
+      expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer', personId: omar } })).claimedAt).toBeNull();
       expect((await claimRoute(request(`/api/bots/${saraBrick}/apps/ready-asks/claim`, { method: 'POST', body: { userId: `sara-${tag}` } }), params({ id: saraBrick }))).status).toBe(401);
       expect((await claim('')).status).toBe(400);
       expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer', personId: sara } })).notifiedAt).toBeNull();
@@ -1165,6 +1200,20 @@ run('every App the provider lists, in a real database', () => {
       const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
       expect((await callApp(grant.id, 'HACKERNEWS_GET_ITEM')).status).toBe(200);
       expect(adapter.use).toHaveBeenCalledWith(expect.objectContaining({ providerAccountId: null, noAccount: true }));
+      // Never another App's action through it (with no account named, the provider would answer from the person's own Gmail), alone or in a batch
+      adapter.use.mockClear();
+      const events = await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } });
+      expect(await (await callApp(grant.id, 'GMAIL_FETCH_EMAILS')).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+      const batch = await runApp(
+        serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'GMAIL_FETCH_EMAILS', arguments: {} }] }, callId: `call-${randomUUID()}` }),
+      );
+      expect(await batch.json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+      expect(adapter.use).not.toHaveBeenCalled();
+      expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(events);
+      // An action on the App's saved list runs even when its name has another prefix
+      await prisma.appAction.create({ data: { toolkit: 'hackernews', slug: 'HN_SEARCH_POSTS', title: 'Search posts', heading: 'looksUp', source: 'tag', position: 0 } });
+      expect(await (await callApp(grant.id, 'HN_SEARCH_POSTS')).json()).toMatchObject({ ok: true });
+      await prisma.appAction.deleteMany({ where: { toolkit: 'hackernews', slug: 'HN_SEARCH_POSTS' } });
     });
 
     it('prices an App on the person’s own key at the own rate and a managed App at the managed rate', async () => {
@@ -1248,12 +1297,17 @@ run('every App the provider lists, in a real database', () => {
       });
       const event = await prisma.meterEvent.findFirstOrThrow({ where: { personId: sara, kind: 'app_use' } });
       expect(event.detail).toMatchObject({ toolkit: 'serpapi', tier: 'own', ownAuth: true, capExempt: true });
-      // A connection from before the kind was recorded follows the App's kind now
+      // A connection that recorded no kind (made by the release before, while both ran) was a sign-in: it never becomes a key one because the App is one now
       await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: 'slack' }, data: { connectKind: null } });
       forget();
       await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
+        expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true } });
+      });
+      await withLimits({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: 1_000_000_000 }, async () => {
         expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: true });
       });
+      const last = await prisma.meterEvent.findFirstOrThrow({ where: { personId: sara, kind: 'app_use', detail: { path: ['toolkit'], equals: 'slack' } }, orderBy: { recordedAt: 'desc' } });
+      expect(last.detail).toMatchObject({ toolkit: 'slack', tier: 'managed_listed', ownAuth: false });
     });
 
     it('records how a connection was made on a connect, and again on a reconnect', async () => {
@@ -1268,13 +1322,32 @@ run('every App the provider lists, in a real database', () => {
       const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261202120000_provider_apps/migration.sql'), 'utf8');
       const backfill = sql.slice(sql.lastIndexOf('UPDATE "app_connections" c SET "connect_kind"'));
       await saveReadyMadeApps({ apps: { linear: { authConfigId: 'ac_lin' }, notion: { name: 'Notes' } } }, boss);
-      const made = (toolkit: string, connectKind: string | null) =>
-        prisma.appConnection.create({ data: { ownerId: sara, name: toolkit, serverUrl: `https://example.test/${toolkit}`, source: 'ready_made', providerToolkit: toolkit, connectKind } });
-      const [slack, linear, notion, keyed] = await Promise.all([made('slack', null), made('linear', null), made('notion', null), made('serpapi', 'key')]);
-      const link = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/mine', source: 'link' } });
-      await prisma.$executeRawUnsafe(backfill);
-      const kinds = Object.fromEntries((await prisma.appConnection.findMany({ where: { id: { in: [slack.id, linear.id, notion.id, keyed.id, link.id] } } })).map((row) => [row.name, row.connectKind]));
+      // Run inside a transaction that is rolled back: the statement touches every connection, and other suites share this database
+      class Rollback extends Error {
+        constructor(readonly kinds: Record<string, string | null>) {
+          super('rollback');
+        }
+      }
+      const kinds = await prisma
+        .$transaction(async (tx) => {
+          const made = (toolkit: string, connectKind: string | null) =>
+            tx.appConnection.create({ data: { ownerId: sara, name: toolkit, serverUrl: `https://example.test/${toolkit}`, source: 'ready_made', providerToolkit: toolkit, connectKind } });
+          const rows = [await made('slack', null), await made('linear', null), await made('notion', null), await made('serpapi', 'key')];
+          rows.push(await tx.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/mine', source: 'link' } }));
+          await tx.$executeRawUnsafe(backfill);
+          const read = await tx.appConnection.findMany({ where: { id: { in: rows.map((row) => row.id) } } });
+          throw new Rollback(Object.fromEntries(read.map((row) => [row.name, row.connectKind])));
+        })
+        .then(
+          () => null,
+          (error: unknown) => {
+            if (error instanceof Rollback) return error.kinds;
+            throw error;
+          },
+        );
       expect(kinds).toEqual({ slack: 'signIn', linear: 'setup', notion: 'signIn', serpapi: 'key', Mine: null });
+      // Nothing of it was kept
+      expect(await prisma.appConnection.count({ where: { ownerId: sara, serverUrl: { startsWith: 'https://example.test/' } } })).toBe(0);
     });
 
     describe('an App that needs no sign-in', () => {
@@ -1355,6 +1428,9 @@ run('every App the provider lists, in a real database', () => {
       expect(offered.map((app) => app.key)).not.toContain('buffer');
       expect(offered.map((app) => app.key)).toContain('gmail');
       const found = await readyMadeToOffer([], 'filler 1');
+      // Something is found (an empty answer would pass the checks below), and the App named exactly so is in it
+      expect(found.length).toBeGreaterThan(0);
+      expect(found.map((app) => app.key)).toContain('filler1');
       expect(found.length).toBeLessThanOrEqual(20);
       expect(found.every((app) => /^filler \d*1\d*$|^filler 1/i.test(app.name))).toBe(true);
       // One a super admin turned off is not offered, and an own one that is off is marked so
@@ -1393,6 +1469,53 @@ run('every App the provider lists, in a real database', () => {
       expect(await logoOf('slack', (async () => answer(png, 'image/png')) as never)).toBeNull();
     });
 
+    it('does not keep an App "not found" that was read before a refresh that came while it was asked', async () => {
+      await load();
+      keepProviderRowsForTests(60_000);
+      const real = prisma.providerAppSync.findUnique.bind(prisma.providerAppSync);
+      let calls = 0;
+      // The second look at the list (is it read at all?) comes after a refresh in this process
+      const spy = jest.spyOn(prisma.providerAppSync, 'findUnique').mockImplementation(((args: never) => {
+        calls += 1;
+        if (calls === 2) forgetProviderRows();
+        return real(args);
+      }) as never);
+      try {
+        expect(await resolveApp('zzlate')).toBeNull();
+        expect(calls).toBe(2);
+        spy.mockRestore();
+        const row = await prisma.providerApp.findUniqueOrThrow({ where: { key: 'gmail' } });
+        await prisma.providerApp.create({ data: { ...row, key: 'zzlate', name: 'Zz Late', nameKey: 'zz late', slugKey: 'zzlate' } });
+        expect(await resolveApp('zzlate')).not.toBeNull();
+      } finally {
+        spy.mockRestore();
+        keepProviderRowsForTests(0);
+      }
+    });
+
+    it('lets go of an answer it does not use (wrong type, too big, a failure, a redirect), so its connection is not held', async () => {
+      const cases: [number, Record<string, string>][] = [
+        [200, { 'content-type': 'text/html' }],
+        [200, { 'content-type': 'image/png', 'content-length': String(LOGO_MAX_BYTES + 1) }],
+        [404, {}],
+        [503, {}],
+        [302, { location: 'http://plain.example/x.png' }],
+      ];
+      for (const [status, headers] of cases) {
+        let cancelled = false;
+        const body = new ReadableStream({ pull: () => undefined, cancel: () => void (cancelled = true) });
+        const fetcher = jest.fn(async () => new Response(status === 302 ? null : body, { status, headers }));
+        if (status === 302) {
+          // A redirect has no body to hold; its follow-up is refused for being http
+          expect(await logoOf('gmail', fetcher as never)).toBeNull();
+        } else {
+          await logoResult('gmail', fetcher as never);
+          expect(cancelled).toBe(true);
+        }
+        forget();
+      }
+    });
+
     it('never goes to a host that is not the logo host, even if the row says so', async () => {
       await prisma.providerApp.update({ where: { key: 'slack' }, data: { logoUrl: 'https://evil.example/logo.png' } });
       await prisma.providerApp.update({ where: { key: 'linear' }, data: { logoUrl: 'http://logos.composio.dev/api/linear' } });
@@ -1404,17 +1527,33 @@ run('every App the provider lists, in a real database', () => {
     });
 
     it('follows a redirect only to a public https address, a few hops', async () => {
-      let hops = 0;
-      const endless = jest.fn(async () => {
-        hops += 1;
-        return new Response(null, { status: 302, headers: { location: `https://cdn.example/${hops}` } });
-      });
-      expect(await logoOf('gmail', endless as never)).toBeNull();
-      expect(hops).toBeLessThanOrEqual(4);
-      forget();
-      const toInternal = jest.fn(async () => new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/secret.png' } }));
-      expect(await logoOf('gmail', toInternal as never)).toBeNull();
-      expect(toInternal).toHaveBeenCalledTimes(1);
+      // Public addresses pass the guard here without a name look-up, so the hops themselves are what is measured
+      mockOutbound.check = async (url: string) => ({ allowed: isAllowedServerUrl(url) });
+      try {
+        let hops = 0;
+        const endless = jest.fn(async () => {
+          hops += 1;
+          return new Response(null, { status: 302, headers: { location: `https://cdn.example/${hops}` } });
+        });
+        expect(await logoOf('gmail', endless as never)).toBeNull();
+        // The first address and three hops after it, then it stops
+        expect(hops).toBe(4);
+        forget();
+        // Two hops to a picture: followed, and the picture is used
+        let step = 0;
+        const twoHops = jest.fn(async () => (++step < 3 ? new Response(null, { status: 302, headers: { location: `https://cdn.example/${step}` } }) : answer(png, 'image/png')));
+        expect(await logoOf('gmail', twoHops as never)).toEqual({ bytes: png, contentType: 'image/png' });
+        forget();
+        // An https address that is private is refused by the guard itself (not only for being http)
+        for (const location of ['https://127.0.0.1/secret.png', 'https://10.0.0.5/secret.png', 'https://[::1]/secret.png']) {
+          const toInternal = jest.fn(async () => new Response(null, { status: 302, headers: { location } }));
+          expect(await logoOf('gmail', toInternal as never)).toBeNull();
+          expect(toInternal).toHaveBeenCalledTimes(1);
+          forget();
+        }
+      } finally {
+        mockOutbound.check = null;
+      }
     });
   });
 
@@ -1459,6 +1598,14 @@ run('every App the provider lists, in a real database', () => {
       expect(await headings()).toEqual({ STRIPE_GET_CHARGE: 'changesThings', STRIPE_GET_BALANCE: 'looksUp' });
     });
 
+    it('saves the whole list when one App has text the database refuses (NUL) or a count past what it keeps', async () => {
+      const bad = { slug: 'zzbadtext', name: 'Bad\u0000 Text', auth_schemes: ['OAUTH2'], composio_managed_auth_schemes: ['OAUTH2'], no_auth: false, meta: { description: 'Has\u0000 a NUL', categories: [{ name: 'pay\u0000ment' }], tools_count: 3_000_000_000 } };
+      const { outcome } = await load(fake([...everything, bad]));
+      expect(outcome.status).toBe('refreshed');
+      expect(await prisma.providerApp.findUniqueOrThrow({ where: { key: 'zzbadtext' } })).toMatchObject({ name: 'Bad Text', blurb: 'Has a NUL', categories: ['payment'], groups: ['money'], actionsCount: 0 });
+      expect(await prisma.providerApp.count()).toBe(everything.length + 1 - everything.filter((item) => keyOf(item) === 'composio').length);
+    });
+
     it('shows the twin the list still holds, not one it dropped', async () => {
       await load();
       expect((await prisma.providerApp.findUniqueOrThrow({ where: { key: 'github_mcp' } })).duplicateOf).toBe('github');
@@ -1497,6 +1644,44 @@ run('every App the provider lists, in a real database', () => {
       expect((await prisma.appActionCatalog.findUniqueOrThrow({ where: { toolkit: 'stripe' } })).refreshedAt!.getTime()).toBe(0);
       expect(await refreshAppActions('stripe')).toBe(true);
       expect(await headings()).toEqual({ STRIPE_GET_CHARGE: 'changesThings', STRIPE_GET_BALANCE: 'looksUp' });
+    });
+
+    it('keeps the provider’s word on an App that came after the page stopped waiting, and not one read before a refresh', async () => {
+      const adapter = fake();
+      await load(adapter);
+      detailTimesForTests({ keepMs: 60_000, waitMs: 10 });
+      try {
+        const slow = (detail: unknown) => new Promise((resolve) => setTimeout(() => resolve(detail), 60));
+        adapter.providerAppDetail.mockImplementationOnce(() => slow({ keyFields: [], guideUrl: 'https://late.example' }) as never);
+        expect(await providerDetail('serpapi')).toBeNull();
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        // The late answer was kept: the next view has it at once, with no second ask
+        expect(await providerDetail('serpapi')).toMatchObject({ guideUrl: 'https://late.example' });
+        expect(adapter.providerAppDetail).toHaveBeenCalledTimes(1);
+        // A read under way when the list is read again is not kept
+        adapter.providerAppDetail.mockImplementationOnce(() => slow({ keyFields: [], guideUrl: 'https://old.example' }) as never);
+        forgetDetails();
+        expect(await providerDetail('buffer')).toBeNull();
+        forgetDetails();
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        expect((await providerDetail('buffer'))?.guideUrl).not.toBe('https://old.example');
+      } finally {
+        detailTimesForTests({ keepMs: 0, waitMs: 4_000 });
+      }
+    });
+
+    it('shows a stored heading on the App’s page with the ask-first rule over it, before the list is sorted again', async () => {
+      const adapter = fake();
+      adapter.actions.mockResolvedValue(stripeActions);
+      await load(adapter);
+      expect(await refreshAppActions('stripe')).toBe(true);
+      // Saved while the App was not a money App yet
+      await prisma.appAction.updateMany({ where: { toolkit: 'stripe', slug: 'STRIPE_GET_CHARGE' }, data: { heading: 'looksUp' } });
+      asSara();
+      const page = await (await detailRoute(request('/api/me/apps/directory/stripe?actions=all'), params({ key: 'stripe' }))).json();
+      expect(page.actionsByHeading).toMatchObject({ looksUp: 1, changesThings: 1 });
+      expect(page.sampleActions).toEqual(expect.arrayContaining([expect.objectContaining({ heading: 'changesThings' })]));
+      expect(page.allActions.filter((entry: { heading: string }) => entry.heading === 'changesThings')).toHaveLength(1);
     });
 
     it('sorts an App’s actions again when a read of the list moves it in or out of the money Apps', async () => {
@@ -1604,6 +1789,10 @@ run('every App the provider lists, in a real database', () => {
         setAdapterForTests(off);
         await adminPut(request('/api/admin/ready-made-apps', { method: 'PUT', body: { apps: { buffer: { authConfigId: 'ac_typo' } } } }));
         expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer' } })).readyAt).toBeNull();
+        // ...and the report's repair of asks left waiting does not tell them either, nor call the App done
+        forget();
+        expect((await askedReport()).needsSetup.find((row) => row.key === 'buffer')).toMatchObject({ waiting: 1, done: false });
+        expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer' } })).readyAt).toBeNull();
         setAdapterForTests(fake());
         expect((await adminPut(request('/api/admin/ready-made-apps', { method: 'PUT', body: { apps: { buffer: { authConfigId: 'ac_hand' } } } }))).status).toBe(200);
         expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer' } })).readyAt).not.toBeNull();
@@ -1627,6 +1816,32 @@ run('every App the provider lists, in a real database', () => {
         expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer', personId: sara } })).readyAt).not.toBeNull();
       });
 
+      it('leaves no ask waiting when another server saves the setup between the check and the insert, whatever this one kept', async () => {
+        await load();
+        setAdapterForTests(fake());
+        keepOverridesForTests(60_000);
+        keepProviderRowsForTests(60_000);
+        try {
+          const before = await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } });
+          const real = prisma.appSetupAsk.createMany.bind(prisma.appSetupAsk);
+          spied.push(
+            jest.spyOn(prisma.appSetupAsk, 'createMany').mockImplementation((async (args: never) => {
+              const written = await real(args);
+              // Saved by another server: nothing of this process is let go
+              const apps = { ...(((before?.value as { apps?: object } | undefined)?.apps ?? {}) as object), buffer: { authConfigId: 'ac_elsewhere' } };
+              await prisma.appSetting.upsert({ where: { key: 'ready-made-apps' }, create: { key: 'ready-made-apps', value: { apps } }, update: { value: { apps } } });
+              return written;
+            }) as never),
+          );
+          expect(await askForSetup(sara, 'buffer')).toEqual({ asked: true });
+          expect((await prisma.appSetupAsk.findFirstOrThrow({ where: { appKey: 'buffer', personId: sara } })).readyAt).not.toBeNull();
+        } finally {
+          keepOverridesForTests(0);
+          keepProviderRowsForTests(0);
+          forget();
+        }
+      });
+
       it('leaves a name that is an App on a list now out of the names that are not there', async () => {
         await load();
         const day = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate()));
@@ -1637,11 +1852,19 @@ run('every App the provider lists, in a real database', () => {
             { day, nameKey: `zz${tag} nothing`, name: `zz${tag} nothing`, personKey: `zz${tag}-c` },
           ],
         });
-        const names = (await askedReport()).unknown.map((row) => row.name);
-        expect(names).toContain(`zz${tag} nothing`);
-        expect(names).not.toContain('Gmail');
-        expect(names).not.toContain('slack');
-        await prisma.appAsk.deleteMany({ where: { personKey: { startsWith: `zz${tag}-` } } });
+        try {
+          // An App a super admin added by hand (not on the provider's list) is there too
+          await saveReadyMadeApps({ apps: { [`zzhand${tag}`]: { name: `Zz Hand ${tag}` } } }, boss);
+          forget();
+          await prisma.appAsk.create({ data: { day, nameKey: `zz hand ${tag}`, name: `Zz Hand ${tag}`, personKey: `zz${tag}-d` } });
+          const names = (await askedReport()).unknown.map((row) => row.name);
+          expect(names).toContain(`zz${tag} nothing`);
+          expect(names).not.toContain('Gmail');
+          expect(names).not.toContain('slack');
+          expect(names).not.toContain(`Zz Hand ${tag}`);
+        } finally {
+          await prisma.appAsk.deleteMany({ where: { personKey: { startsWith: `zz${tag}-` } } });
+        }
       });
     });
 

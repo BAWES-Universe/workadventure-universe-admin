@@ -5,10 +5,10 @@
 import sample from '../fixtures/provider-apps-sample.json';
 import details from '../fixtures/provider-app-details.json';
 import { groupsOf, GROUPS, GROUP_KEYS } from '@/lib/provider-apps/groups';
-import { cleanName, cleanBlurb, connectOf, duplicatesOf, effectiveConnect, keySchemeOf, nameKeyOf, rowFrom, slugKeyOf } from '@/lib/provider-apps/values';
+import { cleanName, cleanBlurb, connectOf, duplicatesOf, effectiveConnect, fullNameKeyOf, keySchemeOf, nameKeyOf, rowFrom, slugKeyOf } from '@/lib/provider-apps/values';
 import { closeNames, editDistance, likeEscape, queryWords } from '@/lib/provider-apps/search';
 import { APP_KEY, isAppKey } from '@/lib/provider-apps/key';
-import { resolveFrom, pricedOwn } from '@/lib/provider-apps/resolve';
+import { resolveFrom, pricedOwn, capExemptConnection } from '@/lib/provider-apps/resolve';
 import { readAppDetail } from '@/lib/app-adapter/composio';
 import { acceptSorterPick, asksFirstApp, movesMoneyOrPosts, sortAction } from '@/lib/app-actions/sort';
 import { readyMadeSettingsSchema } from '@/lib/app-adapter/settings';
@@ -36,6 +36,8 @@ describe('groups', () => {
     expect(groupsOf(['proposal & invoice management'])).toEqual(['money']);
     expect(groupsOf(['ai agents', 'ai models'])).toEqual(['ai']);
     expect(groupsOf(['artificial intelligence'])).toEqual(['ai']);
+    expect(groupsOf(['AI'])).toEqual(['ai']);
+    expect(groupsOf(['aim trainers'])).toEqual(['other']);
     expect(groupsOf(['model context protocol'])).toEqual(['developer']);
     expect(groupsOf(['ads & conversion'])).toEqual(['marketing']);
     expect(groupsOf(['gaming', 'fitness'])).toEqual(['other']);
@@ -120,6 +122,28 @@ describe('names, keys and descriptions', () => {
     expect(rowFrom({ slug: 'a', name: 'A', meta: { tools_count: 61 } }, 0)!.actionsCount).toBe(61);
     expect(rowFrom({ slug: 'a', name: 'A', meta: { tools_count: -1 } }, 0)!.actionsCount).toBe(0);
     expect(rowFrom({ slug: 'a', name: 'A', meta: {} }, 0)!.actionsCount).toBe(0);
+    // Past what the database keeps: not a real count
+    expect(rowFrom({ slug: 'a', name: 'A', meta: { tools_count: 2_147_483_647 } }, 0)!.actionsCount).toBe(2_147_483_647);
+    expect(rowFrom({ slug: 'a', name: 'A', meta: { tools_count: 2_147_483_648 } }, 0)!.actionsCount).toBe(0);
+  });
+
+  it('takes control characters (NUL above all) out of every text the provider sends', () => {
+    const app = rowFrom({ slug: 'a', name: 'Bad\u0000 Name\u0007', auth_schemes: ['API_\u0000KEY', '\u0000'], composio_managed_auth_schemes: ['\u0000'], meta: { description: 'Line\u0000 one\u001F', categories: [{ name: 'pay\u0000ment' }, '\u0000'] } }, 0)!;
+    const all = JSON.stringify(app);
+    expect(all).not.toMatch(/\\u000|\\u001|\\u007f/i);
+    expect(app).toMatchObject({ name: 'Bad Name', blurb: 'Line one', categories: ['payment'], groups: ['money'], authSchemes: ['API_KEY'], connect: 'key' });
+  });
+
+  it('never cuts a character in half (an emoji is two units)', () => {
+    const name = cleanName(`${'a'.repeat(254)}😀😀`);
+    expect(Array.from(name)).toHaveLength(255);
+    expect(name.endsWith('😀')).toBe(true);
+    const blurb = cleanBlurb(`${'x'.repeat(298)}😀😀😀`);
+    expect(blurb).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(blurb).not.toMatch(/(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    expect(Array.from(blurb).length).toBeLessThanOrEqual(300);
+    // 300 emoji are 300 characters (600 units): kept whole
+    expect(cleanBlurb('😀'.repeat(300))).toBe('😀'.repeat(300));
   });
 });
 
@@ -176,6 +200,15 @@ describe('one App shown for one name', () => {
     // 2chat: a key App and its twin that signs in with one tap (self-registering): the easier one shows, even though it is the MCP one
     expect(hidden.get('_2chat')).toBe('_2chat_mcp');
     expect(hidden.has('_2chat_mcp')).toBe(false);
+  });
+
+  it('groups by the whole name, so two long names that only start the same are two Apps', () => {
+    const long = 'A very long name for an App that goes on past sixty characters of text';
+    expect(nameKeyOf(`${long} one`)).toBe(nameKeyOf(`${long} two`));
+    expect(fullNameKeyOf(`${long} one`)).not.toBe(fullNameKeyOf(`${long} two`));
+    const a = { key: 'la', nameKey: fullNameKeyOf(`${long} one`), connect: 'signIn', mcpName: false, providerOrder: 1 };
+    const b = { key: 'lb', nameKey: fullNameKeyOf(`${long} two`), connect: 'signIn', mcpName: false, providerOrder: 2 };
+    expect(duplicatesOf([a, b]).size).toBe(0);
   });
 
   it('prefers the non-MCP one when both connect the same way, then the earlier in the provider’s order', () => {
@@ -281,20 +314,25 @@ describe('what a use costs', () => {
   const listed = (connect: string, authConfigId?: string) => resolveFrom('x', { key: 'x', name: 'X', connect, groups: ['other'], authSchemes: [], blurb: '', logoUrl: null, actionsCount: 0 } as never, authConfigId ? { authConfigId } : undefined)!;
 
   it('prices a key App and a super admin’s own setup at the own rate, and a managed App at the managed rate', () => {
-    expect(pricedOwn(listed('key'))).toBe(true);
-    expect(pricedOwn(listed('signIn', 'ac_1'))).toBe(true);
-    expect(pricedOwn(listed('setup', 'ac_1'))).toBe(true);
-    expect(pricedOwn(listed('signIn'))).toBe(false);
-    expect(pricedOwn(listed('none'))).toBe(false);
-    expect(pricedOwn(null)).toBe(false);
-    expect(tierOf('serpapi', pricedOwn(listed('key'))).tier).toBe('own');
-    expect(tierOf('gmail', pricedOwn(listed('signIn'))).tier).toBe('managed_listed');
-    // How the connection was made wins over the App as it is now; an older connection that recorded nothing follows the App
+    expect(pricedOwn(listed('key'), 'key')).toBe(true);
+    expect(pricedOwn(listed('signIn', 'ac_1'), 'setup')).toBe(true);
+    expect(pricedOwn(listed('signIn'), 'signIn')).toBe(false);
+    expect(pricedOwn(listed('none'), 'none')).toBe(false);
+    expect(pricedOwn(null, null)).toBe(false);
+    expect(tierOf('serpapi', pricedOwn(listed('key'), 'key')).tier).toBe('own');
+    expect(tierOf('gmail', pricedOwn(listed('signIn'), 'signIn')).tier).toBe('managed_listed');
+    // How the connection was made wins over the App as it is now
     expect(pricedOwn(listed('signIn', 'ac_1'), 'signIn')).toBe(false);
     expect(pricedOwn(listed('signIn'), 'setup')).toBe(true);
     expect(pricedOwn(listed('signIn'), 'key')).toBe(true);
     expect(pricedOwn(listed('key'), 'signIn')).toBe(false);
+    // A connection that recorded nothing was a sign-in: own only while a super admin's setup stands, never a key, even for an App that is a key App now
     expect(pricedOwn(listed('signIn', 'ac_1'), null)).toBe(true);
+    expect(pricedOwn(listed('signIn'), null)).toBe(false);
+    expect(pricedOwn(listed('key'), null)).toBe(false);
+    expect(capExemptConnection(null)).toBe(false);
+    expect(capExemptConnection('signIn')).toBe(false);
+    expect(capExemptConnection('key')).toBe(true);
   });
 
   it('turns an App off or renames it from what a super admin set, without a row for an App the provider does not list', () => {

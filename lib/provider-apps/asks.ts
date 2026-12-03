@@ -1,7 +1,8 @@
 import { prisma } from '@/lib/db';
+import { adapterIsOn, getAdapter } from '@/lib/app-adapter';
 import { askKey, availableAsks, hashOf, recordAppAsk } from '@/lib/app-demand';
-import { readOverrides } from '@/lib/app-adapter/settings';
-import { namesOf, resolveApp } from '@/lib/provider-apps/resolve';
+import { readOverrides, readReadyMadeApps } from '@/lib/app-adapter/settings';
+import { namesOf, resolveApp, resolveAppNow } from '@/lib/provider-apps/resolve';
 
 /**
  * "Ask for it": a person asking for an App that needs a one-time setup by a super admin. Counted apart from the names people asked for
@@ -19,7 +20,8 @@ export async function askForSetup(personId: string, key: string): Promise<AskFor
   await prisma.appSetupAsk.createMany({ data: [{ appKey: key, personId }], skipDuplicates: true });
   // The setup may have been saved between the check above and the insert (its "mark everyone ready" ran before this row was there): the App
   // is read again, and one that no longer needs setup has its asks marked ready now, this one included, so no ask is left waiting for good
-  const now = await resolveApp(key);
+  // Read from the database now: what this process kept (a few seconds) may be from before that save
+  const now = await resolveAppNow(key);
   if (now && now.connect !== 'setup') await markAsksReady(key);
   return { asked: true };
 }
@@ -57,7 +59,8 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
   const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - UNKNOWN_DAYS * 24 * 60 * 60 * 1000);
   // A name that is an App on a list now (its cleaned name or its key, the same rule as the demand page) was asked for before it was there, or
   // while Apps were off: it is no missing App any more, and is left out
-  const there = await availableAsks([]);
+  // Apps a super admin added by hand count as there too (only while Apps are on, as everywhere else)
+  const there = await availableAsks(adapterIsOn() ? (await readReadyMadeApps()).map((app) => ({ name: app.name, key: app.key, enabled: app.enabled })) : []);
   const [asks, unknown] = await Promise.all([
     prisma.appSetupAsk.groupBy({ by: ['appKey'], _count: { _all: true } }),
     prisma.$queryRaw<{ name: string; people: number }[]>`
@@ -70,9 +73,21 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
   const [names, rows] = await Promise.all([namesOf(keys), prisma.providerApp.findMany({ where: { key: { in: keys } }, select: { key: true, authSchemes: true } })]);
   const schemes = new Map(rows.map((row) => [row.key, row.authSchemes]));
   const resolved = await Promise.all(keys.map((key) => resolveApp(key)));
-  // An App that is set up, or that no longer needs a setup at all (the list now says it connects another way), has no one waiting: asks left
-  // waiting by a save that could not mark them (lib/provider-apps/setup.ts) are marked now, from what is there
-  const settled = (app: (typeof resolved)[number]) => app != null && (app.authConfigId != null || app.connect !== 'setup');
+  // A setup put in place by hand counts only once the provider says it is on (an id typed wrong tells no one, as when it is saved)
+  const adapter = getAdapter();
+  const setupOn = new Map<string, boolean>();
+  await Promise.all(
+    resolved.map(async (app, index) => {
+      if (app?.authConfigId) setupOn.set(keys[index], adapter?.authConfigIsOn ? await adapter.authConfigIsOn(app.authConfigId).catch(() => false) : false);
+    }),
+  );
+  // An App that is set up (and on), or that no longer needs a setup at all (the list now says it connects another way), has no one waiting:
+  // asks left waiting by a save that could not mark them (lib/provider-apps/setup.ts) are marked now, from what is there
+  const settled = (app: (typeof resolved)[number]) => {
+    if (!app) return false;
+    if (app.baseConnect !== 'setup') return true;
+    return app.authConfigId != null && setupOn.get(app.key) === true;
+  };
   const stuck = waiting.filter((row) => settled(resolved[keys.indexOf(row.appKey)])).map((row) => row.appKey);
   if (stuck.length > 0) {
     const marked = await Promise.all(stuck.map((key) => markAsksReady(key, now).then(() => true, () => false)));

@@ -49,19 +49,25 @@ async function download(first: string, doFetch: Fetch): Promise<Logo | null | ty
     // The first address is the logo host; a hop after it only has to be a public https address
     if (hop === 0 ? parsed.hostname !== LOGO_HOST : !(await checkOutboundUrl(url)).allowed) return null;
     const response = await doFetch(url, { redirect: 'manual', signal: AbortSignal.timeout(5_000), headers: { accept: 'image/*' } });
+    // An answer that is not used is let go at once, so its connection is not held open until it times out
+    const drop = async <T>(value: T): Promise<T> => {
+      await response.body?.cancel().catch(() => undefined);
+      return value;
+    };
     if (response.status >= 300 && response.status < 400) {
       const next = response.headers.get('location');
+      await drop(null);
       if (!next) return null;
       url = new URL(next, url).toString();
       continue;
     }
-    if (!response.ok) return isTransient(response.status) ? TRANSIENT : null;
+    if (!response.ok) return drop(isTransient(response.status) ? TRANSIENT : null);
     const contentType = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
-    if (!TYPES.has(contentType)) return null;
+    if (!TYPES.has(contentType)) return drop(null);
     const declared = Number(response.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > LOGO_MAX_BYTES) return null;
+    if (Number.isFinite(declared) && declared > LOGO_MAX_BYTES) return drop(null);
     const reader = response.body?.getReader();
-    if (!reader) return null;
+    if (!reader) return drop(null);
     const chunks: Uint8Array[] = [];
     let total = 0;
     for (;;) {
