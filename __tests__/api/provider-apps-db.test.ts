@@ -495,15 +495,16 @@ run('every App the provider lists, in a real database', () => {
 
     it('opens the App whose whole name was typed when two Apps share their first 60 characters (both are shown)', async () => {
       const short = `Zz${tag}`.padEnd(60, 'a');
-      const long = `${short} Plus`;
       const row = (key: string, name: string, connect: string, providerOrder: number) => ({ key, name, nameKey: nameKeyOf(name), slugKey: key, blurb: '', categories: [], groups: ['other'], connect, authSchemes: [], actionsCount: 0, providerOrder });
-      await prisma.providerApp.createMany({ data: [row(`zzlong${tag}`, long, 'setup', 0), row(`zzshort${tag}`, short, 'none', 1)] });
+      // 60 other Apps with longer names come first in the provider's order: the exact one is still found
+      const others = Array.from({ length: 60 }, (_, index) => row(`zzlong${index}${tag}`, `${short} Plus ${index}`, 'setup', index));
+      await prisma.providerApp.createMany({ data: [...others, row(`zzshort${tag}`, short, 'none', 60)] });
       try {
-        expect(nameKeyOf(long)).toBe(nameKeyOf(short));
+        expect(nameKeyOf(others[0].name)).toBe(nameKeyOf(short));
         expect(await (await askName(short)).json()).toEqual({ asked: false, key: `zzshort${tag}` });
         expect(await prisma.appAsk.count({ where: { nameKey: nameKeyOf(short) } })).toBe(0);
       } finally {
-        await prisma.providerApp.deleteMany({ where: { key: { in: [`zzlong${tag}`, `zzshort${tag}`] } } });
+        await prisma.providerApp.deleteMany({ where: { key: { in: [...others.map((other) => other.key), `zzshort${tag}`] } } });
       }
     });
 

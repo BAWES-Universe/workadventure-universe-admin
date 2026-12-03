@@ -125,8 +125,9 @@ export async function askForAppByName(personId: string, name: string): Promise<A
   const typed = name.normalize('NFKC').replace(/\s+/g, ' ').trim();
   const key = askKey(typed);
   // Apps share a name key when their first 60 characters match, though their whole names differ (both are shown): the one whose whole name is
-  // what was typed is the one meant. Otherwise the shown one first, then the provider's order, as before
-  const candidates = key ? await prisma.providerApp.findMany({ where: { nameKey: key }, select: { key: true, name: true, duplicateOf: true }, orderBy: [{ duplicateOf: { sort: 'asc', nulls: 'first' } }, { providerOrder: 'asc' }], take: 50 }) : [];
+  // what was typed is the one meant (all of them are read: however many share the key, the exact one is found). Otherwise the shown one first,
+  // then the provider's order, as before
+  const candidates = key ? await prisma.providerApp.findMany({ where: { nameKey: key }, select: { key: true, name: true, duplicateOf: true }, orderBy: [{ duplicateOf: { sort: 'asc', nulls: 'first' } }, { providerOrder: 'asc' }] }) : [];
   const whole = fullNameKeyOf(cleanName(typed));
   const row = candidates.find((candidate) => fullNameKeyOf(candidate.name) === whole) ?? candidates[0];
   if (row) {
