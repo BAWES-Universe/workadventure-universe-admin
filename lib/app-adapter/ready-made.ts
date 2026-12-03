@@ -419,6 +419,12 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       const off = offActions(judge, actionsOfCall(params.name, params.arguments));
       if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
     }
+    // An App that needs no sign-in names no account: its link runs only the App's own actions, as a use does (see runReadyMade), alone or
+    // in a batch, before anything is counted or sent
+    if (route.provider !== 'universe' && !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none') {
+      const named = toolsOfCall(params.name, params.arguments);
+      if (!(await allActionsOfApp(toolkit, named.length > 0 ? named : [params.name]))) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_THIS_APP_WORDS) };
+    }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: connection.connectKind });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };

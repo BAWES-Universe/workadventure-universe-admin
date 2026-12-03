@@ -1242,6 +1242,23 @@ run('every App the provider lists, in a real database', () => {
       const empty = await runApp(serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: {}, callId: `call-${randomUUID()}` }));
       expect(await empty.json()).toMatchObject({ ok: false, data: { notThisApp: true } });
       expect(adapter.use).not.toHaveBeenCalled();
+      // The same through the App's link: another App's action, alone or in a batch, is refused before it is counted or sent; its own runs
+      const counted = await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } });
+      const viaLink = (name: string, args: Record<string, unknown> = {}) =>
+        linkApp(serviceRequest('/api/ready-made/link', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, callId: `call-${randomUUID()}`, message: { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } } }));
+      for (const [name, args] of [
+        ['GMAIL_FETCH_EMAILS', {}],
+        ['COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'GMAIL_FETCH_EMAILS', arguments: {} }] }],
+      ] as const) {
+        const refused = await viaLink(name, args);
+        expect(refused.status).toBe(200);
+        expect(await refused.text()).toContain('not one of this App');
+      }
+      expect(adapter.callLink).not.toHaveBeenCalled();
+      expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(counted);
+      expect((await viaLink('HACKERNEWS_GET_ITEM')).status).toBe(200);
+      expect(adapter.callLink).toHaveBeenCalledTimes(1);
+      adapter.callLink.mockClear();
       // Another App whose key starts with this one's (one that needs a sign-in): its actions are its own, not this App's, even by the prefix
       await prisma.providerApp.create({ data: { key: 'hackernews_pro', name: 'Hacker News Pro', nameKey: 'hacker news pro', slugKey: 'hackernewspro', blurb: '', categories: [], groups: ['other'], connect: 'signIn', authSchemes: ['OAUTH2'], actionsCount: 1, providerOrder: 9999 } });
       try {
