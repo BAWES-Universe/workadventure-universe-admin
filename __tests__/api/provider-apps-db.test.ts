@@ -1252,6 +1252,16 @@ run('every App the provider lists, in a real database', () => {
       } finally {
         await prisma.providerApp.deleteMany({ where: { key: 'hackernews_pro' } });
       }
+      // The same App added by hand by a super admin (no row on the provider's list, but people can connect it): its actions are its own too
+      await saveReadyMadeApps({ apps: { hackernews_pro: { name: 'Hacker News Pro', authConfigId: 'ac_hnpro' } } }, boss);
+      try {
+        expect(await (await callApp(grant.id, 'HACKERNEWS_PRO_X')).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+        expect(adapter.use).not.toHaveBeenCalled();
+        expect(await (await callApp(grant.id, 'HACKERNEWS_GET_USER')).json()).toMatchObject({ ok: true });
+        adapter.use.mockClear();
+      } finally {
+        await saveReadyMadeApps({ apps: { hackernews_pro: null } }, boss);
+      }
       // An action on the App's saved list runs even when its name has another prefix
       await prisma.appAction.create({ data: { toolkit: 'hackernews', slug: 'HN_SEARCH_POSTS', title: 'Search posts', heading: 'looksUp', source: 'tag', position: 0 } });
       expect(await (await callApp(grant.id, 'HN_SEARCH_POSTS')).json()).toMatchObject({ ok: true });

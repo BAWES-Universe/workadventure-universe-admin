@@ -20,6 +20,7 @@ import { appCallIsPaused } from '@/lib/capability-pause';
 import { routeForRun, type RunRoute } from '@/lib/app-routes';
 import type { OwnAppVersion } from '@/lib/app-routes/own-versions';
 import { actionJudgeFor, slugKey } from '@/lib/app-actions/grant';
+import { readOverrides } from '@/lib/app-adapter/settings';
 import { ownActionList } from '@/lib/github/actions';
 import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
@@ -500,10 +501,18 @@ async function isActionOfApp(toolkit: string, tool: string): Promise<boolean> {
   // not this one's (ORGX_MCP_… is orgx_mcp's, not orgx's). Such an App's key, with every separator taken out (the stored slug key), starts
   // with this App's the same way, so only those are read (a raw prefix of the key would miss keys that normalize alike, such as orgx__mcp
   // and orgx_mcp_pro)
-  const compact = toolkit.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 60);
-  const others = await prisma.providerApp.findMany({ where: { slugKey: { startsWith: compact }, key: { not: toolkit } }, select: { key: true } });
-  return !others.some((other) => prefixesOf(other.key).some((prefix) => prefix.length >= matched && key.startsWith(prefix)));
+  const compact = compactKey(toolkit);
+  const [rows, overrides] = await Promise.all([
+    prisma.providerApp.findMany({ where: { slugKey: { startsWith: compact }, key: { not: toolkit } }, select: { key: true } }),
+    readOverrides(),
+  ]);
+  // An App a super admin added by hand has no row on the provider's list but can be connected all the same: it counts too
+  const others = [...rows.map((row) => row.key), ...[...overrides.keys()].filter((other) => other !== toolkit && compactKey(other).startsWith(compact))];
+  return !others.some((other) => prefixesOf(other).some((prefix) => prefix.length >= matched && key.startsWith(prefix)));
 }
+
+/** An App's key with every separator taken out, as the provider list's stored slug key. */
+const compactKey = (toolkit: string): string => toolkit.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 60);
 
 /** An App's action prefixes: its key with each run of separators as one underscore, and with them taken out. */
 const prefixesOf = (toolkit: string): string[] => [...new Set([`${slugKey(toolkit)}_`, `${toolkit.toUpperCase().replace(/[^A-Z0-9]/g, '')}_`])];
