@@ -381,6 +381,30 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       }
     });
 
+    it('never loosens a money action through the sync when its list moves it under a heading set looser (Deletes or sends set Right away)', async () => {
+      const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_ORDER', ['readOnlyHint'])]);
+      expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
+      await prisma.botMcpServer.update({ where: { id: serverId }, data: { deleteSendSetting: 'rightAway' } });
+      await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 2, providerOrder: 0 } });
+      try {
+        // Before the sync: judged by the ask-first rule
+        let judge = await actionJudgeFor(saraBrick, connectionId);
+        expect(judge!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'changesThings', setting: 'asksFirst' });
+        expect(judge!.judge(`${U}_GET_ORDER`)).toMatchObject({ heading: 'changesThings', setting: 'asksFirst' });
+        // The list, sorted again, now puts both under Deletes or sends, which this Brick's owner set Right away
+        await prisma.appAction.updateMany({ where: { toolkit: KEY, slug: { in: [`${U}_GET_CHARGE`, `${U}_GET_ORDER`] } }, data: { heading: 'deletesOrSends' } });
+        expect(await ensureAppActionTools(serverId, 0, true)).toBe(true);
+        judge = await actionJudgeFor(saraBrick, connectionId);
+        expect(judge!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst' });
+        expect(judge!.judge(`${U}_GET_ORDER`)).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst' });
+        // ...and stays so through the next sync
+        await ensureAppActionTools(serverId, 0, true);
+        expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'asksFirst' });
+      } finally {
+        await prisma.providerApp.deleteMany({ where: { key: KEY } });
+      }
+    });
+
     it('reads the list again once it is a day old: new actions come, gone ones go, and a person’s own choice stays', async () => {
       let list = GMAIL_LIKE();
       const { adapter, serverId, connectionId } = await granted(() => list);

@@ -534,7 +534,9 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   // An App that needs no sign-in runs with no account named, so the provider would answer any tool from the person's own accounts there (a
   // Gmail tool through it would read their mail): only an action of this App runs, and one its list does not hold yet waits for the list
   const noAccount = route.provider !== 'universe' && !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none';
-  if (noAccount && !(await allActionsOfApp(toolkit, [input.tool, ...actionsOfCall(input.tool, input.arguments)]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
+  // Each action the call runs is checked (a batch is its actions, not its own wrapper); a call that names no action is checked by its own name
+  const actions = actionsOfCall(input.tool, input.arguments);
+  if (noAccount && !(await allActionsOfApp(toolkit, actions.length > 0 ? actions : [input.tool]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };

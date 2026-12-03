@@ -1226,6 +1226,16 @@ run('every App the provider lists, in a real database', () => {
       expect(await batch.json()).toMatchObject({ ok: false, data: { notThisApp: true } });
       expect(adapter.use).not.toHaveBeenCalled();
       expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(events);
+      // A batch of only this App's actions runs; one with no actions in it is the wrapper alone, which is not this App's
+      const own = await runApp(
+        serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'HACKERNEWS_GET_USER', arguments: {} }] }, callId: `call-${randomUUID()}` }),
+      );
+      expect(await own.json()).toMatchObject({ ok: true });
+      expect(adapter.use).toHaveBeenCalledWith(expect.objectContaining({ tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', noAccount: true }));
+      adapter.use.mockClear();
+      const empty = await runApp(serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: {}, callId: `call-${randomUUID()}` }));
+      expect(await empty.json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+      expect(adapter.use).not.toHaveBeenCalled();
       // An action on the App's saved list runs even when its name has another prefix
       await prisma.appAction.create({ data: { toolkit: 'hackernews', slug: 'HN_SEARCH_POSTS', title: 'Search posts', heading: 'looksUp', source: 'tag', position: 0 } });
       expect(await (await callApp(grant.id, 'HN_SEARCH_POSTS')).json()).toMatchObject({ ok: true });

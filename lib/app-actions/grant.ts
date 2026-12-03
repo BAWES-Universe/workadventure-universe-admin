@@ -218,14 +218,22 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           const byPerson = chosen !== null && rows.some((tool) => tool.settingByPerson && tool.setting !== null);
           const own = start && chosen === null ? startingChoice(toolkit, entry.slug, settings[entry.heading]) : chosen;
           const kept = carried(rows, entry.heading, own);
-          // A choice made while the action sat under a heading the ask-first rule now raises (the App became a money or social App) was made
-          // before that rule held for it: one looser than the raised heading's setting is not carried over, so the action follows its heading
-          // (Asks first by default) and the judge's clamp is never undone by this sync. A stricter one (Off) stays. A choice made after this
-          // sync is made under the raised heading, so it is the person's and is kept from then on.
-          const raised = rows.some((tool) => !!tool.heading && withAskFirst(tool.heading as Heading, tool.name, appGroups) !== tool.heading);
-          const setting = raised && kept !== null && stricterSetting(kept, settings[entry.heading]) !== kept ? null : kept;
+          // The ask-first rule (D2) on a row saved before it held for the action (the App became a money or social App): the judge already
+          // reads such a row at least as strictly as the raised heading's setting, and this sync never makes it looser than that. A choice
+          // made before the rule that is looser is not carried over: the action follows its heading where that is at least as strict, else it
+          // holds that floor as its own choice (a heading set looser, such as Deletes or sends set Right away, never loosens it). A stricter
+          // choice (Off) stays. A choice made after this sync is made under the raised heading, so it is the person's and is kept from then on.
+          const floor = rows.reduce<Setting | null>((acc, tool) => {
+            if (!tool.heading) return acc;
+            const raised = withAskFirst(tool.heading as Heading, tool.name, appGroups);
+            return raised !== tool.heading ? stricterSetting(acc, settings[raised]) : acc;
+          }, null);
+          const after = effectiveSetting(kept, entry.heading, settings);
+          const loosened = floor !== null && stricterSetting(after, floor) !== after;
+          const held = loosened && stricterSetting(settings[entry.heading], floor) !== settings[entry.heading];
+          const setting = held ? floor : loosened ? null : kept;
           // A stricter choice carried from before the grant was brought over is the person's too (it is what their older headings said)
-          const settingByPerson = setting !== null && ((byPerson && setting === chosen) || (firstTime && setting !== own));
+          const settingByPerson = setting !== null && ((byPerson && setting === chosen) || (firstTime && setting !== own) || held);
           for (const tool of rows) if (tool !== keeper) drop.push(tool.id);
           const data = {
             name: entry.slug,
