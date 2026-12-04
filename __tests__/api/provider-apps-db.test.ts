@@ -1090,6 +1090,24 @@ run('every App the provider lists, in a real database', () => {
       expect(adapter.dropConnectedAccount.mock.calls).toEqual([[`ca_${tag}`]]);
     });
 
+    it('saves the key for a connection made with no account while the App needed no sign-in, which still reads confirmed', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      // Made while the App needed no sign-in: no account, confirmed then; the App now asks for a key
+      const old = await prisma.appConnection.create({ data: { ownerId: sara, name: 'SerpApi', serverUrl: `https://mcp.example/${tag}/old`, source: 'ready_made', providerToolkit: 'serpapi', providerAccountId: null, providerConfirmedAt: new Date(), connectKind: 'none' } });
+      const made = await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } });
+      expect(made.status).toBe(200);
+      expect((await made.json()).id).toBe(old.id);
+      expect(adapter.connectWithKey).toHaveBeenCalledTimes(1);
+      expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: old.id }, select: { providerAccountId: true, connectKind: true, signInLostAt: true } })).toEqual({ providerAccountId: `ca_${tag}`, connectKind: 'key', signInLostAt: null });
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: old.id } })).providerConfirmedAt).not.toBeNull();
+      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(1);
+      // Now it names an account and is confirmed: asked again, nothing is sent
+      expect((await connect({ key: 'serpapi', fields: { generic_api_key: 'another-key' } })).status).toBe(200);
+      expect(adapter.connectWithKey).toHaveBeenCalledTimes(1);
+      expect(adapter.dropConnectedAccount).not.toHaveBeenCalled();
+    });
+
     it('removes the account just made at the provider when the connection could not be saved, and keeps one the row names', async () => {
       const adapter = fake();
       // The link fails after the account was made: nothing is saved

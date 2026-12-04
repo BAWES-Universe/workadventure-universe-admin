@@ -152,9 +152,10 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
   const app = await resolveOnApp(key);
   if (!app) return { status: 'gone' };
   if (app.connect !== 'key') return { status: 'wrong_kind' };
-  // Working already: nothing is asked of the person or sent to the provider
+  // Working already: nothing is asked of the person or sent to the provider. A connection that names no account (made while the App needed
+  // no sign-in) never is, whatever it says it is confirmed for: the key is asked for and saved.
   const had = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
-  if (had && !had.signInLostAt && (await confirmReadyMade(had))) return { status: 'done', id: had.id, created: false };
+  if (had?.providerAccountId && !had.signInLostAt && (await confirmReadyMade(had))) return { status: 'done', id: had.id, created: false };
   const detail = await providerDetail(key);
   if (!detail || !detail.keyScheme) return { status: 'unavailable' };
   // Only the fields the App asks for, each text, the required ones filled in
@@ -185,7 +186,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
         const existing = await tx.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
         // Working already: nothing is sent to the provider
-        if (existing && !existing.signInLostAt && (await confirmReadyMade(existing, tx))) return { status: 'done' as const, id: existing.id, created: false };
+        if (existing?.providerAccountId && !existing.signInLostAt && (await confirmReadyMade(existing, tx))) return { status: 'done' as const, id: existing.id, created: false };
         let made: { providerAccountId: string; active: boolean };
         try {
           made = await adapter.connectWithKey!({ person: ownerId, toolkit: key, scheme, fields: clean });
