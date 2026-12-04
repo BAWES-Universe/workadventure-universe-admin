@@ -92,6 +92,11 @@ describe('Computers and money (read only)', () => {
     expect(parts.some((part) => part.id === 'available')).toBe(false);
   });
 
+  it('has no Available or Over part when no budget is set', () => {
+    const data = view({ budget: { ...view().budget, budgetMicros: null, availableMicros: 0, shortfallMicros: 0 } });
+    expect(segmentsOf(data).map((part) => part.id)).toEqual(['spent', 'held', 'awaiting', 'disks', 'reserve']);
+  });
+
   it('gives the phone Spent, Set aside (the four together) and Available', async () => {
     answer(200, view());
     render(<ComputersAndMoney />);

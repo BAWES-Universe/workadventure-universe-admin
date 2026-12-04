@@ -34,6 +34,8 @@ export function segmentsOf(view: ComputerMoney): Segment[] {
     { id: 'disks', label: 'Kept disks', micros: b.disksMicros, tone: 'bg-violet-500', note: 'What the disks we keep cost for a month' },
     { id: 'reserve', label: 'Safety reserve', micros: b.reserveMicros, tone: 'bg-zinc-400', note: 'Kept back, never given to new work' },
   ];
+  // Without a budget there is nothing to be available under or over: the parts stand alone and the card says it is not set
+  if (b.budgetMicros === null) return parts;
   parts.push(
     b.shortfallMicros > 0
       ? { id: 'over', label: 'Over the budget', micros: b.shortfallMicros, tone: 'bg-red-500', note: 'Counted beyond the monthly budget' }
@@ -124,7 +126,7 @@ export function ComputersAndMoney() {
   const blocked = work.state !== 'open';
   const waitingTotal = jobs.waitingForSlot + jobs.waitingForBudget + jobs.waitingForAllowance;
   const setAside = segments.filter((part) => ['held', 'awaiting', 'disks', 'reserve'].includes(part.id));
-  const available = segments[segments.length - 1];
+  const available = budget.budgetMicros === null ? null : segments[segments.length - 1];
 
   return (
     <section className="grid min-w-0 gap-3" aria-labelledby="computers-money" data-testid="computers-money">
@@ -200,8 +202,8 @@ export function ComputersAndMoney() {
             </ul>
           </details>
           <div className="flex justify-between text-xs">
-            <span className="font-medium">{budget.shortfallMicros > 0 ? 'Over the budget' : 'Available'}</span>
-            <span className="font-semibold tabular-nums">{money(available.micros)}</span>
+            <span className="font-medium">{available === null ? 'Budget' : budget.shortfallMicros > 0 ? 'Over the budget' : 'Available'}</span>
+            <span className="font-semibold tabular-nums">{available === null ? 'Not set' : money(available.micros)}</span>
           </div>
         </div>
         <p className="text-xs leading-snug text-muted-foreground">

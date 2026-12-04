@@ -130,8 +130,9 @@ export function budgetPartsOf(envelope: Envelope, budgetMicros: number | null, u
     awaitingMicros: awaiting,
     disksMicros: envelope.keptStorageMicros,
     reserveMicros: envelope.reserveMicros,
-    availableMicros: Math.max(0, budget - total),
-    shortfallMicros: Math.max(0, total - budget),
+    // No budget set: nothing is "available" and nothing is "over"; the screen says the budget is not set
+    availableMicros: budgetMicros === null ? 0 : Math.max(0, budget - total),
+    shortfallMicros: budgetMicros === null ? 0 : Math.max(0, total - budget),
     setAsideMicros: envelope.reservedMicros + awaiting + envelope.keptStorageMicros + envelope.reserveMicros,
     totalMicros: total,
   };

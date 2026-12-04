@@ -89,6 +89,12 @@ describe('the budget in its parts', () => {
     expect(parts.shortfallMicros).toBe(400_000);
   });
 
+  it('says nothing is available or over when no budget is set', () => {
+    const parts = budgetPartsOf(envelope(), null, 60_000);
+    expect(parts.availableMicros).toBe(0);
+    expect(parts.shortfallMicros).toBe(0);
+  });
+
   it('fills the whole budget when available is 0: parts plus shortfall equal the counted amount', () => {
     const parts = budgetPartsOf(envelope({ totalMicros: 2_400_000 }), 2_400_000, 60_000);
     expect(parts.availableMicros).toBe(0);
