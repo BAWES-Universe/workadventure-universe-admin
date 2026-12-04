@@ -4,6 +4,7 @@ import { getAdapter, type ProviderAction } from '@/lib/app-adapter';
 import type { Heading } from '@/lib/mcp-tool-policy';
 import { acceptSorterPick, actionTitle, sortAction, withoutProvider } from '@/lib/app-actions/sort';
 import { readOverrides } from '@/lib/app-adapter/settings';
+import { resolveApp } from '@/lib/provider-apps/resolve';
 import { ownActionList, type OwnAction } from '@/lib/github/actions';
 
 /**
@@ -71,6 +72,9 @@ async function readAndSave(toolkit: string): Promise<boolean> {
   const own = ownActionList(toolkit);
   const adapter = getAdapter();
   if (!own && !adapter?.actions) return false;
+  // The App's groups are needed to save its list (see save): an App the cached list of Apps does not hold, while that list was never read
+  // (a new Universe, the first moments after a release), has the list of Apps read first, waited for a short while, as the resolver does
+  if (!own && !(await prisma.providerApp.findUnique({ where: { key: toolkit }, select: { key: true } }))) await resolveApp(toolkit);
   const now = new Date();
   // Two readers making the App's row at the same moment: the one that loses finds it made
   await prisma.appActionCatalog.createMany({ data: [{ toolkit }], skipDuplicates: true });

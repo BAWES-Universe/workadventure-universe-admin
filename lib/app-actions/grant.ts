@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import type { Heading, Setting } from '@/lib/mcp-tool-policy';
 import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
-import { asksFirstApp, effectiveSetting, nameRule, stricterHeading, withAskFirst } from '@/lib/app-actions/sort';
+import { asksFirstApp, effectiveSetting, movesMoneyOrPosts, nameRule, stricterHeading, withAskFirst } from '@/lib/app-actions/sort';
 import { GITHUB_ACTIONS_KEY, ownActionList, startsOn } from '@/lib/github/actions';
 
 /**
@@ -71,6 +71,34 @@ export function startingChoice(toolkit: string, slug: string, headingSetting: Se
   return start && start !== headingSetting && stricterSetting(start, headingSetting) === start ? start : null;
 }
 
+/** A money or posting action of a money or social App (decision D2): it asks first at least, whatever its heading. */
+export const isAskFirstAction = (slug: string, groups: readonly string[] | undefined): boolean => asksFirstApp(groups) && movesMoneyOrPosts(slug);
+
+/**
+ * The choice Universe holds for an action the person made none for (`settingByPerson: false`), worked out again on every sync and every
+ * judge from the heading settings, so it never depends on when a sync ran: an action of Universe's own list holds its starting choice
+ * (startingChoice), and a money or posting action of a money or social App (D2) holds Changes things' setting where that is stricter than
+ * its own heading's (a list that moves it under Deletes or sends, set Right away, still asks first). An Off it inherited from its heading
+ * before the ask-first rule raised it (`inherited`, a row not synced since) stays Off: the sync saves that Off as the person's own, the
+ * way a stricter choice from before a grant was brought over is theirs. Null where it simply follows its heading. A choice of the
+ * person's own is never this.
+ */
+export function heldChoice(
+  toolkit: string,
+  slug: string,
+  heading: Heading,
+  settings: Record<Heading, Setting>,
+  groups: readonly string[] | undefined,
+  inherited: Setting | null = null,
+): Setting | null {
+  let choice = startingChoice(toolkit, slug, settings[heading]);
+  if (isAskFirstAction(slug, groups)) {
+    choice = stricterSetting(choice, settings.changesThings);
+    if (inherited === 'off') choice = 'off';
+  }
+  return choice !== null && choice !== settings[heading] && stricterSetting(choice, settings[heading]) === choice ? choice : null;
+}
+
 /**
  * Whether an action with a starting choice (Universe's own list) holds anything but what it should: the person made no choice for it
  * (its row is empty or holds the starting choice) and its heading moved since. Read outside a write, on every read of a grant brought over,
@@ -88,13 +116,30 @@ async function startingChoicesOff(serverId: string, toolkit: string): Promise<bo
 /**
  * Whether a row of this grant sits under a heading looser than the ask-first rule (D2) gives it under the App's groups now: the App became
  * a money or social App after the rows were saved, and its list was not saved again since (a failed read retries later). The bot server
- * decides Asks first from these rows, so such a grant is synced at once, not when the list is next saved.
+ * decides Asks first from these rows, so such a grant is synced at once, not when the list is next saved. Also whether a row holds a choice of
+ * Universe's that it no longer holds (the App left those groups).
  */
 async function askFirstRowsOff(serverId: string, toolkit: string): Promise<boolean> {
   const groups = (await prisma.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } }))?.groups;
+  // A choice Universe held for an action it holds none for now (the App left the money and social groups): dropped at once, so the action
+  // follows its heading again (the bot server reads these rows)
+  const held = await prisma.botMcpTool.findMany({ where: { serverId, settingByPerson: false, setting: { not: null } }, select: { name: true } });
+  if (held.some((tool) => !startsOn(toolkit, tool.name) && !isAskFirstAction(tool.name, groups))) return true;
   if (!asksFirstApp(groups)) return false;
-  const tools = await prisma.botMcpTool.findMany({ where: { serverId, heading: { in: ['looksUp', 'makesNew'] } }, select: { name: true, heading: true } });
-  return tools.some((tool) => !!tool.heading && withAskFirst(tool.heading as Heading, tool.name, groups) !== tool.heading);
+  const server = await prisma.botMcpServer.findUnique({
+    where: { id: serverId },
+    select: { ...SETTINGS_SELECT, tools: { where: { OR: [{ heading: { in: ['looksUp', 'makesNew'] } }, { settingByPerson: false }] }, select: { name: true, heading: true, setting: true, settingByPerson: true } } },
+  });
+  if (!server) return false;
+  const settings = settingsOfGrant(server);
+  // Raised by the rule since the rows were saved, or holding other than what Universe holds for it now (a heading setting moved)
+  return server.tools.some((tool) => {
+    if (!tool.heading) return false;
+    const heading = tool.heading as Heading;
+    if (withAskFirst(heading, tool.name, groups) !== heading) return true;
+    if (tool.settingByPerson || !isAskFirstAction(tool.name, groups)) return false;
+    return (tool.setting ?? null) !== heldChoice(toolkit, tool.name, heading, settings, groups);
+  });
 }
 
 const settingsOfGrant = (server: { lookUpSetting: string; makeSetting: string; changeSetting: string; deleteSendSetting: string }): Record<Heading, Setting> => ({
@@ -182,7 +227,7 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
         }
         // The first 500, and past them any action a person chose for (its choice stays a row)
         const held = keys.slice(0, MAX_ACTION_ROWS);
-        const chosenPast = keys.slice(MAX_ACTION_ROWS).filter((key) => groups.get(key)?.some((tool) => tool.setting !== null));
+        const chosenPast = keys.slice(MAX_ACTION_ROWS).filter((key) => groups.get(key)?.some((tool) => tool.setting !== null && tool.settingByPerson));
         const wantedKeys = [...held, ...chosenPast];
         const details = await tx.appAction.findMany({ where: { toolkit, slug: { in: wantedKeys.map((key) => firstSlug.get(key)!) } }, select: { slug: true, title: true, description: true } });
         const detailOf = new Map(details.map((row) => [row.slug, row]));
@@ -221,21 +266,30 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           const rows = groups.get(entry.key) ?? [];
           // The row that stays: the one already named as the App names it now, else the one with the strictest choice
           const keeper = rows.find((tool) => tool.name === entry.slug) ?? rows.reduce<ToolRow | undefined>((best, tool) => (!best || stricterSetting(best.setting as Setting | null, tool.setting as Setting | null) !== best.setting ? tool : best), undefined);
-          // The person's strictest choice for it. An action Universe starts on its own choice (own lists: Run a workflow asks first) holds
-          // that choice while the person made none (or left it as it started), only where it is stricter than its heading. Then never looser
-          // than what it was judged by before it was brought over
-          // (An action Universe starts on its own choice counts only what a person chose: Universe's start is worked out again here.)
+          // The person's strictest choice for it. An action Universe holds a choice for (its starting choice on Universe's own lists, Run a
+          // workflow asks first; the ask-first hold of a money or posting action of a money or social App, D2) counts only what a person
+          // chose: Universe's choice is worked out again here (heldChoice), so it follows the heading settings and never depends on when a
+          // sync ran. Then never looser than what it was judged by before it was brought over.
           const start = startsOn(toolkit, entry.slug);
-          const persons = start ? rows.filter((tool) => tool.settingByPerson) : rows;
+          const askFirst = isAskFirstAction(entry.slug, appGroups);
+          // Only a person's choice counts, for every action (every choice a person made is marked theirs: setToolSetting, and the 26 Nov
+          // migration for those before): a choice Universe held for it (the ask-first hold, once the App leaves the money and social groups)
+          // is dropped, and it follows its heading again
+          const persons = rows.filter((tool) => tool.settingByPerson);
           const chosen = persons.reduce<Setting | null>((acc, tool) => stricterSetting(acc, tool.setting as Setting | null), null);
           const byPerson = chosen !== null && rows.some((tool) => tool.settingByPerson && tool.setting !== null);
-          const own = start && chosen === null ? startingChoice(toolkit, entry.slug, settings[entry.heading]) : chosen;
+          // An Off it had from its heading before the ask-first rule raised it stays Off (fail closed), saved as the person's own Off: what
+          // their older heading said, as a stricter choice carried from before a grant was brought over is theirs
+          const inherited = rows.reduce<Setting | null>((acc, tool) => (tool.heading && tool.setting === null && withAskFirst(tool.heading as Heading, tool.name, appGroups) !== tool.heading ? stricterSetting(acc, settings[tool.heading as Heading]) : acc), null);
+          const inheritedOff = chosen === null && askFirst && inherited === 'off';
+          // An inherited Off is saved as it is, even where the raised heading is Off too: it must stay Off when that heading is loosened later
+          const own = inheritedOff ? 'off' : chosen === null && (start || askFirst) ? heldChoice(toolkit, entry.slug, entry.heading, settings, appGroups, inherited) : chosen;
           const kept = carried(rows, entry.heading, own);
           // The ask-first rule (D2) on a row saved before it held for the action (the App became a money or social App): the judge already
           // reads such a row at least as strictly as the raised heading's setting, and this sync never makes it looser than that. A choice
-          // made before the rule that is looser is not carried over: the action follows its heading where that is at least as strict, else it
-          // holds that floor as its own choice (a heading set looser, such as Deletes or sends set Right away, never loosens it). A stricter
-          // choice (Off) stays. A choice made after this sync is made under the raised heading, so it is the person's and is kept from then on.
+          // made before the rule that is looser is not carried over: the action follows its heading where that is at least as strict, else
+          // Universe holds that floor for it (not the person's: worked out again on every sync). A stricter choice (Off) stays. A choice made
+          // after this sync is made under the raised heading, so it is the person's and is kept from then on.
           const floor = rows.reduce<Setting | null>((acc, tool) => {
             if (!tool.heading) return acc;
             const raised = withAskFirst(tool.heading as Heading, tool.name, appGroups);
@@ -246,7 +300,7 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           const held = loosened && stricterSetting(settings[entry.heading], floor) !== settings[entry.heading];
           const setting = held ? floor : loosened ? null : kept;
           // A stricter choice carried from before the grant was brought over is the person's too (it is what their older headings said)
-          const settingByPerson = setting !== null && ((byPerson && setting === chosen) || (firstTime && setting !== own) || held);
+          const settingByPerson = setting !== null && !held && ((byPerson && setting === chosen) || (firstTime && setting !== own) || (inheritedOff && setting === 'off'));
           for (const tool of rows) if (tool !== keeper) drop.push(tool.id);
           const data = {
             name: entry.slug,
@@ -287,35 +341,35 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           });
           if (written.count !== 1) throw new StaleRows();
         }
-        // An action the App's list no longer holds goes, unless a person chose for it: that choice stays (the action may come back), one row for it
+        // An action the App's list no longer holds goes, unless a person chose for it: that choice stays (the action may come back), one row for it.
+        // A choice Universe holds (a starting choice, or the ask-first hold of D2) is not one: the judge works it out again for an action
+        // with no row (heldChoice)
         for (const [key, rows] of groups) {
           if (wantedSet.has(key)) continue;
-          const chosen = rows.filter((tool) => tool.setting !== null);
+          const chosen = rows.filter((tool) => tool.setting !== null && tool.settingByPerson);
           if (chosen.length === 0) {
             drop.push(...rows.map((tool) => tool.id));
             continue;
           }
           const setting = chosen.reduce<Setting | null>((acc, tool) => stricterSetting(acc, tool.setting as Setting | null), null);
-          const keeper = chosen.find((tool) => tool.setting === setting)!;
-          const others = rows.filter((tool) => tool !== keeper);
-          drop.push(...others.map((tool) => tool.id));
           // The ask-first rule (D2) on the row kept: its heading is raised like a listed action's. A choice made before the rule that is
-          // looser than the raised heading of any spelling kept for it (the row that stays or one that goes) is not kept: the row holds that
-          // floor as its own choice instead, as a listed action does when its heading is set looser, so the action never comes back looser
-          // (listed again under Deletes or sends set Right away). Off stays
-          const raised = keeper.heading ? withAskFirst(keeper.heading as Heading, keeper.name, appGroups) : null;
+          // looser than the raised heading of any spelling kept for it (the row that stays or one that goes) is not kept, as a listed
+          // action's is not: its rows go, and the judge holds the action at the ask-first floor (heldChoice), so it never comes back looser
+          // (listed again under Deletes or sends set Right away). A choice at least as strict (Off) stays
           const floor = rows.reduce<Setting | null>((acc, tool) => {
             if (!tool.heading) return acc;
             const up = withAskFirst(tool.heading as Heading, tool.name, appGroups);
             return up !== tool.heading ? stricterSetting(acc, settings[up]) : acc;
           }, null);
-          const held = stricterSetting(setting, floor);
-          const moves = !!raised && raised !== keeper.heading;
-          if (moves || held !== setting) {
-            const moved = await tx.botMcpTool.updateMany({
-              where: { id: keeper.id, heading: keeper.heading },
-              data: { ...(moves ? { heading: raised } : {}), ...(held !== setting ? { setting: held, settingByPerson: true } : {}) },
-            });
+          if (stricterSetting(setting, floor) !== setting) {
+            drop.push(...rows.map((tool) => tool.id));
+            continue;
+          }
+          const keeper = chosen.find((tool) => tool.setting === setting)!;
+          drop.push(...rows.filter((tool) => tool !== keeper).map((tool) => tool.id));
+          const raised = keeper.heading ? withAskFirst(keeper.heading as Heading, keeper.name, appGroups) : null;
+          if (raised && raised !== keeper.heading) {
+            const moved = await tx.botMcpTool.updateMany({ where: { id: keeper.id, heading: keeper.heading }, data: { heading: raised } });
             if (moved.count !== 1) throw new StaleRows();
             rowsUpToDate = false;
           }
@@ -407,9 +461,13 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
     const heading = withAskFirst(stored, tool.name, groups);
     // A row with no choice of its own: an action Universe starts on its own choice (Run a workflow asks first) is judged by it here too,
     // so a heading moved since the rows were last brought up to date never makes it looser for a moment
-    // Universe's starting choice is worked out from the heading read with it (never the one saved before the heading last moved); a
-    // person's choice is theirs as saved
-    const own = startsOn(toolkit, tool.name) && !tool.settingByPerson ? startingChoice(toolkit, tool.name, settings[heading]) : (tool.setting as Setting | null);
+    // Universe's choice (a starting choice, or the ask-first hold of D2, heldChoice) is worked out from the heading read with it (never the one
+    // saved before the heading last moved); a person's choice is theirs as saved. An Off the action had from its stored heading before the
+    // rule raised it, with no choice of its own, stays Off, as the sync keeps it (as the person's own Off)
+    const universe = !tool.settingByPerson && (!!startsOn(toolkit, tool.name) || isAskFirstAction(tool.name, groups));
+    const inherited = heading !== stored && tool.setting === null ? settings[stored] : null;
+    // A choice Universe held that it holds no longer (the App left the money and social groups, the rows not synced yet) is not one
+    const own = universe ? heldChoice(toolkit, tool.name, heading, settings, groups, inherited) : tool.settingByPerson ? (tool.setting as Setting | null) : null;
     // A heading the rule made stricter than the stored one: never looser than that heading's setting, whatever was chosen under the old one
     const setting = heading === stored ? effectiveSetting(own, heading, settings) : stricterSetting(effectiveSetting(own, heading, settings), settings[heading])!;
     const verdict = { title: tool.title ?? tool.name, heading, setting };
@@ -439,19 +497,20 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
       const row = rows.get(key);
       if (row) return { slug, ...row };
       const known = listed.get(key);
-      if (known) return { slug, title: known.title, heading: known.heading, setting: startingChoice(toolkit, slug, settings[known.heading]) ?? settings[known.heading] };
+      if (known) return { slug, title: known.title, heading: known.heading, setting: heldChoice(toolkit, slug, known.heading, settings, groups) ?? settings[known.heading] };
       // Universe's own list knows it even when the saved list does not have it yet (a release's new action, before its list is saved)
       const ownAction = ownActionList(toolkit)?.find((action) => slugKey(action.slug) === key);
       if (ownAction) {
         const heading = withAskFirst(ownAction.heading, ownAction.slug, groups);
-        return { slug, title: ownAction.title, heading, setting: startingChoice(toolkit, ownAction.slug, settings[heading]) ?? settings[heading] };
+        return { slug, title: ownAction.title, heading, setting: heldChoice(toolkit, ownAction.slug, heading, settings, groups) ?? settings[heading] };
       }
       if (!noted) {
         noted = true;
         void noteUnknownAction(toolkit);
       }
-      const heading = nameRule(slug) ?? 'deletesOrSends';
-      return { slug, title: slug, heading, setting: settings[heading] };
+      // Sorted by its name, and held by the ask-first rule (D2) like any action of the App, so an action with no row is never looser
+      const heading = withAskFirst(nameRule(slug) ?? 'deletesOrSends', slug, groups);
+      return { slug, title: slug, heading, setting: heldChoice(toolkit, slug, heading, settings, groups) ?? settings[heading] };
     },
   };
 }
