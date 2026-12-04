@@ -57,7 +57,13 @@ export async function POST(request: NextRequest) {
     if (earlier) return respond({ id: earlier.id, name: earlier.name }, 200);
     if (body && typeof body === 'object' && (body as { check?: unknown }).check === true) {
       const failed = await checkLink({ serverUrl: input.serverUrl, authType: input.authType, authConfig: input.authConfig, headers: input.headers });
-      if (failed) return respond({ error: failed.code, message: failed.message }, 422);
+      if (failed) {
+        // Another request with the same key may have made the App while this one was trying the address: that one is the answer (a key
+        // used for a different App is still refused, 409)
+        const made = requestKey ? await madeByRequestKey(user.id, input, requestKey) : null;
+        if (made) return respond({ id: made.id, name: made.name }, 200);
+        return respond({ error: failed.code, message: failed.message }, 422);
+      }
     }
     const made = await connectByLink(user.id, input, requestKey);
     return respond({ id: made.id, name: made.name }, made.created ? 201 : 200);

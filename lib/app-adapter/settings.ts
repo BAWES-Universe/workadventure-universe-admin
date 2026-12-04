@@ -81,6 +81,15 @@ export async function readOverrides(): Promise<Map<string, AppOverride>> {
   return apps;
 }
 
+/**
+ * The sign-in setup a super admin saved for this App as it stands now, read inside the caller's transaction with the setting's row held
+ * (FOR SHARE): never what this process kept, and a save of the setting waits for the transaction. Null when none is saved.
+ */
+export async function setupNowIn(tx: Prisma.TransactionClient, key: string): Promise<string | null> {
+  const rows = await tx.$queryRaw<{ value: unknown }[]>`SELECT "value" FROM "app_settings" WHERE "key" = ${SETTING_KEY} FOR SHARE`;
+  return readOverridesOf(rows[0]?.value).get(key)?.authConfigId ?? null;
+}
+
 /** Everything a super admin changed, read from the database now (not what this process kept a few seconds ago). */
 export async function readOverridesNow(): Promise<Map<string, AppOverride>> {
   return readOverridesOf((await prisma.appSetting.findUnique({ where: { key: SETTING_KEY } }))?.value);

@@ -58,6 +58,8 @@ export async function POST(request: NextRequest) {
     }
     const made = await connectReadyMade(user.id, body.key, safeReturnUrl(request, body.returnUrl));
     if (!made) return respond({ error: NOT_FOUND }, 404);
+    // It came to need a one-time setup after the check above: answered as one that needs it then
+    if ('needsSetup' in made) return respond({ error: 'needs_setup', message: 'This App needs a one-time setup first. You can ask for it.' }, 409);
     return respond({ id: made.id, ...(made.redirectUrl ? { redirectUrl: made.redirectUrl } : {}) }, made.created ? 201 : 200);
   });
 }
