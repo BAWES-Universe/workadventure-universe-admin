@@ -236,10 +236,18 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           // made before the rule that is looser is not carried over: the action follows its heading where that is at least as strict, else it
           // holds that floor as its own choice (a heading set looser, such as Deletes or sends set Right away, never loosens it). A stricter
           // choice (Off) stays. A choice made after this sync is made under the raised heading, so it is the person's and is kept from then on.
+          // A money or posting action of a money or social App (D2) with no choice of its own is never loosened by a move of its heading
+          // either: not by the raise (an Off it had from its old heading stays Off), and not by a later move of the App's list (a heading
+          // it was raised to and synced under once keeps holding it, so two syncs end where one would). A choice of its own made under
+          // the heading it has now is the person's and is not held.
+          const askFirstAction = withAskFirst('looksUp', entry.slug, appGroups) !== 'looksUp';
           const floor = rows.reduce<Setting | null>((acc, tool) => {
             if (!tool.heading) return acc;
-            const raised = withAskFirst(tool.heading as Heading, tool.name, appGroups);
-            return raised !== tool.heading ? stricterSetting(acc, settings[raised]) : acc;
+            const stored = tool.heading as Heading;
+            const raised = withAskFirst(stored, tool.name, appGroups);
+            let next = raised !== stored ? stricterSetting(acc, settings[raised]) : acc;
+            if (askFirstAction && tool.setting === null && (raised !== stored || stored !== entry.heading)) next = stricterSetting(next, settings[stored]);
+            return next;
           }, null);
           const after = effectiveSetting(kept, entry.heading, settings);
           const loosened = floor !== null && stricterSetting(after, floor) !== after;
@@ -411,7 +419,8 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
     // person's choice is theirs as saved
     const own = startsOn(toolkit, tool.name) && !tool.settingByPerson ? startingChoice(toolkit, tool.name, settings[heading]) : (tool.setting as Setting | null);
     // A heading the rule made stricter than the stored one: never looser than that heading's setting, whatever was chosen under the old one
-    const setting = heading === stored ? effectiveSetting(own, heading, settings) : stricterSetting(effectiveSetting(own, heading, settings), settings[heading])!;
+    // and an action with no choice of its own keeps what its stored heading gave it where that is stricter (an Off stays Off)
+    const setting = heading === stored ? effectiveSetting(own, heading, settings) : stricterSetting(stricterSetting(effectiveSetting(own, heading, settings), settings[heading]), effectiveSetting(own, stored, settings))!;
     const verdict = { title: tool.title ?? tool.name, heading, setting };
     const key = slugKey(tool.name);
     const before = rows.get(key);

@@ -114,7 +114,9 @@ export async function connectedApp(botId: string, name: string): Promise<{ name:
     // Priced by how the App signs in (a key App or a super admin's own setup is the own-sign-in rate), read from the cached list by its key
     // and by how THIS connection was made, not the App's kind now: an App that moves from key to sign-in at the provider keeps the own-key rate and
     // stays out of the spending stop for those who connected with their key (decision D4); a super admin's own sign-in setup stays under it
-    const listed = await resolveApp(connection.providerToolkit);
+    // (The list is read only for a connection from before it recorded how it was made: one that did is priced by that alone, so a list not
+    // read yet never holds up the plan.)
+    const listed = connection.connectKind ? null : await resolveApp(connection.providerToolkit);
     return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, pricedOwn(listed, connection.connectKind)).tier], capExempt: capExemptConnection(connection.connectKind) };
   }
   return null;

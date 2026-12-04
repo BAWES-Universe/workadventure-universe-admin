@@ -204,6 +204,21 @@ run('choosing the way by expected cost, in a real database', () => {
     expect((await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).ok).toBe(true);
   });
 
+  it('prices a connection that recorded how it was made without reading the list of Apps (a list not read yet never holds up the plan), and reads it for one that did not', async () => {
+    const person = await sara();
+    await connect(person.id, person.brickId, { connectKind: 'key' });
+    const spy = jest.spyOn(prisma.providerApp, 'findUnique');
+    try {
+      expect((await connectedApp(person.brickId, 'Notion'))?.capExempt).toBe(true);
+      expect(spy.mock.calls.some(([args]) => (args as { where?: { key?: string } }).where?.key === 'notion')).toBe(false);
+      await prisma.appConnection.updateMany({ where: { ownerId: person.id }, data: { connectKind: null } });
+      await connectedApp(person.brickId, 'Notion');
+      expect(spy.mock.calls.some(([args]) => (args as { where?: { key?: string } }).where?.key === 'notion')).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('weighs the spending stop at the moment the job is started, not at the moment of the real clock: a Limit used up in the month of that moment sends the job to the computer', async () => {
     const person = await sara();
     await connect(person.id, person.brickId);

@@ -103,7 +103,9 @@ const fake = (list: unknown[] = everything) => {
     appLink: jest.fn(async () => ({ url: `https://mcp.example/${tag}/mcp` })),
     callLink: jest.fn(async () => ({ status: 200, contentType: 'application/json', sessionId: null, body: '{}' })),
     use: jest.fn(async () => ({ ok: true, data: { fine: true }, error: null, providerCallId: 'log_1' })),
-    actions: jest.fn(async (): Promise<{ slug: string; description: string | null; tags: string[]; version: string | null }[]> => []),
+    // Hacker News (an App that needs no sign-in) lists two actions; any other App none
+    actions: jest.fn(async (toolkit: string): Promise<{ slug: string; description: string | null; tags: string[]; version: string | null }[]> =>
+      toolkit === 'hackernews' ? ['HACKERNEWS_GET_ITEM', 'HACKERNEWS_GET_USER'].map((slug) => ({ slug, description: null, tags: ['readOnlyHint'], version: null })) : []),
   } satisfies ReadyMadeAdapter;
   return adapter;
 };
@@ -149,8 +151,8 @@ run('every App the provider lists, in a real database', () => {
     await prisma.appSetupAudit.deleteMany({ where: { userId: boss } });
     await prisma.appAsk.deleteMany({ where: { name: { startsWith: `zz${tag}` } } });
     await prisma.appSetting.deleteMany({ where: { key: { in: ['ready-made-apps', 'composio-billing', 'composio-invoices'] } } });
-    await prisma.appAction.deleteMany({ where: { toolkit: { in: ['stripe', 'twitter', 'serpapi'] } } });
-    await prisma.appActionCatalog.deleteMany({ where: { toolkit: { in: ['stripe', 'twitter', 'serpapi'] } } });
+    await prisma.appAction.deleteMany({ where: { toolkit: { in: ['stripe', 'twitter', 'serpapi', 'hackernews'] } } });
+    await prisma.appActionCatalog.deleteMany({ where: { toolkit: { in: ['stripe', 'twitter', 'serpapi', 'hackernews'] } } });
   });
   afterAll(async () => {
     if (envBefore.service === undefined) delete process.env.BOT_SERVICE_TOKEN; else process.env.BOT_SERVICE_TOKEN = envBefore.service;
@@ -1355,28 +1357,35 @@ run('every App the provider lists, in a real database', () => {
       await prisma.appAction.deleteMany({ where: { toolkit: 'hackernews', slug: 'HN_SEARCH_POSTS' } });
     });
 
-    it('refuses another App’s action through a no-sign-in App when their keys normalize to a longer prefix (orgx__mcp and orgx_mcp_pro)', async () => {
+    it('runs only the actions on a no-sign-in App’s list: another App’s action that starts with its key is refused, whether or not that App is on the list of Apps yet (orgx__mcp and orgx_mcp_pro)', async () => {
       const own = `zz${tag}__mcp`;
       const other = `zz${tag}_mcp_pro`;
       const compact = (key: string) => key.replace(/[^a-z0-9]+/g, '');
-      await prisma.providerApp.createMany({
-        data: [
-          { key: own, name: `Zz ${tag} Mcp`, nameKey: `zz ${tag} mcp`, slugKey: compact(own), blurb: '', categories: [], groups: ['other'], connect: 'none', authSchemes: [], actionsCount: 1, providerOrder: 9998 },
-          { key: other, name: `Zz ${tag} Mcp Pro`, nameKey: `zz ${tag} mcp pro`, slugKey: compact(other), blurb: '', categories: [], groups: ['other'], connect: 'signIn', authSchemes: ['OAUTH2'], actionsCount: 1, providerOrder: 9999 },
-        ],
-      });
+      const prefix = own.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+      await prisma.providerApp.create({ data: { key: own, name: `Zz ${tag} Mcp`, nameKey: `zz ${tag} mcp`, slugKey: compact(own), blurb: '', categories: [], groups: ['other'], connect: 'none', authSchemes: [], actionsCount: 1, providerOrder: 9998 } });
       try {
         const adapter = fake();
+        adapter.actions.mockImplementation(async (toolkit: string) => (toolkit === own ? [{ slug: `${prefix}_GET_FEED`, description: null, tags: ['readOnlyHint'], version: null }] : []));
         setAdapterForTests(adapter);
         asSara();
         const made = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: own } }))).json();
         const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
-        const prefix = own.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+        // The other App is not on the list of Apps yet (a read of it failed, say): its action is still not run through this one
+        expect(await (await callApp(grant.id, `${prefix}_PRO_GET_FEED`)).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+        // Nor one of this App's spelling that its list does not hold
+        expect(await (await callApp(grant.id, `${prefix}_GET_SOMETHING_ELSE`)).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+        expect(adapter.use).not.toHaveBeenCalled();
+        // Once it is on the list, the same
+        await prisma.providerApp.create({ data: { key: other, name: `Zz ${tag} Mcp Pro`, nameKey: `zz ${tag} mcp pro`, slugKey: compact(other), blurb: '', categories: [], groups: ['other'], connect: 'signIn', authSchemes: ['OAUTH2'], actionsCount: 1, providerOrder: 9999 } });
         expect(await (await callApp(grant.id, `${prefix}_PRO_GET_FEED`)).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
         expect(adapter.use).not.toHaveBeenCalled();
+        // Its own listed action runs, in any case
         expect(await (await callApp(grant.id, `${prefix}_GET_FEED`)).json()).toMatchObject({ ok: true });
+        expect(await (await callApp(grant.id, `${prefix}_get_feed`.toLowerCase())).json()).toMatchObject({ ok: true });
       } finally {
         await prisma.appConnection.deleteMany({ where: { ownerId: sara, providerToolkit: own } });
+        await prisma.appAction.deleteMany({ where: { toolkit: own } });
+        await prisma.appActionCatalog.deleteMany({ where: { toolkit: own } });
         await prisma.providerApp.deleteMany({ where: { key: { in: [own, other] } } });
       }
     });
@@ -1409,31 +1418,53 @@ run('every App the provider lists, in a real database', () => {
       expect(adapter.startConnect).not.toHaveBeenCalled();
     });
 
-    it('runs a no-sign-in App’s action named without its key’s separators, unless another App’s key spells the same prefix', async () => {
+    it('clears only the confirmation a refusing run saw: one made since then is kept', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      asSara();
+      const made = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }))).json();
+      const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
+      const asListed = await prisma.providerApp.findUniqueOrThrow({ where: { key: 'hackernews' }, select: { connect: true, authSchemes: true } });
+      await prisma.providerApp.update({ where: { key: 'hackernews' }, data: { connect: 'signIn', authSchemes: ['OAUTH2'] } });
+      // The run reads the connection as it was; by the time it refuses, the connection was confirmed again (a newer confirmation)
+      const seen = new Date(Date.now() - 60_000);
+      const newer = new Date();
+      await prisma.appConnection.update({ where: { id: made.id }, data: { providerConfirmedAt: newer } });
+      const real = prisma.appConnection.findFirst.bind(prisma.appConnection);
+      const spy = jest.spyOn(prisma.appConnection, 'findFirst').mockImplementation(((args: Parameters<typeof real>[0]) =>
+        real(args).then((row) => (row && row.id === made.id && (args?.where as { source?: string } | undefined)?.source === 'ready_made' ? { ...row, providerConfirmedAt: seen } : row))) as unknown as typeof prisma.appConnection.findFirst);
+      try {
+        expect(await (await callApp(grant.id, 'HACKERNEWS_GET_ITEM')).json()).toMatchObject({ ok: false, data: { signInNeeded: true } });
+      } finally {
+        spy.mockRestore();
+        await prisma.providerApp.update({ where: { key: 'hackernews' }, data: asListed });
+      }
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: made.id } })).providerConfirmedAt).toEqual(newer);
+      expect(adapter.use).not.toHaveBeenCalled();
+    });
+
+    it('runs a no-sign-in App’s action only as its list spells it: the other spelling of its prefix is not run, as another App’s may be', async () => {
       const own = `zz${tag}_news`;
-      const twin = `zz${tag}news`;
       const compact = (key: string) => key.replace(/[^a-z0-9]+/g, '');
-      const row = (key: string, connect: string, providerOrder: number) => ({ key, name: `Zz ${key}`, nameKey: `zz ${key}`, slugKey: compact(key), blurb: '', categories: [], groups: ['other'], connect, authSchemes: [], actionsCount: 1, providerOrder });
-      await prisma.providerApp.create({ data: row(own, 'none', 9998) });
+      await prisma.providerApp.create({ data: { key: own, name: `Zz ${own}`, nameKey: `zz ${own}`, slugKey: compact(own), blurb: '', categories: [], groups: ['other'], connect: 'none', authSchemes: [], actionsCount: 1, providerOrder: 9998 } });
+      const joined = compact(own).toUpperCase();
       try {
         const adapter = fake();
+        adapter.actions.mockImplementation(async (toolkit: string) => (toolkit === own ? [{ slug: `ZZ${tag.toUpperCase()}_NEWS_GET_TOP`, description: null, tags: ['readOnlyHint'], version: null }] : []));
         setAdapterForTests(adapter);
         asSara();
         const made = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: own } }))).json();
         const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
-        const joined = compact(own).toUpperCase();
-        // Both spellings of its prefix are its own
-        expect(await (await callApp(grant.id, `${joined}_GET_TOP`)).json()).toMatchObject({ ok: true });
         expect(await (await callApp(grant.id, `ZZ${tag.toUpperCase()}_NEWS_GET_TOP`)).json()).toMatchObject({ ok: true });
-        // Another App whose key is that same spelling: no one can tell whose the action is, so it is not run through this App
-        await prisma.providerApp.create({ data: { ...row(twin, 'signIn', 9999), authSchemes: ['OAUTH2'] } });
         adapter.use.mockClear();
+        // The same words with the key's separators taken out: another App (zz…news) may have that name, so it is not run through this one
         expect(await (await callApp(grant.id, `${joined}_GET_TOP`)).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
         expect(adapter.use).not.toHaveBeenCalled();
-        expect(await (await callApp(grant.id, `ZZ${tag.toUpperCase()}_NEWS_GET_TOP`)).json()).toMatchObject({ ok: true });
       } finally {
         await prisma.appConnection.deleteMany({ where: { ownerId: sara, providerToolkit: own } });
-        await prisma.providerApp.deleteMany({ where: { key: { in: [own, twin] } } });
+        await prisma.appAction.deleteMany({ where: { toolkit: own } });
+        await prisma.appActionCatalog.deleteMany({ where: { toolkit: own } });
+        await prisma.providerApp.deleteMany({ where: { key: own } });
       }
     });
 
@@ -1441,11 +1472,49 @@ run('every App the provider lists, in a real database', () => {
       setAdapterForTests(fake());
       const { connectReadyMade } = await import('@/lib/app-adapter/ready-made');
       expect((await resolveApp('serpapi'))?.connect).toBe('key');
-      const made = await connectReadyMade(sara, 'serpapi', 'https://example.test/back');
+      const made = (await connectReadyMade(sara, 'serpapi', 'https://example.test/back')) as { id: string } | null;
       expect(made).not.toBeNull();
       const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: made!.id } });
       expect(row.connectKind).toBe('signIn');
       await prisma.appConnection.deleteMany({ where: { id: made!.id } });
+    });
+
+    it('starts no sign-in for an App that came to need a one-time setup after the check, and keeps a connection already signed in', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const { connectReadyMade } = await import('@/lib/app-adapter/ready-made');
+      expect((await resolveApp('buffer'))?.connect).toBe('setup');
+      expect(await connectReadyMade(sara, 'buffer', 'https://example.test/back')).toEqual({ needsSetup: true });
+      expect(adapter.startConnect).not.toHaveBeenCalled();
+      expect(await prisma.appConnection.count({ where: { ownerId: sara, providerToolkit: 'buffer' } })).toBe(0);
+      // One signed in before it came to need the setup is answered as it is
+      const signedIn = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Buffer', serverUrl: `https://mcp.example/${tag}/buffer`, source: 'ready_made', providerToolkit: 'buffer', providerAccountId: `ca_b_${tag}`, providerConfirmedAt: new Date(), connectKind: 'signIn' } });
+      expect(await connectReadyMade(sara, 'buffer', 'https://example.test/back')).toEqual({ id: signedIn.id, redirectUrl: null, created: false });
+      // One that is not signed in is not started again
+      await prisma.appConnection.update({ where: { id: signedIn.id }, data: { signInLostAt: new Date() } });
+      expect(await connectReadyMade(sara, 'buffer', 'https://example.test/back')).toEqual({ needsSetup: true });
+      expect(adapter.startConnect).not.toHaveBeenCalled();
+    });
+
+    it('never confirms a connection with no account for an App the list says needs a sign-in, even when the App read before said it needed none', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const { connectReadyMade } = await import('@/lib/app-adapter/ready-made');
+      // What the connect reads first (no sign-in, kept by this process), and the list as a read of it saved it a moment later (a sign-in)
+      keepProviderRowsForTests(60_000);
+      expect((await resolveOnApp('hackernews'))?.connect).toBe('none');
+      const asListed = await prisma.providerApp.findUniqueOrThrow({ where: { key: 'hackernews' }, select: { connect: true, authSchemes: true } });
+      await prisma.providerApp.update({ where: { key: 'hackernews' }, data: { connect: 'signIn', authSchemes: ['OAUTH2'] } });
+      try {
+        expect((await resolveOnApp('hackernews'))?.connect).toBe('none');
+        const made = (await connectReadyMade(sara, 'hackernews', 'https://example.test/back')) as { id: string; redirectUrl: string | null };
+        expect(made.redirectUrl).toBe('https://connect.example/sign-in');
+        expect(adapter.startConnect).toHaveBeenCalledTimes(1);
+        expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: made.id }, select: { providerAccountId: true, providerConfirmedAt: true, connectKind: true } })).toEqual({ providerAccountId: `ca_${tag}`, providerConfirmedAt: null, connectKind: 'signIn' });
+      } finally {
+        keepProviderRowsForTests(0);
+        await prisma.providerApp.update({ where: { key: 'hackernews' }, data: asListed });
+      }
     });
 
     it('prices an App on the person’s own key at the own rate and a managed App at the managed rate', async () => {
@@ -1819,6 +1888,8 @@ run('every App the provider lists, in a real database', () => {
       quiet();
       const adapter = fake();
       adapter.actions.mockResolvedValue(stripeActions);
+      // The list of Apps was read, but without it (a list that never read is read first, and holds it)
+      await load(fake(everything.filter((item) => keyOf(item) !== 'stripe')));
       setAdapterForTests(adapter);
       expect(await refreshAppActions('stripe')).toBe(false);
       expect(await prisma.appAction.count({ where: { toolkit: 'stripe' } })).toBe(0);
@@ -1826,6 +1897,14 @@ run('every App the provider lists, in a real database', () => {
       // The list arrives (and the wait after the failed read is over): the next read saves them with the money rule
       await load(adapter);
       await prisma.appActionCatalog.update({ where: { toolkit: 'stripe' }, data: { retryAfter: null } });
+      expect(await refreshAppActions('stripe')).toBe(true);
+      expect(await headings()).toEqual({ STRIPE_GET_CHARGE: 'changesThings', STRIPE_GET_BALANCE: 'looksUp' });
+    });
+
+    it('saves a money App’s actions with the money rule on the first read, when the list of Apps was never read before (it is read first)', async () => {
+      const adapter = fake();
+      adapter.actions.mockResolvedValue(stripeActions);
+      setAdapterForTests(adapter);
       expect(await refreshAppActions('stripe')).toBe(true);
       expect(await headings()).toEqual({ STRIPE_GET_CHARGE: 'changesThings', STRIPE_GET_BALANCE: 'looksUp' });
     });
@@ -1864,7 +1943,8 @@ run('every App the provider lists, in a real database', () => {
     });
 
     it('sorts the actions of an App named by hand again once the list holds it as a money App', async () => {
-      // No list of Apps yet: the App a super admin named is saved with no groups known, so its tagged look-up is not asked first
+      // A list of Apps that does not hold it yet: the App a super admin named is saved with no groups known, so its tagged look-up is not asked first
+      await load(fake(everything.filter((item) => keyOf(item) !== 'stripe')));
       await saveReadyMadeApps({ apps: { stripe: { name: 'Pay' } } }, boss);
       const adapter = fake();
       adapter.actions.mockResolvedValue(stripeActions);
@@ -1896,7 +1976,10 @@ run('every App the provider lists, in a real database', () => {
         expect(await providerDetail('buffer')).toBeNull();
         forgetDetails();
         await new Promise((resolve) => setTimeout(resolve, 80));
-        expect((await providerDetail('buffer'))?.guideUrl).not.toBe('https://old.example');
+        // The next view reads Buffer again and has that answer, not the one from before the refresh
+        adapter.providerAppDetail.mockImplementationOnce(async () => ({ keyFields: [], guideUrl: 'https://new.example' }) as never);
+        expect((await providerDetail('buffer'))?.guideUrl).toBe('https://new.example');
+        expect(adapter.providerAppDetail.mock.calls.filter(([toolkit]) => toolkit === 'buffer')).toHaveLength(2);
       } finally {
         detailTimesForTests({ keepMs: 0, waitMs: 4_000 });
       }
@@ -2058,11 +2141,11 @@ run('every App the provider lists, in a real database', () => {
           const real = prisma.appSetupAsk.createMany.bind(prisma.appSetupAsk);
           spied.push(
             jest.spyOn(prisma.appSetupAsk, 'createMany').mockImplementation((async (args: never) => {
-              const written = await real(args);
-              // Saved by another server: nothing of this process is let go
+              // Saved by another server after this one's check and before its ask is written (no ask row yet): nothing of this process is let go
               const apps = { ...(((before?.value as { apps?: object } | undefined)?.apps ?? {}) as object), buffer: { authConfigId: 'ac_elsewhere' } };
               await prisma.appSetting.upsert({ where: { key: 'ready-made-apps' }, create: { key: 'ready-made-apps', value: { apps } }, update: { value: { apps } } });
-              return written;
+              expect(await prisma.appSetupAsk.count({ where: { appKey: 'buffer', personId: sara } })).toBe(0);
+              return real(args);
             }) as never),
           );
           expect(await askForSetup(sara, 'buffer')).toEqual({ asked: true });
@@ -2185,6 +2268,15 @@ run('every App the provider lists, in a real database', () => {
     });
 
     describe('the cache of one App', () => {
+      it('reads the list of Apps first when an App’s actions are read before that list ever was, and saves them', async () => {
+        const adapter = fake();
+        setAdapterForTests(adapter);
+        expect(await prisma.providerAppSync.count()).toBe(0);
+        expect(await refreshAppActions('hackernews')).toBe(true);
+        expect(adapter.providerApps).toHaveBeenCalled();
+        expect((await prisma.appAction.findMany({ where: { toolkit: 'hackernews' }, select: { slug: true }, orderBy: { slug: 'asc' } })).map((row) => row.slug)).toEqual(['HACKERNEWS_GET_ITEM', 'HACKERNEWS_GET_USER']);
+      });
+
       it('does not keep "not found" from before the list was ever read', async () => {
         setAdapterForTests(null);
         expect(await resolveApp('gmail')).toBeNull();
