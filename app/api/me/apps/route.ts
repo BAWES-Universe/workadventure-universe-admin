@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { unsendableIssueMessage } from '@/lib/mcp/server-input';
-import { addLinkSchema, connectByLink, listConnections, ownBricks, NOT_FOUND } from '@/lib/app-connections';
+import { addLinkSchema, connectByLink, listConnections, madeByRequestKey, ownBricks, NOT_FOUND } from '@/lib/app-connections';
 import { connectFromCatalog } from '@/lib/app-catalog';
 import { checkLink } from '@/lib/app-link-check';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
@@ -52,6 +52,9 @@ export async function POST(request: NextRequest) {
     const parsed = addLinkSchema.safeParse(body);
     if (!parsed.success) return respond({ error: unsendableIssueMessage(parsed.error.issues) ?? 'Invalid input data', details: z.treeifyError(parsed.error) }, 400);
     const { requestKey, ...input } = parsed.data;
+    // A repeat of a request that already made the App answers with it at once: the link is not tried again (it may not answer the second time)
+    const earlier = requestKey ? await madeByRequestKey(user.id, input, requestKey) : null;
+    if (earlier) return respond({ id: earlier.id, name: earlier.name }, 200);
     if (body && typeof body === 'object' && (body as { check?: unknown }).check === true) {
       const failed = await checkLink({ serverUrl: input.serverUrl, authType: input.authType, authConfig: input.authConfig, headers: input.headers });
       if (failed) return respond({ error: failed.code, message: failed.message }, 422);

@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import type { Heading, Setting } from '@/lib/mcp-tool-policy';
 import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
-import { effectiveSetting, nameRule, stricterHeading } from '@/lib/app-actions/sort';
+import { asksFirstApp, effectiveSetting, nameRule, stricterHeading, withAskFirst } from '@/lib/app-actions/sort';
 import { GITHUB_ACTIONS_KEY, ownActionList, startsOn } from '@/lib/github/actions';
 
 /**
@@ -85,6 +85,18 @@ async function startingChoicesOff(serverId: string, toolkit: string): Promise<bo
   return server.tools.some((tool) => !!tool.heading && (tool.setting ?? null) !== startingChoice(toolkit, tool.name, settings[tool.heading as Heading]));
 }
 
+/**
+ * Whether a row of this grant sits under a heading looser than the ask-first rule (D2) gives it under the App's groups now: the App became
+ * a money or social App after the rows were saved, and its list was not saved again since (a failed read retries later). The bot server
+ * decides Asks first from these rows, so such a grant is synced at once, not when the list is next saved.
+ */
+async function askFirstRowsOff(serverId: string, toolkit: string): Promise<boolean> {
+  const groups = (await prisma.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } }))?.groups;
+  if (!asksFirstApp(groups)) return false;
+  const tools = await prisma.botMcpTool.findMany({ where: { serverId, heading: { in: ['looksUp', 'makesNew'] } }, select: { name: true, heading: true } });
+  return tools.some((tool) => !!tool.heading && withAskFirst(tool.heading as Heading, tool.name, groups) !== tool.heading);
+}
+
 const settingsOfGrant = (server: { lookUpSetting: string; makeSetting: string; changeSetting: string; deleteSendSetting: string }): Record<Heading, Setting> => ({
   looksUp: server.lookUpSetting as Setting,
   makesNew: server.makeSetting as Setting,
@@ -128,8 +140,9 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
   const catalog = await ensureAppActions(toolkit, attempt === 0 && head.appActionsVersion === null ? FIRST_READ_WAIT_MS : 0);
   // Never read (or Orbit could not check): the grant stays as it is, and the next read tries again
   if (!catalog?.refreshedAt) return false;
-  // Up to date with the list: only an action whose starting choice no longer matches its heading (the person moved the heading) is synced
-  if (!force && head.appActionsVersion === catalog.version && !(await startingChoicesOff(serverId, toolkit))) return false;
+  // Up to date with the list: only an action whose starting choice no longer matches its heading (the person moved the heading), or one the
+  // ask-first rule now raises (the App became a money or social App), is synced
+  if (!force && head.appActionsVersion === catalog.version && !(await startingChoicesOff(serverId, toolkit)) && !(await askFirstRowsOff(serverId, toolkit))) return false;
   if (head.appActionsVersion === catalog.version) force = true;
 
   try {
@@ -158,6 +171,10 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           headingOf.set(key, before ? stricterHeading(before, row.heading as Heading) : (row.heading as Heading));
         }
         const keys = [...firstSlug.keys()];
+        // The App's groups as they are now (decision D2): a money or posting action of a money or social App is saved under at least
+        // "Changes things" even while its list has not been sorted again since the App became one (the judge reads it the same way)
+        const appGroups = (await tx.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } }))?.groups;
+        for (const key of keys) headingOf.set(key, withAskFirst(headingOf.get(key)!, firstSlug.get(key)!, appGroups));
         const groups = new Map<string, ToolRow[]>();
         for (const tool of server.tools) {
           const key = slugKey(tool.name);
@@ -213,9 +230,23 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           const chosen = persons.reduce<Setting | null>((acc, tool) => stricterSetting(acc, tool.setting as Setting | null), null);
           const byPerson = chosen !== null && rows.some((tool) => tool.settingByPerson && tool.setting !== null);
           const own = start && chosen === null ? startingChoice(toolkit, entry.slug, settings[entry.heading]) : chosen;
-          const setting = carried(rows, entry.heading, own);
+          const kept = carried(rows, entry.heading, own);
+          // The ask-first rule (D2) on a row saved before it held for the action (the App became a money or social App): the judge already
+          // reads such a row at least as strictly as the raised heading's setting, and this sync never makes it looser than that. A choice
+          // made before the rule that is looser is not carried over: the action follows its heading where that is at least as strict, else it
+          // holds that floor as its own choice (a heading set looser, such as Deletes or sends set Right away, never loosens it). A stricter
+          // choice (Off) stays. A choice made after this sync is made under the raised heading, so it is the person's and is kept from then on.
+          const floor = rows.reduce<Setting | null>((acc, tool) => {
+            if (!tool.heading) return acc;
+            const raised = withAskFirst(tool.heading as Heading, tool.name, appGroups);
+            return raised !== tool.heading ? stricterSetting(acc, settings[raised]) : acc;
+          }, null);
+          const after = effectiveSetting(kept, entry.heading, settings);
+          const loosened = floor !== null && stricterSetting(after, floor) !== after;
+          const held = loosened && stricterSetting(settings[entry.heading], floor) !== settings[entry.heading];
+          const setting = held ? floor : loosened ? null : kept;
           // A stricter choice carried from before the grant was brought over is the person's too (it is what their older headings said)
-          const settingByPerson = setting !== null && ((byPerson && setting === chosen) || (firstTime && setting !== own));
+          const settingByPerson = setting !== null && ((byPerson && setting === chosen) || (firstTime && setting !== own) || held);
           for (const tool of rows) if (tool !== keeper) drop.push(tool.id);
           const data = {
             name: entry.slug,
@@ -268,6 +299,26 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           const keeper = chosen.find((tool) => tool.setting === setting)!;
           const others = rows.filter((tool) => tool !== keeper);
           drop.push(...others.map((tool) => tool.id));
+          // The ask-first rule (D2) on the row kept: its heading is raised like a listed action's. A choice made before the rule that is
+          // looser than the raised heading of any spelling kept for it (the row that stays or one that goes) is not kept: the row holds that
+          // floor as its own choice instead, as a listed action does when its heading is set looser, so the action never comes back looser
+          // (listed again under Deletes or sends set Right away). Off stays
+          const raised = keeper.heading ? withAskFirst(keeper.heading as Heading, keeper.name, appGroups) : null;
+          const floor = rows.reduce<Setting | null>((acc, tool) => {
+            if (!tool.heading) return acc;
+            const up = withAskFirst(tool.heading as Heading, tool.name, appGroups);
+            return up !== tool.heading ? stricterSetting(acc, settings[up]) : acc;
+          }, null);
+          const held = stricterSetting(setting, floor);
+          const moves = !!raised && raised !== keeper.heading;
+          if (moves || held !== setting) {
+            const moved = await tx.botMcpTool.updateMany({
+              where: { id: keeper.id, heading: keeper.heading },
+              data: { ...(moves ? { heading: raised } : {}), ...(held !== setting ? { setting: held, settingByPerson: true } : {}) },
+            });
+            if (moved.count !== 1) throw new StaleRows();
+            rowsUpToDate = false;
+          }
         }
         if (drop.length > 0) {
           rowsUpToDate = false;
@@ -338,6 +389,9 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
     if (!server) return null;
   }
   const toolkit = actionsKeyOf(grant.connection!);
+  // The App's groups as they are now: a stored heading from before the App became a money or social App (its list is sorted again in the
+  // background, and a read can fail) is judged by the ask-first rule at once, so a money or posting action is never looser for a moment
+  const groups = (await prisma.providerApp.findUnique({ where: { key: toolkit }, select: { groups: true } }))?.groups;
   const settings: Record<Heading, Setting> = {
     looksUp: server.lookUpSetting as Setting,
     makesNew: server.makeSetting as Setting,
@@ -349,13 +403,16 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
   const rows = new Map<string, { title: string; heading: Heading; setting: Setting }>();
   for (const tool of server.tools) {
     if (!tool.heading) continue;
-    const heading = tool.heading as Heading;
+    const stored = tool.heading as Heading;
+    const heading = withAskFirst(stored, tool.name, groups);
     // A row with no choice of its own: an action Universe starts on its own choice (Run a workflow asks first) is judged by it here too,
     // so a heading moved since the rows were last brought up to date never makes it looser for a moment
     // Universe's starting choice is worked out from the heading read with it (never the one saved before the heading last moved); a
     // person's choice is theirs as saved
     const own = startsOn(toolkit, tool.name) && !tool.settingByPerson ? startingChoice(toolkit, tool.name, settings[heading]) : (tool.setting as Setting | null);
-    const verdict = { title: tool.title ?? tool.name, heading, setting: effectiveSetting(own, heading, settings) };
+    // A heading the rule made stricter than the stored one: never looser than that heading's setting, whatever was chosen under the old one
+    const setting = heading === stored ? effectiveSetting(own, heading, settings) : stricterSetting(effectiveSetting(own, heading, settings), settings[heading])!;
+    const verdict = { title: tool.title ?? tool.name, heading, setting };
     const key = slugKey(tool.name);
     const before = rows.get(key);
     rows.set(key, before ? { title: before.title, heading: stricterHeading(before.heading, heading), setting: stricterSetting(before.setting, verdict.setting)! } : verdict);
@@ -366,7 +423,8 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
     for (const row of await prisma.appAction.findMany({ where: { toolkit }, select: { slug: true, title: true, heading: true }, orderBy: [{ position: 'asc' }, { slug: 'asc' }] })) {
       const key = slugKey(row.slug);
       const before = listed.get(key);
-      listed.set(key, before ? { title: before.title, heading: stricterHeading(before.heading, row.heading as Heading) } : { title: row.title, heading: row.heading as Heading });
+      const heading = withAskFirst(row.heading as Heading, row.slug, groups);
+      listed.set(key, before ? { title: before.title, heading: stricterHeading(before.heading, heading) } : { title: row.title, heading });
     }
   }
   let noted = false;
@@ -384,7 +442,10 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
       if (known) return { slug, title: known.title, heading: known.heading, setting: startingChoice(toolkit, slug, settings[known.heading]) ?? settings[known.heading] };
       // Universe's own list knows it even when the saved list does not have it yet (a release's new action, before its list is saved)
       const ownAction = ownActionList(toolkit)?.find((action) => slugKey(action.slug) === key);
-      if (ownAction) return { slug, title: ownAction.title, heading: ownAction.heading, setting: startingChoice(toolkit, ownAction.slug, settings[ownAction.heading]) ?? settings[ownAction.heading] };
+      if (ownAction) {
+        const heading = withAskFirst(ownAction.heading, ownAction.slug, groups);
+        return { slug, title: ownAction.title, heading, setting: startingChoice(toolkit, ownAction.slug, settings[heading]) ?? settings[heading] };
+      }
       if (!noted) {
         noted = true;
         void noteUnknownAction(toolkit);

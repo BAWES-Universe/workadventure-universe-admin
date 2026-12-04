@@ -255,7 +255,8 @@ function drawn(text: string, breaks: boolean): string {
       return '<code/>';
     })
     .replace(/<br\s*\/?>\n?/g, '<br>')
-    .replace(/<[^>]+>/g, (tag) => {
+    // A whole tag, quoted attributes and all (a ">" inside quotes does not end it), so a change inside an attribute is never taken for spaces
+    .replace(/<(?:[^>"']|"[^"]*"|'[^']*')+>/g, (tag) => {
       tags.push(tag);
       return '\u0001';
     })

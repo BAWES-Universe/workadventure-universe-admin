@@ -276,19 +276,25 @@ export async function createConnection(ownerId: string, input: NewConnection, db
  * answers the winner's. A key that comes back with a different app (another link, name or sign-in kind) is refused, never
  * answered with the first app, so a person who changed the link is not told it was added. Without a key, it always makes one.
  */
+/**
+ * The App a request with this key already made, or null when none did. A key that made a different App is refused (409). Read before
+ * anything else is done for a repeat (a retry after the answer was lost answers the App it made, and does not try the link again).
+ */
+export async function madeByRequestKey(ownerId: string, input: Pick<NewConnection, 'name' | 'serverUrl' | 'authType'>, requestKey: string): Promise<{ id: string; name: string; created: false } | null> {
+  const first = await prisma.appConnection.findFirst({ where: { ownerId, requestKey }, select: { id: true, name: true, serverUrl: true, authType: true } });
+  if (!first) return null;
+  if (first.name !== input.name || first.serverUrl !== input.serverUrl || first.authType !== input.authType) {
+    throw new AppConnectionError(409, 'That requestKey was already used for a different app. Send a new requestKey for a new request.');
+  }
+  return { id: first.id, name: first.name, created: false };
+}
+
 export async function connectByLink(ownerId: string, input: Omit<NewConnection, 'source' | 'requestKey'>, requestKey?: string | null): Promise<{ id: string; name: string; created: boolean }> {
   if (!requestKey) {
     const made = await createConnection(ownerId, { ...input, source: 'link' });
     return { id: made.id, name: made.name, created: true };
   }
-  const repeat = async () => {
-    const first = await prisma.appConnection.findFirst({ where: { ownerId, requestKey }, select: { id: true, name: true, serverUrl: true, authType: true } });
-    if (!first) return null;
-    if (first.name !== input.name || first.serverUrl !== input.serverUrl || first.authType !== input.authType) {
-      throw new AppConnectionError(409, 'That requestKey was already used for a different app. Send a new requestKey for a new request.');
-    }
-    return { id: first.id, name: first.name, created: false };
-  };
+  const repeat = () => madeByRequestKey(ownerId, input, requestKey);
   const earlier = await repeat();
   if (earlier) return earlier;
   try {

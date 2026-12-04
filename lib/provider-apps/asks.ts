@@ -1,12 +1,26 @@
 import { prisma } from '@/lib/db';
+import { adapterIsOn, getAdapter } from '@/lib/app-adapter';
 import { askKey, availableAsks, hashOf, recordAppAsk } from '@/lib/app-demand';
-import { readOverrides } from '@/lib/app-adapter/settings';
-import { namesOf, resolveApp } from '@/lib/provider-apps/resolve';
+import { readOverrides, readReadyMadeApps } from '@/lib/app-adapter/settings';
+import { namesOf, resolveApp, resolveAppNow, type ResolvedApp } from '@/lib/provider-apps/resolve';
+import { cleanName, fullNameKeyOf } from '@/lib/provider-apps/values';
 
 /**
  * "Ask for it": a person asking for an App that needs a one-time setup by a super admin. Counted apart from the names people asked for
  * that are not on the list at all (lib/app-demand.ts), so an App that IS listed never shows up as missing.
  */
+
+/**
+ * Whether no one asking for this App needs to wait any more: it no longer needs a setup at all (the list now says it connects another way),
+ * or a super admin's setup is in place and the provider says it is on (an id typed wrong tells no one, as when it is saved).
+ */
+async function setupSettled(app: ResolvedApp | null): Promise<boolean> {
+  if (!app) return false;
+  if (app.baseConnect !== 'setup') return true;
+  if (!app.authConfigId) return false;
+  const adapter = getAdapter();
+  return adapter?.authConfigIsOn ? await adapter.authConfigIsOn(app.authConfigId).catch(() => false) : false;
+}
 
 export type AskForOutcome = { asked: true } | { asked: false; reason: 'not_found' | 'no_setup_needed' };
 
@@ -19,8 +33,9 @@ export async function askForSetup(personId: string, key: string): Promise<AskFor
   await prisma.appSetupAsk.createMany({ data: [{ appKey: key, personId }], skipDuplicates: true });
   // The setup may have been saved between the check above and the insert (its "mark everyone ready" ran before this row was there): the App
   // is read again, and one that no longer needs setup has its asks marked ready now, this one included, so no ask is left waiting for good
-  const now = await resolveApp(key);
-  if (now && now.connect !== 'setup') await markAsksReady(key);
+  // Read from the database now: what this process kept (a few seconds) may be from before that save
+  // The same rule as the report: a setup saved by hand counts only once the provider says it is on, else the ask stays waiting
+  if (await setupSettled(await resolveAppNow(key))) await markAsksReady(key);
   return { asked: true };
 }
 
@@ -57,7 +72,8 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
   const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - UNKNOWN_DAYS * 24 * 60 * 60 * 1000);
   // A name that is an App on a list now (its cleaned name or its key, the same rule as the demand page) was asked for before it was there, or
   // while Apps were off: it is no missing App any more, and is left out
-  const there = await availableAsks([]);
+  // Apps a super admin added by hand count as there too (only while Apps are on, as everywhere else)
+  const there = await availableAsks(adapterIsOn() ? (await readReadyMadeApps()).map((app) => ({ name: app.name, key: app.key, enabled: app.enabled })) : []);
   const [asks, unknown] = await Promise.all([
     prisma.appSetupAsk.groupBy({ by: ['appKey'], _count: { _all: true } }),
     prisma.$queryRaw<{ name: string; people: number }[]>`
@@ -70,10 +86,9 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
   const [names, rows] = await Promise.all([namesOf(keys), prisma.providerApp.findMany({ where: { key: { in: keys } }, select: { key: true, authSchemes: true } })]);
   const schemes = new Map(rows.map((row) => [row.key, row.authSchemes]));
   const resolved = await Promise.all(keys.map((key) => resolveApp(key)));
-  // An App that is set up, or that no longer needs a setup at all (the list now says it connects another way), has no one waiting: asks left
-  // waiting by a save that could not mark them (lib/provider-apps/setup.ts) are marked now, from what is there
-  const settled = (app: (typeof resolved)[number]) => app != null && (app.authConfigId != null || app.connect !== 'setup');
-  const stuck = waiting.filter((row) => settled(resolved[keys.indexOf(row.appKey)])).map((row) => row.appKey);
+  // A setup put in place by hand counts only once the provider says it is on (setupSettled): asked once for each App
+  const settledOf = await Promise.all(resolved.map((app) => setupSettled(app)));
+  const stuck = waiting.filter((row) => settledOf[keys.indexOf(row.appKey)] === true).map((row) => row.appKey);
   if (stuck.length > 0) {
     const marked = await Promise.all(stuck.map((key) => markAsksReady(key, now).then(() => true, () => false)));
     const cleared = new Set(stuck.filter((_, index) => marked[index]));
@@ -92,7 +107,7 @@ export async function askedReport(now: Date = new Date()): Promise<AskedReport> 
       told: told.get(row.appKey) ?? 0,
       // No setup is offered for an App that needs no sign-in
       setupKind: resolved[index]?.baseConnect !== 'none' && (schemes.get(row.appKey) ?? []).includes('OAUTH2') ? ('oauth' as const) : ('other' as const),
-      done: settled(resolved[index]),
+      done: settledOf[index] === true,
     }))
     .sort((a, b) => b.people - a.people || a.name.localeCompare(b.name))
     .slice(0, SHOWN);
@@ -107,8 +122,14 @@ export type AskByNameOutcome = { asked: true } | { asked: false; key: string | n
  * (lib/app-demand.ts), apart from the asks for Apps that need a setup. The same person asking the same name again changes nothing.
  */
 export async function askForAppByName(personId: string, name: string): Promise<AskByNameOutcome> {
-  const key = askKey(name.normalize('NFKC').replace(/\s+/g, ' ').trim());
-  const row = key ? await prisma.providerApp.findFirst({ where: { nameKey: key }, select: { key: true, duplicateOf: true }, orderBy: [{ duplicateOf: { sort: 'asc', nulls: 'first' } }, { providerOrder: 'asc' }] }) : null;
+  const typed = name.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  const key = askKey(typed);
+  // Apps share a name key when their first 60 characters match, though their whole names differ (both are shown): the one whose whole name is
+  // what was typed is the one meant (all of them are read: however many share the key, the exact one is found). Otherwise the shown one first,
+  // then the provider's order, as before
+  const candidates = key ? await prisma.providerApp.findMany({ where: { nameKey: key }, select: { key: true, name: true, duplicateOf: true }, orderBy: [{ duplicateOf: { sort: 'asc', nulls: 'first' } }, { providerOrder: 'asc' }] }) : [];
+  const whole = fullNameKeyOf(cleanName(typed));
+  const row = candidates.find((candidate) => fullNameKeyOf(candidate.name) === whole) ?? candidates[0];
   if (row) {
     // An App shown once for one name: the one that is shown. One a super admin turned off is not offered, so it is asked for like any other missing one.
     const shown = row.duplicateOf ?? row.key;

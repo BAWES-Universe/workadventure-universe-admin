@@ -41,19 +41,31 @@ export interface AppRowValues {
   mcpName: boolean;
 }
 
-const str = (value: unknown): string => (typeof value === 'string' ? value : '');
+// Control characters (NUL above all, which the database refuses in text) never come from a real name or description: they are taken out of
+// every text the provider sends, so one bad App never fails the save of the whole list. Tabs and line breaks are tidied as spaces later.
+const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+const str = (value: unknown): string => (typeof value === 'string' ? value.replace(CONTROL, '') : '');
+/** The largest count the database keeps (a 4-byte integer): a count past it is not a real one. */
+const INT_MAX = 2_147_483_647;
+/** At most `max` characters, never cutting one in half (an emoji is two UTF-16 units). */
+const codePoints = (text: string, max: number): string => (text.length <= max ? text : Array.from(text).slice(0, max).join(''));
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** The name as people see it: a trailing " MCP" / " Mcp" is dropped, and spaces are tidied. */
 export function cleanName(raw: string): string {
   const tidy = raw.replace(/\s+/g, ' ').trim();
   const cut = tidy.replace(/\s+mcp$/i, '').trim();
-  return (cut || tidy).slice(0, NAME_MAX);
+  return codePoints(cut || tidy, NAME_MAX);
+}
+
+/** The whole name in lower case, without accents: two Apps are one name only when all of it is the same (lib/provider-apps/values duplicatesOf). */
+export function fullNameKeyOf(name: string): string {
+  return name.normalize('NFKC').toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').normalize('NFC');
 }
 
 /** The name in lower case, without accents, cut to 60 characters: the same key an ask for an App by name is matched on (lib/app-demand.ts). */
 export function nameKeyOf(name: string): string {
-  return Array.from(name.normalize('NFKC').toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').normalize('NFC')).slice(0, 60).join('');
+  return Array.from(fullNameKeyOf(name)).slice(0, 60).join('');
 }
 
 export const slugKeyOf = (key: string): string => key.replace(/[^a-z0-9]+/g, '');
@@ -61,8 +73,8 @@ export const slugKeyOf = (key: string): string => key.replace(/[^a-z0-9]+/g, '')
 /** The description for a card: the provider's words, its own name taken out, tidied, at most 300 characters (cut at a word, with an ellipsis). */
 export function cleanBlurb(raw: string): string {
   const text = withoutProvider(raw).replace(/\s+/g, ' ').trim();
-  if (text.length <= BLURB_MAX) return text;
-  const cut = text.slice(0, BLURB_MAX - 1);
+  if (Array.from(text).length <= BLURB_MAX) return text;
+  const cut = codePoints(text, BLURB_MAX - 1);
   const space = cut.lastIndexOf(' ');
   return `${(space > BLURB_MAX * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,;:.-]+$/, '')}…`;
 }
@@ -103,13 +115,13 @@ export function rowFrom(raw: unknown, index: number): AppRowValues | null {
   const categories = [
     ...new Set(
       (Array.isArray(meta.categories) ? meta.categories : [])
-        .map((category) => (isObject(category) ? str(category.name) : typeof category === 'string' ? category : ''))
+        .map((category) => (isObject(category) ? str(category.name) : str(category)))
         .map((category) => category.trim().toLowerCase())
         .filter(Boolean),
     ),
   ];
-  const authSchemes = (Array.isArray(raw.auth_schemes) ? raw.auth_schemes : []).filter((scheme): scheme is string => typeof scheme === 'string');
-  const managed = (Array.isArray(raw.composio_managed_auth_schemes) ? raw.composio_managed_auth_schemes : []).filter((scheme): scheme is string => typeof scheme === 'string');
+  const authSchemes = (Array.isArray(raw.auth_schemes) ? raw.auth_schemes : []).map(str).filter(Boolean);
+  const managed = (Array.isArray(raw.composio_managed_auth_schemes) ? raw.composio_managed_auth_schemes : []).map(str).filter(Boolean);
   const logo = str(meta.logo);
   let logoUrl: string | null = null;
   try {
@@ -120,7 +132,7 @@ export function rowFrom(raw: unknown, index: number): AppRowValues | null {
   } catch {
     // Not a link: no logo
   }
-  const tools = typeof meta.tools_count === 'number' && Number.isFinite(meta.tools_count) && meta.tools_count >= 0 ? Math.trunc(meta.tools_count) : 0;
+  const tools = typeof meta.tools_count === 'number' && Number.isFinite(meta.tools_count) && meta.tools_count >= 0 && meta.tools_count <= INT_MAX ? Math.trunc(meta.tools_count) : 0;
   return {
     key,
     name,

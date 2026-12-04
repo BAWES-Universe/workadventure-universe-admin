@@ -26,8 +26,9 @@ export async function GET(request: NextRequest) {
 /**
  * POST /api/me/apps/ready-made { key, returnUrl?, fields? } - connect an App (game #2001). While the adapter is off (no COMPOSIO_API_KEY in
  * Orbit's environment), this answers 404 exactly like a route that does not exist. How it goes depends on the App's `connect`:
- *  - none or signIn: answers { id, redirectUrl }: send the person to `redirectUrl` to sign in on the App's own page. Asked again for an App
- *    the person already has, it answers { id } (no redirectUrl) with 200.
+ *  - none (needs no sign-in): answers { id } at once, connected, with no redirectUrl (201 the first time, 200 after). Nothing to sign in to.
+ *  - signIn: answers { id, redirectUrl }: send the person to `redirectUrl` to sign in on the App's own page. Asked again for an App the person
+ *    already has and is signed in to, it answers { id } (no redirectUrl) with 200.
  *  - key: the person's own key goes in `fields` ({ [name]: value }, the names from the App's page). They go straight to the App and are never
  *    kept, logged or sent back. Answers { id }. Without them: 400 { error: 'invalid_fields', fields: [names] }; not accepted: 422 { error: 'key_refused' }.
  *  - setup: 409 { error: 'needs_setup' } (the person can ask for it on the App's page).
