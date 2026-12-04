@@ -40,7 +40,9 @@ export const askedWords = {
   saved: (told: number) => (told > 0 ? `Done. ${people(told)} who asked will be told it’s ready.` : 'Done. It is ready for everyone.'),
 } as const;
 
-/** "3 people · 1 still waiting" */
-export function askedLine(row: AskedReport['needsSetup'][number]): string[] {
-  return [people(row.people), row.waiting > 0 && row.waiting !== row.people ? `${row.waiting.toLocaleString('en')} still waiting` : row.waiting === 0 ? 'all told' : ''].filter(Boolean);
+/** "3 people · 1 still waiting"; once nobody is waiting, "all told" only when the Brick said each note went out, else how many were told so far. */
+export function askedLine(row: Pick<AskedReport['needsSetup'][number], 'people' | 'waiting' | 'told'>): string[] {
+  const waiting = row.waiting > 0 && row.waiting !== row.people ? `${row.waiting.toLocaleString('en')} still waiting` : '';
+  const told = row.waiting === 0 ? (row.told >= row.people ? 'all told' : `${row.told.toLocaleString('en')} of ${row.people.toLocaleString('en')} told`) : '';
+  return [people(row.people), waiting || told].filter(Boolean);
 }

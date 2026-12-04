@@ -65,7 +65,7 @@ export function movesMoneyOrPosts(slug: string): boolean {
 export const asksFirstApp = (groups: readonly string[] | undefined): boolean => !!groups && groups.some((group) => group === 'money' || group === 'social');
 
 /** The heading with decision D2 laid over it: for a money or social App, a money or posting word makes an action at least "Changes things", whatever its tag says. */
-function withAskFirst(heading: Heading, slug: string, groups: readonly string[] | undefined): Heading {
+export function withAskFirst(heading: Heading, slug: string, groups: readonly string[] | undefined): Heading {
   return asksFirstApp(groups) && movesMoneyOrPosts(slug) ? stricterHeading(heading, 'changesThings') : heading;
 }
 

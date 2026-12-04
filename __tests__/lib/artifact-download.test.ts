@@ -227,6 +227,10 @@ describe('hard breaks in the Markdown file', () => {
     }
   });
 
+  it('never changes the inside of an attribute, even one with a ">" in its quotes', () => {
+    for (const doc of ['Text <span title="a > b\nc">x</span>\n', "Text <span title='a > b\nc'>x</span>\n"]) expect(withHardBreaks(doc)).toBe(doc);
+  });
+
   it('writes a Windows new line as a plain one when it adds a break', () => {
     expect(withHardBreaks('x\r\ny\r\n')).toBe('x  \ny\n');
   });

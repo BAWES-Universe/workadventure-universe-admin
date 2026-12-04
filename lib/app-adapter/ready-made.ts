@@ -19,8 +19,10 @@ import { getGitHubApp } from '@/lib/github/app';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { routeForRun, type RunRoute } from '@/lib/app-routes';
 import type { OwnAppVersion } from '@/lib/app-routes/own-versions';
-import { actionJudgeFor } from '@/lib/app-actions/grant';
-import { actionsOfCall, offActions, offWords, refusalAnswer, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { actionJudgeFor, slugKey } from '@/lib/app-actions/grant';
+import { readOverrides } from '@/lib/app-adapter/settings';
+import { ownActionList } from '@/lib/github/actions';
+import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
 /**
  * Ready-made apps through the adapter (game #2001, step 8). Everything here answers "not there" while the adapter is off (no
@@ -57,8 +59,9 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
   // looked up below, so a person whose sign-in was lost can still recover it
   const ownGitHub = key === 'github' && !!(await getGitHubApp());
   // How the connection is made, kept on it so that its price follows that and not a setup a super admin puts in place (or takes away) later:
-  // a sign-in through a super admin's own setup is 'setup'
-  const madeKind = app.connect === 'signIn' && app.authConfigId !== null ? ('setup' as const) : app.connect;
+  // a sign-in through a super admin's own setup is 'setup'. This is never the key path (connectReadyMadeWithKey is): an App that reads as a key
+  // App here (its kind changed after the route checked) is still connected by a sign-in, and is never saved as 'key' (which is never capped)
+  const madeKind = app.connect === 'none' ? ('none' as const) : app.authConfigId !== null ? ('setup' as const) : ('signIn' as const);
   // One person's connect of one app at a time: the lock is taken before looking for an existing connection and held until the
   // connection is saved, so a second tap at the same moment waits, then finds the first one's connection, instead of opening a
   // second account at the provider that nothing would ever use
@@ -149,9 +152,10 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
   const app = await resolveOnApp(key);
   if (!app) return { status: 'gone' };
   if (app.connect !== 'key') return { status: 'wrong_kind' };
-  // Working already: nothing is asked of the person or sent to the provider
+  // Working already: nothing is asked of the person or sent to the provider. A connection that names no account (made while the App needed
+  // no sign-in) never is, whatever it says it is confirmed for: the key is asked for and saved.
   const had = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
-  if (had && !had.signInLostAt && (await confirmReadyMade(had))) return { status: 'done', id: had.id, created: false };
+  if (had?.providerAccountId && !had.signInLostAt && (await confirmReadyMade(had))) return { status: 'done', id: had.id, created: false };
   const detail = await providerDetail(key);
   if (!detail || !detail.keyScheme) return { status: 'unavailable' };
   // Only the fields the App asks for, each text, the required ones filled in
@@ -182,7 +186,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
         const existing = await tx.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
         // Working already: nothing is sent to the provider
-        if (existing && !existing.signInLostAt && (await confirmReadyMade(existing, tx))) return { status: 'done' as const, id: existing.id, created: false };
+        if (existing?.providerAccountId && !existing.signInLostAt && (await confirmReadyMade(existing, tx))) return { status: 'done' as const, id: existing.id, created: false };
         let made: { providerAccountId: string; active: boolean };
         try {
           made = await adapter.connectWithKey!({ person: ownerId, toolkit: key, scheme, fields: clean });
@@ -248,8 +252,9 @@ async function restartIfNotSignedIn(
     return { id: existing.id, redirectUrl: null, created: false };
   }
   // Signed in and not lost: nothing to do. A sign-in the bot server saw lost (`signInLostAt`) is asked for again even though it was
-  // once confirmed, otherwise it could never be recovered.
-  if (!existing.signInLostAt && (await confirmReadyMade(existing, db))) return { id: existing.id, redirectUrl: null, created: false };
+  // once confirmed, otherwise it could never be recovered. A connection with no account is never signed in to an App that needs a
+  // sign-in, whatever it says it is confirmed for: it was made while the App needed none, and the sign-in starts now.
+  if (existing.providerAccountId && !existing.signInLostAt && (await confirmReadyMade(existing, db))) return { id: existing.id, redirectUrl: null, created: false };
   // Not signed in yet, or lost: a new sign-in replaces the old one, so a repeat tap always gets a page that works. What was seen
   // lost is cleared with it, and the app reads connected again only when the provider confirms the new sign-in. The app link is
   // made again for the new account, so it never reaches an older one the person still has at the provider, and a failure seen
@@ -273,9 +278,9 @@ async function restartIfNotSignedIn(
  */
 async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
   const [settings, app, billing] = await Promise.all([getMeterSettings(), resolveApp(input.toolkit), readComposioBilling()]);
-  const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app, input.connectKind), zdrOn: billing.zdrOn, direct: input.direct === true });
+  const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app, input.connectKind ?? null), zdrOn: billing.zdrOn, direct: input.direct === true });
   // How the connection was made decides this, not what the App's kind is now (it can change at the provider); an older connection that recorded none follows the App
-  const exempt = capExemptConnection(app, input.connectKind);
+  const exempt = capExemptConnection(input.connectKind ?? null);
   const steps = priced.executions + priced.sandboxRuns;
   // Which route this run takes (spec section 21), written on its line. What a PERSON is priced is never read from here: `listMicros`
   // is the same figure on either route, so a move changes only what the run costs us.
@@ -313,7 +318,7 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
       listMicros: priced.listMicros,
       tier: priced.tier,
       tierVerified: priced.tierVerified,
-      ownAuth: pricedOwn(app, input.connectKind),
+      ownAuth: pricedOwn(app, input.connectKind ?? null),
       ...(exempt ? { capExempt: true } : {}),
       executions: priced.executions,
       sandboxRuns: priced.sandboxRuns,
@@ -416,6 +421,19 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       const off = offActions(judge, actionsOfCall(params.name, params.arguments));
       if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
     }
+    // A connection that names no account (an App that needs no sign-in, or one made while it needed none): its link runs only the App's
+    // own actions, as a use does (see runReadyMade), alone or in a batch, before anything is counted or sent. The link's two look-ups
+    // (finding the App's actions and reading what one takes) reach no account and are what a Brick asks first, so each runs when it is the
+    // whole call; inside a batch, or any other link tool, it does not
+    if (!LINK_LOOKUPS.has(params.name) && route.provider !== 'universe' && !connection.providerAccountId) {
+      const named = toolsOfCall(params.name, params.arguments);
+      if (!(await allActionsOfApp(toolkit, named.length > 0 ? named : [params.name]))) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_THIS_APP_WORDS) };
+      // Made while the App needed no sign-in, and the App needs one now: never run with no account (see runReadyMade), the person connects again
+      if ((await resolveApp(toolkit))?.connect !== 'none') {
+        await signInNowNeeded(connection.id);
+        return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
+      }
+    }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: connection.connectKind });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
@@ -477,6 +495,63 @@ export type ReadyMadeUseOutcome =
   | { status: 'done'; ok: boolean; data: unknown }
   | { status: 'off' | 'gone' | 'not_owner' | 'already_asked' | 'unavailable' | 'paused' };
 
+/** The link's own look-ups: they search the provider's list of actions and read an action's inputs, and reach no one's account. */
+const LINK_LOOKUPS = new Set(['COMPOSIO_SEARCH_TOOLS', 'COMPOSIO_GET_TOOL_SCHEMAS']);
+
+const SIGN_IN_NEEDED_WORDS = 'This App now needs a sign-in. Connect it again in Apps, then try once more.';
+
+/**
+ * A connection made with no account, refused because its App needs a sign-in now: it no longer reads connected, so Apps offers Connect
+ * (which starts the sign-in, see restartIfNotSignedIn) as the refusal says. Only while it still names no account: a sign-in started in
+ * the meantime is left as it is.
+ */
+async function signInNowNeeded(connectionId: string): Promise<void> {
+  await prisma.appConnection.updateMany({ where: { id: connectionId, source: 'ready_made', providerAccountId: null }, data: { providerConfirmedAt: null } });
+}
+
+const NOT_THIS_APP_WORDS = 'That action is not one of this App’s, so it was not run.';
+
+/**
+ * Whether an action is one of this App's: on Universe's own list of it, on the App's saved list, or named with the App's own prefix
+ * (HACKERNEWS_…, in either spelling) where no other App's prefix is as long a match for the name (ORGX_MCP_… is the orgx_mcp App's, not
+ * orgx's, even through orgx).
+ * Anything else (another App's action, or a tool of the provider's own) is not. Checked only for an App with no account named.
+ */
+async function isActionOfApp(toolkit: string, tool: string): Promise<boolean> {
+  const key = slugKey(tool);
+  if (ownActionList(toolkit)?.some((action) => slugKey(action.slug) === key)) return true;
+  const listed = await prisma.appAction.findMany({ where: { toolkit, slug: { equals: tool.trim(), mode: 'insensitive' } }, select: { slug: true }, take: 1 });
+  if (listed.some((row) => slugKey(row.slug) === key)) return true;
+  // The App's prefix in both spellings the provider uses (HACKER_NEWS_… and HACKERNEWS_… for hacker_news), the same as the link's guard
+  const own = prefixesOf(toolkit).filter((prefix) => key.startsWith(prefix));
+  if (own.length === 0) return false;
+  const matched = Math.max(...own.map((prefix) => prefix.length));
+  // Another App whose prefix also starts the name and is as long or longer: the action is that App's, or no one can tell whose, so it is
+  // not this one's (ORGX_MCP_… is orgx_mcp's, not orgx's). Such an App's key, with every separator taken out (the stored slug key), starts
+  // with this App's the same way, so only those are read (a raw prefix of the key would miss keys that normalize alike, such as orgx__mcp
+  // and orgx_mcp_pro)
+  const compact = compactKey(toolkit);
+  const [rows, overrides] = await Promise.all([
+    prisma.providerApp.findMany({ where: { slugKey: { startsWith: compact }, key: { not: toolkit } }, select: { key: true } }),
+    readOverrides(),
+  ]);
+  // An App a super admin added by hand has no row on the provider's list but can be connected all the same: it counts too
+  const others = [...rows.map((row) => row.key), ...[...overrides.keys()].filter((other) => other !== toolkit && compactKey(other).startsWith(compact))];
+  return !others.some((other) => prefixesOf(other).some((prefix) => prefix.length >= matched && key.startsWith(prefix)));
+}
+
+/** An App's key with every separator taken out, as the provider list's stored slug key. */
+const compactKey = (toolkit: string): string => toolkit.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 60);
+
+/** An App's action prefixes: its key with each run of separators as one underscore, and with them taken out. */
+const prefixesOf = (toolkit: string): string[] => [...new Set([`${slugKey(toolkit)}_`, `${toolkit.toUpperCase().replace(/[^A-Z0-9]/g, '')}_`])];
+
+/** Every action a call names (the call itself, and each one inside a batch) is one of this App's. */
+async function allActionsOfApp(toolkit: string, tools: readonly string[]): Promise<boolean> {
+  for (const tool of new Set(tools)) if (!(await isActionOfApp(toolkit, tool))) return false;
+  return true;
+}
+
 /**
  * One use of a ready-made app for the person who owns it. The meter is written FIRST, under an event id taken from the call's
  * own id, so a retry never counts twice and never runs twice: a call id seen before answers `already_asked` and the provider is
@@ -510,13 +585,30 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   const route = await routeForRun(toolkit);
   if (route.provider === 'universe' && !route.own) return { status: 'unavailable' };
 
+  // An App that needs no sign-in runs with no account named, so the provider would answer any tool from the person's own accounts there (a
+  // Gmail tool through it would read their mail): only an action of this App runs, and one its list does not hold yet waits for the list
+  // The check is kept to the connection itself (it names no account), not to what the App's list says now: a connection made while the App
+  // needed no sign-in keeps no account after the App comes to need one, and must still run only the App's own actions
+  const accountless = route.provider !== 'universe' && !connection.providerAccountId;
+  const noAccount = accountless && (await resolveApp(toolkit))?.connect === 'none';
+  // Each tool the call names is checked (a batch is its tools, not its own wrapper), the link's own tools too (they are not this App's, so a
+  // batch holding one is refused); an empty batch is checked by its own name
+  const named = toolsOfCall(input.tool, input.arguments);
+  if (accountless && !(await allActionsOfApp(toolkit, named.length > 0 ? named : [input.tool]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
+  // A connection made while the App needed no sign-in, after the App comes to need one: it is never run with no account (the provider would
+  // pick an account of its own), so the person is told to connect it again, before anything is counted
+  if (accountless && !noAccount) {
+    await signInNowNeeded(connection.id);
+    return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
+  }
+
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {
     const request = { person: input.ownerId, tool: input.tool, arguments: input.arguments, providerAccountId: connection.providerAccountId, callId: input.callId };
-    const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount: !connection.providerAccountId && (await resolveApp(toolkit))?.connect === 'none' });
+    const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount });
     await recordOutcome(written.eventId, toolkit, written.provider, result.ok);
     return { status: 'done', ok: result.ok, data: result.data };
   } catch (error) {
