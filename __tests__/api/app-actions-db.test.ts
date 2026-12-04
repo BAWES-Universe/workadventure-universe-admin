@@ -550,20 +550,27 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       expect(end[0]).toEqual(end[1]);
     });
 
-    it('drops the Asks first Universe held for a money action once the App is no longer a money App: the action follows its heading again', async () => {
-      const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
+    it('drops the Asks first Universe held for a money action once the App is no longer a money App: the action follows its heading again, and a person’s own Asks first stays', async () => {
+      const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_REFUND', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
       await prisma.botMcpServer.update({ where: { id: serverId }, data: { changeSetting: 'asksFirst', deleteSendSetting: 'rightAway' } });
-      await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 2, providerOrder: 0 } });
+      await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 3, providerOrder: 0 } });
       try {
-        await prisma.appAction.updateMany({ where: { toolkit: KEY, slug: `${U}_GET_CHARGE` }, data: { heading: 'deletesOrSends' } });
+        await prisma.appAction.updateMany({ where: { toolkit: KEY, slug: { in: [`${U}_GET_CHARGE`, `${U}_GET_REFUND`] } }, data: { heading: 'deletesOrSends' } });
         await ensureAppActionTools(serverId, 0, true);
         expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst', settingByPerson: false });
+        // A person's own Asks first, on a money action and on a look-up: theirs, kept whatever the App's groups
+        expect((await patch(serverId, await toolId(serverId, 'GET_REFUND'), { setting: 'asksFirst' })).status).toBe(200);
+        expect((await patch(serverId, await toolId(serverId, 'GET_PROFILE'), { setting: 'asksFirst' })).status).toBe(200);
         // The App leaves the money group: at once in the judge, and on the next read for the bot server, with no forced sync
         await prisma.providerApp.update({ where: { key: KEY }, data: { groups: ['other'] } });
         expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'deletesOrSends', setting: 'rightAway' });
         expect((await readServerTools(saraBrick, serverId)).tools.find((tool) => tool.name === `${U}_GET_CHARGE`)).toMatchObject({ setting: null });
         expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).toMatchObject({ setting: null, settingByPerson: false });
         expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'rightAway' });
+        for (const name of ['GET_REFUND', 'GET_PROFILE']) {
+          expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_${name}` } })).toMatchObject({ setting: 'asksFirst', settingByPerson: true });
+          expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_${name}`)).toMatchObject({ setting: 'asksFirst' });
+        }
         // Nothing left to drop: the next read changes nothing
         expect(await ensureAppActionTools(serverId)).toBe(false);
       } finally {
