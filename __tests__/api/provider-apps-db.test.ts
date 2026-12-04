@@ -1023,15 +1023,23 @@ run('every App the provider lists, in a real database', () => {
         await finished;
       }, { timeout: 20_000 });
       await read;
-      // Another connect reads the setup at the same time, not after the first
-      expect(await prisma.$transaction((tx) => setupNowIn(tx, 'buffer'), { timeout: 5_000 })).toBeNull();
       let saved = false;
-      const save = changeReadyMadeApps({ apps: { buffer: { authConfigId: 'ac_first' } } }, boss).then(() => (saved = true));
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      expect(saved).toBe(false);
-      finish();
-      await connect;
-      await save;
+      let save: Promise<unknown> = Promise.resolve();
+      try {
+        // Another connect reads the setup at the same time, not after the first
+        expect(await prisma.$transaction((tx) => setupNowIn(tx, 'buffer'), { timeout: 5_000 })).toBeNull();
+        save = changeReadyMadeApps({ apps: { buffer: { authConfigId: 'ac_first' } } }, boss).then(() => (saved = true));
+        // Seen waiting on the lock itself (not merely not finished yet), for up to 5 seconds
+        const waiting = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`)[0].n > 0;
+        const until = Date.now() + 5_000;
+        while (!saved && !(await waiting()) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(await waiting()).toBe(true);
+        expect(saved).toBe(false);
+      } finally {
+        finish();
+        await connect;
+        await save;
+      }
       expect(saved).toBe(true);
       expect(await prisma.$transaction((tx) => setupNowIn(tx, 'buffer'))).toBe('ac_first');
       forget();
