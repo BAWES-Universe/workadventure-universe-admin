@@ -80,8 +80,8 @@ export async function appCallIsPaused(botId: string, callId: string | null | und
 }
 
 /** True while computers are paused: no new job starts, and a job in line waits with its work saved. */
-export async function computersArePaused(): Promise<boolean> {
-  return (await readRow(KEYS.computers)).paused;
+export async function computersArePaused(db: SettingsDb = prisma): Promise<boolean> {
+  return (await readRow(KEYS.computers, db)).paused;
 }
 
 async function writeRow(key: string, value: Record<string, unknown>, userId: string): Promise<void> {
