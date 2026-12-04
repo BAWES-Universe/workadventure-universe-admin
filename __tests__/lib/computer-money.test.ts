@@ -43,9 +43,11 @@ jest.mock('@/lib/meter-allowance', () => ({
 }));
 jest.mock('@/lib/capability-pause', () => ({ computersArePaused: jest.fn().mockResolvedValue(false) }));
 jest.mock('@/lib/computer', () => ({ isWindingDown: jest.fn().mockResolvedValue(false) }));
+jest.mock('@/lib/computer-provider', () => ({ getComputerProvider: jest.fn(() => ({ microsPerMinute: () => 6_000 })) }));
 
 import { envelopeIn } from '@/lib/meter-allowance';
 import { computersArePaused } from '@/lib/capability-pause';
+import { isWindingDown } from '@/lib/computer';
 
 const envelope = (over: Partial<Envelope> = {}): Envelope => ({
   committedMicros: 290_000,
@@ -119,6 +121,12 @@ describe('what blocks new work', () => {
     expect(line.headline).toMatch(/cannot cover the next step/);
   });
   it('says every slot is busy only when money is fine', () => expect(base({ running: 3 }).state).toBe('slots_busy'));
+  it('does not say open when the money left cannot cover the first stretch a start asks for', () => {
+    // 10 minutes at 6,000 micros a minute is 60,000; 40,000 is left
+    const line = base({ startRoomMicros: 60_000 }, budgetPartsOf(envelope({ totalMicros: 0 }), 2_400_000 + 40_000, 60_000));
+    expect(line.state).toBe('budget_too_small');
+    expect(line.detail).toMatch(/needs about \$0\.06/);
+  });
 });
 
 describe('the read-only look', () => {
@@ -190,6 +198,22 @@ describe('the read-only look', () => {
     const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
     expect(view.crossCheck.ok).toBe(false);
     expect(view.crossCheck.rows[0].same).toBe(false);
+  });
+
+  it('reads the team blockers inside the same snapshot, and a failed read fails the look instead of showing open', async () => {
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect((computersArePaused as jest.Mock).mock.calls[0][0]).toHaveProperty('appSetting');
+    expect((isWindingDown as jest.Mock).mock.calls[0][0]).toHaveProperty('appSetting');
+    expect(view.work.state).toBe('open');
+    (isWindingDown as jest.Mock).mockRejectedValueOnce(new Error('db down'));
+    await expect(readComputerMoney(new Date('2026-12-04T18:00:00Z'))).rejects.toThrow('db down');
+  });
+
+  it('counts the slots as admission does (held rooms), not the job table', async () => {
+    (envelopeIn as jest.Mock).mockResolvedValue(envelope({ jobsRunning: 3 }));
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect(view.jobs.running).toBe(1);
+    expect(view.work.state).toBe('slots_busy');
   });
 
   it('puts the pause above everything on the work line', async () => {

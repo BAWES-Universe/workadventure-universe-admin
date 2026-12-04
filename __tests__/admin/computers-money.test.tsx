@@ -92,6 +92,18 @@ describe('Computers and money (read only)', () => {
     expect(parts.some((part) => part.id === 'available')).toBe(false);
   });
 
+  it('draws the bar from the counted parts and marks where the budget ends when the month is over', async () => {
+    answer(200, view({ budget: { ...view().budget, budgetMicros: 2_000_000, availableMicros: 0, shortfallMicros: 400_000 } }));
+    render(<ComputersAndMoney />);
+    await screen.findByTestId('money-bar');
+    const bar = screen.getByTestId('money-bar');
+    const widths = Array.from(bar.children).map((child) => parseFloat((child as HTMLElement).style.width));
+    // the five counted parts fill the bar: no extra slice for the shortfall
+    expect(widths.reduce((a, b) => a + b, 0)).toBeCloseTo(100, 5);
+    expect(bar.children).toHaveLength(5);
+    expect(parseFloat(screen.getByTestId('money-budget-marker').style.left)).toBeCloseTo((2_000_000 / 2_400_000) * 100, 3);
+  });
+
   it('has no Available or Over part when no budget is set', () => {
     const data = view({ budget: { ...view().budget, budgetMicros: null, availableMicros: 0, shortfallMicros: 0 } });
     expect(segmentsOf(data).map((part) => part.id)).toEqual(['spent', 'held', 'awaiting', 'disks', 'reserve']);

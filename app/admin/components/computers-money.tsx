@@ -38,23 +38,32 @@ export function segmentsOf(view: ComputerMoney): Segment[] {
   if (b.budgetMicros === null) return parts;
   parts.push(
     b.shortfallMicros > 0
-      ? { id: 'over', label: 'Over the budget', micros: b.shortfallMicros, tone: 'bg-red-500', note: 'Counted beyond the monthly budget' }
+      ? { id: 'over', label: 'Over the budget', micros: b.shortfallMicros, tone: 'bg-red-500', note: 'Beyond the line where the budget ends' }
       : { id: 'available', label: 'Available under this month’s budget', micros: b.availableMicros, tone: 'bg-emerald-500', note: 'What new work can still use' },
   );
   return parts;
 }
 
-function Bar({ segments }: { segments: Segment[] }) {
-  const whole = segments.reduce((sum, part) => sum + part.micros, 0);
+/**
+ * The bar is the month's budget. The parts that are counted (everything but a shortfall) share it; a month already over its budget is shown with the bar as wide as what is
+ * counted and a marker where the budget ends, so the proportions stay true and the shortfall is the part beyond the marker, never an extra slice.
+ */
+function Bar({ segments, budgetMicros }: { segments: Segment[]; budgetMicros: number | null }) {
+  const counted = segments.filter((part) => part.id !== 'over');
+  const whole = counted.reduce((sum, part) => sum + part.micros, 0);
+  const marker = budgetMicros !== null && segments.some((part) => part.id === 'over') && whole > 0 ? (budgetMicros / whole) * 100 : null;
   return (
-    <div className="flex h-5 w-full overflow-hidden rounded-full border border-border" aria-hidden="true" data-testid="money-bar">
-      {whole > 0 ? (
-        segments
-          .filter((part) => part.micros > 0)
-          .map((part) => <span key={part.id} className={part.tone} style={{ width: `${(part.micros / whole) * 100}%` }} title={`${part.label}: ${money(part.micros)}`} />)
-      ) : (
-        <span className="w-full bg-muted" />
-      )}
+    <div className="relative" aria-hidden="true">
+      <div className="flex h-5 w-full overflow-hidden rounded-full border border-border" data-testid="money-bar">
+        {whole > 0 ? (
+          counted
+            .filter((part) => part.micros > 0)
+            .map((part) => <span key={part.id} className={part.tone} style={{ width: `${(part.micros / whole) * 100}%` }} title={`${part.label}: ${money(part.micros)}`} />)
+        ) : (
+          <span className="w-full bg-muted" />
+        )}
+      </div>
+      {marker !== null && <span className="absolute -top-1 bottom-[-4px] w-0.5 rounded bg-red-500" style={{ left: `${marker}%` }} data-testid="money-budget-marker" title="The budget ends here" />}
     </div>
   );
 }
@@ -96,7 +105,6 @@ export function ComputersAndMoney() {
   const [state, setState] = useState<'loading' | 'off' | 'failed' | 'ready'>('loading');
 
   const load = useCallback(async () => {
-    setState((current) => (current === 'ready' ? current : 'loading'));
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch('/api/admin/computer-money', { cache: 'no-store' });
@@ -119,7 +127,17 @@ export function ComputersAndMoney() {
 
   if (state === 'off') return null;
   if (state === 'loading') return <LoadingRows label="computers and money" rows={3} />;
-  if (state === 'failed' || !view) return <LoadError label="computers and money" retry={() => void load()} />;
+  if (state === 'failed' || !view) {
+    return (
+      <LoadError
+        label="computers and money"
+        retry={() => {
+          setState('loading');
+          void load();
+        }}
+      />
+    );
+  }
 
   const { budget, work, jobs, settings } = view;
   const segments = segmentsOf(view);
@@ -167,7 +185,7 @@ export function ComputersAndMoney() {
             {budget.budgetMicros === null ? 'Not set' : money(budget.budgetMicros)}
           </span>
         </div>
-        <Bar segments={segments} />
+        <Bar segments={segments} budgetMicros={budget.budgetMicros} />
         {/* Desktop: every part, labelled, with its amount */}
         <ul className="hidden gap-1.5 sm:grid" data-testid="money-parts">
           {segments.map((part) => (

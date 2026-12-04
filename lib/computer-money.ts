@@ -4,6 +4,8 @@ import { envelopeIn, USUAL_CALL_ROOM_MICROS, type Envelope } from '@/lib/meter-a
 import { MEMBER_ALLOWANCE_LATER_KEY, METER_RANGES, missingSettings, monthOf, nextMonthStart } from '@/lib/meter-values';
 import { computersArePaused } from '@/lib/capability-pause';
 import { isWindingDown } from '@/lib/computer';
+import { getComputerProvider } from '@/lib/computer-provider';
+import { roomFor } from '@/lib/computer-values';
 
 /**
  * "Computers and money", read only (stage 1 of the v5.1 design: money-model-v5-1.md).
@@ -141,13 +143,15 @@ export function budgetPartsOf(envelope: Envelope, budgetMicros: number | null, u
 const dollars = (micros: number): string => `$${(micros / 1_000_000).toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /** What blocks new work right now, the problem first. Pure: the same inputs always give the same sentence. */
-export function workLineOf(input: { paused: boolean; winding: boolean; missing: string[]; parts: BudgetParts; running: number; slotsAll: number | null }): WorkLine {
+export function workLineOf(input: { paused: boolean; winding: boolean; missing: string[]; parts: BudgetParts; running: number; slotsAll: number | null; startRoomMicros?: number }): WorkLine {
   if (input.paused) return { state: 'paused', headline: 'New computer work is paused by the team.', detail: 'Jobs in line wait with their work saved. Resuming computers starts them in turn.' };
   if (input.winding) return { state: 'winding_down', headline: 'A wind-down is on: no computer takes new work.', detail: null };
   if (input.missing.length > 0 || input.parts.budgetMicros === null) {
     return { state: 'not_set', headline: 'New computer work cannot start: a setting is still empty.', detail: 'Computers open only once their controls have a number. Nothing is assumed.' };
   }
   const left = input.parts.availableMicros;
+  // What a start really asks for: the first stretch of the machine, never less than one call of the usual size (a start is refused for the pool when this much does not fit)
+  const needed = Math.max(USUAL_CALL_ROOM_MICROS, input.startRoomMicros ?? 0);
   if (left <= 0) {
     return {
       state: 'budget',
@@ -155,15 +159,15 @@ export function workLineOf(input: { paused: boolean; winding: boolean; missing: 
       detail: `${dollars(input.parts.totalMicros)} is counted against a ${dollars(input.parts.budgetMicros)} budget. Topping up an account does not clear this; raising the budget does.`,
     };
   }
-  if (left < USUAL_CALL_ROOM_MICROS) {
+  if (left < needed) {
     return {
       state: 'budget_too_small',
       headline: 'The monthly budget cannot cover the next step.',
-      detail: `${dollars(left)} is left, and one step of the usual size needs about ${dollars(USUAL_CALL_ROOM_MICROS)}. This is our limit, not an empty account.`,
+      detail: `${dollars(left)} is left, and the next start needs about ${dollars(needed)}. This is our limit, not an empty account.`,
     };
   }
   if (input.slotsAll !== null && input.running >= input.slotsAll) {
-    return { state: 'slots_busy', headline: 'Every computer slot is busy.', detail: `${input.running} of ${input.slotsAll} jobs are running; waiting jobs start in turn as slots free up.` };
+    return { state: 'slots_busy', headline: 'Every computer slot is busy.', detail: `${input.running} of ${input.slotsAll} slots are held; waiting jobs start in turn as slots free up.` };
   }
   return { state: 'open', headline: 'New computer work can start now.', detail: `${dollars(left)} is available under this month's budget, enough for Bricks that already have a computer. A Brick without one also needs room for its disk for a month.` };
 }
@@ -218,6 +222,9 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
       // The database itself refuses any write made in this look, so "read only" does not rest on this file being careful
       await tx.$executeRaw`SET TRANSACTION READ ONLY`;
       const settings = await getMeterSettingsStrict(tx);
+      // The team's own blockers are read in the same snapshot; a read that fails fails the whole look (a 500), never a green line
+      const paused = await computersArePaused(tx);
+      const winding = await isWindingDown(tx);
       const envelope = await envelopeIn(tx, now, settings);
       const again = await recount(tx, now);
       const saved = await tx.appSetting.findUnique({ where: { key: 'meter' }, select: { value: true } });
@@ -237,12 +244,12 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
         tx.computerJob.count({ where: { ...ended, endedBy: 'rule' } }),
       ]);
       const stopped = { budget: stoppedByBudget, allowance: stoppedByAllowance, rule: stoppedByRule };
-      return { settings, envelope, again, saved: saved?.value ?? null, lastChange, queue, stopped };
+      return { settings, envelope, again, saved: saved?.value ?? null, lastChange, queue, stopped, paused, winding };
     },
     { isolationLevel: 'RepeatableRead', maxWait: 5_000, timeout: 20_000 },
   );
 
-  const { settings, envelope, again, saved, lastChange, queue, stopped } = snapshot;
+  const { settings, envelope, again, saved, lastChange, queue, stopped, paused, winding } = snapshot;
   const missing = missingSettings(settings) as string[];
   const parts = budgetPartsOf(envelope, settings.poolCeilingMicros, again.unbookedPauses);
 
@@ -261,8 +268,6 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
     slotsAll: settings.atOnceAll,
     slotsMember: settings.atOnceMember,
   };
-
-  const [paused, winding] = await Promise.all([computersArePaused().catch(() => false), isWindingDown().catch(() => false)]);
 
   const savedRecord = saved && typeof saved === 'object' && !Array.isArray(saved) ? (saved as Record<string, unknown>) : {};
   const later = savedRecord[MEMBER_ALLOWANCE_LATER_KEY] as { micros?: unknown; from?: unknown } | undefined;
@@ -299,7 +304,8 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
       missing,
     },
     budget: parts,
-    work: workLineOf({ paused, winding, missing, parts, running: jobs.running, slotsAll: jobs.slotsAll }),
+    // Slots as admission counts them: a waiting job can hold a live reservation too, so the job table's running count is only informational
+    work: workLineOf({ paused, winding, missing, parts, running: envelope.jobsRunning, slotsAll: jobs.slotsAll, startRoomMicros: roomFor(settings.renewMinutes, getComputerProvider()?.microsPerMinute() ?? null) }),
     jobs,
     unpricedCalls: envelope.unknownEvents,
     funding: { read: false, note: 'Account balances are not read on this screen yet. Nothing here depends on them.' },

@@ -3870,15 +3870,15 @@ export interface WindDownStatus {
   machinesLeft: number;
 }
 
-async function windDownFlag(): Promise<{ on: boolean; since: string | null; by: string | null }> {
-  const row = await prisma.appSetting.findUnique({ where: { key: WIND_DOWN_KEY } });
+async function windDownFlag(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<{ on: boolean; since: string | null; by: string | null }> {
+  const row = await db.appSetting.findUnique({ where: { key: WIND_DOWN_KEY } });
   const value = (row?.value && typeof row.value === 'object' ? row.value : {}) as { on?: unknown; since?: unknown; by?: unknown };
   return { on: value.on === true, since: typeof value.since === 'string' ? value.since : null, by: typeof value.by === 'string' ? value.by : null };
 }
 
 /** True while the team's wind-down is on: no computer takes new work, and none is given. */
-export async function isWindingDown(): Promise<boolean> {
-  return (await windDownFlag()).on;
+export async function isWindingDown(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<boolean> {
+  return (await windDownFlag(db)).on;
 }
 
 /**
