@@ -2,8 +2,9 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
 /**
- * Connections that recorded no kind (connect_kind NULL) are given one, once, by the rule the migration used for those made before the kind
- * was kept: every ready-made App was connected by signing in, through a super admin's own setup ('setup') while one stood for the App
+ * Connections that recorded no kind (connect_kind NULL) are given one, once, by the rule the migrations used for those made before the kind
+ * was kept: one with no account was made with no sign-in ('none', the managed rate, whatever setup is saved for the App: a stale one never
+ * applies to a no-sign-in App); any other was connected by signing in, through a super admin's own setup ('setup') while one stood for the App
  * (app_settings 'ready-made-apps', apps.<key>.authConfigId), else 'signIn'. Never 'key', so no such connection leaves the monthly ceilings.
  * The release before this one writes connections with no kind while both run, so the same rule is run again when this release starts, and
  * on the first priced use of a connection it missed: its price tier is frozen when it is first seen and never follows a setup added or
@@ -11,6 +12,7 @@ import { prisma } from '@/lib/db';
  */
 const freeze = (only: Prisma.Sql) => prisma.$executeRaw`
   UPDATE "app_connections" c SET "connect_kind" = CASE
+      WHEN c."provider_account_id" IS NULL THEN 'none'
       WHEN NULLIF((SELECT s."value" -> 'apps' -> c."provider_toolkit" ->> 'authConfigId' FROM "app_settings" s WHERE s."key" = 'ready-made-apps'), '') IS NOT NULL THEN 'setup'
       ELSE 'signIn'
     END

@@ -36,7 +36,7 @@ async function sara(): Promise<{ id: string; brickId: string }> {
 }
 
 /** A ready-made app this person connected and gave to the Brick. */
-async function connect(owner: string, botId: string, over: { name?: string; toolkit?: string; confirmed?: boolean; enabled?: boolean; connectKind?: string } = {}) {
+async function connect(owner: string, botId: string, over: { name?: string; toolkit?: string; confirmed?: boolean; enabled?: boolean; connectKind?: string; account?: string | null } = {}) {
   const connection = await prisma.appConnection.create({
     data: {
       ownerId: owner,
@@ -44,7 +44,7 @@ async function connect(owner: string, botId: string, over: { name?: string; tool
       serverUrl: 'https://app.example.test/link',
       source: 'ready_made',
       providerToolkit: over.toolkit ?? 'notion',
-      providerAccountId: 'acct',
+      providerAccountId: over.account === undefined ? 'acct' : over.account,
       providerConfirmedAt: over.confirmed === false ? null : new Date(),
       connectKind: over.connectKind ?? null,
     },
@@ -255,6 +255,23 @@ run('choosing the way by expected cost, in a real database', () => {
       expect((await connectedApp(without.brickId, 'Notion'))!.stepMicros).toBe(managed);
       // Never one that leaves the ceilings
       expect((await connectedApp(without.brickId, 'Notion'))!.capExempt).toBe(false);
+    });
+
+    it('gives a connection with no account none, priced at the managed rate, whatever setup is saved for its App (a stale one never applies)', async () => {
+      const managed = await sara();
+      await setup(false);
+      await connect(managed.id, managed.brickId, { connectKind: 'signIn' });
+      const rate = (await connectedApp(managed.brickId, 'Notion'))!.stepMicros;
+      const accountless = await sara();
+      await setup(true);
+      await connect(accountless.id, accountless.brickId, { account: null });
+      expect((await connectedApp(accountless.brickId, 'Notion'))!.stepMicros).toBe(rate);
+      expect(await kindOf(accountless.id)).toBe('none');
+      // The start-up run gives one the same
+      const swept = await sara();
+      await connect(swept.id, swept.brickId, { account: null });
+      await freezeConnectKinds();
+      expect(await kindOf(swept.id)).toBe('none');
     });
 
     it('is given its kind when the release starts, by the same rule, and running that again changes nothing', async () => {
