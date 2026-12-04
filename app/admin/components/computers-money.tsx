@@ -28,9 +28,9 @@ interface Segment {
 export function segmentsOf(view: ComputerMoney): Segment[] {
   const b = view.budget;
   const parts: Segment[] = [
-    { id: 'spent', label: 'Spent', micros: b.spentMicros, tone: 'bg-slate-600', note: 'Settled computer spending this month' },
+    { id: 'spent', label: 'Spent', micros: b.spentMicros, tone: 'bg-slate-600', note: 'Every cost recorded this month' },
     { id: 'held', label: 'Held for active work', micros: b.heldMicros, tone: 'bg-sky-500', note: 'Room held for steps that have not happened yet' },
-    { id: 'awaiting', label: 'Awaiting settlement', micros: b.awaitingMicros, tone: 'bg-amber-500', note: 'Spent or held, not settled with the provider yet' },
+    { id: 'awaiting', label: 'Awaiting settlement', micros: b.awaitingMicros, tone: 'bg-amber-500', note: 'Holds that ran out and paused time not yet booked: no final figure yet' },
     { id: 'disks', label: 'Kept disks', micros: b.disksMicros, tone: 'bg-violet-500', note: 'What the disks we keep cost for a month' },
     { id: 'reserve', label: 'Safety reserve', micros: b.reserveMicros, tone: 'bg-zinc-400', note: 'Kept back, never given to new work' },
   ];
@@ -290,7 +290,7 @@ export function ComputersAndMoney() {
 
       {view.unpricedCalls > 0 && (
         <Line icon="unknown" title={`${plural(view.unpricedCalls, 'model call')} with no price yet this month`} testId="money-unpriced">
-          Today these count as $0 in the totals above while their room stays set aside. A separate, tested correction handles them; nothing about it is switched on here.
+          Today these count as $0 in the totals above and in the member’s allowance; the room held for them was closed when they ended. A separate, tested correction handles them; nothing about it is switched on here.
         </Line>
       )}
 

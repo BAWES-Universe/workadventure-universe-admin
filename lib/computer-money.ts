@@ -58,7 +58,7 @@ export interface JobCounts {
   pausedByMember: number;
   /** Paused because the member's month or a limit they set ran out: carries on by itself under the 23 Nov rule. */
   pausedByMonthOrRule: number;
-  /** Stopped in the last STOPPED_RECENTLY_DAYS days by a limit and not carried on by a Try again: stay stopped until the member asks again. */
+  /** Stopped in the last STOPPED_RECENTLY_DAYS days by a limit (ended by the pool, or with a pool_busy refusal) and not carried on by a Try again: stay stopped until the member asks again. */
   stoppedRecentlyByBudget: number;
   stoppedRecentlyByAllowance: number;
   stoppedRecentlyByRule: number;
@@ -100,7 +100,7 @@ export interface ComputerMoney {
   budget: BudgetParts;
   work: WorkLine;
   jobs: JobCounts;
-  /** Model calls this month with no price known yet: counted as $0 by the totals today (their reserved room stays set aside until settlement). */
+  /** Model calls this month with no price known yet: they count $0 in the totals and in the member's allowance today (the room held for them was closed when they ended). */
   unpricedCalls: number;
   /** Funding accounts are read in a later stage; this screen says so and does not guess. */
   funding: { read: false; note: string };
@@ -111,20 +111,28 @@ export interface ComputerMoney {
 
 const asNumber = (value: bigint | number | null | undefined): number => (value === null || value === undefined ? 0 : Number(value));
 
-/** The parts of the budget from one envelope; the parts plus the shortfall always add up to the larger of the budget and what is counted. */
-export function budgetPartsOf(envelope: Envelope, budgetMicros: number | null): BudgetParts {
+/**
+ * The parts of the budget from one envelope; the parts plus the shortfall always add up to the larger of the budget and what is counted.
+ *
+ * Nothing in Orbit settles a meter event yet (`settleEventsThrough` has no caller), so every recorded cost sits in the envelope's "not settled" sum. "Spent" is therefore every recorded cost
+ * this month, settled or not; "Awaiting settlement" is only what has no final figure: holds that lapsed without being settled or released, and paused stretches not yet in the books
+ * (`unbookedPauses`, read in the same snapshot).
+ */
+export function budgetPartsOf(envelope: Envelope, budgetMicros: number | null, unbookedPauses = 0): BudgetParts {
   const total = envelope.committedMicros + envelope.reservedMicros + envelope.unsettledMicros + envelope.keptStorageMicros + envelope.reserveMicros;
   const budget = budgetMicros ?? 0;
+  const awaiting = envelope.lapsed.micros + unbookedPauses;
+  const recorded = envelope.committedMicros + (envelope.unsettledMicros - awaiting);
   return {
     budgetMicros,
-    spentMicros: envelope.committedMicros,
+    spentMicros: recorded,
     heldMicros: envelope.reservedMicros,
-    awaitingMicros: envelope.unsettledMicros,
+    awaitingMicros: awaiting,
     disksMicros: envelope.keptStorageMicros,
     reserveMicros: envelope.reserveMicros,
     availableMicros: Math.max(0, budget - total),
     shortfallMicros: Math.max(0, total - budget),
-    setAsideMicros: envelope.reservedMicros + envelope.unsettledMicros + envelope.keptStorageMicros + envelope.reserveMicros,
+    setAsideMicros: envelope.reservedMicros + awaiting + envelope.keptStorageMicros + envelope.reserveMicros,
     totalMicros: total,
   };
 }
@@ -156,7 +164,7 @@ export function workLineOf(input: { paused: boolean; winding: boolean; missing: 
   if (input.slotsAll !== null && input.running >= input.slotsAll) {
     return { state: 'slots_busy', headline: 'Every computer slot is busy.', detail: `${input.running} of ${input.slotsAll} jobs are running; waiting jobs start in turn as slots free up.` };
   }
-  return { state: 'open', headline: 'New computer work can start now.', detail: `${dollars(left)} is available under this month's budget.` };
+  return { state: 'open', headline: 'New computer work can start now.', detail: `${dollars(left)} is available under this month's budget, enough for Bricks that already have a computer. A Brick without one also needs room for its disk for a month.` };
 }
 
 interface Recount {
@@ -216,11 +224,16 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
       const queue = await tx.computerJob.groupBy({ by: ['status', 'queuedFor', 'pausedWhy'], where: { status: { in: ['queued', 'running'] } }, _count: { _all: true } });
       // A job that was tried again is one logical job: only the newest of a chain is counted, so a Try again never shows twice
       const since = new Date(now.getTime() - STOPPED_RECENTLY_DAYS * 24 * 60 * 60 * 1000);
-      const stopped = await tx.computerJob.groupBy({
-        by: ['endedBy'],
-        where: { status: { in: ['stopped', 'failed'] }, endedBy: { in: ['pool', 'allowance', 'rule'] }, endedAt: { gte: since }, continuedBy: { is: null } },
-        _count: { _all: true },
-      });
+      // A job whose model calls the budget refused mid-run (503 pool_busy) is ended by the runner as failed with no limit named, so a limit is counted by what really happened: ended by the pool at a renewal,
+      // or had a pool_busy refusal in the window. Distinct jobs, and a job that was tried again is counted through its newest copy only.
+      const ended = { status: { in: ['stopped', 'failed'] }, endedAt: { gte: since }, continuedBy: { is: null } };
+      const refusedByPool = { faults: { some: { reason: 'pool_busy', at: { gte: since } } } };
+      const [stoppedByBudget, stoppedByAllowance, stoppedByRule] = await Promise.all([
+        tx.computerJob.count({ where: { ...ended, OR: [{ endedBy: 'pool' }, refusedByPool] } }),
+        tx.computerJob.count({ where: { ...ended, endedBy: 'allowance', NOT: refusedByPool } }),
+        tx.computerJob.count({ where: { ...ended, endedBy: 'rule', NOT: refusedByPool } }),
+      ]);
+      const stopped = { budget: stoppedByBudget, allowance: stoppedByAllowance, rule: stoppedByRule };
       return { settings, envelope, again, saved: saved?.value ?? null, lastChange, queue, stopped };
     },
     { isolationLevel: 'RepeatableRead', maxWait: 5_000, timeout: 20_000 },
@@ -228,10 +241,9 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
 
   const { settings, envelope, again, saved, lastChange, queue, stopped } = snapshot;
   const missing = missingSettings(settings) as string[];
-  const parts = budgetPartsOf(envelope, settings.poolCeilingMicros);
+  const parts = budgetPartsOf(envelope, settings.poolCeilingMicros, again.unbookedPauses);
 
   const count = (match: (row: { status: string; queuedFor: string | null; pausedWhy: string | null }) => boolean): number => queue.filter(match).reduce((sum, row) => sum + row._count._all, 0);
-  const stoppedBy = (why: string): number => stopped.filter((row) => row.endedBy === why).reduce((sum, row) => sum + row._count._all, 0);
   const waiting = (row: { status: string; queuedFor: string | null }) => row.status === 'queued' && row.queuedFor !== 'paused';
   const jobs: JobCounts = {
     running: count((row) => row.status === 'running'),
@@ -240,9 +252,9 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
     waitingForAllowance: count((row) => waiting(row) && row.queuedFor === 'allowance'),
     pausedByMember: count((row) => row.status === 'queued' && row.queuedFor === 'paused' && row.pausedWhy === 'person'),
     pausedByMonthOrRule: count((row) => row.status === 'queued' && row.queuedFor === 'paused' && (row.pausedWhy === 'allowance' || row.pausedWhy === 'rule')),
-    stoppedRecentlyByBudget: stoppedBy('pool'),
-    stoppedRecentlyByAllowance: stoppedBy('allowance'),
-    stoppedRecentlyByRule: stoppedBy('rule'),
+    stoppedRecentlyByBudget: stopped.budget,
+    stoppedRecentlyByAllowance: stopped.allowance,
+    stoppedRecentlyByRule: stopped.rule,
     slotsAll: settings.atOnceAll,
     slotsMember: settings.atOnceMember,
   };
@@ -258,8 +270,8 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
   const sumOfParts = parts.spentMicros + parts.heldMicros + parts.awaitingMicros + parts.disksMicros + parts.reserveMicros;
   const leftByRule = Math.max(0, (settings.poolCeilingMicros ?? 0) - envelope.totalMicros);
   const rows: CheckRow[] = [
-    moneyRow('Spent this month (settled)', envelope.committedMicros, again.committed),
-    moneyRow('Awaiting settlement (spent not settled, lapsed holds, paused stretches not booked)', envelope.unsettledMicros, again.unsettledEvents + again.lapsed + again.unbookedPauses),
+    moneyRow('Spent this month (every recorded cost)', parts.spentMicros, again.committed + again.unsettledEvents),
+    moneyRow('Awaiting settlement (lapsed holds and paused stretches not yet booked)', parts.awaitingMicros, again.lapsed + again.unbookedPauses),
     moneyRow('Held for active work', envelope.reservedMicros, again.live),
     { label: 'The parts add up to what the admission rule counts', rule: dollars(envelope.totalMicros), recount: dollars(sumOfParts), same: envelope.totalMicros === sumOfParts },
     { label: 'Available matches the admission rule', rule: dollars(leftByRule), recount: dollars(parts.availableMicros), same: leftByRule === parts.availableMicros },
