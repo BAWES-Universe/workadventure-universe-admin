@@ -1016,9 +1016,11 @@ run('every App the provider lists, in a real database', () => {
       const read = new Promise<void>((resolve) => (reading = resolve));
       let finish!: () => void;
       const finished = new Promise<void>((resolve) => (finish = resolve));
-      // A connect that has read the setup (none saved) and has not ended yet
+      // A connect that has read the setup (none saved) and has not ended yet, on its own database connection (its process id is kept)
+      let readerPid = 0;
       const connect = prisma.$transaction(async (tx) => {
         expect(await setupNowIn(tx, 'buffer')).toBeNull();
+        readerPid = (await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0].pid;
         reading();
         await finished;
       }, { timeout: 20_000 });
@@ -1029,12 +1031,22 @@ run('every App the provider lists, in a real database', () => {
         // Another connect reads the setup at the same time, not after the first
         expect(await prisma.$transaction((tx) => setupNowIn(tx, 'buffer'), { timeout: 5_000 })).toBeNull();
         save = changeReadyMadeApps({ apps: { buffer: { authConfigId: 'ac_first' } } }, boss).then(() => (saved = true));
-        // Seen waiting on the lock itself (not merely not finished yet), for up to 5 seconds
-        const waiting = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`)[0].n > 0;
+        // The save is seen waiting for the settings' own lock (its key, one bigint: objid is its low 32 bits), held back by THIS connect's
+        // connection and no other: not merely "not finished yet", and not any other lock anyone waits for. Up to 5 seconds; the test fails
+        // if the save is never held back by it (as before the lock, when it went straight through).
+        const blockedByReader = async () =>
+          (
+            await prisma.$queryRaw<{ n: number }[]>`
+              SELECT count(*)::int AS n FROM pg_locks l
+              WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1
+                AND l.objid = (hashtext('ready-made-apps')::bigint & 4294967295)::oid
+                AND ${readerPid}::int = ANY(pg_blocking_pids(l.pid))`
+          )[0].n === 1;
+        expect(readerPid).toBeGreaterThan(0);
         const until = Date.now() + 5_000;
-        while (!saved && !(await waiting()) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
-        expect(await waiting()).toBe(true);
+        while (!saved && !(await blockedByReader()) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
         expect(saved).toBe(false);
+        expect(await blockedByReader()).toBe(true);
       } finally {
         finish();
         await connect;
