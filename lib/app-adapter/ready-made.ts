@@ -22,7 +22,7 @@ import { routeForRun, type RunRoute } from '@/lib/app-routes';
 import type { OwnAppVersion } from '@/lib/app-routes/own-versions';
 import { actionJudgeFor, slugKey } from '@/lib/app-actions/grant';
 import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
-import { readOverrides } from '@/lib/app-adapter/settings';
+import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
 import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
@@ -74,7 +74,9 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
         // So a connection is never confirmed with no account once the App needs a sign-in. (An App a super admin added by hand has no row.)
         const listed = await tx.$queryRaw<{ connect: string }[]>`SELECT "connect" FROM "provider_apps" WHERE "key" = ${key} FOR SHARE`;
         const base = listed[0]?.connect ?? app.baseConnect;
-        const authConfigId = base === 'none' ? null : (app.authConfigId ?? (await readOverrides()).get(key)?.authConfigId ?? null);
+        // The setup as saved now, with its row held too (never the one read with the App before the lock, nor one this process kept): a setup
+        // taken away in between means the App needs it again, and no sign-in is started with the removed one
+        const authConfigId = base === 'none' ? null : await setupNowIn(tx, key);
         const connect = effectiveConnect(base, authConfigId !== null);
         // How the connection is made, kept on it so that its price follows that and not a setup a super admin puts in place (or takes away) later:
         // a sign-in through a super admin's own setup is 'setup'. This is never the key path (connectReadyMadeWithKey is): an App that reads as a key

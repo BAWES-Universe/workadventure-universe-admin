@@ -607,6 +607,23 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       }
     });
 
+    it('keeps an Off an action had from its old heading when the heading it is raised to is Off too, after that heading is loosened', async () => {
+      const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
+      await prisma.botMcpServer.update({ where: { id: serverId }, data: { lookUpSetting: 'off', changeSetting: 'off' } });
+      await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 2, providerOrder: 0 } });
+      try {
+        await ensureAppActionTools(serverId, 0, true);
+        // Saved as the person's own Off, though Changes things is Off as well
+        expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).toMatchObject({ heading: 'changesThings', setting: 'off', settingByPerson: true });
+        // Changes things set to Asks first later: it stays Off, for the bot server and the judge
+        await prisma.botMcpServer.update({ where: { id: serverId }, data: { changeSetting: 'asksFirst' } });
+        expect((await readServerTools(saraBrick, serverId)).tools.find((tool) => tool.name === `${U}_GET_CHARGE`)).toMatchObject({ setting: 'off' });
+        expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'off' });
+      } finally {
+        await prisma.providerApp.deleteMany({ where: { key: KEY } });
+      }
+    });
+
     it('reads the list again once it is a day old: new actions come, gone ones go, and a person’s own choice stays', async () => {
       let list = GMAIL_LIKE();
       const { adapter, serverId, connectionId } = await granted(() => list);

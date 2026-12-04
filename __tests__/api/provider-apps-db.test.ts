@@ -1521,6 +1521,36 @@ run('every App the provider lists, in a real database', () => {
       expect(adapter.startConnect).not.toHaveBeenCalled();
     });
 
+    it('reads the setup as saved at the moment of the connect: one taken away after the App was read starts no sign-in with it', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const { connectReadyMade } = await import('@/lib/app-adapter/ready-made');
+      await saveReadyMadeApps({ apps: { buffer: { authConfigId: 'ac_buffer_own' } } }, boss);
+      forget();
+      expect(await resolveOnApp('buffer')).toMatchObject({ connect: 'signIn', authConfigId: 'ac_buffer_own' });
+      const row = await prisma.appSetting.findUniqueOrThrow({ where: { key: 'ready-made-apps' } });
+      // A super admin takes the setup away after the connect read the App (with its setup) and before its transaction starts
+      const real = prisma.$transaction.bind(prisma);
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+        await prisma.appSetting.update({ where: { key: 'ready-made-apps' }, data: { value: { apps: {} } } });
+        return (real as (...a: unknown[]) => unknown)(...args);
+      }) as never);
+      try {
+        expect(await connectReadyMade(sara, 'buffer', 'https://example.test/back')).toEqual({ needsSetup: true });
+        expect(adapter.startConnect).not.toHaveBeenCalled();
+        spy.mockRestore();
+        // Put back: the connect starts the sign-in through that setup, as a setup connection
+        await prisma.appSetting.update({ where: { key: 'ready-made-apps' }, data: { value: row.value as object } });
+        const made = (await connectReadyMade(sara, 'buffer', 'https://example.test/back')) as { id: string };
+        expect(JSON.stringify(adapter.startConnect.mock.calls[0])).toContain('ac_buffer_own');
+        expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: made.id } })).connectKind).toBe('setup');
+      } finally {
+        spy.mockRestore();
+        await saveReadyMadeApps({ apps: { buffer: null } }, boss);
+        forget();
+      }
+    });
+
     it('never confirms a connection with no account for an App the list says needs a sign-in, even when the App read before said it needed none', async () => {
       const adapter = fake();
       setAdapterForTests(adapter);

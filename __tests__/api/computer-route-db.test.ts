@@ -78,7 +78,19 @@ run('choosing the way by expected cost, in a real database', () => {
     process.env.COMPUTER_PROVIDER = env;
     await prisma.brickComputer.deleteMany({ where: { bot: { ownerId: { in: people } } } });
     await prisma.user.deleteMany({ where: { id: { in: people } } });
+    await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
+    if (savedSetups) await prisma.appSetting.create({ data: { key: savedSetups.key, value: savedSetups.value as object } });
     await prisma.$disconnect();
+  });
+
+  // A super admin's setups (app_settings 'ready-made-apps'), set by a test that needs one: what the database held is put back after
+  let savedSetups: Awaited<ReturnType<typeof prisma.appSetting.findUnique>> = null;
+  const setup = async (on: boolean) => {
+    await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
+    if (on) await prisma.appSetting.create({ data: { key: 'ready-made-apps', value: { apps: { notion: { authConfigId: 'ac_test_setup' } } } } });
+  };
+  beforeAll(async () => {
+    savedSetups = await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } });
   });
 
   const woke = () => provider.calls.filter((call) => call.name === 'create' || call.name === 'wake').length;
@@ -207,6 +219,8 @@ run('choosing the way by expected cost, in a real database', () => {
 
   it('prices a connection that recorded how it was made without reading the list of Apps (a list not read yet never holds up the plan), and gives one that did not its kind once, without reading it either', async () => {
     const person = await sara();
+    // No setup of Notion stands, whatever the database held before: a connection that recorded nothing is a plain sign-in
+    await setup(false);
     await connect(person.id, person.brickId, { connectKind: 'key' });
     const spy = jest.spyOn(prisma.providerApp, 'findUnique');
     try {
@@ -222,18 +236,6 @@ run('choosing the way by expected cost, in a real database', () => {
   });
 
   describe('a connection the release before wrote with no kind', () => {
-    let saved: Awaited<ReturnType<typeof prisma.appSetting.findUnique>> = null;
-    const setup = async (on: boolean) => {
-      await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
-      if (on) await prisma.appSetting.create({ data: { key: 'ready-made-apps', value: { apps: { notion: { authConfigId: 'ac_test_setup' } } } } });
-    };
-    beforeAll(async () => {
-      saved = await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } });
-    });
-    afterAll(async () => {
-      await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
-      if (saved) await prisma.appSetting.create({ data: { key: saved.key, value: saved.value as object } });
-    });
     const kindOf = async (personId: string) => (await prisma.appConnection.findFirstOrThrow({ where: { ownerId: personId } })).connectKind;
 
     it('keeps the price tier it had when first priced: a super admin\u2019s setup added or taken away later never moves it', async () => {

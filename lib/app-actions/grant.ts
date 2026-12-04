@@ -282,7 +282,8 @@ export async function ensureAppActionTools(serverId: string, attempt = 0, force 
           // their older heading said, as a stricter choice carried from before a grant was brought over is theirs
           const inherited = rows.reduce<Setting | null>((acc, tool) => (tool.heading && tool.setting === null && withAskFirst(tool.heading as Heading, tool.name, appGroups) !== tool.heading ? stricterSetting(acc, settings[tool.heading as Heading]) : acc), null);
           const inheritedOff = chosen === null && askFirst && inherited === 'off';
-          const own = chosen === null && (start || askFirst) ? heldChoice(toolkit, entry.slug, entry.heading, settings, appGroups, inherited) : chosen;
+          // An inherited Off is saved as it is, even where the raised heading is Off too: it must stay Off when that heading is loosened later
+          const own = inheritedOff ? 'off' : chosen === null && (start || askFirst) ? heldChoice(toolkit, entry.slug, entry.heading, settings, appGroups, inherited) : chosen;
           const kept = carried(rows, entry.heading, own);
           // The ask-first rule (D2) on a row saved before it held for the action (the App became a money or social App): the judge already
           // reads such a row at least as strictly as the raised heading's setting, and this sync never makes it looser than that. A choice
