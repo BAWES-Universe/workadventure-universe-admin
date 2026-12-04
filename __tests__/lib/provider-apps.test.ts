@@ -134,6 +134,19 @@ describe('names, keys and descriptions', () => {
     expect(app).toMatchObject({ name: 'Bad Name', blurb: 'Line one', categories: ['payment'], groups: ['money'], authSchemes: ['API_KEY'], connect: 'key' });
   });
 
+  it('replaces half of a character on its own (a lone surrogate) in every text the provider sends, and keeps a whole emoji', () => {
+    const high = '\uD83D';
+    const low = '\uDE00';
+    const app = rowFrom({ slug: 'a', name: `Bad${high} Name 😀`, auth_schemes: [`API_KEY${low}`], composio_managed_auth_schemes: [], meta: { description: `Line${low} one${high}`, categories: [{ name: `pay${high}ment` }, `x${low}`] } }, 0)!;
+    // As the database is sent it: no escaped half of a character anywhere in the JSON
+    expect(JSON.stringify(app)).not.toMatch(/\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f])|\\ud[c-f][0-9a-f]{2}/i);
+    expect(app.name).toBe('Bad\uFFFD Name 😀');
+    expect(app.nameKey).toBe('bad\uFFFD name 😀');
+    expect(app.blurb).toBe('Line\uFFFD one\uFFFD');
+    expect(app.categories).toEqual(['pay\uFFFDment', 'x\uFFFD']);
+    expect(app.authSchemes).toEqual(['API_KEY\uFFFD']);
+  });
+
   it('never cuts a character in half (an emoji is two units)', () => {
     const name = cleanName(`${'a'.repeat(254)}😀😀`);
     expect(Array.from(name)).toHaveLength(255);

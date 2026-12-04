@@ -2107,6 +2107,14 @@ run('every App the provider lists, in a real database', () => {
       expect(await prisma.providerApp.count()).toBe(everything.length + 1 - everything.filter((item) => keyOf(item) === 'composio').length);
     });
 
+    it('saves the whole list when one App has half of a character on its own (a lone surrogate) in its text', async () => {
+      const bad = { slug: 'zzhalfchar', name: 'Half\uD83D Char', auth_schemes: ['OAUTH2'], composio_managed_auth_schemes: ['OAUTH2'], no_auth: false, meta: { description: 'Cut\uDE00 here', categories: [{ name: 'pay\uD83Dment' }, 'payment'] } };
+      const { outcome } = await load(fake([...everything, bad]));
+      expect(outcome.status).toBe('refreshed');
+      expect(await prisma.providerApp.findUniqueOrThrow({ where: { key: 'zzhalfchar' } })).toMatchObject({ name: 'Half\uFFFD Char', blurb: 'Cut\uFFFD here', categories: ['pay\uFFFDment', 'payment'], groups: ['money'] });
+      expect(await prisma.providerApp.count()).toBe(everything.length + 1 - everything.filter((item) => keyOf(item) === 'composio').length);
+    });
+
     it('shows the twin the list still holds, not one it dropped', async () => {
       await load();
       expect((await prisma.providerApp.findUniqueOrThrow({ where: { key: 'github_mcp' } })).duplicateOf).toBe('github');
