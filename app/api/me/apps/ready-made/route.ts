@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { NOT_FOUND } from '@/lib/app-connections';
 import { adapterIsOn } from '@/lib/app-adapter';
+import { resolveAppNow } from '@/lib/provider-apps/resolve';
 import { connectKindOf, connectReadyMade, connectReadyMadeWithKey, listReadyMadeForPerson } from '@/lib/app-adapter/ready-made';
 import { safeReturnUrl } from '@/lib/app-adapter/return-url';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
@@ -32,6 +33,8 @@ export async function GET(request: NextRequest) {
  *  - key: the person's own key goes in `fields` ({ [name]: value }, the names from the App's page). They go straight to the App and are never
  *    kept, logged or sent back. Answers { id }. Without them: 400 { error: 'invalid_fields', fields: [names] }; not accepted: 422 { error: 'key_refused' }.
  *  - setup: 409 { error: 'needs_setup' } (the person can ask for it on the App's page).
+ * An App that changed how it connects while its key was being sent (a read of the list of Apps saved in between): 409 needs_setup if it needs a
+ * setup now, else 409 { error: 'app_changed' } (read the App's page again; nothing was sent). 404 only for an App that is gone.
  */
 export async function POST(request: NextRequest) {
   if (!adapterIsOn()) return appsRoute(request, METHODS, 'connecting a ready-made app', async (_user, respond) => respond({ error: NOT_FOUND }, 404));
@@ -52,6 +55,13 @@ export async function POST(request: NextRequest) {
           return respond({ error: 'key_refused', message: 'The App did not accept that. Check it and try again.' }, 422);
         case 'unavailable':
           return respond({ error: 'unavailable', message: 'Could not reach the App right now. Try again in a moment.' }, 503);
+        case 'wrong_kind': {
+          // It stopped being a key App after the check above: said by what it is now, read from the database (it still exists), never "not found"
+          const now = await resolveAppNow(body.key);
+          if (!now?.enabled) return respond({ error: NOT_FOUND }, 404);
+          if (now.connect === 'setup') return respond({ error: 'needs_setup', message: 'This App needs a one-time setup first. You can ask for it.' }, 409);
+          return respond({ error: 'app_changed', message: 'This App changed how it connects. Reload and try again.' }, 409);
+        }
         default:
           return respond({ error: NOT_FOUND }, 404);
       }

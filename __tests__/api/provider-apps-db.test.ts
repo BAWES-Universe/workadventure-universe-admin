@@ -28,7 +28,7 @@ jest.mock('@/lib/mcp/outbound-guard', () => {
 import { prisma } from '@/lib/db';
 import { AdapterError, setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { readAppDetail } from '@/lib/app-adapter/composio';
-import { saveReadyMadeApps, forgetOverrides, keepOverridesForTests, readOverrides } from '@/lib/app-adapter/settings';
+import { saveReadyMadeApps, changeReadyMadeApps, forgetOverrides, keepOverridesForTests, readOverrides, setupNowIn } from '@/lib/app-adapter/settings';
 import { directoryPage, connectableForPerson } from '@/lib/provider-apps/directory';
 import { askedReport, askForSetup } from '@/lib/provider-apps/asks';
 import { resolveApp } from '@/lib/provider-apps/resolve';
@@ -1009,6 +1009,41 @@ run('every App the provider lists, in a real database', () => {
       await adminPut(request('/api/admin/ready-made-apps', { method: 'PUT', body: { apps: { slack: { enabled: false } } } }));
       expect((await prisma.appSetupAudit.findMany({ where: { userId: boss } })).map((row) => `${row.appKey}:${row.action}`)).toEqual(['buffer:setup_changed']);
     });
+
+    it('makes a save of the settings wait for a connect that is reading the setup, even the very first save (no row yet), and never makes two connects wait for each other', async () => {
+      expect(await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } })).toBeNull();
+      let reading!: () => void;
+      const read = new Promise<void>((resolve) => (reading = resolve));
+      let finish!: () => void;
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      // A connect that has read the setup (none saved) and has not ended yet
+      const connect = prisma.$transaction(async (tx) => {
+        expect(await setupNowIn(tx, 'buffer')).toBeNull();
+        reading();
+        await finished;
+      }, { timeout: 20_000 });
+      await read;
+      let saved = false;
+      let save: Promise<unknown> = Promise.resolve();
+      try {
+        // Another connect reads the setup at the same time, not after the first
+        expect(await prisma.$transaction((tx) => setupNowIn(tx, 'buffer'), { timeout: 5_000 })).toBeNull();
+        save = changeReadyMadeApps({ apps: { buffer: { authConfigId: 'ac_first' } } }, boss).then(() => (saved = true));
+        // Seen waiting on the lock itself (not merely not finished yet), for up to 5 seconds
+        const waiting = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`)[0].n > 0;
+        const until = Date.now() + 5_000;
+        while (!saved && !(await waiting()) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(await waiting()).toBe(true);
+        expect(saved).toBe(false);
+      } finally {
+        finish();
+        await connect;
+        await save;
+      }
+      expect(saved).toBe(true);
+      expect(await prisma.$transaction((tx) => setupNowIn(tx, 'buffer'))).toBe('ac_first');
+      forget();
+    });
   });
 
   describe('connecting with the person’s own key', () => {
@@ -1159,6 +1194,47 @@ run('every App the provider lists, in a real database', () => {
       adapter.providerAppDetail.mockResolvedValue(null as never);
       setAdapterForTests(adapter);
       expect((await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } })).status).toBe(503);
+    });
+
+    it('reads how the App connects again once it is its turn: an App that stopped taking a key meanwhile gets no field, and is answered by what it is now', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const asListed = await prisma.providerApp.findUniqueOrThrow({ where: { key: 'serpapi' }, select: { connect: true, authSchemes: true } });
+      // A read of the list saved after the route read the App as a key App, and before this connect's turn came
+      const changedTo = async (data: { connect: string; authSchemes: string[] }) => {
+        const real = prisma.$transaction.bind(prisma);
+        return jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+          await prisma.providerApp.update({ where: { key: 'serpapi' }, data });
+          return (real as (...a: unknown[]) => unknown)(...args);
+        }) as never);
+      };
+      try {
+        let spy = await changedTo({ connect: 'signIn', authSchemes: ['OAUTH2'] });
+        const changed = await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } });
+        spy.mockRestore();
+        expect(changed.status).toBe(409);
+        expect(await changed.json()).toEqual({ error: 'app_changed', message: 'This App changed how it connects. Reload and try again.' });
+        expect(adapter.connectWithKey).not.toHaveBeenCalled();
+        expect(await prisma.appConnection.count({ where: { ownerId: sara, providerToolkit: 'serpapi' } })).toBe(0);
+        // One that came to need a one-time setup says so
+        await prisma.providerApp.update({ where: { key: 'serpapi' }, data: asListed });
+        forget();
+        spy = await changedTo({ connect: 'setup', authSchemes: ['OAUTH2'] });
+        const setup = await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } });
+        spy.mockRestore();
+        expect(setup.status).toBe(409);
+        expect(await setup.json()).toMatchObject({ error: 'needs_setup' });
+        expect(adapter.connectWithKey).not.toHaveBeenCalled();
+        // Still a key App: it connects as before
+        await prisma.providerApp.update({ where: { key: 'serpapi' }, data: asListed });
+        forget();
+        expect((await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } })).status).toBe(201);
+        expect(adapter.connectWithKey).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.restoreAllMocks();
+        await prisma.providerApp.update({ where: { key: 'serpapi' }, data: asListed });
+        forget();
+      }
     });
   });
 
@@ -1313,6 +1389,20 @@ run('every App the provider lists, in a real database', () => {
         expect(adapter.callLink).not.toHaveBeenCalled();
         expect(adapter.use).not.toHaveBeenCalled();
         expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(before);
+        // The link's two look-ups, each the whole call, reach no account: still answered while it does not read connected, so a Brick can find
+        // what the App does; an action stays refused, and it still does not read connected
+        for (const name of ['COMPOSIO_SEARCH_TOOLS', 'COMPOSIO_GET_TOOL_SCHEMAS']) {
+          const looked = await viaLink(name, { queries: [{ use_case: 'top stories' }] });
+          expect(looked.status).toBe(200);
+          expect(await looked.text()).not.toMatch(/could not be reached|needs a sign-in|on this App’s list/);
+        }
+        expect(adapter.callLink).toHaveBeenCalledTimes(2);
+        expect(await (await viaLink('HACKERNEWS_GET_ITEM')).text()).toContain('could not be reached');
+        expect(adapter.callLink).toHaveBeenCalledTimes(2);
+        expect(adapter.use).not.toHaveBeenCalled();
+        expect(await confirmedAt()).toBeNull();
+        expect(await listed()).toMatchObject({ connected: false });
+        adapter.callLink.mockClear();
         // Connected again: the sign-in starts, for this same connection, and nothing runs until the provider confirms it
         const signIn = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }))).json();
         expect(signIn).toMatchObject({ id: made.id, redirectUrl: 'https://connect.example/sign-in' });
@@ -1566,6 +1656,35 @@ run('every App the provider lists, in a real database', () => {
         expect(made.redirectUrl).toBe('https://connect.example/sign-in');
         expect(adapter.startConnect).toHaveBeenCalledTimes(1);
         expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: made.id }, select: { providerAccountId: true, providerConfirmedAt: true, connectKind: true } })).toEqual({ providerAccountId: `ca_${tag}`, providerConfirmedAt: null, connectKind: 'signIn' });
+      } finally {
+        keepProviderRowsForTests(0);
+        await prisma.providerApp.update({ where: { key: 'hackernews' }, data: asListed });
+      }
+    });
+
+    it('reads from the database whether the App still needs no sign-in before a connection with no account runs: one this process kept never runs it once the App needs one', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      asSara();
+      const made = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }))).json();
+      const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
+      // This process keeps "no sign-in"; the list as a read saved it since says a sign-in
+      keepProviderRowsForTests(60_000);
+      expect((await resolveApp('hackernews'))?.connect).toBe('none');
+      const asListed = await prisma.providerApp.findUniqueOrThrow({ where: { key: 'hackernews' }, select: { connect: true, authSchemes: true } });
+      await prisma.providerApp.update({ where: { key: 'hackernews' }, data: { connect: 'signIn', authSchemes: ['OAUTH2'] } });
+      const counted = await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } });
+      try {
+        expect((await resolveApp('hackernews'))?.connect).toBe('none');
+        // As a use
+        expect(await (await callApp(grant.id, 'HACKERNEWS_GET_ITEM')).json()).toMatchObject({ ok: false, data: { signInNeeded: true } });
+        // And through the link (read connected again, as a refusal clears it)
+        await prisma.appConnection.update({ where: { id: made.id }, data: { providerConfirmedAt: new Date() } });
+        const link = await linkApp(serviceRequest('/api/ready-made/link', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, callId: `call-${randomUUID()}`, message: { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'HACKERNEWS_GET_ITEM', arguments: {} } } }));
+        expect(await link.text()).toContain('needs a sign-in');
+        expect(adapter.use).not.toHaveBeenCalled();
+        expect(adapter.callLink).not.toHaveBeenCalled();
+        expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(counted);
       } finally {
         keepProviderRowsForTests(0);
         await prisma.providerApp.update({ where: { key: 'hackernews' }, data: asListed });

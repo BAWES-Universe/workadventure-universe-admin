@@ -82,10 +82,15 @@ export async function readOverrides(): Promise<Map<string, AppOverride>> {
 }
 
 /**
- * The sign-in setup a super admin saved for this App as it stands now, read inside the caller's transaction with the setting's row held
- * (FOR SHARE): never what this process kept, and a save of the setting waits for the transaction. Null when none is saved.
+ * The sign-in setup a super admin saved for this App as it stands now, read inside the caller's transaction: never what this process kept,
+ * and a save of the setting waits for the transaction. Null when none is saved.
+ *
+ * The save's own lock is taken first, shared (a save takes it alone, changeReadyMadeApps): a save under way is waited for, and one that comes
+ * after waits for this transaction, even the very first save, when there is no row yet for FOR SHARE to hold. Shared, so connects never wait
+ * for each other. Same order as a save (this lock, then the row), so the two never wait on each other in a cycle.
  */
 export async function setupNowIn(tx: Prisma.TransactionClient, key: string): Promise<string | null> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('ready-made-apps'))`;
   const rows = await tx.$queryRaw<{ value: unknown }[]>`SELECT "value" FROM "app_settings" WHERE "key" = ${SETTING_KEY} FOR SHARE`;
   return readOverridesOf(rows[0]?.value).get(key)?.authConfigId ?? null;
 }

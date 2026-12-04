@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter, AdapterError, type LinkAnswer } from '@/lib/app-adapter';
-import { resolveApp, resolveOnApp, pricedOwn, capExemptConnection } from '@/lib/provider-apps/resolve';
+import { resolveApp, resolveAppNow, resolveOnApp, pricedOwn, capExemptConnection } from '@/lib/provider-apps/resolve';
 import { connectKindFor } from '@/lib/provider-apps/connect-kind';
 import { connectableForPerson } from '@/lib/provider-apps/directory';
 import { providerDetail } from '@/lib/provider-apps/detail';
@@ -202,6 +202,12 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
     const outcome = await prisma.$transaction(
       async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        // How the App connects, read again now with its row of the list of Apps held (as connectReadyMade does): the App read above, before
+        // this connect waited for its turn, may be older than a read of the list saved since. One that no longer takes a person's own key is
+        // answered so before any field is sent anywhere. (An App a super admin added by hand has no row; a setup never makes an App a key App
+        // or stops it being one, effectiveConnect, so only the row's own kind decides.)
+        const listed = await tx.$queryRaw<{ connect: string }[]>`SELECT "connect" FROM "provider_apps" WHERE "key" = ${key} FOR SHARE`;
+        if ((listed[0]?.connect ?? app.baseConnect) !== 'key') return { status: 'wrong_kind' as const };
         const existing = await tx.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
         // Working already: nothing is sent to the provider
         if (existing?.providerAccountId && !existing.signInLostAt && (await confirmReadyMade(existing, tx))) return { status: 'done' as const, id: existing.id, created: false };
@@ -398,7 +404,11 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: 'ready_made' } });
   if (!connection || !connection.providerToolkit) return { status: 'gone' };
   if (!(await appIsOn(connection.providerToolkit))) return { status: 'off' };
-  if (!(await confirmReadyMade(connection))) return { status: 'unavailable' };
+  // A connection that names no account, whose whole call is one of the link's two look-ups (they reach no account, see LINK_LOOKUPS): answered
+  // even while it does not read connected (a refusal below cleared that once its App came to need a sign-in), so a Brick can still find the
+  // App's actions. Everything else on it, a run of any action included, still needs it connected, and is refused below as before.
+  const lookupOnly = method === 'tools/call' && !connection.providerAccountId && isObject(input.message.params) && typeof input.message.params.name === 'string' && LINK_LOOKUPS.has(input.message.params.name);
+  if (!lookupOnly && !(await confirmReadyMade(connection))) return { status: 'unavailable' };
   const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true } });
   if (!bot || bot.roomId !== null || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
   // What this Brick may do with each of the App's actions (lib/app-actions): read for a run and for what the App lists or looks up, so an
@@ -447,8 +457,9 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       const named = toolsOfCall(params.name, params.arguments);
       const refused = await notActionsOfApp(toolkit, named.length > 0 ? named : [params.name]);
       if (refused) return { status: 'done', answer: refusalAnswer(input.message.id, refused) };
-      // Made while the App needed no sign-in, and the App needs one now: never run with no account (see runReadyMade), the person connects again
-      if ((await resolveApp(toolkit))?.connect !== 'none') {
+      // Made while the App needed no sign-in, and the App needs one now: never run with no account (see runReadyMade), the person connects again.
+      // Read from the database now, never what this process kept (up to 30 seconds old): a kept "no sign-in" would run it with no account
+      if ((await resolveAppNow(toolkit))?.connect !== 'none') {
         await signInNowNeeded(connection);
         return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
       }
@@ -606,7 +617,8 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   // The check is kept to the connection itself (it names no account), not to what the App's list says now: a connection made while the App
   // needed no sign-in keeps no account after the App comes to need one, and must still run only the App's own actions
   const accountless = route.provider !== 'universe' && !connection.providerAccountId;
-  const noAccount = accountless && (await resolveApp(toolkit))?.connect === 'none';
+  // How the App connects read from the database now, never what this process kept (up to 30 seconds old): a kept "no sign-in" would run it with no account
+  const noAccount = accountless && (await resolveAppNow(toolkit))?.connect === 'none';
   // Each tool the call names is checked (a batch is its tools, not its own wrapper), the link's own tools too (they are not this App's, so a
   // batch holding one is refused); an empty batch is checked by its own name
   const named = toolsOfCall(input.tool, input.arguments);
