@@ -164,7 +164,11 @@ describe('the read-only look', () => {
     const budgetQuery = count.mock.calls[0][0];
     expect(budgetQuery.where.status).toEqual({ in: ['stopped', 'failed'] });
     expect(budgetQuery.where.continuedBy).toEqual({ is: null });
-    expect(budgetQuery.where.OR).toEqual([{ endedBy: 'pool' }, { faults: { some: { reason: 'pool_busy', at: { gte: expect.any(Date) } } } }]);
+    const refusal = { faults: { some: { reason: 'pool_busy', at: { gte: expect.any(Date) } } } };
+    // A refusal counts only when the runner ended the job: a person's stop or an allowance ending keeps its own reason
+    expect(budgetQuery.where.OR).toEqual([{ endedBy: 'pool' }, { endedBy: { in: ['error'] }, ...refusal }, { endedBy: null, ...refusal }]);
+    expect(count.mock.calls[1][0].where).toMatchObject({ endedBy: 'allowance' });
+    expect(count.mock.calls[1][0].where.NOT).toBeUndefined();
   });
 
   it('keeps a scheduled allowance next to the one in force', async () => {

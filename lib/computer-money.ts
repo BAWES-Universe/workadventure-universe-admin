@@ -228,11 +228,13 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
       // A job whose model calls the budget refused mid-run (503 pool_busy) is ended by the runner as failed with no limit named, so a limit is counted by what really happened: ended by the pool at a renewal,
       // or had a pool_busy refusal in the window. Distinct jobs, and a job that was tried again is counted through its newest copy only.
       const ended = { status: { in: ['stopped', 'failed'] }, endedAt: { gte: since }, continuedBy: { is: null } };
-      const refusedByPool = { faults: { some: { reason: 'pool_busy', at: { gte: since } } } };
+      // A refusal counts only when the runner ended the job (no reason named, or 'error'): a job the person stopped or a limit ended keeps its own final reason
+      const refusedByPool = { endedBy: { in: ['error'] }, faults: { some: { reason: 'pool_busy', at: { gte: since } } } };
+      const refusedAndUnnamed = { endedBy: null, faults: { some: { reason: 'pool_busy', at: { gte: since } } } };
       const [stoppedByBudget, stoppedByAllowance, stoppedByRule] = await Promise.all([
-        tx.computerJob.count({ where: { ...ended, OR: [{ endedBy: 'pool' }, refusedByPool] } }),
-        tx.computerJob.count({ where: { ...ended, endedBy: 'allowance', NOT: refusedByPool } }),
-        tx.computerJob.count({ where: { ...ended, endedBy: 'rule', NOT: refusedByPool } }),
+        tx.computerJob.count({ where: { ...ended, OR: [{ endedBy: 'pool' }, refusedByPool, refusedAndUnnamed] } }),
+        tx.computerJob.count({ where: { ...ended, endedBy: 'allowance' } }),
+        tx.computerJob.count({ where: { ...ended, endedBy: 'rule' } }),
       ]);
       const stopped = { budget: stoppedByBudget, allowance: stoppedByAllowance, rule: stoppedByRule };
       return { settings, envelope, again, saved: saved?.value ?? null, lastChange, queue, stopped };
