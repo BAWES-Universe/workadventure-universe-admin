@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { sharedPagePolicy } from '@/lib/shared-page-policy';
+import { isMobileOrigin } from '@/app/api/auth/redirect-uri';
 
 /** Admin pages are a non-sensitive client shell. Authentication is enforced by
  * every data API with an opaque Authorization credential. This is intentional:
@@ -12,6 +13,18 @@ export function middleware(request: NextRequest) {
   // The shared page's policy names the artifacts' address, which only the running server knows (see sharedPagePolicy)
   if (request.nextUrl.pathname.startsWith('/a/')) {
     response.headers.set('Content-Security-Policy', sharedPagePolicy());
+  }
+
+  const origin = request.headers.get('origin')?.trim();
+  const userAgent = request.headers.get('user-agent');
+  const isMobileAuthExchangeRoute =
+    request.nextUrl.pathname === '/api/auth/login' ||
+    request.nextUrl.pathname === '/api/auth/session';
+  if (origin && isMobileOrigin(origin, userAgent) && isMobileAuthExchangeRoute) {
+    response.headers.set('Access-Control-Allow-Origin', origin);
+    response.headers.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    response.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    response.headers.set('Vary', 'Origin');
   }
 
   // Never let old credential-bearing URLs become valid again.
