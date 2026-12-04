@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter, AdapterError, type LinkAnswer } from '@/lib/app-adapter';
 import { resolveApp, resolveOnApp, pricedOwn, capExemptConnection } from '@/lib/provider-apps/resolve';
+import { connectKindFor } from '@/lib/provider-apps/connect-kind';
 import { connectableForPerson } from '@/lib/provider-apps/directory';
 import { providerDetail } from '@/lib/provider-apps/detail';
 import { createConnection } from '@/lib/app-connections';
@@ -442,7 +443,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     // whole call; inside a batch, or any other link tool, it does not
     if (!LINK_LOOKUPS.has(params.name) && route.provider !== 'universe' && !connection.providerAccountId) {
       const named = toolsOfCall(params.name, params.arguments);
-      if (!(await allActionsOfApp(toolkit, named.length > 0 ? named : [params.name]))) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_THIS_APP_WORDS) };
+      const refused = await notActionsOfApp(toolkit, named.length > 0 ? named : [params.name]);
+      if (refused) return { status: 'done', answer: refusalAnswer(input.message.id, refused) };
       // Made while the App needed no sign-in, and the App needs one now: never run with no account (see runReadyMade), the person connects again
       if ((await resolveApp(toolkit))?.connect !== 'none') {
         await signInNowNeeded(connection);
@@ -450,7 +452,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       }
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
-    written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: connection.connectKind });
+    written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
     if (!written.recorded) return { status: 'already_asked' };
   }
@@ -526,7 +528,8 @@ async function signInNowNeeded(connection: { id: string; providerConfirmedAt: Da
   await prisma.appConnection.updateMany({ where: { id: connection.id, source: 'ready_made', providerAccountId: null, providerConfirmedAt: connection.providerConfirmedAt }, data: { providerConfirmedAt: null } });
 }
 
-const NOT_THIS_APP_WORDS = 'That action is not one of this App’s, so it was not run.';
+const NOT_ON_LIST_WORDS = 'That action isn’t on this App’s list yet, so it wasn’t run.';
+const LIST_NOT_READ_WORDS = 'That action isn’t on this App’s list yet, so it wasn’t run. Try again in a moment.';
 
 /** How long a run with no account waits for an App's list of actions that was never read (as a grant's first read does). */
 const LIST_FIRST_READ_WAIT_MS = 3_000;
@@ -538,22 +541,29 @@ const LIST_FIRST_READ_WAIT_MS = 3_000;
  * while); a name the saved list does not hold has the list read again in the background, and is refused until it holds it.
  * Anything else (another App's action, or a tool of the provider's own) is not. Checked only for a connection with no account named.
  */
-async function isActionOfApp(toolkit: string, tool: string): Promise<boolean> {
+async function isActionOfApp(toolkit: string, tool: string): Promise<'yes' | 'notListed' | 'listNotRead'> {
   const key = slugKey(tool);
-  if (ownActionList(toolkit)?.some((action) => slugKey(action.slug) === key)) return true;
+  if (ownActionList(toolkit)?.some((action) => slugKey(action.slug) === key)) return 'yes';
   const listed = async () => (await prisma.appAction.findMany({ where: { toolkit, slug: { equals: tool.trim(), mode: 'insensitive' } }, select: { slug: true }, take: 1 })).some((row) => slugKey(row.slug) === key);
-  if (await listed()) return true;
+  if (await listed()) return 'yes';
   const state = await ensureAppActions(toolkit, LIST_FIRST_READ_WAIT_MS);
-  if (!state?.refreshedAt) return false;
-  if (await listed()) return true;
+  if (!state?.refreshedAt) return 'listNotRead';
+  if (await listed()) return 'yes';
   void noteUnknownAction(toolkit);
-  return false;
+  return 'notListed';
 }
 
-/** Every action a call names (the call itself, and each one inside a batch) is one of this App's. */
-async function allActionsOfApp(toolkit: string, tools: readonly string[]): Promise<boolean> {
-  for (const tool of new Set(tools)) if (!(await isActionOfApp(toolkit, tool))) return false;
-  return true;
+/**
+ * Every action a call names (the call itself, and each one inside a batch) is one of this App's: null, else the words of the refusal (a list
+ * never read yet says to try again in a moment).
+ */
+async function notActionsOfApp(toolkit: string, tools: readonly string[]): Promise<string | null> {
+  for (const tool of new Set(tools)) {
+    const found = await isActionOfApp(toolkit, tool);
+    if (found === 'listNotRead') return LIST_NOT_READ_WORDS;
+    if (found === 'notListed') return NOT_ON_LIST_WORDS;
+  }
+  return null;
 }
 
 /**
@@ -598,7 +608,8 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   // Each tool the call names is checked (a batch is its tools, not its own wrapper), the link's own tools too (they are not this App's, so a
   // batch holding one is refused); an empty batch is checked by its own name
   const named = toolsOfCall(input.tool, input.arguments);
-  if (accountless && !(await allActionsOfApp(toolkit, named.length > 0 ? named : [input.tool]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
+  const refused = accountless ? await notActionsOfApp(toolkit, named.length > 0 ? named : [input.tool]) : null;
+  if (refused) return { status: 'done', ok: false, data: { error: refused, notThisApp: true } };
   // A connection made while the App needed no sign-in, after the App comes to need one: it is never run with no account (the provider would
   // pick an account of its own), so the person is told to connect it again, before anything is counted
   if (accountless && !noAccount) {
@@ -606,7 +617,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
   }
 
-  const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
+  const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 

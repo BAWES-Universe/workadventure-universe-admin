@@ -138,8 +138,9 @@ export async function resolveOnApp(key: string): Promise<ResolvedApp | null> {
 /**
  * Whether a use of the App is priced at the own-sign-in rate: the person's own key, or a sign-in through a super admin's own setup. Managed
  * otherwise. It follows how the connection was made ('key' or 'setup'), so a setup put in place or taken away later never changes the price of
- * a connection made before. A connection that recorded nothing was made before keys existed (or by the release before, while both ran): it was
- * a sign-in, own only while a super admin's setup of the App stands (the rule the migration used), and never a key, whatever the App is now.
+ * a connection made before. A connection that recorded nothing was made before keys existed (or by the release before, while both ran): it is
+ * given its kind once, when first priced (lib/provider-apps/connect-kind.ts); only if none could be given is it read as a sign-in, own while a
+ * super admin's setup of the App stands (the rule the migration used), and never a key, whatever the App is now.
  */
 export const pricedOwn = (app: Pick<ResolvedApp, 'authConfigId'> | null, connectKind: string | null): boolean =>
   connectKind ? connectKind === 'key' || connectKind === 'setup' : !!app && app.authConfigId !== null;

@@ -414,8 +414,10 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       await prisma.providerApp.create({ data: { key: KEY, name: 'Gmail', nameKey: KEY, slugKey: KEY, blurb: '', categories: [], groups: ['money'], connect: 'signIn', authSchemes: [], actionsCount: 1, providerOrder: 0 } });
       try {
         expect(await ensureAppActionTools(serverId)).toBe(true);
-        // The Right away made before the rule is not kept: the row holds the raised heading's Asks first as its own choice; Off stays
-        expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).toMatchObject({ heading: 'changesThings', setting: 'asksFirst', settingByPerson: true });
+        // The Right away made before the rule is not kept: its row goes (nobody's choice is left), and the judge, which sorts an action it
+        // has no row for by its name, holds it at Asks first; Off stays
+        expect(await prisma.botMcpTool.count({ where: { serverId, name: `${U}_GET_CHARGE` } })).toBe(0);
+        expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'asksFirst' });
         expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_REFUND` } })).toMatchObject({ heading: 'changesThings', setting: 'off' });
         // Nothing left to raise: a later read opens no transaction
         const spy = jest.spyOn(prisma, '$transaction');
@@ -437,7 +439,7 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       }
     });
 
-    it('holds the ask-first floor of every spelling kept for an action the list dropped, whichever spelling stays', async () => {
+    it('holds the ask-first floor of every spelling of an action the list dropped, whichever order its rows are in', async () => {
       const { serverId, connectionId } = await granted(() => [action('GET_CHARGE', ['readOnlyHint']), action('GET_PROFILE', ['readOnlyHint'])]);
       await prisma.botMcpServer.update({ where: { id: serverId }, data: { changeSetting: 'asksFirst', deleteSendSetting: 'rightAway' } });
       const fields = await prisma.botMcpTool.findFirstOrThrow({
@@ -455,10 +457,9 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
           await prisma.botMcpTool.deleteMany({ where: { serverId, name: { in: [looks.name, sends.name] } } });
           for (const row of pair) await prisma.botMcpTool.create({ data: row });
           await ensureAppActionTools(serverId, 0, true);
-          const left = await prisma.botMcpTool.findMany({ where: { serverId, name: { in: [looks.name, sends.name] } } });
-          expect(left).toHaveLength(1);
-          expect(left[0]).toMatchObject({ setting: 'asksFirst', settingByPerson: true });
-          expect((await actionJudgeFor(saraBrick, connectionId))!.judge(left[0].name)).toMatchObject({ setting: 'asksFirst' });
+          // The Right away of either spelling was made before the rule: not kept, so no row stays, and the action asks first by either name
+          expect(await prisma.botMcpTool.count({ where: { serverId, name: { in: [looks.name, sends.name] } } })).toBe(0);
+          for (const name of [looks.name, sends.name]) expect((await actionJudgeFor(saraBrick, connectionId))!.judge(name)).toMatchObject({ setting: 'asksFirst' });
           // Stays so: the next read has nothing left to change
           expect(await ensureAppActionTools(serverId)).toBe(false);
         }
@@ -515,11 +516,28 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
           const judge = (await actionJudgeFor(saraBrick, connectionId))!;
           expect(judge.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'deletesOrSends', setting: 'asksFirst' });
           if (syncedBetween) expect(judge.judge(`${U}_GET_REFUND`)).toMatchObject({ heading: 'deletesOrSends', setting: 'rightAway' });
-          // Synced again: the same
+          // Synced again: the same. Universe holds the Asks first (not the person's), and the bot server reads it so
           await ensureAppActionTools(serverId, 0, true);
           expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'asksFirst' });
-          const row = await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` }, select: { heading: true, setting: true } });
+          const row = await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` }, select: { heading: true, setting: true, settingByPerson: true } });
+          expect(row).toEqual({ heading: 'deletesOrSends', setting: 'asksFirst', settingByPerson: false });
+          const served = async () => (await readServerTools(saraBrick, serverId)).tools.find((tool) => tool.name === `${U}_GET_CHARGE`);
+          expect(await served()).toMatchObject({ setting: 'asksFirst' });
           end.push(row);
+          // Worked out again from the heading settings, never kept from an earlier sync: Changes things set Off holds it Off on the next read,
+          // and set back to Asks first, Asks first again
+          await prisma.botMcpServer.update({ where: { id: serverId }, data: { changeSetting: 'off' } });
+          expect(await served()).toMatchObject({ setting: 'off' });
+          expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'off' });
+          await prisma.botMcpServer.update({ where: { id: serverId }, data: { changeSetting: 'asksFirst' } });
+          expect(await served()).toMatchObject({ setting: 'asksFirst' });
+          expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'asksFirst' });
+          // A Right away the person chooses after the raise is theirs and stays through syncs
+          expect((await patch(serverId, await toolId(serverId, 'GET_CHARGE'), { setting: 'rightAway' })).status).toBe(200);
+          await ensureAppActionTools(serverId, 0, true);
+          await ensureAppActionTools(serverId, 0, true);
+          expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).toMatchObject({ setting: 'rightAway', settingByPerson: true });
+          expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'rightAway' });
         } finally {
           await prisma.providerApp.deleteMany({ where: { key: KEY } });
           await prisma.botMcpServer.deleteMany({ where: { id: serverId } });
@@ -539,11 +557,16 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       try {
         // Not synced yet: the raised heading never makes it usable
         expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'changesThings', setting: 'off' });
-        // Synced: still Off, held as its own, and so on the next sync
+        // Synced: still Off, saved as the person's own Off (what their older heading said), and so on the next sync and for the bot server
         await ensureAppActionTools(serverId, 0, true);
         expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ heading: 'changesThings', setting: 'off' });
-        expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).toMatchObject({ heading: 'changesThings', setting: 'off' });
+        expect(await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET_CHARGE` } })).toMatchObject({ heading: 'changesThings', setting: 'off', settingByPerson: true });
         await ensureAppActionTools(serverId, 0, true);
+        expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'off' });
+        expect((await readServerTools(saraBrick, serverId)).tools.find((tool) => tool.name === `${U}_GET_CHARGE`)).toMatchObject({ setting: 'off' });
+        // A looser Changes things never turns it on: only the person does
+        await prisma.botMcpServer.update({ where: { id: serverId }, data: { changeSetting: 'rightAway' } });
+        expect((await readServerTools(saraBrick, serverId)).tools.find((tool) => tool.name === `${U}_GET_CHARGE`)).toMatchObject({ setting: 'off' });
         expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_CHARGE`)).toMatchObject({ setting: 'off' });
         // The other look-up follows its heading as before
         expect((await actionJudgeFor(saraBrick, connectionId))!.judge(`${U}_GET_PROFILE`)).toMatchObject({ heading: 'looksUp', setting: 'off' });

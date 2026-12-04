@@ -15,6 +15,7 @@ import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { giveComputer, reviewAppSteps, startJob, startWindDown } from '@/lib/computer';
 import { connectedApp } from '@/lib/computer-route';
+import { freezeConnectKinds } from '@/lib/provider-apps/connect-kind';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -204,7 +205,7 @@ run('choosing the way by expected cost, in a real database', () => {
     expect((await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).ok).toBe(true);
   });
 
-  it('prices a connection that recorded how it was made without reading the list of Apps (a list not read yet never holds up the plan), and reads it for one that did not', async () => {
+  it('prices a connection that recorded how it was made without reading the list of Apps (a list not read yet never holds up the plan), and gives one that did not its kind once, without reading it either', async () => {
     const person = await sara();
     await connect(person.id, person.brickId, { connectKind: 'key' });
     const spy = jest.spyOn(prisma.providerApp, 'findUnique');
@@ -212,11 +213,64 @@ run('choosing the way by expected cost, in a real database', () => {
       expect((await connectedApp(person.brickId, 'Notion'))?.capExempt).toBe(true);
       expect(spy.mock.calls.some(([args]) => (args as { where?: { key?: string } }).where?.key === 'notion')).toBe(false);
       await prisma.appConnection.updateMany({ where: { ownerId: person.id }, data: { connectKind: null } });
-      await connectedApp(person.brickId, 'Notion');
-      expect(spy.mock.calls.some(([args]) => (args as { where?: { key?: string } }).where?.key === 'notion')).toBe(true);
+      expect((await connectedApp(person.brickId, 'Notion'))?.capExempt).toBe(false);
+      expect(spy.mock.calls.some(([args]) => (args as { where?: { key?: string } }).where?.key === 'notion')).toBe(false);
+      expect((await prisma.appConnection.findFirstOrThrow({ where: { ownerId: person.id } })).connectKind).toBe('signIn');
     } finally {
       spy.mockRestore();
     }
+  });
+
+  describe('a connection the release before wrote with no kind', () => {
+    let saved: Awaited<ReturnType<typeof prisma.appSetting.findUnique>> = null;
+    const setup = async (on: boolean) => {
+      await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
+      if (on) await prisma.appSetting.create({ data: { key: 'ready-made-apps', value: { apps: { notion: { authConfigId: 'ac_test_setup' } } } } });
+    };
+    beforeAll(async () => {
+      saved = await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } });
+    });
+    afterAll(async () => {
+      await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
+      if (saved) await prisma.appSetting.create({ data: { key: saved.key, value: saved.value as object } });
+    });
+    const kindOf = async (personId: string) => (await prisma.appConnection.findFirstOrThrow({ where: { ownerId: personId } })).connectKind;
+
+    it('keeps the price tier it had when first priced: a super admin\u2019s setup added or taken away later never moves it', async () => {
+      // While a setup stands: priced at the own-sign-in rate, and kept so once the setup is taken away
+      const withSetup = await sara();
+      await setup(true);
+      await connect(withSetup.id, withSetup.brickId);
+      const own = (await connectedApp(withSetup.brickId, 'Notion'))!.stepMicros;
+      expect(await kindOf(withSetup.id)).toBe('setup');
+      await setup(false);
+      expect((await connectedApp(withSetup.brickId, 'Notion'))!.stepMicros).toBe(own);
+      // With no setup: the managed rate (another tier), kept so once a setup is put in place
+      const without = await sara();
+      await connect(without.id, without.brickId);
+      const managed = (await connectedApp(without.brickId, 'Notion'))!.stepMicros;
+      expect(managed).not.toBe(own);
+      expect(await kindOf(without.id)).toBe('signIn');
+      await setup(true);
+      expect((await connectedApp(without.brickId, 'Notion'))!.stepMicros).toBe(managed);
+      // Never one that leaves the ceilings
+      expect((await connectedApp(without.brickId, 'Notion'))!.capExempt).toBe(false);
+    });
+
+    it('is given its kind when the release starts, by the same rule, and running that again changes nothing', async () => {
+      const person = await sara();
+      await setup(false);
+      await connect(person.id, person.brickId);
+      expect(await freezeConnectKinds()).toBeGreaterThanOrEqual(1);
+      expect(await kindOf(person.id)).toBe('signIn');
+      await setup(true);
+      await freezeConnectKinds();
+      expect(await kindOf(person.id)).toBe('signIn');
+      const other = await sara();
+      await connect(other.id, other.brickId);
+      await freezeConnectKinds();
+      expect(await kindOf(other.id)).toBe('setup');
+    });
   });
 
   it('weighs the spending stop at the moment the job is started, not at the moment of the real clock: a Limit used up in the month of that moment sends the job to the computer', async () => {

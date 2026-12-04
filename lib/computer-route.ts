@@ -3,6 +3,7 @@ import { RATE_MICROS, tierOf } from '@/lib/composio-rates';
 import { connectedState } from '@/lib/app-connections';
 import { appUseHasRoom } from '@/lib/app-use-cap';
 import { capExemptConnection, pricedOwn, resolveApp } from '@/lib/provider-apps/resolve';
+import { connectKindFor } from '@/lib/provider-apps/connect-kind';
 import { isOwnApp, isReadyMade, ownCopyWorks, sameApp } from '@/lib/app-same';
 import { BRICK_SHAPE, awakeMicrosPerMinute as publishedAwakeMicrosPerMinute, keptDiskMonthMicros } from '@/lib/agent37/rates';
 
@@ -114,10 +115,12 @@ export async function connectedApp(botId: string, name: string): Promise<{ name:
     // Priced by how the App signs in (a key App or a super admin's own setup is the own-sign-in rate), read from the cached list by its key
     // and by how THIS connection was made, not the App's kind now: an App that moves from key to sign-in at the provider keeps the own-key rate and
     // stays out of the spending stop for those who connected with their key (decision D4); a super admin's own sign-in setup stays under it
-    // (The list is read only for a connection from before it recorded how it was made: one that did is priced by that alone, so a list not
-    // read yet never holds up the plan.)
-    const listed = connection.connectKind ? null : await resolveApp(connection.providerToolkit);
-    return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, pricedOwn(listed, connection.connectKind)).tier], capExempt: capExemptConnection(connection.connectKind) };
+    // A connection that recorded nothing (made by the release before) is given its kind once, at its first price (lib/provider-apps/connect-kind.ts),
+    // so a setup added or removed later never moves it. Priced by the kind alone: a list of Apps not read yet never holds up the plan (it is
+    // read only if no kind could be given)
+    const kind = await connectKindFor(connection);
+    const listed = kind ? null : await resolveApp(connection.providerToolkit);
+    return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, pricedOwn(listed, kind)).tier], capExempt: capExemptConnection(kind) };
   }
   return null;
 }

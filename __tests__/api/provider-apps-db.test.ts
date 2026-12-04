@@ -1275,7 +1275,7 @@ run('every App the provider lists, in a real database', () => {
       ] as const) {
         const refused = await viaLink(name, args);
         expect(refused.status).toBe(200);
-        expect(await refused.text()).toContain('not one of this App');
+        expect(await refused.text()).toContain('on this App’s list');
       }
       expect(adapter.callLink).not.toHaveBeenCalled();
       expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(counted);
@@ -1286,7 +1286,7 @@ run('every App the provider lists, in a real database', () => {
       for (const name of ['COMPOSIO_SEARCH_TOOLS', 'COMPOSIO_GET_TOOL_SCHEMAS']) {
         const looked = await viaLink(name, { queries: [{ use_case: 'top stories' }] });
         expect(looked.status).toBe(200);
-        expect(await looked.text()).not.toContain('not one of this App');
+        expect(await looked.text()).not.toContain('on this App’s list');
       }
       expect(adapter.callLink).toHaveBeenCalledTimes(2);
       adapter.callLink.mockClear();
@@ -1295,7 +1295,7 @@ run('every App the provider lists, in a real database', () => {
       const asListed = await prisma.providerApp.findUniqueOrThrow({ where: { key: 'hackernews' }, select: { connect: true, authSchemes: true } });
       await prisma.providerApp.update({ where: { key: 'hackernews' }, data: { connect: 'signIn', authSchemes: ['OAUTH2'] } });
       try {
-        expect(await (await viaLink('GMAIL_FETCH_EMAILS')).text()).toContain('not one of this App');
+        expect(await (await viaLink('GMAIL_FETCH_EMAILS')).text()).toContain('on this App’s list');
         expect(await (await callApp(grant.id, 'GMAIL_FETCH_EMAILS')).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
         // Its own action is not run with no account either (the provider would pick an account of its own): connect it again, nothing counted
         const before = await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } });
@@ -1372,8 +1372,10 @@ run('every App the provider lists, in a real database', () => {
         const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
         // The other App is not on the list of Apps yet (a read of it failed, say): its action is still not run through this one
         expect(await (await callApp(grant.id, `${prefix}_PRO_GET_FEED`)).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
-        // Nor one of this App's spelling that its list does not hold
-        expect(await (await callApp(grant.id, `${prefix}_GET_SOMETHING_ELSE`)).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+        // Nor one of this App's spelling that its list does not hold; the person reads that it is not on the App's list yet
+        const unlisted = await (await callApp(grant.id, `${prefix}_GET_SOMETHING_ELSE`)).json();
+        expect(unlisted).toMatchObject({ ok: false, data: { notThisApp: true } });
+        expect(unlisted.data.error).toBe('That action isn’t on this App’s list yet, so it wasn’t run.');
         expect(adapter.use).not.toHaveBeenCalled();
         // Once it is on the list, the same
         await prisma.providerApp.create({ data: { key: other, name: `Zz ${tag} Mcp Pro`, nameKey: `zz ${tag} mcp pro`, slugKey: compact(other), blurb: '', categories: [], groups: ['other'], connect: 'signIn', authSchemes: ['OAUTH2'], actionsCount: 1, providerOrder: 9999 } });
@@ -1387,6 +1389,29 @@ run('every App the provider lists, in a real database', () => {
         await prisma.appAction.deleteMany({ where: { toolkit: own } });
         await prisma.appActionCatalog.deleteMany({ where: { toolkit: own } });
         await prisma.providerApp.deleteMany({ where: { key: { in: [own, other] } } });
+      }
+    });
+
+    it('refuses an action of a no-sign-in App whose list could not be read yet, and says to try again in a moment', async () => {
+      const own = `zz${tag}_unread`;
+      const prefix = own.toUpperCase();
+      await prisma.providerApp.create({ data: { key: own, name: `Zz ${tag} Unread`, nameKey: `zz ${tag} unread`, slugKey: own.replace(/[^a-z0-9]+/g, ''), blurb: '', categories: [], groups: ['other'], connect: 'none', authSchemes: [], actionsCount: 1, providerOrder: 9998 } });
+      try {
+        const adapter = fake();
+        adapter.actions.mockRejectedValue(new Error('provider down'));
+        setAdapterForTests(adapter);
+        asSara();
+        const made = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: own } }))).json();
+        const grant = (await grantToBrick(sara, made.id, saraBrick)) as { id: string };
+        const refused = await (await callApp(grant.id, `${prefix}_GET_FEED`)).json();
+        expect(refused).toMatchObject({ ok: false, data: { notThisApp: true } });
+        expect(refused.data.error).toBe('That action isn’t on this App’s list yet, so it wasn’t run. Try again in a moment.');
+        expect(adapter.use).not.toHaveBeenCalled();
+      } finally {
+        await prisma.appConnection.deleteMany({ where: { ownerId: sara, providerToolkit: own } });
+        await prisma.appAction.deleteMany({ where: { toolkit: own } });
+        await prisma.appActionCatalog.deleteMany({ where: { toolkit: own } });
+        await prisma.providerApp.deleteMany({ where: { key: own } });
       }
     });
 
@@ -1561,6 +1586,22 @@ run('every App the provider lists, in a real database', () => {
         ['slack', false],
         ['linear', true],
       ]);
+    });
+
+    it('gives a connection the release before wrote with no kind its kind on its first use, by the migration’s rule, and keeps its price when the setup goes', async () => {
+      const managed = await connected('slack');
+      await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: 'slack' }, data: { connectKind: null } });
+      // A super admin's setup stands at its first use: a setup connection from then on, at the own rate
+      await saveReadyMadeApps({ apps: { slack: { authConfigId: 'ac_own' } } }, boss);
+      forget();
+      await callApp(managed.serverId, 'SLACK_LIST_CHANNELS');
+      expect((await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara, providerToolkit: 'slack' } })).connectKind).toBe('setup');
+      // The setup is taken away: its price does not move
+      await saveReadyMadeApps({ apps: { slack: null } }, boss);
+      forget();
+      await callApp(managed.serverId, 'SLACK_LIST_CHANNELS');
+      const events = await prisma.meterEvent.findMany({ where: { personId: sara, kind: 'app_use' }, orderBy: { recordedAt: 'asc' } });
+      expect(events.map((event) => (event.detail as { ownAuth: boolean }).ownAuth)).toEqual([true, true]);
     });
 
     it('never stops an App on the person’s own key at the month’s limit, still meters it, and does not eat the room of others', async () => {
