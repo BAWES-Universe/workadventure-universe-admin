@@ -251,8 +251,9 @@ async function restartIfNotSignedIn(
     return { id: existing.id, redirectUrl: null, created: false };
   }
   // Signed in and not lost: nothing to do. A sign-in the bot server saw lost (`signInLostAt`) is asked for again even though it was
-  // once confirmed, otherwise it could never be recovered.
-  if (!existing.signInLostAt && (await confirmReadyMade(existing, db))) return { id: existing.id, redirectUrl: null, created: false };
+  // once confirmed, otherwise it could never be recovered. A connection with no account is never signed in to an App that needs a
+  // sign-in, whatever it says it is confirmed for: it was made while the App needed none, and the sign-in starts now.
+  if (existing.providerAccountId && !existing.signInLostAt && (await confirmReadyMade(existing, db))) return { id: existing.id, redirectUrl: null, created: false };
   // Not signed in yet, or lost: a new sign-in replaces the old one, so a repeat tap always gets a page that works. What was seen
   // lost is cleared with it, and the app reads connected again only when the provider confirms the new sign-in. The app link is
   // made again for the new account, so it never reaches an older one the person still has at the provider, and a failure seen
@@ -427,7 +428,10 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       const named = toolsOfCall(params.name, params.arguments);
       if (!(await allActionsOfApp(toolkit, named.length > 0 ? named : [params.name]))) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_THIS_APP_WORDS) };
       // Made while the App needed no sign-in, and the App needs one now: never run with no account (see runReadyMade), the person connects again
-      if ((await resolveApp(toolkit))?.connect !== 'none') return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
+      if ((await resolveApp(toolkit))?.connect !== 'none') {
+        await signInNowNeeded(connection.id);
+        return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
+      }
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: connection.connectKind });
@@ -494,6 +498,15 @@ export type ReadyMadeUseOutcome =
 const LINK_LOOKUPS = new Set(['COMPOSIO_SEARCH_TOOLS', 'COMPOSIO_GET_TOOL_SCHEMAS']);
 
 const SIGN_IN_NEEDED_WORDS = 'This App now needs a sign-in. Connect it again in Apps, then try once more.';
+
+/**
+ * A connection made with no account, refused because its App needs a sign-in now: it no longer reads connected, so Apps offers Connect
+ * (which starts the sign-in, see restartIfNotSignedIn) as the refusal says. Only while it still names no account: a sign-in started in
+ * the meantime is left as it is.
+ */
+async function signInNowNeeded(connectionId: string): Promise<void> {
+  await prisma.appConnection.updateMany({ where: { id: connectionId, source: 'ready_made', providerAccountId: null }, data: { providerConfirmedAt: null } });
+}
 
 const NOT_THIS_APP_WORDS = 'That action is not one of this App’s, so it was not run.';
 
@@ -583,7 +596,10 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   if (accountless && !(await allActionsOfApp(toolkit, named.length > 0 ? named : [input.tool]))) return { status: 'done', ok: false, data: { error: NOT_THIS_APP_WORDS, notThisApp: true } };
   // A connection made while the App needed no sign-in, after the App comes to need one: it is never run with no account (the provider would
   // pick an account of its own), so the person is told to connect it again, before anything is counted
-  if (accountless && !noAccount) return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
+  if (accountless && !noAccount) {
+    await signInNowNeeded(connection.id);
+    return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
+  }
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: connection.connectKind });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };

@@ -1279,13 +1279,37 @@ run('every App the provider lists, in a real database', () => {
         expect(await (await callApp(grant.id, 'GMAIL_FETCH_EMAILS')).json()).toMatchObject({ ok: false, data: { notThisApp: true } });
         // Its own action is not run with no account either (the provider would pick an account of its own): connect it again, nothing counted
         const before = await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } });
+        // Each refusal says to connect it again in Apps, so Apps no longer reads it connected, and nothing of it runs until it is
+        const listed = async () => ((await (await myAppsRoute(request('/api/me/apps'))).json()).apps as { id: string; connected: boolean }[]).find((app) => app.id === made.id);
+        const confirmedAt = async () => (await prisma.appConnection.findUniqueOrThrow({ where: { id: made.id }, select: { providerConfirmedAt: true } })).providerConfirmedAt;
         expect(await (await callApp(grant.id, 'HACKERNEWS_GET_ITEM')).json()).toMatchObject({ ok: false, data: { signInNeeded: true } });
+        expect(await confirmedAt()).toBeNull();
+        expect(await listed()).toMatchObject({ connected: false });
+        expect(await (await viaLink('HACKERNEWS_GET_ITEM')).text()).toContain('could not be reached');
+        await prisma.appConnection.update({ where: { id: made.id }, data: { providerConfirmedAt: new Date() } });
         expect(await (await viaLink('HACKERNEWS_GET_ITEM')).text()).toContain('needs a sign-in');
+        expect(await confirmedAt()).toBeNull();
+        expect(await listed()).toMatchObject({ connected: false });
         expect(adapter.callLink).not.toHaveBeenCalled();
         expect(adapter.use).not.toHaveBeenCalled();
         expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(before);
+        // Connected again: the sign-in starts, for this same connection, and nothing runs until the provider confirms it
+        const signIn = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }))).json();
+        expect(signIn).toMatchObject({ id: made.id, redirectUrl: 'https://connect.example/sign-in' });
+        expect(adapter.startConnect).toHaveBeenCalledTimes(1);
+        expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: made.id }, select: { providerAccountId: true, providerConfirmedAt: true } })).toEqual({ providerAccountId: `ca_${tag}`, providerConfirmedAt: null });
+        // Asked to connect it again with no refusal first (it still reads confirmed, with no account): the sign-in starts all the same
+        await prisma.appConnection.update({ where: { id: made.id }, data: { providerAccountId: null, providerConfirmedAt: new Date() } });
+        expect(await listed()).toMatchObject({ connected: true });
+        adapter.startConnect.mockClear();
+        expect(await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }))).json()).toMatchObject({ id: made.id, redirectUrl: 'https://connect.example/sign-in' });
+        expect(adapter.startConnect).toHaveBeenCalledTimes(1);
+        expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: made.id }, select: { providerAccountId: true } })).toEqual({ providerAccountId: `ca_${tag}` });
       } finally {
         await prisma.providerApp.update({ where: { key: 'hackernews' }, data: asListed });
+        // As it was before the App came to need a sign-in, for what follows
+        await prisma.appConnection.update({ where: { id: made.id }, data: { providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null } });
+        adapter.startConnect.mockClear();
       }
       // Another App whose key starts with this one's (one that needs a sign-in): its actions are its own, not this App's, even by the prefix
       await prisma.providerApp.create({ data: { key: 'hackernews_pro', name: 'Hacker News Pro', nameKey: 'hacker news pro', slugKey: 'hackernewspro', blurb: '', categories: [], groups: ['other'], connect: 'signIn', authSchemes: ['OAUTH2'], actionsCount: 1, providerOrder: 9999 } });
