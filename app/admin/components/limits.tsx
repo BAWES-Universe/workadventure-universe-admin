@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
+import { ComputersAndMoney } from './computers-money';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
 import {
   ARTIFACT_LIMITS_RECOMMENDED,
@@ -1883,6 +1884,8 @@ export function UniverseAiLimits() {
           <LimitGroup title="Files in chats, for all bots" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
+          {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
+          <ComputersAndMoney />
           <LimitGroup
             title="Bricks"
             note="Every member starts with these, so nothing is switched on per person. The starting values come from our own test on the dev server."

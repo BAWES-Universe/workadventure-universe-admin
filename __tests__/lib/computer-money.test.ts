@@ -1,0 +1,171 @@
+import { budgetPartsOf, workLineOf, readComputerMoney, type BudgetParts } from '@/lib/computer-money';
+import type { Envelope } from '@/lib/meter-allowance';
+
+const executed: string[] = [];
+const writes: string[] = [];
+const queryRaw = jest.fn();
+const groupBy = jest.fn();
+const transactionOptions: unknown[] = [];
+
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    $transaction: jest.fn(async (work: (tx: unknown) => unknown, options: unknown) => {
+      transactionOptions.push(options);
+      const tx = {
+        $executeRaw: (strings: TemplateStringsArray) => {
+          executed.push(strings.join('?'));
+          return Promise.resolve(0);
+        },
+        $queryRaw: (...args: unknown[]) => queryRaw(...args),
+        appSetting: { findUnique: jest.fn().mockResolvedValue({ value: { memberAllowanceLater: { micros: 7_000_000, from: '2027-01-01T00:00:00.000Z' } } }), upsert: () => writes.push('appSetting.upsert') },
+        meterAllowanceChange: { findFirst: jest.fn().mockResolvedValue({ createdAt: new Date('2026-12-04T15:50:00Z'), createdById: 'admin-1' }), create: () => writes.push('meterAllowanceChange.create') },
+        computerJob: { groupBy: (...args: unknown[]) => groupBy(...args), updateMany: () => writes.push('computerJob.updateMany') },
+      };
+      return work(tx);
+    }),
+  },
+}));
+jest.mock('@/lib/meter', () => ({
+  getMeterSettingsStrict: jest.fn().mockResolvedValue({
+    memberAllowanceMicros: 5_000_000,
+    poolCeilingMicros: 10_000_000,
+    reserveMicros: 500_000,
+    storageMicrosPerGbMonth: 20_000,
+    atOnceMember: 1,
+    atOnceAll: 3,
+    renewMinutes: 10,
+  }),
+}));
+jest.mock('@/lib/meter-allowance', () => ({
+  USUAL_CALL_ROOM_MICROS: 20_000,
+  envelopeIn: jest.fn(),
+}));
+jest.mock('@/lib/capability-pause', () => ({ computersArePaused: jest.fn().mockResolvedValue(false) }));
+jest.mock('@/lib/computer', () => ({ isWindingDown: jest.fn().mockResolvedValue(false) }));
+
+import { envelopeIn } from '@/lib/meter-allowance';
+import { computersArePaused } from '@/lib/capability-pause';
+
+const envelope = (over: Partial<Envelope> = {}): Envelope => ({
+  committedMicros: 290_000,
+  reservedMicros: 220_000,
+  unsettledMicros: 190_000,
+  keptStorageMicros: 1_200_000,
+  reserveMicros: 500_000,
+  totalMicros: 2_400_000,
+  unknownEvents: 7,
+  chatMicros: 0,
+  jobsRunning: 1,
+  lapsed: { count: 0, micros: 0, oldestLapsedAt: null },
+  ...over,
+});
+
+describe('the budget in its parts', () => {
+  it('adds up to the amount the admission rule counts, with available the rest', () => {
+    const parts = budgetPartsOf(envelope(), 10_000_000);
+    expect(parts.spentMicros + parts.heldMicros + parts.awaitingMicros + parts.disksMicros + parts.reserveMicros).toBe(parts.totalMicros);
+    expect(parts.availableMicros).toBe(10_000_000 - 2_400_000);
+    expect(parts.shortfallMicros).toBe(0);
+    expect(parts.setAsideMicros).toBe(220_000 + 190_000 + 1_200_000 + 500_000);
+  });
+
+  it('shows the shortfall when the month is over the budget, never a negative amount available', () => {
+    const parts = budgetPartsOf(envelope(), 2_000_000);
+    expect(parts.availableMicros).toBe(0);
+    expect(parts.shortfallMicros).toBe(400_000);
+  });
+
+  it('fills the whole budget when available is 0: parts plus shortfall equal the counted amount', () => {
+    const parts = budgetPartsOf(envelope({ totalMicros: 2_400_000 }), 2_400_000);
+    expect(parts.availableMicros).toBe(0);
+    expect(parts.spentMicros + parts.heldMicros + parts.awaitingMicros + parts.disksMicros + parts.reserveMicros).toBe(2_400_000);
+  });
+});
+
+describe('what blocks new work', () => {
+  const base = (over: Partial<Parameters<typeof workLineOf>[0]> = {}, parts?: BudgetParts) => workLineOf({ paused: false, winding: false, missing: [], parts: parts ?? budgetPartsOf(envelope(), 10_000_000), running: 0, slotsAll: 3, ...over });
+
+  it('is open when there is room and a slot', () => expect(base().state).toBe('open'));
+  it('says paused first, whatever else is true', () => expect(base({ paused: true, winding: true, missing: ['poolCeilingMicros'] }).state).toBe('paused'));
+  it('says a setting is empty rather than showing zeros', () => expect(base({ missing: ['poolCeilingMicros'] }).state).toBe('not_set'));
+  it('names our budget as the blocker, and says topping up does not clear it', () => {
+    const line = base({}, budgetPartsOf(envelope(), 2_000_000));
+    expect(line.state).toBe('budget');
+    expect(line.detail).toMatch(/Topping up an account does not clear this/);
+  });
+  it('says a small amount cannot cover the next step', () => {
+    const line = base({}, budgetPartsOf(envelope(), 2_410_000));
+    expect(line.state).toBe('budget_too_small');
+    expect(line.headline).toMatch(/cannot cover the next step/);
+  });
+  it('says every slot is busy only when money is fine', () => expect(base({ running: 3 }).state).toBe('slots_busy'));
+});
+
+describe('the read-only look', () => {
+  beforeEach(() => {
+    executed.length = 0;
+    writes.length = 0;
+    transactionOptions.length = 0;
+    (envelopeIn as jest.Mock).mockResolvedValue(envelope());
+    queryRaw
+      .mockReset()
+      // the events recount, the holds recount, the unbooked pauses
+      .mockResolvedValueOnce([{ committed: BigInt(290_000), unsettled: BigInt(30_000), unknown: BigInt(7) }])
+      .mockResolvedValueOnce([{ live: BigInt(220_000), lapsed: BigInt(100_000), running: BigInt(1) }])
+      .mockResolvedValueOnce([{ micros: BigInt(60_000) }]);
+    groupBy.mockReset().mockImplementation((args: { by: string[] }) =>
+      Promise.resolve(
+        args.by.includes('status')
+          ? [
+              { status: 'running', queuedFor: null, pausedWhy: null, _count: { _all: 1 } },
+              { status: 'queued', queuedFor: 'pool', pausedWhy: null, _count: { _all: 2 } },
+              { status: 'queued', queuedFor: 'busy', pausedWhy: null, _count: { _all: 1 } },
+              { status: 'queued', queuedFor: 'paused', pausedWhy: 'person', _count: { _all: 1 } },
+              { status: 'queued', queuedFor: 'paused', pausedWhy: 'allowance', _count: { _all: 3 } },
+            ]
+          : [{ endedBy: 'pool', _count: { _all: 1 } }],
+      ),
+    );
+  });
+
+  it('is one snapshot that the database itself keeps from writing', async () => {
+    await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect(executed[0]).toMatch(/SET TRANSACTION READ ONLY/);
+    expect(transactionOptions[0]).toMatchObject({ isolationLevel: 'RepeatableRead' });
+    expect(writes).toEqual([]);
+  });
+
+  it('counts each kind of job apart and a stopped job once, never the one that was tried again', async () => {
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect(view.jobs).toMatchObject({ running: 1, waitingForBudget: 2, waitingForSlot: 1, pausedByMember: 1, pausedByMonthOrRule: 3, stoppedRecentlyByBudget: 1, slotsAll: 3 });
+    const stoppedQuery = groupBy.mock.calls.map((call) => call[0]).find((args: { by: string[] }) => args.by.includes('endedBy'));
+    expect(stoppedQuery.where.continuedBy).toEqual({ is: null });
+  });
+
+  it('keeps a scheduled allowance next to the one in force', async () => {
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect(view.settings.allowanceMicros).toBe(5_000_000);
+    expect(view.settings.scheduled).toEqual({ micros: 7_000_000, from: '2027-01-01T00:00:00.000Z' });
+  });
+
+  it('agrees with its own recount, and says so row by row', async () => {
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect(view.crossCheck.ok).toBe(true);
+    expect(view.crossCheck.rows.every((row) => row.same)).toBe(true);
+    expect(view.unpricedCalls).toBe(7);
+    expect(view.funding.read).toBe(false);
+  });
+
+  it('reports a difference instead of hiding it', async () => {
+    queryRaw.mockReset().mockResolvedValueOnce([{ committed: BigInt(291_000), unsettled: BigInt(30_000), unknown: BigInt(7) }]).mockResolvedValueOnce([{ live: BigInt(220_000), lapsed: BigInt(100_000), running: BigInt(1) }]).mockResolvedValueOnce([{ micros: BigInt(60_000) }]);
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect(view.crossCheck.ok).toBe(false);
+    expect(view.crossCheck.rows[0].same).toBe(false);
+  });
+
+  it('puts the pause above everything on the work line', async () => {
+    (computersArePaused as jest.Mock).mockResolvedValueOnce(true);
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect(view.work.state).toBe('paused');
+  });
+});
