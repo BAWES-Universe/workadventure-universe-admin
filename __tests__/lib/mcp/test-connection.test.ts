@@ -9,7 +9,7 @@ jest.mock('@/lib/mcp/outbound-guard', () => ({
   pinnedFetch: jest.fn(async (url: string, init?: RequestInit) => global.fetch(url, init)),
 }));
 
-import { testMcpConnection } from '@/lib/mcp/test-connection';
+import { testMcpConnection, NOT_AN_MCP_SERVER } from '@/lib/mcp/test-connection';
 
 const fetchBefore = global.fetch;
 afterEach(() => {
@@ -171,6 +171,27 @@ describe('testMcpConnection', () => {
       if (one.message.method === 'tools/list') return json({ jsonrpc: '2.0', id: '1', result: { tools } });
       return new Response(null, { status: 202 });
     });
+
+  describe('a redirect, then the answer', () => {
+    const html = (status: number) => new Response('<!doctype html><html><body>Not here</body></html>', { status, headers: { 'content-type': 'text/html' } });
+
+    it('says a website when the address a redirect led to is a page with nothing there, and leaves another failure as it is', async () => {
+      pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: '/mcp/' } }) : html(404)));
+      expect(await testMcpConnection(base)).toMatchObject({ success: false, error: NOT_AN_MCP_SERVER.website });
+      pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: '/mcp/' } }) : html(401)));
+      const refused = await testMcpConnection(base);
+      expect(refused.success).toBe(false);
+      expect(refused.error).not.toBe(NOT_AN_MCP_SERVER.website);
+    });
+
+    it('words a redirect it cannot follow as any other failure of reaching the app, never as a made-up answer of 502', async () => {
+      pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: 'http://127.0.0.1/mcp' } }) : new Response('ok')));
+      const result = await testMcpConnection(base);
+      expect(result.success).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('502');
+      expect(JSON.stringify(result)).not.toContain('127.0.0.1');
+    });
+  });
 
   describe('review findings on the connection test', () => {
     it('keeps a required input that the schema does not declare in its properties', async () => {
@@ -379,5 +400,45 @@ describe('testMcpConnection', () => {
       expect(bad.success).toBe(false);
       expect(bad.error).not.toContain('secret-token-abcdef');
     });
+  });
+});
+
+describe('plain words for an address that is not an MCP server (custom App, Advanced)', () => {
+  it('says a web page is a website, whether it answers 200 or says there is nothing to post to', async () => {
+    pretend(() => new Response('<!DOCTYPE html><html><body>Welcome page-secret</body></html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }));
+    const page = await testMcpConnection(base);
+    expect(page).toMatchObject({ success: false, error: 'That’s a website, not an MCP server URL.' });
+    expect(JSON.stringify(page)).not.toContain('page-secret');
+    for (const status of [404, 405]) {
+      pretend(() => new Response('<html><body>Not here</body></html>', { status, headers: { 'content-type': 'text/html' } }));
+      expect(await testMcpConnection(base)).toMatchObject({ success: false, error: NOT_AN_MCP_SERVER.website, status });
+    }
+    // A web page sent without its type is still seen
+    pretend(() => new Response('  <html><head></head></html>', { status: 200, headers: { 'content-type': 'text/plain' } }));
+    expect(await testMcpConnection(base)).toMatchObject({ error: NOT_AN_MCP_SERVER.website });
+  });
+
+  it('says an address that answers something else is not an MCP server, never quoting the answer', async () => {
+    for (const reply of [() => new Response('hello world-secret', { status: 200, headers: { 'content-type': 'text/plain' } }), () => json({ some: 'thing-secret' }), () => json([1, 2])]) {
+      pretend(reply);
+      const result = await testMcpConnection(base);
+      expect(result).toMatchObject({ success: false, error: 'This address answered, but it isn’t an MCP server.' });
+      expect(JSON.stringify(result)).not.toContain('secret');
+    }
+  });
+
+  it('says an address that cannot be reached could not be reached, for a name, a refused or cut connection and a bad certificate', async () => {
+    for (const failure of [Object.assign(new Error('getaddrinfo ENOTFOUND nowhere.example'), { code: 'ENOTFOUND' }), Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }), Object.assign(new Error('x'), { code: 'ECONNRESET' }), Object.assign(new Error('self signed'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }), new Error('DNS resolution failed: queryA ENOTFOUND')]) {
+      global.fetch = jest.fn(async () => {
+        throw failure;
+      }) as unknown as typeof fetch;
+      expect(await testMcpConnection(base)).toMatchObject({ success: false, error: 'We couldn’t reach this MCP server. Check the URL is complete.' });
+    }
+  });
+
+  it('keeps the other failures as they were: a server that refuses with a status, and a block of internal addresses', async () => {
+    pretend(() => new Response('{"error":"invalid_token"}', { status: 401, headers: { 'content-type': 'application/json' } }));
+    expect(await testMcpConnection(base)).toMatchObject({ success: false, status: 401, error: expect.stringContaining('Initialize failed: HTTP 401') });
+    expect(await testMcpConnection({ ...base, serverUrl: 'http://127.0.0.1/mcp' })).toMatchObject({ success: false, error: 'Server URL points to an internal or private address' });
   });
 });

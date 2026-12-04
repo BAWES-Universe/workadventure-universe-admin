@@ -13,6 +13,8 @@ import type { Heading, Setting } from '@/lib/mcp-tool-policy';
  *  4. No tag: the small model bots already use sorts it (the bot server, through /api/app-actions/unsorted); it may pick Makes new
  *     things only for an action on the private list. Until it answers: Deletes or sends out.
  *  Anything unclear goes under the stricter heading.
+ *  5. Apps that move money or post in public (the money and social media groups): a money or posting word in the name (CHARGE, REFUND,
+ *     POST, TWEET, ORDER ...) makes an action at least "Changes things", so it asks first, even when the provider tags it read-only (D2).
  */
 
 const ORDER: readonly Heading[] = ['looksUp', 'makesNew', 'changesThings', 'deletesOrSends'];
@@ -38,7 +40,34 @@ const SENDS_OR_DELETES = new Set([
   'INVITE', 'INVITES',
 ]);
 
+/**
+ * Decision D2: an App that moves money or posts in public starts on "Ask you first" for every action that is not a pure look-up. These
+ * words (matched as whole words of the slug) make an action at least "Changes things" (which asks) even when the provider tags it
+ * read-only, for Apps in the money or social media groups. INVOICE counts only when the action also makes or sends one (a verb below).
+ */
+const MONEY_OR_POSTING = new Set([
+  'CHARGE', 'CHARGES', 'REFUND', 'REFUNDS', 'TRANSFER', 'TRANSFERS', 'ORDER', 'ORDERS', 'TRADE', 'TRADES', 'SWAP', 'SWAPS',
+  'WITHDRAW', 'WITHDRAWS', 'WITHDRAWAL', 'WITHDRAWALS', 'POST', 'POSTS', 'TWEET', 'TWEETS', 'CAMPAIGN', 'CAMPAIGNS',
+  'TRANSACT', 'TRANSACTS', 'TRANSACTION', 'TRANSACTIONS', 'CHECKOUT', 'CHECKOUTS',
+]);
+const INVOICE_WORDS = new Set(['INVOICE', 'INVOICES']);
+const INVOICE_MAKES_OR_SENDS = new Set(['CREATE', 'CREATES', 'SEND', 'SENDS', 'ISSUE', 'GENERATE', 'FINALIZE', 'FINALISE', 'SUBMIT', 'MARK', 'VOID', 'UPDATE', 'ADD', 'NEW', 'BILL']);
+
 const wordsOf = (slug: string): string[] => slug.toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+
+/** Whether the slug's words are a money or public-posting action (decision D2). */
+export function movesMoneyOrPosts(slug: string): boolean {
+  const words = wordsOf(slug);
+  return words.some((word) => MONEY_OR_POSTING.has(word)) || (words.some((word) => INVOICE_WORDS.has(word)) && words.some((word) => INVOICE_MAKES_OR_SENDS.has(word)));
+}
+
+/** Whether an App's groups (lib/provider-apps/groups.ts) are ones that must ask before money moves or something is posted. */
+export const asksFirstApp = (groups: readonly string[] | undefined): boolean => !!groups && groups.some((group) => group === 'money' || group === 'social');
+
+/** The heading with decision D2 laid over it: for a money or social App, a money or posting word makes an action at least "Changes things", whatever its tag says. */
+export function withAskFirst(heading: Heading, slug: string, groups: readonly string[] | undefined): Heading {
+  return asksFirstApp(groups) && movesMoneyOrPosts(slug) ? stricterHeading(heading, 'changesThings') : heading;
+}
 
 /** Deletes or sends out when the slug's words say so; null when they don't. */
 export function nameRule(slug: string): Heading | null {
@@ -70,20 +99,23 @@ export function headingFromTags(toolkit: string, slug: string, tags: readonly st
 }
 
 /** Where an action goes before the sorter has seen it. */
-export function sortAction(toolkit: string, slug: string, tags: readonly string[]): { heading: Heading; source: SortSource } {
+export function sortAction(toolkit: string, slug: string, tags: readonly string[], groups?: readonly string[]): { heading: Heading; source: SortSource } {
   const byName = nameRule(slug);
   if (byName) return { heading: byName, source: 'name' };
   const byTags = headingFromTags(toolkit, slug, tags);
-  if (byTags) return { heading: byTags, source: 'tag' };
+  if (byTags) {
+    const heading = withAskFirst(byTags, slug, groups);
+    return { heading, source: heading === byTags ? 'tag' : 'name' };
+  }
   return { heading: 'deletesOrSends', source: 'fallback' };
 }
 
 /** What the small model's pick becomes: Makes new things only for an action on the private list (else Changes things), and never looser than the name says. */
-export function acceptSorterPick(toolkit: string, slug: string, pick: Heading): Heading {
+export function acceptSorterPick(toolkit: string, slug: string, pick: Heading, groups?: readonly string[]): Heading {
   const byName = nameRule(slug);
   if (byName) return byName;
-  if (pick === 'makesNew' && !isPrivateAction(toolkit, slug)) return 'changesThings';
-  return pick;
+  if (pick === 'makesNew' && !isPrivateAction(toolkit, slug)) return withAskFirst('changesThings', slug, groups);
+  return withAskFirst(pick, slug, groups);
 }
 
 /**

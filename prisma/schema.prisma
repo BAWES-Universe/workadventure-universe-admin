@@ -9,6 +9,7 @@ datasource db {
 // Users
 model User {
   id           String   @id @default(uuid())
+  appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
   email        String?  @unique
   name         String?
@@ -1468,6 +1469,9 @@ model AppConnection {
   // A ready-made app made through the adapter (source = ready_made, OFF until Khalid says): which app, and the adapter's id for this person's sign-in
   providerToolkit    String? @map("provider_toolkit") @db.VarChar(60)
   providerAccountId  String? @map("provider_account_id") @db.VarChar(255)
+  // How it was connected when it was made: none | signIn | key | setup. The App's kind can change at the provider; what a use is priced at
+  // and whether it counts toward the monthly ceiling follow how THIS connection was made. Null on older rows (the App's kind then).
+  connectKind        String? @map("connect_kind") @db.VarChar(10)
   // Set once the provider says the person finished signing in; until then the app is not connected and tapping Connect starts the sign-in again
   providerConfirmedAt DateTime? @map("provider_confirmed_at")
   // The one ticket a sign-in page may bring back: set when a sign-in starts, cleared when it is used, so a replayed return, or
@@ -1516,6 +1520,7 @@ model AppConnection {
 
   @@unique([ownerId, catalogKey])
   @@unique([ownerId, providerToolkit])
+  @@index([providerToolkit])
   @@unique([ownerId, requestKey])
   @@index([ownerId])
   @@index([universeId])
@@ -4542,4 +4547,84 @@ model ComputerFinishIntent {
 
   @@index([createdAt])
   @@map("computer_finish_intents")
+}
+
+// Every App the provider lists (about 2,100), kept here so nothing reads the whole list per call. Read from the provider about once a day
+// (lib/provider-apps/refresh.ts) and NEVER deleted from: an App the provider stops listing only gets `missingSince`, and stays listed and
+// usable, so one bad answer can never switch off connected Apps. `key` is the provider's own name for the App (its slug). `connect`:
+// none (no sign-in), signIn (one tap), key (the person pastes their own key) or setup (needs a one-time developer app from a super admin).
+model ProviderApp {
+  key           String    @id @db.VarChar(60)
+  name          String    @db.VarChar(255)
+  // The name in lower case without accents, and the key with only letters and digits: what an ask for an App by name is matched on
+  nameKey       String    @map("name_key") @db.VarChar(255)
+  slugKey       String    @map("slug_key") @db.VarChar(60)
+  blurb         String    @default("") @db.VarChar(300)
+  categories    String[]
+  groups        String[]
+  connect       String    @db.VarChar(8)
+  authSchemes   String[]  @map("auth_schemes")
+  logoUrl       String?   @map("logo_url") @db.VarChar(500)
+  actionsCount  Int       @default(0) @map("actions_count")
+  providerOrder Int       @map("provider_order")
+  // Two rows with one cleaned name show once: the weaker one points at the one shown. It still works by its key.
+  duplicateOf   String?   @map("duplicate_of") @db.VarChar(60)
+  firstSeenAt   DateTime  @default(now()) @map("first_seen_at")
+  lastSeenAt    DateTime  @default(now()) @map("last_seen_at")
+  missingSince  DateTime? @map("missing_since")
+
+  @@index([nameKey])
+  @@index([slugKey])
+  @@index([providerOrder])
+  @@map("provider_apps")
+}
+
+// One row: when the list was last read and who is reading it now (a claim, the way lib/app-actions/catalog.ts holds an App's list).
+model ProviderAppSync {
+  id            String    @id @default("main") @db.VarChar(10)
+  refreshedAt   DateTime? @map("refreshed_at")
+  claimedUntil  DateTime? @map("claimed_until")
+  retryAfter    DateTime? @map("retry_after")
+  // How many Apps the last good read had, and how many the last read that was held back had (for the super admin)
+  lastCount     Int       @default(0) @map("last_count")
+  heldBackCount Int?      @map("held_back_count")
+  // A list much shorter than the one kept is not believed at once (the way an App's actions are held, lib/app-actions/catalog.ts): when the
+  // provider keeps answering it, on enough reads in a row over enough time, it is believed
+  shrunkSince   DateTime? @map("shrunk_since")
+  shrunkReads   Int       @default(0) @map("shrunk_reads")
+
+  @@map("provider_app_syncs")
+}
+
+// "Ask for it": a person asking for an App that needs a one-time setup by a super admin. Kept apart from AppAsk (names of Apps that are
+// NOT there at all), so an App that is listed is never counted as missing. One row for a person and an App; `readyAt` is set when the
+// super admin has set it up, so the game can tell the person.
+model AppSetupAsk {
+  id        String    @id @default(uuid())
+  appKey    String    @map("app_key") @db.VarChar(60)
+  personId  String    @map("person_id")
+  person    User      @relation("AppSetupAskPerson", fields: [personId], references: [id], onDelete: Cascade)
+  createdAt DateTime  @default(now()) @map("created_at")
+  readyAt   DateTime? @map("ready_at")
+  // When the person was told in chat that it is ready: set only when the Brick confirms the note really went out. Null: not told yet.
+  notifiedAt DateTime? @map("notified_at")
+  // A Brick took this ask to tell the person (a lease of 10 minutes): until it confirms (notifiedAt), releases, or the lease ends, no other Brick takes it
+  claimedAt  DateTime? @map("claimed_at")
+
+  @@unique([appKey, personId])
+  @@index([personId])
+  @@index([appKey])
+  @@map("app_setup_asks")
+}
+
+// What a super admin did to an App's sign-in setup: who, when, which App, what. Never a secret.
+model AppSetupAudit {
+  id        String   @id @default(uuid())
+  appKey    String   @map("app_key") @db.VarChar(60)
+  userId    String   @map("user_id")
+  action    String   @db.VarChar(20)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([appKey, createdAt])
+  @@map("app_setup_audits")
 }

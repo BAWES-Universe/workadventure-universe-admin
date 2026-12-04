@@ -55,6 +55,8 @@ run('what an app can do, in a real database', () => {
     const person = (name: string) => prisma.user.create({ data: { uuid: `${name}-${tag}`, email: `${name}-${tag}@example.test`, name } });
     sara = (await person('sara')).id;
     omar = (await person('omar')).id;
+    // Gmail is an App on the provider's list, as Orbit keeps it
+    await prisma.providerApp.upsert({ where: { key: 'gmail' }, update: {}, create: { key: 'gmail', name: 'Gmail', nameKey: 'gmail', slugKey: 'gmail', connect: 'signIn', providerOrder: 1, groups: ['email-chat'], categories: ['email'], authSchemes: ['OAUTH2'] } });
   });
   afterEach(async () => {
     setAdapterForTests(undefined);
@@ -64,6 +66,7 @@ run('what an app can do, in a real database', () => {
   });
   afterAll(async () => {
     if (keyBefore === undefined) delete process.env.ENCRYPTION_KEY; else process.env.ENCRYPTION_KEY = keyBefore;
+    await prisma.providerApp.deleteMany({ where: { key: 'gmail' } });
     await prisma.user.deleteMany({ where: { id: { in: [sara, omar] } } });
     await prisma.$disconnect();
   });

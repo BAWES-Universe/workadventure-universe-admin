@@ -1,4 +1,4 @@
-import { AdapterError, type AppLink, type ConnectStart, type InstantAdapter, type InstantCall, type InstantLog, type LinkAnswer, type ProviderAction, type ReadyMadeAdapter, type UseResult, type WorkbenchAdapter, type WorkbenchRun } from '@/lib/app-adapter/types';
+import { AdapterError, type SetupField, type KeyField, type ProviderAppDetail, type AppLink, type ConnectStart, type InstantAdapter, type InstantCall, type InstantLog, type LinkAnswer, type ProviderAction, type ReadyMadeAdapter, type UseResult, type WorkbenchAdapter, type WorkbenchRun } from '@/lib/app-adapter/types';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { INSTANT_ACCOUNT, readInstantCharge } from '@/lib/instant/values';
 
@@ -110,6 +110,73 @@ function readLog(row: Record<string, unknown>): InstantLog | null {
   };
 }
 
+/** Toolkits read per page, and the most pages read (2,141 Apps on 2 Dec 2026 came in 3 pages of 1,000). */
+const APP_PAGE = 1000;
+const APP_PAGES = 20;
+
+/** The key setups found or made for each App and scheme, kept for the life of the process. They hold no secret: a person's key goes in their own connected account. */
+const keyAuthConfigs = new Map<string, string>();
+
+/** For tests. */
+export function forgetKeyAuthConfigs(): void {
+  keyAuthConfigs.clear();
+}
+
+/** The provider turned the call down (a 4xx other than "too many"): a setup kept from before may be the reason. */
+function refusedByProvider(error: unknown): boolean {
+  return error instanceof AdapterError && error.status !== undefined && error.status >= 400 && error.status < 500 && error.status !== 429;
+}
+
+/** The setup fields every App has (typed in their own boxes, or never asked for): the others are asked for by the name the provider gives. */
+const OWN_SETUP_FIELDS = new Set(['client_id', 'client_secret', 'oauth_redirect_uri', 'scopes']);
+
+type KeyScheme = 'API_KEY' | 'BEARER_TOKEN' | 'BASIC';
+const KEY_SCHEMES: readonly KeyScheme[] = ['API_KEY', 'BEARER_TOKEN', 'BASIC'];
+
+function readFields(list: unknown): Record<string, unknown>[] {
+  return Array.isArray(list) ? list.filter(isObject) : [];
+}
+
+/** What one toolkit answer says about signing in. Pure, so a test reads it from a saved answer. */
+export function readAppDetail(json: Record<string, unknown>): ProviderAppDetail {
+  const modes = readFields(json.auth_config_details);
+  const keyMode = KEY_SCHEMES.map((scheme) => modes.find((mode) => mode.mode === scheme)).find((mode) => mode !== undefined);
+  const keyScheme = keyMode ? (keyMode.mode as KeyScheme) : null;
+  const keyFields: KeyField[] = [];
+  if (keyMode && isObject(keyMode.fields) && isObject(keyMode.fields.connected_account_initiation)) {
+    const initiation = keyMode.fields.connected_account_initiation;
+    for (const [list, required] of [[initiation.required, true], [initiation.optional, false]] as const) {
+      for (const field of readFields(list)) {
+        const name = typeof field.name === 'string' ? field.name : '';
+        if (!name || field.user_visible === false) continue;
+        const label = typeof field.displayName === 'string' && field.displayName.trim() ? field.displayName.trim() : name;
+        const hint = typeof field.description === 'string' && field.description.trim() ? field.description.trim().slice(0, 300) : null;
+        keyFields.push({ name, label: label.slice(0, 80), secret: field.is_secret === true || /pass(word)?|secret|token/i.test(name), required, hint });
+      }
+    }
+  }
+  // OAuth 2 only: it is the one a setup is made for (makeOAuthConfig), so what is asked and the address to register are its own, whatever mode is listed first
+  const oauthMode = modes.find((mode) => mode.mode === 'OAUTH2');
+  let oauthCallbackUrl: string | null = null;
+  const setupFields: SetupField[] = [];
+  if (oauthMode && isObject(oauthMode.fields) && isObject(oauthMode.fields.auth_config_creation)) {
+    const creation = oauthMode.fields.auth_config_creation;
+    // Whatever else the provider requires to make the setup (some Apps also want a bearer token): asked for by name, secret ones as dots
+    for (const field of readFields(creation.required)) {
+      const name = typeof field.name === 'string' ? field.name : '';
+      if (!name || OWN_SETUP_FIELDS.has(name)) continue;
+      const label = typeof field.displayName === 'string' && field.displayName.trim() ? field.displayName.trim() : name;
+      const hint = typeof field.description === 'string' && field.description.trim() ? field.description.trim().slice(0, 300) : null;
+      setupFields.push({ name, label: label.slice(0, 80), secret: field.is_secret === true || /pass(word)?|secret|token|key/i.test(`${name} ${label}`), hint });
+    }
+    const redirect = [...readFields(creation.required), ...readFields(creation.optional)].find((field) => field.name === 'oauth_redirect_uri');
+    const value = redirect && typeof redirect.default === 'string' ? redirect.default : '';
+    if (/^https:\/\/[^\s]+$/.test(value)) oauthCallbackUrl = value;
+  }
+  const guide = [json.auth_guide_url, json.docs_url].find((value): value is string => typeof value === 'string' && /^https:\/\//.test(value)) ?? null;
+  return { keyScheme, keyFields, oauthCallbackUrl, canSetUpOAuth: !!oauthMode, setupFields, guideUrl: guide };
+}
+
 export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapter {
   const doFetch = options.fetchImpl ?? fetch;
   const base = options.baseUrl ?? BASE;
@@ -152,13 +219,30 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
     const item = Array.isArray(found.items) ? (found.items[0] as Record<string, unknown> | undefined) : undefined;
     let id = str(item?.id);
     if (!id) {
-      const made = await call('/auth_configs', { toolkit: { slug: toolkit } });
-      const config = made.auth_config && typeof made.auth_config === 'object' ? (made.auth_config as Record<string, unknown>) : {};
-      id = str(config.id);
+      try {
+        const made = await call('/auth_configs', { toolkit: { slug: toolkit } });
+        const config = made.auth_config && typeof made.auth_config === 'object' ? (made.auth_config as Record<string, unknown>) : {};
+        id = str(config.id);
+      } catch (error) {
+        // No managed sign-in for this App (404): an App that registers itself with the App's sign-in gets a setup of that kind, which
+        // holds no secret of Universe's. Any other failure is a failure.
+        if (!(error instanceof AdapterError) || error.status !== 404) throw error;
+        id = await selfRegisteringAuthConfig(toolkit);
+      }
     }
     if (!id) throw new AdapterError('provider', `Provider has no sign-in setup for ${toolkit}`);
     managedAuthConfigs.set(toolkit, id);
     return id;
+  }
+
+  /** The sign-in setup of an App that registers itself (DCR): found, else made with no credentials (the live check of 2 Dec 2026: 201). */
+  async function selfRegisteringAuthConfig(toolkit: string): Promise<string> {
+    const found = await call(`/auth_configs?toolkit_slug=${encodeURIComponent(toolkit)}&is_composio_managed=false&limit=50`, null);
+    const items = Array.isArray(found.items) ? found.items.filter(isObject) : [];
+    const existing = str(items.find((entry) => entry.auth_scheme === 'DCR_OAUTH' && (entry.status === undefined || entry.status === 'ENABLED'))?.id);
+    if (existing) return existing;
+    const made = await call('/auth_configs', { toolkit: { slug: toolkit }, auth_config: { type: 'use_custom_auth', authScheme: 'DCR_OAUTH', credentials: {} } });
+    return str(isObject(made.auth_config) ? made.auth_config.id : null) ?? '';
   }
 
   const instant: InstantAdapter = {
@@ -471,11 +555,115 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
   return {
     instant,
     workbench,
+    async providerApps() {
+      const found: unknown[] = [];
+      const cursors = new Set<string>();
+      let cursor: string | null = null;
+      for (let page = 0; page < APP_PAGES; page += 1) {
+        const json = await call(`/toolkits?limit=${APP_PAGE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, null);
+        if (!Array.isArray(json.items)) throw new AdapterError('provider', 'Provider sent no list of Apps');
+        found.push(...json.items);
+        const next = str(json.next_cursor);
+        if (!next) return found;
+        // A page that points back to one already read would end the list early: a cut list is never taken for all of them
+        if (cursors.has(next)) throw new AdapterError('provider', 'The list of Apps points back to a page already read');
+        cursors.add(next);
+        cursor = next;
+      }
+      throw new AdapterError('provider', 'The list of Apps has more pages than are read');
+    },
+
+    async providerAppDetail(toolkit) {
+      try {
+        return readAppDetail(await call(`/toolkits/${encodeURIComponent(toolkit)}`, null));
+      } catch (error) {
+        if (error instanceof AdapterError && error.status === 404) return null;
+        throw error;
+      }
+    },
+
+    async connectWithKey({ person, toolkit, scheme, fields }) {
+      const slot = `${toolkit}:${scheme}`;
+      const findKeySetup = async (): Promise<string> => {
+        const found = await call(`/auth_configs?toolkit_slug=${encodeURIComponent(toolkit)}&is_composio_managed=false&limit=50`, null);
+        const items = Array.isArray(found.items) ? found.items.filter(isObject) : [];
+        let id = str(items.find((item) => item.auth_scheme === scheme && (item.status === undefined || item.status === 'ENABLED'))?.id);
+        if (!id) {
+          // Our own key setup for the App: it holds nothing of Universe's, the person's key goes in their own connected account
+          const made = await call('/auth_configs', { toolkit: { slug: toolkit }, auth_config: { type: 'use_custom_auth', authScheme: scheme, credentials: {} } });
+          id = str(isObject(made.auth_config) ? made.auth_config.id : null);
+        }
+        if (!id) throw new AdapterError('provider', `Provider has no key setup for ${toolkit}`);
+        return id;
+      };
+      // The fields go in the body as typed; nothing of the answer or the body is kept, logged or put in an error
+      const open = (authConfigId: string) => call('/connected_accounts', { auth_config: { id: authConfigId }, connection: { user_id: person, state: { authScheme: scheme, val: fields } } });
+      const kept = keyAuthConfigs.get(slot) ?? null;
+      const authConfigId = kept ?? (await findKeySetup());
+      keyAuthConfigs.set(slot, authConfigId);
+      let json: Record<string, unknown>;
+      try {
+        json = await open(authConfigId);
+      } catch (error) {
+        // A setup kept from before may have been removed or switched off at the provider since: it is looked up again, and the fields are
+        // sent once more only to a different setup (the same one again means the setup is fine and it was the fields that were refused)
+        if (!kept || !refusedByProvider(error)) throw error;
+        keyAuthConfigs.delete(slot);
+        const fresh = await findKeySetup();
+        keyAuthConfigs.set(slot, fresh);
+        if (fresh === kept) throw error;
+        json = await open(fresh);
+      }
+      const providerAccountId = str(json.id);
+      if (!providerAccountId) throw new AdapterError('provider', 'Provider made no connection');
+      return { providerAccountId, active: typeof json.status === 'string' && json.status.toUpperCase() === 'ACTIVE' };
+    },
+
+    async makeOAuthConfig({ toolkit, clientId, clientSecret, extra }) {
+      // The two boxes win over anything of the same name in `extra`
+      const made = await call('/auth_configs', { toolkit: { slug: toolkit }, auth_config: { type: 'use_custom_auth', authScheme: 'OAUTH2', credentials: { ...(extra ?? {}), client_id: clientId, client_secret: clientSecret } } });
+      const authConfigId = str(isObject(made.auth_config) ? made.auth_config.id : null);
+      if (!authConfigId) throw new AdapterError('provider', `Provider made no sign-in setup for ${toolkit}`);
+      return { authConfigId };
+    },
+
+    async authConfigIsOn(authConfigId) {
+      const json = await call(`/auth_configs/${encodeURIComponent(authConfigId)}`, null);
+      return str(json.id) === authConfigId && (json.status === undefined || String(json.status).toUpperCase() === 'ENABLED');
+    },
+
+    async dropAuthConfig(authConfigId) {
+      try {
+        await send(`${base}/auth_configs/${encodeURIComponent(authConfigId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(30_000), redirect: 'error' }));
+      } catch {
+        // Only a clean-up
+      }
+    },
+    async dropConnectedAccount(providerAccountId) {
+      try {
+        await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(30_000), redirect: 'error' }));
+      } catch {
+        // Only a clean-up
+      }
+    },
     async startConnect({ person, toolkit, returnUrl, authConfigId: given }): Promise<ConnectStart> {
       // A caller that already read the setting passes it (undefined: read it here), so a caller inside a database transaction never
       // takes a second pooled connection for it
-      const authConfigId = (given !== undefined ? given : await options.authConfigFor(toolkit)) ?? (await managedAuthConfig(toolkit));
-      const json = await call('/connected_accounts/link', { auth_config_id: authConfigId, user_id: person, callback_url: returnUrl });
+      const own = given !== undefined ? given : await options.authConfigFor(toolkit);
+      const kept = own ? null : managedAuthConfigs.get(toolkit) ?? null;
+      const authConfigId = own ?? (await managedAuthConfig(toolkit));
+      const link = (id: string) => call('/connected_accounts/link', { auth_config_id: id, user_id: person, callback_url: returnUrl });
+      let json: Record<string, unknown>;
+      try {
+        json = await link(authConfigId);
+      } catch (error) {
+        // A managed setup kept from before may have been removed or switched off at the provider since: it is looked up again, once
+        if (!kept || !refusedByProvider(error)) throw error;
+        managedAuthConfigs.delete(toolkit);
+        const fresh = await managedAuthConfig(toolkit);
+        if (fresh === kept) throw error;
+        json = await link(fresh);
+      }
       const redirectUrl = str(json.redirect_url);
       const providerAccountId = str(json.connected_account_id);
       if (!redirectUrl || !providerAccountId) throw new AdapterError('provider', 'Provider sent no sign-in page');
@@ -541,13 +729,13 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       };
     },
 
-    async use({ person, toolkit, tool, arguments: args, providerAccountId }): Promise<UseResult> {
+    async use({ person, toolkit, tool, arguments: args, providerAccountId, noAccount }): Promise<UseResult> {
       void toolkit;
-      // No account named is a call the provider may serve from Instant (its order is the person's, then a shared one, then Instant)
-      if (!providerAccountId) throw new AdapterError('provider', 'A tool run needs the connected account it is for');
+      // An App that needs no sign-in has no account to name; any other run without one is refused (the provider would pick an account of its own)
+      if (!providerAccountId && !noAccount) throw new AdapterError('provider', 'A tool run needs the connected account it is for');
       const json = await call(`/tools/execute/${encodeURIComponent(tool)}`, {
         user_id: person,
-        connected_account_id: providerAccountId,
+        ...(providerAccountId ? { connected_account_id: providerAccountId } : {}),
         arguments: args,
       });
       return { ok: json.successful === true, data: json.data ?? null, error: str(json.error), providerCallId: str(json.log_id) };

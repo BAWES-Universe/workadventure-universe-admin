@@ -12,7 +12,8 @@ jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => 
 import { prisma } from '@/lib/db';
 import { setAdapterForTests, type LinkAnswer, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
-import { saveReadyMadeApps } from '@/lib/app-adapter/settings';
+import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
+import { forgetProviderRows } from '@/lib/provider-apps/resolve';
 import { GET as listReadyMade, POST as connectReadyMadeApp } from '@/app/api/me/apps/ready-made/route';
 import { GET as adminGet, PUT as adminPut } from '@/app/api/admin/ready-made-apps/route';
 import { GET as offerable } from '@/app/api/bots/[id]/apps/offerable/route';
@@ -82,6 +83,9 @@ run('ready-made apps through the adapter, in a real database', () => {
   afterEach(async () => {
     setAdapterForTests(undefined);
     mockUser.current = null;
+    forgetOverrides();
+    forgetProviderRows();
+    await prisma.providerApp.deleteMany({ where: { key: { in: ['gmail', 'notion', 'github'] } } });
     await prisma.meterEvent.deleteMany({ where: { personId: { in: [sara, omar] } } });
     await prisma.appConnection.deleteMany({ where: { ownerId: { in: [sara, omar] } } });
     await prisma.appSetting.deleteMany({ where: { key: { in: ['ready-made-apps', 'composio-billing', 'composio-invoices'] } } });
@@ -93,6 +97,8 @@ run('ready-made apps through the adapter, in a real database', () => {
     await prisma.$disconnect();
   });
 
+  /** Gmail as the provider lists it: the App list is the provider's, cached in provider_apps, and nothing is built in */
+  const listGmail = () => prisma.providerApp.create({ data: { key: 'gmail', name: 'Gmail', nameKey: 'gmail', slugKey: 'gmail', connect: 'signIn', groups: ['email-chat'], providerOrder: 1 } });
   const list = () => saveReadyMadeApps({ apps: { [KEY]: { name: 'Gmail', authConfigId: 'ac_1', enabled: true } } }, boss);
   const asSara = () => (mockUser.current = { id: sara, email: `sara-${tag}@example.test` });
   const connect = () => connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: KEY } }));
@@ -149,8 +155,8 @@ run('ready-made apps through the adapter, in a real database', () => {
     expect(put.status).toBe(200);
     const apps = (await (await adminGet(request('/api/admin/ready-made-apps'))).json()).apps as { key: string }[];
     expect(apps.find((app) => app.key === KEY)).toEqual({ key: KEY, name: 'Gmail', authConfigId: 'ac_1', enabled: true });
-    // The built-in apps are there with nothing set, each on and with the provider's own sign-in setup
-    expect(apps.find((app) => app.key === 'gmail')).toEqual({ key: 'gmail', name: 'Gmail', authConfigId: null, enabled: true });
+    // Only what a super admin set by hand is here: an App nobody changed is on the provider's list, not this one
+    expect(apps.find((app) => app.key === 'gmail')).toBeUndefined();
     const bad = await adminPut(request('/api/admin/ready-made-apps', { method: 'PUT', body: { apps: { 'Not A Key': { name: 'x', authConfigId: 'y' } } } }));
     expect(bad.status).toBe(400);
   });
@@ -250,7 +256,8 @@ run('ready-made apps through the adapter, in a real database', () => {
     expect((await readConnection(made.id, sara))?.connected).toBe(false);
   });
 
-  it('works with nothing saved: a built-in app connects, and the person sees the list with their own connection marked', async () => {
+  it('works with nothing saved: an App of the provider’s list connects, and the person sees the short list with their own connection marked', async () => {
+    await listGmail();
     const adapter = fake();
     setAdapterForTests(adapter);
     asSara();
@@ -266,7 +273,8 @@ run('ready-made apps through the adapter, in a real database', () => {
     expect((await listReadyMade(request('/api/me/apps/ready-made'))).status).toBe(404);
   });
 
-  it('a super admin can turn a built-in app off and back to its built-in form, never has to', async () => {
+  it('a super admin can turn an App off and back to what the provider’s list says, never has to', async () => {
+    await listGmail();
     setAdapterForTests(fake());
     await saveReadyMadeApps({ apps: { gmail: { enabled: false } } }, boss);
     asSara();
@@ -342,6 +350,9 @@ run('ready-made apps through the adapter, in a real database', () => {
       (await (await offerable(new NextRequest(`http://localhost/api/bots/${saraBrick}/apps/offerable?userId=${encodeURIComponent(`sara-${tag}`)}`, { headers: { authorization: `Bearer ${SERVICE_TOKEN}` } }), params({ id: saraBrick }))).json()).apps as { key: string; name: string; kind: string; connectionId: string | null; connected: boolean; usable: boolean }[];
     const gmail = (apps: Awaited<ReturnType<typeof ask>>) => apps.find((app) => app.key === KEY);
 
+    // The provider lists Notion (among the most connected): it is on offer to everyone
+    await prisma.providerApp.create({ data: { key: 'notion', name: 'Notion', nameKey: 'notion', slugKey: 'notion', connect: 'signIn', groups: ['docs'], providerOrder: 2 } });
+    await prisma.providerApp.create({ data: { key: 'github', name: 'GitHub', nameKey: 'github', slugKey: 'github', connect: 'signIn', groups: ['developer'], providerOrder: 3 } });
     // Before: on offer, nothing of the person's yet
     expect(gmail(await ask())).toMatchObject({ name: `Mail ${tag}`, kind: 'readyMade', connectionId: null, connected: false, usable: false });
     expect((await ask()).map((app) => app.key)).toContain('notion');
@@ -599,9 +610,13 @@ run('ready-made apps through the adapter, in a real database', () => {
         // No sign-in setup of the super admin's own: Composio's own sign-in, which the add-on does not cover on Pro
         await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
         await saveReadyMadeApps({ apps: { [KEY]: { name: 'Gmail' } } }, boss);
+        // The connection here was made through Composio's own sign-in
+        await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: KEY }, data: { connectKind: 'signIn' } });
         expect((await useIt({ serverId })).status).toBe(200);
-        // Our own sign-in with the switch on: the lower rate, and the add-on
+        // Our own sign-in with the switch on: the lower rate, and the add-on. The price follows how the connection was made, so the
+        // person's connection is one made through that setup (as signing in again after it was put in place makes it)
         await saveReadyMadeApps({ apps: { [KEY]: { name: 'Gmail', authConfigId: 'ac_own' } } }, boss);
+        await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: KEY }, data: { connectKind: 'setup' } });
         expect((await useIt({ serverId })).status).toBe(200);
         // The same with the switch off: no add-on
         await saveComposioBilling({ zdrOn: false }, boss);
@@ -887,7 +902,7 @@ run('ready-made apps through the adapter, in a real database', () => {
       try {
         const held = await useIt({ serverId });
         expect(held.status).toBe(200);
-        expect(await held.json()).toMatchObject({ ok: false, data: { stopped: true } });
+        expect(await held.json()).toMatchObject({ ok: false, data: { busy: true, error: expect.stringContaining('busy') } });
         expect(adapter.use).not.toHaveBeenCalled();
         expect(await paidUses()).toBe(0);
       } finally {

@@ -1,6 +1,7 @@
 import { randomBytes } from 'crypto';
 import { Prisma, type AppConnection, type BotMcpServer } from '@prisma/client';
 import { z } from 'zod';
+import { readOverrides } from '@/lib/app-adapter/settings';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
@@ -246,7 +247,7 @@ export const addConnectionSchema = createMcpServerSchema
 export const addLinkSchema = addConnectionSchema.safeExtend({ requestKey: z.string().trim().min(1, 'requestKey must not be empty').max(200, 'requestKey must be at most 200 characters').nullish() });
 
 /** A connection made from a person's own input is "link"; the list (lib/app-catalog.ts) adds `catalogKey` for its own. */
-type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null };
+type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null; connectKind?: 'none' | 'signIn' | 'key' | 'setup' | null };
 
 /** The person connects an app. The way in is stored encrypted and never read back by a screen. */
 export async function createConnection(ownerId: string, input: NewConnection, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<AppConnection> {
@@ -264,6 +265,7 @@ export async function createConnection(ownerId: string, input: NewConnection, db
       requestKey: input.requestKey ?? null,
       providerToolkit: input.providerToolkit ?? null,
       providerAccountId: input.providerAccountId ?? null,
+      connectKind: input.connectKind ?? null,
     },
   });
 }
@@ -274,19 +276,25 @@ export async function createConnection(ownerId: string, input: NewConnection, db
  * answers the winner's. A key that comes back with a different app (another link, name or sign-in kind) is refused, never
  * answered with the first app, so a person who changed the link is not told it was added. Without a key, it always makes one.
  */
+/**
+ * The App a request with this key already made, or null when none did. A key that made a different App is refused (409). Read before
+ * anything else is done for a repeat (a retry after the answer was lost answers the App it made, and does not try the link again).
+ */
+export async function madeByRequestKey(ownerId: string, input: Pick<NewConnection, 'name' | 'serverUrl' | 'authType'>, requestKey: string): Promise<{ id: string; name: string; created: false } | null> {
+  const first = await prisma.appConnection.findFirst({ where: { ownerId, requestKey }, select: { id: true, name: true, serverUrl: true, authType: true } });
+  if (!first) return null;
+  if (first.name !== input.name || first.serverUrl !== input.serverUrl || first.authType !== input.authType) {
+    throw new AppConnectionError(409, 'That requestKey was already used for a different app. Send a new requestKey for a new request.');
+  }
+  return { id: first.id, name: first.name, created: false };
+}
+
 export async function connectByLink(ownerId: string, input: Omit<NewConnection, 'source' | 'requestKey'>, requestKey?: string | null): Promise<{ id: string; name: string; created: boolean }> {
   if (!requestKey) {
     const made = await createConnection(ownerId, { ...input, source: 'link' });
     return { id: made.id, name: made.name, created: true };
   }
-  const repeat = async () => {
-    const first = await prisma.appConnection.findFirst({ where: { ownerId, requestKey }, select: { id: true, name: true, serverUrl: true, authType: true } });
-    if (!first) return null;
-    if (first.name !== input.name || first.serverUrl !== input.serverUrl || first.authType !== input.authType) {
-      throw new AppConnectionError(409, 'That requestKey was already used for a different app. Send a new requestKey for a new request.');
-    }
-    return { id: first.id, name: first.name, created: false };
-  };
+  const repeat = () => madeByRequestKey(ownerId, input, requestKey);
   const earlier = await repeat();
   if (earlier) return earlier;
   try {
@@ -326,6 +334,8 @@ export interface ConnectionView {
   lendable: boolean;
   /** Whether other people can be let ask a Brick for one of its jobs (game #2006): the same apps. One signed in as the person says "Only for you". */
   shareable: boolean;
+  /** A super admin turned this App off in Universe for now: it is kept, and the game says so. Only ever true for an App from the list. */
+  switchedOff: boolean;
   /** The Bricks of this person that use it, each with what it may do (the four headings) and whether other people can ask it for a job of this app. */
   bricks: { botId: string; botName: string; serverId: string; enabled: boolean; headings: Headings; shared: boolean }[];
 }
@@ -356,7 +366,7 @@ export function connectedState(connection: AppConnection): { connected: boolean;
 
 type ConnectionWithGrants = AppConnection & { grants: (BotMcpServer & { bot: { id: string; name: string; deletedAt: Date | null; roomId: string | null }; share: { id: string } | null })[] };
 
-function toView(connection: ConnectionWithGrants): ConnectionView {
+function toView(connection: ConnectionWithGrants, off: ReadonlySet<string> = new Set()): ConnectionView {
   const state = connectedState(connection);
   return {
     id: connection.id,
@@ -373,6 +383,7 @@ function toView(connection: ConnectionWithGrants): ConnectionView {
     connectedAt: connection.createdAt,
     lendable: isAppLendable(connection),
     shareable: isAppShareable(connection),
+    switchedOff: !!connection.providerToolkit && off.has(connection.providerToolkit),
     bricks: connection.grants
       // A Brick that waits deleted for Undo uses nothing and is not listed; a room bot that uses it through a lend is listed under "Lent to"
       .filter((grant) => grant.bot.deletedAt === null && grant.bot.roomId === null)
@@ -399,12 +410,18 @@ const GRANTS = { grants: { include: { bot: { select: { id: true, name: true, del
 /** Every app the person connected, oldest first, with the Bricks of theirs that use each. Only theirs. */
 export async function listConnections(ownerId: string): Promise<ConnectionView[]> {
   const rows = await prisma.appConnection.findMany({ where: { ownerId }, include: GRANTS, orderBy: { createdAt: 'asc' } });
-  return (await Promise.all(rows.map(confirmIfPending))).map(toView);
+  const off = await appsSwitchedOff();
+  return (await Promise.all(rows.map(confirmIfPending))).map((row) => toView(row, off));
+}
+
+/** The keys of the Apps a super admin turned off (one small setting, kept in memory for a few seconds). */
+async function appsSwitchedOff(): Promise<Set<string>> {
+  return new Set([...(await readOverrides())].filter(([, override]) => override.enabled === false).map(([key]) => key));
 }
 
 export async function readConnection(connectionId: string, ownerId: string): Promise<ConnectionView | null> {
   const row = await prisma.appConnection.findFirst({ where: { id: connectionId, ownerId }, include: GRANTS });
-  return row ? toView(await confirmIfPending(row)) : null;
+  return row ? toView(await confirmIfPending(row), await appsSwitchedOff()) : null;
 }
 
 /** The Bricks the person has, so the app's page can offer "Let it use Gmail" for each one that does not use it yet. */

@@ -15,6 +15,7 @@ import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { giveComputer, reviewAppSteps, startJob, startWindDown } from '@/lib/computer';
 import { connectedApp } from '@/lib/computer-route';
+import { freezeConnectKinds } from '@/lib/provider-apps/connect-kind';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -35,7 +36,7 @@ async function sara(): Promise<{ id: string; brickId: string }> {
 }
 
 /** A ready-made app this person connected and gave to the Brick. */
-async function connect(owner: string, botId: string, over: { name?: string; toolkit?: string; confirmed?: boolean; enabled?: boolean } = {}) {
+async function connect(owner: string, botId: string, over: { name?: string; toolkit?: string; confirmed?: boolean; enabled?: boolean; connectKind?: string; account?: string | null } = {}) {
   const connection = await prisma.appConnection.create({
     data: {
       ownerId: owner,
@@ -43,8 +44,9 @@ async function connect(owner: string, botId: string, over: { name?: string; tool
       serverUrl: 'https://app.example.test/link',
       source: 'ready_made',
       providerToolkit: over.toolkit ?? 'notion',
-      providerAccountId: 'acct',
+      providerAccountId: over.account === undefined ? 'acct' : over.account,
       providerConfirmedAt: over.confirmed === false ? null : new Date(),
+      connectKind: over.connectKind ?? null,
     },
   });
   await prisma.botMcpServer.create({ data: { botId, name: over.name ?? 'Notion', serverUrl: 'https://app.example.test/link', authType: 'none', connectionId: connection.id, enabled: over.enabled ?? true } });
@@ -76,7 +78,19 @@ run('choosing the way by expected cost, in a real database', () => {
     process.env.COMPUTER_PROVIDER = env;
     await prisma.brickComputer.deleteMany({ where: { bot: { ownerId: { in: people } } } });
     await prisma.user.deleteMany({ where: { id: { in: people } } });
+    await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
+    if (savedSetups) await prisma.appSetting.create({ data: { key: savedSetups.key, value: savedSetups.value as object } });
     await prisma.$disconnect();
+  });
+
+  // A super admin's setups (app_settings 'ready-made-apps'), set by a test that needs one: what the database held is put back after
+  let savedSetups: Awaited<ReturnType<typeof prisma.appSetting.findUnique>> = null;
+  const setup = async (on: boolean) => {
+    await prisma.appSetting.deleteMany({ where: { key: 'ready-made-apps' } });
+    if (on) await prisma.appSetting.create({ data: { key: 'ready-made-apps', value: { apps: { notion: { authConfigId: 'ac_test_setup' } } } } });
+  };
+  beforeAll(async () => {
+    savedSetups = await prisma.appSetting.findUnique({ where: { key: 'ready-made-apps' } });
   });
 
   const woke = () => provider.calls.filter((call) => call.name === 'create' || call.name === 'wake').length;
@@ -185,6 +199,97 @@ run('choosing the way by expected cost, in a real database', () => {
     // No Limit set at all: nothing is let through, so nothing is sent to an App
     await saveMeterSettings({ memberAllowanceMicros: 1_000_000, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10, appUseCeilingMicros: null, appUseMemberCeilingMicros: null }, 'admin');
     expect((await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).ok).toBe(true);
+  });
+
+  it('does not hold an App on the person’s own key to the spending stop (it is exempt), and does hold one on a super admin’s sign-in setup, by how the connection was made', async () => {
+    const person = await sara();
+    await connect(person.id, person.brickId, { connectKind: 'key' });
+    const plan = { app: 'Notion', steps: 3 };
+    // The person's Limit is used up and no Limit is set at all: the App is still the way, because its uses never count toward them
+    await prisma.meterEvent.create({
+      data: { eventId: `ev-${randomUUID()}`, kind: 'app_use', pool: 'chat', occurredAt: NOW, personKey: `person:${person.id}`, personId: person.id, botId: person.brickId, brick: true, payerKind: 'universe', route: 'app', quantity: BigInt(1), unit: 'call', costMicros: BigInt(5_000_000), basis: 'measured' },
+    });
+    expect((await connectedApp(person.brickId, 'Notion'))?.capExempt).toBe(true);
+    expect(await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).toEqual({ ok: false, reason: 'cheaper_route', app: 'Notion' });
+    // The same connection on a sign-in setup of a super admin's is under the stop, and a connection from before the kind was recorded follows the App
+    await prisma.appConnection.updateMany({ where: { ownerId: person.id }, data: { connectKind: 'signIn' } });
+    expect((await connectedApp(person.brickId, 'Notion'))?.capExempt).toBe(false);
+    expect((await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).ok).toBe(true);
+  });
+
+  it('prices a connection that recorded how it was made without reading the list of Apps (a list not read yet never holds up the plan), and gives one that did not its kind once, without reading it either', async () => {
+    const person = await sara();
+    // No setup of Notion stands, whatever the database held before: a connection that recorded nothing is a plain sign-in
+    await setup(false);
+    await connect(person.id, person.brickId, { connectKind: 'key' });
+    const spy = jest.spyOn(prisma.providerApp, 'findUnique');
+    try {
+      expect((await connectedApp(person.brickId, 'Notion'))?.capExempt).toBe(true);
+      expect(spy.mock.calls.some(([args]) => (args as { where?: { key?: string } }).where?.key === 'notion')).toBe(false);
+      await prisma.appConnection.updateMany({ where: { ownerId: person.id }, data: { connectKind: null } });
+      expect((await connectedApp(person.brickId, 'Notion'))?.capExempt).toBe(false);
+      expect(spy.mock.calls.some(([args]) => (args as { where?: { key?: string } }).where?.key === 'notion')).toBe(false);
+      expect((await prisma.appConnection.findFirstOrThrow({ where: { ownerId: person.id } })).connectKind).toBe('signIn');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  describe('a connection the release before wrote with no kind', () => {
+    const kindOf = async (personId: string) => (await prisma.appConnection.findFirstOrThrow({ where: { ownerId: personId } })).connectKind;
+
+    it('keeps the price tier it had when first priced: a super admin\u2019s setup added or taken away later never moves it', async () => {
+      // While a setup stands: priced at the own-sign-in rate, and kept so once the setup is taken away
+      const withSetup = await sara();
+      await setup(true);
+      await connect(withSetup.id, withSetup.brickId);
+      const own = (await connectedApp(withSetup.brickId, 'Notion'))!.stepMicros;
+      expect(await kindOf(withSetup.id)).toBe('setup');
+      await setup(false);
+      expect((await connectedApp(withSetup.brickId, 'Notion'))!.stepMicros).toBe(own);
+      // With no setup: the managed rate (another tier), kept so once a setup is put in place
+      const without = await sara();
+      await connect(without.id, without.brickId);
+      const managed = (await connectedApp(without.brickId, 'Notion'))!.stepMicros;
+      expect(managed).not.toBe(own);
+      expect(await kindOf(without.id)).toBe('signIn');
+      await setup(true);
+      expect((await connectedApp(without.brickId, 'Notion'))!.stepMicros).toBe(managed);
+      // Never one that leaves the ceilings
+      expect((await connectedApp(without.brickId, 'Notion'))!.capExempt).toBe(false);
+    });
+
+    it('gives a connection with no account none, priced at the managed rate, whatever setup is saved for its App (a stale one never applies)', async () => {
+      const managed = await sara();
+      await setup(false);
+      await connect(managed.id, managed.brickId, { connectKind: 'signIn' });
+      const rate = (await connectedApp(managed.brickId, 'Notion'))!.stepMicros;
+      const accountless = await sara();
+      await setup(true);
+      await connect(accountless.id, accountless.brickId, { account: null });
+      expect((await connectedApp(accountless.brickId, 'Notion'))!.stepMicros).toBe(rate);
+      expect(await kindOf(accountless.id)).toBe('none');
+      // The start-up run gives one the same
+      const swept = await sara();
+      await connect(swept.id, swept.brickId, { account: null });
+      await freezeConnectKinds();
+      expect(await kindOf(swept.id)).toBe('none');
+    });
+
+    it('is given its kind when the release starts, by the same rule, and running that again changes nothing', async () => {
+      const person = await sara();
+      await setup(false);
+      await connect(person.id, person.brickId);
+      expect(await freezeConnectKinds()).toBeGreaterThanOrEqual(1);
+      expect(await kindOf(person.id)).toBe('signIn');
+      await setup(true);
+      await freezeConnectKinds();
+      expect(await kindOf(person.id)).toBe('signIn');
+      const other = await sara();
+      await connect(other.id, other.brickId);
+      await freezeConnectKinds();
+      expect(await kindOf(other.id)).toBe('setup');
+    });
   });
 
   it('weighs the spending stop at the moment the job is started, not at the moment of the real clock: a Limit used up in the month of that moment sends the job to the computer', async () => {
