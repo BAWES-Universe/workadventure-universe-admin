@@ -141,7 +141,7 @@ async function save(fresh: readonly AppRowValues[], claim: Date, now: Date): Pro
       // Only while this reader still holds the list; the row stays locked to the end
       const held = await tx.providerAppSync.updateMany({ where: { id: 'main', claimedUntil: { equals: claim, gt: new Date() } }, data: { claimedUntil: claim } });
       if (held.count !== 1) throw new ClaimLost();
-      const oldRows = await tx.providerApp.findMany({ select: { key: true, groups: true } });
+      const oldRows = await tx.providerApp.findMany({ select: { key: true, groups: true, connect: true } });
       const before = new Set(oldRows.map((row) => row.key));
       // One statement for the whole list: every App is added or brought up to date, and seen now (so no longer missing)
       const json = JSON.stringify(
@@ -177,6 +177,13 @@ async function save(fresh: readonly AppRowValues[], claim: Date, now: Date): Pro
       const flipped = fresh.filter((row) => !before.has(row.key) || wasAskFirst.get(row.key) !== asksFirstApp(row.groups)).map((row) => row.key);
       if (flipped.length > 0) {
         await tx.$executeRaw`UPDATE "app_action_catalogs" SET "refreshed_at" = TIMESTAMP 'epoch', "retry_after" = NULL WHERE "toolkit" = ANY(${flipped}::text[]) AND "refreshed_at" IS NOT NULL`;
+      }
+      // An App that needed no sign-in and now needs one: a connection made to it before names no account, so it is not signed in to it. It no
+      // longer reads connected anywhere (Apps offers Connect, which starts the sign-in) and nothing of it runs until the person signs in.
+      const neededNone = new Set(oldRows.filter((row) => row.connect === 'none').map((row) => row.key));
+      const needsSignIn = fresh.filter((row) => neededNone.has(row.key) && row.connect !== 'none').map((row) => row.key);
+      if (needsSignIn.length > 0) {
+        await tx.appConnection.updateMany({ where: { source: 'ready_made', providerAccountId: null, providerToolkit: { in: needsSignIn } }, data: { providerConfirmedAt: null } });
       }
       // An App the list no longer says needs a setup (it now connects by a sign-in, a key or nothing): whoever asked for it is told it is ready
       const ready = fresh.filter((row) => row.connect !== 'setup').map((row) => row.key);

@@ -1363,6 +1363,34 @@ run('every App the provider lists, in a real database', () => {
       }
     });
 
+    it('stops reading a connection made with no account as connected once a read of the list says its App needs a sign-in, and leaves signed-in ones as they are', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      asSara();
+      const none = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }))).json();
+      const gmail = await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'gmail' } }))).json();
+      await prisma.appConnection.update({ where: { id: gmail.id }, data: { providerConfirmedAt: new Date() } });
+      const states = async () => Object.fromEntries(((await (await myAppsRoute(request('/api/me/apps'))).json()).apps as { id: string; connected: boolean }[]).map((app) => [app.id, app.connected]));
+      expect(await states()).toMatchObject({ [none.id]: true, [gmail.id]: true });
+      // The same list read again changes nothing
+      await load(adapter);
+      expect(await states()).toMatchObject({ [none.id]: true, [gmail.id]: true });
+      // The list now says Hacker News needs a sign-in: the connection made with no account is not signed in to it, and nothing of it runs
+      const signIn = everything.map((item) => (keyOf(item) === 'hackernews' ? { ...(item as Record<string, unknown>), no_auth: false, auth_schemes: ['OAUTH2'], composio_managed_auth_schemes: ['OAUTH2'] } : item));
+      await load(fake(signIn));
+      expect((await resolveApp('hackernews'))?.connect).toBe('signIn');
+      expect(await states()).toMatchObject({ [none.id]: false, [gmail.id]: true });
+      setAdapterForTests(adapter);
+      const grant = (await grantToBrick(sara, none.id, saraBrick)) as { id: string };
+      expect((await callApp(grant.id, 'HACKERNEWS_GET_ITEM')).status).not.toBe(200);
+      expect(adapter.use).not.toHaveBeenCalled();
+      // Connect starts the sign-in for it; the signed-in one is asked again and nothing is started
+      expect(await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'hackernews' } }))).json()).toMatchObject({ id: none.id, redirectUrl: 'https://connect.example/sign-in' });
+      adapter.startConnect.mockClear();
+      expect(await (await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: 'gmail' } }))).json()).toEqual({ id: gmail.id });
+      expect(adapter.startConnect).not.toHaveBeenCalled();
+    });
+
     it('runs a no-sign-in App’s action named without its key’s separators, unless another App’s key spells the same prefix', async () => {
       const own = `zz${tag}_news`;
       const twin = `zz${tag}news`;
