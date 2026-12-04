@@ -139,13 +139,14 @@ describe('the read-only look', () => {
       .mockReset()
       // the events recount, the holds recount, the unbooked pauses
       .mockResolvedValueOnce([{ committed: BigInt(290_000), unsettled: BigInt(30_000), unknown: BigInt(7) }])
-      .mockResolvedValueOnce([{ live: BigInt(220_000), lapsed: BigInt(100_000), running: BigInt(1) }])
+      .mockResolvedValueOnce([{ live: BigInt(220_000), lapsed: BigInt(100_000), running: BigInt(2) }])
       .mockResolvedValueOnce([{ micros: BigInt(60_000) }]);
     groupBy.mockReset().mockImplementation((args: { by: string[] }) =>
       Promise.resolve(
         args.by.includes('status')
           ? [
               { status: 'running', queuedFor: null, pausedWhy: null, _count: { _all: 1 } },
+              { status: 'waiting', queuedFor: null, pausedWhy: null, _count: { _all: 1 } },
               { status: 'queued', queuedFor: 'pool', pausedWhy: null, _count: { _all: 2 } },
               { status: 'queued', queuedFor: 'busy', pausedWhy: null, _count: { _all: 1 } },
               { status: 'queued', queuedFor: 'paused', pausedWhy: 'person', _count: { _all: 1 } },
@@ -167,7 +168,9 @@ describe('the read-only look', () => {
 
   it('counts each kind of job apart and a stopped job once, never the one that was tried again', async () => {
     const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
-    expect(view.jobs).toMatchObject({ running: 1, waitingForBudget: 2, waitingForSlot: 1, pausedByMember: 1, pausedByMonthOrRule: 3, stoppedRecentlyByBudget: 3, slotsAll: 3 });
+    expect(view.jobs).toMatchObject({ running: 1, withPerson: 1, waitingForBudget: 2, waitingForSlot: 1, pausedByMember: 1, pausedByMonthOrRule: 3, stoppedRecentlyByBudget: 3, slotsAll: 3 });
+    // a job waiting for its person holds a slot and a room like a running one: the query must read it
+    expect(groupBy.mock.calls[0]?.[0]?.where?.status).toEqual({ in: ['queued', 'running', 'waiting'] });
     // December's jobs were refused mid-run and ended by the runner as failed: they are counted through the pool_busy refusal, once each, and not again once tried again
     const budgetQuery = count.mock.calls[0][0];
     expect(budgetQuery.where.status).toEqual({ in: ['stopped', 'failed'] });

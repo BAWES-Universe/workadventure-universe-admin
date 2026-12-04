@@ -50,6 +50,8 @@ export interface WorkLine {
 export interface JobCounts {
   /** Running now, from the job table. */
   running: number;
+  /** Holding its computer while it waits for the person (status waiting): takes a slot and a held room like a running job. */
+  withPerson: number;
   /** In line for a free slot or their Brick's turn: starts by itself in its turn. */
   waitingForSlot: number;
   /** In line because the monthly budget had no room. */
@@ -229,7 +231,7 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
       const again = await recount(tx, now);
       const saved = await tx.appSetting.findUnique({ where: { key: 'meter' }, select: { value: true } });
       const lastChange = await tx.meterAllowanceChange.findFirst({ where: { effectiveFrom: { lte: now } }, orderBy: { effectiveFrom: 'desc' } });
-      const queue = await tx.computerJob.groupBy({ by: ['status', 'queuedFor', 'pausedWhy'], where: { status: { in: ['queued', 'running'] } }, _count: { _all: true } });
+      const queue = await tx.computerJob.groupBy({ by: ['status', 'queuedFor', 'pausedWhy'], where: { status: { in: ['queued', 'running', 'waiting'] } }, _count: { _all: true } });
       // A job that was tried again is one logical job: only the newest of a chain is counted, so a Try again never shows twice
       const since = new Date(now.getTime() - STOPPED_RECENTLY_DAYS * 24 * 60 * 60 * 1000);
       // A job whose model calls the budget refused mid-run (503 pool_busy) is ended by the runner as failed with no limit named, so a limit is counted by what really happened: ended by the pool at a renewal,
@@ -257,6 +259,7 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
   const waiting = (row: { status: string; queuedFor: string | null }) => row.status === 'queued' && row.queuedFor !== 'paused';
   const jobs: JobCounts = {
     running: count((row) => row.status === 'running'),
+    withPerson: count((row) => row.status === 'waiting'),
     waitingForSlot: count((row) => waiting(row) && (row.queuedFor === 'busy' || row.queuedFor === 'turn' || row.queuedFor === null)),
     waitingForBudget: count((row) => waiting(row) && row.queuedFor === 'pool'),
     waitingForAllowance: count((row) => waiting(row) && row.queuedFor === 'allowance'),
@@ -284,7 +287,7 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
     { label: 'The parts add up to what the admission rule counts', rule: dollars(envelope.totalMicros), recount: dollars(sumOfParts), same: envelope.totalMicros === sumOfParts },
     { label: 'Available matches the admission rule', rule: dollars(leftByRule), recount: dollars(parts.availableMicros), same: leftByRule === parts.availableMicros },
     { label: 'Calls with no price yet', rule: String(envelope.unknownEvents), recount: String(again.unknown), same: envelope.unknownEvents === again.unknown },
-    { label: 'Jobs running: held rooms against the job table (a different kind of count, shown for information)', rule: String(again.running), recount: String(jobs.running), same: again.running === jobs.running, info: true },
+    { label: 'Jobs holding a computer: held rooms against the job table, running plus waiting for the person (a different kind of count, shown for information)', rule: String(again.running), recount: String(jobs.running + jobs.withPerson), same: again.running === jobs.running + jobs.withPerson, info: true },
   ];
 
   return {

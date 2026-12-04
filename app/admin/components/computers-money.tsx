@@ -241,6 +241,14 @@ export function ComputersAndMoney() {
           </li>
           <li className="flex justify-between gap-3">
             <span>
+              Holding a computer for its person <span className="text-muted-foreground">(takes a slot like a running job)</span>
+            </span>
+            <span className="font-semibold tabular-nums" data-testid="jobs-with-person">
+              {jobs.withPerson ?? 0}
+            </span>
+          </li>
+          <li className="flex justify-between gap-3">
+            <span>
               Waiting for more monthly budget <span className="text-muted-foreground">(starts in its turn when room appears)</span>
             </span>
             <span className="font-semibold tabular-nums" data-testid="jobs-waiting-budget">
