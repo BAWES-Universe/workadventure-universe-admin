@@ -194,6 +194,12 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
     }
     // The take-over fence is running here: a command of ours would be stopped by it or counted as left running
     if (held.has(botId)) return false;
+    // The clean-up after the last job asks for its write and goes on to let the machine rest: it waits for a write that is running (a step's), so its own is made while the machine is still awake and is
+    // never left to a re-run that would find the machine resting (Sentry on #1076). A write that hangs is waited for twice at most, then asked again like any other
+    if (options.final) {
+      for (let waits = 0; waits < 2 && inFlight.has(botId); waits++) await untilScreenWritten(botId);
+      if (held.has(botId)) return false;
+    }
     // One write at a time for a machine: a second ask that comes meanwhile is answered by one more write after this one, so an older state never lands over a newer one
     if (inFlight.has(botId)) {
       const earlier = dirty.get(botId);

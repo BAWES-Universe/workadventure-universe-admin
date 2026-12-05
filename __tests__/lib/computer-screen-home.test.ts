@@ -190,18 +190,23 @@ describe('when it is written', () => {
     expect(mockExec).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps a final write that came while another write ran: it is asked again as final, not as the first ask was', async () => {
+  it('makes a final write itself when it comes while another write runs: it waits for that one and is not left to a re-run that would find the machine resting', async () => {
     let release: () => void = () => undefined;
     mockExec.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve({ exitCode: 0, stdout: '', stderr: '', truncated: false }); }));
-    const first = showOnScreen('bot-1');
+    const first = showOnScreen('bot-1', { quiet: true });
     await jest.advanceTimersByTimeAsync(0);
-    // The job ended meanwhile: nobody holds the machine, and the clean-up's final write comes in behind a plain one
-    await showOnScreen('bot-1', { quiet: true });
-    await showOnScreen('bot-1', { final: true });
     mockDb.computerJob.findFirst.mockReset();
     mockDb.computerJob.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(job({ status: 'done' }));
+    let finalDone: boolean | null = null;
+    const final = showOnScreen('bot-1', { final: true }).then((wrote) => { finalDone = wrote; });
+    await jest.advanceTimersByTimeAsync(100);
+    // Still waiting: the caller has not been told it is done (it would go on to rest the machine)
+    expect(finalDone).toBeNull();
+    // The machine rests the moment the final write has been made: the first write's re-run must not be what carries it
     release();
     await first;
+    await final;
+    expect(finalDone).toBe(true);
     expect(mockExec).toHaveBeenCalledTimes(2);
     expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[1][1])![1], 'base64').toString()).toContain('"state":"done"');
   });
