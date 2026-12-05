@@ -30,6 +30,7 @@ import {
 } from '@/lib/computer-control';
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
+import { showJobOnScreen, showOnScreen } from '@/lib/computer-screen-home';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
@@ -2431,6 +2432,8 @@ export async function reportProgressAs(jobId: string, progress: { stepDone: numb
   });
   // Activity: a new step the owner reported is kept in the job's list of steps (the same owner rule, in its own conditional write)
   if (done.count === 1) await appendStep(jobId, progress.label, owner);
+  // The step is on the Home page too (at most once in 10 seconds, the latest last)
+  if (done.count === 1) void showJobOnScreen(jobId, { quiet: true });
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, include: JOB_INCLUDE });
   return { job: job ? jobView(job) : null, applied: done.count === 1, superseded: !!job && !epochMatches(job.ownerEpoch, owner.epoch) };
 }
@@ -2934,7 +2937,11 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     // A profile that could not be removed stays marked on the machine, and the next start-up removes it before any job can use it
     if (cleaned.exitCode !== 0 || !/(^|\n)cleaned=1\s*$/.test(cleaned.stdout)) console.error('[Computer] The browser could not be cleared after a job; it is cleared before the next one');
     // The clean-up brought a new browser up: its parts are saved again for the fence (it keeps only what the saved list names)
-    else await refreshMarkParts(botId, row.providerRef, provider);
+    else {
+      await refreshMarkParts(botId, row.providerRef, provider);
+      // The new browser opens on Home: it says how the last job ended (Done, or Ready) before the machine rests
+      await showOnScreen(botId, { final: true });
+    }
   } catch (error) {
     console.error('[Computer] Could not clear the browser after a job:', error instanceof Error ? error.message : 'unknown');
   } finally {
@@ -4002,6 +4009,8 @@ export async function requestHandoverAs(
   if (!found) return { job: null, refused: null };
   const landed = found.landed;
   const after = await prisma.computerJob.findUnique({ where: { id: jobId }, include: JOB_INCLUDE });
+  // Waiting for the person: the Home page says so
+  if (landed > 0) void showJobOnScreen(jobId);
   let refused: 'superseded' | 'stale' | 'not_current' | null = null;
   if (landed === 0 && after && (after.status === 'running' || after.status === 'waiting')) {
     if (!epochMatches(after.ownerEpoch, owner.epoch)) refused = 'superseded';
@@ -4710,6 +4719,7 @@ export async function handBack(botId: string, ownerId: string): Promise<Control>
   }
   const job = await prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], include: JOB_INCLUDE });
   if (!job) return { ok: false, reason: 'nothing_waiting' };
+  void showOnScreen(botId);
   return { ok: true, job: jobView(job) };
 }
 
@@ -5046,6 +5056,23 @@ export async function claimJob(
   /** The job is being made ready to carry on (its browser): `restoring` while that is going on, `recover` when it could not be settled and the sweep is putting it right. Nobody owns it yet (GPT round 6, finding 7). */
   | { ok: false; reason: 'not_ready'; prep: string }
   /** A healthy owner holds the job: nothing was written. The asker waits until `until` and looks again, never in a loop (GPT round 6, finding 3). */
+  | { ok: false; reason: 'held'; until: Date }
+> {
+  const claimed = await claimJobIn(jobId, input, now);
+  // The runner has the job and its computer is ready: the Home page on the screen says what is being worked on (best effort, never waited for)
+  if (claimed.ok) void showJobOnScreen(jobId);
+  return claimed;
+}
+
+async function claimJobIn(
+  jobId: string,
+  input: { run: string | null; seen: number },
+  now: Date,
+): Promise<
+  | { ok: true; epoch: number }
+  | { ok: false; reason: 'not_found' | 'over' | 'not_running' | 'finish_pending' | 'cutoff' }
+  | { ok: false; reason: 'superseded'; ownerEpoch: number }
+  | { ok: false; reason: 'not_ready'; prep: string }
   | { ok: false; reason: 'held'; until: Date }
 > {
   return prisma.$transaction(

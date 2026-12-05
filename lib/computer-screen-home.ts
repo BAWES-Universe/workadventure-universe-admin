@@ -1,0 +1,207 @@
+/**
+ * What the Home page on a Brick's computer shows (the approved first-screen plan, 5 Dec 2026): the job's name, whether it is working, waiting for the person or done, how long it has
+ * worked and the step it is on. The page itself is a file in the image (lib/agent37/home-page.ts) and reads ONE small file Orbit writes on the machine, `~/.universe/screen/now.js`, every 3 seconds.
+ *
+ * Rules this keeps:
+ *  - It is written as the computer's own user (the same user the agent is), never as root: Orbit never writes into the agent's folder with more rights than the agent has.
+ *  - Only a machine a job holds is written to (a command to a sleeping machine would wake it). The last write of a job is made by the clean-up that already runs on the machine after it.
+ *  - Everything in the file is plain text from fields Orbit already cleaned (the step is the same cleaned label the bar shows); the page sets all of it as text, never as markup.
+ *  - It is best effort and never throws: a write that fails is logged and nothing else changes. The page keeps its last good status (or Ready).
+ *  - No money, no consent and no permission is read or written here. The machine's size is the fixed shape every Brick computer is made with.
+ */
+import { prisma } from '@/lib/db';
+import { cleanStepLabel } from '@/lib/computer-redact';
+import { getComputerProvider } from '@/lib/computer-provider';
+import { BRICK_SHAPE } from '@/lib/agent37/rates';
+import { HOME_STATUS_FILE, HOME_STATUS_FOLDER } from '@/lib/agent37/home-page';
+
+export type HomeState = 'ready' | 'working' | 'waiting' | 'done';
+
+/** What the page reads: `window.UNIVERSE_NOW`. Every text is cut to what the page shows. */
+export interface HomeStatus {
+  state: HomeState;
+  /** The Brick's name; the page says "<name>'s computer". */
+  name: string | null;
+  /** The job's own title, in the person's words. */
+  title: string | null;
+  /** The step in hand, or what the job waits for. */
+  step: string | null;
+  /** When the job began, in seconds, for the clock: only while it works. */
+  since: number | null;
+  spec: { cpu: number; memoryGb: number; diskGb: number } | null;
+  /** When this was written, in seconds. */
+  at: number;
+}
+
+const NAME_MAX = 40;
+const TITLE_MAX = 120;
+const STEP_MAX = 140;
+
+const WAITING_WORDS: Record<string, string> = {
+  details: 'Waiting for your details',
+  signin: 'Waiting for you to sign in',
+  upload: 'Waiting for your upload',
+  pay: 'Waiting for you to pay',
+  submit: 'Waiting for you to submit',
+  answer: 'Waiting for your answer',
+};
+
+const clip = (text: string | null | undefined, max: number): string | null => {
+  const one = (text ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!one) return null;
+  const letters = Array.from(one);
+  return letters.length > max ? `${letters.slice(0, max - 1).join('').trimEnd()}…` : one;
+};
+
+export interface HomeJob {
+  title: string;
+  status: string;
+  stepDone: number;
+  stepTotal: number | null;
+  stepLabel: string | null;
+  waitingFor: string | null;
+  startedAt: Date | null;
+}
+
+/** The step line while a job works: the cleaned step it reported, with where it is in the task when it said how many there are. Null when it has said nothing. */
+function stepLine(job: HomeJob): string | null {
+  const label = cleanStepLabel(job.stepLabel);
+  if (!label) return null;
+  const where = job.stepTotal && job.stepDone > 0 ? ` · step ${Math.min(job.stepDone, job.stepTotal)} of ${job.stepTotal}` : '';
+  return `${label}${where}`;
+}
+
+/** The status for a Brick: the job that holds its computer (working or waiting), else the one that just finished well, else Ready. Pure: the caller reads the rows. */
+export function homeStatusOf(input: { name: string | null; holding: HomeJob | null; last: HomeJob | null; now?: Date }): HomeStatus {
+  const now = input.now ?? new Date();
+  const spec = { cpu: BRICK_SHAPE.cpu, memoryGb: BRICK_SHAPE.memory, diskGb: BRICK_SHAPE.disk };
+  const base = { name: clip(input.name, NAME_MAX), spec, at: Math.floor(now.getTime() / 1000) };
+  const job = input.holding;
+  if (job && (job.status === 'running' || job.status === 'waiting')) {
+    const waiting = job.status === 'waiting';
+    return {
+      ...base,
+      state: waiting ? 'waiting' : 'working',
+      title: clip(job.title, TITLE_MAX),
+      step: waiting ? (WAITING_WORDS[job.waitingFor ?? ''] ?? 'Waiting for you') : clip(stepLine(job), STEP_MAX),
+      since: !waiting && job.startedAt ? Math.floor(job.startedAt.getTime() / 1000) : null,
+    };
+  }
+  if (input.last && input.last.status === 'done') return { ...base, state: 'done', title: clip(input.last.title, TITLE_MAX), step: null, since: null };
+  return { ...base, state: 'ready', title: null, step: null, since: null };
+}
+
+/** The file the page reads. JSON is a JavaScript value, with the one character that could close a script written out. */
+export function homeStatusFile(status: HomeStatus): string {
+  return `window.UNIVERSE_NOW = ${JSON.stringify(status).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')};\n`;
+}
+
+/**
+ * The command that writes it: the text travels as base64 (no quoting of the person's words in a shell), is written beside the file and moved over it in one step, so the
+ * page never reads half a file. It runs as the computer's own user.
+ */
+export function homeWriteCommand(status: HomeStatus): string {
+  const encoded = Buffer.from(homeStatusFile(status), 'utf8').toString('base64');
+  const dir = `"\${HOME:-/home/node}/${HOME_STATUS_FOLDER}"`;
+  return `d=${dir}; mkdir -p "$d" && printf %s '${encoded}' | base64 -d > "$d/${HOME_STATUS_FILE}.new" && mv -f "$d/${HOME_STATUS_FILE}.new" "$d/${HOME_STATUS_FILE}"`;
+}
+
+/** A step that only moves the line the page shows is written at most this often; the last one is always written once the time has passed. */
+export const QUIET_WRITE_MS = 10_000;
+const WRITE_TIMEOUT_MS = 15_000;
+
+const lastWriteAt = new Map<string, number>();
+const trailing = new Map<string, ReturnType<typeof setTimeout>>();
+const inFlight = new Set<string>();
+const dirty = new Set<string>();
+
+/** For tests: forget what was written and cancel what waits. */
+export function resetScreenHomeForTests(): void {
+  lastWriteAt.clear();
+  for (const timer of trailing.values()) clearTimeout(timer);
+  trailing.clear();
+  inFlight.clear();
+  dirty.clear();
+}
+
+export interface ShowOptions {
+  /** Only the step moved: written at most once in `QUIET_WRITE_MS`, the latest one last. */
+  quiet?: boolean;
+  /** The caller holds the machine (the clean-up after the last job): written even though no job holds it now. */
+  final?: boolean;
+}
+
+/**
+ * Puts a Brick's computer's current state on its Home page. Reads the rows itself, so what is written is what is true when it runs. Answers whether a write reached the
+ * machine. Never throws.
+ */
+export async function showOnScreen(botId: string, options: ShowOptions = {}): Promise<boolean> {
+  try {
+    if (options.quiet) {
+      const wait = (lastWriteAt.get(botId) ?? 0) + QUIET_WRITE_MS - Date.now();
+      if (wait > 0) {
+        if (!trailing.has(botId)) {
+          const timer = setTimeout(() => {
+            trailing.delete(botId);
+            void showOnScreen(botId, { quiet: true });
+          }, wait);
+          timer.unref?.();
+          trailing.set(botId, timer);
+        }
+        return false;
+      }
+    }
+    // One write at a time for a machine: a second ask that comes meanwhile is answered by one more write after this one, so an older state never lands over a newer one
+    if (inFlight.has(botId)) {
+      dirty.add(botId);
+      return false;
+    }
+    inFlight.add(botId);
+    let wrote = false;
+    try {
+      lastWriteAt.set(botId, Date.now());
+      wrote = await writeOnce(botId, options.final === true);
+    } finally {
+      inFlight.delete(botId);
+    }
+    if (dirty.delete(botId)) return (await showOnScreen(botId, options)) || wrote;
+    return wrote;
+  } catch (error) {
+    console.error('[Computer] Could not update the Home page on a computer:', error instanceof Error ? error.message : 'unknown');
+    return false;
+  }
+}
+
+/** `showOnScreen` for the Brick a job belongs to. */
+export async function showJobOnScreen(jobId: string, options: ShowOptions = {}): Promise<boolean> {
+  try {
+    const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { botId: true } });
+    return job ? await showOnScreen(job.botId, options) : false;
+  } catch (error) {
+    console.error('[Computer] Could not find the computer to update its Home page:', error instanceof Error ? error.message : 'unknown');
+    return false;
+  }
+}
+
+const jobSelect = { title: true, status: true, stepDone: true, stepTotal: true, stepLabel: true, waitingFor: true, startedAt: true } as const;
+
+async function writeOnce(botId: string, final: boolean): Promise<boolean> {
+  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true, provider: true, providerRef: true } });
+  const provider = getComputerProvider();
+  // Only a machine that is awake and is the one this server holds: a command would wake any other
+  if (!row || !provider || row.provider !== provider.kind || !row.providerRef || row.machine !== 'working') return false;
+  const [bot, holding] = await Promise.all([
+    prisma.bot.findUnique({ where: { id: botId }, select: { name: true } }),
+    prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: jobSelect }),
+  ]);
+  // Nobody holds the machine: only the clean-up that closes the last job out writes then (it is already on the machine)
+  if (!holding && !final) return false;
+  const last = holding ? null : await prisma.computerJob.findFirst({ where: { botId, endedAt: { not: null } }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], select: jobSelect });
+  const status = homeStatusOf({ name: bot?.name ?? null, holding, last });
+  const done = await provider.exec(row.providerRef, homeWriteCommand(status), { timeoutMs: WRITE_TIMEOUT_MS });
+  if (done.exitCode !== 0) {
+    console.error('[Computer] The Home page status was not written on a computer');
+    return false;
+  }
+  return true;
+}
