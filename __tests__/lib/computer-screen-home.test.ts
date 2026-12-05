@@ -190,6 +190,22 @@ describe('when it is written', () => {
     expect(mockExec).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps a final write that came while another write ran: it is asked again as final, not as the first ask was', async () => {
+    let release: () => void = () => undefined;
+    mockExec.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve({ exitCode: 0, stdout: '', stderr: '', truncated: false }); }));
+    const first = showOnScreen('bot-1');
+    await jest.advanceTimersByTimeAsync(0);
+    // The job ended meanwhile: nobody holds the machine, and the clean-up's final write comes in behind a plain one
+    await showOnScreen('bot-1', { quiet: true });
+    await showOnScreen('bot-1', { final: true });
+    mockDb.computerJob.findFirst.mockReset();
+    mockDb.computerJob.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(job({ status: 'done' }));
+    release();
+    await first;
+    expect(mockExec).toHaveBeenCalledTimes(2);
+    expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[1][1])![1], 'base64').toString()).toContain('"state":"done"');
+  });
+
   it('finds the Brick of a job, and does nothing for a job that is gone', async () => {
     mockDb.computerJob.findUnique.mockResolvedValueOnce({ botId: 'bot-9' });
     expect(await showJobOnScreen('job-1')).toBe(true);

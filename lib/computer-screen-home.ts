@@ -113,7 +113,8 @@ const WRITE_TIMEOUT_MS = 15_000;
 const lastWriteAt = new Map<string, number>();
 const trailing = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlight = new Set<string>();
-const dirty = new Set<string>();
+/** What was asked while a write ran: it is asked again after, with the strongest of what was asked (a clean-up's final write is never lost to a step's quiet one). */
+const dirty = new Map<string, ShowOptions>();
 
 /** For tests: forget what was written and cancel what waits. */
 export function resetScreenHomeForTests(): void {
@@ -153,7 +154,8 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
     }
     // One write at a time for a machine: a second ask that comes meanwhile is answered by one more write after this one, so an older state never lands over a newer one
     if (inFlight.has(botId)) {
-      dirty.add(botId);
+      const earlier = dirty.get(botId);
+      dirty.set(botId, { quiet: (earlier?.quiet ?? true) && options.quiet === true, final: earlier?.final === true || options.final === true });
       return false;
     }
     inFlight.add(botId);
@@ -164,7 +166,11 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
     } finally {
       inFlight.delete(botId);
     }
-    if (dirty.delete(botId)) return (await showOnScreen(botId, options)) || wrote;
+    const again = dirty.get(botId);
+    if (again) {
+      dirty.delete(botId);
+      return (await showOnScreen(botId, again)) || wrote;
+    }
     return wrote;
   } catch (error) {
     console.error('[Computer] Could not update the Home page on a computer:', error instanceof Error ? error.message : 'unknown');
