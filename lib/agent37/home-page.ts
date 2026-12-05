@@ -148,6 +148,7 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
   };
   var qs = new URLSearchParams(location.search);
   function $(id) { return document.getElementById(id); }
+  function clip(x, n) { return Array.from(String(x)).slice(0, n).join(""); }
   function fill(t, v) { return t.replace(/\{(\w)\}/g, function (_, k) { return v[k] == null ? "" : v[k]; }); }
   function render(now) {
     now = now || {};
@@ -156,12 +157,12 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
     var state = ["working", "waiting", "done"].indexOf(now.state) >= 0 ? now.state : "ready";
     document.body.className = state;
     // Text only (textContent), never markup: the job title is the person's own words
-    $("name").textContent = now.name ? fill(w.own, { n: String(now.name).slice(0, 40) }) : w.fallbackName;
+    $("name").textContent = now.name ? fill(w.own, { n: clip(now.name, 40) }) : w.fallbackName;
     $("state").textContent = w[state];
     $("label").textContent = state === "waiting" ? w.needs : state === "done" ? w.last : w.now;
-    $("title").textContent = state === "ready" || !now.title ? w.idleTitle : String(now.title).slice(0, 120);
+    $("title").textContent = state === "ready" || !now.title ? w.idleTitle : clip(now.title, 120);
     $("what").textContent = state === "working" ? w.workingWhat + " " + w.since : state === "waiting" ? w.waitWhat : state === "done" ? w.doneWhat : w.idleWhat;
-    $("step").textContent = (state === "working" || state === "waiting") && now.step ? String(now.step).slice(0, 140) : "";
+    $("step").textContent = (state === "working" || state === "waiting") && now.step ? clip(now.step, 140) : "";
     $("q").placeholder = w.search; $("filesT").textContent = w.files; $("filesS").textContent = w.filesSub; $("specT").textContent = w.comp;
     var s = now.spec || {};
     $("spec").textContent = s.cpu ? fill(w.spec, { c: s.cpu, m: s.memoryGb, d: s.diskGb }) : "—";

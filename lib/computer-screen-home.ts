@@ -210,7 +210,11 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
     let wrote = false;
     try {
       lastWriteAt.set(botId, Date.now());
-      wrote = await writeOnce(botId, options.final === true);
+      // A write that fails is logged here, not thrown past the ask that queued meanwhile: that one still gets its own try below
+      wrote = await writeOnce(botId, options.final === true).catch((error: unknown) => {
+        console.error('[Computer] Could not update the Home page on a computer:', error instanceof Error ? error.message : 'unknown');
+        return false;
+      });
     } finally {
       inFlight.delete(botId);
       for (const wake of waiters.get(botId) ?? []) wake();
@@ -256,6 +260,8 @@ async function writeOnce(botId: string, final: boolean): Promise<boolean> {
   if (!holding && !final) return false;
   const last = holding ? null : await prisma.computerJob.findFirst({ where: { botId, endedAt: { not: null } }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], select: jobSelect });
   const status = homeStatusOf({ name: bot?.name ?? null, holding, last });
+  // The take-over fence may have started while the rows were read (it waits for a write that runs at most so long): a command begun now would overlap its tries
+  if (held.has(botId)) return false;
   const done = await provider.exec(row.providerRef, homeWriteCommand(status), { timeoutMs: WRITE_TIMEOUT_MS });
   if (done.exitCode !== 0) {
     console.error('[Computer] The Home page status was not written on a computer');

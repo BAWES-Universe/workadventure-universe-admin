@@ -211,6 +211,35 @@ describe('when it is written', () => {
     expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[1][1])![1], 'base64').toString()).toContain('"state":"done"');
   });
 
+  it('still writes the ask that came while a write failed: a failure of one try does not drop the one queued behind it', async () => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    let fail: (error: Error) => void = () => undefined;
+    mockExec.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    const first = showOnScreen('bot-1');
+    await jest.advanceTimersByTimeAsync(0);
+    // Waiting for the person comes meanwhile
+    expect(await showOnScreen('bot-1')).toBe(false);
+    fail(new Error('machine did not answer'));
+    // The first try is lost; the queued one is written, and the answer says so
+    expect(await first).toBe(true);
+    expect(mockExec).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it('starts no command when a fence took the hold while the rows were being read', async () => {
+    let free: () => void = () => undefined;
+    // The job row is slow: the fence takes the hold while it is read
+    mockDb.computerJob.findFirst.mockImplementationOnce(async () => {
+      free = holdScreenWrites('bot-1');
+      return job();
+    });
+    expect(await showOnScreen('bot-1')).toBe(false);
+    expect(mockExec).not.toHaveBeenCalled();
+    free();
+    expect(await showOnScreen('bot-1')).toBe(true);
+  });
+
   it('writes nothing while the machine is changing hands (the take over and the hand back run the fence, which would stop or count a command of ours)', async () => {
     for (const controlState of ['fencing', 'returning']) {
       mockDb.brickComputer.findUnique.mockResolvedValue({ ...row, controlState });

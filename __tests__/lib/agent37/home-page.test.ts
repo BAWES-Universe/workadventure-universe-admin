@@ -179,6 +179,17 @@ describe('the Home page itself', () => {
     odd.dom.window.close();
   });
 
+  it('cuts texts by whole characters: an emoji at the cut is dropped whole, never split in two', async () => {
+    const at = Math.floor(Date.now() / 1000);
+    // 119 letters then two emoji: the cut falls between the two, and a split pair would leave half an emoji
+    const title = `${'x'.repeat(119)}\u{1F600}\u{1F600}`;
+    const page = await open(`window.UNIVERSE_NOW = ${JSON.stringify({ state: 'working', name: null, title, step: `${'y'.repeat(139)}\u{1F600}\u{1F600}`, since: null, spec: null, at })};`);
+    expect(page.text('title')).toBe(`${'x'.repeat(119)}\u{1F600}`);
+    expect(page.text('step')).toBe(`${'y'.repeat(139)}\u{1F600}`);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(page.text('title') + page.text('step'))).toBe(false);
+    page.dom.window.close();
+  });
+
   it('turns right to left and shows Arabic words when asked', async () => {
     const page = await open(null, '?demo=working&lang=ar');
     expect(page.dom.window.document.documentElement.dir).toBe('rtl');

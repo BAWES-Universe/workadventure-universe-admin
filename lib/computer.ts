@@ -2912,7 +2912,11 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     const provider = providerFor(row);
     if (!row?.providerRef || !provider || row.machine !== 'working') return null;
     const holders = () => prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } });
-    if ((await holders()) > 0) return null;
+    if ((await holders()) > 0) {
+      // Another job holds the machine: the job that ended is no longer the one Home shows
+      void showOnScreen(botId);
+      return null;
+    }
     // The cleanup is claimed first (one at a time, a claim that was never let go is taken over after a while), and the holders are counted
     // again after: a job that took the machine before the claim is seen here, and one that comes after it waits for the cleanup in bringUp
     const now = new Date();
@@ -2922,7 +2926,10 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     });
     if (claim.count !== 1) return null;
     claimedAt = now;
-    if ((await holders()) > 0) return null;
+    if ((await holders()) > 0) {
+      void showOnScreen(botId);
+      return null;
+    }
     try {
       const listed = await provider.exec(row.providerRef, 'universe-files', { timeoutMs: 20_000 });
       if (listed.exitCode === 0 && !listed.truncated) {
@@ -2932,7 +2939,10 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     } catch (error) {
       console.error('[Computer] Could not list the files after a job:', error instanceof Error ? error.message : 'unknown');
     }
-    if ((await holders()) > 0) return taken;
+    if ((await holders()) > 0) {
+      void showOnScreen(botId);
+      return taken;
+    }
     const cleaned = await provider.exec(row.providerRef, 'universe-clean', { timeoutMs: 20_000 });
     // A profile that could not be removed stays marked on the machine, and the next start-up removes it before any job can use it
     if (cleaned.exitCode !== 0 || !/(^|\n)cleaned=1\s*$/.test(cleaned.stdout)) console.error('[Computer] The browser could not be cleared after a job; it is cleared before the next one');
