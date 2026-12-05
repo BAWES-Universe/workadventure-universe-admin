@@ -17,7 +17,7 @@ jest.mock('@/lib/db', () => ({
 jest.mock('@/lib/computer-provider', () => ({ getComputerProvider: () => ({ kind: 'real', exec: (...args: unknown[]) => (jest.requireMock('@/lib/computer-provider') as { exec: (...a: unknown[]) => unknown }).exec(...args) }), exec: jest.fn() }));
 
 import { prisma } from '@/lib/db';
-import { QUIET_WRITE_MS, homeStatusFile, homeStatusOf, homeWriteCommand, resetScreenHomeForTests, showJobOnScreen, showOnScreen, type HomeJob } from '@/lib/computer-screen-home';
+import { QUIET_WRITE_MS, holdScreenWrites, untilScreenWritten, homeStatusFile, homeStatusOf, homeWriteCommand, resetScreenHomeForTests, showJobOnScreen, showOnScreen, type HomeJob } from '@/lib/computer-screen-home';
 
 const job = (over: Partial<HomeJob> = {}): HomeJob => ({ title: 'Blender live view', status: 'running', stepDone: 2, stepTotal: 6, stepLabel: 'Installing Blender 4.5', waitingFor: null, startedAt: new Date('2026-12-05T10:00:00Z'), ...over });
 const mockDb = prisma as unknown as { brickComputer: { findUnique: jest.Mock }; bot: { findUnique: jest.Mock }; computerJob: { findFirst: jest.Mock; findUnique: jest.Mock } };
@@ -97,7 +97,7 @@ describe('the command that writes it on the machine', () => {
 });
 
 describe('when it is written', () => {
-  const row = { machine: 'working', provider: 'real', providerRef: 'ref-1' };
+  const row = { machine: 'working', provider: 'real', providerRef: 'ref-1', controlState: 'agent' };
   beforeEach(() => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-12-05T10:00:00Z'));
@@ -204,6 +204,55 @@ describe('when it is written', () => {
     await first;
     expect(mockExec).toHaveBeenCalledTimes(2);
     expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[1][1])![1], 'base64').toString()).toContain('"state":"done"');
+  });
+
+  it('writes nothing while the machine is changing hands (the take over and the hand back run the fence, which would stop or count a command of ours)', async () => {
+    for (const controlState of ['fencing', 'returning']) {
+      mockDb.brickComputer.findUnique.mockResolvedValue({ ...row, controlState });
+      resetScreenHomeForTests();
+      expect(await showOnScreen('bot-1')).toBe(false);
+    }
+    expect(mockExec).not.toHaveBeenCalled();
+    // The person's own time on the screen is not a fence: Home may still be written
+    mockDb.brickComputer.findUnique.mockResolvedValue({ ...row, controlState: 'human_ready' });
+    resetScreenHomeForTests();
+    expect(await showOnScreen('bot-1')).toBe(true);
+  });
+
+  it('writes nothing while a fence is held in this process, and a write that is running is waited for before the fence starts', async () => {
+    let release: () => void = () => undefined;
+    mockExec.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve({ exitCode: 0, stdout: '', stderr: '', truncated: false }); }));
+    const running = showOnScreen('bot-1');
+    await jest.advanceTimersByTimeAsync(0);
+    const free = holdScreenWrites('bot-1');
+    let waited = false;
+    const wait = untilScreenWritten('bot-1').then(() => { waited = true; });
+    await jest.advanceTimersByTimeAsync(100);
+    expect(waited).toBe(false);
+    release();
+    await running;
+    await wait;
+    expect(waited).toBe(true);
+    // Held: a new ask, a step and a final write all do nothing; and no step is kept waiting for later
+    expect(await showOnScreen('bot-1')).toBe(false);
+    expect(await showOnScreen('bot-1', { final: true })).toBe(false);
+    expect(await showOnScreen('bot-1', { quiet: true })).toBe(false);
+    await jest.advanceTimersByTimeAsync(QUIET_WRITE_MS * 2);
+    expect(mockExec).toHaveBeenCalledTimes(1);
+    free();
+    free();
+    expect(await showOnScreen('bot-1')).toBe(true);
+  });
+
+  it('does not wait for a fence when no write is running, and gives up on a write that never ends', async () => {
+    await untilScreenWritten('bot-1');
+    mockExec.mockImplementationOnce(() => new Promise(() => undefined));
+    void showOnScreen('bot-1');
+    await jest.advanceTimersByTimeAsync(0);
+    let done = false;
+    void untilScreenWritten('bot-1', 1_000).then(() => { done = true; });
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(done).toBe(true);
   });
 
   it('finds the Brick of a job, and does nothing for a job that is gone', async () => {

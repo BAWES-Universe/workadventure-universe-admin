@@ -106,13 +106,17 @@ export function homeWriteCommand(status: HomeStatus): string {
   return `d=${dir}; mkdir -p "$d" && printf %s '${encoded}' | base64 -d > "$d/${HOME_STATUS_FILE}.new" && mv -f "$d/${HOME_STATUS_FILE}.new" "$d/${HOME_STATUS_FILE}"`;
 }
 
+const WRITE_TIMEOUT_MS = 15_000;
+
 /** A step that only moves the line the page shows is written at most this often; the last one is always written once the time has passed. */
 export const QUIET_WRITE_MS = 10_000;
-const WRITE_TIMEOUT_MS = 15_000;
 
 const lastWriteAt = new Map<string, number>();
 const trailing = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlight = new Set<string>();
+/** Computers whose take-over fence is running in this process: nothing is written to them meanwhile (a status write is a command the fence would stop or count as left running). */
+const held = new Map<string, number>();
+const waiters = new Map<string, Array<() => void>>();
 /** What was asked while a write ran: it is asked again after, with the strongest of what was asked (a clean-up's final write is never lost to a step's quiet one). */
 const dirty = new Map<string, ShowOptions>();
 
@@ -123,6 +127,42 @@ export function resetScreenHomeForTests(): void {
   trailing.clear();
   inFlight.clear();
   dirty.clear();
+  held.clear();
+  waiters.clear();
+}
+
+/** The take-over fence is about to run on this computer: no status write starts until the returned function is called. Counted, so two fences at once hold it until both are done. */
+export function holdScreenWrites(botId: string): () => void {
+  held.set(botId, (held.get(botId) ?? 0) + 1);
+  const timer = trailing.get(botId);
+  if (timer) {
+    clearTimeout(timer);
+    trailing.delete(botId);
+  }
+  dirty.delete(botId);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const left = (held.get(botId) ?? 1) - 1;
+    if (left > 0) held.set(botId, left);
+    else held.delete(botId);
+  };
+}
+
+/** Waits until a status write that is running on this computer has ended (at most `maxMs`: a command that hangs is not waited for for ever). */
+export async function untilScreenWritten(botId: string, maxMs: number = WRITE_TIMEOUT_MS + 5_000): Promise<void> {
+  if (!inFlight.has(botId)) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, maxMs);
+    timer.unref?.();
+    const list = waiters.get(botId) ?? [];
+    list.push(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+    waiters.set(botId, list);
+  });
 }
 
 export interface ShowOptions {
@@ -152,6 +192,8 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
         return false;
       }
     }
+    // The take-over fence is running here: a command of ours would be stopped by it or counted as left running
+    if (held.has(botId)) return false;
     // One write at a time for a machine: a second ask that comes meanwhile is answered by one more write after this one, so an older state never lands over a newer one
     if (inFlight.has(botId)) {
       const earlier = dirty.get(botId);
@@ -165,6 +207,8 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
       wrote = await writeOnce(botId, options.final === true);
     } finally {
       inFlight.delete(botId);
+      for (const wake of waiters.get(botId) ?? []) wake();
+      waiters.delete(botId);
     }
     const again = dirty.get(botId);
     if (again) {
@@ -192,10 +236,12 @@ export async function showJobOnScreen(jobId: string, options: ShowOptions = {}):
 const jobSelect = { title: true, status: true, stepDone: true, stepTotal: true, stepLabel: true, waitingFor: true, startedAt: true } as const;
 
 async function writeOnce(botId: string, final: boolean): Promise<boolean> {
-  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true, provider: true, providerRef: true } });
+  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true, provider: true, providerRef: true, controlState: true } });
   const provider = getComputerProvider();
   // Only a machine that is awake and is the one this server holds: a command would wake any other
   if (!row || !provider || row.provider !== provider.kind || !row.providerRef || row.machine !== 'working') return false;
+  // Not while the machine is changing hands: the take over and the hand back run the fence, and a command of ours that overlapped a try would be stopped or counted as left running (the same rule as the keep-awake no-op)
+  if (row.controlState === 'fencing' || row.controlState === 'returning') return false;
   const [bot, holding] = await Promise.all([
     prisma.bot.findUnique({ where: { id: botId }, select: { name: true } }),
     prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: jobSelect }),

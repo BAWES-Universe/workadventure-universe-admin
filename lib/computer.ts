@@ -30,7 +30,7 @@ import {
 } from '@/lib/computer-control';
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
-import { showJobOnScreen, showOnScreen } from '@/lib/computer-screen-home';
+import { holdScreenWrites, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
@@ -4051,6 +4051,18 @@ const FENCE_TRIES = 3;
  * its turn is cancelled and every key it held has ended.
  */
 export async function fenceMachine(botId: string, stillLeader?: StillLeader, options: { /** Only the take over asks this: a program that is still running is answered `still_running` and nothing is stopped. Every other caller (a turn that could not be cancelled) still has the machine stopped when the fence cannot be proved. */ tolerateRunning?: boolean } = {}): Promise<'done' | 'failed' | 'skipped' | 'lost' | 'still_running'> {
+  // The Home page's status write is a command of its own, started after the mark: one that overlapped a try would be stopped or counted as left running (Sentry on #1076). No new one starts while the fence runs
+  // (this process; a transition in the row also keeps them off, see lib/computer-screen-home.ts), and one already running is waited for first
+  const release = holdScreenWrites(botId);
+  try {
+    await untilScreenWritten(botId);
+    return await fenceMachineHeld(botId, stillLeader, options);
+  } finally {
+    release();
+  }
+}
+
+async function fenceMachineHeld(botId: string, stillLeader: StillLeader | undefined, options: { tolerateRunning?: boolean }): Promise<'done' | 'failed' | 'skipped' | 'lost' | 'still_running'> {
   try {
     const row = await prisma.brickComputer.findUnique({ where: { botId } });
     const provider = providerFor(row);
