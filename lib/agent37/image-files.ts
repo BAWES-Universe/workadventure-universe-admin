@@ -15,14 +15,19 @@
  *   universe-clean    clears the browser's sign-in state between jobs.
  *   universe-mark     run by Orbit as root once a computer is ready: records the moment from which everything that runs is the agent's (see the fence).
  *
+ * and two plain data files: the Home page the browser opens on (universe-home.html, at /usr/local/share/universe/home/index.html, see lib/agent37/home-page.ts)
+ * and the browser policy that makes the start page, the Home button and new tabs open it (universe-policy.json, in /etc/chromium/policies/managed).
+ *
  * Nothing here is written under /home/node at build time (it is masked at runtime): the scripts run from /usr/local/bin and write
  * their state under the home folder when they run.
  *
  * The scripts avoid backticks and dollar-braces on purpose, so they sit in plain template strings without escaping.
  */
 
+import { HOME_FALLBACK_URL, HOME_PAGE, HOME_PAGE_PATH, HOME_POLICY } from '@/lib/agent37/home-page';
+
 /** Goes up when anything in the image changes; the machine's own set-up (`universe-up`) is redone when it differs from the one it saw. */
-export const IMAGE_SETUP_VERSION = '4';
+export const IMAGE_SETUP_VERSION = '5';
 
 /** The base image. A dated tag is better for reproducible builds; the registered image is pinned by digest at build anyway. */
 export const BASE_IMAGE = 'ghcr.io/agent37-platform/hermes-base';
@@ -40,6 +45,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY universe-up universe-supervise universe-proxy universe-fence universe-clean universe-files universe-mark universe-visits universe-cold /usr/local/bin/
 RUN chmod 0755 /usr/local/bin/universe-up /usr/local/bin/universe-supervise /usr/local/bin/universe-proxy /usr/local/bin/universe-fence /usr/local/bin/universe-clean /usr/local/bin/universe-files /usr/local/bin/universe-mark /usr/local/bin/universe-visits /usr/local/bin/universe-cold
+# The Home page the browser opens on (never a blank tab) and the policy that makes the start page, the Home button and new tabs open it. Both are the image's own: read-only for the agent.
+COPY universe-home.html ${HOME_PAGE_PATH}
+COPY universe-policy.json /etc/chromium/policies/managed/universe.json
+RUN chmod 0644 ${HOME_PAGE_PATH} /etc/chromium/policies/managed/universe.json
 # What the image holds at the moment it is built: the software it was made with, and when. Cold storage compares a computer with these to know what the
 # agent added (universe-cold).
 RUN mkdir -p /usr/local/share/universe \
@@ -68,6 +77,8 @@ CHILD=0
 [ "$1" = "--child" ] && CHILD=1
 
 mkdir -p "$STATE" "$HOME_DIR/.hermes" "$HOME_DIR/.config" 2>/dev/null || { echo "ready=0 reason=state_folder"; exit 1; }
+# Where files the agent makes are kept for the person (the Home page's "Files it made" opens it): there from the first start, so the link never meets a missing folder
+mkdir -p "$HOME_DIR/Outputs" 2>/dev/null
 LOGS="$STATE/logs"
 mkdir -p "$LOGS" 2>/dev/null
 
@@ -157,10 +168,14 @@ if [ ! -S /tmp/.X11-unix/X99 ]; then
 fi
 run x11vnc x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -nopw -quiet
 run websockify websockify --web /usr/share/novnc 6901 127.0.0.1:5900
+# The browser always starts on Home: this runs again after every clean-up and every restart of the browser, so every job starts on it. A machine whose Home file is
+# missing still opens on a small page of ours (never a blank tab)
+HOME_URL="file://__HOME_PAGE_PATH__"
+[ -f "__HOME_PAGE_PATH__" ] || HOME_URL="__HOME_FALLBACK_URL__"
 if ! pgrep -x chromium >/dev/null 2>&1; then
   nohup setsid chromium --user-data-dir="$HOME_DIR/.config/universe-chromium" --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
     --no-sandbox --test-type --disable-dev-shm-usage --no-first-run --no-default-browser-check --hide-crash-restore-bubble --start-maximized \
-    about:blank >>"$LOGS/chromium.log" 2>&1 </dev/null &
+    --window-position=0,0 --window-size="$WIDTH,$HEIGHT" "$HOME_URL" >>"$LOGS/chromium.log" 2>&1 </dev/null &
 fi
 if ! pgrep -f universe-proxy >/dev/null 2>&1; then
   nohup setsid python3 /usr/local/bin/universe-proxy >>"$LOGS/proxy.log" 2>&1 </dev/null &
@@ -201,7 +216,9 @@ echo "ready=1 restart=$restart"
 exit 0
 `
   .replace(/__VERSION__/g, IMAGE_SETUP_VERSION)
-  .replace(/__PORT__/g, String(LOCAL_MODEL_PORT));
+  .replace(/__PORT__/g, String(LOCAL_MODEL_PORT))
+  .replace(/__HOME_PAGE_PATH__/g, HOME_PAGE_PATH)
+  .replace(/__HOME_FALLBACK_URL__/g, () => HOME_FALLBACK_URL);
 
 export const UNIVERSE_PROXY = String.raw`#!/usr/bin/env python3
 # The model address on this computer: 127.0.0.1:__PORT__. Hermes talks to it as if it were any OpenAI-format server and holds no real key.
@@ -2356,5 +2373,7 @@ export function imageFiles(): Array<{ name: string; mode: number; text: string }
     { name: 'universe-mark', mode: 0o755, text: UNIVERSE_MARK },
     { name: 'universe-visits', mode: 0o755, text: UNIVERSE_VISITS },
     { name: 'universe-cold', mode: 0o755, text: UNIVERSE_COLD },
+    { name: 'universe-home.html', mode: 0o644, text: HOME_PAGE },
+    { name: 'universe-policy.json', mode: 0o644, text: HOME_POLICY },
   ];
 }

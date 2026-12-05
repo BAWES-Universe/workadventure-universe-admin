@@ -23,6 +23,9 @@ const have = (command: string) => spawnSync('sh', ['-c', `command -v ${command}`
 const hasPython = have('python3');
 const python = hasPython ? it : it.skip;
 
+/** The files of the image that are not programs: the Home page and the browser policy. */
+const DATA_FILES = ['universe-home.html', 'universe-policy.json'];
+
 const write = () => {
   const dir = join(folder, 'image');
   mkdirSync(dir, { recursive: true });
@@ -37,10 +40,12 @@ describe('what is in the image', () => {
     expect(DOCKERFILE).not.toContain('/home/node');
     expect(DOCKERFILE.trim().split('\n').at(-1)).toBe('USER node');
     expect(DOCKERFILE).toContain('BROWSER_CDP_URL=http://127.0.0.1:9222');
-    for (const file of imageFiles().filter((entry) => entry.name !== 'Dockerfile')) {
+    // The scripts go to /usr/local/bin; the two data files (the Home page and the browser policy) have places of their own, checked below
+    for (const file of imageFiles().filter((entry) => entry.name !== 'Dockerfile' && !DATA_FILES.includes(entry.name))) {
       expect(DOCKERFILE).toContain(`/usr/local/bin/${file.name}`);
       expect(DOCKERFILE).toMatch(new RegExp(`COPY [^\\n]*\\b${file.name}\\b`));
     }
+    for (const name of DATA_FILES) expect(DOCKERFILE).toMatch(new RegExp(`COPY ${name.replace('.', '\\.')} /`));
   });
 
   it('holds no key and no address of ours: the computer’s only credential is the job’s own, written when it runs', () => {
