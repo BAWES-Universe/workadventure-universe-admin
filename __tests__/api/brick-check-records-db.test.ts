@@ -8,11 +8,16 @@
 import { randomUUID } from 'node:crypto';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
+jest.mock('@/lib/brick-check-records', () => {
+  const actual = jest.requireActual('@/lib/brick-check-records');
+  return { ...actual, checkpointsOf: jest.fn(actual.checkpointsOf) };
+});
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
 
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { changeItem, claimDueRuns, createItem, deliveredSchema, finishRun, markDelivered, runReportSchema, type NewItemInput } from '@/lib/brick-items';
+import * as recordsModule from '@/lib/brick-check-records';
 import { MAX_HANDED_RECORDS, MAX_RECORDS_PER_CHECK, isRepeat, recordSeen, recordTold } from '@/lib/brick-check-records';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -239,5 +244,19 @@ run('what a check has already raised, in a real database', () => {
     expect(await prisma.brickCheckRecord.count({ where: { ownerId: noor.id } })).toBe(1);
     await prisma.user.delete({ where: { id: noor.id } });
     expect(await prisma.brickCheckRecord.count({ where: { itemId: two.id } })).toBe(0);
+  });
+
+  it('still hands a claimed run out when its records cannot be read (it runs without them)', async () => {
+    const lina = await person('fallback');
+    const item = await inbox(lina);
+    jest.mocked(recordsModule.checkpointsOf).mockRejectedValueOnce(new Error('database is busy'));
+    const quiet = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const handed = await next(item.id, at(HOUR + MIN));
+      expect(handed.checkpoint).toBeNull();
+      expect(await prisma.brickItemRun.findUnique({ where: { id: handed.runId }, select: { state: true } })).toEqual({ state: 'claimed' });
+    } finally {
+      quiet.mockRestore();
+    }
   });
 });

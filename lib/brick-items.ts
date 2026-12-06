@@ -1208,8 +1208,15 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   // A check is handed what it already raised (never a reminder: it says its fixed words)
   const checks = out.filter((run) => run.kind !== 'reminder');
   if (checks.length > 0) {
-    const points = await checkpointsOf(checks.map((run) => run.itemId));
-    for (const run of checks) run.checkpoint = points.get(run.itemId) ?? null;
+    // The runs are already claimed above: a failure reading the records must not lose them (they would sit until the lease lapses). A check
+    // that cannot be handed its records runs as it did before, without them.
+    try {
+      const points = await checkpointsOf(checks.map((run) => run.itemId));
+      for (const run of checks) run.checkpoint = points.get(run.itemId) ?? null;
+    } catch (error) {
+      console.error('[BrickItems] Could not read what the checks already raised:', error instanceof Error ? error.message : 'unknown');
+      for (const run of checks) run.checkpoint = null;
+    }
   }
   return { runs: out, held, failed };
 }
