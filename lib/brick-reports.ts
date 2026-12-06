@@ -30,7 +30,7 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 
 export const REPORT_KINDS = ['problem', 'cant_do', 'friction', 'idea'] as const;
 export type ReportKind = (typeof REPORT_KINDS)[number];
-export const REPORT_AREAS = ['apps', 'computer', 'pages', 'chat', 'voice', 'map', 'memory', 'files', 'credit', 'other'] as const;
+export const REPORT_AREAS = ['apps', 'computer', 'pages', 'chat', 'voice', 'map', 'memory', 'files', 'credit', 'tasks', 'other'] as const;
 export type ReportArea = (typeof REPORT_AREAS)[number];
 export const REPORT_EFFECTS = ['stopped', 'slowed', 'idea'] as const;
 export type ReportEffect = (typeof REPORT_EFFECTS)[number];
@@ -41,7 +41,7 @@ export const TITLE_MAX = 80;
 /** A person's own words on a note. */
 export const TEXT_MAX = 280;
 /** How a step failed, from what it answered (bot server) or from the kind of note when no step ran. */
-export const REPORT_FAILURES = ['failed', 'signed_out', 'timed_out', 'not_allowed', 'no_result', 'missing_ability', 'corrected', 'idea'] as const;
+export const REPORT_FAILURES = ['failed', 'signed_out', 'timed_out', 'not_allowed', 'no_result', 'missing_ability', 'corrected', 'idea', 'repeated'] as const;
 export type ReportFailure = (typeof REPORT_FAILURES)[number];
 /** One of the Brick's own tools (snake_case), `app:<catalog key>`, `app` for any other App, or `none`. */
 export const OPERATION_PATTERN = /^(?:none|app|app:[a-z0-9][a-z0-9_.-]{0,59}|[a-z][a-z0-9_]{1,59})$/;
@@ -130,6 +130,7 @@ const FAILURE_WORDS: Record<ReportFailure, string> = {
   missing_ability: 'Can’t do it yet',
   corrected: 'Corrected or unhappy',
   idea: 'Idea',
+  repeated: 'Repeated an alert',
 };
 const AREA_TITLE: Record<ReportArea, string> = {
   apps: 'Apps',
@@ -141,6 +142,7 @@ const AREA_TITLE: Record<ReportArea, string> = {
   memory: 'Memory',
   files: 'Files',
   credit: 'Credit',
+  tasks: 'Checks and goals',
   other: 'Other',
 };
 
@@ -156,6 +158,8 @@ function operationWords(operation: string, area: ReportArea, appNames: ReadonlyM
 
 /** A note's title, from fixed words only: "Signed out: Gmail App", "Can’t do it yet: Pages", "Timed out: an App". Never words from a chat. */
 export function reportTitle(note: { area: ReportArea; operation: string; failure: ReportFailure }, appNames: ReadonlyMap<string, string> = new Map()): string {
+  // A check that told the same thing again (mock "tell once", 6 Dec): the title is the problem itself; its area ("Checks and goals") is shown beside it
+  if (note.failure === 'repeated') return FAILURE_WORDS.repeated;
   return `${FAILURE_WORDS[note.failure]}: ${operationWords(note.operation, note.area, appNames)}`.slice(0, TITLE_MAX);
 }
 
