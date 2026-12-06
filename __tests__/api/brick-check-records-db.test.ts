@@ -219,7 +219,10 @@ run('what a check has already raised, in a real database', () => {
     // The first round went, the last stayed
     expect(kept.some((row) => row.ref.startsWith('r-0-'))).toBe(false);
     expect(kept.some((row) => row.ref.startsWith(`r-${rounds - 1}-`))).toBe(true);
-    expect((await next(item.id, at(40 * HOUR))).checkpoint!.told).toHaveLength(MAX_HANDED_RECORDS);
+    // What is handed is the newest batch, not just fifty of them
+    const handed = (await next(item.id, at(40 * HOUR))).checkpoint!.told;
+    expect(handed).toHaveLength(MAX_HANDED_RECORDS);
+    expect(handed.every((one) => one.ref.startsWith(`r-${rounds - 1}-`))).toBe(true);
   });
 
   it('goes with the check, with the Brick and with the person', async () => {
