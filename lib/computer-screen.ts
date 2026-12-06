@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { brickOf } from '@/lib/computer';
 import { getComputerProvider } from '@/lib/computer-provider';
-import { authorizeHumanInput, CONTROL_TIMING, humanInputAllowed, readControl } from '@/lib/computer-control';
+import { authorizeHumanInput, closeInputSocket, CONTROL_TIMING, humanInputAllowed, readControl } from '@/lib/computer-control';
 
 /**
  * The desktop gateway's half in Orbit (build handoff v2, section 4). The screen is shown through the bot server, which can hold a
@@ -83,7 +83,7 @@ type Looked =
  * What is true now about a Brick's screen for this person and mode. Reads only, unless `authorize` is set: then input is also authorized
  * and its lease recorded in one write, so there is no moment where input is allowed that a hand back cannot see.
  */
-async function look(botId: string, personId: string, mode: ScreenMode, input?: { epoch: number }, authorize?: { leaseMs: number }): Promise<Looked> {
+async function look(botId: string, personId: string, mode: ScreenMode, input?: { epoch: number }, authorize?: { leaseMs: number; socket?: string }): Promise<Looked> {
   if (!(await brickOf(botId, personId))) return { ok: false, reason: 'not_found' };
   const row = await prisma.brickComputer.findUnique({ where: { botId } });
   if (!row || !row.enabled || !row.providerRef || row.machine !== 'working') return { ok: false, reason: 'resting' };
@@ -91,7 +91,7 @@ async function look(botId: string, personId: string, mode: ScreenMode, input?: {
     // The person's input needs the fence proved (human_ready) under the epoch the ticket was made for, and a job that is theirs
     if (!input || row.controlState !== 'human_ready' || row.controlEpoch !== input.epoch) return { ok: false, reason: 'not_taken_over' };
     if ((await prisma.computerJob.count({ where: { botId, status: 'waiting', control: 'person' } })) === 0) return { ok: false, reason: 'not_taken_over' };
-    if (authorize && !(await authorizeHumanInput(botId, input.epoch, authorize.leaseMs))) return { ok: false, reason: 'not_taken_over' };
+    if (authorize && !(await authorizeHumanInput(botId, input.epoch, authorize.leaseMs, authorize.socket))) return { ok: false, reason: 'not_taken_over' };
     return { ok: true, ref: row.providerRef, mode };
   }
   if ((await prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } })) === 0) return { ok: false, reason: 'resting' };
@@ -120,11 +120,11 @@ export async function screenTicket(botId: string, personId: string, mode: Screen
 export type Opened = { ok: true; upstream: string; mode: ScreenMode; checkEveryMs: number; maxMs: number } | { ok: false; reason: 'invalid' | 'expired' | 'not_found' | 'resting' | 'not_taken_over' };
 
 /** The bot server opens a socket with a ticket: everything is looked at again, and Agent37's own link is made here, for this socket only. */
-export async function openScreen(ticket: unknown, now: Date = new Date()): Promise<Opened> {
+export async function openScreen(ticket: unknown, now: Date = new Date(), socket?: string): Promise<Opened> {
   const payload = unseal(ticket);
   if (!payload) return { ok: false, reason: 'invalid' };
   if (now.getTime() - payload.i > TICKET_OPEN_MS || payload.i - now.getTime() > 5_000) return { ok: false, reason: 'expired' };
-  const looked = await look(payload.b, payload.p, payload.m, payload.m === 'input' ? { epoch: payload.e as number } : undefined, payload.m === 'input' ? { leaseMs: CONTROL_TIMING.openLeaseMs } : undefined);
+  const looked = await look(payload.b, payload.p, payload.m, payload.m === 'input' ? { epoch: payload.e as number } : undefined, payload.m === 'input' ? { leaseMs: CONTROL_TIMING.openLeaseMs, socket } : undefined);
   if (!looked.ok) return looked;
   const provider = getComputerProvider();
   // Looking never wakes: a machine that is not running has no link
@@ -136,10 +136,38 @@ export async function openScreen(ticket: unknown, now: Date = new Date()): Promi
 export type Checked = { ok: true; mode: ScreenMode } | { ok: false; reason: 'invalid' | 'too_long' | 'not_found' | 'resting' | 'not_taken_over' };
 
 /** Asked while a socket is open. A no closes it. The ticket's own 60 seconds do not apply any more: it was opened in time. */
-export async function checkScreen(ticket: unknown, now: Date = new Date()): Promise<Checked> {
+export async function checkScreen(ticket: unknown, now: Date = new Date(), socket?: string): Promise<Checked> {
   const payload = unseal(ticket);
   if (!payload) return { ok: false, reason: 'invalid' };
   if (now.getTime() - payload.i > TICKET_OPEN_MS + SCREEN_MAX_MS) return { ok: false, reason: 'too_long' };
-  const looked = await look(payload.b, payload.p, payload.m, payload.m === 'input' ? { epoch: payload.e as number } : undefined, payload.m === 'input' ? { leaseMs: CONTROL_TIMING.inputLeaseMs } : undefined);
+  const looked = await look(payload.b, payload.p, payload.m, payload.m === 'input' ? { epoch: payload.e as number } : undefined, payload.m === 'input' ? { leaseMs: CONTROL_TIMING.inputLeaseMs, socket } : undefined);
   return looked.ok ? { ok: true, mode: payload.m } : looked;
+}
+
+export type Switched = { ok: true; mode: 'input'; checkEveryMs: number } | { ok: false; reason: 'invalid' | 'expired' | 'not_found' | 'resting' | 'not_taken_over' };
+
+/**
+ * An open WATCH socket becomes an INPUT socket without being opened again (the picture stays; only what the viewer may send changes). The person's input ticket is looked at
+ * as for any open (it is worth 60 seconds, it was made for this take over, the fence is proved), and it must be for the same Brick and the same person as the watch ticket the
+ * socket was opened with. The input is authorized, and its lease recorded under the socket's own name, in the same write as for an open. No new link to the machine is made.
+ */
+export async function switchScreen(ticket: unknown, from: unknown, socket: unknown, now: Date = new Date()): Promise<Switched> {
+  const input = unseal(ticket);
+  const watch = unseal(from);
+  if (!input || !watch || input.m !== 'input' || watch.m !== 'watch' || input.b !== watch.b || input.p !== watch.p) return { ok: false, reason: 'invalid' };
+  if (typeof socket !== 'string' || socket.length < 1 || socket.length > 64) return { ok: false, reason: 'invalid' };
+  if (now.getTime() - input.i > TICKET_OPEN_MS || input.i - now.getTime() > 5_000) return { ok: false, reason: 'expired' };
+  const looked = await look(input.b, input.p, 'input', { epoch: input.e as number }, { leaseMs: CONTROL_TIMING.openLeaseMs, socket });
+  return looked.ok ? { ok: true, mode: 'input', checkEveryMs: CHECK_EVERY_MS } : looked;
+}
+
+/**
+ * The bot server says a named input socket has stopped sending the person's input to the computer AND has proved what it already sent has arrived there. Only then does
+ * the hand back stop waiting for that socket's lease. A lease that was not closed this way runs out by itself, as before. Needs the socket's own input ticket.
+ */
+export async function releaseScreen(ticket: unknown, socket: unknown): Promise<{ ok: boolean }> {
+  const payload = unseal(ticket);
+  if (!payload || payload.m !== 'input' || typeof socket !== 'string' || socket.length < 1 || socket.length > 64) return { ok: false };
+  await closeInputSocket(payload.b, socket);
+  return { ok: true };
 }
