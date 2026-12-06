@@ -55,6 +55,7 @@ model User {
   bricksMet         BrickMet[]
   brickOffers       BrickOffer[]
   brickItems        BrickItem[] @relation("BrickItemOwner")
+  brickCheckRecords BrickCheckRecord[]
   brickTemplates    BrickTemplate[] @relation("BrickTemplateMaker")
   brickTemplatesPicked BrickTemplate[] @relation("BrickTemplatePickedBy")
   brickTemplateStars BrickTemplateStar[]
@@ -957,6 +958,7 @@ model Bot {
   computerCommands ComputerJobCommand[]
   home            BrickHome?
   brickItems      BrickItem[]
+  brickCheckRecords BrickCheckRecord[]
   template        BrickTemplate?
   madeFrom        BrickTemplateUse?
   reportNotes     BrickReportNote[]
@@ -1201,6 +1203,7 @@ model BrickItem {
   parent BrickItem?     @relation("BrickItemChecks", fields: [parentId], references: [id], onDelete: Cascade)
   checks BrickItem[]    @relation("BrickItemChecks")
   runs   BrickItemRun[]
+  records BrickCheckRecord[]
 
   @@index([ownerId, state])
   @@index([botId])
@@ -1246,6 +1249,8 @@ model BrickItemRun {
   // How the run was to be reported, kept with the delivery (what a goal that reached its outcome said, its progress, whether it waits): a
   // run handed out again after a restart reports that, not a plain "said". Null for a reminder and for a run from before this.
   deliveredReport  Json?     @map("delivered_report")
+  /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
+  complete         Boolean   @default(false)
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
 
@@ -1253,6 +1258,38 @@ model BrickItemRun {
   @@index([itemId, claimedAt])
   @@index([state, leaseUntil])
   @@map("brick_item_runs")
+}
+
+// What a check has already raised with its person, one row per thing (mock "tell once" 6 Dec, step 2): the source's own stable id for it,
+// never its subject or words. It is what lets the next run of the same check leave out what was already told, and say so when the thing
+// changed. Scoped to the owner, their Brick and the one check, so nothing is suppressed across checks. It goes with the check, the Brick
+// or the person (cascade). No time-based expiry is set: that is the owner's to choose.
+model BrickCheckRecord {
+  id          String    @id @default(uuid())
+  itemId      String    @map("item_id")
+  ownerId     String    @map("owner_id")
+  botId       String    @map("bot_id")
+  // Which app the id is from ("mail"): the same id in two apps is two things
+  source      String    @db.VarChar(40)
+  // The source's own id for the thing: opaque
+  ref         String    @db.VarChar(200)
+  // What it was last seen as (a short word like "failed" or "paid"), and how many times that changed
+  state       String    @default("seen") @db.VarChar(24)
+  version     Int       @default(1)
+  // What was last told to the person and when: set only once the message that carried it was delivered. A run that finished is not a message that was sent
+  toldState   String?   @map("told_state") @db.VarChar(24)
+  toldAt      DateTime? @map("told_at")
+  toldRunId   String?   @map("told_run_id")
+  firstSeenAt DateTime  @default(now()) @map("first_seen_at")
+  lastSeenAt  DateTime  @default(now()) @map("last_seen_at")
+
+  item  BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  owner User      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  bot   Bot       @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, source, ref])
+  @@index([itemId, lastSeenAt])
+  @@map("brick_check_records")
 }
 
 // A Brick shared as a template (game #2008, Brick 17). One row per Brick that was ever shared: sharing again after "Stop

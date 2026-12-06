@@ -7,6 +7,7 @@ import { endTaskCards } from '@/lib/bot-actions';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
+import { checkpointsOf, raisedSchema, recordRaised, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
 import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, type Cadence } from '@/lib/brick-item-time';
@@ -827,6 +828,8 @@ export interface ClaimedRun {
   deliveredEventId: string | null;
   /** With `deliveredEventId`, when the bot server kept how the run was to be reported (outcome, result, progress, reached): report that, not a plain "said". */
   deliveredReport: DeliveredReport | null;
+  /** What this check already raised with its person and when it last looked completely (a reminder has none). See lib/brick-check-records.ts. */
+  checkpoint: Checkpoint | null;
 }
 
 const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } }>): ClaimedRun => {
@@ -854,6 +857,7 @@ const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { inclu
     marker: `brick-run:${run.id}`,
     deliveredEventId: run.deliveredEventId,
     deliveredReport: readDeliveredReport(run.deliveredReport),
+    checkpoint: null,
   };
 };
 const RUN_INCLUDE = { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } as const;
@@ -1198,6 +1202,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       console.error('[BrickItems] Could not hand a failure notice out again:', error instanceof Error ? error.message : 'unknown');
     }
   }
+  // A check is handed what it already raised (never a reminder: it says its fixed words)
+  const checks = out.filter((run) => run.kind !== 'reminder');
+  if (checks.length > 0) {
+    const points = await checkpointsOf(checks.map((run) => run.itemId));
+    for (const run of checks) run.checkpoint = points.get(run.itemId) ?? null;
+  }
   return { runs: out, held, failed };
 }
 
@@ -1217,6 +1227,10 @@ export const runReportSchema = z
     reached: z.boolean().optional(),
     /** A goal that is not sure it reached its outcome, or whose date has passed, needs to ask its person once: close it, keep going, or change it. */
     ask: z.enum(GOAL_ASKS).optional(),
+    /** Whether the run saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time. Left out, it counts as not complete. */
+    complete: z.boolean().optional(),
+    /** What the run's message carried, by the source's own ids (never a subject or words), so the next run leaves it out. */
+    raised: raisedSchema.optional(),
   })
   .strict()
   .refine((report) => report.reached !== true || (typeof report.result === 'string' && report.result.trim() !== ''), { message: 'a goal that reached its outcome says so with the result', path: ['result'] })
@@ -1269,8 +1283,13 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
 
     await tx.brickItemRun.update({
       where: { id: runId },
-      data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now },
+      data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: report.state === 'done' && report.complete === true },
     });
+    // What a finished run raised is kept for the next run of this check, even when the item changed since (its message was delivered all the same). Told only if its
+    // message was delivered: a finished run is not a sent message
+    if (report.state === 'done' && report.raised && report.raised.length > 0 && item.kind !== 'reminder') {
+      await recordRaised(tx, { id: runId, itemId: item.id, ownerId: item.ownerId, botId: item.botId }, report.raised, run.deliveredEventId ? run.deliveredAt : null, now);
+    }
     // Whether the item is still what the run was claimed for
     const applied = item.revision === run.revision && (item.state === 'on' || (run.manual && manualMayRun(item)));
     const failuresInRow = report.state === 'failed' ? item.failuresInRow + 1 : 0;
