@@ -69,6 +69,9 @@ export type EffectKind = (typeof EFFECT_KINDS)[number];
  */
 export const PERSON_ONLY: readonly EffectKind[] = ['pay', 'submit'];
 export const AFTER_TAKE_OVER: readonly EffectKind[] = ['details', 'upload'];
+/** The waits at a step where something of the person's goes out or is paid: a job that reached one says in its report whether anything was sent or paid (computer_jobs.outward_step). */
+export const OUTWARD_WAITS: readonly WaitingFor[] = ['details', 'upload', 'pay', 'submit'];
+export const outwardWait = (waitingFor: string | null | undefined): boolean => !!waitingFor && (OUTWARD_WAITS as readonly string[]).includes(waitingFor);
 
 export const isMachineState = (value: unknown): value is MachineState => typeof value === 'string' && (MACHINE_STATES as readonly string[]).includes(value);
 export const isWaitingFor = (value: unknown): value is WaitingFor => typeof value === 'string' && (WAITING_FOR as readonly string[]).includes(value);
