@@ -1377,7 +1377,11 @@ export async function markDelivered(runId: string, eventId: string, now: Date = 
   // the run's own report writes it again (finishRun), so a failure here is logged and never changes the answer
   if (first && report?.raised && report.raised.length > 0 && run.item.kind !== 'reminder') {
     try {
-      await prisma.$transaction((tx) => recordTold(tx, { id: runId, itemId: run.item.id, ownerId: run.item.ownerId, botId: run.item.botId }, report.raised!, now));
+      // The check's row is locked first, as finishRun and the lapse sweep do, so two writers never create the same record at once
+      await prisma.$transaction(async (tx) => {
+        if (!(await lockedItem(tx, { id: run.item.id }))) return;
+        await recordTold(tx, { id: runId, itemId: run.item.id, ownerId: run.item.ownerId, botId: run.item.botId }, report.raised!, now);
+      });
     } catch (error) {
       console.error('[BrickItems] Could not keep what a delivered message carried:', error instanceof Error ? error.message : 'unknown');
     }
