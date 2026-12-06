@@ -28,3 +28,24 @@ export function requestOrigin(request: Request): string | null {
     return null;
   }
 }
+
+/**
+ * Orbit's own public origin (e.g. https://orbit.bawes.net).
+ *
+ * `new URL(request.url).origin` is NOT it: behind the reverse proxy Next.js builds that from the address it listens on, so
+ * in production it reads https://localhost:3333. Anything that sends a person back to "this site" (the sign-in window's
+ * return, an allow-list of openers) must anchor to the configured public address, and only fall back to the request's own
+ * origin where nothing is configured (local development).
+ */
+export function ownOrigin(request: Request): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL?.trim() || process.env.ADMIN_API_URL?.trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.origin;
+    } catch {
+      // not an address: fall through to the request's own origin
+    }
+  }
+  return new URL(request.url).origin;
+}

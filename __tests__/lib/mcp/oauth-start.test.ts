@@ -34,3 +34,40 @@ describe('the sign-in start keeps the resource in the address and in the state t
     expect(stateOf(result.authorizeUrl)).not.toHaveProperty('resource');
   });
 });
+
+describe('the sign-in return goes back to Orbit’s public address, not the one the server listens on', () => {
+  const before = process.env.CORS_ALLOWED_ORIGINS;
+  afterEach(() => {
+    if (before === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+    else process.env.CORS_ALLOWED_ORIGINS = before;
+  });
+  // Behind the proxy Next.js reports the address it listens on, so a request for Orbit reads https://localhost:3333
+  const behindProxy = (redirectUrl?: string) =>
+    startOAuth({
+      request: new NextRequest(`https://localhost:3333/api/x${redirectUrl ? `?redirectUrl=${encodeURIComponent(redirectUrl)}` : ''}`),
+      oauthConfig: { clientId: 'c', authorizeUrl: 'https://auth.example.test/authorize', scopes: 'read' },
+      serverUrl: 'https://mcp.example.test/v1',
+      fallbackPath: '/admin',
+      state: { botId: 'b' },
+    });
+
+  it('accepts Orbit’s own page as the opener even though the server listens on localhost', () => {
+    process.env.CORS_ALLOWED_ORIGINS = 'https://play.example.test';
+    const result = behindProxy('https://orbit.example.test/admin');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(stateOf(result.authorizeUrl).redirectUrl).toBe('https://orbit.example.test/admin');
+  });
+
+  it('falls back to Orbit’s public address, never localhost, for an opener that is not allowed', () => {
+    process.env.CORS_ALLOWED_ORIGINS = 'https://play.example.test';
+    const result = behindProxy('https://evil.test/x');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(stateOf(result.authorizeUrl).redirectUrl).toBe('https://orbit.example.test/admin');
+    delete process.env.CORS_ALLOWED_ORIGINS;
+    const second = behindProxy('https://evil.test/x');
+    if (!second.ok) throw new Error('expected a start');
+    expect(stateOf(second.authorizeUrl).redirectUrl).toBe('https://orbit.example.test/admin');
+  });
+});

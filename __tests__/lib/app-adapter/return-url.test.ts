@@ -24,3 +24,21 @@ describe('safeReturnUrl', () => {
     expect(safeReturnUrl(req, 'https://evil.test/x')).toBe('http://localhost:3000/admin/apps');
   });
 });
+
+describe('safeReturnUrl behind the proxy', () => {
+  const before = { admin: process.env.ADMIN_API_URL, cors: process.env.CORS_ALLOWED_ORIGINS };
+  afterEach(() => {
+    if (before.admin === undefined) delete process.env.ADMIN_API_URL;
+    else process.env.ADMIN_API_URL = before.admin;
+    if (before.cors === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+    else process.env.CORS_ALLOWED_ORIGINS = before.cors;
+  });
+
+  it('treats Orbit’s public address as this site, not the address the server listens on', () => {
+    process.env.ADMIN_API_URL = 'https://orbit.example.test';
+    delete process.env.CORS_ALLOWED_ORIGINS;
+    const req = new Request('https://localhost:3333/api/me/apps/ready-made');
+    expect(safeReturnUrl(req, 'https://orbit.example.test/admin/apps')).toBe('https://orbit.example.test/admin/apps');
+    expect(safeReturnUrl(req, 'https://evil.test/x')).toBe('https://orbit.example.test/admin/apps');
+  });
+});
