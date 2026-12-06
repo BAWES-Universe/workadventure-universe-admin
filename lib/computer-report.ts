@@ -7,7 +7,7 @@ import { isSearchToolkit } from '@/lib/search-apps';
 import { readFilesList } from '@/lib/computer-files';
 import { refundStatesFor } from '@/lib/computer-refunds';
 import { markLateTold, tagLateBatch } from '@/lib/instant/executor';
-import { silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
+import { outwardWait, silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
 import { HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { TELLING_KINDS, keepTellingTold, tellingsToTell, type TellingKind } from '@/lib/computer-tellings';
 import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, madeInJob, type Card } from '@/lib/computer-file-cards';
@@ -72,6 +72,11 @@ export interface Report {
   handed: Card[];
   /** The minutes of this try do not count against the person's month (proved in the books, or none were used). */
   givenBack: boolean;
+  /**
+   * Sending or paying was part of this job: it has a record of something to send, fill in, upload, submit or pay (in any state), or it waited for its person at such a step.
+   * Only then does Brick's report say "nothing was sent or paid" when nothing was. Endings and waits only; absent on the other kinds (an older reader keeps its own words).
+   */
+  outward?: boolean;
   /**
    * Credit this failed try drew that is owed back to the person and not yet acknowledged by the books, in whole micros (0 when none): a report never promises a refund as made while this is above 0.
    * Optional for older readers; Activity says the same amount ("$0.03 refund pending").
@@ -185,11 +190,20 @@ type JobWithEffects = {
   handoverSeq: number;
   endNote: string | null;
   endWaitingFor: string | null;
+  outwardStep: boolean;
   effects: { effectKey: string; kind: string; state: string; evidence: string | null }[];
 };
 
+/**
+ * Whether sending or paying was part of the job: any record of something to go out or be paid (approved, tried, done or failed), or a wait at a step for the person's details,
+ * an upload, a payment or a submit (now, at its ending, or ever: `outwardStep`). A render or a search on its own computer has none of these.
+ */
+export function outwardOf(job: Pick<JobWithEffects, 'outwardStep' | 'waitingFor' | 'endWaitingFor' | 'effects'>): boolean {
+  return job.outwardStep || job.effects.length > 0 || outwardWait(job.waitingFor) || outwardWait(job.endWaitingFor);
+}
+
 /** What reached a site or might have: the rows that were done, and the ones tried whose outcome is not known. Rows nobody tried are nothing. */
-function effectsOf(job: JobWithEffects): ReportEffect[] {
+export function effectsOf(job: Pick<JobWithEffects, 'effects'>): ReportEffect[] {
   const out: ReportEffect[] = [];
   for (const effect of job.effects) {
     if (effect.state === 'done') out.push({ kind: effect.kind, state: 'done', where: whereOf(effect.kind, effect.evidence) });
@@ -575,6 +589,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       waitedFor: kind === 'unanswered' ? (job.endWaitingFor as WaitingFor | null) : null,
       why: kind === 'failed' && givenBack && pendingRefund === 0 && unreachable.has(job.id) ? UNREACHABLE_WORDS : kind === 'failed' || kind === 'rule' ? job.endNote : null,
       effects: effectsOf(job),
+      outward: outwardOf(job),
       files: kind === 'done' && job.writes ? filesMadeBy(job.endFiles, job.startFiles, new Set(handedPaths.get(job.id) ?? [])) : [],
       handed: kind === 'done' ? (cardsOf.get(job.id) ?? []).map((card) => ({ id: card.id, name: card.name, bytes: card.bytes, mime: card.mime })) : [],
       givenBack,
@@ -598,6 +613,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       waitedFor: null,
       why: null,
       effects: effectsOf(job),
+      outward: outwardOf(job),
       files: [],
       handed: [],
       givenBack: false,
