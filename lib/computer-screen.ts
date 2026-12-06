@@ -168,6 +168,6 @@ export async function switchScreen(ticket: unknown, from: unknown, socket: unkno
 export async function releaseScreen(ticket: unknown, socket: unknown): Promise<{ ok: boolean }> {
   const payload = unseal(ticket);
   if (!payload || payload.m !== 'input' || typeof socket !== 'string' || socket.length < 1 || socket.length > 64) return { ok: false };
-  await closeInputSocket(payload.b, socket);
+  await closeInputSocket(payload.b, socket, payload.e as number);
   return { ok: true };
 }

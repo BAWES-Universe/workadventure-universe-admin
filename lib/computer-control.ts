@@ -43,6 +43,8 @@ export const CONTROL_TIMING = {
   openLeaseMs: 10_000,
   /** How often a hand back that is waiting for the person's input to end looks again (a socket that says it is closed ends the wait at once; a lease that runs out ends it on its own). */
   drainPollMs: 60,
+  /** After a socket says it is closed, the hand back still waits this long: the proof is that what it sent reached the machine's web server, and this covers the last hop to the screen program */
+  settleMs: 150,
 };
 
 export interface Control {
@@ -167,11 +169,14 @@ export async function authorizeHumanInput(botId: string, epoch: number, leaseMs:
 }
 
 /**
- * A named socket says its person's input can no longer reach the computer (it stopped sending on, and what it had sent was proved to have arrived). Its row goes, so a hand back
- * does not wait for its lease. Only the bot server calls this, after it has proved that; anything else leaves the lease to run out.
+ * A named socket says its person's input can no longer reach the computer (it stopped sending on, and what it had sent was proved to have arrived at the machine's web
+ * server). Its lease is cut short to `settleMs` from now (never lengthened), so a hand back does not wait the whole lease but still leaves a moment for the last hop to the
+ * screen program. Only the bot server calls this, after it has proved that; anything else leaves the lease to run out. Scoped to the epoch the ticket was made for.
  */
-export async function closeInputSocket(botId: string, socketId: string): Promise<boolean> {
-  const { count } = await prisma.brickInputSocket.deleteMany({ where: { id: socketId, botId } });
+export async function closeInputSocket(botId: string, socketId: string, epoch: number): Promise<boolean> {
+  const count = await prisma.$executeRaw(Prisma.sql`
+    UPDATE "brick_input_sockets" SET "until" = LEAST("until", ${new Date(Date.now() + CONTROL_TIMING.settleMs)})
+    WHERE "id" = ${socketId} AND "bot_id" = ${botId} AND "epoch" = ${epoch}`);
   return count === 1;
 }
 
@@ -201,7 +206,7 @@ export async function drainHumanInput(botId: string): Promise<void> {
     const until = await inputGrantedUntilMs(botId);
     const left = until + 25 - Date.now();
     if (until === 0 || left <= 0) {
-      await prisma.brickInputSocket.deleteMany({ where: { botId, until: { lt: new Date(Date.now() - 60_000) } } }).catch(() => undefined);
+      await prisma.brickInputSocket.deleteMany({ where: { until: { lt: new Date(Date.now() - 60_000) } } }).catch(() => undefined);
       return;
     }
     await sleep(Math.min(left, CONTROL_TIMING.drainPollMs));

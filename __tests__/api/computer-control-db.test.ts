@@ -631,6 +631,8 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       Object.assign(CONTROL_TIMING, { inputLeaseMs: LEASE, openLeaseMs: LEASE });
     });
     const sockets = (botId: string) => prisma.brickInputSocket.count({ where: { botId } });
+    /** The sockets whose grant is still running (a released one is cut to a short settle, and lapses a moment later) */
+    const running_ = (botId: string) => prisma.brickInputSocket.count({ where: { botId, until: { gt: new Date() } } });
     async function takenOver(name = 'sara') {
       const { sara, jobId } = await running(name);
       await takeOver(sara.brickId, sara.id, NOW);
@@ -653,11 +655,14 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       expect((await settled(back, 300)).done).toBe(false);
       expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', control: 'person' });
       // The gateway proved nothing of what was typed is on its way, and says so
+      const releasedAt = Date.now();
       expect(await releaseScreen(ticket, 'sock-a-0')).toEqual({ ok: true });
       expect(await back).toMatchObject({ ok: true, job: { status: 'running', control: 'brick' } });
+      // Not at the same moment as the release: a settle is left for the last hop to the screen program
+      expect(Date.now() - releasedAt).toBeGreaterThanOrEqual(CONTROL_TIMING.settleMs - 30);
       expect(Date.now() - startedAt).toBeLessThan(LEASE - 500);
       expect((await readControl(sara.brickId))?.state).toBe('agent');
-      expect(await sockets(sara.brickId)).toBe(0);
+      expect(await running_(sara.brickId)).toBe(0);
     });
 
     it('a socket that never says it is closed (the bot server died) is waited out to the end of its lease, as before', async () => {
@@ -707,7 +712,7 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       expect(await back).toMatchObject({ ok: true });
       // After it all, the released socket stays released
       expect(await checkScreen(ticket, NOW, 'sock-f-0')).toEqual({ ok: false, reason: 'not_taken_over' });
-      expect(await sockets(sara.brickId)).toBe(0);
+      expect(await running_(sara.brickId)).toBe(0);
     });
 
     it('a grant racing the hand back is either refused, or waited for: Brick is never admitted while a socket that was granted has not said it is closed or run out', async () => {
