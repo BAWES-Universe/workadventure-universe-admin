@@ -724,6 +724,18 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       }
     }, 60_000);
 
+    it('the same socket name on two Bricks is two sockets: both are granted, and releasing one leaves the other', async () => {
+      const mine = await takenOver('twin-a');
+      const other = await takenOver('twin-b');
+      expect(await openScreen(mine.ticket, NOW, 'same-0')).toMatchObject({ ok: true });
+      expect(await openScreen(other.ticket, NOW, 'same-0')).toMatchObject({ ok: true });
+      expect(await sockets(mine.sara.brickId)).toBe(1);
+      expect(await sockets(other.sara.brickId)).toBe(1);
+      expect(await releaseScreen(mine.ticket, 'same-0')).toEqual({ ok: true });
+      expect(await prisma.brickInputSocket.findUniqueOrThrow({ where: { botId_id: { botId: mine.sara.brickId, id: 'same-0' } } })).toMatchObject({ closedAt: expect.any(Date) });
+      expect(await prisma.brickInputSocket.findUniqueOrThrow({ where: { botId_id: { botId: other.sara.brickId, id: 'same-0' } } })).toMatchObject({ closedAt: null });
+    });
+
     it('a late check from a socket that already said it is closed does not bring its lease back', async () => {
       const { sara, ticket } = await takenOver();
       expect(await openScreen(ticket, NOW, 'late-0')).toMatchObject({ ok: true });
