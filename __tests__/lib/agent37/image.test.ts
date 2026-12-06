@@ -48,6 +48,14 @@ describe('what is in the image', () => {
     for (const name of DATA_FILES) expect(DOCKERFILE).toMatch(new RegExp(`COPY ${name.replace('.', '\\.')} /`));
   });
 
+  it('starts the screen program with -threads (a new viewer is answered at once, not after about 2.3 seconds), and the image’s own fence knows both ways it can be running', () => {
+    const files = imageFiles();
+    expect(files.find((entry) => entry.name === 'universe-up')?.text).toContain('x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -nopw -quiet -threads');
+    const fence = files.find((entry) => entry.name === 'universe-fence')?.text ?? '';
+    expect(fence).toContain('X11VNC_ARGS_THREADS = X11VNC_ARGS + ["-threads"]');
+    expect(fence).toContain('args[1:] in (X11VNC_ARGS, X11VNC_ARGS_THREADS)');
+  });
+
   it('holds no key and no address of ours: the computer’s only credential is the job’s own, written when it runs', () => {
     for (const file of imageFiles()) expect(file.text).not.toMatch(/sk-[A-Za-z0-9]{10,}|Bearer [A-Za-z0-9_-]{20,}|AGENT37_API_KEY/);
   });

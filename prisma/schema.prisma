@@ -3598,6 +3598,23 @@ model BrickComputer {
   @@map("brick_computers")
 }
 
+// One open screen socket that is allowed to send the person's input to a Brick's computer (lib/computer-control.ts). The bot server names each socket and asks for its
+// lease again every second or so; a hand back waits until every socket here has been told no, has said it is closed (and proved nothing is left on its way to the
+// computer), or has run out of time. A socket the bot server never closes (it died) simply runs out: the wait is then as long as it always was.
+model BrickInputSocket {
+  id        String   @db.VarChar(64)
+  botId     String   @map("bot_id")
+  epoch     Int
+  until     DateTime
+  // Set when the socket said it is closed: a closed socket is never granted again (its lease is only the short settle)
+  closedAt  DateTime? @map("closed_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // A name is only unique within its Brick: two Bricks may send the same one and neither can touch the other's row
+  @@id([botId, id])
+  @@map("brick_input_sockets")
+}
+
 // One versioned, encrypted copy of a Brick computer's home folder, made when the computer is packed away into cold storage. The newest two that were
 // restored on a clean computer and checked ("verified") are kept; everything else is cleaned up on a schedule. The object holds the folder's
 // tar.gz (encrypted, lib/agent37/saved-copies.ts); the manifest says what is in it and where it came from.

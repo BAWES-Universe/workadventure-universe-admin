@@ -22,7 +22,7 @@ import { isFenceCheckCommand, isFenceCommand } from '@/lib/computer-fence-script
 const isPlainFence = (command: string) => isFenceCommand(command) && !isFenceCheckCommand(command);
 import { fenceMachine, finishJob, giveComputer, handBack, recoverControl, requestHandover, startJob, sweepComputers, takeOver, planEffect, fillInDetails } from '@/lib/computer';
 import { authorizeHumanInput, beginTransition, CONTROL_TIMING, finishTransition, readControl, releaseIfUnheld } from '@/lib/computer-control';
-import { checkScreen, openScreen, screenTicket } from '@/lib/computer-screen';
+import { checkScreen, openScreen, releaseScreen, screenTicket, switchScreen } from '@/lib/computer-screen';
 import { mintJobToken, verifyJobToken } from '@/lib/computer-token';
 import { prepareJob, startTurn } from '@/lib/computer-broker';
 
@@ -49,6 +49,7 @@ const setUp = () =>
 
 const wipe = async () => {
   await prisma.computerJob.deleteMany({ where: { personId: { in: people } } });
+  await prisma.brickInputSocket.deleteMany({});
   await prisma.meterEvent.deleteMany({});
   await prisma.meterReservation.deleteMany({});
   await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'bot-limits'] } } });
@@ -576,32 +577,27 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       expect((await readControl(sara.brickId))?.humanInputUntil?.getTime()).toBeGreaterThan(long.getTime());
     });
 
-    it('a grant recorded between the release reading control and writing it is still waited out', async () => {
-      const { sara, jobId } = await running();
-      await takeOver(sara.brickId, sara.id, NOW);
-      const epoch = (await readControl(sara.brickId))?.epoch as number;
-      await authorizeHumanInput(sara.brickId, epoch, 300);
-      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
-      // Just before the release writes, a screen check records a much longer grant
-      const real = prisma.brickComputer.updateMany.bind(prisma.brickComputer);
-      let first = true;
-      const spy = jest.spyOn(prisma.brickComputer, 'updateMany').mockImplementation(((...args: Parameters<typeof real>) => {
-        if (first) {
-          first = false;
-          return authorizeHumanInput(sara.brickId, epoch, 60_000).then(() => real(...args));
+    it('a grant (named or not) that races the release is either refused, or covered by the return lease: Brick is never admitted while a granted socket can still be used', async () => {
+      for (let round = 0; round < 8; round++) {
+        const named = round % 2 === 0;
+        const { sara, jobId } = await running(`rel${round}`);
+        await takeOver(sara.brickId, sara.id, NOW);
+        const epoch = (await readControl(sara.brickId))?.epoch as number;
+        await authorizeHumanInput(sara.brickId, epoch, 300);
+        await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+        // A much longer grant lands at the very moment the release reads and moves control
+        const [granted] = await Promise.all([authorizeHumanInput(sara.brickId, epoch, 60_000, named ? `rel-${round}` : undefined), releaseIfUnheld(sara.brickId)]);
+        const after = await readControl(sara.brickId);
+        if (granted) {
+          // Whichever came first, the longer grant was seen: the hand back's lease runs to the end of it, and Brick is not admitted
+          expect(after?.state).toBe('returning');
+          expect(after?.leaseUntil?.getTime()).toBeGreaterThan(Date.now() + 50_000);
+        } else {
+          // Refused: the grant came after the state moved, and nothing is waited for beyond the short lease
+          expect(['returning', 'agent']).toContain(after?.state);
         }
-        return real(...args);
-      }) as unknown as typeof prisma.brickComputer.updateMany);
-      try {
-        await releaseIfUnheld(sara.brickId);
-      } finally {
-        spy.mockRestore();
       }
-      const after = await readControl(sara.brickId);
-      // Brick is not admitted while the longer grant can still be used: the hand back's lease runs to the end of it
-      expect(after?.state).toBe('returning');
-      expect(after?.leaseUntil?.getTime()).toBeGreaterThan(Date.now() + 50_000);
-    });
+    }, 60_000);
   });
 
   describe('ending a job that the person holds', () => {
@@ -621,6 +617,208 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       await sweepComputers(new Date(NOW.getTime() + 60_000));
       expect((await readControl(sara.brickId))?.state).toBe('agent');
       expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: early.ok ? early.job.id : '' } })).toMatchObject({ status: 'running' });
+    });
+  });
+
+  describe('named input sockets: a hand back stops waiting for a socket that says it is closed', () => {
+    const LEASE = 2500;
+    beforeEach(() => {
+      Object.assign(CONTROL_TIMING, { inputLeaseMs: LEASE, openLeaseMs: LEASE });
+    });
+    const sockets = (botId: string) => prisma.brickInputSocket.count({ where: { botId } });
+    /** The sockets whose grant is still running (a released one is cut to a short settle, and lapses a moment later) */
+    const running_ = (botId: string) => prisma.brickInputSocket.count({ where: { botId, until: { gt: new Date() } } });
+    async function takenOver(name = 'sara') {
+      const { sara, jobId } = await running(name);
+      await takeOver(sara.brickId, sara.id, NOW);
+      const ticket = await screenTicket(sara.brickId, sara.id, 'input', NOW);
+      if (!ticket.ok) throw new Error('no ticket');
+      return { sara, jobId, ticket: ticket.ticket };
+    }
+
+    it('Brick resumes as soon as the socket is released, not when its lease runs out, and not one moment before it is released', async () => {
+      const { sara, jobId, ticket } = await takenOver();
+      expect(await openScreen(ticket, NOW, 'sock-a-0')).toMatchObject({ ok: true, mode: 'input' });
+      expect(await checkScreen(ticket, NOW, 'sock-a-0')).toEqual({ ok: true, mode: 'input' });
+      expect(await sockets(sara.brickId)).toBe(1);
+      const startedAt = Date.now();
+      const back = handBack(sara.brickId, sara.id);
+      await until(async () => (await readControl(sara.brickId))?.state === 'returning');
+      // The gateway is told no at once, and Brick is not admitted while the socket has not said it is closed
+      expect(await checkScreen(ticket, NOW, 'sock-a-0')).toEqual({ ok: false, reason: 'not_taken_over' });
+      expect(await mintJobToken(jobId, 'model', NOW)).toEqual({ ok: false, reason: 'not_running' });
+      expect((await settled(back, 300)).done).toBe(false);
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', control: 'person' });
+      // The gateway proved nothing of what was typed is on its way, and says so
+      const releasedAt = Date.now();
+      expect(await releaseScreen(ticket, 'sock-a-0')).toEqual({ ok: true });
+      expect(await back).toMatchObject({ ok: true, job: { status: 'running', control: 'brick' } });
+      // Not at the same moment as the release: a settle is left for the last hop to the screen program
+      expect(Date.now() - releasedAt).toBeGreaterThanOrEqual(CONTROL_TIMING.settleMs - 30);
+      expect(Date.now() - startedAt).toBeLessThan(LEASE - 500);
+      expect((await readControl(sara.brickId))?.state).toBe('agent');
+      expect(await running_(sara.brickId)).toBe(0);
+    });
+
+    it('a socket that never says it is closed (the bot server died) is waited out to the end of its lease, as before', async () => {
+      const { sara, ticket } = await takenOver();
+      await openScreen(ticket, NOW, 'sock-b-0');
+      const startedAt = Date.now();
+      expect(await handBack(sara.brickId, sara.id)).toMatchObject({ ok: true, job: { control: 'brick' } });
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(LEASE - 80);
+    });
+
+    it('with two sockets it waits for both: one released is not enough', async () => {
+      const { sara, ticket } = await takenOver();
+      await openScreen(ticket, NOW, 'sock-c-0');
+      await openScreen(ticket, NOW, 'sock-d-0');
+      const startedAt = Date.now();
+      const back = handBack(sara.brickId, sara.id);
+      await until(async () => (await readControl(sara.brickId))?.state === 'returning');
+      await releaseScreen(ticket, 'sock-c-0');
+      expect((await settled(back, 400)).done).toBe(false);
+      await releaseScreen(ticket, 'sock-d-0');
+      expect(await back).toMatchObject({ ok: true });
+      expect(Date.now() - startedAt).toBeLessThan(LEASE - 500);
+    });
+
+    it('an older bot server that names no socket is still waited out to its lease, and a named one releasing does not end that wait', async () => {
+      const { sara, ticket } = await takenOver();
+      await openScreen(ticket, NOW);
+      await openScreen(ticket, NOW, 'sock-e-0');
+      const startedAt = Date.now();
+      const back = handBack(sara.brickId, sara.id);
+      await until(async () => (await readControl(sara.brickId))?.state === 'returning');
+      await releaseScreen(ticket, 'sock-e-0');
+      expect(await back).toMatchObject({ ok: true });
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(LEASE - 80);
+    });
+
+    it('nothing is granted once the hand back has begun, whatever the name: a late check cannot bring a released socket back', async () => {
+      const { sara, ticket } = await takenOver();
+      await openScreen(ticket, NOW, 'sock-f-0');
+      const back = handBack(sara.brickId, sara.id);
+      await until(async () => (await readControl(sara.brickId))?.state === 'returning');
+      expect(await checkScreen(ticket, NOW, 'sock-f-0')).toEqual({ ok: false, reason: 'not_taken_over' });
+      expect(await checkScreen(ticket, NOW, 'sock-new-0')).toEqual({ ok: false, reason: 'not_taken_over' });
+      expect(await openScreen(ticket, NOW, 'sock-new-1')).toEqual({ ok: false, reason: 'not_taken_over' });
+      expect(await prisma.brickInputSocket.count({ where: { botId: sara.brickId, id: { in: ['sock-new-0', 'sock-new-1'] } } })).toBe(0);
+      await releaseScreen(ticket, 'sock-f-0');
+      expect(await back).toMatchObject({ ok: true });
+      // After it all, the released socket stays released
+      expect(await checkScreen(ticket, NOW, 'sock-f-0')).toEqual({ ok: false, reason: 'not_taken_over' });
+      expect(await running_(sara.brickId)).toBe(0);
+    });
+
+    it('a grant racing the hand back is either refused, or waited for: Brick is never admitted while a socket that was granted has not said it is closed or run out', async () => {
+      for (let round = 0; round < 6; round++) {
+        const { sara, ticket } = await takenOver(`racer${round}`);
+        const begun = Date.now();
+        const [granted, back] = await Promise.all([
+          openScreen(ticket, NOW, `race-${round}`).then((answer) => answer.ok),
+          handBack(sara.brickId, sara.id).then((answer) => ({ answer, at: Date.now() })),
+        ]);
+        expect(back.answer.ok).toBe(true);
+        // A yes that was given is one the hand back waited for: it did not return before the lease, because nobody released the socket
+        if (granted) expect(back.at - begun).toBeGreaterThanOrEqual(LEASE - 80);
+      }
+    }, 60_000);
+
+    it('the same socket name on two Bricks is two sockets: both are granted, and releasing one leaves the other', async () => {
+      const mine = await takenOver('twin-a');
+      const other = await takenOver('twin-b');
+      expect(await openScreen(mine.ticket, NOW, 'same-0')).toMatchObject({ ok: true });
+      expect(await openScreen(other.ticket, NOW, 'same-0')).toMatchObject({ ok: true });
+      expect(await sockets(mine.sara.brickId)).toBe(1);
+      expect(await sockets(other.sara.brickId)).toBe(1);
+      expect(await releaseScreen(mine.ticket, 'same-0')).toEqual({ ok: true });
+      expect(await prisma.brickInputSocket.findUniqueOrThrow({ where: { botId_id: { botId: mine.sara.brickId, id: 'same-0' } } })).toMatchObject({ closedAt: expect.any(Date) });
+      expect(await prisma.brickInputSocket.findUniqueOrThrow({ where: { botId_id: { botId: other.sara.brickId, id: 'same-0' } } })).toMatchObject({ closedAt: null });
+    });
+
+    it('a late check from a socket that already said it is closed does not bring its lease back', async () => {
+      const { sara, ticket } = await takenOver();
+      expect(await openScreen(ticket, NOW, 'late-0')).toMatchObject({ ok: true });
+      expect(await releaseScreen(ticket, 'late-0')).toEqual({ ok: true });
+      // A check that was already on its way arrives after the release: it is told no, and the short settle stays as it was
+      expect((await checkScreen(ticket, NOW, 'late-0')).ok).toBe(false);
+      expect((await openScreen(ticket, NOW, 'late-0')).ok).toBe(false);
+      const row = await prisma.brickInputSocket.findUniqueOrThrow({ where: { botId_id: { botId: sara.brickId, id: 'late-0' } } });
+      expect(row.until.getTime()).toBeLessThan(Date.now() + CONTROL_TIMING.settleMs + 200);
+      expect(row.closedAt).not.toBeNull();
+    });
+
+    it('releasing is the owner’s own socket only: a ticket of another Brick, or a ticket that is not for input, ends nothing', async () => {
+      const mine = await takenOver('mine');
+      const other = await takenOver('other');
+      await openScreen(mine.ticket, NOW, 'sock-g-0');
+      expect(await releaseScreen(other.ticket, 'sock-g-0')).toEqual({ ok: true });
+      expect(await sockets(mine.sara.brickId)).toBe(1);
+      const watch = await screenTicket(mine.sara.brickId, mine.sara.id, 'watch', NOW);
+      expect(await releaseScreen(watch.ok ? watch.ticket : '', 'sock-g-0')).toEqual({ ok: false });
+      expect(await releaseScreen('garbage', 'sock-g-0')).toEqual({ ok: false });
+      expect(await releaseScreen(mine.ticket, '')).toEqual({ ok: false });
+      expect(await sockets(mine.sara.brickId)).toBe(1);
+    });
+
+    it('a watch socket takes the keyboard on the same screen: the input ticket is looked at as for an open, and must be for the same Brick and person', async () => {
+      const { sara, ticket } = await takenOver();
+      const watch = await screenTicket(sara.brickId, sara.id, 'watch', NOW);
+      if (!watch.ok) throw new Error('no watch ticket');
+      const strangerWatch = await (async () => {
+        const other = await running('stranger');
+        const t = await screenTicket(other.sara.brickId, other.sara.id, 'watch', NOW);
+        return t.ok ? t.ticket : '';
+      })();
+      expect(await switchScreen(ticket, strangerWatch, 'sw-0', NOW)).toEqual({ ok: false, reason: 'invalid' });
+      expect(await switchScreen(watch.ticket, watch.ticket, 'sw-0', NOW)).toEqual({ ok: false, reason: 'invalid' });
+      expect(await switchScreen(ticket, ticket, 'sw-0', NOW)).toEqual({ ok: false, reason: 'invalid' });
+      expect(await switchScreen(ticket, watch.ticket, '', NOW)).toEqual({ ok: false, reason: 'invalid' });
+      expect(await switchScreen(ticket, watch.ticket, 'x'.repeat(65), NOW)).toEqual({ ok: false, reason: 'invalid' });
+      expect(await switchScreen(ticket, watch.ticket, 'sw-0', new Date(NOW.getTime() + 120_000))).toEqual({ ok: false, reason: 'expired' });
+      expect(await sockets(sara.brickId)).toBe(0);
+      expect(await switchScreen(ticket, watch.ticket, 'sw-0', NOW)).toMatchObject({ ok: true, mode: 'input' });
+      expect(await sockets(sara.brickId)).toBe(1);
+      // Its checks go on under the input ticket and the same name, and its release ends the hand back's wait
+      expect(await checkScreen(ticket, NOW, 'sw-0')).toEqual({ ok: true, mode: 'input' });
+      const startedAt = Date.now();
+      const back = handBack(sara.brickId, sara.id);
+      await until(async () => (await readControl(sara.brickId))?.state === 'returning');
+      expect(await switchScreen(ticket, watch.ticket, 'sw-1', NOW)).toEqual({ ok: false, reason: 'not_taken_over' });
+      await releaseScreen(ticket, 'sw-0');
+      expect(await back).toMatchObject({ ok: true });
+      expect(Date.now() - startedAt).toBeLessThan(LEASE - 500);
+      // The watch ticket still watches
+      expect(await checkScreen(watch.ticket, NOW)).toEqual({ ok: true, mode: 'watch' });
+    });
+
+    it('a take over that begins again after a hand back is not held up by a socket of the one before that was released', async () => {
+      const { sara, ticket } = await takenOver();
+      await openScreen(ticket, NOW, 'again-0');
+      const back = handBack(sara.brickId, sara.id);
+      await until(async () => (await readControl(sara.brickId))?.state === 'returning');
+      await releaseScreen(ticket, 'again-0');
+      await back;
+      expect(await takeOver(sara.brickId, sara.id, NOW)).toMatchObject({ ok: true, job: { control: 'person' } });
+      const next = await screenTicket(sara.brickId, sara.id, 'input', NOW);
+      if (!next.ok) throw new Error('no ticket');
+      expect(await openScreen(next.ticket, NOW, 'again-1')).toMatchObject({ ok: true });
+      // The old ticket and the old name are dead
+      expect(await openScreen(ticket, NOW, 'again-0')).toEqual({ ok: false, reason: 'not_taken_over' });
+    });
+
+    it('a name left over from an older take over (never released) is taken again by the next one, and a release with the older ticket does not touch it', async () => {
+      const { sara, ticket } = await takenOver();
+      await openScreen(ticket, NOW, 'left-0');
+      await handBack(sara.brickId, sara.id);
+      expect(await takeOver(sara.brickId, sara.id, NOW)).toMatchObject({ ok: true });
+      const next = await screenTicket(sara.brickId, sara.id, 'input', NOW);
+      if (!next.ok) throw new Error('no ticket');
+      expect(await openScreen(next.ticket, NOW, 'left-0')).toMatchObject({ ok: true });
+      // The old ticket's release is of the old take over: the new one's grant stays
+      await releaseScreen(ticket, 'left-0');
+      const row = await prisma.brickInputSocket.findUniqueOrThrow({ where: { botId_id: { botId: sara.brickId, id: 'left-0' } } });
+      expect(row.until.getTime()).toBeGreaterThan(Date.now() + 1000);
     });
   });
 

@@ -166,7 +166,9 @@ if [ ! -S /tmp/.X11-unix/X99 ]; then
   i=0
   while [ ! -S /tmp/.X11-unix/X99 ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
 fi
-run x11vnc x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -nopw -quiet
+# -threads: without it x11vnc waits about 2.3 seconds before it answers each NEW viewer (timed 6 Dec on a real computer: 2.3 s, and 0.1 s with it), and every
+# screen that opens pays that wait
+run x11vnc x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -nopw -quiet -threads
 run websockify websockify --web /usr/share/novnc 6901 127.0.0.1:5900
 # The browser always starts on Home: this runs again after every clean-up and every restart of the browser, so every job starts on it. A machine whose Home file is
 # missing still opens on a small page of ours (never a blank tab)
@@ -862,6 +864,8 @@ OPENBOX_RUNS = ("--startup", "--config-file", "--exec")
 INTERPRETERS = re.compile(r"^(python3(\.\d+)?|sh|dash|bash)$")
 OWN_SCRIPTS = {os.path.join(SCRIPTS_DIR, name) for name in ("universe-proxy", "universe-supervise", "universe-up", "universe-fence", "universe-visits")}
 X11VNC_ARGS = ["-display", ":99", "-rfbport", "5900", "-localhost", "-forever", "-shared", "-nopw", "-quiet"]
+# The same with -threads (how universe-up starts it now, so a new viewer is answered at once). A screen program started before that, without it, is still ours
+X11VNC_ARGS_THREADS = X11VNC_ARGS + ["-threads"]
 WEBSOCKIFY_ARGS = ["--web", "/usr/share/novnc", "6901", "127.0.0.1:5900"]
 CHROMIUM_FLAGS = ["--user-data-dir=" + PROFILE, "--remote-debugging-port=9222", "--remote-debugging-address=127.0.0.1"]
 # The agent's gateway answers on these ports; whoever listens there stays, and so does everything above it
@@ -935,7 +939,7 @@ def desktop_part(pid):
     if name == "openbox":
         return not any(part.split("=")[0] in OPENBOX_RUNS for part in args[1:])
     if name == "x11vnc":
-        return args[1:] == X11VNC_ARGS
+        return args[1:] in (X11VNC_ARGS, X11VNC_ARGS_THREADS)
     if name in ("chromium", "chrome"):
         # The browser the supervisor starts: on its own profile and its own debugging address. Its helper processes are kept as its children.
         return all(flag in args for flag in CHROMIUM_FLAGS)

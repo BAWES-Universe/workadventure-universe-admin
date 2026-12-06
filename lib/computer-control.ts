@@ -41,6 +41,10 @@ export const CONTROL_TIMING = {
   inputLeaseMs: 8_000,
   /** The same, for a socket that has just been opened and not yet asked: the gateway has this long to connect and ask. */
   openLeaseMs: 10_000,
+  /** How often a hand back that is waiting for the person's input to end looks again (a socket that says it is closed ends the wait at once; a lease that runs out ends it on its own). */
+  drainPollMs: 60,
+  /** After a socket says it is closed, the hand back still waits this long: the proof is that what it sent reached the machine's web server, and this covers the last hop to the screen program */
+  settleMs: 150,
 };
 
 export interface Control {
@@ -135,17 +139,57 @@ export async function waitForTransition(botId: string, waitingOn: Transition, de
 
 /**
  * Authorizes the person's input for this epoch AND records how long it is good for, in one write. Either the computer is `human_ready`
- * under this epoch (the person has it, and a hand back that comes next will wait out the lease), or it is not and the answer is no.
+ * under this epoch (the person has it, and a hand back that comes next will wait for it), or it is not and the answer is no.
  * There is no moment where input is allowed but the hand back cannot see it.
+ *
+ * A socket the bot server named (`socketId`) is kept as its own row, which that socket can later end by saying it is closed (`closeInputSocket`);
+ * the hand back then does not wait for its lease. A grant with no name (an older bot server) is the one shared lease on the computer, waited out as it always was.
  */
-export async function authorizeHumanInput(botId: string, epoch: number, leaseMs: number): Promise<boolean> {
+export async function authorizeHumanInput(botId: string, epoch: number, leaseMs: number, socketId?: string): Promise<boolean> {
+  const until = new Date(Date.now() + leaseMs);
+  if (socketId) {
+    // The state is read WITH a lock (FOR SHARE) in the same statement that writes the row: a take over that is ending needs the same row to change its state, so it
+    // waits for this write and its hand back then sees the socket, or it came first and this finds the state already changed and writes nothing
+    const count = await prisma.$executeRaw(Prisma.sql`
+      INSERT INTO "brick_input_sockets" ("id", "bot_id", "epoch", "until")
+      SELECT ${socketId}, c."bot_id", c."control_epoch", ${until}
+      FROM "brick_computers" c
+      WHERE c."bot_id" = ${botId} AND c."control_state" = 'human_ready' AND c."control_epoch" = ${epoch}
+      FOR SHARE OF c
+      ON CONFLICT ("bot_id", "id") DO UPDATE SET
+        "epoch" = EXCLUDED."epoch",
+        "until" = CASE WHEN "brick_input_sockets"."epoch" = EXCLUDED."epoch" THEN GREATEST("brick_input_sockets"."until", EXCLUDED."until") ELSE EXCLUDED."until" END,
+        "closed_at" = CASE WHEN "brick_input_sockets"."epoch" = EXCLUDED."epoch" THEN "brick_input_sockets"."closed_at" ELSE NULL END
+      WHERE "brick_input_sockets"."epoch" < EXCLUDED."epoch" OR ("brick_input_sockets"."epoch" = EXCLUDED."epoch" AND "brick_input_sockets"."closed_at" IS NULL)`);
+    return count === 1;
+  }
   // The later of what was already granted and this one, in the same write: a shorter check that comes just after a longer grant (a socket just
   // opened, then another one asking) never takes the grant back, so a hand back always waits for the longest one given
-  const until = new Date(Date.now() + leaseMs);
   const count = await prisma.$executeRaw(Prisma.sql`
     UPDATE "brick_computers" SET "human_input_until" = GREATEST(COALESCE("human_input_until", ${until}), ${until})
     WHERE "bot_id" = ${botId} AND "control_state" = 'human_ready' AND "control_epoch" = ${epoch}`);
   return count === 1;
+}
+
+/**
+ * A named socket says its person's input can no longer reach the computer (it stopped sending on, and what it had sent was proved to have arrived at the machine's web
+ * server). Its lease is cut short to `settleMs` from now (never lengthened), so a hand back does not wait the whole lease but still leaves a moment for the last hop to the
+ * screen program. Only the bot server calls this, after it has proved that; anything else leaves the lease to run out. Scoped to the epoch the ticket was made for.
+ */
+export async function closeInputSocket(botId: string, socketId: string, epoch: number): Promise<boolean> {
+  const count = await prisma.$executeRaw(Prisma.sql`
+    UPDATE "brick_input_sockets" SET "until" = LEAST("until", ${new Date(Date.now() + CONTROL_TIMING.settleMs)}), "closed_at" = COALESCE("closed_at", NOW())
+    WHERE "id" = ${socketId} AND "bot_id" = ${botId} AND "epoch" = ${epoch}`);
+  return count === 1;
+}
+
+/** When the person's input, as far as it was granted, is over: the later of the shared lease and every named socket's. 0 when nothing was granted. */
+async function inputGrantedUntilMs(botId: string, db: Pick<Prisma.TransactionClient, 'brickComputer' | 'brickInputSocket'> = prisma): Promise<number> {
+  const [row, sockets] = await Promise.all([
+    db.brickComputer.findUnique({ where: { botId }, select: { humanInputUntil: true } }),
+    db.brickInputSocket.aggregate({ where: { botId }, _max: { until: true } }),
+  ]);
+  return Math.max(row?.humanInputUntil?.getTime() ?? 0, sockets._max.until?.getTime() ?? 0);
 }
 
 /** Whether the person's input is authorized now (reads only; a ticket is only worth asking for if this holds). */
@@ -155,14 +199,21 @@ export async function humanInputAllowed(botId: string, epoch: number): Promise<b
 }
 
 /**
- * After a hand back has ended the person's authorization, waits out what was already granted: the gateway asks every few seconds and is told
- * no, or the lease lapses. Only then may Brick resume. Nothing can extend the lease any more (it is only extended while `human_ready`).
+ * After a hand back has ended the person's authorization, waits out what was already granted: every socket that was authorized has said it is closed
+ * (and proved nothing of what it sent is still on its way), or been told no, or its lease has lapsed. Only then may Brick resume. Nothing can extend
+ * the grants any more (they are only given while `human_ready`).
  */
 export async function drainHumanInput(botId: string): Promise<void> {
-  const control = await readControl(botId);
-  const until = control?.humanInputUntil?.getTime() ?? 0;
-  const left = until - Date.now();
-  if (left > 0) await sleep(left + 25);
+  for (;;) {
+    // Rows whose time is over are gone from the wait whether or not anyone closed them; a closed socket's row is deleted
+    const until = await inputGrantedUntilMs(botId);
+    const left = until + 25 - Date.now();
+    if (until === 0 || left <= 0) {
+      await prisma.brickInputSocket.deleteMany({ where: { until: { lt: new Date(Date.now() - 60_000) } } }).catch(() => undefined);
+      return;
+    }
+    await sleep(Math.min(left, CONTROL_TIMING.drainPollMs));
+  }
 }
 
 /** Whether the person has the computer for real: the fence was proved and nothing is changing hands. A computer with no row has nothing to fence. */
@@ -191,20 +242,25 @@ export async function releaseIfUnheld(botId: string): Promise<boolean> {
   if (!control) return true;
   if (control.state === 'agent') return true;
   if ((await prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } })) > 0) return false;
-  // The grant that was read is the one the lease is built on, and the write only holds if it is still the latest: an input check that recorded a
-  // newer grant between the read and the write makes the write miss, and the lease is built again from the newer grant
+  // The grants are read and the state moved under one lock on the computer's row: a grant (named or not) takes that row first, so it either committed before this read,
+  // and the lease below covers it, or it finds the state changed and writes nothing. Nothing can be granted once the state moved, so the lease built here is the last word
   for (let tries = 0; tries < 5 && control.state === 'human_ready'; tries++) {
-    const granted = control.humanInputUntil?.getTime() ?? 0;
-    const until = granted > Date.now() ? granted + 25 : Date.now();
-    // The epoch moves: an input ticket made for the person who was holding it is dead, and nothing can extend what was granted
-    const { count } = await prisma.brickComputer.updateMany({
-      where: { botId, controlState: 'human_ready', controlEpoch: control.epoch, humanInputUntil: control.humanInputUntil },
-      data: { controlState: 'returning', controlEpoch: control.epoch + 1, controlLeaseUntil: new Date(until) },
+    const epoch = control.epoch;
+    const moved = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw(Prisma.sql`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`);
+      const granted = await inputGrantedUntilMs(botId, tx);
+      const until = granted > Date.now() ? granted + 25 : Date.now();
+      // The epoch moves: an input ticket made for the person who was holding it is dead, and nothing can extend what was granted
+      const { count } = await tx.brickComputer.updateMany({
+        where: { botId, controlState: 'human_ready', controlEpoch: epoch },
+        data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: new Date(until) },
+      });
+      return count === 1;
     });
     const now = await readControl(botId);
     if (!now) return true;
     control = now;
-    if (count === 1) break;
+    if (moved) break;
   }
   // No jobs to hand back: only a hand back whose lease has run out (nobody is finishing it) is ended here
   if (control.state === 'returning' && leaseLapsed(control)) {
