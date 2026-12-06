@@ -7,6 +7,7 @@ import { endTaskCards } from '@/lib/bot-actions';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
+import { checkpointsOf, raisedSchema, recordSeen, recordTold, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
 import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, type Cadence } from '@/lib/brick-item-time';
@@ -827,6 +828,8 @@ export interface ClaimedRun {
   deliveredEventId: string | null;
   /** With `deliveredEventId`, when the bot server kept how the run was to be reported (outcome, result, progress, reached): report that, not a plain "said". */
   deliveredReport: DeliveredReport | null;
+  /** What this check already raised with its person and when it last looked completely (a reminder has none). See lib/brick-check-records.ts. */
+  checkpoint: Checkpoint | null;
 }
 
 const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } }>): ClaimedRun => {
@@ -854,6 +857,7 @@ const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { inclu
     marker: `brick-run:${run.id}`,
     deliveredEventId: run.deliveredEventId,
     deliveredReport: readDeliveredReport(run.deliveredReport),
+    checkpoint: null,
   };
 };
 const RUN_INCLUDE = { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } as const;
@@ -1198,6 +1202,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       console.error('[BrickItems] Could not hand a failure notice out again:', error instanceof Error ? error.message : 'unknown');
     }
   }
+  // A check is handed what it already raised (never a reminder: it says its fixed words)
+  const checks = out.filter((run) => run.kind !== 'reminder');
+  if (checks.length > 0) {
+    const points = await checkpointsOf(checks.map((run) => run.itemId));
+    for (const run of checks) run.checkpoint = points.get(run.itemId) ?? null;
+  }
   return { runs: out, held, failed };
 }
 
@@ -1217,6 +1227,12 @@ export const runReportSchema = z
     reached: z.boolean().optional(),
     /** A goal that is not sure it reached its outcome, or whose date has passed, needs to ask its person once: close it, keep going, or change it. */
     ask: z.enum(GOAL_ASKS).optional(),
+    /** Whether the run saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time. Left out, it counts as not complete. */
+    complete: z.boolean().optional(),
+    /** What the run's message carried, by the source's own ids (never a subject or words), so the next run leaves it out. */
+    raised: raisedSchema.optional(),
+    /** What the run saw and left out because it was already told: seen again now, so a thing still open stays on the list the next run is handed. */
+    held: raisedSchema.optional(),
   })
   .strict()
   .refine((report) => report.reached !== true || (typeof report.result === 'string' && report.result.trim() !== ''), { message: 'a goal that reached its outcome says so with the result', path: ['result'] })
@@ -1269,8 +1285,13 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
 
     await tx.brickItemRun.update({
       where: { id: runId },
-      data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now },
+      data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
     });
+    // What a finished run saw is kept for the next run of this check, even when the item changed since. What was TOLD was kept when the message was delivered
+    // (markDelivered); a finished run is not a sent message
+    if (report.state === 'done' && item.kind !== 'reminder' && ((report.raised?.length ?? 0) > 0 || (report.held?.length ?? 0) > 0)) {
+      await recordSeen(tx, { id: runId, itemId: item.id, ownerId: item.ownerId, botId: item.botId }, report.raised ?? [], report.held ?? [], now);
+    }
     // Whether the item is still what the run was claimed for
     const applied = item.revision === run.revision && (item.state === 'on' || (run.manual && manualMayRun(item)));
     const failuresInRow = report.state === 'failed' ? item.failuresInRow + 1 : 0;
@@ -1343,10 +1364,17 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
  * first one stands; the same id twice is fine; a different one is refused so a second send shows up instead of hiding.
  */
 export async function markDelivered(runId: string, eventId: string, now: Date = new Date(), report?: DeliveredReport): Promise<{ ok: true; eventId: string; first: boolean } | { ok: false; status: 404 | 409; error: string }> {
-  const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { id: true } });
+  const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { id: true, item: { select: { id: true, kind: true, ownerId: true, botId: true } } } });
   if (!run) return { ok: false, status: 404, error: 'Run not found' };
-  const { count } = await prisma.brickItemRun.updateMany({ where: { id: runId, deliveredEventId: null }, data: { deliveredEventId: eventId, deliveredAt: now, ...(report ? { deliveredReport: report } : {}) } });
-  if (count > 0) return { ok: true, eventId, first: true };
+  const first = await prisma.$transaction(async (tx) => {
+    const { count } = await tx.brickItemRun.updateMany({ where: { id: runId, deliveredEventId: null }, data: { deliveredEventId: eventId, deliveredAt: now, ...(report ? { deliveredReport: report } : {}) } });
+    // What the message carried is TOLD from this moment, whatever the run does next (a failure after the send does not un-tell it)
+    if (count > 0 && report?.raised && report.raised.length > 0 && run.item.kind !== 'reminder') {
+      await recordTold(tx, { id: runId, itemId: run.item.id, ownerId: run.item.ownerId, botId: run.item.botId }, report.raised, now);
+    }
+    return count > 0;
+  });
+  if (first) return { ok: true, eventId, first: true };
   const kept = await prisma.brickItemRun.findUniqueOrThrow({ where: { id: runId }, select: { deliveredEventId: true } });
   return kept.deliveredEventId === eventId ? { ok: true, eventId, first: false } : { ok: false, status: 409, error: 'This run already sent a message' };
 }
@@ -1400,6 +1428,8 @@ export const deliveredReportSchema = z
     result: line(1000),
     progress: z.object({ statusLine: line(300).nullish(), steps: stepsSchema.optional(), waitingFor: line(300).nullish() }).strict().optional(),
     reached: z.boolean().optional(),
+    /** What the delivered message carried, by the source's ids: these are the things the person was told. */
+    raised: raisedSchema.optional(),
   })
   .strict();
 export type DeliveredReport = z.infer<typeof deliveredReportSchema>;
