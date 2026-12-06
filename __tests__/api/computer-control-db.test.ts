@@ -577,32 +577,27 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       expect((await readControl(sara.brickId))?.humanInputUntil?.getTime()).toBeGreaterThan(long.getTime());
     });
 
-    it('a grant recorded between the release reading control and writing it is still waited out', async () => {
-      const { sara, jobId } = await running();
-      await takeOver(sara.brickId, sara.id, NOW);
-      const epoch = (await readControl(sara.brickId))?.epoch as number;
-      await authorizeHumanInput(sara.brickId, epoch, 300);
-      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
-      // Just before the release writes, a screen check records a much longer grant
-      const real = prisma.brickComputer.updateMany.bind(prisma.brickComputer);
-      let first = true;
-      const spy = jest.spyOn(prisma.brickComputer, 'updateMany').mockImplementation(((...args: Parameters<typeof real>) => {
-        if (first) {
-          first = false;
-          return authorizeHumanInput(sara.brickId, epoch, 60_000).then(() => real(...args));
+    it('a grant (named or not) that races the release is either refused, or covered by the return lease: Brick is never admitted while a granted socket can still be used', async () => {
+      for (let round = 0; round < 8; round++) {
+        const named = round % 2 === 0;
+        const { sara, jobId } = await running(`rel${round}`);
+        await takeOver(sara.brickId, sara.id, NOW);
+        const epoch = (await readControl(sara.brickId))?.epoch as number;
+        await authorizeHumanInput(sara.brickId, epoch, 300);
+        await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+        // A much longer grant lands at the very moment the release reads and moves control
+        const [granted] = await Promise.all([authorizeHumanInput(sara.brickId, epoch, 60_000, named ? `rel-${round}` : undefined), releaseIfUnheld(sara.brickId)]);
+        const after = await readControl(sara.brickId);
+        if (granted) {
+          // Whichever came first, the longer grant was seen: the hand back's lease runs to the end of it, and Brick is not admitted
+          expect(after?.state).toBe('returning');
+          expect(after?.leaseUntil?.getTime()).toBeGreaterThan(Date.now() + 50_000);
+        } else {
+          // Refused: the grant came after the state moved, and nothing is waited for beyond the short lease
+          expect(['returning', 'agent']).toContain(after?.state);
         }
-        return real(...args);
-      }) as unknown as typeof prisma.brickComputer.updateMany);
-      try {
-        await releaseIfUnheld(sara.brickId);
-      } finally {
-        spy.mockRestore();
       }
-      const after = await readControl(sara.brickId);
-      // Brick is not admitted while the longer grant can still be used: the hand back's lease runs to the end of it
-      expect(after?.state).toBe('returning');
-      expect(after?.leaseUntil?.getTime()).toBeGreaterThan(Date.now() + 50_000);
-    });
+    }, 60_000);
   });
 
   describe('ending a job that the person holds', () => {
@@ -798,7 +793,7 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       expect(await openScreen(next.ticket, NOW, 'left-0')).toMatchObject({ ok: true });
       // The old ticket's release is of the old take over: the new one's grant stays
       await releaseScreen(ticket, 'left-0');
-      const row = await prisma.brickInputSocket.findUniqueOrThrow({ where: { id: 'left-0' } });
+      const row = await prisma.brickInputSocket.findUniqueOrThrow({ where: { botId_id: { botId: sara.brickId, id: 'left-0' } } });
       expect(row.until.getTime()).toBeGreaterThan(Date.now() + 1000);
     });
   });

@@ -9,6 +9,7 @@
  *   - a program in Agent37's folder is the command runner only when its fingerprint is the runner's;
  *   - a browser the computer restarted counts once its parts are saved again, not before.
  */
+import { imageFiles } from '@/lib/agent37/image-files';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,13 +31,18 @@ const canRemount = (option: string) => canDo([], `mount -o remount,${option} /pr
 const canReusePids = canDo([], 'echo 40 > /proc/sys/kernel/ns_last_pid');
 
 /** The fence's own helper functions, up to the end of the one that tells the computer's own screen parts (they run nothing when read). */
-const helpers = (() => {
-  const from = MARK_SCRIPT.indexOf('def desktop_part');
-  const to = MARK_SCRIPT.indexOf('\n\n\ndef ', from);
-  return MARK_SCRIPT.slice(0, to > from ? to : undefined);
-})();
+const helpersOf = (script: string) => {
+  const from = script.indexOf('def desktop_part');
+  const to = script.indexOf('\n\n\ndef ', from);
+  return script.slice(0, to > from ? to : undefined);
+};
+// Orbit's own fence (the mark script) and the copy that lives in the computer's image: both must tell the screen program's two ways of running the same
+const imageFence = imageFiles().find((entry) => entry.name === 'universe-fence')?.text ?? '';
 
-describe('which screen program is the computer’s own', () => {
+describe.each([
+  ['the fence Orbit runs', helpersOf(MARK_SCRIPT)],
+  ['the fence in the computer’s image', helpersOf(imageFence)],
+])('which screen program is the computer’s own, %s', (_name, helpers) => {
   const asks = (program: string, args: string[]) => {
     const code = `${helpers}
 program = lambda pid: ${JSON.stringify(program)}

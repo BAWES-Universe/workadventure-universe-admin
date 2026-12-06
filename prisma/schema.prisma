@@ -3602,13 +3602,14 @@ model BrickComputer {
 // lease again every second or so; a hand back waits until every socket here has been told no, has said it is closed (and proved nothing is left on its way to the
 // computer), or has run out of time. A socket the bot server never closes (it died) simply runs out: the wait is then as long as it always was.
 model BrickInputSocket {
-  id        String   @id @db.VarChar(64)
+  id        String   @db.VarChar(64)
   botId     String   @map("bot_id")
   epoch     Int
   until     DateTime
   createdAt DateTime @default(now()) @map("created_at")
 
-  @@index([botId])
+  // A name is only unique within its Brick: two Bricks may send the same one and neither can touch the other's row
+  @@id([botId, id])
   @@map("brick_input_sockets")
 }
 

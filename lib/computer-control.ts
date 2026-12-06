@@ -156,10 +156,10 @@ export async function authorizeHumanInput(botId: string, epoch: number, leaseMs:
       FROM "brick_computers" c
       WHERE c."bot_id" = ${botId} AND c."control_state" = 'human_ready' AND c."control_epoch" = ${epoch}
       FOR SHARE OF c
-      ON CONFLICT ("id") DO UPDATE SET
+      ON CONFLICT ("bot_id", "id") DO UPDATE SET
         "epoch" = EXCLUDED."epoch",
         "until" = CASE WHEN "brick_input_sockets"."epoch" = EXCLUDED."epoch" THEN GREATEST("brick_input_sockets"."until", EXCLUDED."until") ELSE EXCLUDED."until" END
-      WHERE "brick_input_sockets"."bot_id" = EXCLUDED."bot_id" AND "brick_input_sockets"."epoch" <= EXCLUDED."epoch"`);
+      WHERE "brick_input_sockets"."epoch" <= EXCLUDED."epoch"`);
     return count === 1;
   }
   // The later of what was already granted and this one, in the same write: a shorter check that comes just after a longer grant (a socket just
@@ -183,10 +183,10 @@ export async function closeInputSocket(botId: string, socketId: string, epoch: n
 }
 
 /** When the person's input, as far as it was granted, is over: the later of the shared lease and every named socket's. 0 when nothing was granted. */
-async function inputGrantedUntilMs(botId: string): Promise<number> {
+async function inputGrantedUntilMs(botId: string, db: Pick<Prisma.TransactionClient, 'brickComputer' | 'brickInputSocket'> = prisma): Promise<number> {
   const [row, sockets] = await Promise.all([
-    prisma.brickComputer.findUnique({ where: { botId }, select: { humanInputUntil: true } }),
-    prisma.brickInputSocket.aggregate({ where: { botId }, _max: { until: true } }),
+    db.brickComputer.findUnique({ where: { botId }, select: { humanInputUntil: true } }),
+    db.brickInputSocket.aggregate({ where: { botId }, _max: { until: true } }),
   ]);
   return Math.max(row?.humanInputUntil?.getTime() ?? 0, sockets._max.until?.getTime() ?? 0);
 }
@@ -241,25 +241,25 @@ export async function releaseIfUnheld(botId: string): Promise<boolean> {
   if (!control) return true;
   if (control.state === 'agent') return true;
   if ((await prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } })) > 0) return false;
-  // The grant that was read is the one the lease is built on, and the write only holds if it is still the latest: an input check that recorded a
-  // newer grant between the read and the write makes the write miss, and the lease is built again from the newer grant
+  // The grants are read and the state moved under one lock on the computer's row: a grant (named or not) takes that row first, so it either committed before this read,
+  // and the lease below covers it, or it finds the state changed and writes nothing. Nothing can be granted once the state moved, so the lease built here is the last word
   for (let tries = 0; tries < 5 && control.state === 'human_ready'; tries++) {
-    const granted = await inputGrantedUntilMs(botId);
-    const until = granted > Date.now() ? granted + 25 : Date.now();
-    // The epoch moves: an input ticket made for the person who was holding it is dead, and nothing can extend what was granted
-    const { count } = await prisma.brickComputer.updateMany({
-      where: { botId, controlState: 'human_ready', controlEpoch: control.epoch, humanInputUntil: control.humanInputUntil },
-      data: { controlState: 'returning', controlEpoch: control.epoch + 1, controlLeaseUntil: new Date(until) },
+    const epoch = control.epoch;
+    const moved = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw(Prisma.sql`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`);
+      const granted = await inputGrantedUntilMs(botId, tx);
+      const until = granted > Date.now() ? granted + 25 : Date.now();
+      // The epoch moves: an input ticket made for the person who was holding it is dead, and nothing can extend what was granted
+      const { count } = await tx.brickComputer.updateMany({
+        where: { botId, controlState: 'human_ready', controlEpoch: epoch },
+        data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: new Date(until) },
+      });
+      return count === 1;
     });
-    if (count === 1) {
-      // A named socket's grant that landed between the read and the write is read again now: nothing can be granted once the state moved, so this is the last word
-      const latest = await inputGrantedUntilMs(botId);
-      if (latest + 25 > until) await prisma.brickComputer.updateMany({ where: { botId, controlState: 'returning', controlEpoch: control.epoch + 1 }, data: { controlLeaseUntil: new Date(latest + 25) } });
-    }
     const now = await readControl(botId);
     if (!now) return true;
     control = now;
-    if (count === 1) break;
+    if (moved) break;
   }
   // No jobs to hand back: only a hand back whose lease has run out (nobody is finishing it) is ended here
   if (control.state === 'returning' && leaseLapsed(control)) {

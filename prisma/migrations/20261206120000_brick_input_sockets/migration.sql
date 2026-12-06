@@ -7,7 +7,6 @@ CREATE TABLE "brick_input_sockets" (
     "until" TIMESTAMP(3) NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
-    CONSTRAINT "brick_input_sockets_pkey" PRIMARY KEY ("id")
+    CONSTRAINT "brick_input_sockets_pkey" PRIMARY KEY ("bot_id","id")
 );
 
-CREATE INDEX "brick_input_sockets_bot_id_idx" ON "brick_input_sockets"("bot_id");
