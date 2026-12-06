@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { NextRequest } from 'next/server';
 import { resolveRequestedScopes } from '@/lib/mcp/oauth-token';
 import { encryptApiKey } from '@/lib/encryption';
+import { ownOrigin } from '@/lib/origin-policy';
 import { getOAuthCallbackUrl, getOAuthCallbackBase, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
 
 /**
@@ -38,7 +39,8 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
 
   // Must always be absolute: it is stored in the state token and later passed to new URL() in the callback endpoint
   const { searchParams } = new URL(request.url);
-  const requestOrigin = new URL(request.url).origin;
+  // Orbit's public origin, not the internal address the server listens on (https://localhost:3333 in production)
+  const requestOrigin = ownOrigin(request);
   let redirectUrl = searchParams.get('redirectUrl');
   if (redirectUrl) {
     // Validate redirectUrl against allowed origins to prevent open redirect
