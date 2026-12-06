@@ -92,6 +92,18 @@ run('what a check has already raised, in a real database', () => {
     expect(rows.map((row) => [row.ref, row.toldAt !== null])).toEqual([['m-1', true], ['m-2', true], ['m-3', false]]);
   });
 
+  it('the delivery mark stands on its own, and what the message carried is kept again by the run report if it could not be kept when the message went out', async () => {
+    const yara = await person('yara');
+    const item = await inbox(yara);
+    const first = await next(item.id, at(HOUR + MIN));
+    expect(await markDelivered(first.runId, 'event-1', at(HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-9', state: 'failed' }]))).toMatchObject({ ok: true, first: true });
+    // Pretend keeping the records failed at the time
+    await prisma.brickCheckRecord.deleteMany({ where: { itemId: item.id } });
+    expect(await markDelivered(first.runId, 'event-1', at(HOUR + 2 * MIN))).toMatchObject({ ok: true, first: false });
+    await finishRun(first.runId, { attempt: first.attempt, state: 'failed', error: 'Mail did not answer' }, at(HOUR + 3 * MIN));
+    expect(await prisma.brickCheckRecord.findMany({ where: { itemId: item.id } })).toEqual([expect.objectContaining({ ref: 'm-9', toldState: 'failed', toldAt: at(HOUR + 2 * MIN) })]);
+  });
+
   it('a run is complete only when it saw everything, the check was unchanged, and its message (if any) went out; a later incomplete run keeps the earlier time', async () => {
     const lina = await person('lina');
     const item = await inbox(lina);

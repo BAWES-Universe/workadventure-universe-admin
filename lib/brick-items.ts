@@ -1287,6 +1287,11 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       where: { id: runId },
       data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
     });
+    // What the delivered message carried is told (kept again here if it could not be kept when the message went out; the same facts again change nothing)
+    const carried = run.deliveredEventId && run.deliveredAt ? readDeliveredReport(run.deliveredReport)?.raised : undefined;
+    if (carried && carried.length > 0 && item.kind !== 'reminder') {
+      await recordTold(tx, { id: runId, itemId: item.id, ownerId: item.ownerId, botId: item.botId }, carried, run.deliveredAt!);
+    }
     // What a finished run saw is kept for the next run of this check, even when the item changed since. What was TOLD was kept when the message was delivered
     // (markDelivered); a finished run is not a sent message
     if (report.state === 'done' && item.kind !== 'reminder' && ((report.raised?.length ?? 0) > 0 || (report.held?.length ?? 0) > 0)) {
@@ -1366,14 +1371,18 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
 export async function markDelivered(runId: string, eventId: string, now: Date = new Date(), report?: DeliveredReport): Promise<{ ok: true; eventId: string; first: boolean } | { ok: false; status: 404 | 409; error: string }> {
   const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { id: true, item: { select: { id: true, kind: true, ownerId: true, botId: true } } } });
   if (!run) return { ok: false, status: 404, error: 'Run not found' };
-  const first = await prisma.$transaction(async (tx) => {
-    const { count } = await tx.brickItemRun.updateMany({ where: { id: runId, deliveredEventId: null }, data: { deliveredEventId: eventId, deliveredAt: now, ...(report ? { deliveredReport: report } : {}) } });
-    // What the message carried is TOLD from this moment, whatever the run does next (a failure after the send does not un-tell it)
-    if (count > 0 && report?.raised && report.raised.length > 0 && run.item.kind !== 'reminder') {
-      await recordTold(tx, { id: runId, itemId: run.item.id, ownerId: run.item.ownerId, botId: run.item.botId }, report.raised, now);
+  // The delivery mark is what stops a message being sent twice: it is saved on its own, and nothing about the check's records can undo it
+  const { count } = await prisma.brickItemRun.updateMany({ where: { id: runId, deliveredEventId: null }, data: { deliveredEventId: eventId, deliveredAt: now, ...(report ? { deliveredReport: report } : {}) } });
+  const first = count > 0;
+  // What the message carried is TOLD from this moment, whatever the run does next (a failure after the send does not un-tell it). If this cannot be written now,
+  // the run's own report writes it again (finishRun), so a failure here is logged and never changes the answer
+  if (first && report?.raised && report.raised.length > 0 && run.item.kind !== 'reminder') {
+    try {
+      await prisma.$transaction((tx) => recordTold(tx, { id: runId, itemId: run.item.id, ownerId: run.item.ownerId, botId: run.item.botId }, report.raised!, now));
+    } catch (error) {
+      console.error('[BrickItems] Could not keep what a delivered message carried:', error instanceof Error ? error.message : 'unknown');
     }
-    return count > 0;
-  });
+  }
   if (first) return { ok: true, eventId, first: true };
   const kept = await prisma.brickItemRun.findUniqueOrThrow({ where: { id: runId }, select: { deliveredEventId: true } });
   return kept.deliveredEventId === eventId ? { ok: true, eventId, first: false } : { ok: false, status: 409, error: 'This run already sent a message' };
