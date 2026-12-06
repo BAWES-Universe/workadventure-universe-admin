@@ -58,10 +58,12 @@ describe('the sign-in return goes back to Orbit’s public address, not the one 
 
   it('accepts Orbit’s own page as the opener even though the server listens on localhost', () => {
     process.env.CORS_ALLOWED_ORIGINS = 'https://play.example.test';
-    const result = behindProxy('https://orbit.example.test/admin');
+    // An opener that differs from the fallback ('/admin'), so the test fails if the opener is rejected and replaced by the fallback
+    const opener = 'https://orbit.example.test/admin/bots/b1?tab=apps';
+    const result = behindProxy(opener);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(stateOf(result.authorizeUrl).redirectUrl).toBe('https://orbit.example.test/admin');
+    expect(stateOf(result.authorizeUrl).redirectUrl).toBe(opener);
   });
 
   it('falls back to Orbit’s public address, never localhost, for an opener that is not allowed', () => {

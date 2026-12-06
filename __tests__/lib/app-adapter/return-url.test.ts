@@ -49,7 +49,9 @@ describe('safeReturnUrl behind the proxy', () => {
     process.env.ADMIN_API_URL = 'https://orbit.example.test';
     delete process.env.CORS_ALLOWED_ORIGINS;
     const req = new Request('https://localhost:3333/api/me/apps/ready-made');
-    expect(safeReturnUrl(req, 'https://orbit.example.test/admin/apps')).toBe('https://orbit.example.test/admin/apps');
+    // An opener that differs from the fallback ('/admin/apps'), so the test fails if the opener is rejected and replaced by the fallback
+    const opener = 'https://orbit.example.test/admin/bots/b1?tab=apps';
+    expect(safeReturnUrl(req, opener)).toBe(opener);
     expect(safeReturnUrl(req, 'https://evil.test/x')).toBe('https://orbit.example.test/admin/apps');
   });
 });
