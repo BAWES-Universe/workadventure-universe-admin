@@ -156,8 +156,10 @@ export async function authorizeHumanInput(botId: string, epoch: number, leaseMs:
       FROM "brick_computers" c
       WHERE c."bot_id" = ${botId} AND c."control_state" = 'human_ready' AND c."control_epoch" = ${epoch}
       FOR SHARE OF c
-      ON CONFLICT ("id") DO UPDATE SET "until" = GREATEST("brick_input_sockets"."until", EXCLUDED."until")
-      WHERE "brick_input_sockets"."bot_id" = EXCLUDED."bot_id" AND "brick_input_sockets"."epoch" = EXCLUDED."epoch"`);
+      ON CONFLICT ("id") DO UPDATE SET
+        "epoch" = EXCLUDED."epoch",
+        "until" = CASE WHEN "brick_input_sockets"."epoch" = EXCLUDED."epoch" THEN GREATEST("brick_input_sockets"."until", EXCLUDED."until") ELSE EXCLUDED."until" END
+      WHERE "brick_input_sockets"."bot_id" = EXCLUDED."bot_id" AND "brick_input_sockets"."epoch" <= EXCLUDED."epoch"`);
     return count === 1;
   }
   // The later of what was already granted and this one, in the same write: a shorter check that comes just after a longer grant (a socket just

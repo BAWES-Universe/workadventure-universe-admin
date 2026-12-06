@@ -787,6 +787,20 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       // The old ticket and the old name are dead
       expect(await openScreen(ticket, NOW, 'again-0')).toEqual({ ok: false, reason: 'not_taken_over' });
     });
+
+    it('a name left over from an older take over (never released) is taken again by the next one, and a release with the older ticket does not touch it', async () => {
+      const { sara, ticket } = await takenOver();
+      await openScreen(ticket, NOW, 'left-0');
+      await handBack(sara.brickId, sara.id);
+      expect(await takeOver(sara.brickId, sara.id, NOW)).toMatchObject({ ok: true });
+      const next = await screenTicket(sara.brickId, sara.id, 'input', NOW);
+      if (!next.ok) throw new Error('no ticket');
+      expect(await openScreen(next.ticket, NOW, 'left-0')).toMatchObject({ ok: true });
+      // The old ticket's release is of the old take over: the new one's grant stays
+      await releaseScreen(ticket, 'left-0');
+      const row = await prisma.brickInputSocket.findUniqueOrThrow({ where: { id: 'left-0' } });
+      expect(row.until.getTime()).toBeGreaterThan(Date.now() + 1000);
+    });
   });
 
   describe('the hand back (A18)', () => {

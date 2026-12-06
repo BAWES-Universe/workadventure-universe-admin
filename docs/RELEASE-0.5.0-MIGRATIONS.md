@@ -303,4 +303,5 @@ the statements it sends keep working against the new columns, which are all null
 213. `20261126170000_usage_image_read`
 214. `20261202120000_provider_apps`
 215. `20261204120000_accountless_connect_kind`
+216. `20261206120000_brick_input_sockets`
 <!-- migrations:end -->
