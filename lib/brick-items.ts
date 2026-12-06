@@ -916,6 +916,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // A run the owner asked for (Run now) may also be on an item they paused themselves
         const stillOn = !!item && (item.state === 'on' || (run.manual && manualMayRun(item))) && item.revision === run.revision;
         if (!stillOn) {
+          await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', finishedAt: now } });
           return null;
         }
@@ -923,12 +924,14 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // time, so it is due again now, and runs once when the Brick is back.
         const bot = await tx.bot.findUnique({ where: { id: run.item.botId }, select: { enabled: true, deletedAt: true } });
         if (!bot?.enabled || bot.deletedAt) {
+          await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', finishedAt: now } });
           // (A run that was asked for was extra: the item's own time is not touched)
           if (!run.manual && readCadence(item.cadence)?.type === 'once') await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: now } });
           return null;
         }
         if (run.attempts >= MAX_TRIES) {
+          await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'failed', error: 'It did not finish in time', finishedAt: now } });
           // Given up with no report, so no report can say "tell the person": the notice goes out with this call (and again until it is
           // confirmed), told once per row of failures like any other
@@ -1287,11 +1290,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       where: { id: runId },
       data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
     });
-    // What the delivered message carried is told (kept again here if it could not be kept when the message went out; the same facts again change nothing)
-    const carried = run.deliveredEventId && run.deliveredAt ? readDeliveredReport(run.deliveredReport)?.raised : undefined;
-    if (carried && carried.length > 0 && item.kind !== 'reminder') {
-      await recordTold(tx, { id: runId, itemId: item.id, ownerId: item.ownerId, botId: item.botId }, carried, run.deliveredAt!);
-    }
+    await keepCarried(tx, run, item);
     // What a finished run saw is kept for the next run of this check, even when the item changed since. What was TOLD was kept when the message was delivered
     // (markDelivered); a finished run is not a sent message
     if (report.state === 'done' && item.kind !== 'reminder' && ((report.raised?.length ?? 0) > 0 || (report.held?.length ?? 0) > 0)) {
@@ -1447,6 +1446,16 @@ export type DeliveredReport = z.infer<typeof deliveredReportSchema>;
 function readDeliveredReport(value: Prisma.JsonValue | null | undefined): DeliveredReport | null {
   const read = deliveredReportSchema.safeParse(value);
   return read.success ? read.data : null;
+}
+
+/**
+ * A run that went out (its message was delivered) and now ends some other way (reported, dropped, given up): what the message carried is TOLD, kept
+ * again here if it could not be kept when the message went out. The same facts again change nothing, and older facts never replace newer ones.
+ */
+async function keepCarried(tx: Prisma.TransactionClient, run: { id: string; deliveredEventId: string | null; deliveredAt: Date | null; deliveredReport: Prisma.JsonValue | null }, item: { id: string; kind: string; ownerId: string; botId: string }): Promise<void> {
+  if (!run.deliveredEventId || !run.deliveredAt || item.kind === 'reminder') return;
+  const carried = readDeliveredReport(run.deliveredReport)?.raised;
+  if (carried && carried.length > 0) await recordTold(tx, { id: run.id, itemId: item.id, ownerId: item.ownerId, botId: item.botId }, carried, run.deliveredAt);
 }
 
 export const deliveredSchema = z.object({ eventId: z.string().trim().min(1).max(255), report: deliveredReportSchema.optional() }).strict();

@@ -80,16 +80,34 @@ interface RunScope {
 /** The same id twice in one list is one thing (the last state wins). */
 const uniqueOf = (raised: Raised): Raised => [...new Map(raised.map((one) => [`${one.source}\u0000${one.ref}`, one])).values()];
 
-/** One thing: seen now, and told now when `toldAt` is given. A changed state is a new version; a state that is the same is not. Nothing here reads or keeps words. */
+/**
+ * One thing: seen at `now`, and told at `toldAt` when given. Chronological, so a write that arrives late (a run handed out again, a lapse
+ * sweep) never replaces newer facts: a told fact applies only if it is newer than the one kept, and an observation only if it is not older than
+ * the last. A changed state is a new version; a state that is the same is not. A missing record is created. Nothing here reads or keeps words.
+ */
 async function keep(tx: Tx, run: RunScope, one: Raised[number], now: Date, toldAt: Date | null): Promise<void> {
   const state = one.state ?? 'seen';
   const kept = await tx.brickCheckRecord.findUnique({ where: { itemId_source_ref: { itemId: run.itemId, source: one.source, ref: one.ref } } });
-  const told = toldAt ? { toldState: state, toldAt, toldRunId: run.id } : {};
   if (!kept) {
+    const told = toldAt ? { toldState: state, toldAt, toldRunId: run.id } : {};
     await tx.brickCheckRecord.create({ data: { itemId: run.itemId, ownerId: run.ownerId, botId: run.botId, source: one.source, ref: one.ref, state, firstSeenAt: now, lastSeenAt: now, ...told } });
-  } else {
-    await tx.brickCheckRecord.update({ where: { id: kept.id }, data: { lastSeenAt: now, ...(kept.state === state ? {} : { state, version: { increment: 1 } }), ...told } });
+    return;
   }
+  const newerTold = toldAt !== null && (kept.toldAt === null || toldAt > kept.toldAt);
+  const newerSeen = now >= kept.lastSeenAt;
+  const data: Prisma.BrickCheckRecordUpdateInput = {};
+  if (newerSeen) data.lastSeenAt = now;
+  // A told fact is also the latest thing seen when it is the newest of either; an older one leaves the state alone
+  if (newerTold && newerSeen) {
+    if (kept.state !== state) Object.assign(data, { state, version: { increment: 1 } });
+    Object.assign(data, { toldState: state, toldAt, toldRunId: run.id });
+  } else if (newerTold) {
+    // Told later than it was told before, but a newer observation is already kept: the told fact stands, the observed state is not rolled back
+    Object.assign(data, { toldState: state, toldAt, toldRunId: run.id });
+  } else if (!toldAt && newerSeen && kept.state !== state) {
+    Object.assign(data, { state, version: { increment: 1 } });
+  }
+  if (Object.keys(data).length > 0) await tx.brickCheckRecord.update({ where: { id: kept.id }, data });
 }
 
 /** Past the bound, the ones unseen the longest go (ties by id, so which ones go is the same every time). */

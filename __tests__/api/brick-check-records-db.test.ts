@@ -13,7 +13,7 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { changeItem, claimDueRuns, createItem, deliveredSchema, finishRun, markDelivered, runReportSchema, type NewItemInput } from '@/lib/brick-items';
-import { MAX_HANDED_RECORDS, MAX_RECORDS_PER_CHECK, isRepeat } from '@/lib/brick-check-records';
+import { MAX_HANDED_RECORDS, MAX_RECORDS_PER_CHECK, isRepeat, recordSeen, recordTold } from '@/lib/brick-check-records';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -102,6 +102,30 @@ run('what a check has already raised, in a real database', () => {
     expect(await markDelivered(first.runId, 'event-1', at(HOUR + 2 * MIN))).toMatchObject({ ok: true, first: false });
     await finishRun(first.runId, { attempt: first.attempt, state: 'failed', error: 'Mail did not answer' }, at(HOUR + 3 * MIN));
     expect(await prisma.brickCheckRecord.findMany({ where: { itemId: item.id } })).toEqual([expect.objectContaining({ ref: 'm-9', toldState: 'failed', toldAt: at(HOUR + 2 * MIN) })]);
+  });
+
+  it('a run that lapsed after its message went out still has told what the message carried, and an older fact never replaces a newer one', async () => {
+    const zain = await person('zain');
+    const item = await inbox(zain);
+    const first = await next(item.id, at(HOUR + MIN));
+    await markDelivered(first.runId, 'event-1', at(HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-7', state: 'failed' }]));
+    await prisma.brickCheckRecord.deleteMany({ where: { itemId: item.id } });
+    // The owner changes the check, then the run's lease runs out with no report: the sweep drops it, and keeps what it told
+    expect(await changeItem(zain.brickId, item.id, { userId: zain.uuid, action: 'change', change: { words: 'Only my bank' } }, at(HOUR + 3 * MIN))).toMatchObject({ ok: true });
+    await claimDueRuns(at(HOUR + 40 * MIN));
+    expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: first.runId } })).state).toBe('dropped');
+    expect(await prisma.brickCheckRecord.findMany({ where: { itemId: item.id } })).toEqual([expect.objectContaining({ ref: 'm-7', toldState: 'failed', toldAt: at(HOUR + 2 * MIN) })]);
+
+    // A delivery replayed late (an older run) never replaces what a newer run told and saw
+    const scope = { id: first.runId, itemId: item.id, ownerId: zain.id, botId: zain.brickId };
+    const m7 = { source: 'mail', ref: 'm-7' };
+    await prisma.$transaction((tx) => recordTold(tx, scope, [{ ...m7, state: 'paid' }], at(3 * HOUR)));
+    await prisma.$transaction((tx) => recordTold(tx, scope, [{ ...m7, state: 'failed' }], at(2 * HOUR)));
+    await prisma.$transaction((tx) => recordSeen(tx, scope, [{ ...m7, state: 'failed' }], [], at(2 * HOUR + MIN)));
+    expect(await prisma.brickCheckRecord.findFirstOrThrow({ where: { itemId: item.id } })).toMatchObject({ state: 'paid', toldState: 'paid', toldAt: at(3 * HOUR), lastSeenAt: at(3 * HOUR), version: 2 });
+    // The same facts again change nothing more
+    await prisma.$transaction((tx) => recordTold(tx, scope, [{ ...m7, state: 'paid' }], at(3 * HOUR)));
+    expect(await prisma.brickCheckRecord.findFirstOrThrow({ where: { itemId: item.id } })).toMatchObject({ state: 'paid', version: 2 });
   });
 
   it('a run is complete only when it saw everything, the check was unchanged, and its message (if any) went out; a later incomplete run keeps the earlier time', async () => {
