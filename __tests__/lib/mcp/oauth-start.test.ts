@@ -3,12 +3,17 @@ import { startOAuth } from '@/lib/mcp/oauth-start';
 
 jest.mock('@/lib/encryption', () => ({ encryptApiKey: (value: string) => `enc:${value}`, decryptApiKey: (value: string) => value.replace(/^enc:/, '') }));
 
-const original = process.env.ADMIN_API_URL;
+// ownOrigin reads NEXT_PUBLIC_API_URL first (a developer's .env.local can set it), so both addresses are controlled here and put back after
+const original = { admin: process.env.ADMIN_API_URL, publicApi: process.env.NEXT_PUBLIC_API_URL };
 beforeAll(() => {
+  delete process.env.NEXT_PUBLIC_API_URL;
   process.env.ADMIN_API_URL = 'https://orbit.example.test';
 });
 afterAll(() => {
-  process.env.ADMIN_API_URL = original;
+  if (original.admin === undefined) delete process.env.ADMIN_API_URL;
+  else process.env.ADMIN_API_URL = original.admin;
+  if (original.publicApi === undefined) delete process.env.NEXT_PUBLIC_API_URL;
+  else process.env.NEXT_PUBLIC_API_URL = original.publicApi;
 });
 
 const start = (serverUrl: string | null, authorizeUrl: string) =>
