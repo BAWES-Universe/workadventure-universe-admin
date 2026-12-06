@@ -22,23 +22,29 @@ export const MAX_RECORDS_PER_CHECK = 500;
 /** A source's own id for a thing: letters, digits and the marks ids are made of (`<abc@mail.example>`), never spaces, a link or a sentence. */
 const REF = /^[A-Za-z0-9_.:@=+/~<>$%-]{1,200}$/;
 
-/** What a run says it raised: the source's id for each thing and a short word for what it saw ("failed", "paid"). Nothing else. */
-export const raisedSchema = z
-  .array(
-    z
-      .object({
-        source: z.string().trim().regex(/^[a-z0-9][a-z0-9_.:-]{0,39}$/),
-        ref: z
-          .string()
-          .trim()
-          .regex(REF)
-          .refine((ref) => !ref.includes('://'), { message: 'an id is not a link' }),
-        state: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/).optional(),
-      })
-      .strict()
-  )
-  .max(MAX_HANDED_RECORDS);
-export type Raised = z.infer<typeof raisedSchema>;
+/** One thing a run raised: the source's id for it and a short word for what it saw ("failed", "paid"). Nothing else. */
+const raisedOne = z
+  .object({
+    source: z.string().trim().regex(/^[a-z0-9][a-z0-9_.:-]{0,39}$/),
+    ref: z
+      .string()
+      .trim()
+      .regex(REF)
+      .refine((ref) => !ref.includes('://'), { message: 'an id is not a link' }),
+    state: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/).optional(),
+  })
+  .strict();
+
+/**
+ * What a run says it raised. A thing that is not an id (a subject, a link, a field that is not allowed) is LEFT OUT, and so is any past the
+ * bound: the rest of the report still stands. A run's report (and above all the delivery mark, which stops a message being sent twice) is never
+ * refused because of what it listed.
+ */
+export const raisedSchema = z.preprocess(
+  (value) => (Array.isArray(value) ? value.filter((one) => raisedOne.safeParse(one).success).slice(0, MAX_HANDED_RECORDS) : value),
+  z.array(raisedOne).max(MAX_HANDED_RECORDS)
+);
+export type Raised = z.infer<typeof raisedOne>[];
 
 /** One record as a run is handed it. */
 export interface HandedRecord {

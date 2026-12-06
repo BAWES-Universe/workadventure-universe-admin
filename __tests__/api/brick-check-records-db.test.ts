@@ -12,7 +12,7 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
-import { changeItem, claimDueRuns, createItem, finishRun, markDelivered, runReportSchema, type NewItemInput } from '@/lib/brick-items';
+import { changeItem, claimDueRuns, createItem, deliveredSchema, finishRun, markDelivered, runReportSchema, type NewItemInput } from '@/lib/brick-items';
 import { MAX_HANDED_RECORDS, MAX_RECORDS_PER_CHECK, isRepeat } from '@/lib/brick-check-records';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -155,17 +155,23 @@ run('what a check has already raised, in a real database', () => {
     expect(seen(theirs.id).told).toEqual([]);
   });
 
-  it('keeps ids only: no spaces, no link, no extra field; and the bounds hold exactly, with the oldest going', async () => {
+  it('keeps ids only: what is not an id is left out and the report stands; and the bounds hold exactly, with the oldest going', async () => {
     const eli = await person('eli');
     const item = await inbox(eli);
     const first = await next(item.id, at(HOUR + MIN));
-    const accepts = (raised: unknown) => runReportSchema.safeParse({ state: 'done', attempt: 1, raised }).success;
-    expect(accepts(Array.from({ length: MAX_HANDED_RECORDS + 1 }, (_, i) => ({ source: 'mail', ref: `r-${i}` })))).toBe(false);
-    expect(accepts([{ source: 'Mail Box', ref: 'x' }])).toBe(false);
-    expect(accepts([{ source: 'mail', ref: 'x', subject: 'Your key was exposed' }])).toBe(false);
-    expect(accepts([{ source: 'mail', ref: 'Re: Your test results are overdue' }])).toBe(false);
-    expect(accepts([{ source: 'mail', ref: 'https://mail.example/u/0/#inbox/abc' }])).toBe(false);
-    expect(accepts([{ source: 'mail', ref: '<CAF3=abc+def@mail.example.com>' }])).toBe(true);
+    // A thing that is not an id is left out and the rest of the report stands: a report (above all the delivery mark) is never refused for what it listed
+    const read = (raised: unknown) => {
+      const parsed = runReportSchema.safeParse({ state: 'done', attempt: 1, raised });
+      return parsed.success ? (parsed.data.raised ?? []).map((one) => one.ref) : null;
+    };
+    expect(read(Array.from({ length: MAX_HANDED_RECORDS + 5 }, (_, i) => ({ source: 'mail', ref: `r-${i}` })))).toHaveLength(MAX_HANDED_RECORDS);
+    expect(read([{ source: 'Mail Box', ref: 'x' }, { source: 'mail', ref: 'ok-1' }])).toEqual(['ok-1']);
+    expect(read([{ source: 'mail', ref: 'x', subject: 'Your key was exposed' }, { source: 'mail', ref: 'ok-2' }])).toEqual(['ok-2']);
+    expect(read([{ source: 'mail', ref: 'Re: Your test results are overdue' }, { source: 'mail', ref: 'ok-3' }])).toEqual(['ok-3']);
+    expect(read([{ source: 'mail', ref: 'https://mail.example/u/0/#inbox/abc' }])).toEqual([]);
+    expect(read([{ source: 'mail', ref: '<CAF3=abc+def@mail.example.com>' }])).toEqual(['<CAF3=abc+def@mail.example.com>']);
+    // The delivery mark with a bad id still goes through
+    expect(deliveredSchema.safeParse({ eventId: 'e-1', report: { outcome: 'spoke', result: 'Said it', raised: [{ source: 'mail', ref: 'has spaces' }, { source: 'mail', ref: 'm-1' }] } })).toMatchObject({ success: true, data: { report: { raised: [{ ref: 'm-1' }] } } });
 
     const rounds = Math.ceil((MAX_RECORDS_PER_CHECK + 20) / MAX_HANDED_RECORDS);
     for (let round = 0; round < rounds; round++) {
