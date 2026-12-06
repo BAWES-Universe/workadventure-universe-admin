@@ -19,13 +19,20 @@ export const MAX_HANDED_RECORDS = 50;
 /** How many records a check keeps; past it the longest unseen go. */
 export const MAX_RECORDS_PER_CHECK = 500;
 
+/** A source's own id for a thing: letters, digits and the marks ids are made of (`<abc@mail.example>`), never spaces, a link or a sentence. */
+const REF = /^[A-Za-z0-9_.:@=+/~<>$%-]{1,200}$/;
+
 /** What a run says it raised: the source's id for each thing and a short word for what it saw ("failed", "paid"). Nothing else. */
 export const raisedSchema = z
   .array(
     z
       .object({
         source: z.string().trim().regex(/^[a-z0-9][a-z0-9_.:-]{0,39}$/),
-        ref: z.string().trim().min(1).max(200),
+        ref: z
+          .string()
+          .trim()
+          .regex(REF)
+          .refine((ref) => !ref.includes('://'), { message: 'an id is not a link' }),
         state: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/).optional(),
       })
       .strict()
@@ -46,7 +53,7 @@ export interface HandedRecord {
 
 /** What a check is handed with its run (the ids of what it already raised, and when it last looked completely). */
 export interface Checkpoint {
-  /** When a run of this check last finished having seen everything it meant to; null when none has. Look from here (looking further back is safe: what was told is listed). */
+  /** When the last run of this check that saw everything it meant to STARTED looking (a mail that came while it read is after this time); null when none has. Look from here (looking further back is fine for the things listed; a thing older than the list is not). */
   lastCompleteAt: string | null;
   told: HandedRecord[];
 }
@@ -57,36 +64,52 @@ export function isRepeat(record: { state: string; toldState: string | null; told
 }
 
 type Tx = Prisma.TransactionClient;
+interface RunScope {
+  id: string;
+  itemId: string;
+  ownerId: string;
+  botId: string;
+}
+
+/** The same id twice in one list is one thing (the last state wins). */
+const uniqueOf = (raised: Raised): Raised => [...new Map(raised.map((one) => [`${one.source}\u0000${one.ref}`, one])).values()];
+
+/** One thing: seen now, and told now when `toldAt` is given. A changed state is a new version; a state that is the same is not. Nothing here reads or keeps words. */
+async function keep(tx: Tx, run: RunScope, one: Raised[number], now: Date, toldAt: Date | null): Promise<void> {
+  const state = one.state ?? 'seen';
+  const kept = await tx.brickCheckRecord.findUnique({ where: { itemId_source_ref: { itemId: run.itemId, source: one.source, ref: one.ref } } });
+  const told = toldAt ? { toldState: state, toldAt, toldRunId: run.id } : {};
+  if (!kept) {
+    await tx.brickCheckRecord.create({ data: { itemId: run.itemId, ownerId: run.ownerId, botId: run.botId, source: one.source, ref: one.ref, state, firstSeenAt: now, lastSeenAt: now, ...told } });
+  } else {
+    await tx.brickCheckRecord.update({ where: { id: kept.id }, data: { lastSeenAt: now, ...(kept.state === state ? {} : { state, version: { increment: 1 } }), ...told } });
+  }
+}
+
+/** Past the bound, the ones unseen the longest go (ties by id, so which ones go is the same every time). */
+async function prune(tx: Tx, itemId: string): Promise<void> {
+  const count = await tx.brickCheckRecord.count({ where: { itemId } });
+  if (count <= MAX_RECORDS_PER_CHECK) return;
+  const old = await tx.brickCheckRecord.findMany({ where: { itemId }, orderBy: [{ lastSeenAt: 'desc' }, { id: 'asc' }], skip: MAX_RECORDS_PER_CHECK, select: { id: true } });
+  await tx.brickCheckRecord.deleteMany({ where: { id: { in: old.map((row) => row.id) } } });
+}
 
 /**
- * Keeps what a finished run raised. Seen is always kept; told only when the run's message was delivered (`deliveredAt`). Run again with the
- * same report it changes nothing more (a state that is the same is not a new version). Scoped to the check, so nothing carries across checks.
+ * What the run's message carried, at the moment it was delivered: these were TOLD. Kept right then, so a run that fails afterwards, or is handed
+ * out again, still has them told. Only what the message carried is told, never what a later try finds.
  */
-export async function recordRaised(
-  tx: Tx,
-  run: { id: string; itemId: string; ownerId: string; botId: string },
-  raised: Raised,
-  deliveredAt: Date | null,
-  now: Date
-): Promise<void> {
-  // The same id twice in one report is one thing
-  const unique = [...new Map(raised.map((one) => [`${one.source}\u0000${one.ref}`, one])).values()];
-  for (const one of unique) {
-    const state = one.state ?? 'seen';
-    const kept = await tx.brickCheckRecord.findUnique({ where: { itemId_source_ref: { itemId: run.itemId, source: one.source, ref: one.ref } } });
-    const told = deliveredAt ? { toldState: state, toldAt: deliveredAt, toldRunId: run.id } : {};
-    if (!kept) {
-      await tx.brickCheckRecord.create({ data: { itemId: run.itemId, ownerId: run.ownerId, botId: run.botId, source: one.source, ref: one.ref, state, firstSeenAt: now, lastSeenAt: now, ...told } });
-    } else {
-      await tx.brickCheckRecord.update({ where: { id: kept.id }, data: { lastSeenAt: now, ...(kept.state === state ? {} : { state, version: { increment: 1 } }), ...told } });
-    }
+export async function recordTold(tx: Tx, run: RunScope, raised: Raised, deliveredAt: Date): Promise<void> {
+  for (const one of uniqueOf(raised)) await keep(tx, run, one, deliveredAt, deliveredAt);
+  await prune(tx, run.itemId);
+}
+
+/** What a finished run saw (told or not) and what it saw but left out because it was already told: seen again now, told as before. */
+export async function recordSeen(tx: Tx, run: RunScope, seen: Raised, held: Raised, now: Date): Promise<void> {
+  for (const one of uniqueOf(seen)) await keep(tx, run, one, now, null);
+  for (const one of uniqueOf(held)) {
+    await tx.brickCheckRecord.updateMany({ where: { itemId: run.itemId, source: one.source, ref: one.ref }, data: { lastSeenAt: now } });
   }
-  // Past the bound, the ones unseen the longest go
-  const count = await tx.brickCheckRecord.count({ where: { itemId: run.itemId } });
-  if (count > MAX_RECORDS_PER_CHECK) {
-    const old = await tx.brickCheckRecord.findMany({ where: { itemId: run.itemId }, orderBy: { lastSeenAt: 'desc' }, skip: MAX_RECORDS_PER_CHECK, select: { id: true } });
-    await tx.brickCheckRecord.deleteMany({ where: { id: { in: old.map((row) => row.id) } } });
-  }
+  await prune(tx, run.itemId);
 }
 
 /** What each of these checks is handed with its run: its records and its last complete look. One query each, never across checks. */
@@ -94,11 +117,11 @@ export async function checkpointsOf(itemIds: string[], db: Tx | typeof prisma = 
   const out = new Map<string, Checkpoint>();
   for (const itemId of new Set(itemIds)) {
     const [records, last] = await Promise.all([
-      db.brickCheckRecord.findMany({ where: { itemId }, orderBy: { lastSeenAt: 'desc' }, take: MAX_HANDED_RECORDS }),
-      db.brickItemRun.findFirst({ where: { itemId, state: 'done', complete: true, finishedAt: { not: null } }, orderBy: { finishedAt: 'desc' }, select: { finishedAt: true } }),
+      db.brickCheckRecord.findMany({ where: { itemId }, orderBy: [{ lastSeenAt: 'desc' }, { id: 'asc' }], take: MAX_HANDED_RECORDS }),
+      db.brickItemRun.findFirst({ where: { itemId, state: 'done', complete: true, finishedAt: { not: null } }, orderBy: { claimedAt: 'desc' }, select: { claimedAt: true } }),
     ]);
     out.set(itemId, {
-      lastCompleteAt: last?.finishedAt?.toISOString() ?? null,
+      lastCompleteAt: last?.claimedAt.toISOString() ?? null,
       told: records.map((row) => ({ source: row.source, ref: row.ref, state: row.state, toldState: row.toldState, toldAt: row.toldAt?.toISOString() ?? null })),
     });
   }

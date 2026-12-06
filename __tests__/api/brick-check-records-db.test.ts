@@ -12,7 +12,7 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
-import { claimDueRuns, createItem, finishRun, markDelivered, runReportSchema, type NewItemInput } from '@/lib/brick-items';
+import { changeItem, claimDueRuns, createItem, finishRun, markDelivered, runReportSchema, type NewItemInput } from '@/lib/brick-items';
 import { MAX_HANDED_RECORDS, MAX_RECORDS_PER_CHECK, isRepeat } from '@/lib/brick-check-records';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -46,70 +46,105 @@ async function next(itemId: string, when: Date) {
   return claimed;
 }
 
+const told = (raised: Array<{ source: string; ref: string; state?: string }>) => ({ outcome: 'spoke' as const, result: 'Said it', raised });
+
 run('what a check has already raised, in a real database', () => {
   afterAll(async () => {
     await prisma.user.deleteMany({ where: { id: { in: people } } });
     await prisma.$disconnect();
   });
 
-  it('hands the next run what the first one told, only once its message was delivered, and when it last looked completely', async () => {
+  it('hands the next run what the first one told, once its message was delivered, and when that run began looking', async () => {
     const sara = await person('sara');
     const item = await inbox(sara);
     const first = await next(item.id, at(HOUR + MIN));
     expect(first.checkpoint).toEqual({ lastCompleteAt: null, told: [] });
 
-    await markDelivered(first.runId, 'event-1', at(HOUR + 2 * MIN));
-    const done = await finishRun(first.runId, { attempt: first.attempt, state: 'done', outcome: 'spoke', result: 'Two things', complete: true, raised: [{ source: 'mail', ref: 'm-100', state: 'failed' }, { source: 'mail', ref: 'm-101', state: 'seen' }] }, at(HOUR + 3 * MIN));
+    await markDelivered(first.runId, 'event-1', at(HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-100', state: 'failed' }, { source: 'mail', ref: 'm-101' }]));
+    const done = await finishRun(first.runId, { attempt: first.attempt, state: 'done', outcome: 'spoke', result: 'Two things', complete: true, raised: [{ source: 'mail', ref: 'm-100', state: 'failed' }, { source: 'mail', ref: 'm-101' }] }, at(HOUR + 5 * MIN));
     expect(done).toMatchObject({ ok: true, applied: true });
 
     const second = await next(item.id, at(2 * HOUR + MIN));
-    expect(second.checkpoint?.lastCompleteAt).toBe(at(HOUR + 3 * MIN).toISOString());
+    // From when the run began looking, not when it finished: a mail that came while it read is after this time
+    expect(second.checkpoint?.lastCompleteAt).toBe(at(HOUR + MIN).toISOString());
     expect(second.checkpoint?.told).toHaveLength(2);
     const failed = second.checkpoint!.told.find((one) => one.ref === 'm-100')!;
-    expect(failed).toMatchObject({ source: 'mail', state: 'failed', toldState: 'failed' });
-    expect(failed.toldAt).toBe(at(HOUR + 2 * MIN).toISOString());
-    expect(isRepeat({ ...failed }, 'failed')).toBe(true);
+    expect(failed).toMatchObject({ source: 'mail', state: 'failed', toldState: 'failed', toldAt: at(HOUR + 2 * MIN).toISOString() });
+    expect(isRepeat(failed, 'failed')).toBe(true);
     // The same thing in a new state is not a repeat
-    expect(isRepeat({ ...failed }, 'paid')).toBe(false);
+    expect(isRepeat(failed, 'paid')).toBe(false);
   });
 
-  it('a run that finished without its message being delivered told nobody, and a run that was not complete does not move the look-from time', async () => {
+  it('what a message carried is told even when the run fails after it, and only what it carried: a later try that finds more does not tell those', async () => {
     const omar = await person('omar');
     const item = await inbox(omar);
     const first = await next(item.id, at(HOUR + MIN));
-    // No markDelivered: the message never went out
-    await finishRun(first.runId, { attempt: first.attempt, state: 'done', outcome: 'spoke', result: 'It tried', raised: [{ source: 'mail', ref: 'm-200', state: 'failed' }] }, at(HOUR + 3 * MIN));
+    await markDelivered(first.runId, 'event-1', at(HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-1', state: 'failed' }]));
+    // The run fails after the send: m-1 was still told
+    await finishRun(first.runId, { attempt: first.attempt, state: 'failed', error: 'Mail did not answer', raised: [{ source: 'mail', ref: 'm-1' }] }, at(HOUR + 3 * MIN));
+    expect(await prisma.brickCheckRecord.findMany({ where: { itemId: item.id } })).toEqual([expect.objectContaining({ ref: 'm-1', toldState: 'failed' })]);
+
+    // A try that sees a second thing the message never carried: seen, not told
     const second = await next(item.id, at(2 * HOUR + MIN));
-    expect(second.checkpoint?.lastCompleteAt).toBeNull();
-    expect(second.checkpoint?.told).toEqual([expect.objectContaining({ ref: 'm-200', state: 'failed', toldState: null, toldAt: null })]);
-    expect(isRepeat(second.checkpoint!.told[0], 'failed')).toBe(false);
+    await markDelivered(second.runId, 'event-2', at(2 * HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-2', state: 'failed' }]));
+    await finishRun(second.runId, { attempt: second.attempt, state: 'done', outcome: 'spoke', complete: true, raised: [{ source: 'mail', ref: 'm-2', state: 'failed' }, { source: 'mail', ref: 'm-3', state: 'failed' }] }, at(2 * HOUR + 3 * MIN));
+    const rows = await prisma.brickCheckRecord.findMany({ where: { itemId: item.id }, orderBy: { ref: 'asc' } });
+    expect(rows.map((row) => [row.ref, row.toldAt !== null])).toEqual([['m-1', true], ['m-2', true], ['m-3', false]]);
   });
 
-  it('a failed run raised nothing, and a changed state is a new version and told again once delivered', async () => {
+  it('a run is complete only when it saw everything, the check was unchanged, and its message (if any) went out; a later incomplete run keeps the earlier time', async () => {
     const lina = await person('lina');
     const item = await inbox(lina);
+    // Spoke but never delivered: not complete
     const first = await next(item.id, at(HOUR + MIN));
-    await finishRun(first.runId, { attempt: first.attempt, state: 'failed', error: 'Mail did not answer', raised: [{ source: 'mail', ref: 'm-300' }] }, at(HOUR + 3 * MIN));
-    expect(await prisma.brickCheckRecord.count({ where: { itemId: item.id } })).toBe(0);
-
+    await finishRun(first.runId, { attempt: first.attempt, state: 'done', outcome: 'spoke', result: 'It tried', complete: true, raised: [{ source: 'mail', ref: 'm-200', state: 'failed' }] }, at(HOUR + 3 * MIN));
     const second = await next(item.id, at(2 * HOUR + MIN));
-    await markDelivered(second.runId, 'event-a', at(2 * HOUR + 2 * MIN));
-    await finishRun(second.runId, { attempt: second.attempt, state: 'done', outcome: 'spoke', complete: true, raised: [{ source: 'mail', ref: 'm-300', state: 'failed' }] }, at(2 * HOUR + 3 * MIN));
+    expect(second.checkpoint?.lastCompleteAt).toBeNull();
+    expect(second.checkpoint?.told).toEqual([expect.objectContaining({ ref: 'm-200', toldState: null, toldAt: null })]);
+    expect(isRepeat(second.checkpoint!.told[0], 'failed')).toBe(false);
+
+    // Quiet and complete: counts
+    await finishRun(second.runId, { attempt: second.attempt, state: 'done', outcome: 'quiet', complete: true }, at(2 * HOUR + 3 * MIN));
     const third = await next(item.id, at(3 * HOUR + MIN));
-    await markDelivered(third.runId, 'event-b', at(3 * HOUR + 2 * MIN));
+    expect(third.checkpoint?.lastCompleteAt).toBe(at(2 * HOUR + MIN).toISOString());
+    // An incomplete run after it changes nothing
+    await finishRun(third.runId, { attempt: third.attempt, state: 'done', outcome: 'quiet' }, at(3 * HOUR + 3 * MIN));
+    const fourth = await next(item.id, at(4 * HOUR + MIN));
+    expect(fourth.checkpoint?.lastCompleteAt).toBe(at(2 * HOUR + MIN).toISOString());
+
+    // The owner changed the check while the run looked: it is not the check's last complete look
+    expect(await changeItem(lina.brickId, item.id, { userId: lina.uuid, action: 'change', change: { words: 'Only mail from my bank' } }, at(4 * HOUR + 2 * MIN))).toMatchObject({ ok: true });
+    await finishRun(fourth.runId, { attempt: fourth.attempt, state: 'done', outcome: 'quiet', complete: true }, at(4 * HOUR + 3 * MIN));
+    const fifth = await next(item.id, at(5 * HOUR + MIN));
+    expect(fifth.checkpoint?.lastCompleteAt).toBe(at(2 * HOUR + MIN).toISOString());
+  });
+
+  it('a changed state is a new version and told again once delivered; what a run left out stays on the list', async () => {
+    const rana = await person('rana');
+    const item = await inbox(rana);
+    const first = await next(item.id, at(HOUR + MIN));
+    await markDelivered(first.runId, 'event-a', at(HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-300', state: 'failed' }]));
+    await finishRun(first.runId, { attempt: first.attempt, state: 'done', outcome: 'spoke', complete: true, raised: [{ source: 'mail', ref: 'm-300', state: 'failed' }] }, at(HOUR + 3 * MIN));
+    const second = await next(item.id, at(2 * HOUR + MIN));
+    // Saw it again and left it out: seen again now, told as before
+    await finishRun(second.runId, { attempt: second.attempt, state: 'done', outcome: 'quiet', complete: true, held: [{ source: 'mail', ref: 'm-300', state: 'failed' }] }, at(2 * HOUR + 3 * MIN));
+    expect(await prisma.brickCheckRecord.findFirstOrThrow({ where: { itemId: item.id } })).toMatchObject({ lastSeenAt: at(2 * HOUR + 3 * MIN), toldState: 'failed', version: 1 });
+
+    const third = await next(item.id, at(3 * HOUR + MIN));
+    await markDelivered(third.runId, 'event-b', at(3 * HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-300', state: 'paid' }]));
     await finishRun(third.runId, { attempt: third.attempt, state: 'done', outcome: 'spoke', complete: true, raised: [{ source: 'mail', ref: 'm-300', state: 'paid' }] }, at(3 * HOUR + 3 * MIN));
     expect(await prisma.brickCheckRecord.findMany({ where: { itemId: item.id } })).toEqual([expect.objectContaining({ ref: 'm-300', state: 'paid', toldState: 'paid', version: 2 })]);
   });
 
   it('is scoped to the one check: another check of the same person, and another person, are handed none of it', async () => {
     const hadi = await person('hadi');
-    const rana = await person('rana');
+    const dana = await person('dana');
     const mine = await inbox(hadi);
     const sibling = await inbox(hadi, 'watch');
-    const theirs = await inbox(rana);
+    const theirs = await inbox(dana);
     const claimed = await claimDueRuns(at(HOUR + MIN));
     const get = (id: string) => claimed.find((one) => one.itemId === id)!;
-    await markDelivered(get(mine.id).runId, 'event-m', at(HOUR + 2 * MIN));
+    await markDelivered(get(mine.id).runId, 'event-m', at(HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-400', state: 'failed' }]));
     await finishRun(get(mine.id).runId, { attempt: 1, state: 'done', outcome: 'spoke', complete: true, raised: [{ source: 'mail', ref: 'm-400', state: 'failed' }] }, at(HOUR + 3 * MIN));
     await finishRun(get(sibling.id).runId, { attempt: 1, state: 'done', outcome: 'quiet', complete: true }, at(HOUR + 3 * MIN));
     await finishRun(get(theirs.id).runId, { attempt: 1, state: 'done', outcome: 'quiet', complete: true }, at(HOUR + 3 * MIN));
@@ -120,26 +155,44 @@ run('what a check has already raised, in a real database', () => {
     expect(seen(theirs.id).told).toEqual([]);
   });
 
-  it('goes with the check, and the bounds hold', async () => {
-    const dana = await person('dana');
-    const item = await inbox(dana);
+  it('keeps ids only: no spaces, no link, no extra field; and the bounds hold exactly, with the oldest going', async () => {
+    const eli = await person('eli');
+    const item = await inbox(eli);
     const first = await next(item.id, at(HOUR + MIN));
-    // A report holds at most what a check is handed
-    expect(runReportSchema.safeParse({ state: 'done', attempt: 1, raised: Array.from({ length: MAX_HANDED_RECORDS + 1 }, (_, i) => ({ source: 'mail', ref: `r-${i}` })) }).success).toBe(false);
-    // Opaque ids only: a source is a plain word and nothing else is accepted in a raised thing
-    expect(runReportSchema.safeParse({ state: 'done', attempt: 1, raised: [{ source: 'Mail Box', ref: 'x' }] }).success).toBe(false);
-    expect(runReportSchema.safeParse({ state: 'done', attempt: 1, raised: [{ source: 'mail', ref: 'x', subject: 'Your key was exposed' }] }).success).toBe(false);
+    const accepts = (raised: unknown) => runReportSchema.safeParse({ state: 'done', attempt: 1, raised }).success;
+    expect(accepts(Array.from({ length: MAX_HANDED_RECORDS + 1 }, (_, i) => ({ source: 'mail', ref: `r-${i}` })))).toBe(false);
+    expect(accepts([{ source: 'Mail Box', ref: 'x' }])).toBe(false);
+    expect(accepts([{ source: 'mail', ref: 'x', subject: 'Your key was exposed' }])).toBe(false);
+    expect(accepts([{ source: 'mail', ref: 'Re: Your test results are overdue' }])).toBe(false);
+    expect(accepts([{ source: 'mail', ref: 'https://mail.example/u/0/#inbox/abc' }])).toBe(false);
+    expect(accepts([{ source: 'mail', ref: '<CAF3=abc+def@mail.example.com>' }])).toBe(true);
 
-    // More runs than the bound keep the most recently seen
-    for (let round = 0; round < Math.ceil((MAX_RECORDS_PER_CHECK + 20) / MAX_HANDED_RECORDS); round++) {
+    const rounds = Math.ceil((MAX_RECORDS_PER_CHECK + 20) / MAX_HANDED_RECORDS);
+    for (let round = 0; round < rounds; round++) {
       const current = round === 0 ? first : await next(item.id, at((round + 2) * HOUR + MIN));
       await finishRun(current.runId, { attempt: 1, state: 'done', outcome: 'quiet', complete: true, raised: Array.from({ length: MAX_HANDED_RECORDS }, (_, i) => ({ source: 'mail', ref: `r-${round}-${i}` })) }, at((round + 2) * HOUR + 3 * MIN));
     }
-    expect(await prisma.brickCheckRecord.count({ where: { itemId: item.id } })).toBeLessThanOrEqual(MAX_RECORDS_PER_CHECK);
-    const handed = (await next(item.id, at(40 * HOUR))).checkpoint!;
-    expect(handed.told.length).toBeLessThanOrEqual(MAX_HANDED_RECORDS);
+    const kept = await prisma.brickCheckRecord.findMany({ where: { itemId: item.id } });
+    expect(kept).toHaveLength(MAX_RECORDS_PER_CHECK);
+    // The first round went, the last stayed
+    expect(kept.some((row) => row.ref.startsWith('r-0-'))).toBe(false);
+    expect(kept.some((row) => row.ref.startsWith(`r-${rounds - 1}-`))).toBe(true);
+    expect((await next(item.id, at(40 * HOUR))).checkpoint!.told).toHaveLength(MAX_HANDED_RECORDS);
+  });
 
-    await prisma.brickItem.delete({ where: { id: item.id } });
-    expect(await prisma.brickCheckRecord.count({ where: { itemId: item.id } })).toBe(0);
+  it('goes with the check, with the Brick and with the person', async () => {
+    const noor = await person('noor');
+    const one = await inbox(noor);
+    const two = await inbox(noor, 'watch');
+    const claimed = await claimDueRuns(at(HOUR + MIN));
+    for (const item of [one, two]) {
+      const handed = claimed.find((row) => row.itemId === item.id)!;
+      await markDelivered(handed.runId, `event-${item.id}`, at(HOUR + 2 * MIN), told([{ source: 'mail', ref: `m-${item.id}`, state: 'failed' }]));
+    }
+    expect(await prisma.brickCheckRecord.count({ where: { ownerId: noor.id } })).toBe(2);
+    await prisma.brickItem.delete({ where: { id: one.id } });
+    expect(await prisma.brickCheckRecord.count({ where: { ownerId: noor.id } })).toBe(1);
+    await prisma.user.delete({ where: { id: noor.id } });
+    expect(await prisma.brickCheckRecord.count({ where: { itemId: two.id } })).toBe(0);
   });
 });
