@@ -391,6 +391,17 @@ run('Brick reports', () => {
     expect(await prisma.brickReportProblem.count({ where: { operation: `take_back_${tag}` } })).toBe(0);
   });
 
+  it('two Bricks whose checks repeated an alert are one problem, "Repeated an alert" in "Checks and goals", with no words (mock "tell once", frame 6)', async () => {
+    const [saraBrick, omarBrick] = await freshPair();
+    const first = await send(note(saraBrick, 'none', { operation: 'none', area: 'tasks', failure: 'repeated', effect: 'slowed' }));
+    expect(first.status).toBe(200);
+    expect(first.json.note).toMatchObject({ kind: 'problem', area: 'tasks', failure: 'repeated', title: 'Repeated an alert' });
+    const second = await send(note(omarBrick, 'none', { operation: 'none', area: 'tasks', failure: 'repeated', effect: 'slowed', personKey: `person:omar-${tag}` }));
+    const problemId = await problemOf(first.json.id);
+    expect(await problemOf(second.json.id)).toBe(problemId);
+    expect(await reportProblem(problemId)).toMatchObject({ title: 'Repeated an alert', area: 'tasks', bricks: 2 });
+  });
+
   it('a problem a taken-back note started reads as the notes left', async () => {
     const [saraBrick, omarBrick] = await freshPair();
     const opener = await send(note(saraBrick, 'share', { kind: 'cant_do', failure: 'missing_ability' }));
