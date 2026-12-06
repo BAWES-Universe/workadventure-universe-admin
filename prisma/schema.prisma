@@ -3606,6 +3606,8 @@ model BrickInputSocket {
   botId     String   @map("bot_id")
   epoch     Int
   until     DateTime
+  // Set when the socket said it is closed: a closed socket is never granted again (its lease is only the short settle)
+  closedAt  DateTime? @map("closed_at")
   createdAt DateTime @default(now()) @map("created_at")
 
   // A name is only unique within its Brick: two Bricks may send the same one and neither can touch the other's row
@@ -3755,6 +3757,9 @@ model ComputerJob {
   stepLabel      String?   @map("step_label") @db.VarChar(200)
   // What it waits for: details, signin, upload, pay, submit or answer
   waitingFor     String?   @map("waiting_for") @db.VarChar(10)
+  /// The job waited for its person at a step where something of theirs goes out or is paid (details, upload, pay, submit) at least once. Never cleared: Brick's report says "nothing was
+  /// sent or paid" only for a job like that, or one with an effect row, never for a job that sending or paying was never part of (a render, a search on its own computer).
+  outwardStep    Boolean   @default(false) @map("outward_step")
   // What Brick is ready to put in at the hand-over, and where: "Your name, passport number…" and "visa-portal.example". Brick
   // names it before it hands over; the person's one tap fills in exactly this and nothing else.
   readyWhat      String?   @map("ready_what") @db.VarChar(150)

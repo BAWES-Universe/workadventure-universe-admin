@@ -158,8 +158,9 @@ export async function authorizeHumanInput(botId: string, epoch: number, leaseMs:
       FOR SHARE OF c
       ON CONFLICT ("bot_id", "id") DO UPDATE SET
         "epoch" = EXCLUDED."epoch",
-        "until" = CASE WHEN "brick_input_sockets"."epoch" = EXCLUDED."epoch" THEN GREATEST("brick_input_sockets"."until", EXCLUDED."until") ELSE EXCLUDED."until" END
-      WHERE "brick_input_sockets"."epoch" <= EXCLUDED."epoch"`);
+        "until" = CASE WHEN "brick_input_sockets"."epoch" = EXCLUDED."epoch" THEN GREATEST("brick_input_sockets"."until", EXCLUDED."until") ELSE EXCLUDED."until" END,
+        "closed_at" = CASE WHEN "brick_input_sockets"."epoch" = EXCLUDED."epoch" THEN "brick_input_sockets"."closed_at" ELSE NULL END
+      WHERE "brick_input_sockets"."epoch" < EXCLUDED."epoch" OR ("brick_input_sockets"."epoch" = EXCLUDED."epoch" AND "brick_input_sockets"."closed_at" IS NULL)`);
     return count === 1;
   }
   // The later of what was already granted and this one, in the same write: a shorter check that comes just after a longer grant (a socket just
@@ -177,7 +178,7 @@ export async function authorizeHumanInput(botId: string, epoch: number, leaseMs:
  */
 export async function closeInputSocket(botId: string, socketId: string, epoch: number): Promise<boolean> {
   const count = await prisma.$executeRaw(Prisma.sql`
-    UPDATE "brick_input_sockets" SET "until" = LEAST("until", ${new Date(Date.now() + CONTROL_TIMING.settleMs)})
+    UPDATE "brick_input_sockets" SET "until" = LEAST("until", ${new Date(Date.now() + CONTROL_TIMING.settleMs)}), "closed_at" = COALESCE("closed_at", NOW())
     WHERE "id" = ${socketId} AND "bot_id" = ${botId} AND "epoch" = ${epoch}`);
   return count === 1;
 }

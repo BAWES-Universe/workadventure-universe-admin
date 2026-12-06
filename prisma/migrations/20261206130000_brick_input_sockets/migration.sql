@@ -5,6 +5,7 @@ CREATE TABLE "brick_input_sockets" (
     "bot_id" TEXT NOT NULL,
     "epoch" INTEGER NOT NULL,
     "until" TIMESTAMP(3) NOT NULL,
+    "closed_at" TIMESTAMP(3),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "brick_input_sockets_pkey" PRIMARY KEY ("bot_id","id")

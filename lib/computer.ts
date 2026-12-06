@@ -53,6 +53,7 @@ import {
   AFTER_TAKE_OVER,
   HOLDS_MACHINE,
   PERSON_ONLY,
+  outwardWait,
   costOfSeconds,
   givenBackJob,
   type FinishCause,
@@ -3988,6 +3989,8 @@ export async function requestHandoverAs(
   owner: { epoch?: EpochSaid; generation?: number | null; responseId?: string | null } = {},
 ): Promise<{ job: JobView | null; /** `superseded`: another worker owns the job; `stale`: the control generation moved; `not_current`: the turn named is not the job's. Nothing was written. */ refused: 'superseded' | 'stale' | 'not_current' | null }> {
   const readyData = waitingFor === 'details' && ready ? { readyWhat: cleanDetail(ready.what) || null, readyWhere: cleanDetail(ready.where) || null } : { readyWhat: null, readyWhere: null };
+  // A wait at a step where something of the person's goes out or is paid is remembered for good: the report says whether anything was sent or paid only for such a job
+  const outwardData = outwardWait(waitingFor) ? { outwardStep: true } : {};
   // The write that lands the wait names everything the worker says it acts under: the owner, the control generation, the turn, and no ending decided (the finalizer owns the ending then)
   const acts = {
     ...ownerWhere(owner.epoch),
@@ -4007,11 +4010,11 @@ export async function requestHandoverAs(
       const done = await tx.computerJob.updateMany({
         where: { id: jobId, status: 'running', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts },
         // A new wait is one more thing to tell the person, once (the report back); asked again while it waits it is the same wait
-        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData },
+        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
       });
       landed = done.count;
     } else if (job.status === 'waiting') {
-      const done = await tx.computerJob.updateMany({ where: { id: jobId, status: 'waiting', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts }, data: { waitingFor, ...readyData } });
+      const done = await tx.computerJob.updateMany({ where: { id: jobId, status: 'waiting', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts }, data: { waitingFor, ...readyData, ...outwardData } });
       landed = done.count;
     }
     return { landed };

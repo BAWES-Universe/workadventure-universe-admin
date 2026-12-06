@@ -724,6 +724,18 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       }
     }, 60_000);
 
+    it('a late check from a socket that already said it is closed does not bring its lease back', async () => {
+      const { sara, ticket } = await takenOver();
+      expect(await openScreen(ticket, NOW, 'late-0')).toMatchObject({ ok: true });
+      expect(await releaseScreen(ticket, 'late-0')).toEqual({ ok: true });
+      // A check that was already on its way arrives after the release: it is told no, and the short settle stays as it was
+      expect((await checkScreen(ticket, NOW, 'late-0')).ok).toBe(false);
+      expect((await openScreen(ticket, NOW, 'late-0')).ok).toBe(false);
+      const row = await prisma.brickInputSocket.findUniqueOrThrow({ where: { botId_id: { botId: sara.brickId, id: 'late-0' } } });
+      expect(row.until.getTime()).toBeLessThan(Date.now() + CONTROL_TIMING.settleMs + 200);
+      expect(row.closedAt).not.toBeNull();
+    });
+
     it('releasing is the owner’s own socket only: a ticket of another Brick, or a ticket that is not for input, ends nothing', async () => {
       const mine = await takenOver('mine');
       const other = await takenOver('other');
