@@ -29,6 +29,35 @@ const ownNetwork = canDo(['--net'], LOOPBACK_UP);
 const canRemount = (option: string) => canDo([], `mount -o remount,${option} /proc`);
 const canReusePids = canDo([], 'echo 40 > /proc/sys/kernel/ns_last_pid');
 
+/** The fence's own helper functions, up to the end of the one that tells the computer's own screen parts (they run nothing when read). */
+const helpers = (() => {
+  const from = MARK_SCRIPT.indexOf('def desktop_part');
+  const to = MARK_SCRIPT.indexOf('\n\n\ndef ', from);
+  return MARK_SCRIPT.slice(0, to > from ? to : undefined);
+})();
+
+describe('which screen program is the computer’s own', () => {
+  const asks = (program: string, args: string[]) => {
+    const code = `${helpers}
+program = lambda pid: ${JSON.stringify(program)}
+argv = lambda pid: ${JSON.stringify([program, ...args])}
+print(desktop_part(1))`;
+    const out = spawnSync('python3', ['-I', '-c', code], { encoding: 'utf8' });
+    if (!out.stdout.trim()) throw new Error(out.stderr.slice(-600));
+    return out.stdout.trim();
+  };
+  const base = ['-display', ':99', '-rfbport', '5900', '-localhost', '-forever', '-shared', '-nopw', '-quiet'];
+  const python = have('python3') ? it : it.skip;
+
+  python('knows x11vnc as started before and as started now (with -threads), and nothing started any other way', () => {
+    expect(asks('/usr/bin/x11vnc', base)).toBe('True');
+    expect(asks('/usr/bin/x11vnc', [...base, '-threads'])).toBe('True');
+    expect(asks('/usr/bin/x11vnc', [...base, '-threads', '-passwd', 'x'])).toBe('False');
+    expect(asks('/usr/bin/x11vnc', [...base, '-gui'])).toBe('False');
+    expect(asks('/usr/bin/x11vnc', ['-display', ':98', ...base.slice(2)])).toBe('False');
+  });
+});
+
 /** The files a scenario needs: the fence and the mark script, in a folder the normal user can read. */
 const prepare = (name: string) => {
   const dir = join(folder, name);
