@@ -2028,9 +2028,11 @@ run('the broker, the fence and keep-awake, in a real database', () => {
     it('does nothing on a machine that is not working, and handing back does not run it', async () => {
       const { sara } = await running();
       await takeOver(sara.brickId, sara.id, NOW);
-      const before = fake.commands.length;
+      // What the fence runs (its stop and its check), not the Home page's status write (the take over writes it once the person has the computer)
+      const fenceRuns = () => fake.commands.filter((entry) => isFenceCommand(entry.command)).length;
+      const before = fenceRuns();
       await handBack(sara.brickId, sara.id);
-      expect(fake.commands.length).toBe(before);
+      expect(fenceRuns()).toBe(before);
       await stopJobFor(sara.brickId, sara.id, NOW);
       expect(await fenceMachine(sara.brickId)).toBe('skipped');
     });

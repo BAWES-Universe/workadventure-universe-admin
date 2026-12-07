@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/brick-check-records', () => {
   const actual = jest.requireActual('@/lib/brick-check-records');
-  return { ...actual, checkpointsOf: jest.fn(actual.checkpointsOf) };
+  return { ...actual, checkpointsOf: jest.fn(actual.checkpointsOf), recordTold: jest.fn(actual.recordTold) };
 });
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
 
@@ -109,6 +109,26 @@ run('what a check has already raised, in a real database', () => {
     expect(await prisma.brickCheckRecord.findMany({ where: { itemId: item.id } })).toEqual([expect.objectContaining({ ref: 'm-9', toldState: 'failed', toldAt: at(HOUR + 2 * MIN) })]);
   });
 
+  it('a delivery mark still stands when keeping what it carried fails: it keeps the event, and the run report keeps what it carried afterwards', async () => {
+    const tessa = await person('tessa');
+    const item = await inbox(tessa);
+    const first = await next(item.id, at(HOUR + MIN));
+    // Keeping the records fails this once (the database refuses it): the mark must still be written, or the message could be sent twice
+    (recordsModule.recordTold as jest.Mock).mockRejectedValueOnce(new Error('could not keep'));
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await markDelivered(first.runId, 'event-9', at(HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-99', state: 'failed' }]))).toMatchObject({ ok: true, first: true });
+    } finally {
+      error.mockRestore();
+    }
+    expect(await prisma.brickItemRun.findUniqueOrThrow({ where: { id: first.runId } })).toMatchObject({ deliveredEventId: 'event-9' });
+    expect(await prisma.brickCheckRecord.count({ where: { itemId: item.id } })).toBe(0);
+    // The same mark again is not a first one, and the run's own report brings what the message carried back
+    expect(await markDelivered(first.runId, 'event-9', at(HOUR + 2 * MIN))).toMatchObject({ ok: true, first: false });
+    await finishRun(first.runId, { attempt: first.attempt, state: 'done', outcome: 'spoke', complete: true, raised: [{ source: 'mail', ref: 'm-99', state: 'failed' }] }, at(HOUR + 3 * MIN));
+    expect(await prisma.brickCheckRecord.findMany({ where: { itemId: item.id } })).toEqual([expect.objectContaining({ ref: 'm-99', toldState: 'failed', toldAt: at(HOUR + 2 * MIN) })]);
+  });
+
   it('a run that lapsed after its message went out still has told what the message carried, and an older fact never replaces a newer one', async () => {
     const zain = await person('zain');
     const item = await inbox(zain);
@@ -175,6 +195,29 @@ run('what a check has already raised, in a real database', () => {
     await markDelivered(third.runId, 'event-b', at(3 * HOUR + 2 * MIN), told([{ source: 'mail', ref: 'm-300', state: 'paid' }]));
     await finishRun(third.runId, { attempt: third.attempt, state: 'done', outcome: 'spoke', complete: true, raised: [{ source: 'mail', ref: 'm-300', state: 'paid' }] }, at(3 * HOUR + 3 * MIN));
     expect(await prisma.brickCheckRecord.findMany({ where: { itemId: item.id } })).toEqual([expect.objectContaining({ ref: 'm-300', state: 'paid', toldState: 'paid', version: 2 })]);
+  });
+
+  it('a thing left out as already told is seen again only by a look that is not older, and the state it names is the latest seen', async () => {
+    const lena = await person('lena');
+    const item = await inbox(lena);
+    const first = await next(item.id, at(HOUR + MIN));
+    const scope = { id: first.runId, itemId: item.id, ownerId: lena.id, botId: lena.brickId };
+    const m = { source: 'mail', ref: 'm-410' };
+    await prisma.$transaction((tx) => recordTold(tx, scope, [{ ...m, state: 'failed' }], at(HOUR + 2 * MIN)));
+    // A newer look kept 3 h; a held write that took its time before it got the lock is older and must not move it back
+    await prisma.$transaction((tx) => recordSeen(tx, scope, [], [{ ...m, state: 'failed' }], at(3 * HOUR)));
+    await prisma.$transaction((tx) => recordSeen(tx, scope, [], [{ ...m, state: 'failed' }], at(2 * HOUR)));
+    expect(await prisma.brickCheckRecord.findFirstOrThrow({ where: { itemId: item.id } })).toMatchObject({ lastSeenAt: at(3 * HOUR), state: 'failed', version: 1 });
+
+    // Told as failed, then seen as paid and not told (a new version), then seen as failed again and left out: failed is what was seen last
+    await prisma.$transaction((tx) => recordSeen(tx, scope, [{ ...m, state: 'paid' }], [], at(4 * HOUR)));
+    expect(await prisma.brickCheckRecord.findFirstOrThrow({ where: { itemId: item.id } })).toMatchObject({ state: 'paid', toldState: 'failed', version: 2 });
+    await prisma.$transaction((tx) => recordSeen(tx, scope, [], [{ ...m, state: 'failed' }], at(5 * HOUR)));
+    expect(await prisma.brickCheckRecord.findFirstOrThrow({ where: { itemId: item.id } })).toMatchObject({ state: 'failed', toldState: 'failed', toldAt: at(HOUR + 2 * MIN), lastSeenAt: at(5 * HOUR), version: 3 });
+    // The same again changes no version, and an older look changes nothing
+    await prisma.$transaction((tx) => recordSeen(tx, scope, [], [{ ...m, state: 'failed' }], at(6 * HOUR)));
+    await prisma.$transaction((tx) => recordSeen(tx, scope, [], [{ ...m, state: 'paid' }], at(MIN)));
+    expect(await prisma.brickCheckRecord.findFirstOrThrow({ where: { itemId: item.id } })).toMatchObject({ state: 'failed', lastSeenAt: at(6 * HOUR), version: 3 });
   });
 
   it('is scoped to the one check: another check of the same person, and another person, are handed none of it', async () => {

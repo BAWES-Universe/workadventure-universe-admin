@@ -38,13 +38,15 @@ export function requestOrigin(request: Request): string | null {
  * origin where nothing is configured (local development).
  */
 export function ownOrigin(request: Request): string {
-  const configured = process.env.NEXT_PUBLIC_API_URL?.trim() || process.env.ADMIN_API_URL?.trim();
-  if (configured) {
+  // Each configured address is tried in order: one that is not an http(s) address does not hide a valid one after it
+  for (const candidate of [process.env.NEXT_PUBLIC_API_URL, process.env.ADMIN_API_URL]) {
+    const configured = candidate?.trim();
+    if (!configured) continue;
     try {
       const parsed = new URL(configured);
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.origin;
     } catch {
-      // not an address: fall through to the request's own origin
+      // not an address: try the next configured value
     }
   }
   return new URL(request.url).origin;

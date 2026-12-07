@@ -27,10 +27,11 @@ import {
   renewTransition,
   resumeTransition,
   sleep,
+  UNHELD_RETURN,
 } from '@/lib/computer-control';
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
-import { holdScreenWrites, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
+import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
@@ -4351,8 +4352,13 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
     if (changed + moved === 0 && held === 0) {
       // Nothing was the person's to take: control stays Brick's
       // The check goes in the same write that gives control back (a crash between two writes left a stale choice on the row), and only if this leader still finishes it
-      if (epoch !== null) await finishTransition(botId, 'fencing', epoch, 'agent', null);
-      else await setTakeOverCheck(botId, null);
+      // Control is Brick's again: Home gets what is true now (a final write the fence turned away is made, as the final one), only when this leader's own transition ended
+      if (epoch !== null) {
+        if (await finishTransition(botId, 'fencing', epoch, 'agent', null)) showAfterHandsChanged(botId);
+      } else {
+        await setTakeOverCheck(botId, null);
+        showAfterHandsChanged(botId);
+      }
       return 'idle';
     }
     if (!(await mine())) return 'lost';
@@ -4397,7 +4403,10 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
     await setTakeOverCheck(botId, accepted ? 'running' : null);
     return 'ready';
   }
-  return (await finishTransition(botId, 'fencing', epoch, 'human_ready', accepted ? 'running' : null)) ? 'ready' : 'lost';
+  const reached = await finishTransition(botId, 'fencing', epoch, 'human_ready', accepted ? 'running' : null);
+  // A status that changed while the fence held Home's writes off (a job that ended or began to wait) was not written: it is, now that the person has the computer
+  if (reached) showAfterHandsChanged(botId);
+  return reached ? 'ready' : 'lost';
 }
 
 /** The take over's second look at a computer that is already the person's: a job that joined after the fence is not left running under Brick's hands. */
@@ -4593,10 +4602,13 @@ async function finishReturn(botId: string, epoch: number | null, restart = false
   }
   if (epoch === null) {
     await setTakeOverCheck(botId, null);
+    showAfterHandsChanged(botId);
     return 'back';
   }
   // Control is Brick's again: what the check said about the person's time on the screen is over (cleared in the same write)
   if (!(await finishTransition(botId, 'returning', epoch, 'agent', null))) return 'lost';
+  // Home gets what is true now, whoever finished this return (the hand back, a request that found it, the sweep, a restart): a write the fence turned away is made as the final one
+  showAfterHandsChanged(botId);
   return 'back';
 }
 
@@ -4743,8 +4755,9 @@ export async function handBack(botId: string, ownerId: string): Promise<Control>
     await sleep(CONTROL_TIMING.pollMs);
   }
   const job = await prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], include: JOB_INCLUDE });
+  // Control is Brick's again: Home gets what is true now, whether or not a job is left (a final write a fence turned away is made here, as the final one)
+  showAfterHandsChanged(botId);
   if (!job) return { ok: false, reason: 'nothing_waiting' };
-  void showOnScreen(botId);
   return { ok: true, job: jobView(job) };
 }
 
@@ -4776,12 +4789,23 @@ export async function recoverControl(now: Date = new Date(), batch: number = SWE
       AND NOT EXISTS (SELECT 1 FROM "computer_jobs" j WHERE j."bot_id" = bc."bot_id" AND j."status" IN ('running', 'waiting'))
     ORDER BY bc."bot_id" ASC
     LIMIT ${batch}`);
-  const stuck = [...transitions, ...abandoned, ...unheld];
+  // A return that has no job to hand back to, whose lease was written for input that has since closed or lapsed: nothing is left to wait for, and releaseIfUnheld brings the lease down and ends it
+  const cut = new Date(Date.now() - 25);
+  const drained = await prisma.$queryRaw<Array<{ botId: string }>>(Prisma.sql`
+    SELECT bc."bot_id" AS "botId" FROM "brick_computers" bc
+    WHERE bc."control_state" = 'returning' AND bc."control_lease_until" > ${new Date()} AND bc."take_over_check" = ${UNHELD_RETURN}
+      AND (bc."human_input_until" IS NULL OR bc."human_input_until" <= ${cut})
+      AND NOT EXISTS (SELECT 1 FROM "brick_input_sockets" s WHERE s."bot_id" = bc."bot_id" AND s."until" > ${cut})
+      AND NOT EXISTS (SELECT 1 FROM "computer_jobs" j WHERE j."bot_id" = bc."bot_id" AND j."status" IN ('running', 'waiting'))
+    ORDER BY bc."bot_id" ASC
+    LIMIT ${batch}`);
+  const stuck = [...transitions, ...abandoned, ...unheld, ...drained];
   let finished = 0;
   for (const { botId } of stuck) {
     const row = await readControl(botId);
     if (!row) continue;
-    if (row.state === 'human_ready') {
+    if (row.state === 'human_ready' || (row.state === 'returning' && !leaseLapsed(row))) {
+      // A return whose lease is still running is only looked at for what it waits on: when that is over, it is ended (a leader that is still working keeps its transition)
       await releaseIfUnheld(botId).catch(() => undefined);
       continue;
     }

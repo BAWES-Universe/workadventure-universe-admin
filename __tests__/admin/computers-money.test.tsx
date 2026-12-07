@@ -33,7 +33,8 @@ describe('Computers and money (read only)', () => {
     answer(404, { error: 'Not found' });
     const { container } = render(<ComputersAndMoney />);
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
-    await waitFor(() => expect(container.querySelector('[role="status"]')).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+    expect(screen.queryByRole('region', { name: 'Computers and money' })).toBeNull();
     expect(container).toBeEmptyDOMElement();
   });
 
@@ -52,8 +53,13 @@ describe('Computers and money (read only)', () => {
   it('reads only: it asks once with a GET and offers nothing to save', async () => {
     answer(200, view());
     render(<ComputersAndMoney />);
-    await screen.findByTestId('computers-money');
+    expect(await screen.findByRole('region', { name: 'Computers and money' })).toBeInTheDocument();
+    // Exactly one request, to the read-only route, a GET (no method or body is sent) and never cached
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/admin/computer-money');
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ cache: 'no-store' });
+    expect(fetchMock.mock.calls[0][1]?.method ?? 'GET').toBe('GET');
+    expect(fetchMock.mock.calls[0][1]?.body).toBeUndefined();
     expect(screen.queryByRole('button')).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
   });
@@ -142,7 +148,7 @@ describe('Computers and money (read only)', () => {
   it('says the calls with no price yet, once, without a promise about them', async () => {
     answer(200, view());
     render(<ComputersAndMoney />);
-    expect(await screen.findByTestId('money-unpriced')).toHaveTextContent('7 model calls with no price yet');
+    expect(await screen.findByTestId('money-unpriced')).toHaveTextContent('7 computer events with no price yet');
   });
 
   it('opens the cross-check by itself when the two counts differ', async () => {

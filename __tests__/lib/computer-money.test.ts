@@ -48,6 +48,7 @@ jest.mock('@/lib/computer-provider', () => ({ getComputerProvider: jest.fn(() =>
 import { envelopeIn } from '@/lib/meter-allowance';
 import { computersArePaused } from '@/lib/capability-pause';
 import { isWindingDown } from '@/lib/computer';
+import { getComputerProvider } from '@/lib/computer-provider';
 
 const envelope = (over: Partial<Envelope> = {}): Envelope => ({
   committedMicros: 290_000,
@@ -121,6 +122,17 @@ describe('what blocks new work', () => {
     expect(line.headline).toMatch(/cannot cover the next step/);
   });
   it('says every slot is busy only when money is fine', () => expect(base({ running: 3 }).state).toBe('slots_busy'));
+  it('asks for exactly what a start reserves, not more: a small real start fits where one usual call would not', () => {
+    // 10 minutes at 100 micros a minute is 1,000; 10,000 is left, and a usual model call (20,000) is not what a start asks for
+    const line = base({ startRoomMicros: 1_087 }, budgetPartsOf(envelope({ totalMicros: 0 }), 2_400_000 + 10_000, 60_000));
+    expect(line.state).toBe('open');
+  });
+  it('says there is no provider instead of open when none is set up, whatever the budget', () => {
+    const line = base({ providerReady: false });
+    expect(line.state).toBe('no_provider');
+    expect(line.headline).toMatch(/no computer provider/);
+    expect(base({ providerReady: true }).state).toBe('open');
+  });
   it('does not say open when the money left cannot cover the first stretch a start asks for', () => {
     // 10 minutes at 6,000 micros a minute is 60,000; 40,000 is left
     const line = base({ startRoomMicros: 60_000 }, budgetPartsOf(envelope({ totalMicros: 0 }), 2_400_000 + 40_000, 60_000));
@@ -210,6 +222,12 @@ describe('the read-only look', () => {
     expect(view.work.state).toBe('open');
     (isWindingDown as jest.Mock).mockRejectedValueOnce(new Error('db down'));
     await expect(readComputerMoney(new Date('2026-12-04T18:00:00Z'))).rejects.toThrow('db down');
+  });
+
+  it('shows no provider as such, not as a start that can go ahead', async () => {
+    (getComputerProvider as jest.Mock).mockReturnValueOnce(null);
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect(view.work.state).toBe('no_provider');
   });
 
   it('counts the slots as admission does (held rooms), not the job table', async () => {
