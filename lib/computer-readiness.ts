@@ -44,7 +44,7 @@ export function poolCheck(status: PoolStatus | null, now: Date = new Date()): Ch
  * only: nothing is made, woken or paid for. What cannot be seen from here (the bot server answering at its public address) is proven
  * by a command run from a real computer, not guessed.
  */
-export async function computerReadiness(): Promise<Readiness> {
+export async function computerReadiness(now: Date = new Date()): Promise<Readiness> {
   const checks: Check[] = [];
   const provider = getComputerProvider();
   if (!provider) {
@@ -95,8 +95,8 @@ export async function computerReadiness(): Promise<Readiness> {
   const giveBack = await giveBackReadiness().catch(() => ({ ok: false, detail: 'The give-back settings could not be checked' }));
   checks.push({ name: 'give-backs', ...giveBack });
   // The pool: ready is not true while every new call would be refused for it
-  const pool = await poolStatusNow().catch(() => null);
-  checks.push(poolCheck(pool));
+  const pool = await poolStatusNow(now).catch(() => null);
+  checks.push(poolCheck(pool, now));
   const winding = await isWindingDown();
   checks.push({ name: 'wind-down', ok: !winding, detail: winding ? 'A wind-down is on: no computer takes new work' : 'No wind-down is on' });
   const paused = await computersArePaused();

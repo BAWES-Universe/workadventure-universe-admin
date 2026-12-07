@@ -159,24 +159,27 @@ const DESTINATION_CHARS = /^[\p{L}\p{M}\p{N}\s.,'’&@:/_()-]+$/u;
 
 /**
  * The evidence of a send, upload, payment or submit, read as a destination or not at all: a short name of a place ("evisa.example", "ali@example.test", "the embassy desk").
- * What was in it never counts as one: anything long, any run of three digits or more (a passport, an account, a card, a phone, a date of birth), any long mixed letters-and-digits
+ * What was in it never counts as one: anything long, three digits or more in all, in any script (a passport, an account, a card, a phone, a date of birth), any long mixed letters-and-digits
  * word that is not a site or an address (a reference or an id), or any character a place is not written with. Free words cannot be proved to be a place, so the caller's rule stays that the evidence is where it went and never what was in it.
  */
 function destinationOf(evidence: string): string | null {
   const text = evidence.replace(/\s+/g, ' ').trim();
   if (!text || Array.from(text).length > DESTINATION_MAX || !DESTINATION_CHARS.test(text)) return null;
-  if (/\d{3,}/.test(text)) return null;
-  if (text.split(' ').some((token) => token.length >= 6 && !/[.@]/.test(token) && /\p{L}/u.test(token) && /\d/.test(token))) return null;
+  // Digits of any script (٠١٢٣, fullwidth, Devanagari) count, wherever they sit: three or more in all is a number or a date (01/02/90, 12-3-1990), never a place
+  const digits = (text.match(/\p{Nd}/gu) ?? []).length;
+  if (digits >= 3) return null;
+  if (text.split(' ').some((token) => token.length >= 6 && !/[.@]/.test(token) && /\p{L}/u.test(token) && /\p{Nd}/u.test(token))) return null;
   return text;
 }
 
 /**
- * Where an effect went, as one short clean phrase. For details the evidence is "what, separator, where": only where is said. For every other kind the evidence
- * is read as a destination or not at all: whatever a caller put there, only a place can reach the report.
+ * Where an effect went, as one short clean phrase. For details the evidence is "what, separator, where": only where is said. For every kind the text that is said is
+ * read as a destination or not at all: whatever a caller put there, only a place can reach the report.
  */
 function whereOf(kind: string, evidence: string | null): string | null {
   if (!evidence) return null;
-  const raw = kind === 'details' ? (evidence.split(DETAILS_SEPARATOR)[1] ?? '') : destinationOf(evidence);
+  // The same rule for every kind: the part that says where is a place or nothing (a details row's "where" is a caller's text too)
+  const raw = destinationOf(kind === 'details' ? (evidence.split(DETAILS_SEPARATOR)[1] ?? '') : evidence);
   return raw === null ? null : cleanEndNote(raw, WHERE_MAX);
 }
 
