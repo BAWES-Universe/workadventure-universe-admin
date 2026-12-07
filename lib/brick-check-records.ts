@@ -41,7 +41,8 @@ const raisedOne = z
  * refused because of what it listed.
  */
 export const raisedSchema = z.preprocess(
-  (value) => (Array.isArray(value) ? value.filter((one) => raisedOne.safeParse(one).success).slice(0, MAX_HANDED_RECORDS) : value),
+  // Anything that is not a list (null, a string, an object) counts as nothing listed, not as a reason to refuse the report.
+  (value) => (Array.isArray(value) ? value.filter((one) => raisedOne.safeParse(one).success).slice(0, MAX_HANDED_RECORDS) : []),
   z.array(raisedOne).max(MAX_HANDED_RECORDS)
 );
 export type Raised = z.infer<typeof raisedOne>[];
