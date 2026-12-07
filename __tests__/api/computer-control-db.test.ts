@@ -12,8 +12,14 @@ import { randomUUID } from 'node:crypto';
 
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
+// The real Home page writer, watched: what is asked of it when the hands change
+jest.mock('@/lib/computer-screen-home', () => {
+  const actual = jest.requireActual('@/lib/computer-screen-home');
+  return { ...actual, showAfterHandsChanged: jest.fn(actual.showAfterHandsChanged) };
+});
 
 import { prisma } from '@/lib/db';
+import { showAfterHandsChanged } from '@/lib/computer-screen-home';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
@@ -21,7 +27,7 @@ import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/compute
 import { isFenceCheckCommand, isFenceCommand } from '@/lib/computer-fence-script';
 const isPlainFence = (command: string) => isFenceCommand(command) && !isFenceCheckCommand(command);
 import { fenceMachine, finishJob, giveComputer, handBack, recoverControl, requestHandover, startJob, sweepComputers, takeOver, planEffect, fillInDetails } from '@/lib/computer';
-import { authorizeHumanInput, beginTransition, CONTROL_TIMING, finishTransition, readControl, releaseIfUnheld } from '@/lib/computer-control';
+import { authorizeHumanInput, beginTransition, CONTROL_TIMING, closeInputSocket, drainHumanInput, finishTransition, readControl, releaseIfUnheld } from '@/lib/computer-control';
 import { checkScreen, openScreen, releaseScreen, screenTicket, switchScreen } from '@/lib/computer-screen';
 import { mintJobToken, verifyJobToken } from '@/lib/computer-token';
 import { prepareJob, startTurn } from '@/lib/computer-broker';
@@ -598,6 +604,196 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
         }
       }
     }, 60_000);
+  });
+
+  describe('the release and a grant, in both lock orders (no grant between the lease read and the state update)', () => {
+    const gate = () => {
+      let open: () => void = () => undefined;
+      const wait = new Promise<void>((resolve) => (open = resolve));
+      return { open, wait };
+    };
+    const ready = async (name: string) => {
+      const { sara, jobId } = await running(name);
+      await takeOver(sara.brickId, sara.id, NOW);
+      const epoch = (await readControl(sara.brickId))?.epoch as number;
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      return { sara, epoch };
+    };
+
+    for (const named of [true, false]) {
+      it(`${named ? 'a named' : 'an unnamed'} grant that is in flight (written, not yet committed) is waited for by the release, and its lease covers it`, async () => {
+        const { sara, epoch } = await ready(named ? 'gate-n1' : 'gate-u1');
+        const written = gate();
+        const commit = gate();
+        // The grant takes the computer's row first and writes, as a grant does, and holds its transaction open
+        const grant = prisma.$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${sara.brickId} FOR SHARE`;
+            if (named) await tx.brickInputSocket.create({ data: { id: 'g-1', botId: sara.brickId, epoch, until: new Date(Date.now() + 60_000) } });
+            else await tx.$executeRaw`UPDATE "brick_computers" SET "human_input_until" = ${new Date(Date.now() + 60_000)} WHERE "bot_id" = ${sara.brickId}`;
+            written.open();
+            await commit.wait;
+          },
+          { timeout: 30_000 },
+        );
+        await written.wait;
+        const release = releaseIfUnheld(sara.brickId);
+        // The release is shown waiting for the row: it takes it before it reads what was granted
+        await waitUntilBlockedOnLock(1);
+        commit.open();
+        await grant;
+        expect(await release).toBe(false);
+        const after = await readControl(sara.brickId);
+        expect(after?.state).toBe('returning');
+        expect(after?.leaseUntil?.getTime()).toBeGreaterThan(Date.now() + 50_000);
+      }, 30_000);
+
+      it(`${named ? 'a named' : 'an unnamed'} grant that comes while the release holds the computer's row waits for it, and is refused once control has moved`, async () => {
+        const { sara, epoch } = await ready(named ? 'gate-n2' : 'gate-u2');
+        const holding = gate();
+        const finish = gate();
+        // The release's own first step: the row held for update, the state moved only when it is let go
+        const moving = prisma.$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${sara.brickId} FOR UPDATE`;
+            holding.open();
+            await finish.wait;
+            await tx.brickComputer.updateMany({ where: { botId: sara.brickId, controlState: 'human_ready', controlEpoch: epoch }, data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: new Date(Date.now() + 100) } });
+          },
+          { timeout: 30_000 },
+        );
+        await holding.wait;
+        const grant = authorizeHumanInput(sara.brickId, epoch, 60_000, named ? 'g-2' : undefined);
+        await waitUntilBlockedOnLock(1);
+        finish.open();
+        await moving;
+        expect(await grant).toBe(false);
+        expect(await prisma.brickInputSocket.count({ where: { botId: sara.brickId } })).toBe(0);
+        expect((await readControl(sara.brickId))?.humanInputUntil).toBeNull();
+      }, 30_000);
+    }
+  });
+
+  describe('closed sockets and the return to Brick', () => {
+    it('a closed socket keeps its row while its epoch can still authorize input, so a late check cannot open it again; the row goes once the epoch is over', async () => {
+      const { sara } = await running();
+      await takeOver(sara.brickId, sara.id, NOW);
+      const epoch = (await readControl(sara.brickId))?.epoch as number;
+      expect(await authorizeHumanInput(sara.brickId, epoch, 10_000, 'tab-a')).toBe(true);
+      expect(await closeInputSocket(sara.brickId, 'tab-a', epoch)).toBe(true);
+      // The row's time ran out long ago, and another Brick's hand back (any drain) cleans up: this row is still the proof that this socket was closed
+      await prisma.brickInputSocket.updateMany({ where: { botId: sara.brickId }, data: { until: new Date(Date.now() - 5 * 60_000) } });
+      await drainHumanInput(sara.brickId);
+      expect(await prisma.brickInputSocket.count({ where: { botId: sara.brickId, id: 'tab-a' } })).toBe(1);
+      // A delayed check with the same name does not give a second lease
+      expect(await authorizeHumanInput(sara.brickId, epoch, 10_000, 'tab-a')).toBe(false);
+      expect(await prisma.brickInputSocket.findFirstOrThrow({ where: { botId: sara.brickId, id: 'tab-a' } })).toMatchObject({ until: expect.any(Date) });
+      // Once the epoch cannot authorize input any more (the computer left human_ready), it is only a row to forget
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'agent', controlEpoch: epoch + 1 } });
+      await drainHumanInput(sara.brickId);
+      expect(await prisma.brickInputSocket.count({ where: { botId: sara.brickId } })).toBe(0);
+    });
+
+    it('a no-job return ends once every named socket has closed, not when the lease written at the transition runs out; and the sweep ends it too', async () => {
+      for (const bySweep of [false, true]) {
+        const { sara, jobId } = await running(bySweep ? 'sweep' : 'again');
+        await takeOver(sara.brickId, sara.id, NOW);
+        const epoch = (await readControl(sara.brickId))?.epoch as number;
+        const name = bySweep ? 'tab-sweep' : 'tab-again';
+        expect(await authorizeHumanInput(sara.brickId, epoch, 60_000, name)).toBe(true);
+        await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+        // No job left: control goes back through returning, with a lease that covers the open socket (a minute)
+        expect(await releaseIfUnheld(sara.brickId)).toBe(false);
+        const returning = await readControl(sara.brickId);
+        expect(returning?.state).toBe('returning');
+        expect(returning?.leaseUntil?.getTime()).toBeGreaterThan(Date.now() + 50_000);
+        // The socket closes: its row is cut to the settle time, so the return is over a moment later, not after the minute
+        expect(await closeInputSocket(sara.brickId, name, epoch)).toBe(true);
+        await pause(CONTROL_TIMING.settleMs + 80);
+        if (bySweep) {
+          await recoverControl(new Date(Date.now() + 1000));
+          expect((await readControl(sara.brickId))?.state).toBe('agent');
+        } else {
+          expect(await releaseIfUnheld(sara.brickId)).toBe(true);
+          expect((await readControl(sara.brickId))?.state).toBe('agent');
+        }
+      }
+    });
+
+    it('leaves a restart that is being led alone: no job and no input is no reason to take its lease or end it', async () => {
+      const { sara, jobId } = await running('restart');
+      await takeOver(sara.brickId, sara.id, NOW);
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      const epoch = (await readControl(sara.brickId))?.epoch as number;
+      const lease = new Date(Date.now() + 5 * 60_000);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: lease, takeOverCheck: 'restarting' } });
+      expect(await releaseIfUnheld(sara.brickId)).toBe(false);
+      await recoverControl(new Date(Date.now() + 1000));
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: lease, takeOverCheck: 'restarting' });
+    });
+
+    it('leaves an ordinary hand back that is being led alone: its leader still holds the lease until its own fence is done (no job is admitted meanwhile)', async () => {
+      const { sara, jobId } = await running('leader');
+      await takeOver(sara.brickId, sara.id, NOW);
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      const before = await readControl(sara.brickId);
+      // The person's own hand back began: a leader holds the return and is working on its fence (nothing granted, no job left)
+      const epoch = await beginTransition(sara.brickId, 'human_ready', before?.epoch as number, 'returning');
+      expect(epoch).not.toBeNull();
+      const led = await readControl(sara.brickId);
+      expect(await releaseIfUnheld(sara.brickId)).toBe(false);
+      await recoverControl(new Date(Date.now() + 1000));
+      const after = await readControl(sara.brickId);
+      expect(after).toMatchObject({ state: 'returning', epoch });
+      expect(after?.leaseUntil?.getTime()).toBe(led?.leaseUntil?.getTime());
+    });
+
+    it('the Home page is told when a return ends without a hand back request waiting on it: the sweep finishing a hand back, and a release ending a lapsed return', async () => {
+      const shown = showAfterHandsChanged as jest.Mock;
+      for (const bySweep of [true, false]) {
+        const { sara, jobId } = await running(bySweep ? 'shown-sweep' : 'shown-release');
+        await takeOver(sara.brickId, sara.id, NOW);
+        await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+        const before = await readControl(sara.brickId);
+        // A return whose leader is gone: its lease ran out
+        await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'returning', controlEpoch: (before?.epoch as number) + 1, controlLeaseUntil: new Date(Date.now() - 1000), takeOverCheck: null } });
+        shown.mockClear();
+        if (bySweep) await recoverControl(new Date(Date.now() + 1000));
+        else expect(await releaseIfUnheld(sara.brickId)).toBe(true);
+        expect((await readControl(sara.brickId))?.state).toBe('agent');
+        expect(shown).toHaveBeenCalledWith(sara.brickId);
+      }
+    });
+
+    it('the Home page is told when a take over finds nothing to take (the last job ended while it was fencing) and control goes straight back to Brick', async () => {
+      const shown = showAfterHandsChanged as jest.Mock;
+      const { sara, jobId } = await running('idle-fence');
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      shown.mockClear();
+      await takeOver(sara.brickId, sara.id, NOW);
+      expect((await readControl(sara.brickId))?.state).toBe('agent');
+      expect(shown).toHaveBeenCalledWith(sara.brickId);
+    });
+
+    it('a return that the release itself began (nobody leads it) is the only one whose lease comes down', async () => {
+      const { sara, jobId } = await running('released');
+      await takeOver(sara.brickId, sara.id, NOW);
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      expect(await releaseIfUnheld(sara.brickId)).toBe(true);
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ controlState: 'agent', controlLeaseUntil: null, takeOverCheck: null });
+    });
+
+    it('does not end a return early while a named socket is still open', async () => {
+      const { sara, jobId } = await running('open');
+      await takeOver(sara.brickId, sara.id, NOW);
+      const epoch = (await readControl(sara.brickId))?.epoch as number;
+      await authorizeHumanInput(sara.brickId, epoch, 60_000, 'tab-open');
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      expect(await releaseIfUnheld(sara.brickId)).toBe(false);
+      await recoverControl(new Date(Date.now() + 1000));
+      expect(await releaseIfUnheld(sara.brickId)).toBe(false);
+      expect((await readControl(sara.brickId))?.state).toBe('returning');
+    });
   });
 
   describe('ending a job that the person holds', () => {

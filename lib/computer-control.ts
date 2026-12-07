@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { showAfterHandsChanged } from '@/lib/computer-screen-home';
 
 /**
  * Who may act on a Brick's computer, kept as ONE durable state per computer (audit F02, A17/A18). The mouse and keyboard never belong
@@ -199,6 +200,18 @@ export async function humanInputAllowed(botId: string, epoch: number): Promise<b
 }
 
 /**
+ * Forgets the socket rows that are over: their time ran out a minute ago AND their epoch can no longer authorize input (the computer is not `human_ready` under it).
+ * A socket that is closed under the epoch the person still holds keeps its row: it is what refuses a late check made with a ticket that is still valid, so
+ * that check cannot open the same socket again and give a second input lease. Fresh names are needed for every new stretch of input.
+ */
+async function dropDeadSockets(): Promise<void> {
+  await prisma.$executeRaw(Prisma.sql`
+    DELETE FROM "brick_input_sockets" s
+    WHERE s."until" < ${new Date(Date.now() - 60_000)}
+      AND NOT EXISTS (SELECT 1 FROM "brick_computers" c WHERE c."bot_id" = s."bot_id" AND c."control_state" = 'human_ready' AND c."control_epoch" = s."epoch")`);
+}
+
+/**
  * After a hand back has ended the person's authorization, waits out what was already granted: every socket that was authorized has said it is closed
  * (and proved nothing of what it sent is still on its way), or been told no, or its lease has lapsed. Only then may Brick resume. Nothing can extend
  * the grants any more (they are only given while `human_ready`).
@@ -209,7 +222,7 @@ export async function drainHumanInput(botId: string): Promise<void> {
     const until = await inputGrantedUntilMs(botId);
     const left = until + 25 - Date.now();
     if (until === 0 || left <= 0) {
-      await prisma.brickInputSocket.deleteMany({ where: { until: { lt: new Date(Date.now() - 60_000) } } }).catch(() => undefined);
+      await dropDeadSockets().catch(() => undefined);
       return;
     }
     await sleep(Math.min(left, CONTROL_TIMING.drainPollMs));
@@ -230,6 +243,9 @@ export async function agentMayAct(botId: string, db: Pick<Prisma.TransactionClie
   const row = await db.brickComputer.findUnique({ where: { botId }, select: { controlState: true } });
   return !row || row.controlState === 'agent';
 }
+
+/** The mark on a return that `releaseIfUnheld` began, which nobody leads (the take over check is not shown for it). */
+export const UNHELD_RETURN = 'unheld';
 
 /**
  * A computer left `human_ready` after its jobs are over has no person holding it: it goes back to Brick's so the next job can start. It goes
@@ -253,7 +269,8 @@ export async function releaseIfUnheld(botId: string): Promise<boolean> {
       // The epoch moves: an input ticket made for the person who was holding it is dead, and nothing can extend what was granted
       const { count } = await tx.brickComputer.updateMany({
         where: { botId, controlState: 'human_ready', controlEpoch: epoch },
-        data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: new Date(until) },
+        // `unheld` says nobody leads this return: it was made here, for a computer left with no jobs, and only such a return has its lease brought down below
+        data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: new Date(until), takeOverCheck: UNHELD_RETURN },
       });
       return count === 1;
     });
@@ -262,10 +279,29 @@ export async function releaseIfUnheld(botId: string): Promise<boolean> {
     control = now;
     if (moved) break;
   }
+  // The return's lease was written once, from the grants read when control moved. A named socket that closed since has cut its own row short, so the grants are read AGAIN
+  // here and the lease comes down to the moment the last of them is over (never up: nothing can be granted any more). Without this Brick would wait out the first lease
+  if (control.state === 'returning' && control.leaseUntil) {
+    const granted = await inputGrantedUntilMs(botId);
+    const over = granted > 0 ? granted + 25 : Date.now();
+    if (control.leaseUntil.getTime() > over) {
+      const { count } = await prisma.brickComputer.updateMany({
+        // Only a return this function began (`unheld`). An ordinary hand back, or a restart, has a leader who works under its lease until its own fence is done (Brick must not be
+        // admitted before that), and renews it itself
+        where: { botId, controlState: 'returning', controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil, takeOverCheck: UNHELD_RETURN },
+        data: { controlLeaseUntil: new Date(over) },
+      });
+      if (count === 1) control = { ...control, leaseUntil: new Date(over) };
+    }
+  }
   // No jobs to hand back: only a hand back whose lease has run out (nobody is finishing it) is ended here
   if (control.state === 'returning' && leaseLapsed(control)) {
     const { count } = await prisma.brickComputer.updateMany({ where: { botId, controlState: 'returning', controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil }, data: { controlState: 'agent', controlLeaseUntil: null, takeOverCheck: null } });
-    if (count === 1) return true;
+    if (count === 1) {
+      // Control is Brick's again, and nobody who asked for it is waiting on this: Home gets what is true now
+      showAfterHandsChanged(botId);
+      return true;
+    }
   }
   return (await readControl(botId))?.state === 'agent';
 }

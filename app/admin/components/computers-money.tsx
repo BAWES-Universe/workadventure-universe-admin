@@ -317,7 +317,7 @@ export function ComputersAndMoney() {
       <Value label="Safety reserve and disk price" testId="money-reserve" value={`${settings.reserveMicros === null ? '—' : money(settings.reserveMicros)} reserve`} hint={settings.storageMicrosPerGbMonth === null ? 'Disk price not set.' : `Kept disks cost ${money(settings.storageMicrosPerGbMonth)} per GB a month.`} />
 
       {view.unpricedCalls > 0 && (
-        <Line icon="unknown" title={`${plural(view.unpricedCalls, 'model call')} with no price yet this month`} testId="money-unpriced">
+        <Line icon="unknown" title={`${plural(view.unpricedCalls, 'computer event')} with no price yet this month`} testId="money-unpriced">
           Today these count as $0 in the totals above and in the member’s allowance; the room held for them was closed when they ended. A separate, tested correction handles them; nothing about it is switched on here.
         </Line>
       )}

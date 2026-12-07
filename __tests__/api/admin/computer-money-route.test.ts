@@ -4,7 +4,8 @@ import { getSessionUser } from '@/lib/auth-session';
 import { readComputerMoney } from '@/lib/computer-money';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
-jest.mock('@/lib/computer-money', () => ({ readComputerMoney: jest.fn() }));
+// The real switch (it lives in lib/computer-money.ts, never as an export of the route file: a route file may export only methods and route settings)
+jest.mock('@/lib/computer-money', () => ({ readComputerMoney: jest.fn(), computerMoneyScreenOn: () => process.env.COMPUTER_MONEY_SCREEN === 'on' }));
 
 const get = () => route.GET(new NextRequest('http://localhost:3333/api/admin/computer-money'));
 const previous = process.env.COMPUTER_MONEY_SCREEN;
@@ -16,6 +17,10 @@ afterEach(() => {
 });
 
 describe('GET /api/admin/computer-money', () => {
+  it('exports only what a route file may export', () => {
+    expect(Object.keys(route).sort()).toEqual(['GET', 'dynamic', 'runtime']);
+  });
+
   it('does not exist where it is not switched on', async () => {
     delete process.env.COMPUTER_MONEY_SCREEN;
     expect((await get()).status).toBe(404);
