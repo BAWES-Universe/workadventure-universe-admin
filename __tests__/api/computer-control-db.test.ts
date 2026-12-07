@@ -600,6 +600,74 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
     }, 60_000);
   });
 
+  describe('the release and a grant, in both lock orders (no grant between the lease read and the state update)', () => {
+    const gate = () => {
+      let open: () => void = () => undefined;
+      const wait = new Promise<void>((resolve) => (open = resolve));
+      return { open, wait };
+    };
+    const ready = async (name: string) => {
+      const { sara, jobId } = await running(name);
+      await takeOver(sara.brickId, sara.id, NOW);
+      const epoch = (await readControl(sara.brickId))?.epoch as number;
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      return { sara, epoch };
+    };
+
+    for (const named of [true, false]) {
+      it(`${named ? 'a named' : 'an unnamed'} grant that is in flight (written, not yet committed) is waited for by the release, and its lease covers it`, async () => {
+        const { sara, epoch } = await ready(named ? 'gate-n1' : 'gate-u1');
+        const written = gate();
+        const commit = gate();
+        // The grant takes the computer's row first and writes, as a grant does, and holds its transaction open
+        const grant = prisma.$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${sara.brickId} FOR SHARE`;
+            if (named) await tx.brickInputSocket.create({ data: { id: 'g-1', botId: sara.brickId, epoch, until: new Date(Date.now() + 60_000) } });
+            else await tx.$executeRaw`UPDATE "brick_computers" SET "human_input_until" = ${new Date(Date.now() + 60_000)} WHERE "bot_id" = ${sara.brickId}`;
+            written.open();
+            await commit.wait;
+          },
+          { timeout: 30_000 },
+        );
+        await written.wait;
+        const release = releaseIfUnheld(sara.brickId);
+        // The release is shown waiting for the row: it takes it before it reads what was granted
+        await waitUntilBlockedOnLock(1);
+        commit.open();
+        await grant;
+        expect(await release).toBe(false);
+        const after = await readControl(sara.brickId);
+        expect(after?.state).toBe('returning');
+        expect(after?.leaseUntil?.getTime()).toBeGreaterThan(Date.now() + 50_000);
+      }, 30_000);
+
+      it(`${named ? 'a named' : 'an unnamed'} grant that comes while the release holds the computer's row waits for it, and is refused once control has moved`, async () => {
+        const { sara, epoch } = await ready(named ? 'gate-n2' : 'gate-u2');
+        const holding = gate();
+        const finish = gate();
+        // The release's own first step: the row held for update, the state moved only when it is let go
+        const moving = prisma.$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${sara.brickId} FOR UPDATE`;
+            holding.open();
+            await finish.wait;
+            await tx.brickComputer.updateMany({ where: { botId: sara.brickId, controlState: 'human_ready', controlEpoch: epoch }, data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: new Date(Date.now() + 100) } });
+          },
+          { timeout: 30_000 },
+        );
+        await holding.wait;
+        const grant = authorizeHumanInput(sara.brickId, epoch, 60_000, named ? 'g-2' : undefined);
+        await waitUntilBlockedOnLock(1);
+        finish.open();
+        await moving;
+        expect(await grant).toBe(false);
+        expect(await prisma.brickInputSocket.count({ where: { botId: sara.brickId } })).toBe(0);
+        expect((await readControl(sara.brickId))?.humanInputUntil).toBeNull();
+      }, 30_000);
+    }
+  });
+
   describe('closed sockets and the return to Brick', () => {
     it('a closed socket keeps its row while its epoch can still authorize input, so a late check cannot open it again; the row goes once the epoch is over', async () => {
       const { sara } = await running();
