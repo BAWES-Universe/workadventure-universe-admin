@@ -281,7 +281,8 @@ export async function releaseIfUnheld(botId: string): Promise<boolean> {
     const over = granted > 0 ? granted + 25 : Date.now();
     if (control.leaseUntil.getTime() > over) {
       const { count } = await prisma.brickComputer.updateMany({
-        where: { botId, controlState: 'returning', controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil },
+        // Not a restart that is being led (`restarting`): its leader works under this lease for as long as the restart takes, and renews it itself
+        where: { botId, controlState: 'returning', controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil, OR: [{ takeOverCheck: null }, { takeOverCheck: { not: 'restarting' } }] },
         data: { controlLeaseUntil: new Date(over) },
       });
       if (count === 1) control = { ...control, leaseUntil: new Date(over) };

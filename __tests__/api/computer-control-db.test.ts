@@ -714,6 +714,18 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       }
     });
 
+    it('leaves a restart that is being led alone: no job and no input is no reason to take its lease or end it', async () => {
+      const { sara, jobId } = await running('restart');
+      await takeOver(sara.brickId, sara.id, NOW);
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      const epoch = (await readControl(sara.brickId))?.epoch as number;
+      const lease = new Date(Date.now() + 5 * 60_000);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: lease, takeOverCheck: 'restarting' } });
+      expect(await releaseIfUnheld(sara.brickId)).toBe(false);
+      await recoverControl(new Date(Date.now() + 1000));
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: lease, takeOverCheck: 'restarting' });
+    });
+
     it('does not end a return early while a named socket is still open', async () => {
       const { sara, jobId } = await running('open');
       await takeOver(sara.brickId, sara.id, NOW);

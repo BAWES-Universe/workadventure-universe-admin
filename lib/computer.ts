@@ -4784,7 +4784,7 @@ export async function recoverControl(now: Date = new Date(), batch: number = SWE
   const cut = new Date(Date.now() - 25);
   const drained = await prisma.$queryRaw<Array<{ botId: string }>>(Prisma.sql`
     SELECT bc."bot_id" AS "botId" FROM "brick_computers" bc
-    WHERE bc."control_state" = 'returning' AND bc."control_lease_until" > ${new Date()}
+    WHERE bc."control_state" = 'returning' AND bc."control_lease_until" > ${new Date()} AND (bc."take_over_check" IS NULL OR bc."take_over_check" <> 'restarting')
       AND (bc."human_input_until" IS NULL OR bc."human_input_until" <= ${cut})
       AND NOT EXISTS (SELECT 1 FROM "brick_input_sockets" s WHERE s."bot_id" = bc."bot_id" AND s."until" > ${cut})
       AND NOT EXISTS (SELECT 1 FROM "computer_jobs" j WHERE j."bot_id" = bc."bot_id" AND j."status" IN ('running', 'waiting'))
