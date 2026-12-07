@@ -27,7 +27,7 @@ import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/compute
 import { isFenceCheckCommand, isFenceCommand } from '@/lib/computer-fence-script';
 const isPlainFence = (command: string) => isFenceCommand(command) && !isFenceCheckCommand(command);
 import { fenceMachine, finishJob, giveComputer, handBack, recoverControl, requestHandover, startJob, sweepComputers, takeOver, planEffect, fillInDetails } from '@/lib/computer';
-import { authorizeHumanInput, beginTransition, CONTROL_TIMING, closeInputSocket, drainHumanInput, finishTransition, readControl, releaseIfUnheld } from '@/lib/computer-control';
+import { authorizeHumanInput, beginTransition, CONTROL_TIMING, closeInputSocket, drainHumanInput, finishTransition, readControl, releaseIfUnheld, resumeTransition, UNHELD_RETURN } from '@/lib/computer-control';
 import { checkScreen, openScreen, releaseScreen, screenTicket, switchScreen } from '@/lib/computer-screen';
 import { mintJobToken, verifyJobToken } from '@/lib/computer-token';
 import { prepareJob, startTurn } from '@/lib/computer-broker';
@@ -773,6 +773,27 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       await takeOver(sara.brickId, sara.id, NOW);
       expect((await readControl(sara.brickId))?.state).toBe('agent');
       expect(shown).toHaveBeenCalledWith(sara.brickId);
+    });
+
+    it('a lapsed return that nobody led (the release began it) is resumed as an ordinary return: its new leader keeps the lease, and the sweep does not end it under its leader; a restart keeps its check', async () => {
+      for (const check of [UNHELD_RETURN, 'restarting'] as const) {
+        const { sara, jobId } = await running(`resume-${check}`);
+        await takeOver(sara.brickId, sara.id, NOW);
+        await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+        const before = await readControl(sara.brickId);
+        // A return whose lease ran out, left by whoever began it
+        await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'returning', controlEpoch: (before?.epoch as number) + 1, controlLeaseUntil: new Date(Date.now() - 1000), takeOverCheck: check } });
+        const lapsed = await readControl(sara.brickId);
+        const epoch = await resumeTransition(sara.brickId, lapsed!);
+        expect(epoch).toBe((lapsed?.epoch as number) + 1);
+        const resumed = await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } });
+        // The resumed return has a leader now: only a restart's own check stays
+        expect(resumed.takeOverCheck).toBe(check === 'restarting' ? 'restarting' : null);
+        // The leader is working under its lease (no job, no input): neither the release nor the sweep may take the lease or end control
+        expect(await releaseIfUnheld(sara.brickId)).toBe(false);
+        await recoverControl(new Date(Date.now() + 1000));
+        expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ controlState: 'returning', controlEpoch: epoch, controlLeaseUntil: resumed.controlLeaseUntil });
+      }
     });
 
     it('a return that the release itself began (nobody leads it) is the only one whose lease comes down', async () => {

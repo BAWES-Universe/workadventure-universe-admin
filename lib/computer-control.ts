@@ -97,10 +97,13 @@ export async function beginTransition(botId: string, from: ControlState, expecte
  */
 export async function resumeTransition(botId: string, control: Control): Promise<number | null> {
   if (control.state !== 'fencing' && control.state !== 'returning') return null;
-  const { count } = await prisma.brickComputer.updateMany({
-    where: { botId, controlState: control.state, controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil },
-    data: { controlEpoch: control.epoch + 1, controlLeaseUntil: new Date(Date.now() + CONTROL_TIMING.leaseMs) },
-  });
+  const seen = { botId, controlState: control.state, controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil };
+  const data = { controlEpoch: control.epoch + 1, controlLeaseUntil: new Date(Date.now() + CONTROL_TIMING.leaseMs) };
+  // A return nobody led (`unheld`, begun by the release) has a leader from here on: the mark comes off in the same write, so the sweep's list of drained returns can never match
+  // a return that is being led and bring its lease down under it. Any other check (a restart's `restarting`, a take over's) stays
+  const led = await prisma.brickComputer.updateMany({ where: { ...seen, takeOverCheck: UNHELD_RETURN }, data: { ...data, takeOverCheck: null } });
+  if (led.count === 1) return control.epoch + 1;
+  const { count } = await prisma.brickComputer.updateMany({ where: seen, data });
   return count === 1 ? control.epoch + 1 : null;
 }
 
