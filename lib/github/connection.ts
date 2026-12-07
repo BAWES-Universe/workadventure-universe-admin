@@ -3,6 +3,7 @@ import { Prisma, type AppConnection } from '@prisma/client';
 import type { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
+import { ownOrigin } from '@/lib/origin-policy';
 import { takeRefreshLease } from '@/lib/mcp/oauth-refresh';
 import { gitHubRequest, type FetchLike } from '@/lib/github/api';
 import {
@@ -139,7 +140,8 @@ export function openState<T extends { kind: string; exp: number }>(token: string
  * sign-in window. Same rule as every other sign-in (lib/mcp/oauth-start.ts).
  */
 export function openerUrl(request: NextRequest, fallbackPath = '/admin'): string {
-  const { searchParams, origin } = new URL(request.url);
+  const { searchParams } = new URL(request.url);
+  const origin = ownOrigin(request);
   const asked = searchParams.get('redirectUrl');
   const allowed = [origin, ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').filter(Boolean)];
   if (asked) {

@@ -44,7 +44,12 @@ export interface AppRowValues {
 // Control characters (NUL above all, which the database refuses in text) never come from a real name or description: they are taken out of
 // every text the provider sends, so one bad App never fails the save of the whole list. Tabs and line breaks are tidied as spaces later.
 const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
-const str = (value: unknown): string => (typeof value === 'string' ? value.replace(CONTROL, '') : '');
+// Half of a character on its own (a UTF-16 surrogate with no partner, as a cut made elsewhere can leave): the database refuses it in the
+// list's JSON, which would fail the save of every App with it. It becomes the replacement character (U+FFFD), here, before any key, name
+// key or cut is made from the text. A whole pair (an emoji) is kept as it is.
+const LONE_HALF = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+/** Text the provider sent, made safe to keep: control characters out, a lone half of a character replaced. Anything that is not text is ''. */
+const str = (value: unknown): string => (typeof value === 'string' ? value.replace(CONTROL, '').replace(LONE_HALF, '\uFFFD') : '');
 /** The largest count the database keeps (a 4-byte integer): a count past it is not a real one. */
 const INT_MAX = 2_147_483_647;
 /** At most `max` characters, never cutting one in half (an emoji is two UTF-16 units). */

@@ -55,6 +55,7 @@ model User {
   bricksMet         BrickMet[]
   brickOffers       BrickOffer[]
   brickItems        BrickItem[] @relation("BrickItemOwner")
+  brickCheckRecords BrickCheckRecord[]
   brickTemplates    BrickTemplate[] @relation("BrickTemplateMaker")
   brickTemplatesPicked BrickTemplate[] @relation("BrickTemplatePickedBy")
   brickTemplateStars BrickTemplateStar[]
@@ -957,6 +958,7 @@ model Bot {
   computerCommands ComputerJobCommand[]
   home            BrickHome?
   brickItems      BrickItem[]
+  brickCheckRecords BrickCheckRecord[]
   template        BrickTemplate?
   madeFrom        BrickTemplateUse?
   reportNotes     BrickReportNote[]
@@ -1201,6 +1203,7 @@ model BrickItem {
   parent BrickItem?     @relation("BrickItemChecks", fields: [parentId], references: [id], onDelete: Cascade)
   checks BrickItem[]    @relation("BrickItemChecks")
   runs   BrickItemRun[]
+  records BrickCheckRecord[]
 
   @@index([ownerId, state])
   @@index([botId])
@@ -1246,6 +1249,8 @@ model BrickItemRun {
   // How the run was to be reported, kept with the delivery (what a goal that reached its outcome said, its progress, whether it waits): a
   // run handed out again after a restart reports that, not a plain "said". Null for a reminder and for a run from before this.
   deliveredReport  Json?     @map("delivered_report")
+  /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
+  complete         Boolean   @default(false)
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
 
@@ -1253,6 +1258,38 @@ model BrickItemRun {
   @@index([itemId, claimedAt])
   @@index([state, leaseUntil])
   @@map("brick_item_runs")
+}
+
+// What a check has already raised with its person, one row per thing (mock "tell once" 6 Dec, step 2): the source's own stable id for it,
+// never its subject or words. It is what lets the next run of the same check leave out what was already told, and say so when the thing
+// changed. Scoped to the owner, their Brick and the one check, so nothing is suppressed across checks. It goes with the check, the Brick
+// or the person (cascade). No time-based expiry is set: that is the owner's to choose.
+model BrickCheckRecord {
+  id          String    @id @default(uuid())
+  itemId      String    @map("item_id")
+  ownerId     String    @map("owner_id")
+  botId       String    @map("bot_id")
+  // Which app the id is from ("mail"): the same id in two apps is two things
+  source      String    @db.VarChar(40)
+  // The source's own id for the thing: opaque
+  ref         String    @db.VarChar(200)
+  // What it was last seen as (a short word like "failed" or "paid"), and how many times that changed
+  state       String    @default("seen") @db.VarChar(24)
+  version     Int       @default(1)
+  // What was last told to the person and when: set only once the message that carried it was delivered. A run that finished is not a message that was sent
+  toldState   String?   @map("told_state") @db.VarChar(24)
+  toldAt      DateTime? @map("told_at")
+  toldRunId   String?   @map("told_run_id")
+  firstSeenAt DateTime  @default(now()) @map("first_seen_at")
+  lastSeenAt  DateTime  @default(now()) @map("last_seen_at")
+
+  item  BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  owner User      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  bot   Bot       @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, source, ref])
+  @@index([itemId, lastSeenAt])
+  @@map("brick_check_records")
 }
 
 // A Brick shared as a template (game #2008, Brick 17). One row per Brick that was ever shared: sharing again after "Stop
@@ -3598,6 +3635,23 @@ model BrickComputer {
   @@map("brick_computers")
 }
 
+// One open screen socket that is allowed to send the person's input to a Brick's computer (lib/computer-control.ts). The bot server names each socket and asks for its
+// lease again every second or so; a hand back waits until every socket here has been told no, has said it is closed (and proved nothing is left on its way to the
+// computer), or has run out of time. A socket the bot server never closes (it died) simply runs out: the wait is then as long as it always was.
+model BrickInputSocket {
+  id        String   @db.VarChar(64)
+  botId     String   @map("bot_id")
+  epoch     Int
+  until     DateTime
+  // Set when the socket said it is closed: a closed socket is never granted again (its lease is only the short settle)
+  closedAt  DateTime? @map("closed_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // A name is only unique within its Brick: two Bricks may send the same one and neither can touch the other's row
+  @@id([botId, id])
+  @@map("brick_input_sockets")
+}
+
 // One versioned, encrypted copy of a Brick computer's home folder, made when the computer is packed away into cold storage. The newest two that were
 // restored on a clean computer and checked ("verified") are kept; everything else is cleaned up on a schedule. The object holds the folder's
 // tar.gz (encrypted, lib/agent37/saved-copies.ts); the manifest says what is in it and where it came from.
@@ -3740,6 +3794,9 @@ model ComputerJob {
   stepLabel      String?   @map("step_label") @db.VarChar(200)
   // What it waits for: details, signin, upload, pay, submit or answer
   waitingFor     String?   @map("waiting_for") @db.VarChar(10)
+  /// The job waited for its person at a step where something of theirs goes out or is paid (details, upload, pay, submit) at least once. Never cleared: Brick's report says "nothing was
+  /// sent or paid" only for a job like that, or one with an effect row, never for a job that sending or paying was never part of (a render, a search on its own computer).
+  outwardStep    Boolean   @default(false) @map("outward_step")
   // What Brick is ready to put in at the hand-over, and where: "Your name, passport number…" and "visa-portal.example". Brick
   // names it before it hands over; the person's one tap fills in exactly this and nothing else.
   readyWhat      String?   @map("ready_what") @db.VarChar(150)

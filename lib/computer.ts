@@ -27,9 +27,11 @@ import {
   renewTransition,
   resumeTransition,
   sleep,
+  UNHELD_RETURN,
 } from '@/lib/computer-control';
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
+import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
@@ -52,6 +54,7 @@ import {
   AFTER_TAKE_OVER,
   HOLDS_MACHINE,
   PERSON_ONLY,
+  outwardWait,
   costOfSeconds,
   givenBackJob,
   type FinishCause,
@@ -2431,6 +2434,8 @@ export async function reportProgressAs(jobId: string, progress: { stepDone: numb
   });
   // Activity: a new step the owner reported is kept in the job's list of steps (the same owner rule, in its own conditional write)
   if (done.count === 1) await appendStep(jobId, progress.label, owner);
+  // The step is on the Home page too (at most once in 10 seconds, the latest last)
+  if (done.count === 1) void showJobOnScreen(jobId, { quiet: true });
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, include: JOB_INCLUDE });
   return { job: job ? jobView(job) : null, applied: done.count === 1, superseded: !!job && !epochMatches(job.ownerEpoch, owner.epoch) };
 }
@@ -2909,7 +2914,11 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     const provider = providerFor(row);
     if (!row?.providerRef || !provider || row.machine !== 'working') return null;
     const holders = () => prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } });
-    if ((await holders()) > 0) return null;
+    if ((await holders()) > 0) {
+      // Another job holds the machine: the job that ended is no longer the one Home shows
+      void showOnScreen(botId);
+      return null;
+    }
     // The cleanup is claimed first (one at a time, a claim that was never let go is taken over after a while), and the holders are counted
     // again after: a job that took the machine before the claim is seen here, and one that comes after it waits for the cleanup in bringUp
     const now = new Date();
@@ -2919,7 +2928,10 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     });
     if (claim.count !== 1) return null;
     claimedAt = now;
-    if ((await holders()) > 0) return null;
+    if ((await holders()) > 0) {
+      void showOnScreen(botId);
+      return null;
+    }
     try {
       const listed = await provider.exec(row.providerRef, 'universe-files', { timeoutMs: 20_000 });
       if (listed.exitCode === 0 && !listed.truncated) {
@@ -2929,12 +2941,19 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     } catch (error) {
       console.error('[Computer] Could not list the files after a job:', error instanceof Error ? error.message : 'unknown');
     }
-    if ((await holders()) > 0) return taken;
+    if ((await holders()) > 0) {
+      void showOnScreen(botId);
+      return taken;
+    }
     const cleaned = await provider.exec(row.providerRef, 'universe-clean', { timeoutMs: 20_000 });
     // A profile that could not be removed stays marked on the machine, and the next start-up removes it before any job can use it
     if (cleaned.exitCode !== 0 || !/(^|\n)cleaned=1\s*$/.test(cleaned.stdout)) console.error('[Computer] The browser could not be cleared after a job; it is cleared before the next one');
     // The clean-up brought a new browser up: its parts are saved again for the fence (it keeps only what the saved list names)
-    else await refreshMarkParts(botId, row.providerRef, provider);
+    else {
+      await refreshMarkParts(botId, row.providerRef, provider);
+      // The new browser opens on Home: it says how the last job ended (Done, or Ready) before the machine rests
+      await showOnScreen(botId, { final: true });
+    }
   } catch (error) {
     console.error('[Computer] Could not clear the browser after a job:', error instanceof Error ? error.message : 'unknown');
   } finally {
@@ -3870,15 +3889,15 @@ export interface WindDownStatus {
   machinesLeft: number;
 }
 
-async function windDownFlag(): Promise<{ on: boolean; since: string | null; by: string | null }> {
-  const row = await prisma.appSetting.findUnique({ where: { key: WIND_DOWN_KEY } });
+async function windDownFlag(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<{ on: boolean; since: string | null; by: string | null }> {
+  const row = await db.appSetting.findUnique({ where: { key: WIND_DOWN_KEY } });
   const value = (row?.value && typeof row.value === 'object' ? row.value : {}) as { on?: unknown; since?: unknown; by?: unknown };
   return { on: value.on === true, since: typeof value.since === 'string' ? value.since : null, by: typeof value.by === 'string' ? value.by : null };
 }
 
 /** True while the team's wind-down is on: no computer takes new work, and none is given. */
-export async function isWindingDown(): Promise<boolean> {
-  return (await windDownFlag()).on;
+export async function isWindingDown(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<boolean> {
+  return (await windDownFlag(db)).on;
 }
 
 /**
@@ -3971,6 +3990,8 @@ export async function requestHandoverAs(
   owner: { epoch?: EpochSaid; generation?: number | null; responseId?: string | null } = {},
 ): Promise<{ job: JobView | null; /** `superseded`: another worker owns the job; `stale`: the control generation moved; `not_current`: the turn named is not the job's. Nothing was written. */ refused: 'superseded' | 'stale' | 'not_current' | null }> {
   const readyData = waitingFor === 'details' && ready ? { readyWhat: cleanDetail(ready.what) || null, readyWhere: cleanDetail(ready.where) || null } : { readyWhat: null, readyWhere: null };
+  // A wait at a step where something of the person's goes out or is paid is remembered for good: the report says whether anything was sent or paid only for such a job
+  const outwardData = outwardWait(waitingFor) ? { outwardStep: true } : {};
   // The write that lands the wait names everything the worker says it acts under: the owner, the control generation, the turn, and no ending decided (the finalizer owns the ending then)
   const acts = {
     ...ownerWhere(owner.epoch),
@@ -3990,11 +4011,11 @@ export async function requestHandoverAs(
       const done = await tx.computerJob.updateMany({
         where: { id: jobId, status: 'running', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts },
         // A new wait is one more thing to tell the person, once (the report back); asked again while it waits it is the same wait
-        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData },
+        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
       });
       landed = done.count;
     } else if (job.status === 'waiting') {
-      const done = await tx.computerJob.updateMany({ where: { id: jobId, status: 'waiting', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts }, data: { waitingFor, ...readyData } });
+      const done = await tx.computerJob.updateMany({ where: { id: jobId, status: 'waiting', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts }, data: { waitingFor, ...readyData, ...outwardData } });
       landed = done.count;
     }
     return { landed };
@@ -4002,6 +4023,8 @@ export async function requestHandoverAs(
   if (!found) return { job: null, refused: null };
   const landed = found.landed;
   const after = await prisma.computerJob.findUnique({ where: { id: jobId }, include: JOB_INCLUDE });
+  // Waiting for the person: the Home page says so
+  if (landed > 0) void showJobOnScreen(jobId);
   let refused: 'superseded' | 'stale' | 'not_current' | null = null;
   if (landed === 0 && after && (after.status === 'running' || after.status === 'waiting')) {
     if (!epochMatches(after.ownerEpoch, owner.epoch)) refused = 'superseded';
@@ -4042,6 +4065,18 @@ const FENCE_TRIES = 3;
  * its turn is cancelled and every key it held has ended.
  */
 export async function fenceMachine(botId: string, stillLeader?: StillLeader, options: { /** Only the take over asks this: a program that is still running is answered `still_running` and nothing is stopped. Every other caller (a turn that could not be cancelled) still has the machine stopped when the fence cannot be proved. */ tolerateRunning?: boolean } = {}): Promise<'done' | 'failed' | 'skipped' | 'lost' | 'still_running'> {
+  // The Home page's status write is a command of its own, started after the mark: one that overlapped a try would be stopped or counted as left running (Sentry on #1076). No new one starts while the fence runs
+  // (this process; a transition in the row also keeps them off, see lib/computer-screen-home.ts), and one already running is waited for first
+  const release = holdScreenWrites(botId);
+  try {
+    await untilScreenWritten(botId);
+    return await fenceMachineHeld(botId, stillLeader, options);
+  } finally {
+    release();
+  }
+}
+
+async function fenceMachineHeld(botId: string, stillLeader: StillLeader | undefined, options: { tolerateRunning?: boolean }): Promise<'done' | 'failed' | 'skipped' | 'lost' | 'still_running'> {
   try {
     const row = await prisma.brickComputer.findUnique({ where: { botId } });
     const provider = providerFor(row);
@@ -4317,8 +4352,13 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
     if (changed + moved === 0 && held === 0) {
       // Nothing was the person's to take: control stays Brick's
       // The check goes in the same write that gives control back (a crash between two writes left a stale choice on the row), and only if this leader still finishes it
-      if (epoch !== null) await finishTransition(botId, 'fencing', epoch, 'agent', null);
-      else await setTakeOverCheck(botId, null);
+      // Control is Brick's again: Home gets what is true now (a final write the fence turned away is made, as the final one), only when this leader's own transition ended
+      if (epoch !== null) {
+        if (await finishTransition(botId, 'fencing', epoch, 'agent', null)) showAfterHandsChanged(botId);
+      } else {
+        await setTakeOverCheck(botId, null);
+        showAfterHandsChanged(botId);
+      }
       return 'idle';
     }
     if (!(await mine())) return 'lost';
@@ -4363,7 +4403,10 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
     await setTakeOverCheck(botId, accepted ? 'running' : null);
     return 'ready';
   }
-  return (await finishTransition(botId, 'fencing', epoch, 'human_ready', accepted ? 'running' : null)) ? 'ready' : 'lost';
+  const reached = await finishTransition(botId, 'fencing', epoch, 'human_ready', accepted ? 'running' : null);
+  // A status that changed while the fence held Home's writes off (a job that ended or began to wait) was not written: it is, now that the person has the computer
+  if (reached) showAfterHandsChanged(botId);
+  return reached ? 'ready' : 'lost';
 }
 
 /** The take over's second look at a computer that is already the person's: a job that joined after the fence is not left running under Brick's hands. */
@@ -4559,10 +4602,13 @@ async function finishReturn(botId: string, epoch: number | null, restart = false
   }
   if (epoch === null) {
     await setTakeOverCheck(botId, null);
+    showAfterHandsChanged(botId);
     return 'back';
   }
   // Control is Brick's again: what the check said about the person's time on the screen is over (cleared in the same write)
   if (!(await finishTransition(botId, 'returning', epoch, 'agent', null))) return 'lost';
+  // Home gets what is true now, whoever finished this return (the hand back, a request that found it, the sweep, a restart): a write the fence turned away is made as the final one
+  showAfterHandsChanged(botId);
   return 'back';
 }
 
@@ -4709,6 +4755,8 @@ export async function handBack(botId: string, ownerId: string): Promise<Control>
     await sleep(CONTROL_TIMING.pollMs);
   }
   const job = await prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], include: JOB_INCLUDE });
+  // Control is Brick's again: Home gets what is true now, whether or not a job is left (a final write a fence turned away is made here, as the final one)
+  showAfterHandsChanged(botId);
   if (!job) return { ok: false, reason: 'nothing_waiting' };
   return { ok: true, job: jobView(job) };
 }
@@ -4741,12 +4789,23 @@ export async function recoverControl(now: Date = new Date(), batch: number = SWE
       AND NOT EXISTS (SELECT 1 FROM "computer_jobs" j WHERE j."bot_id" = bc."bot_id" AND j."status" IN ('running', 'waiting'))
     ORDER BY bc."bot_id" ASC
     LIMIT ${batch}`);
-  const stuck = [...transitions, ...abandoned, ...unheld];
+  // A return that has no job to hand back to, whose lease was written for input that has since closed or lapsed: nothing is left to wait for, and releaseIfUnheld brings the lease down and ends it
+  const cut = new Date(Date.now() - 25);
+  const drained = await prisma.$queryRaw<Array<{ botId: string }>>(Prisma.sql`
+    SELECT bc."bot_id" AS "botId" FROM "brick_computers" bc
+    WHERE bc."control_state" = 'returning' AND bc."control_lease_until" > ${new Date()} AND bc."take_over_check" = ${UNHELD_RETURN}
+      AND (bc."human_input_until" IS NULL OR bc."human_input_until" <= ${cut})
+      AND NOT EXISTS (SELECT 1 FROM "brick_input_sockets" s WHERE s."bot_id" = bc."bot_id" AND s."until" > ${cut})
+      AND NOT EXISTS (SELECT 1 FROM "computer_jobs" j WHERE j."bot_id" = bc."bot_id" AND j."status" IN ('running', 'waiting'))
+    ORDER BY bc."bot_id" ASC
+    LIMIT ${batch}`);
+  const stuck = [...transitions, ...abandoned, ...unheld, ...drained];
   let finished = 0;
   for (const { botId } of stuck) {
     const row = await readControl(botId);
     if (!row) continue;
-    if (row.state === 'human_ready') {
+    if (row.state === 'human_ready' || (row.state === 'returning' && !leaseLapsed(row))) {
+      // A return whose lease is still running is only looked at for what it waits on: when that is over, it is ended (a leader that is still working keeps its transition)
       await releaseIfUnheld(botId).catch(() => undefined);
       continue;
     }
@@ -5046,6 +5105,23 @@ export async function claimJob(
   /** The job is being made ready to carry on (its browser): `restoring` while that is going on, `recover` when it could not be settled and the sweep is putting it right. Nobody owns it yet (GPT round 6, finding 7). */
   | { ok: false; reason: 'not_ready'; prep: string }
   /** A healthy owner holds the job: nothing was written. The asker waits until `until` and looks again, never in a loop (GPT round 6, finding 3). */
+  | { ok: false; reason: 'held'; until: Date }
+> {
+  const claimed = await claimJobIn(jobId, input, now);
+  // The runner has the job and its computer is ready: the Home page on the screen says what is being worked on (best effort, never waited for)
+  if (claimed.ok) void showJobOnScreen(jobId);
+  return claimed;
+}
+
+async function claimJobIn(
+  jobId: string,
+  input: { run: string | null; seen: number },
+  now: Date,
+): Promise<
+  | { ok: true; epoch: number }
+  | { ok: false; reason: 'not_found' | 'over' | 'not_running' | 'finish_pending' | 'cutoff' }
+  | { ok: false; reason: 'superseded'; ownerEpoch: number }
+  | { ok: false; reason: 'not_ready'; prep: string }
   | { ok: false; reason: 'held'; until: Date }
 > {
   return prisma.$transaction(

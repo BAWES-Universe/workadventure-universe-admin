@@ -74,6 +74,19 @@ import {
   turnOffComputer,
 } from '@/lib/computer';
 
+/** The Home page statuses written to a pretend machine so far, oldest first (the writes run behind the call that asked, so a test waits for the one it expects). */
+const homeStatuses = (machine: { commands: { command: string }[] }): Array<{ state: string; title: string | null }> =>
+  machine.commands
+    .filter((entry) => entry.command.includes('now.js'))
+    .map((entry) => JSON.parse(/= (\{.*\});/.exec(Buffer.from(/printf %s '([^']+)'/.exec(entry.command)![1], 'base64').toString())![1]));
+const untilHomeStatus = async (machine: { commands: { command: string }[] }, wanted: (status: { state: string; title: string | null }) => boolean, from: number = 0): Promise<boolean> => {
+  for (let tries = 0; tries < 100; tries++) {
+    if (homeStatuses(machine).slice(from).some(wanted)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+};
+
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
 const tag = randomUUID().slice(0, 8);
@@ -440,6 +453,18 @@ run('a Brick’s computer, in a real database', () => {
       expect(provider.commands.filter((entry) => entry.command === 'universe-clean')).toHaveLength(1);
       const names = provider.calls.map((call) => call.name);
       expect(names.indexOf('exec')).toBeLessThan(names.indexOf('rest'));
+    });
+
+    it('refreshes the Home page when a job ends while another job still holds the machine: it shows the one that holds it, not the one that ended', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'First job', writes: false }, NOW);
+      const second = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Second job', writes: false }, NOW);
+      if (!first.ok || !second.ok) throw new Error('did not start');
+      const seen = homeStatuses(provider).length;
+      await finishJob(first.job.id, 'done', minutes(1));
+      expect(await untilHomeStatus(provider, (status) => status.state === 'working' && status.title === 'Second job', seen)).toBe(true);
+      expect(homeStatuses(provider).slice(seen).some((status) => status.title === 'First job')).toBe(false);
     });
 
     it('lists what is on the computer when the last job ends, for the Files list, and keeps the last list when a later listing fails', async () => {

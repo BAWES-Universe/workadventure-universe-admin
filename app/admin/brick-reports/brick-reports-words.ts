@@ -12,6 +12,7 @@ export const AREA_WORDS: Record<ReportArea, string> = {
   memory: 'Memory',
   files: 'Files',
   credit: 'Credit',
+  tasks: 'Checks and goals',
   other: 'Other',
 };
 export const LEVEL_WORDS: Record<Level, string> = { high: 'High', medium: 'Medium', low: 'Low' };

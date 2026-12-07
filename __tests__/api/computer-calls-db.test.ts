@@ -467,7 +467,8 @@ run('what a computer may ask of Orbit, in a real database', () => {
         const { jobId } = await running();
         expect(jobId).toBeTruthy();
         await setUp({ poolCeilingMicros: 60_000, reserveMicros: 0 });
-        const answer = await computerReadiness();
+        // The job and its room were made at the test's own clock (15 Nov): the pool is read at that moment, not at today's date (a month later its spend is another month's)
+        const answer = await computerReadiness(NOW);
         expect(answer.ready).toBe(false);
         expect(answer.checks.find((check) => check.name === 'pool')).toMatchObject({ ok: false });
         expect(answer.pool).toMatchObject({ ceilingMicros: 60_000, refusing: true });

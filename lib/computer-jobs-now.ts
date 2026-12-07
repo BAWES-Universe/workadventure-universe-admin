@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { cleanStepLabel } from '@/lib/computer-redact';
-import { cleanEndNote, fileNameOf, filesMadeBy } from '@/lib/computer-report';
+import { cleanEndNote, effectsOf, fileNameOf, filesMadeBy, outwardOf, type ReportEffect } from '@/lib/computer-report';
 import { handedPathsOf } from '@/lib/computer-file-cards';
 
 /**
@@ -10,7 +10,7 @@ import { handedPathsOf } from '@/lib/computer-file-cards';
  * the jobs still going said "there was no job" about one that had finished, and spoke of a second job that was never started.
  *
  * What it says is only what the record proves: the state, the step the runner reported (cleaned as the page shows it), the files the job handed over or that appeared while it ran
- * (names only), and for a job that could not go on the one sentence it gave, cleaned of links and markup. No id, no price, no machine. Reads only: it never makes or wakes anything.
+ * (names only), what it sent, filled in, submitted or paid (where only, never what), and for a job that could not go on the one sentence it gave, cleaned of links and markup. No id, no price, no machine. Reads only: it never makes or wakes anything.
  */
 
 /** The most ended jobs told, newest first. */
@@ -45,6 +45,10 @@ export interface EndedJobNow {
   files: string[];
   /** For a job that could not go on: the one sentence it gave, cleaned. Null otherwise. */
   why: string | null;
+  /** What reached a site, or was tried and is not known, as the report says it (kind, state, where). Empty when nothing went out. */
+  wentOut: ReportEffect[];
+  /** Sending or paying was part of the job (the same test as the report): only then is "nothing was sent or paid" worth saying when they ask. */
+  outward: boolean;
 }
 
 export interface JobsNow {
@@ -68,7 +72,21 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
         where: { botId, personId, status: { in: ['done', 'failed', 'stopped'] }, endedAt: { gte: new Date(now.getTime() - JOBS_NOW_ENDED_WITHIN_MS) } },
         orderBy: [{ endedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
         take: JOBS_NOW_ENDED_MAX,
-        select: { id: true, title: true, status: true, endedBy: true, endedAt: true, endNote: true, writes: true, endFiles: true, startFiles: true },
+        select: {
+          id: true,
+          title: true,
+          status: true,
+          endedBy: true,
+          endedAt: true,
+          endNote: true,
+          writes: true,
+          endFiles: true,
+          startFiles: true,
+          waitingFor: true,
+          endWaitingFor: true,
+          outwardStep: true,
+          effects: { select: { effectKey: true, kind: true, state: true, evidence: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
+        },
       }),
     ],
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
@@ -113,6 +131,8 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       files: files.slice(0, JOBS_NOW_FILES_MAX),
       // Only a job that could not go on gives a reason; the person's own Stop needs none
       why: row.status === 'done' || row.endedBy === 'person' || row.endedBy === 'off' || row.endedBy === 'deleted' ? null : cleanEndNote(row.endNote),
+      wentOut: effectsOf(row),
+      outward: outwardOf(row),
     };
   });
   return { live, ended };

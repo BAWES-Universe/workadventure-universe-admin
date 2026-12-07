@@ -6,14 +6,14 @@ import { checkScreen } from '@/lib/computer-screen';
 export const runtime = 'nodejs';
 
 /**
- * POST /api/computer/screen/check   { ticket }
+ * POST /api/computer/screen/check   { ticket, socket? }
  * Asked by the bot server only (service token). A socket is open: may it go on? A no closes it. Never wakes a machine.
  */
 export async function POST(request: NextRequest) {
   try {
     requireServiceToken(request);
-    const body = (await request.json().catch(() => null)) as { ticket?: unknown } | null;
-    return NextResponse.json(await checkScreen(body?.ticket), { headers: { 'Cache-Control': 'no-store' } });
+    const body = (await request.json().catch(() => null)) as { ticket?: unknown; socket?: unknown } | null;
+    return NextResponse.json(await checkScreen(body?.ticket, new Date(), typeof body?.socket === 'string' && body.socket.length >= 1 && body.socket.length <= 64 ? body.socket : undefined), { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     Sentry.captureException(error, { tags: { area: 'computer' } });

@@ -3,12 +3,17 @@ import { startOAuth } from '@/lib/mcp/oauth-start';
 
 jest.mock('@/lib/encryption', () => ({ encryptApiKey: (value: string) => `enc:${value}`, decryptApiKey: (value: string) => value.replace(/^enc:/, '') }));
 
-const original = process.env.ADMIN_API_URL;
+// ownOrigin reads NEXT_PUBLIC_API_URL first (a developer's .env.local can set it), so both addresses are controlled here and put back after
+const original = { admin: process.env.ADMIN_API_URL, publicApi: process.env.NEXT_PUBLIC_API_URL };
 beforeAll(() => {
+  delete process.env.NEXT_PUBLIC_API_URL;
   process.env.ADMIN_API_URL = 'https://orbit.example.test';
 });
 afterAll(() => {
-  process.env.ADMIN_API_URL = original;
+  if (original.admin === undefined) delete process.env.ADMIN_API_URL;
+  else process.env.ADMIN_API_URL = original.admin;
+  if (original.publicApi === undefined) delete process.env.NEXT_PUBLIC_API_URL;
+  else process.env.NEXT_PUBLIC_API_URL = original.publicApi;
 });
 
 const start = (serverUrl: string | null, authorizeUrl: string) =>
@@ -32,5 +37,44 @@ describe('the sign-in start keeps the resource in the address and in the state t
     if (!result.ok) return;
     expect(new URL(result.authorizeUrl).searchParams.has('resource')).toBe(false);
     expect(stateOf(result.authorizeUrl)).not.toHaveProperty('resource');
+  });
+});
+
+describe('the sign-in return goes back to Orbit’s public address, not the one the server listens on', () => {
+  const before = process.env.CORS_ALLOWED_ORIGINS;
+  afterEach(() => {
+    if (before === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+    else process.env.CORS_ALLOWED_ORIGINS = before;
+  });
+  // Behind the proxy Next.js reports the address it listens on, so a request for Orbit reads https://localhost:3333
+  const behindProxy = (redirectUrl?: string) =>
+    startOAuth({
+      request: new NextRequest(`https://localhost:3333/api/x${redirectUrl ? `?redirectUrl=${encodeURIComponent(redirectUrl)}` : ''}`),
+      oauthConfig: { clientId: 'c', authorizeUrl: 'https://auth.example.test/authorize', scopes: 'read' },
+      serverUrl: 'https://mcp.example.test/v1',
+      fallbackPath: '/admin',
+      state: { botId: 'b' },
+    });
+
+  it('accepts Orbit’s own page as the opener even though the server listens on localhost', () => {
+    process.env.CORS_ALLOWED_ORIGINS = 'https://play.example.test';
+    // An opener that differs from the fallback ('/admin'), so the test fails if the opener is rejected and replaced by the fallback
+    const opener = 'https://orbit.example.test/admin/bots/b1?tab=apps';
+    const result = behindProxy(opener);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(stateOf(result.authorizeUrl).redirectUrl).toBe(opener);
+  });
+
+  it('falls back to Orbit’s public address, never localhost, for an opener that is not allowed', () => {
+    process.env.CORS_ALLOWED_ORIGINS = 'https://play.example.test';
+    const result = behindProxy('https://evil.test/x');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(stateOf(result.authorizeUrl).redirectUrl).toBe('https://orbit.example.test/admin');
+    delete process.env.CORS_ALLOWED_ORIGINS;
+    const second = behindProxy('https://evil.test/x');
+    if (!second.ok) throw new Error('expected a start');
+    expect(stateOf(second.authorizeUrl).redirectUrl).toBe('https://orbit.example.test/admin');
   });
 });

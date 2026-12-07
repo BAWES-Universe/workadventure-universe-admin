@@ -7,7 +7,7 @@ import { isSearchToolkit } from '@/lib/search-apps';
 import { readFilesList } from '@/lib/computer-files';
 import { refundStatesFor } from '@/lib/computer-refunds';
 import { markLateTold, tagLateBatch } from '@/lib/instant/executor';
-import { silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
+import { outwardWait, silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
 import { HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { TELLING_KINDS, keepTellingTold, tellingsToTell, type TellingKind } from '@/lib/computer-tellings';
 import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, madeInJob, type Card } from '@/lib/computer-file-cards';
@@ -72,6 +72,11 @@ export interface Report {
   handed: Card[];
   /** The minutes of this try do not count against the person's month (proved in the books, or none were used). */
   givenBack: boolean;
+  /**
+   * Sending or paying was part of this job: it has a record of something to send, fill in, upload, submit or pay (in any state), or it waited for its person at such a step.
+   * Only then does Brick's report say "nothing was sent or paid" when nothing was. Endings and waits only; absent on the other kinds (an older reader keeps its own words).
+   */
+  outward?: boolean;
   /**
    * Credit this failed try drew that is owed back to the person and not yet acknowledged by the books, in whole micros (0 when none): a report never promises a refund as made while this is above 0.
    * Optional for older readers; Activity says the same amount ("$0.03 refund pending").
@@ -147,11 +152,37 @@ export function fileNameOf(raw: string | null | undefined, max: number = FILE_NA
 
 const DETAILS_SEPARATOR = '\u001f';
 
-/** Where an effect went, as one short clean phrase. For details the evidence is "what, separator, where": only where is said. */
+/** The most characters a destination has: a place is named in a few words, not described. */
+const DESTINATION_MAX = 80;
+/** What a place is written with: words, a site or an address, a little punctuation. */
+const DESTINATION_CHARS = /^[\p{L}\p{M}\p{N}\s.,'’&@+:/_()-]+$/u;
+
+/**
+ * The evidence of a send, upload, payment or submit, read as a destination or not at all: a short name of a place ("evisa.example", "ali@example.test", "the embassy desk").
+ * What was in it never counts as one: anything long, three digits or more in all, in any script (a passport, an account, a card, a phone, a date of birth), any mixed letters-and-digits
+ * word of three characters or more that is not a site or an address (a reference or an id), or any character a place is not written with. Free words cannot be proved to be a place, so the caller's rule stays that the evidence is where it went and never what was in it.
+ */
+function destinationOf(evidence: string): string | null {
+  const text = evidence.replace(/\s+/g, ' ').trim();
+  if (!text || Array.from(text).length > DESTINATION_MAX || !DESTINATION_CHARS.test(text)) return null;
+  // A plus belongs to an address (ali+visa@example.test) and nowhere else: in free words it joins things that are not a place ("HIV+positive", "AB+12")
+  if (text.includes('+') && !text.includes('@')) return null;
+  // Digits of any script (٠١٢٣, fullwidth, Devanagari) count, wherever they sit: three or more in all is a number or a date (01/02/90, 12-3-1990), never a place
+  const digits = (text.match(/\p{Nd}/gu) ?? []).length;
+  if (digits >= 3) return null;
+  if (text.split(' ').some((token) => token.length >= 3 && !/[.@]/.test(token) && /\p{L}/u.test(token) && /\p{Nd}/u.test(token))) return null;
+  return text;
+}
+
+/**
+ * Where an effect went, as one short clean phrase. For details the evidence is "what, separator, where": only where is said. For every kind the text that is said is
+ * read as a destination or not at all: whatever a caller put there, only a place can reach the report.
+ */
 function whereOf(kind: string, evidence: string | null): string | null {
   if (!evidence) return null;
-  const raw = kind === 'details' ? (evidence.split(DETAILS_SEPARATOR)[1] ?? '') : evidence;
-  return cleanEndNote(raw, WHERE_MAX);
+  // The same rule for every kind: the part that says where is a place or nothing (a details row's "where" is a caller's text too)
+  const raw = destinationOf(kind === 'details' ? (evidence.split(DETAILS_SEPARATOR)[1] ?? '') : evidence);
+  return raw === null ? null : cleanEndNote(raw, WHERE_MAX);
 }
 
 /** The ending a job's endedBy says, or null for one that is never told. */
@@ -185,11 +216,20 @@ type JobWithEffects = {
   handoverSeq: number;
   endNote: string | null;
   endWaitingFor: string | null;
+  outwardStep: boolean;
   effects: { effectKey: string; kind: string; state: string; evidence: string | null }[];
 };
 
+/**
+ * Whether sending or paying was part of the job: any record of something to go out or be paid (approved, tried, done or failed), or a wait at a step for the person's details,
+ * an upload, a payment or a submit (now, at its ending, or ever: `outwardStep`). A render or a search on its own computer has none of these.
+ */
+export function outwardOf(job: Pick<JobWithEffects, 'outwardStep' | 'waitingFor' | 'endWaitingFor' | 'effects'>): boolean {
+  return job.outwardStep || job.effects.length > 0 || outwardWait(job.waitingFor) || outwardWait(job.endWaitingFor);
+}
+
 /** What reached a site or might have: the rows that were done, and the ones tried whose outcome is not known. Rows nobody tried are nothing. */
-function effectsOf(job: JobWithEffects): ReportEffect[] {
+export function effectsOf(job: Pick<JobWithEffects, 'effects'>): ReportEffect[] {
   const out: ReportEffect[] = [];
   for (const effect of job.effects) {
     if (effect.state === 'done') out.push({ kind: effect.kind, state: 'done', where: whereOf(effect.kind, effect.evidence) });
@@ -575,6 +615,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       waitedFor: kind === 'unanswered' ? (job.endWaitingFor as WaitingFor | null) : null,
       why: kind === 'failed' && givenBack && pendingRefund === 0 && unreachable.has(job.id) ? UNREACHABLE_WORDS : kind === 'failed' || kind === 'rule' ? job.endNote : null,
       effects: effectsOf(job),
+      outward: outwardOf(job),
       files: kind === 'done' && job.writes ? filesMadeBy(job.endFiles, job.startFiles, new Set(handedPaths.get(job.id) ?? [])) : [],
       handed: kind === 'done' ? (cardsOf.get(job.id) ?? []).map((card) => ({ id: card.id, name: card.name, bytes: card.bytes, mime: card.mime })) : [],
       givenBack,
@@ -598,6 +639,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       waitedFor: null,
       why: null,
       effects: effectsOf(job),
+      outward: outwardOf(job),
       files: [],
       handed: [],
       givenBack: false,

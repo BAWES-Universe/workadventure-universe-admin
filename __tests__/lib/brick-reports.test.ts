@@ -2,7 +2,8 @@
  * Brick reports (mock "Brick reports inbox"): the cleaning every note goes through, how alike two titles read, and the priority with its
  * reasons. No database needed.
  */
-import { OPERATION_PATTERN, TEXT_MAX, TITLE_MAX, cleanReportText, priorityOf, reportTitle } from '@/lib/brick-reports';
+import { OPERATION_PATTERN, REPORT_AREAS, REPORT_FAILURES, TEXT_MAX, TITLE_MAX, cleanReportText, priorityOf, reportTitle } from '@/lib/brick-reports';
+import { AREA_WORDS } from '@/app/admin/brick-reports/brick-reports-words';
 
 describe('cleaning a note', () => {
   it.each([
@@ -64,6 +65,17 @@ describe('a note’s title', () => {
     expect(reportTitle({ area: 'computer', operation: 'run_command', failure: 'failed' })).toBe('Failed: Computer');
     expect(reportTitle({ area: 'pages', operation: 'make_artifact', failure: 'failed' })).toBe('Failed: Pages');
     expect(reportTitle({ area: 'chat', operation: 'none', failure: 'corrected' })).toBe('Corrected or unhappy: Chat');
+  });
+
+  it('a check that told the same thing again is "Repeated an alert", its area is "Checks and goals" (mock "tell once", frame 6)', () => {
+    expect(REPORT_AREAS).toContain('tasks');
+    expect(REPORT_FAILURES).toContain('repeated');
+    expect(AREA_WORDS.tasks).toBe('Checks and goals');
+    expect(reportTitle({ area: 'tasks', operation: 'none', failure: 'repeated' })).toBe('Repeated an alert');
+    // Whatever ran, the title is fixed words: no tool name, no App name
+    expect(reportTitle({ area: 'tasks', operation: 'app:gmail', failure: 'repeated' }, new Map([['gmail', 'Gmail']]))).toBe('Repeated an alert');
+    // An ordinary failure in this area reads like any other
+    expect(reportTitle({ area: 'tasks', operation: 'none', failure: 'failed' })).toBe('Failed: Checks and goals');
   });
 
   it('never longer than a title can be', () => {
