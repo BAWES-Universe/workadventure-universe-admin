@@ -155,7 +155,7 @@ const DETAILS_SEPARATOR = '\u001f';
 /** The most characters a destination has: a place is named in a few words, not described. */
 const DESTINATION_MAX = 80;
 /** What a place is written with: words, a site or an address, a little punctuation. */
-const DESTINATION_CHARS = /^[\p{L}\p{M}\p{N}\s.,'’&@:/_()-]+$/u;
+const DESTINATION_CHARS = /^[\p{L}\p{M}\p{N}\s.,'’&@+:/_()-]+$/u;
 
 /**
  * The evidence of a send, upload, payment or submit, read as a destination or not at all: a short name of a place ("evisa.example", "ali@example.test", "the embassy desk").

@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { showAfterHandsChanged } from '@/lib/computer-screen-home';
 
 /**
  * Who may act on a Brick's computer, kept as ONE durable state per computer (audit F02, A17/A18). The mouse and keyboard never belong
@@ -243,6 +244,9 @@ export async function agentMayAct(botId: string, db: Pick<Prisma.TransactionClie
   return !row || row.controlState === 'agent';
 }
 
+/** The mark on a return that `releaseIfUnheld` began, which nobody leads (the take over check is not shown for it). */
+export const UNHELD_RETURN = 'unheld';
+
 /**
  * A computer left `human_ready` after its jobs are over has no person holding it: it goes back to Brick's so the next job can start. It goes
  * the same way a hand back does (through `returning`, its lease running to the end of whatever input was granted), so Brick is not admitted
@@ -265,7 +269,8 @@ export async function releaseIfUnheld(botId: string): Promise<boolean> {
       // The epoch moves: an input ticket made for the person who was holding it is dead, and nothing can extend what was granted
       const { count } = await tx.brickComputer.updateMany({
         where: { botId, controlState: 'human_ready', controlEpoch: epoch },
-        data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: new Date(until) },
+        // `unheld` says nobody leads this return: it was made here, for a computer left with no jobs, and only such a return has its lease brought down below
+        data: { controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: new Date(until), takeOverCheck: UNHELD_RETURN },
       });
       return count === 1;
     });
@@ -281,8 +286,9 @@ export async function releaseIfUnheld(botId: string): Promise<boolean> {
     const over = granted > 0 ? granted + 25 : Date.now();
     if (control.leaseUntil.getTime() > over) {
       const { count } = await prisma.brickComputer.updateMany({
-        // Not a restart that is being led (`restarting`): its leader works under this lease for as long as the restart takes, and renews it itself
-        where: { botId, controlState: 'returning', controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil, OR: [{ takeOverCheck: null }, { takeOverCheck: { not: 'restarting' } }] },
+        // Only a return this function began (`unheld`). An ordinary hand back, or a restart, has a leader who works under its lease until its own fence is done (Brick must not be
+        // admitted before that), and renews it itself
+        where: { botId, controlState: 'returning', controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil, takeOverCheck: UNHELD_RETURN },
         data: { controlLeaseUntil: new Date(over) },
       });
       if (count === 1) control = { ...control, leaseUntil: new Date(over) };
@@ -291,7 +297,11 @@ export async function releaseIfUnheld(botId: string): Promise<boolean> {
   // No jobs to hand back: only a hand back whose lease has run out (nobody is finishing it) is ended here
   if (control.state === 'returning' && leaseLapsed(control)) {
     const { count } = await prisma.brickComputer.updateMany({ where: { botId, controlState: 'returning', controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil }, data: { controlState: 'agent', controlLeaseUntil: null, takeOverCheck: null } });
-    if (count === 1) return true;
+    if (count === 1) {
+      // Control is Brick's again, and nobody who asked for it is waiting on this: Home gets what is true now
+      showAfterHandsChanged(botId);
+      return true;
+    }
   }
   return (await readControl(botId))?.state === 'agent';
 }

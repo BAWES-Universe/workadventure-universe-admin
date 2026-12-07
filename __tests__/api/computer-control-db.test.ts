@@ -12,8 +12,14 @@ import { randomUUID } from 'node:crypto';
 
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
+// The real Home page writer, watched: what is asked of it when the hands change
+jest.mock('@/lib/computer-screen-home', () => {
+  const actual = jest.requireActual('@/lib/computer-screen-home');
+  return { ...actual, showAfterHandsChanged: jest.fn(actual.showAfterHandsChanged) };
+});
 
 import { prisma } from '@/lib/db';
+import { showAfterHandsChanged } from '@/lib/computer-screen-home';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
@@ -724,6 +730,47 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       expect(await releaseIfUnheld(sara.brickId)).toBe(false);
       await recoverControl(new Date(Date.now() + 1000));
       expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ controlState: 'returning', controlEpoch: epoch + 1, controlLeaseUntil: lease, takeOverCheck: 'restarting' });
+    });
+
+    it('leaves an ordinary hand back that is being led alone: its leader still holds the lease until its own fence is done (no job is admitted meanwhile)', async () => {
+      const { sara, jobId } = await running('leader');
+      await takeOver(sara.brickId, sara.id, NOW);
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      const before = await readControl(sara.brickId);
+      // The person's own hand back began: a leader holds the return and is working on its fence (nothing granted, no job left)
+      const epoch = await beginTransition(sara.brickId, 'human_ready', before?.epoch as number, 'returning');
+      expect(epoch).not.toBeNull();
+      const led = await readControl(sara.brickId);
+      expect(await releaseIfUnheld(sara.brickId)).toBe(false);
+      await recoverControl(new Date(Date.now() + 1000));
+      const after = await readControl(sara.brickId);
+      expect(after).toMatchObject({ state: 'returning', epoch });
+      expect(after?.leaseUntil?.getTime()).toBe(led?.leaseUntil?.getTime());
+    });
+
+    it('the Home page is told when a return ends without a hand back request waiting on it: the sweep finishing a hand back, and a release ending a lapsed return', async () => {
+      const shown = showAfterHandsChanged as jest.Mock;
+      for (const bySweep of [true, false]) {
+        const { sara, jobId } = await running(bySweep ? 'shown-sweep' : 'shown-release');
+        await takeOver(sara.brickId, sara.id, NOW);
+        await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+        const before = await readControl(sara.brickId);
+        // A return whose leader is gone: its lease ran out
+        await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'returning', controlEpoch: (before?.epoch as number) + 1, controlLeaseUntil: new Date(Date.now() - 1000), takeOverCheck: null } });
+        shown.mockClear();
+        if (bySweep) await recoverControl(new Date(Date.now() + 1000));
+        else expect(await releaseIfUnheld(sara.brickId)).toBe(true);
+        expect((await readControl(sara.brickId))?.state).toBe('agent');
+        expect(shown).toHaveBeenCalledWith(sara.brickId);
+      }
+    });
+
+    it('a return that the release itself began (nobody leads it) is the only one whose lease comes down', async () => {
+      const { sara, jobId } = await running('released');
+      await takeOver(sara.brickId, sara.id, NOW);
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      expect(await releaseIfUnheld(sara.brickId)).toBe(true);
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ controlState: 'agent', controlLeaseUntil: null, takeOverCheck: null });
     });
 
     it('does not end a return early while a named socket is still open', async () => {

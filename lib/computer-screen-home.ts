@@ -241,14 +241,15 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
       for (const wake of waiters.get(botId) ?? []) wake();
       waiters.delete(botId);
     }
+    // What this final write owes is booked before anything is replayed: a final write that did not land is kept for the next change of hands, whether or not a replay follows it (CodeRabbit on #1083)
+    if (options.final && !wrote) pendingFinal.add(botId);
+    else if (options.final) pendingFinal.delete(botId);
     // A final write that is waiting for this one goes next, and takes what was queued with it (it reads the rows itself); the queue is replayed after ITS write
     const again = finalWaiting.has(botId) ? undefined : dirty.get(botId);
     if (again) {
       dirty.delete(botId);
       return (await showOnScreen(botId, again)) || wrote;
     }
-    if (options.final && !wrote) pendingFinal.add(botId);
-    else if (options.final) pendingFinal.delete(botId);
     return wrote;
   } catch (error) {
     console.error('[Computer] Could not update the Home page on a computer:', error instanceof Error ? error.message : 'unknown');

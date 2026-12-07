@@ -27,6 +27,7 @@ import {
   renewTransition,
   resumeTransition,
   sleep,
+  UNHELD_RETURN,
 } from '@/lib/computer-control';
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
@@ -4596,10 +4597,13 @@ async function finishReturn(botId: string, epoch: number | null, restart = false
   }
   if (epoch === null) {
     await setTakeOverCheck(botId, null);
+    showAfterHandsChanged(botId);
     return 'back';
   }
   // Control is Brick's again: what the check said about the person's time on the screen is over (cleared in the same write)
   if (!(await finishTransition(botId, 'returning', epoch, 'agent', null))) return 'lost';
+  // Home gets what is true now, whoever finished this return (the hand back, a request that found it, the sweep, a restart): a write the fence turned away is made as the final one
+  showAfterHandsChanged(botId);
   return 'back';
 }
 
@@ -4784,7 +4788,7 @@ export async function recoverControl(now: Date = new Date(), batch: number = SWE
   const cut = new Date(Date.now() - 25);
   const drained = await prisma.$queryRaw<Array<{ botId: string }>>(Prisma.sql`
     SELECT bc."bot_id" AS "botId" FROM "brick_computers" bc
-    WHERE bc."control_state" = 'returning' AND bc."control_lease_until" > ${new Date()} AND (bc."take_over_check" IS NULL OR bc."take_over_check" <> 'restarting')
+    WHERE bc."control_state" = 'returning' AND bc."control_lease_until" > ${new Date()} AND bc."take_over_check" = ${UNHELD_RETURN}
       AND (bc."human_input_until" IS NULL OR bc."human_input_until" <= ${cut})
       AND NOT EXISTS (SELECT 1 FROM "brick_input_sockets" s WHERE s."bot_id" = bc."bot_id" AND s."until" > ${cut})
       AND NOT EXISTS (SELECT 1 FROM "computer_jobs" j WHERE j."bot_id" = bc."bot_id" AND j."status" IN ('running', 'waiting'))

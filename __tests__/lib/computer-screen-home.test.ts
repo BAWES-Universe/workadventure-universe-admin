@@ -322,6 +322,27 @@ describe('when it is written', () => {
     expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[0][1])![1], 'base64').toString()).toContain('"state":"done"');
   });
 
+  it('keeps a final write that failed for the next change of hands even when a queued ask is replayed after it', async () => {
+    mockDb.computerJob.findFirst.mockReset();
+    // Nobody holds the machine; the last job is over (only a final write writes then)
+    mockDb.computerJob.findFirst.mockImplementation(async (args: { where: { status?: unknown } }) => (args.where.status ? null : job({ status: 'done' })));
+    let fail: (value: { exitCode: number; stdout: string; stderr: string; truncated: boolean }) => void = () => undefined;
+    mockExec.mockImplementationOnce(() => new Promise((resolve) => { fail = resolve; }));
+    const final = showOnScreen('bot-1', { final: true });
+    await jest.advanceTimersByTimeAsync(0);
+    // An ordinary ask comes while the final write runs: it is replayed after it
+    void showOnScreen('bot-1');
+    fail({ exitCode: 1, stdout: '', stderr: 'no', truncated: false });
+    await jest.advanceTimersByTimeAsync(10);
+    expect(await final).toBe(false);
+    expect(mockExec).toHaveBeenCalledTimes(1);
+    // The hands change: the final write that did not land is made now, as the final one
+    showAfterHandsChanged('bot-1');
+    await jest.advanceTimersByTimeAsync(10);
+    expect(mockExec).toHaveBeenCalledTimes(2);
+    expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[1][1])![1], 'base64').toString()).toContain('"state":"done"');
+  });
+
   it('writes the status that changed while a fence held writes off, once the person has the computer', async () => {
     const free = holdScreenWrites('bot-1');
     mockDb.computerJob.findFirst.mockResolvedValue(job({ status: 'waiting', waitingFor: 'signin' }));

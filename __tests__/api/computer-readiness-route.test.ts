@@ -51,6 +51,24 @@ afterAll(() => {
 });
 
 describe('the readiness check', () => {
+  it('reads the pool at the moment it is read, not at the moment the check began (the checks before it can take long)', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date('2026-12-07T10:00:00Z'));
+      // The provider's own check takes an hour of the clock
+      provider.mockReturnValue({ kind: 'real', checkup: async () => { jest.setSystemTime(new Date('2026-12-07T11:00:00Z')); return []; } } as unknown as ComputerProvider);
+      await computerReadiness();
+      expect((poolNow.mock.calls[0][0] as Date).toISOString()).toBe('2026-12-07T11:00:00.000Z');
+      // A test (or a caller) that names its time is used as it is, for both the status and the words about it
+      poolNow.mockClear();
+      const named = new Date('2026-12-01T00:00:00Z');
+      await computerReadiness(named);
+      expect(poolNow.mock.calls[0][0]).toBe(named);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('is not ready when the settings the bound on give-backs reads are missing (they hold give-backs, they never mean no bound)', async () => {
     provider.mockReturnValue(real([]));
     giveBacks.mockResolvedValue({ ok: false, detail: 'No bound on give-backs can be read' });

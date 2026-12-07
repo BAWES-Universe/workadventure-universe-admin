@@ -96,6 +96,7 @@ describe('where a send, upload, payment or submit went', () => {
   it('says a place and nothing else: a site or an address, as before', () => {
     expect(effectsOf(effect('submit', 'evisa.example'))).toEqual([{ kind: 'submit', state: 'done', where: 'evisa.example' }]);
     expect(effectsOf(effect('send', 'ali@example.test'))).toEqual([{ kind: 'send', state: 'done', where: 'ali@example.test' }]);
+    expect(effectsOf(effect('send', 'ali+visa@example.test'))).toEqual([{ kind: 'send', state: 'done', where: 'ali+visa@example.test' }]);
     expect(effectsOf(effect('pay', 'shop.example, bank.example', 'planned'))).toEqual([{ kind: 'pay', state: 'unknown', where: 'shop.example, bank.example' }]);
     expect(effectsOf(effect('send', 'the embassy desk'))).toEqual([{ kind: 'send', state: 'done', where: 'the embassy desk' }]);
     expect(effectsOf(effect('upload', 'route66.example'))).toEqual([{ kind: 'upload', state: 'done', where: 'route66.example' }]);
