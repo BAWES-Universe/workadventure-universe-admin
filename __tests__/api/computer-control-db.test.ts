@@ -765,6 +765,16 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       }
     });
 
+    it('the Home page is told when a take over finds nothing to take (the last job ended while it was fencing) and control goes straight back to Brick', async () => {
+      const shown = showAfterHandsChanged as jest.Mock;
+      const { sara, jobId } = await running('idle-fence');
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done', control: 'brick', endedAt: NOW } });
+      shown.mockClear();
+      await takeOver(sara.brickId, sara.id, NOW);
+      expect((await readControl(sara.brickId))?.state).toBe('agent');
+      expect(shown).toHaveBeenCalledWith(sara.brickId);
+    });
+
     it('a return that the release itself began (nobody leads it) is the only one whose lease comes down', async () => {
       const { sara, jobId } = await running('released');
       await takeOver(sara.brickId, sara.id, NOW);

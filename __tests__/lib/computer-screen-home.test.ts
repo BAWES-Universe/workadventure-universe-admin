@@ -343,6 +343,31 @@ describe('when it is written', () => {
     expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[1][1])![1], 'base64').toString()).toContain('"state":"done"');
   });
 
+  it('makes a final write again when the hands changed while it was reading (the change was announced before its refusal was recorded)', async () => {
+    mockDb.computerJob.findFirst.mockReset();
+    mockDb.computerJob.findFirst.mockImplementation(async (args: { where: { status?: unknown } }) => (args.where.status ? null : job({ status: 'done' })));
+    // The first read of the computer's row is slow, and says the computer is still changing hands
+    let answer: (value: unknown) => void = () => undefined;
+    mockDb.brickComputer.findUnique.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    const final = showOnScreen('bot-1', { final: true });
+    await jest.advanceTimersByTimeAsync(0);
+    // Control goes back to Brick's and Home is told, while that read is still out: nothing is kept yet, so this finds nothing to make
+    showAfterHandsChanged('bot-1');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(mockExec).not.toHaveBeenCalled();
+    answer({ ...row, controlState: 'returning' });
+    await jest.advanceTimersByTimeAsync(20);
+    await final;
+    // The refusal is not left kept for a change that already happened: the final write is made now, with no job holding the computer
+    expect(mockExec).toHaveBeenCalledTimes(1);
+    expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[0][1])![1], 'base64').toString()).toContain('"state":"done"');
+    // And nothing is left waiting for the next change
+    mockExec.mockClear();
+    showAfterHandsChanged('bot-1');
+    await jest.advanceTimersByTimeAsync(20);
+    expect(mockExec).not.toHaveBeenCalled();
+  });
+
   it('writes the status that changed while a fence held writes off, once the person has the computer', async () => {
     const free = holdScreenWrites('bot-1');
     mockDb.computerJob.findFirst.mockResolvedValue(job({ status: 'waiting', waitingFor: 'signin' }));

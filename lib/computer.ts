@@ -4352,8 +4352,13 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
     if (changed + moved === 0 && held === 0) {
       // Nothing was the person's to take: control stays Brick's
       // The check goes in the same write that gives control back (a crash between two writes left a stale choice on the row), and only if this leader still finishes it
-      if (epoch !== null) await finishTransition(botId, 'fencing', epoch, 'agent', null);
-      else await setTakeOverCheck(botId, null);
+      // Control is Brick's again: Home gets what is true now (a final write the fence turned away is made, as the final one), only when this leader's own transition ended
+      if (epoch !== null) {
+        if (await finishTransition(botId, 'fencing', epoch, 'agent', null)) showAfterHandsChanged(botId);
+      } else {
+        await setTakeOverCheck(botId, null);
+        showAfterHandsChanged(botId);
+      }
       return 'idle';
     }
     if (!(await mine())) return 'lost';

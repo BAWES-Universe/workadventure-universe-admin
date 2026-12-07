@@ -159,16 +159,18 @@ const DESTINATION_CHARS = /^[\p{L}\p{M}\p{N}\s.,'’&@+:/_()-]+$/u;
 
 /**
  * The evidence of a send, upload, payment or submit, read as a destination or not at all: a short name of a place ("evisa.example", "ali@example.test", "the embassy desk").
- * What was in it never counts as one: anything long, three digits or more in all, in any script (a passport, an account, a card, a phone, a date of birth), any long mixed letters-and-digits
- * word that is not a site or an address (a reference or an id), or any character a place is not written with. Free words cannot be proved to be a place, so the caller's rule stays that the evidence is where it went and never what was in it.
+ * What was in it never counts as one: anything long, three digits or more in all, in any script (a passport, an account, a card, a phone, a date of birth), any mixed letters-and-digits
+ * word of three characters or more that is not a site or an address (a reference or an id), or any character a place is not written with. Free words cannot be proved to be a place, so the caller's rule stays that the evidence is where it went and never what was in it.
  */
 function destinationOf(evidence: string): string | null {
   const text = evidence.replace(/\s+/g, ' ').trim();
   if (!text || Array.from(text).length > DESTINATION_MAX || !DESTINATION_CHARS.test(text)) return null;
+  // A plus belongs to an address (ali+visa@example.test) and nowhere else: in free words it joins things that are not a place ("HIV+positive", "AB+12")
+  if (text.includes('+') && !text.includes('@')) return null;
   // Digits of any script (٠١٢٣, fullwidth, Devanagari) count, wherever they sit: three or more in all is a number or a date (01/02/90, 12-3-1990), never a place
   const digits = (text.match(/\p{Nd}/gu) ?? []).length;
   if (digits >= 3) return null;
-  if (text.split(' ').some((token) => token.length >= 6 && !/[.@]/.test(token) && /\p{L}/u.test(token) && /\p{Nd}/u.test(token))) return null;
+  if (text.split(' ').some((token) => token.length >= 3 && !/[.@]/.test(token) && /\p{L}/u.test(token) && /\p{Nd}/u.test(token))) return null;
   return text;
 }
 

@@ -121,6 +121,8 @@ const waiters = new Map<string, Array<() => void>>();
 const pendingFinal = new Set<string>();
 /** Final writes that are waiting for a write that runs: while one waits, no ordinary replay starts after that write, so the final one is next. Counted, so two clean-ups at once are both honoured. */
 const finalWaiting = new Map<string, number>();
+/** How many times the hands have changed on a computer (counted by `showAfterHandsChanged`): a final write that was refused while the hands changed during its own read is made again */
+const handsChanges = new Map<string, number>();
 /** What was asked while a write ran: it is asked again after, with the strongest of what was asked (a clean-up's final write is never lost to a step's quiet one). */
 const dirty = new Map<string, ShowOptions>();
 
@@ -135,6 +137,7 @@ export function resetScreenHomeForTests(): void {
   waiters.clear();
   pendingFinal.clear();
   finalWaiting.clear();
+  handsChanges.clear();
 }
 
 /** The take-over fence is about to run on this computer: no status write starts until the returned function is called. Counted, so two fences at once hold it until both are done. */
@@ -228,6 +231,7 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
       return false;
     }
     inFlight.add(botId);
+    const changesAtStart = handsChanges.get(botId) ?? 0;
     let wrote = false;
     try {
       lastWriteAt.set(botId, Date.now());
@@ -242,8 +246,15 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
       waiters.delete(botId);
     }
     // What this final write owes is booked before anything is replayed: a final write that did not land is kept for the next change of hands, whether or not a replay follows it (CodeRabbit on #1083)
-    if (options.final && !wrote) pendingFinal.add(botId);
-    else if (options.final) pendingFinal.delete(botId);
+    if (options.final && !wrote) {
+      pendingFinal.add(botId);
+      // The hands changed while this write was reading (the change was announced before this refusal was recorded, so the announcement found nothing kept): the final write is made again now, and it carries what was queued
+      if ((handsChanges.get(botId) ?? 0) !== changesAtStart && !held.has(botId)) {
+        pendingFinal.delete(botId);
+        dirty.delete(botId);
+        return await showOnScreen(botId, { final: true });
+      }
+    } else if (options.final) pendingFinal.delete(botId);
     // A final write that is waiting for this one goes next, and takes what was queued with it (it reads the rows itself); the queue is replayed after ITS write
     const again = finalWaiting.has(botId) ? undefined : dirty.get(botId);
     if (again) {
@@ -262,6 +273,7 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
  * is made as the final one. Not called from the fence's own hold release: a write is refused while the control state still says `fencing`, and the release comes before it moves on.
  */
 export function showAfterHandsChanged(botId: string): void {
+  handsChanges.set(botId, (handsChanges.get(botId) ?? 0) + 1);
   void showOnScreen(botId, pendingFinal.delete(botId) ? { final: true } : {});
 }
 

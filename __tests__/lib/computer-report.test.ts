@@ -104,7 +104,7 @@ describe('where a send, upload, payment or submit went', () => {
 
   it('never lets what was in it reach the report, whatever a caller put in the evidence', () => {
     for (const kind of ['send', 'upload', 'pay', 'submit']) {
-      for (const content of ['Passport A1234567', 'A1234567', 'GB29NWBK60161331926819', 'account 12345678 at bank.example', 'Name: Sara Test, born 1990-01-01', 'sent to ali@example.test with the passport number A1234567', 'ref AB12CD34EF', `a long account description ${'word '.repeat(20)}`, '4111 1111 1111 1111', '+965 5555 1234', 'born 01/02/90', '12-3-1990', 'رقم ٠١٢٣٤٥٦٧', '٠١٢٣٤٥٦٧', 'id １２３４５６', 'ref ०१२३४५']) {
+      for (const content of ['Passport A1234567', 'A1234567', 'GB29NWBK60161331926819', 'account 12345678 at bank.example', 'Name: Sara Test, born 1990-01-01', 'sent to ali@example.test with the passport number A1234567', 'ref AB12CD34EF', 'ref AB+12', 'HIV+positive', 'AB12', `a long account description ${'word '.repeat(20)}`, '4111 1111 1111 1111', '+965 5555 1234', 'born 01/02/90', '12-3-1990', 'رقم ٠١٢٣٤٥٦٧', '٠١٢٣٤٥٦٧', 'id １２３４５６', 'ref ०१२३४५']) {
         const [out] = effectsOf(effect(kind, content));
         expect(out.where).toBeNull();
         expect(JSON.stringify(out)).not.toMatch(/A1234567|12345678|GB29|Sara|1990/);
@@ -114,7 +114,7 @@ describe('where a send, upload, payment or submit went', () => {
 
   it('keeps the details rule: only the where after the separator is said, and it is a place too', () => {
     expect(effectsOf(effect('details', 'Your name and passport number\u001fevisa.example'))).toEqual([{ kind: 'details', state: 'done', where: 'evisa.example' }]);
-    for (const where of ['A1234567', 'born 01/02/90', '٠١٢٣٤٥٦٧', `a long text ${'word '.repeat(30)}`]) {
+    for (const where of ['A1234567', 'born 01/02/90', '٠١٢٣٤٥٦٧', `a long text ${'word '.repeat(30)}`, 'ref AB+12', 'HIV+positive', 'AB12']) {
       expect(effectsOf(effect('details', `Your passport number\u001f${where}`))).toEqual([{ kind: 'details', state: 'done', where: null }]);
     }
   });
