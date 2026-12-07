@@ -6,6 +6,8 @@
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/computer-jobs-now-db.test.ts --runInBand
  */
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
@@ -134,6 +136,23 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
     expect(jobs.ended[0]).toMatchObject({ outward: true, wentOut: [] });
     expect(jobs.ended[2]).toMatchObject({ outward: false, wentOut: [] });
     expect([render.id, form.id]).toHaveLength(2);
+  });
+
+  it('the backfill marks a job that was already waiting at a step where something goes out or is paid, and nothing else', async () => {
+    const khalid = await person('k-backfill');
+    const sara = await person('s-backfill');
+    // A live job per computer (one at a time); the others have ended
+    const pay = await job(khalid, 'Waiting to pay', { status: 'waiting', waitingFor: 'pay', outwardStep: false });
+    const signin = await job(sara, 'Waiting to sign in', { status: 'waiting', waitingFor: 'signin', outwardStep: false });
+    const ended = await job(khalid, 'Ended at submit', { status: 'failed', endedBy: 'unanswered', endedAt: minutes(-3), endWaitingFor: 'submit', outwardStep: false });
+    const plain = await job(khalid, 'No wait', { status: 'done', endedAt: minutes(-5), outwardStep: false });
+    const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261207060000_computer_job_outward_step_backfill/migration.sql'), 'utf8');
+    await prisma.$executeRawUnsafe(sql);
+    const flags = async (...ids: string[]) => (await prisma.computerJob.findMany({ where: { id: { in: ids } }, select: { id: true, outwardStep: true } })).map((row) => [row.id, row.outwardStep]).sort();
+    expect(await flags(pay.id, ended.id, signin.id, plain.id)).toEqual([[pay.id, true], [ended.id, true], [signin.id, false], [plain.id, false]].sort());
+    // Running it again changes nothing, and a flag is never cleared
+    await prisma.$executeRawUnsafe(sql);
+    expect(await flags(pay.id, ended.id, signin.id, plain.id)).toEqual([[pay.id, true], [ended.id, true], [signin.id, false], [plain.id, false]].sort());
   });
 
   it(`only the latest ${JOBS_NOW_ENDED_MAX} ended jobs, and none older than a week`, async () => {

@@ -199,6 +199,18 @@ export async function humanInputAllowed(botId: string, epoch: number): Promise<b
 }
 
 /**
+ * Forgets the socket rows that are over: their time ran out a minute ago AND their epoch can no longer authorize input (the computer is not `human_ready` under it).
+ * A socket that is closed under the epoch the person still holds keeps its row: it is what refuses a late check made with a ticket that is still valid, so
+ * that check cannot open the same socket again and give a second input lease. Fresh names are needed for every new stretch of input.
+ */
+async function dropDeadSockets(): Promise<void> {
+  await prisma.$executeRaw(Prisma.sql`
+    DELETE FROM "brick_input_sockets" s
+    WHERE s."until" < ${new Date(Date.now() - 60_000)}
+      AND NOT EXISTS (SELECT 1 FROM "brick_computers" c WHERE c."bot_id" = s."bot_id" AND c."control_state" = 'human_ready' AND c."control_epoch" = s."epoch")`);
+}
+
+/**
  * After a hand back has ended the person's authorization, waits out what was already granted: every socket that was authorized has said it is closed
  * (and proved nothing of what it sent is still on its way), or been told no, or its lease has lapsed. Only then may Brick resume. Nothing can extend
  * the grants any more (they are only given while `human_ready`).
@@ -209,7 +221,7 @@ export async function drainHumanInput(botId: string): Promise<void> {
     const until = await inputGrantedUntilMs(botId);
     const left = until + 25 - Date.now();
     if (until === 0 || left <= 0) {
-      await prisma.brickInputSocket.deleteMany({ where: { until: { lt: new Date(Date.now() - 60_000) } } }).catch(() => undefined);
+      await dropDeadSockets().catch(() => undefined);
       return;
     }
     await sleep(Math.min(left, CONTROL_TIMING.drainPollMs));
@@ -261,6 +273,19 @@ export async function releaseIfUnheld(botId: string): Promise<boolean> {
     if (!now) return true;
     control = now;
     if (moved) break;
+  }
+  // The return's lease was written once, from the grants read when control moved. A named socket that closed since has cut its own row short, so the grants are read AGAIN
+  // here and the lease comes down to the moment the last of them is over (never up: nothing can be granted any more). Without this Brick would wait out the first lease
+  if (control.state === 'returning' && control.leaseUntil) {
+    const granted = await inputGrantedUntilMs(botId);
+    const over = granted > 0 ? granted + 25 : Date.now();
+    if (control.leaseUntil.getTime() > over) {
+      const { count } = await prisma.brickComputer.updateMany({
+        where: { botId, controlState: 'returning', controlEpoch: control.epoch, controlLeaseUntil: control.leaseUntil },
+        data: { controlLeaseUntil: new Date(over) },
+      });
+      if (count === 1) control = { ...control, leaseUntil: new Date(over) };
+    }
   }
   // No jobs to hand back: only a hand back whose lease has run out (nobody is finishing it) is ended here
   if (control.state === 'returning' && leaseLapsed(control)) {

@@ -1,5 +1,5 @@
 /** The pure parts of what Brick tells about a computer job (the report back): what is made safe to say, which endings are told, which files count. */
-import { cleanEndNote, fileNameOf, filesMadeBy, kindOfEnding } from '@/lib/computer-report';
+import { cleanEndNote, effectsOf, fileNameOf, filesMadeBy, kindOfEnding } from '@/lib/computer-report';
 import { silentEnding } from '@/lib/computer-values';
 
 describe('cleanEndNote', () => {
@@ -87,5 +87,31 @@ describe('filesMadeBy', () => {
     expect(filesMadeBy(null, before)).toEqual([]);
     expect(filesMadeBy(list([{ path: 'a.txt', modifiedAt: '2026-11-17T12:09:00Z' }]), null)).toEqual([]);
     expect(filesMadeBy('junk', before)).toEqual([]);
+  });
+});
+
+describe('where a send, upload, payment or submit went', () => {
+  const effect = (kind: string, evidence: string | null, state = 'done') => ({ effects: [{ effectKey: 'k', kind, state, evidence }] });
+
+  it('says a place and nothing else: a site or an address, as before', () => {
+    expect(effectsOf(effect('submit', 'evisa.example'))).toEqual([{ kind: 'submit', state: 'done', where: 'evisa.example' }]);
+    expect(effectsOf(effect('send', 'ali@example.test'))).toEqual([{ kind: 'send', state: 'done', where: 'ali@example.test' }]);
+    expect(effectsOf(effect('pay', 'shop.example, bank.example', 'planned'))).toEqual([{ kind: 'pay', state: 'unknown', where: 'shop.example, bank.example' }]);
+    expect(effectsOf(effect('send', 'the embassy desk'))).toEqual([{ kind: 'send', state: 'done', where: 'the embassy desk' }]);
+    expect(effectsOf(effect('upload', 'route66.example'))).toEqual([{ kind: 'upload', state: 'done', where: 'route66.example' }]);
+  });
+
+  it('never lets what was in it reach the report, whatever a caller put in the evidence', () => {
+    for (const kind of ['send', 'upload', 'pay', 'submit']) {
+      for (const content of ['Passport A1234567', 'A1234567', 'GB29NWBK60161331926819', 'account 12345678 at bank.example', 'Name: Sara Test, born 1990-01-01', 'sent to ali@example.test with the passport number A1234567', 'ref AB12CD34EF', `a long account description ${'word '.repeat(20)}`, '4111 1111 1111 1111', '+965 5555 1234']) {
+        const [out] = effectsOf(effect(kind, content));
+        expect(out.where).toBeNull();
+        expect(JSON.stringify(out)).not.toMatch(/A1234567|12345678|GB29|Sara|1990/);
+      }
+    }
+  });
+
+  it('keeps the details rule: only the where after the separator is said', () => {
+    expect(effectsOf(effect('details', 'Your name and passport number\u001fevisa.example'))).toEqual([{ kind: 'details', state: 'done', where: 'evisa.example' }]);
   });
 });

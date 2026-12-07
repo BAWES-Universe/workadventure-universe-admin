@@ -19,7 +19,10 @@ import { roomFor } from '@/lib/computer-values';
 /** Jobs stopped by a limit are shown as history for this long. */
 export const STOPPED_RECENTLY_DAYS = 7;
 
-export type WorkState = 'paused' | 'winding_down' | 'not_set' | 'budget' | 'budget_too_small' | 'slots_busy' | 'open';
+/** The read-only screen is shown only where this is switched on (the dev server first): off, the route does not exist and the Limits page is exactly as it was. */
+export const computerMoneyScreenOn = (): boolean => process.env.COMPUTER_MONEY_SCREEN === 'on';
+
+export type WorkState = 'paused' | 'winding_down' | 'not_set' | 'no_provider' | 'budget' | 'budget_too_small' | 'slots_busy' | 'open';
 
 export interface BudgetParts {
   /** The month's budget, or null when it is not set. */
@@ -104,7 +107,7 @@ export interface ComputerMoney {
   budget: BudgetParts;
   work: WorkLine;
   jobs: JobCounts;
-  /** Model calls this month with no price known yet: they count $0 in the totals and in the member's allowance today (the room held for them was closed when they ended). */
+  /** Computer events this month with no price known yet (a model call, or time on a machine with no rate): they count $0 in the totals and in the member's allowance today (the room held for them was closed when they ended). */
   unpricedCalls: number;
   /** Funding accounts are read in a later stage; this screen says so and does not guess. */
   funding: { read: false; note: string };
@@ -145,15 +148,19 @@ export function budgetPartsOf(envelope: Envelope, budgetMicros: number | null, u
 const dollars = (micros: number): string => `$${(micros / 1_000_000).toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /** What blocks new work right now, the problem first. Pure: the same inputs always give the same sentence. */
-export function workLineOf(input: { paused: boolean; winding: boolean; missing: string[]; parts: BudgetParts; running: number; slotsAll: number | null; startRoomMicros?: number }): WorkLine {
+export function workLineOf(input: { paused: boolean; winding: boolean; missing: string[]; parts: BudgetParts; running: number; slotsAll: number | null; startRoomMicros?: number; providerReady?: boolean }): WorkLine {
   if (input.paused) return { state: 'paused', headline: 'New computer work is paused by the team.', detail: 'Jobs in line wait with their work saved. Resuming computers starts them in turn.' };
   if (input.winding) return { state: 'winding_down', headline: 'A wind-down is on: no computer takes new work.', detail: null };
   if (input.missing.length > 0 || input.parts.budgetMicros === null) {
     return { state: 'not_set', headline: 'New computer work cannot start: a setting is still empty.', detail: 'Computers open only once their controls have a number. Nothing is assumed.' };
   }
+  // No computer provider is set up on this server: every start is refused as not open, whatever the budget says
+  if (input.providerReady === false) {
+    return { state: 'no_provider', headline: 'New computer work cannot start: no computer provider is set up here.', detail: 'Computers open only once a provider is configured on this server. This is a setup gap, not the budget.' };
+  }
   const left = input.parts.availableMicros;
-  // What a start really asks for: the first stretch of the machine, never less than one call of the usual size (a start is refused for the pool when this much does not fit)
-  const needed = Math.max(USUAL_CALL_ROOM_MICROS, input.startRoomMicros ?? 0);
+  // What a start really asks for: exactly the first stretch of the machine that admission reserves (a start is refused for the pool when this much does not fit); the usual size of one model call only stands in where the caller has no figure
+  const needed = input.startRoomMicros ?? USUAL_CALL_ROOM_MICROS;
   if (left <= 0) {
     return {
       state: 'budget',
@@ -252,6 +259,7 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
   );
 
   const { settings, envelope, again, saved, lastChange, queue, stopped, paused, winding } = snapshot;
+  const provider = getComputerProvider();
   const missing = missingSettings(settings) as string[];
   const parts = budgetPartsOf(envelope, settings.poolCeilingMicros, again.unbookedPauses);
 
@@ -286,7 +294,7 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
     moneyRow('Held for active work', envelope.reservedMicros, again.live),
     { label: 'The parts add up to what the admission rule counts', rule: dollars(envelope.totalMicros), recount: dollars(sumOfParts), same: envelope.totalMicros === sumOfParts },
     { label: 'Available matches the admission rule', rule: dollars(leftByRule), recount: dollars(parts.availableMicros), same: leftByRule === parts.availableMicros },
-    { label: 'Calls with no price yet', rule: String(envelope.unknownEvents), recount: String(again.unknown), same: envelope.unknownEvents === again.unknown },
+    { label: 'Computer events with no price yet', rule: String(envelope.unknownEvents), recount: String(again.unknown), same: envelope.unknownEvents === again.unknown },
     { label: 'Jobs holding a computer: held rooms against the job table, running plus waiting for the person (a different kind of count, shown for information)', rule: String(again.running), recount: String(jobs.running + jobs.withPerson), same: again.running === jobs.running + jobs.withPerson, info: true },
   ];
 
@@ -308,7 +316,7 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
     },
     budget: parts,
     // Slots as admission counts them: a waiting job can hold a live reservation too, so the job table's running count is only informational
-    work: workLineOf({ paused, winding, missing, parts, running: envelope.jobsRunning, slotsAll: jobs.slotsAll, startRoomMicros: roomFor(settings.renewMinutes, getComputerProvider()?.microsPerMinute() ?? null) }),
+    work: workLineOf({ paused, winding, missing, parts, running: envelope.jobsRunning, slotsAll: jobs.slotsAll, startRoomMicros: roomFor(settings.renewMinutes, provider?.microsPerMinute() ?? null), providerReady: provider !== null }),
     jobs,
     unpricedCalls: envelope.unknownEvents,
     funding: { read: false, note: 'Account balances are not read on this screen yet. Nothing here depends on them.' },

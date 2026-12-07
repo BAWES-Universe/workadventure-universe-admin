@@ -132,7 +132,14 @@ export async function recordTold(tx: Tx, run: RunScope, raised: Raised, delivere
 export async function recordSeen(tx: Tx, run: RunScope, seen: Raised, held: Raised, now: Date): Promise<void> {
   for (const one of uniqueOf(seen)) await keep(tx, run, one, now, null);
   for (const one of uniqueOf(held)) {
-    await tx.brickCheckRecord.updateMany({ where: { itemId: run.itemId, source: one.source, ref: one.ref }, data: { lastSeenAt: now } });
+    const kept = await tx.brickCheckRecord.findFirst({ where: { itemId: run.itemId, source: one.source, ref: one.ref } });
+    // Left out because it was already told: seen again now. Only when this look is not older than the one kept (the run took `now` before it waited for the
+    // item's lock, and a newer writer may have been through since); told as before, whatever state it was last seen in
+    if (!kept || kept.lastSeenAt > now) continue;
+    const data: Prisma.BrickCheckRecordUpdateInput = { lastSeenAt: now };
+    // A state it names is the latest thing seen (a record told as failed, seen as paid, and seen as failed again shows failed): a new version only when it changed
+    if (one.state && one.state !== kept.state) Object.assign(data, { state: one.state, version: { increment: 1 } });
+    await tx.brickCheckRecord.updateMany({ where: { id: kept.id, lastSeenAt: { lte: now } }, data });
   }
   await prune(tx, run.itemId);
 }

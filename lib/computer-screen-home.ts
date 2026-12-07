@@ -117,6 +117,10 @@ const inFlight = new Set<string>();
 /** Computers whose take-over fence is running in this process: nothing is written to them meanwhile (a status write is a command the fence would stop or count as left running). */
 const held = new Map<string, number>();
 const waiters = new Map<string, Array<() => void>>();
+/** Computers where a clean-up's final write was asked for and could not be made (a fence held writes off, or the machine was changing hands): it is made as soon as the hands have changed, never left behind. */
+const pendingFinal = new Set<string>();
+/** Final writes that are waiting for a write that runs: while one waits, no ordinary replay starts after that write, so the final one is next. Counted, so two clean-ups at once are both honoured. */
+const finalWaiting = new Map<string, number>();
 /** What was asked while a write ran: it is asked again after, with the strongest of what was asked (a clean-up's final write is never lost to a step's quiet one). */
 const dirty = new Map<string, ShowOptions>();
 
@@ -129,6 +133,8 @@ export function resetScreenHomeForTests(): void {
   dirty.clear();
   held.clear();
   waiters.clear();
+  pendingFinal.clear();
+  finalWaiting.clear();
 }
 
 /** The take-over fence is about to run on this computer: no status write starts until the returned function is called. Counted, so two fences at once hold it until both are done. */
@@ -192,13 +198,28 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
         return false;
       }
     }
-    // The take-over fence is running here: a command of ours would be stopped by it or counted as left running
-    if (held.has(botId)) return false;
+    // The take-over fence is running here: a command of ours would be stopped by it or counted as left running. A final write that is turned away is kept for after (the hands have changed by then)
+    if (held.has(botId)) {
+      if (options.final) pendingFinal.add(botId);
+      return false;
+    }
     // The clean-up after the last job asks for its write and goes on to let the machine rest: it waits for a write that is running (a step's), so its own is made while the machine is still awake and is
-    // never left to a re-run that would find the machine resting (Sentry on #1076). A write that hangs is waited for twice at most, then asked again like any other
+    // never left to a re-run that would find the machine resting (Sentry on #1076). It has priority over ordinary replays queued behind that write (they would start another write before it
+    // could resume, and two healthy writes would use up its waiting); its wait ends at a time limit, a write that hangs is not waited for for ever, and it is then asked again like any other
     if (options.final) {
-      for (let waits = 0; waits < 2 && inFlight.has(botId); waits++) await untilScreenWritten(botId);
-      if (held.has(botId)) return false;
+      const until = Date.now() + 2 * (WRITE_TIMEOUT_MS + 5_000);
+      finalWaiting.set(botId, (finalWaiting.get(botId) ?? 0) + 1);
+      try {
+        while (inFlight.has(botId) && Date.now() < until) await untilScreenWritten(botId, Math.max(1, until - Date.now()));
+      } finally {
+        const left = (finalWaiting.get(botId) ?? 1) - 1;
+        if (left > 0) finalWaiting.set(botId, left);
+        else finalWaiting.delete(botId);
+      }
+      if (held.has(botId)) {
+        pendingFinal.add(botId);
+        return false;
+      }
     }
     // One write at a time for a machine: a second ask that comes meanwhile is answered by one more write after this one, so an older state never lands over a newer one
     if (inFlight.has(botId)) {
@@ -220,16 +241,27 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
       for (const wake of waiters.get(botId) ?? []) wake();
       waiters.delete(botId);
     }
-    const again = dirty.get(botId);
+    // A final write that is waiting for this one goes next, and takes what was queued with it (it reads the rows itself); the queue is replayed after ITS write
+    const again = finalWaiting.has(botId) ? undefined : dirty.get(botId);
     if (again) {
       dirty.delete(botId);
       return (await showOnScreen(botId, again)) || wrote;
     }
+    if (options.final && !wrote) pendingFinal.add(botId);
+    else if (options.final) pendingFinal.delete(botId);
     return wrote;
   } catch (error) {
     console.error('[Computer] Could not update the Home page on a computer:', error instanceof Error ? error.message : 'unknown');
     return false;
   }
+}
+
+/**
+ * The hands have changed on this computer (the take over reached the person, or a hand back gave control to Brick): Home gets what is true now, and a final write that a fence turned away
+ * is made as the final one. Not called from the fence's own hold release: a write is refused while the control state still says `fencing`, and the release comes before it moves on.
+ */
+export function showAfterHandsChanged(botId: string): void {
+  void showOnScreen(botId, pendingFinal.delete(botId) ? { final: true } : {});
 }
 
 /** `showOnScreen` for the Brick a job belongs to. */
