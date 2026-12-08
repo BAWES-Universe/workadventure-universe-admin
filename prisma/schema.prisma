@@ -3590,6 +3590,8 @@ model BrickComputer {
   controlEpoch      Int       @default(0) @map("control_epoch")
   controlLeaseUntil DateTime? @map("control_lease_until")
   humanInputUntil   DateTime? @map("human_input_until")
+  // When the person last got the screen for real (the fence was proved): a screen that was never opened, or one whose sockets are all long gone, is told apart from one that is still being opened
+  humanReadyAt      DateTime? @map("human_ready_at")
   /// The honest check before a take over (post 0.5.0, 1B). `blocked`: the fence ran and a program the agent left behind is still running (the person is asked: Restart first, or Take over anyway); `restarting`: the person chose Restart first and the computer is being restarted;
   /// `running`: the person took over anyway, with such a program still running. Null otherwise. Cleared when control goes back to Brick.
   takeOverCheck     String?   @map("take_over_check") @db.VarChar(10)
@@ -4015,7 +4017,7 @@ model ComputerJobTelling {
   id              String    @id @default(uuid())
   jobId           String    @map("job_id")
   seq             Int
-  /// paused | carried_on | can_carry_on
+  /// paused | carried_on | can_carry_on | back_in_line | screen_back | reminder
   kind            String    @db.VarChar(16)
   /// allowance | rule (for `paused`); null otherwise
   why             String?   @db.VarChar(10)

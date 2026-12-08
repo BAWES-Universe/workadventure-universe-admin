@@ -92,6 +92,8 @@ export interface Report {
   holdReleased?: true;
   /** `paused` only: what paused it, the person's month of computer time (`allowance`) or a spending limit they set (`rule`). Never a number or a price. */
   pausedWhy?: 'allowance' | 'rule';
+  /** Only on `needs`, and only when it is so: the person already holds the screen (they took over before they were told, or it was theirs when the wait began), so there is nothing to take over: Brick says what to do on the screen they have. */
+  screenYours?: true;
   /** Only on `paused`, and only when it is so: the month or the limit was reached while the person held the screen, so it was taken back (Brick says the held-screen line, and asks before it carries on). */
   heldScreen?: true;
 }
@@ -566,8 +568,8 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
     include: { effects: EFFECTS },
   });
   const waiting = await prisma.computerJob.findMany({
-    // Only while it is Brick's to say: a person who already took over does not need to be told to
-    where: { status: 'waiting', control: 'brick', waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null } },
+    // Told whoever holds the screen (8 Dec): a person who took over before they heard of the wait is still told once, and so is one whose screen was already theirs (the phone notice is what brings them back)
+    where: { status: 'waiting', waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null } },
     orderBy: [{ stretchStarted: 'asc' }, { id: 'asc' }],
     take: size,
     include: { effects: EFFECTS },
@@ -643,6 +645,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       files: [],
       handed: [],
       givenBack: false,
+      ...(job.control === 'person' ? { screenYours: true as const } : {}),
     });
   }
   return [...reports, ...late];

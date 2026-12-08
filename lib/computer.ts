@@ -19,6 +19,7 @@ import {
   drainHumanInput,
   finishTransition,
   humanHasControl,
+  inputGrantedUntilMs,
   leaseLapsed,
   readControl,
   readControlAndCheck,
@@ -3673,6 +3674,8 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
     await endJob(job.id, 'stopped', 'unanswered', now, true, undefined, true, null, false, { refusal: {}, observed: { ...job, unansweredBefore } }, report);
     if (report.ended) stopped++;
   }
+  // One reminder, halfway through the wait, for a job that asked its person and has had no answer: said once per wait (a line for Brick to say, so the phone notice that goes with Brick's own messages goes too)
+  await remindWaitingJobs(now, computerWait, batch).catch((error) => console.error('[Computer] Reminders could not be written:', error instanceof Error ? error.message : 'unknown'));
   // A job whose cutoff for our own capacity was decided (its keys ended) but that could not be ended then keeps its lease and room through the service token: it is ended here, as ours
   stopped += await endStuckCutoffs(now, batch).catch((error) => {
     console.error('[Computer] Jobs whose cutoff was decided could not be ended:', error instanceof Error ? error.message : 'unknown');
@@ -4762,6 +4765,71 @@ export async function handBack(botId: string, ownerId: string): Promise<Control>
 }
 
 /**
+ * The reminder halfway through the wait: a job that asked its person (it waits, Brick's to wait for, its first message was said or can never be) and has had no answer for half the time a super admin set
+ * gets ONE line for Brick to say, once per wait (a wait is one stretch: a take over, a hand back or a new wait begins another). Nothing ends here: after the whole wait the job rests with its work saved, as it always did.
+ * The wait is read now (a changed setting counts at once) and a job is looked at again under its lock, so a wait that was answered or changed meanwhile is never reminded.
+ */
+export async function remindWaitingJobs(now: Date, computerWaitMinutes: number, batch: number = SWEEP_BATCH): Promise<number> {
+  if (!(computerWaitMinutes > 0)) return 0;
+  const half = new Date(now.getTime() - (computerWaitMinutes * 60 * 1000) / 2);
+  const end = new Date(now.getTime() - computerWaitMinutes * 60 * 1000);
+  const due = await prisma.computerJob.findMany({
+    where: { status: 'waiting', control: 'brick', waitingFor: { not: null }, handoverUntold: false, finishIntent: { is: null }, bot: { deletedAt: null }, stretchStarted: { lte: half, gt: end } },
+    select: { id: true },
+    orderBy: { stretchStarted: 'asc' },
+    take: batch,
+  });
+  let written = 0;
+  for (const { id } of due) {
+    const done = await prisma.$transaction(async (tx) => {
+      if (!(await lockJobRow(tx, id))) return false;
+      const job = await tx.computerJob.findUnique({ where: { id }, select: { status: true, control: true, waitingFor: true, handoverUntold: true, stretchStarted: true } });
+      if (!job || job.status !== 'waiting' || job.control !== 'brick' || !job.waitingFor || job.handoverUntold || !job.stretchStarted || job.stretchStarted > half || job.stretchStarted <= end) return false;
+      // Once per wait: none since this stretch began
+      if ((await tx.computerJobTelling.count({ where: { jobId: id, kind: 'reminder', createdAt: { gte: job.stretchStarted } } })) > 0) return false;
+      await tellIn(tx, id, 'reminder', null, now);
+      return true;
+    });
+    if (done) written++;
+  }
+  return written;
+}
+
+/**
+ * Whether the person's screen is gone from a computer they hold: the fence was proved at least `screenGoneMs` ago and nothing asked for their input since (no open socket, a socket that closed or
+ * lapsed, or the one shared lease of an older bot server, all older than that). A screen that came back inside the wait is never gone. A computer that is not the person's has no screen to be gone.
+ */
+export async function screenIsGone(botId: string, at: number = Date.now()): Promise<boolean> {
+  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { controlState: true, humanReadyAt: true } });
+  if (!row || row.controlState !== 'human_ready') return false;
+  const cut = at - CONTROL_TIMING.screenGoneMs;
+  const last = Math.max(row.humanReadyAt?.getTime() ?? 0, await inputGrantedUntilMs(botId));
+  return last <= cut;
+}
+
+/**
+ * The person's screen has been gone past the wait while a job still waits for them: Orbit hands the computer back as the person's own Hand back would (the same `returning` step, the same drain of
+ * what input was granted, the same fence on the old keys), and writes one thing for Brick to say, "You closed my screen, so I took it back and carried on". Led by one request: the compare-and-set that
+ * begins the return is the only thing that gives the say, so two sweeps never write it twice. A return whose leader dies is finished by `recoverControl`, with the line already kept.
+ */
+export async function handBackWhenScreenGone(botId: string, now: Date = new Date()): Promise<'back' | 'pending' | 'skipped'> {
+  const row = await readControl(botId);
+  // The wait is read against the clock, as every lease of a change of hands is (the `now` the sweep was given only dates what is written)
+  if (!row || row.state !== 'human_ready' || !(await screenIsGone(botId))) return 'skipped';
+  const job = await prisma.computerJob.findFirst({ where: { botId, status: 'waiting', control: 'person' }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: { id: true } });
+  // Nothing waits for the person: the computer is handed back with no job to say it about (the sweep's list of unheld computers does that)
+  if (!job) return 'skipped';
+  const epoch = await beginTransition(botId, 'human_ready', row.epoch, 'returning');
+  if (epoch === null) return 'skipped';
+  await prisma.$transaction(async (tx) => {
+    if (!(await lockJobRow(tx, job.id))) return;
+    await tellIn(tx, job.id, 'screen_back', null, now);
+  });
+  const finished = await finishReturn(botId, epoch);
+  return finished === 'back' ? 'back' : 'pending';
+}
+
+/**
  * The sweep finishes what a leader that died (or gave up) left: a fence that could not be proved is tried again, a hand back that stopped half
  * way is completed, and a computer the person still holds after their jobs are over goes back to Brick's. Safe to run twice at once: the lease
  * is taken with one compare-and-set, so only one sweep finishes a given transition.
@@ -4799,11 +4867,31 @@ export async function recoverControl(now: Date = new Date(), batch: number = SWE
       AND NOT EXISTS (SELECT 1 FROM "computer_jobs" j WHERE j."bot_id" = bc."bot_id" AND j."status" IN ('running', 'waiting'))
     ORDER BY bc."bot_id" ASC
     LIMIT ${batch}`);
-  const stuck = [...transitions, ...abandoned, ...unheld, ...drained];
+  // A computer the person holds for a waiting job whose screen is gone (never opened, or closed and not back within the wait): handed back by itself, with one line for Brick to say
+  const goneCut = new Date(Date.now() - CONTROL_TIMING.screenGoneMs);
+  const gone = await prisma.$queryRaw<Array<{ botId: string }>>(Prisma.sql`
+    SELECT bc."bot_id" AS "botId" FROM "brick_computers" bc
+    WHERE bc."control_state" = 'human_ready'
+      AND COALESCE(bc."human_ready_at", TIMESTAMP 'epoch') <= ${goneCut}
+      AND (bc."human_input_until" IS NULL OR bc."human_input_until" <= ${goneCut})
+      AND NOT EXISTS (SELECT 1 FROM "brick_input_sockets" s WHERE s."bot_id" = bc."bot_id" AND s."until" > ${goneCut})
+      AND EXISTS (SELECT 1 FROM "computer_jobs" j WHERE j."bot_id" = bc."bot_id" AND j."status" = 'waiting' AND j."control" = 'person')
+    ORDER BY bc."bot_id" ASC
+    LIMIT ${batch}`);
+  const goneIds = new Set(gone.map((one) => one.botId));
+  const stuck = [...transitions, ...abandoned, ...unheld, ...drained, ...gone];
   let finished = 0;
   for (const { botId } of stuck) {
     const row = await readControl(botId);
     if (!row) continue;
+    if (goneIds.has(botId) && row.state === 'human_ready') {
+      try {
+        if ((await handBackWhenScreenGone(botId, now)) === 'back') finished++;
+      } catch (error) {
+        console.error('[Computer] Could not hand back a computer whose screen is gone:', error instanceof Error ? error.message : 'unknown');
+      }
+      continue;
+    }
     if (row.state === 'human_ready' || (row.state === 'returning' && !leaseLapsed(row))) {
       // A return whose lease is still running is only looked at for what it waits on: when that is over, it is ended (a leader that is still working keeps its transition)
       await releaseIfUnheld(botId).catch(() => undefined);

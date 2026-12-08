@@ -10,11 +10,13 @@ import { prisma } from '@/lib/db';
  *  - `can_carry_on`: "“<title>” can carry on now. Want me to?" Once per pause, when more time arrived but something about the job changed while it waited, so it does not carry on by itself.
  *  - `back_in_line` (GPT round 6, finding 5): "“<title>” is back in line. It carries on by itself when its turn comes." Once per pause, when more arrived and the pause is over but the job is queued behind another
  *    job or every computer is busy. `carried_on` then comes only in the write that sets the job running (never while it waits in line).
+ *  - `screen_back` (8 Dec): "You closed my screen, so I took it back and carried on with “<title>”. Tap Take over any time." Once per automatic hand back (the person left the screen and it did not come back in time).
+ *  - `reminder` (8 Dec): "“<title>” is still waiting for you." Once per wait, halfway through the wait a super admin set for a job nobody has answered.
  * The person's own Pause, Resume, Cancel and Stop are never told back to them (they just did it). Orbit never speaks in a chat: the bot server reads these with the reports
  * (it must say it understands the kinds) and says each one; no number and no price is ever in them.
  */
 
-export const TELLING_KINDS = ['paused', 'carried_on', 'can_carry_on', 'back_in_line'] as const;
+export const TELLING_KINDS = ['paused', 'carried_on', 'can_carry_on', 'back_in_line', 'screen_back', 'reminder'] as const;
 export type TellingKind = (typeof TELLING_KINDS)[number];
 
 /** Writes one thing to tell, in the caller's transaction (which holds the job's row lock: the sequence is read and written under it). */
@@ -62,7 +64,7 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
     where: { toldAt: null, undeliverableAt: null, staleAt: null, job: { bot: { deletedAt: null } }, ...(kinds ? { kind: { in: [...kinds] } } : {}) },
     orderBy: [{ createdAt: 'asc' }, { jobId: 'asc' }, { seq: 'asc' }],
     take: Math.max(1, Math.min(limit, 200)),
-    include: { job: { select: { status: true, queuedFor: true, pausedWhy: true, pausedAt: true } } },
+    include: { job: { select: { status: true, queuedFor: true, pausedWhy: true, pausedAt: true, control: true } } },
   });
   const out: Telling[] = [];
   for (const one of open) {
@@ -76,7 +78,19 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
     const pausedNow = job.status === 'queued' && job.queuedFor === 'paused';
     // ...and it is told only of a job that is running or waiting: one back in line (a person's manual restart into a busy queue, a start that did not take) is not carrying on yet (CodeRabbit on #1025, 57)
     const onTheMachine = job.status === 'running' || job.status === 'waiting';
-    const stillTrue = !ended && newer === 0 && (one.kind === 'carried_on' ? onTheMachine && !pausedNow : one.kind === 'back_in_line' ? inLine : limitPaused && !!job.pausedAt && job.pausedAt.getTime() <= one.createdAt.getTime());
+    // `screen_back` is true while Brick has the job again (it carried on): never said while the screen is the person's again or the job is paused. `reminder` is true while the job still waits, and Brick's to wait for (the person has not answered, nobody took it over since)
+    const stillTrue =
+      !ended &&
+      newer === 0 &&
+      (one.kind === 'carried_on'
+        ? onTheMachine && !pausedNow
+        : one.kind === 'back_in_line'
+        ? inLine
+        : one.kind === 'screen_back'
+        ? onTheMachine && !pausedNow && job.control === 'brick'
+        : one.kind === 'reminder'
+        ? job.status === 'waiting' && job.control === 'brick'
+        : limitPaused && !!job.pausedAt && job.pausedAt.getTime() <= one.createdAt.getTime());
     if (!stillTrue) {
       await prisma.computerJobTelling.updateMany({ where: { id: one.id, toldAt: null, undeliverableAt: null, staleAt: null }, data: { staleAt: now } });
       continue;
