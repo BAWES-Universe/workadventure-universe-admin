@@ -15,7 +15,7 @@ import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { openByLink, resetPruneClock } from '@/lib/artifact-service';
 import { POST as unpublish } from '@/app/api/artifacts/[id]/unpublish/route';
 import { POST as restore } from '@/app/api/artifacts/[id]/restore/route';
-import { addBot, addUser, db, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
+import { addBot, addUser, db, fakeFiles, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
@@ -532,6 +532,30 @@ describe('artifact Publish', () => {
       expect(seen.body.version.title).toBe('Team page');
       const list = (await call(versions, { viewer: viewer(person('stranger'), false) }, { id })).body.versions as { title: string | null }[];
       expect(list.map((one) => one.title)).toEqual(['Team page']);
+    });
+
+    it('copies nothing when asked again with nothing published, and is not told it failed when only an old file could not be removed', async () => {
+      const id = await published();
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+      const keys = [...db.files.keys()].sort();
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+      expect([...db.files.keys()].sort()).toEqual(keys);
+      // The bucket will not let go of an old file: it is unpublished all the same, and the file stays listed for the next tidy-up
+      await publishAs(person('owner'), id, true);
+      const spy = jest.spyOn(fakeFiles, 'remove').mockRejectedValue(new Error('bucket down'));
+      const res = await unpublishAs(person('owner'), id, true);
+      spy.mockRestore();
+      expect(res.status).toBe(200);
+      expect(db.artifacts[0].publishedVersion).toBeNull();
+      expect(db.retired.length).toBeGreaterThan(0);
+    });
+
+    it('does not tell a visitor what was asked for or who asked', async () => {
+      const id = await published();
+      const seen = await openAs(person('stranger'), id, false);
+      expect(seen.body.version).toMatchObject({ summary: null, askedByName: null });
+      const owner = await openAs(person('owner'), id, true);
+      expect(owner.body.version.askedByName).not.toBeNull();
     });
 
     it('may be asked again, and the page can be published again afterwards', async () => {

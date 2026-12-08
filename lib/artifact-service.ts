@@ -258,8 +258,9 @@ function botVersionView(row: VersionRow, shown?: Shown): BotVersionView {
     // Someone shown the published version is told that version's published title, never one the page had before it was renamed
     title: shown?.pinned ? shown.title : (row.title ?? null),
     publishedAt: row.publishedAt?.toISOString() ?? null,
-    summary: row.summary,
-    askedByName: row.askedByName,
+    // What was asked for, and who asked, is not told to someone who is shown the published version: it is for the owner and the chat
+    summary: shown?.pinned ? null : row.summary,
+    askedByName: shown?.pinned ? null : row.askedByName,
     sizeBytes: row.sizeBytes,
     createdAt: row.createdAt.toISOString(),
     media: mediaOf(row).map(({ name, contentType, sizeBytes }) => ({ name, contentType, sizeBytes })),
@@ -930,13 +931,17 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     shownTo(artifact, who);
     requireOwner(artifact, who);
     if (!isOpenByLink(artifact)) throw new ArtifactError('not_shared', 409, 'It is not shared with anyone with the link, so there is nothing to unpublish.');
+    // Asked again with nothing published (and no older link that shows every change): already as wanted, so no file is copied again
+    if (artifact.publishedVersion === null && !linkFollowsLatest(artifact)) return { artifact: viewOf(artifact) };
     // Only while it is still shared the way it was read, and with no version made meanwhile, as when it becomes "Just you": the files
     // move to addresses nobody was given in the same step, so an address a visitor kept stops opening the page
     try {
       await moveFiles(artifact, ctx, { publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, updatedAt: artifact.updatedAt });
     } catch (error) {
       if (error instanceof ArtifactError && error.code === 'stale_version') continue;
-      throw error;
+      // It is unpublished: only the removal of the old files was refused. They stay listed and every tidy-up tries again, so the owner is
+      // not told it failed (asking again would copy everything a second time for nothing)
+      if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
     }
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
   }
