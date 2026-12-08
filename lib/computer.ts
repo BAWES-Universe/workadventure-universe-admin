@@ -4819,12 +4819,15 @@ export async function handBackWhenScreenGone(botId: string, now: Date = new Date
   const job = await prisma.computerJob.findFirst({ where: { botId, status: 'waiting', control: 'person' }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: { id: true } });
   // Nothing waits for the person: the computer is handed back with no job to say it about (the sweep's list of unheld computers does that)
   if (!job) return 'skipped';
-  // ONE transaction: the job's row, then the computer's row (the order every other writer takes them in), and under that lock the screen is read AGAIN (a socket granted since the look above holds the
+  // ONE transaction: the job's row, then the computer's row (taken with SKIP LOCKED, since `fillInDetails` takes the two the other way round), and under that lock the screen is read AGAIN (a socket granted since the look above holds the
   // computer's row FOR SHARE or writes it, so it either committed first and keeps the screen, or finds the state changed and is refused). The return begins and the line is kept together: a
   // process that dies after this commit leaves a return the sweep finishes WITH its line already kept, and one that dies before leaves neither
   const epoch = await prisma.$transaction(async (tx) => {
     if (!(await lockJobRow(tx, job.id))) return null;
-    await tx.$queryRaw(Prisma.sql`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`);
+    // SKIP LOCKED: `fillInDetails` takes the computer's row first (FOR SHARE) and then the job's, the other way round, so waiting here could deadlock with a person's tap. A computer
+    // that is busy (a grant, a tap) is simply not handed back this time: the next sweep looks again
+    const locked = await tx.$queryRaw<Array<{ one: number }>>(Prisma.sql`SELECT 1 AS one FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE SKIP LOCKED`);
+    if (locked.length !== 1) return null;
     const held = await tx.brickComputer.findUnique({ where: { botId }, select: { controlState: true, controlEpoch: true, humanReadyAt: true } });
     if (!held || held.controlState !== 'human_ready' || held.controlEpoch !== row.epoch) return null;
     const last = Math.max(held.humanReadyAt?.getTime() ?? 0, await inputGrantedUntilMs(botId, tx));

@@ -168,6 +168,31 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect(await tellings(jobId)).toEqual([]);
     });
 
+    it('a computer another request holds just now (a person’s tap takes its row first) is not waited for: it is left for the next sweep, so the two can never deadlock', async () => {
+      const { sara, jobId } = await held(30);
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let holding: () => void = () => undefined;
+      const holds = new Promise<void>((resolve) => (holding = resolve));
+      const tap = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${sara.brickId} FOR SHARE`;
+        holding();
+        await gate;
+      });
+      await holds;
+      const started = Date.now();
+      // it answers at once, with the job row free: the tap can go on to write it
+      expect(await handBackWhenScreenGone(sara.brickId)).toBe('skipped');
+      expect(Date.now() - started).toBeLessThan(2000);
+      release();
+      await tap;
+      expect((await readControl(sara.brickId))?.state).toBe('human_ready');
+      expect(await tellings(jobId)).toEqual([]);
+      // and the next sweep hands it back
+      expect(await handBackWhenScreenGone(sara.brickId)).toBe('back');
+      expect((await tellings(jobId)).map((one) => one.kind)).toEqual(['screen_back']);
+    });
+
     it('two sweeps at the same moment hand back once and write one line', async () => {
       const { sara, jobId } = await held(5);
       const [a, b] = await Promise.all([handBackWhenScreenGone(sara.brickId), handBackWhenScreenGone(sara.brickId)]);
