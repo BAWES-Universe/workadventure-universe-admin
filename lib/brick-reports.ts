@@ -2,6 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
+import { GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
+import { namesOf } from '@/lib/provider-apps/resolve';
 
 /**
  * Brick reports (mock "Brick reports inbox"): when a Brick can't do something, a tool or App fails, someone corrects it, or it has an idea,
@@ -163,21 +165,30 @@ export function reportTitle(note: { area: ReportArea; operation: string; failure
   return `${FAILURE_WORDS[note.failure]}: ${operationWords(note.operation, note.area, appNames)}`.slice(0, TITLE_MAX);
 }
 
+/** The most an App's own key can be: the same as a catalog key. */
+const APP_KEY = /^[a-z0-9][a-z0-9_.-]{0,59}$/;
+
 /**
- * `app:<key>` stays only for an App in the catalog (with its name for the title); any other App is `app`, with no name. An App the bot
- * server knows only by its connection (`app` with `appConnectionId`) is named by the catalog entry that connection came from, if any: the
+ * `app:<key>` stays only for an App Universe knows by a public name: one in the catalog, GitHub through Universe's own GitHub App, or a ready-made
+ * App the provider lists (its name from that list, or a super admin's own); any other App is `app`, with no name. An App the bot server knows only
+ * by its connection (`app` with `appConnectionId`) is named by the catalog entry, GitHub or ready-made App that connection was made from, if any: the
  * name a person gave their own App is never used, and the connection is only looked up, never kept.
  */
 async function checkedOperation(operation: string, appConnectionId?: string | null): Promise<{ operation: string; appNames: Map<string, string> }> {
   let key: string | null = null;
   if (operation.startsWith('app:')) key = operation.slice(4);
   else if (operation === 'app' && appConnectionId) {
-    const connection = await prisma.appConnection.findUnique({ where: { id: appConnectionId }, select: { catalogKey: true } });
-    key = connection?.catalogKey ?? null;
+    const connection = await prisma.appConnection.findUnique({ where: { id: appConnectionId }, select: { catalogKey: true, providerToolkit: true } });
+    key = connection?.catalogKey ?? connection?.providerToolkit ?? null;
   }
   if (!key) return { operation: operation.startsWith('app:') ? 'app' : operation, appNames: new Map() };
+  // GitHub through Universe's own App (its connection is kept under '@github', the older ready-made one under 'github'): never a catalog key
+  if (key === GITHUB_CATALOG_KEY || key === GITHUB_ROW_KEY) return { operation: `app:${GITHUB_ROW_KEY}`, appNames: new Map([[GITHUB_ROW_KEY, 'GitHub']]) };
   const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
-  return entry ? { operation: `app:${entry.key}`, appNames: new Map([[entry.key, entry.name.slice(0, 40)]]) } : { operation: 'app', appNames: new Map() };
+  if (entry) return { operation: `app:${entry.key}`, appNames: new Map([[entry.key, entry.name.slice(0, 40)]]) };
+  // A ready-made App: only one the provider's list (or a super admin) names is kept, by that public name
+  const readyMade = APP_KEY.test(key) ? (await namesOf([key])).get(key) : undefined;
+  return readyMade ? { operation: `app:${key}`, appNames: new Map([[key, readyMade.slice(0, 40)]]) } : { operation: 'app', appNames: new Map() };
 }
 
 // ---------------------------------------------------------------- intake

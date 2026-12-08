@@ -182,6 +182,40 @@ run('Brick reports', () => {
     }
   });
 
+  it('GitHub and a ready-made App are named from Universe\'s own lists, by key or by connection; one no list knows is just "an App"', async () => {
+    const [saraBrick] = await freshPair();
+    const toolkit = `ready${tag}`;
+    await prisma.providerApp.create({
+      data: { key: toolkit, name: 'Ready Mail', nameKey: 'readymail', slugKey: toolkit, categories: [], groups: [], connect: 'oauth', authSchemes: [], providerOrder: 1 },
+    });
+    const github = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Sara GitHub', serverUrl: 'https://example.test/gh', catalogKey: '@github' } });
+    const readyMade = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Blue Plover binder', serverUrl: 'https://example.test/rm', providerToolkit: toolkit } });
+    const unknownToolkit = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/u', providerToolkit: `nolist${tag}` } });
+    try {
+      const byKey = await send(note(saraBrick, 'gh1', { area: 'apps', operation: 'app:github', failure: 'not_allowed' }));
+      expect(byKey.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+      const byConnection = await send(note(saraBrick, 'gh2', { area: 'apps', operation: 'app', appConnectionId: github.id, failure: 'not_allowed' }));
+      expect(byConnection.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+      const ready = await send(note(saraBrick, 'rm1', { area: 'apps', operation: `app:${toolkit}`, appConnectionId: readyMade.id, failure: 'signed_out' }));
+      expect(ready.json.note).toMatchObject({ operation: `app:${toolkit}`, title: 'Signed out: Ready Mail App' });
+      const readyByConnection = await send(note(saraBrick, 'rm2', { area: 'apps', operation: 'app', appConnectionId: readyMade.id, failure: 'failed' }));
+      expect(readyByConnection.json.note).toMatchObject({ operation: `app:${toolkit}`, title: 'Failed: Ready Mail App' });
+      // Neither the name a person gave nor an unlisted key is kept
+      const unlisted = await send(note(saraBrick, 'rm3', { area: 'apps', operation: 'app', appConnectionId: unknownToolkit.id, failure: 'failed' }));
+      expect(unlisted.json.note).toMatchObject({ operation: 'app', title: 'Failed: an App' });
+      const unlistedKey = await send(note(saraBrick, 'rm4', { area: 'apps', operation: `app:nolist${tag}`, failure: 'failed' }));
+      expect(unlistedKey.json.note).toMatchObject({ operation: 'app', title: 'Failed: an App' });
+      for (const sent of [byConnection, ready, readyByConnection, unlisted]) {
+        const row = await prisma.brickReportNote.findUniqueOrThrow({ where: { id: sent.json.id as string } });
+        expect(JSON.stringify(row)).not.toContain('Blue Plover');
+        expect(JSON.stringify(row)).not.toContain(readyMade.id);
+      }
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: { in: [github.id, readyMade.id, unknownToolkit.id] } } });
+      await prisma.providerApp.delete({ where: { key: toolkit } });
+    }
+  });
+
   it('an App with the longest catalog key (60) is kept with its name, by key or by connection (Sentry)', async () => {
     const [saraBrick] = await freshPair();
     const key = `long-${tag}-`.padEnd(60, 'k');
