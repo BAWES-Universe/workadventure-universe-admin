@@ -31,8 +31,9 @@ export type ReportKind = 'done' | 'failed' | 'needs' | 'unanswered' | 'month' | 
  * Kinds a reader must say it understands before it is sent one (a reader that does not, an older game, is never sent them). `paused`, `carried_on` and `can_carry_on` are about a job the person's month or a limit
  * paused (lib/computer-tellings): each said once, under its own number (`seq`), confirmed by that number.
  */
-export type OptInKind = 'late' | TellingKind;
-export const OPT_IN_KINDS: readonly OptInKind[] = ['late', ...TELLING_KINDS];
+export type OptInKind = 'late' | 'screen_yours' | TellingKind;
+/** `screen_yours` is no kind of report: a reader that says it understands it is also told a wait whose screen is already the person's (`screenYours`), and says what to do on that screen. An older reader keeps today's behaviour: it is told a wait only while Brick holds the screen. */
+export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', ...TELLING_KINDS];
 
 export interface ReportEffect {
   kind: string;
@@ -568,8 +569,9 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
     include: { effects: EFFECTS },
   });
   const waiting = await prisma.computerJob.findMany({
-    // Told whoever holds the screen (8 Dec): a person who took over before they heard of the wait is still told once, and so is one whose screen was already theirs (the phone notice is what brings them back)
-    where: { status: 'waiting', waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null } },
+    // Told whoever holds the screen (8 Dec) to a reader that says it knows `screen_yours`: a person who took over before they heard of the wait is still told once, and so is one whose screen was already theirs
+    // (the phone notice is what brings them back). An older reader would say "Tap Take over" to a person who has the screen, so it is told a wait only while it is Brick's, as before
+    where: { status: 'waiting', ...(options.accepts?.includes('screen_yours') ? {} : { control: 'brick' as const }), waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null } },
     orderBy: [{ stretchStarted: 'asc' }, { id: 'asc' }],
     take: size,
     include: { effects: EFFECTS },

@@ -26,7 +26,7 @@ let made = 0;
 const env = process.env.COMPUTER_PROVIDER;
 let fake: FakeComputerProvider;
 const savedTiming = { ...CONTROL_TIMING };
-const ACCEPTS = ['paused', 'carried_on', 'can_carry_on', 'back_in_line', 'screen_back', 'reminder'];
+const ACCEPTS = ['paused', 'carried_on', 'can_carry_on', 'back_in_line', 'screen_back', 'reminder', 'screen_yours'];
 
 async function person(name: string) {
   const unique = `${name}-${tag}-${++made}`;
@@ -143,6 +143,31 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect(await screenIsGone(sara.brickId)).toBe(true);
     });
 
+    it('a screen that comes back after the look, while the hand back waits for the computer’s row, keeps the screen and writes no line', async () => {
+      const { sara, jobId } = await held(30);
+      const epoch = (await readControl(sara.brickId))?.epoch ?? 0;
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let holding: () => void = () => undefined;
+      const holds = new Promise<void>((resolve) => (holding = resolve));
+      // A grant in flight: it holds the computer's row (as a named grant does) and writes its socket after the hand back has looked and is waiting
+      const grant = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${sara.brickId} FOR SHARE`;
+        holding();
+        await gate;
+        await tx.brickInputSocket.create({ data: { id: 'sock-late', botId: sara.brickId, epoch, until: new Date(Date.now() + 8000) } });
+      });
+      await holds;
+      const back = handBackWhenScreenGone(sara.brickId);
+      // The look found the screen gone and the hand back now waits on the row
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      release();
+      await grant;
+      expect(await back).toBe('skipped');
+      expect((await readControl(sara.brickId))?.state).toBe('human_ready');
+      expect(await tellings(jobId)).toEqual([]);
+    });
+
     it('two sweeps at the same moment hand back once and write one line', async () => {
       const { sara, jobId } = await held(5);
       const [a, b] = await Promise.all([handBackWhenScreenGone(sara.brickId), handBackWhenScreenGone(sara.brickId)]);
@@ -195,6 +220,8 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect((await requestHandover(jobId, 'signin', NOW))?.status).toBe('waiting');
       expect((await takeOver(sara.brickId, sara.id, NOW)).ok).toBe(true);
       expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', control: 'person', waitingFor: 'signin', handoverUntold: true });
+      // A reader that does not say it knows `screen_yours` (today's game) is not told a wait the person already holds the screen for: it would say "Tap Take over"
+      expect((await reportsToTell(200, new Date(), { accepts: ['screen_back', 'reminder'] })).filter((one) => one.jobId === jobId)).toEqual([]);
       const [needs] = await mine(jobId);
       expect(needs).toMatchObject({ kind: 'needs', waitingFor: 'signin', seq: 1, screenYours: true });
       await keepReportTold(jobId, 'needs', needs.seq);

@@ -4810,7 +4810,7 @@ export async function screenIsGone(botId: string, at: number = Date.now()): Prom
 /**
  * The person's screen has been gone past the wait while a job still waits for them: Orbit hands the computer back as the person's own Hand back would (the same `returning` step, the same drain of
  * what input was granted, the same fence on the old keys), and writes one thing for Brick to say, "You closed my screen, so I took it back and carried on". Led by one request: the compare-and-set that
- * begins the return is the only thing that gives the say, so two sweeps never write it twice. A return whose leader dies is finished by `recoverControl`, with the line already kept.
+ * begins the return and the line are ONE commit, so two sweeps never write it twice and a return whose leader dies (finished by `recoverControl`) always has its line kept.
  */
 export async function handBackWhenScreenGone(botId: string, now: Date = new Date()): Promise<'back' | 'pending' | 'skipped'> {
   const row = await readControl(botId);
@@ -4819,12 +4819,28 @@ export async function handBackWhenScreenGone(botId: string, now: Date = new Date
   const job = await prisma.computerJob.findFirst({ where: { botId, status: 'waiting', control: 'person' }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: { id: true } });
   // Nothing waits for the person: the computer is handed back with no job to say it about (the sweep's list of unheld computers does that)
   if (!job) return 'skipped';
-  const epoch = await beginTransition(botId, 'human_ready', row.epoch, 'returning');
-  if (epoch === null) return 'skipped';
-  await prisma.$transaction(async (tx) => {
-    if (!(await lockJobRow(tx, job.id))) return;
+  // ONE transaction: the job's row, then the computer's row (the order every other writer takes them in), and under that lock the screen is read AGAIN (a socket granted since the look above holds the
+  // computer's row FOR SHARE or writes it, so it either committed first and keeps the screen, or finds the state changed and is refused). The return begins and the line is kept together: a
+  // process that dies after this commit leaves a return the sweep finishes WITH its line already kept, and one that dies before leaves neither
+  const epoch = await prisma.$transaction(async (tx) => {
+    if (!(await lockJobRow(tx, job.id))) return null;
+    await tx.$queryRaw(Prisma.sql`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`);
+    const held = await tx.brickComputer.findUnique({ where: { botId }, select: { controlState: true, controlEpoch: true, humanReadyAt: true } });
+    if (!held || held.controlState !== 'human_ready' || held.controlEpoch !== row.epoch) return null;
+    const last = Math.max(held.humanReadyAt?.getTime() ?? 0, await inputGrantedUntilMs(botId, tx));
+    if (last > Date.now() - CONTROL_TIMING.screenGoneMs) return null;
+    // The job must still be the person's under the lock (a hand back or an ending that came first leaves nothing to say)
+    const still = await tx.computerJob.count({ where: { id: job.id, status: 'waiting', control: 'person' } });
+    if (still !== 1) return null;
+    const { count } = await tx.brickComputer.updateMany({
+      where: { botId, controlState: 'human_ready', controlEpoch: row.epoch },
+      data: { controlState: 'returning', controlEpoch: row.epoch + 1, controlLeaseUntil: new Date(Date.now() + CONTROL_TIMING.leaseMs) },
+    });
+    if (count !== 1) return null;
     await tellIn(tx, job.id, 'screen_back', null, now);
+    return row.epoch + 1;
   });
+  if (epoch === null) return 'skipped';
   const finished = await finishReturn(botId, epoch);
   return finished === 'back' ? 'back' : 'pending';
 }

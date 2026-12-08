@@ -29,7 +29,7 @@ function guard(request: NextRequest): NextResponse | null {
 /**
  * GET /api/computer/jobs/reports - what Brick is to tell people about their computer jobs now (the report back): endings and waits for the person
  * that were not told yet, oldest first, each with the facts the job's own record proves. The bot server says each in the person's chat with the Brick
- * and then confirms it below. Auth: service token only. `?accepts=late,paused,carried_on,can_carry_on,back_in_line,screen_back,reminder` (comma list; `back_in_line`: GPT round 6, finding 5) opts in to the kinds an older reader does not know (the follow-up, and what is said about a job the person's month or a limit paused).
+ * and then confirms it below. Auth: service token only. `?accepts=late,paused,carried_on,can_carry_on,back_in_line,screen_back,reminder,screen_yours` (comma list; `back_in_line`: GPT round 6, finding 5) opts in to the kinds an older reader does not know (the follow-up, and what is said about a job the person's month or a limit paused).
  */
 export async function GET(request: NextRequest) {
   const denied = guard(request);
