@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
-import { isIfDown } from '@/lib/ai-key-health';
+import { isIfDown, readRefusedBricks } from '@/lib/ai-key-health';
 import { resolveUniverseAiProvider, UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { allowedModels, canCallTools, keyModels, lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
 import { getServerLimits, keyReplyLimits } from '@/lib/bot-limits';
@@ -63,11 +63,12 @@ export interface BotAiOptions {
 export type BotAiOptionsResult = { ok: true; options: BotAiOptions } | { ok: false; status: 403 | 404; error: string };
 
 /**
- * The replies in a row a key's model refused that matter to this bot's page: the key's count, only when this bot is one of the Bricks
- * that were refused (a Brick whose own replies work must not be told its key is refusing). Nothing for a Down key, which says Down.
+ * The replies in a row a key's model refused for THIS bot (3 or more is "refusing"): its own run, not the key's. A Brick whose own
+ * replies work is never told its key is refusing, and a Brick refused once is not shown another's run. Nothing for a Down key, which
+ * says Down.
  */
-function refusedFor(key: { downSince: Date | null; refusedReplies?: number; refusedBotIds?: string[] }, botId: string | undefined): number {
-  return key.downSince || !botId || !key.refusedBotIds?.includes(botId) ? 0 : key.refusedReplies ?? 0;
+function refusedFor(key: { downSince: Date | null; refusedBricks?: unknown }, botId: string | undefined): number {
+  return key.downSince || !botId ? 0 : readRefusedBricks(key.refusedBricks)[botId] ?? 0;
 }
 
 export async function botAiOptions(input: {
@@ -119,10 +120,10 @@ export async function botAiOptions(input: {
     prisma.botsAiProvider.findMany({
       where: { ownerId: input.viewer.id, ...(universe ? { lends: { some: { universeId: universe.id } } } : {}) },
       orderBy: { createdAt: 'asc' },
-      select: { providerId: true, name: true, endpoint: true, apiKeyEncrypted: true, settings: true, model: true, supportsVision: true, downSince: true, refusedReplies: true, refusedBotIds: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } },
+      select: { providerId: true, name: true, endpoint: true, apiKeyEncrypted: true, settings: true, model: true, supportsVision: true, downSince: true, refusedBricks: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } },
     }),
     bot?.aiProviderRef && bot.aiProviderRef !== UNIVERSE_AI_REF
-      ? prisma.botsAiProvider.findUnique({ where: { providerId: bot.aiProviderRef }, select: { providerId: true, name: true, ownerId: true, owner: { select: { name: true } }, endpoint: true, settings: true, model: true, supportsVision: true, downSince: true, refusedReplies: true, refusedBotIds: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } } })
+      ? prisma.botsAiProvider.findUnique({ where: { providerId: bot.aiProviderRef }, select: { providerId: true, name: true, ownerId: true, owner: { select: { name: true } }, endpoint: true, settings: true, model: true, supportsVision: true, downSince: true, refusedBricks: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } } })
       : Promise.resolve(null),
     getServerLimits(),
   ]);

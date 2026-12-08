@@ -136,14 +136,26 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
 }
 
-/** How many of the owner's Bricks one run remembers: enough for a real key, a bound for a bad one. */
-const REFUSED_BOTS_MAX = 20;
+/** How many of the owner's Bricks one key remembers a run for: enough for a real key, a bound for a bad one. */
+const REFUSED_BRICKS_MAX = 20;
+
+/** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
+export function readRefusedBricks(value: unknown): Record<string, number> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const counts: Record<string, number> = {};
+  for (const [id, count] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof count === 'number' && Number.isFinite(count) && count > 0) counts[id] = Math.floor(count);
+  }
+  return counts;
+}
 
 /**
  * One more reply the provider turned down as a request it will not take. Only the key owner's own Bricks count (a room bot in a
- * universe the key is lent to, or any other bot on it, would make the key card's buttons point at a Brick that never failed). From
- * the third the key shows "Refusing requests". The owner is told once in the chat the Brick answers in (by the bot server, which
- * sends the card), so nothing is written here besides the count. A key being revoked meanwhile leaves nothing to count.
+ * universe the key is lent to, or any other bot on it, would make the key card's buttons point at a Brick that never failed), and
+ * each Brick has its own count: one refused once is never shown with another's run. From a Brick's third the key shows "Refusing
+ * requests" for it. The owner is told once in the chat the Brick answers in (by the bot server, which sends the card), so nothing
+ * is written here besides the count, in ONE statement so replies landing together cannot lose each other. A key being revoked
+ * meanwhile leaves nothing to count.
  */
 async function noteRefusal(key: KeyRow, botId?: string): Promise<void> {
   if (!botId || !key.ownerId) return;
@@ -151,12 +163,20 @@ async function noteRefusal(key: KeyRow, botId?: string): Promise<void> {
   if (!brick) return;
   await prisma.$executeRaw`
     UPDATE "bots_ai_providers"
-    SET "refused_replies" = "refused_replies" + 1,
-        "refused_bot_ids" = CASE
-          WHEN ${botId} = ANY("refused_bot_ids") OR cardinality("refused_bot_ids") >= ${REFUSED_BOTS_MAX} THEN "refused_bot_ids"
-          ELSE array_append("refused_bot_ids", ${botId})
-        END
+    SET "refused_bricks" = CASE
+      WHEN jsonb_exists("refused_bricks", ${botId}) OR (SELECT count(*) FROM jsonb_object_keys("refused_bricks")) < ${REFUSED_BRICKS_MAX}
+      THEN jsonb_set("refused_bricks", ARRAY[${botId}]::text[], to_jsonb(COALESCE(("refused_bricks" ->> ${botId})::int, 0) + 1))
+      ELSE "refused_bricks"
+    END
     WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL`;
+}
+
+/**
+ * A Brick's refusals are over: a reply worked, or its owner changed its model or its key (the old run says nothing about the new
+ * choice). Takes just that Brick out, from every key, in one statement.
+ */
+export async function clearBrickRefusals(botId: string): Promise<void> {
+  await prisma.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botId}::text WHERE jsonb_exists("refused_bricks", ${botId})`;
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */
@@ -298,26 +318,15 @@ export async function recordReply(
   outcome: { ok: true } | { ok: false; rejected?: boolean; status?: number },
   botId?: string,
 ): Promise<void> {
-  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true, refusedReplies: true, refusedBotIds: true } });
+  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true, refusedBricks: true } });
   if (!key) return;
   // Already Down: replies are not going through this key now, so a report says nothing new
   if (key.downSince) return;
   if (outcome.ok) {
     if (key.failedReplies > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0 } });
-    // One reply that works is the proof the model takes that Brick's requests. The run is the refusing Bricks' together: a Brick that
-    // works leaves it, and when the last one has left "Refusing requests" goes. A reply of a Brick that was never
-    // refused changes nothing. A passing check does not do this (the tiny request it sends is the one that passed all along).
-    if (key.refusedReplies > 0) {
-      const refused = key.refusedBotIds;
-      const someoneElse = !!botId && refused.length > 0 && !refused.includes(botId);
-      const left = botId ? refused.filter((id) => id !== botId) : [];
-      if (someoneElse) return;
-      if (left.length > 0) {
-        await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { refusedBotIds: left } });
-        return;
-      }
-      await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { refusedReplies: 0, refusedBotIds: [] } });
-    }
+    // One reply that works is the proof the model takes that Brick's requests: it leaves the run, the others stay. A reply of a Brick that was
+    // never refused changes nothing. A passing check does not do this (the tiny request it sends is the one that passed all along).
+    if (botId && jsonHas(key.refusedBricks, botId)) await clearBrickRefusals(botId);
     return;
   }
   const verdict = judgeFailedReply(outcome.status, outcome.rejected === true);
@@ -389,4 +398,8 @@ export async function recheckIfDue(key: KeyRow, now = new Date()): Promise<KeyRo
     console.error('[AiKeys] Recheck failed:', error instanceof Error ? error.message : 'unknown');
     return key;
   }
+}
+
+function jsonHas(value: unknown, id: string): boolean {
+  return id in readRefusedBricks(value);
 }

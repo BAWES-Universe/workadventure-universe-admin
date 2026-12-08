@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
-import { checkAndRecord, checkKey, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, type KeyRow } from '@/lib/ai-key-health';
+import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, type KeyRow } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
@@ -227,7 +227,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
 });
 
 describe('recordReply', () => {
-  const row = (over: object = {}) => ({ ...hosted, failedReplies: 0, refusedReplies: 0, refusedBotIds: [] as string[], ...over });
+  const row = (over: object = {}) => ({ ...hosted, failedReplies: 0, refusedBricks: {} as Record<string, number>, ...over });
 
   it('does not mark a key Down after one failed reply', async () => {
     db.findFirst.mockResolvedValue(row());
@@ -287,17 +287,18 @@ describe('recordReply', () => {
   describe('a provider that turns requests down (400, 422, 409)', () => {
     const bot = prisma.bot as unknown as { findUnique: jest.Mock; findFirst: jest.Mock };
     const raw = prisma.$executeRaw as unknown as jest.Mock;
+    const sqlOf = () => (raw.mock.calls[0][0] as string[]).join('?');
     beforeEach(() => {
       bot.findUnique.mockReset();
       bot.findFirst.mockReset();
       raw.mockReset();
+      raw.mockResolvedValue(1);
       // By default the refusing bot is one of the key owner's own Bricks
       bot.findFirst.mockResolvedValue({ id: 'bot-1' });
     });
 
     it.each([400, 422, 409])('a %s never counts toward Down: failed_replies and downSince stay as they are', async (status) => {
       db.findFirst.mockResolvedValue(row({ failedReplies: 1 }));
-      raw.mockResolvedValue(1);
       await recordReply('key-1', { ok: false, status }, 'bot-1');
       expect(raw).toHaveBeenCalledTimes(1);
       expect(db.update).not.toHaveBeenCalled();
@@ -305,14 +306,13 @@ describe('recordReply', () => {
       expect(notice).not.toHaveBeenCalled();
     });
 
-    it('counts and remembers the Brick in ONE statement, and writes no notice (the owner is told in the chat, by the bot server)', async () => {
+    it('counts the refusal for that Brick alone, in ONE statement, and writes no notice (the owner is told in the chat, by the bot server)', async () => {
       db.findFirst.mockResolvedValue(row());
-      raw.mockResolvedValue(1);
       await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
       expect(raw).toHaveBeenCalledTimes(1);
-      const sql = (raw.mock.calls[0][0] as string[]).join('?');
-      expect(sql).toContain('"refused_replies" + 1');
-      expect(sql).toContain('array_append("refused_bot_ids"');
+      expect(sqlOf()).toContain('jsonb_set("refused_bricks"');
+      expect(sqlOf()).toContain("COALESCE((\"refused_bricks\" ->> ?)::int, 0) + 1");
+      expect(raw.mock.calls[0].slice(1)).toContain('bot-1');
       expect(notice).not.toHaveBeenCalled();
     });
 
@@ -322,7 +322,6 @@ describe('recordReply', () => {
       await recordReply('key-1', { ok: false, status: 400 }, 'room-bot');
       expect(bot.findFirst).toHaveBeenCalledWith({ where: { id: 'room-bot', ownerId: 'owner', roomId: null, deletedAt: null }, select: { id: true } });
       expect(raw).not.toHaveBeenCalled();
-      expect(notice).not.toHaveBeenCalled();
     });
 
     it('a report with no bot id counts nothing', async () => {
@@ -331,43 +330,35 @@ describe('recordReply', () => {
       expect(raw).not.toHaveBeenCalled();
     });
 
-    it('the third and later refusals write no notice, and move nothing', async () => {
-      db.findFirst.mockResolvedValue(row({ refusedReplies: 2, refusedBotIds: ['bot-1'] }));
-      raw.mockResolvedValue(1);
+    it('later refusals write no notice and move nothing', async () => {
+      db.findFirst.mockResolvedValue(row({ refusedBricks: { 'bot-1': 2 } }));
       for (let i = 0; i < 3; i++) await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
       expect(notice).not.toHaveBeenCalled();
-      // Routing is untouched: no Down, no bot moved
       expect(db.updateMany).not.toHaveBeenCalled();
       expect(db.update).not.toHaveBeenCalled();
     });
 
-    it('a reply that works for the only refused Brick clears the run', async () => {
-      db.findFirst.mockResolvedValue(row({ refusedReplies: 3, refusedBotIds: ['bot-1'] }));
+    it('a reply that works for a refused Brick takes only that Brick out, in one statement (no read, then write)', async () => {
+      db.findFirst.mockResolvedValue(row({ refusedBricks: { 'bot-1': 3, 'bot-2': 1 } }));
       await recordReply('key-1', { ok: true }, 'bot-1');
-      expect(db.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-1' }, data: { refusedReplies: 0, refusedBotIds: [] } });
-      expect(clear).not.toHaveBeenCalled();
-    });
-
-    it('a reply that works for one of two refused Bricks takes only that Brick out of the run', async () => {
-      db.findFirst.mockResolvedValue(row({ refusedReplies: 4, refusedBotIds: ['bot-1', 'bot-2'] }));
-      await recordReply('key-1', { ok: true }, 'bot-1');
-      expect(db.updateMany).toHaveBeenCalledTimes(1);
-      expect(db.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-1' }, data: { refusedBotIds: ['bot-2'] } });
+      expect(raw).toHaveBeenCalledTimes(1);
+      expect(sqlOf()).toContain('"refused_bricks" - ?::text');
+      expect(raw.mock.calls[0].slice(1)).toEqual(['bot-1', 'bot-1']);
+      expect(db.updateMany).not.toHaveBeenCalled();
       expect(clear).not.toHaveBeenCalled();
     });
 
     it('a reply that works for a Brick that was never refused changes nothing', async () => {
-      db.findFirst.mockResolvedValue(row({ refusedReplies: 3, refusedBotIds: ['bot-1'] }));
+      db.findFirst.mockResolvedValue(row({ refusedBricks: { 'bot-1': 3 } }));
       await recordReply('key-1', { ok: true }, 'bot-9');
-      expect(db.updateMany).not.toHaveBeenCalled();
-      expect(clear).not.toHaveBeenCalled();
+      expect(raw).not.toHaveBeenCalled();
     });
 
     it('a working reply with no run changes nothing', async () => {
       db.findFirst.mockResolvedValue(row());
       await recordReply('key-1', { ok: true }, 'bot-1');
+      expect(raw).not.toHaveBeenCalled();
       expect(db.updateMany).not.toHaveBeenCalled();
-      expect(clear).not.toHaveBeenCalled();
     });
 
     it('a rejected key is Down at once, not a refusal', async () => {
@@ -377,17 +368,22 @@ describe('recordReply', () => {
       expect(db.updateMany.mock.calls[0][0].data).toMatchObject({ downReason: 'rejected' });
     });
 
-    it('a key revoked between the read and the count leaves nothing to do', async () => {
-      db.findFirst.mockResolvedValue(row());
-      raw.mockResolvedValue(0);
-      await expect(recordReply('key-1', { ok: false, status: 400 }, 'bot-1')).resolves.toBeUndefined();
-      expect(notice).not.toHaveBeenCalled();
-    });
-
     it('a Down key reports nothing new, as before', async () => {
       db.findFirst.mockResolvedValue(row({ downSince: new Date() }));
       await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
       expect(raw).not.toHaveBeenCalled();
+    });
+
+    it('clearBrickRefusals takes one Brick out of every key that has it', async () => {
+      await clearBrickRefusals('bot-1');
+      expect(sqlOf()).toContain('jsonb_exists("refused_bricks"');
+      expect(raw.mock.calls[0].slice(1)).toEqual(['bot-1', 'bot-1']);
+    });
+
+    it('readRefusedBricks keeps only real counts', () => {
+      expect(readRefusedBricks({ a: 3, b: 0, c: 'x', d: -1, e: 2.7 })).toEqual({ a: 3, e: 2 });
+      expect(readRefusedBricks(null)).toEqual({});
+      expect(readRefusedBricks(['a'])).toEqual({});
     });
   });
 

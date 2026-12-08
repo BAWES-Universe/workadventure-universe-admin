@@ -23,6 +23,7 @@ import { BRICK_HAS_NO_ROOM } from '@/lib/brick';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { clearBotRunsOnNotices } from '@/lib/notices';
+import { clearBrickRefusals } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
@@ -53,6 +54,7 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/ai-provider-ref', () => ({ checkAiProviderRef: jest.fn(async () => null), checkBotModel: jest.fn(async () => null) }));
 jest.mock('@/lib/bot-vision', () => ({ ...jest.requireActual('@/lib/bot-vision'), checkConfigVision: jest.fn(async () => null), dropOthersVisionKey: jest.fn(async () => null) }));
 jest.mock('@/lib/notices', () => ({ ...jest.requireActual('@/lib/notices'), clearBotRunsOnNotices: jest.fn(async () => undefined) }));
+jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), clearBrickRefusals: jest.fn(async () => undefined) }));
 
 const db = prisma as unknown as { bot: Record<'findUnique' | 'update', jest.Mock>; user: Record<'findUnique', jest.Mock>; userPreference: Record<'findUnique', jest.Mock>; $queryRaw: jest.Mock; $transaction: jest.Mock };
 const session = getSessionUser as jest.Mock;
@@ -311,6 +313,8 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       // Inside the transaction, so on the transaction's own connection (never a second one while that is held)
       expect(dropOthersVisionKey).toHaveBeenCalledWith(brick.behaviorConfig, SARA.id, expect.objectContaining({ $queryRaw: db.$queryRaw }));
       expect(clearBotRunsOnNotices).toHaveBeenCalledWith(BRICK_ID);
+      // Its old run of refused replies belonged to the old choice
+      expect(clearBrickRefusals).toHaveBeenCalledWith(BRICK_ID);
     });
 
     it('saves a model picked on the key, and writes nothing when the key is not its owner’s', async () => {
@@ -326,9 +330,17 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       expect(db.bot.update).not.toHaveBeenCalled();
     });
 
+    it('a new model alone also starts its refusals clean, and a failed cleanup never undoes the save', async () => {
+      (clearBrickRefusals as jest.Mock).mockRejectedValueOnce(new Error('db down'));
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(response.status).toBe(200);
+      expect(clearBrickRefusals).toHaveBeenCalledWith(BRICK_ID);
+    });
+
     it('does not touch what it runs on, or its notices, when a save says nothing about it', async () => {
       await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { name: 'Helper' } }), params());
       expect(clearBotRunsOnNotices).not.toHaveBeenCalled();
+      expect(clearBrickRefusals).not.toHaveBeenCalled();
       expect(checkAiProviderRef).not.toHaveBeenCalled();
     });
   });

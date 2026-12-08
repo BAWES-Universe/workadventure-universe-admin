@@ -10,6 +10,7 @@ import { ownsBrick } from '@/lib/brick';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { keepToolCallSetting } from '@/lib/bot-config-helpers';
+import { clearBrickRefusals } from '@/lib/ai-key-health';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { corsHeaders } from '@/lib/cors';
 
@@ -135,7 +136,11 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     });
     if (!saved) return brickJson(request, { error: 'Brick not found' }, 404);
     // What it runs on changed: the notices that said where it was are out of date
-    if (nextRef !== brick.aiProviderRef || (change.aiModel !== undefined && change.aiModel !== brick.aiModel)) await clearBotRunsOnNotices(id);
+    if (nextRef !== brick.aiProviderRef || (change.aiModel !== undefined && change.aiModel !== brick.aiModel)) {
+      await clearBotRunsOnNotices(id);
+      // A run of refusals belongs to the model and key it was on: the new choice starts clean (a failed cleanup never undoes the save)
+      await clearBrickRefusals(id).catch((error: unknown) => console.error('Could not clear the Brick\'s refusals:', error instanceof Error ? error.message : 'unknown'));
+    }
     const card = (await listBricks(owner.userId)).find((one) => one.id === id);
     return card ? brickJson(request, { brick: card }) : brickJson(request, { error: 'Brick not found' }, 404);
   } catch (error) {

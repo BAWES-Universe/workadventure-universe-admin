@@ -167,19 +167,22 @@ describe('GET /api/me/bot-ai', () => {
     expect(body.viewerIsMaker).toBe(true);
   });
 
-  it('says a key is refusing only for a Brick whose replies were refused, so another Brick of the owner is not told its key refuses', async () => {
-    const refusedKey = { providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://api.deepseek.com', settings: { kind: 'deepseek' }, model: 'deepseek-v4-flash', supportsVision: false, lends: [], downSince: null, refusedReplies: 3, refusedBotIds: ['guide'] };
-    // The Brick that was refused
-    db.bot.findUnique.mockResolvedValue({ id: 'guide', roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
-    db.botsAiProvider.findUnique.mockResolvedValue(refusedKey);
-    db.botsAiProvider.findMany.mockResolvedValueOnce([{ ...myKey, refusedReplies: 3, refusedBotIds: ['guide'] }]);
-    const refused = await (await get('botId=guide')).json();
+  it('says a key is refusing for a Brick by that Brick’s own count: another Brick, or one refused once, is not told', async () => {
+    const runs = { guide: 3, once: 1 };
+    const refusedKey = { providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://api.deepseek.com', settings: { kind: 'deepseek' }, model: 'deepseek-v4-flash', supportsVision: false, lends: [], downSince: null, refusedBricks: runs };
+    const asBot = async (id: string) => {
+      db.bot.findUnique.mockResolvedValue({ id, roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
+      db.botsAiProvider.findUnique.mockResolvedValue(refusedKey);
+      db.botsAiProvider.findMany.mockResolvedValueOnce([{ ...myKey, refusedBricks: runs }]);
+      return (await get(`botId=${id}`)).json();
+    };
+    const refused = await asBot('guide');
     expect(refused.currentKey.refusedReplies).toBe(3);
     expect(refused.keys[0].refusedReplies).toBe(3);
-    // Another bot on the same key: it is not told
-    db.bot.findUnique.mockResolvedValue({ id: 'other', roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
-    db.botsAiProvider.findMany.mockResolvedValueOnce([{ ...myKey, refusedReplies: 3, refusedBotIds: ['guide'] }]);
-    const other = await (await get('botId=other')).json();
+    // Refused once: its own count, below the three that say "refusing" (the game shows it from three)
+    expect((await asBot('once')).currentKey.refusedReplies).toBe(1);
+    // Another bot on the same key: not told
+    const other = await asBot('other');
     expect(other.currentKey.refusedReplies).toBe(0);
     expect(other.keys[0].refusedReplies).toBe(0);
   });

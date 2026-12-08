@@ -25,7 +25,7 @@ const botRows = (prisma as unknown as { bot: { findMany: jest.Mock } }).bot;
 const alice = { id: 'user-a', uuid: 'uuid-a', email: 'a@example.com', name: 'A', tags: [], isSuperAdmin: false };
 
 const row = {
-  providerId: 'key-1', name: 'My DeepSeek', model: 'deepseek-v4-flash', endpoint: 'https://api.deepseek.com', refusedReplies: 0, refusedBotIds: [] as string[],
+  providerId: 'key-1', name: 'My DeepSeek', model: 'deepseek-v4-flash', endpoint: 'https://api.deepseek.com', refusedBricks: {} as Record<string, number>,
   apiKeyLast4: '4f2a', settings: { kind: 'deepseek' }, createdAt: new Date('2026-10-19T00:00:00Z'),
   // Fields a leak would come from: the list must never copy them out.
   apiKeyEncrypted: 'iv:tag:secret',
@@ -111,12 +111,13 @@ describe('GET /api/me/ai-keys', () => {
     usage.groupBy.mockReset();
   });
 
-  it('says how many replies in a row the provider turned down, and only the owner’s Bricks that were refused (never a deleted one, never one that worked)', async () => {
+  it('says refusing for the Brick each run belongs to: its own count, from its third, never another Brick’s (nor a deleted or moved one)', async () => {
     provider.findMany.mockResolvedValue([
-      { ...row, refusedReplies: 3, refusedBotIds: ['brick-1'] },
-      { ...row, providerId: 'key-2', refusedReplies: 5, refusedBotIds: ['brick-1'], downSince: new Date('2026-12-08T10:00:00Z'), downReason: 'rejected' },
-      // A run made only by bots the owner no longer has on the key: nothing is left to fix, so it does not say "Refusing"
-      { ...row, providerId: 'key-3', refusedReplies: 4, refusedBotIds: ['gone-bot'] },
+      { ...row, refusedBricks: { 'brick-1': 3, 'brick-2': 1 } },
+      { ...row, providerId: 'key-2', refusedBricks: { 'brick-1': 5 }, downSince: new Date('2026-12-08T10:00:00Z'), downReason: 'rejected' },
+      // A run of a bot the owner no longer has on the key: nothing is left to fix, so it does not say "Refusing"
+      { ...row, providerId: 'key-3', refusedBricks: { 'gone-bot': 4 } },
+      { ...row, providerId: 'key-4', refusedBricks: { 'brick-3': 7, 'brick-4': 3 } },
     ]);
     usage.groupBy.mockResolvedValue([]);
     botRows.findMany.mockImplementation(async ({ where }: { where: { ownerId?: string } }) =>
@@ -125,17 +126,21 @@ describe('GET /api/me/ai-keys', () => {
             { id: 'brick-1', name: 'Mishari’s Brick', aiProviderRef: 'key-1', aiModel: 'gpt-6.2-sol' },
             { id: 'brick-2', name: 'Plain', aiProviderRef: 'key-1', aiModel: null },
             { id: 'brick-1', name: 'Mishari’s Brick', aiProviderRef: 'key-2', aiModel: null },
+            { id: 'brick-3', name: 'Third', aiProviderRef: 'key-4', aiModel: null },
+            { id: 'brick-4', name: 'Fourth', aiProviderRef: 'key-4', aiModel: null },
           ]
         : []);
     const body = await (await list()).json();
-    expect(body.keys.map((key: { refusedReplies: number }) => key.refusedReplies)).toEqual([3, 0, 0]);
-    // Brick 2 never failed: the buttons are not offered for it
+    // The count is the Brick's own: 3 here, not the sum of its neighbours' runs
+    expect(body.keys.map((key: { refusedReplies: number }) => key.refusedReplies)).toEqual([3, 0, 0, 7]);
+    // Brick 2 was refused once: the buttons are not offered for it
     expect(body.keys[0].bricks).toEqual([{ id: 'brick-1', name: 'Mishari’s Brick', model: 'gpt-6.2-sol' }]);
     expect(body.keys[1].bricks).toEqual([]);
     expect(body.keys[2].bricks).toEqual([]);
+    expect(body.keys[3].bricks.map((brick: { id: string }) => brick.id)).toEqual(['brick-3', 'brick-4']);
     // Only this person's own live Bricks are asked for
     const asked = botRows.findMany.mock.calls.map((call) => call[0].where).find((where) => where.ownerId);
-    expect(asked).toEqual({ ownerId: 'user-a', aiProviderRef: { in: ['key-1', 'key-2', 'key-3'] }, deletedAt: null });
+    expect(asked).toEqual({ ownerId: 'user-a', aiProviderRef: { in: ['key-1', 'key-2', 'key-3', 'key-4'] }, deletedAt: null });
     botRows.findMany.mockReset();
     botRows.findMany.mockResolvedValue([]);
   });
