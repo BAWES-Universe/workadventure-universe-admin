@@ -91,7 +91,7 @@ export function RefusingActions({ keyItem, onChanged }: { keyItem: AiKeySummary;
       <FormSheet open={asking !== null} onOpenChange={(open) => !open && !busy && setAsking(null)} title={asking ? `Let ${asking.name} use Universe AI?` : 'Use Universe AI?'}>
         <p className="text-sm text-muted-foreground">
           {asking?.name} stops using {keyItem.name} and replies on Universe AI from its next message. Its replies then count against Universe AI’s limits and budget, not your key.
-          Nothing else changes: {keyItem.name} stays as it is, and you can put {asking?.name} back on it from the Brick’s page.
+          Nothing else changes: {keyItem.name} stays as it is. You can put {asking?.name} back on it from the Brick’s page, and pick its model again there.
         </p>
         {failure && (
           <p role="alert" className="text-sm text-[#fca5a5]">

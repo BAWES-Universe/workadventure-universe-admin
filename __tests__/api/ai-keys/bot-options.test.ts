@@ -69,7 +69,7 @@ describe('GET /api/me/bot-ai', () => {
       universeAi: { available: true, model: 'deepseek-v4-flash', supportsVision: null, limits: { reply: 32000, steps: 30 } },
       maker: { id: 'mishari', name: 'Mishari' },
       viewerIsMaker: true,
-      keys: [{ id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', logo: 'deepseek', plainIcon: null, group: 'hosted', addressTyped: false, universeName: 'Sandbox Universe', status: 'working', ifDown: 'universe-ai', model: 'deepseek-v4-flash', output: null, supportsVision: false, visionModels: ['deepseek-v4-flash-vision-exp'], models: DEEPSEEK_MODELS, modelsProblem: null, limited: false, limits: { reply: 32000, steps: 30 } }],
+      keys: [{ id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', logo: 'deepseek', plainIcon: null, group: 'hosted', addressTyped: false, universeName: 'Sandbox Universe', status: 'working', refusedReplies: 0, ifDown: 'universe-ai', model: 'deepseek-v4-flash', output: null, supportsVision: false, visionModels: ['deepseek-v4-flash-vision-exp'], models: DEEPSEEK_MODELS, modelsProblem: null, limited: false, limits: { reply: 32000, steps: 30 } }],
       currentKey: null,
       vision: { saved: null, savedKey: null },
       providers: null,
@@ -163,8 +163,25 @@ describe('GET /api/me/bot-ai', () => {
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://api.deepseek.com', settings: { kind: 'deepseek' }, model: 'deepseek-v4-flash', supportsVision: false, lends: [] });
     db.botsAiProvider.findMany.mockResolvedValueOnce([myKey]);
     const body = await (await get('botId=guide')).json();
-    expect(body.currentKey).toEqual({ id: 'key-1', name: 'My DeepSeek', ownerName: 'Mishari', mine: true, status: 'working', ifDown: 'universe-ai', logo: 'deepseek', plainIcon: null, group: 'hosted', addressTyped: false, model: 'deepseek-v4-flash', output: null, supportsVision: false, visionModels: ['deepseek-v4-flash-vision-exp'], limits: { reply: 32000, steps: 30 } });
+    expect(body.currentKey).toEqual({ id: 'key-1', name: 'My DeepSeek', ownerName: 'Mishari', mine: true, status: 'working', refusedReplies: 0, ifDown: 'universe-ai', logo: 'deepseek', plainIcon: null, group: 'hosted', addressTyped: false, model: 'deepseek-v4-flash', output: null, supportsVision: false, visionModels: ['deepseek-v4-flash-vision-exp'], limits: { reply: 32000, steps: 30 } });
     expect(body.viewerIsMaker).toBe(true);
+  });
+
+  it('says a key is refusing only for a Brick whose replies were refused, so another Brick of the owner is not told its key refuses', async () => {
+    const refusedKey = { providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://api.deepseek.com', settings: { kind: 'deepseek' }, model: 'deepseek-v4-flash', supportsVision: false, lends: [], downSince: null, refusedReplies: 3, refusedBotIds: ['guide'] };
+    // The Brick that was refused
+    db.bot.findUnique.mockResolvedValue({ id: 'guide', roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
+    db.botsAiProvider.findUnique.mockResolvedValue(refusedKey);
+    db.botsAiProvider.findMany.mockResolvedValueOnce([{ ...myKey, refusedReplies: 3, refusedBotIds: ['guide'] }]);
+    const refused = await (await get('botId=guide')).json();
+    expect(refused.currentKey.refusedReplies).toBe(3);
+    expect(refused.keys[0].refusedReplies).toBe(3);
+    // Another bot on the same key: it is not told
+    db.bot.findUnique.mockResolvedValue({ id: 'other', roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
+    db.botsAiProvider.findMany.mockResolvedValueOnce([{ ...myKey, refusedReplies: 3, refusedBotIds: ['guide'] }]);
+    const other = await (await get('botId=other')).json();
+    expect(other.currentKey.refusedReplies).toBe(0);
+    expect(other.keys[0].refusedReplies).toBe(0);
   });
 
   it('lists the key’s check model among its Vision models for a bot on another model, as the server uses it for images (#575)', async () => {

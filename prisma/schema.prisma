@@ -2122,6 +2122,8 @@ model BotsAiProvider {
   // clears both. refusedSince is when the run began (the notice's once-per-run key).
   refusedReplies    Int      @default(0) @map("refused_replies")
   refusedSince      DateTime? @map("refused_since")
+  // The owner's own Bricks whose replies made up the run (at most 20): the key page offers its buttons only for these.
+  refusedBotIds     String[] @default([]) @map("refused_bot_ids")
   ifDown            String   @default("universe-ai") @map("if_down") @db.VarChar(20)
   // A personal key's reply limits (#666), set by its owner: only the ones they changed (lib/bot-limits.ts fills in the
   // rest with the recommended values). A server provider has none: Universe AI's are saved in app_settings.

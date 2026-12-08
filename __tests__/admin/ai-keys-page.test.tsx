@@ -788,6 +788,8 @@ describe('A key whose model refuses requests (8 Dec)', () => {
     // Pressing the first button changes nothing: the confirm says what moves and what it costs
     expect(sent()).toHaveLength(0);
     expect(await screen.findByText(/Universe AI’s limits and budget, not your key/)).toBeTruthy();
+    // The move also clears the Brick's own model pick, and the sheet says so
+    expect(await screen.findByText(/pick its model again there/)).toBeTruthy();
     fireEvent.click(screen.getByTestId('ai-key-use-universe-ai-confirm'));
     await waitFor(() => expect(sent()).toHaveLength(1));
     expect(sent()[0][0]).toBe('/api/bricks/brick-1');

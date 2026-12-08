@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
-import { isIfDown, type DownReason } from '@/lib/ai-key-health';
+import { isIfDown, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
 import { cleanFacts, lendModels, modelFactsOf, servedModel } from '@/lib/ai-key-model-list';
 import { readReplyLimits, type ReplyLimits } from '@/lib/bot-limit-values';
@@ -50,7 +50,7 @@ export interface AiKeySummary {
   downReason: DownReason | null;
   /** Replies in a row the provider turned down as a request it will not take; 3 or more is "Refusing requests" (the key is still Working). */
   refusedReplies: number;
-  /** The owner's own Bricks running on this key, with the model each replies with: the ones a refusing key's buttons act on. */
+  /** The owner's own Bricks on this key whose replies the model refused (none unless the key is refusing), with the model each replies with: the only ones its buttons act on. */
   bricks: { id: string; name: string; model: string | null }[];
   /** What its bots do while it is down. */
   ifDown: 'universe-ai' | 'stop';
@@ -84,7 +84,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
   const rows = await prisma.botsAiProvider.findMany({
     where: { ownerId },
     orderBy: { createdAt: 'asc' },
-    select: { providerId: true, name: true, model: true, endpoint: true, apiKeyLast4: true, settings: true, createdAt: true, downSince: true, downReason: true, refusedReplies: true, ifDown: true, replyLimits: true },
+    select: { providerId: true, name: true, model: true, endpoint: true, apiKeyLast4: true, settings: true, createdAt: true, downSince: true, downReason: true, refusedReplies: true, refusedBotIds: true, ifDown: true, replyLimits: true },
   });
   if (rows.length === 0) return [];
   const usage = await prisma.botsAiUsage.groupBy({
@@ -122,6 +122,11 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
   const repliesOf = new Map(perBot.map((entry) => [`${entry.providerId}:${entry.botId}`, Number(entry._sum.apiCalls ?? 0)]));
   return rows.map((row) => {
     const settings = (row.settings ?? {}) as { kind?: unknown; modelCount?: unknown };
+    const refusedBricks = row.downSince || row.refusedReplies < REFUSED_REPLIES_TO_SHOW
+      ? []
+      : bricks
+          .filter((brick) => brick.aiProviderRef === row.providerId && row.refusedBotIds.includes(brick.id))
+          .map((brick) => ({ id: brick.id, name: brick.name, model: brick.aiModel ?? row.model }));
     const info = kindInfo(settings.kind);
     const sum = spent.get(row.providerId);
     return {
@@ -155,8 +160,9 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       status: row.downSince ? 'down' : 'working',
       downSince: row.downSince ? row.downSince.toISOString() : null,
       downReason: row.downSince ? asDownReason(row.downReason) : null,
-      refusedReplies: row.downSince ? 0 : row.refusedReplies,
-      bricks: bricks.filter((brick) => brick.aiProviderRef === row.providerId).map((brick) => ({ id: brick.id, name: brick.name, model: brick.aiModel ?? row.model })),
+      // Refusing only while a Brick of the owner's that was refused is still on this key: one moved off it (or deleted) leaves nothing to fix here
+      refusedReplies: refusedBricks.length > 0 ? row.refusedReplies : 0,
+      bricks: refusedBricks,
       ifDown: isIfDown(row.ifDown) ? row.ifDown : 'universe-ai',
       limits: readReplyLimits(row.replyLimits),
       createdAt: row.createdAt.toISOString(),

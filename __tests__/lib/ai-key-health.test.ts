@@ -5,7 +5,7 @@ import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { checkAndRecord, checkKey, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, type KeyRow } from '@/lib/ai-key-health';
 
-jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn() } } }));
+jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn() }, $queryRaw: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeModels: jest.fn(), probeChat: jest.fn() }));
 jest.mock('@/lib/ai-key-model-gone', () => ({ moveBotOffGoneModel: jest.fn() }));
@@ -227,7 +227,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
 });
 
 describe('recordReply', () => {
-  const row = (over: object = {}) => ({ ...hosted, failedReplies: 0, ...over });
+  const row = (over: object = {}) => ({ ...hosted, failedReplies: 0, refusedReplies: 0, refusedBotIds: [] as string[], ...over });
 
   it('does not mark a key Down after one failed reply', async () => {
     db.findFirst.mockResolvedValue(row());
@@ -285,32 +285,56 @@ describe('recordReply', () => {
   });
 
   describe('a provider that turns requests down (400, 422, 409)', () => {
-    const bot = prisma.bot as unknown as { findUnique: jest.Mock };
-    beforeEach(() => bot.findUnique.mockReset());
+    const bot = prisma.bot as unknown as { findUnique: jest.Mock; findFirst: jest.Mock };
+    const raw = prisma.$queryRaw as unknown as jest.Mock;
+    const since = new Date('2026-12-08T10:00:00Z');
+    beforeEach(() => {
+      bot.findUnique.mockReset();
+      bot.findFirst.mockReset();
+      raw.mockReset();
+      // By default the refusing bot is one of the key owner's own Bricks
+      bot.findFirst.mockResolvedValue({ id: 'bot-1' });
+    });
 
     it.each([400, 422, 409])('a %s never counts toward Down: failed_replies and downSince stay as they are', async (status) => {
-      db.findFirst.mockResolvedValue(row({ failedReplies: 1, refusedReplies: 0 }));
-      db.update.mockResolvedValue({ refusedReplies: 1, refusedSince: new Date('2026-12-08T10:00:00Z') });
-      await recordReply('key-1', { ok: false, status });
-      expect(db.update).toHaveBeenCalledTimes(1);
-      expect(db.update.mock.calls[0][0].data).toEqual({ refusedReplies: { increment: 1 } });
+      db.findFirst.mockResolvedValue(row({ failedReplies: 1 }));
+      raw.mockResolvedValue([{ refused_replies: 1, refused_since: since }]);
+      await recordReply('key-1', { ok: false, status }, 'bot-1');
+      expect(raw).toHaveBeenCalledTimes(1);
+      expect(db.update).not.toHaveBeenCalled();
       expect(db.updateMany).not.toHaveBeenCalled();
       expect(notice).not.toHaveBeenCalled();
     });
 
-    it('the first refusal of a run starts it (its time is the notice key)', async () => {
-      db.findFirst.mockResolvedValue(row({ refusedReplies: 0 }));
-      db.update.mockResolvedValue({ refusedReplies: 1, refusedSince: null });
-      await recordReply('key-1', { ok: false, status: 400 });
-      expect(db.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-1', refusedSince: null }, data: { refusedSince: expect.any(Date) } });
+    it('counts, starts the run and remembers the Brick in ONE statement (the run\'s time is never lost to a race)', async () => {
+      db.findFirst.mockResolvedValue(row());
+      raw.mockResolvedValue([{ refused_replies: 1, refused_since: since }]);
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      expect(raw).toHaveBeenCalledTimes(1);
+      const sql = (raw.mock.calls[0][0] as string[]).join('?');
+      expect(sql).toContain('COALESCE("refused_since", now())');
+      expect(sql).toContain('array_append("refused_bot_ids"');
       expect(notice).not.toHaveBeenCalled();
     });
 
+    it('only the key owner\'s own Bricks count: a room bot or a bot of someone else leaves the run alone', async () => {
+      db.findFirst.mockResolvedValue(row());
+      bot.findFirst.mockResolvedValue(null);
+      await recordReply('key-1', { ok: false, status: 400 }, 'room-bot');
+      expect(bot.findFirst).toHaveBeenCalledWith({ where: { id: 'room-bot', ownerId: 'owner', roomId: null, deletedAt: null }, select: { id: true } });
+      expect(raw).not.toHaveBeenCalled();
+      expect(notice).not.toHaveBeenCalled();
+    });
+
+    it('a report with no bot id counts nothing', async () => {
+      db.findFirst.mockResolvedValue(row());
+      await recordReply('key-1', { ok: false, status: 400 });
+      expect(raw).not.toHaveBeenCalled();
+    });
+
     it('the third in a row tells the owner once, in the mock\'s words, and moves nothing', async () => {
-      const since = new Date('2026-12-08T10:00:00Z');
-      db.findFirst.mockResolvedValue(row({ refusedReplies: 2 }));
-      db.update.mockResolvedValue({ refusedReplies: 3, refusedSince: since });
-      db.findUnique.mockResolvedValue({ refusedSince: since });
+      db.findFirst.mockResolvedValue(row({ refusedReplies: 2, refusedBotIds: ['bot-1'] }));
+      raw.mockResolvedValue([{ refused_replies: 3, refused_since: since }]);
       bot.findUnique.mockResolvedValue({ aiModel: 'gpt-6.2-sol' });
       await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
       expect(notice).toHaveBeenCalledTimes(1);
@@ -325,47 +349,63 @@ describe('recordReply', () => {
       expect(notice.mock.calls[0][0].body).toBe('Your Brick tried to answer on gpt-6.2-sol and DeepSeek turned each one down. Pick another model, or let this Brick use Universe AI. Nothing moves unless you press.');
       // Routing is untouched: no Down, no bot moved
       expect(db.updateMany).not.toHaveBeenCalled();
+      expect(db.update).not.toHaveBeenCalled();
     });
 
     it('a fourth refusal does not tell again', async () => {
-      db.findFirst.mockResolvedValue(row({ refusedReplies: 3 }));
-      db.update.mockResolvedValue({ refusedReplies: 4, refusedSince: new Date() });
-      await recordReply('key-1', { ok: false, status: 400 });
+      db.findFirst.mockResolvedValue(row({ refusedReplies: 3, refusedBotIds: ['bot-1'] }));
+      raw.mockResolvedValue([{ refused_replies: 4, refused_since: since }]);
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
       expect(notice).not.toHaveBeenCalled();
     });
 
-    it('a reply that works clears the run and the notice', async () => {
-      db.findFirst.mockResolvedValue(row({ refusedReplies: 3 }));
-      await recordReply('key-1', { ok: true });
-      expect(db.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-1' }, data: { refusedReplies: 0, refusedSince: null } });
+    it('a reply that works for the only refused Brick clears the run and the notice', async () => {
+      db.findFirst.mockResolvedValue(row({ refusedReplies: 3, refusedBotIds: ['bot-1'] }));
+      await recordReply('key-1', { ok: true }, 'bot-1');
+      expect(db.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-1' }, data: { refusedReplies: 0, refusedSince: null, refusedBotIds: [] } });
       expect(clear).toHaveBeenCalledWith('owner', 'ai-key-refusing', 'refusing:key-1:');
+    });
+
+    it('a reply that works for one of two refused Bricks takes only that Brick out of the run', async () => {
+      db.findFirst.mockResolvedValue(row({ refusedReplies: 4, refusedBotIds: ['bot-1', 'bot-2'] }));
+      await recordReply('key-1', { ok: true }, 'bot-1');
+      expect(db.updateMany).toHaveBeenCalledTimes(1);
+      expect(db.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-1' }, data: { refusedBotIds: ['bot-2'] } });
+      expect(clear).not.toHaveBeenCalled();
+    });
+
+    it('a reply that works for a Brick that was never refused changes nothing', async () => {
+      db.findFirst.mockResolvedValue(row({ refusedReplies: 3, refusedBotIds: ['bot-1'] }));
+      await recordReply('key-1', { ok: true }, 'bot-9');
+      expect(db.updateMany).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
     });
 
     it('a working reply with no run changes nothing', async () => {
       db.findFirst.mockResolvedValue(row());
-      await recordReply('key-1', { ok: true });
+      await recordReply('key-1', { ok: true }, 'bot-1');
       expect(db.updateMany).not.toHaveBeenCalled();
       expect(clear).not.toHaveBeenCalled();
     });
 
     it('a rejected key is Down at once, not a refusal', async () => {
       db.findFirst.mockResolvedValue(row());
-      await recordReply('key-1', { ok: false, rejected: true, status: 400 });
-      expect(db.update).not.toHaveBeenCalled();
+      await recordReply('key-1', { ok: false, rejected: true, status: 400 }, 'bot-1');
+      expect(raw).not.toHaveBeenCalled();
       expect(db.updateMany.mock.calls[0][0].data).toMatchObject({ downReason: 'rejected' });
     });
 
     it('a key revoked between the read and the count leaves nothing to do', async () => {
       db.findFirst.mockResolvedValue(row());
-      db.update.mockRejectedValue(new Prisma.PrismaClientKnownRequestError('Record not found', { code: 'P2025', clientVersion: 'test' }));
-      await expect(recordReply('key-1', { ok: false, status: 400 })).resolves.toBeUndefined();
+      raw.mockResolvedValue([]);
+      await expect(recordReply('key-1', { ok: false, status: 400 }, 'bot-1')).resolves.toBeUndefined();
       expect(notice).not.toHaveBeenCalled();
     });
 
     it('a Down key reports nothing new, as before', async () => {
       db.findFirst.mockResolvedValue(row({ downSince: new Date() }));
-      await recordReply('key-1', { ok: false, status: 400 });
-      expect(db.update).not.toHaveBeenCalled();
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      expect(raw).not.toHaveBeenCalled();
     });
   });
 

@@ -686,6 +686,19 @@ describe('GET /api/bots/configuration/:id: a Brick, as the bot server reads it',
     }
   });
 
+  it('names its owner by the WorkAdventure uuid too, so the bot server can tell who is talking to it (key-refused card)', async () => {
+    db.user.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => (where.id === SARA.id ? { uuid: 'wa-uuid-sara', isGuest: false } : { isGuest: false }));
+    const body = await (await configuration('token')).json();
+    expect(body.brick).toEqual({ ownerId: SARA.id, ownerUuid: 'wa-uuid-sara', isDefault: true, deleted: false });
+  });
+
+  it('answers without the uuid when it cannot be read: the configuration never waits on it', async () => {
+    db.user.findUnique.mockRejectedValue(new Error('db down'));
+    const response = await configuration('token');
+    expect(response.status).toBe(200);
+    expect((await response.json()).brick).toEqual({ ownerId: SARA.id, isDefault: true, deleted: false });
+  });
+
   it('answers its owner the same way, and tells its owner why when the shape was not asked for', async () => {
     expect((await configuration(SARA)).status).toBe(200);
     const plain = await configuration(SARA, '');
