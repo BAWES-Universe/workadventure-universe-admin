@@ -18,7 +18,7 @@ import { saveMeterSettings } from '@/lib/meter';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
-import { clearBrickRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
+import { clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -92,6 +92,20 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await runOf(providerId)).toEqual({ [other.id]: 1 });
     await clearBrickRefusals(other.id);
     expect(await runOf(providerId)).toEqual({});
+  });
+
+  it('several Bricks go in one statement (a key\'s model changed and its Bricks moved), from every key, and an empty list does nothing', async () => {
+    const sara = await person('sara');
+    const one = await keyOf(sara.id);
+    const two = await keyOf(sara.id);
+    const bricks = [];
+    for (let i = 0; i < 4; i++) bricks.push(await createBrick({ ownerId: sara.id, name: `Moved ${i}` }));
+    for (const providerId of [one, two]) for (const brick of bricks) await recordReply(providerId, { ok: false, status: 400 }, brick.id);
+    await clearBricksRefusals([]);
+    expect(Object.keys(await runOf(one))).toHaveLength(4);
+    await clearBricksRefusals([bricks[0].id, bricks[1].id, 'not-a-brick']);
+    expect(Object.keys(await runOf(one)).sort()).toEqual([bricks[2].id, bricks[3].id].sort());
+    expect(Object.keys(await runOf(two)).sort()).toEqual([bricks[2].id, bricks[3].id].sort());
   });
 
   it('is taken out with the Brick when the Brick is purged', async () => {

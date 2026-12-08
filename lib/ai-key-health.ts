@@ -136,6 +136,9 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
 }
 
+import { clearBrickRefusals } from '@/lib/ai-key-refusals';
+export { clearBrickRefusals, clearBricksRefusals } from '@/lib/ai-key-refusals';
+
 /** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
 export function readRefusedBricks(value: unknown): Record<string, number> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -163,14 +166,6 @@ async function noteRefusal(key: KeyRow, botId?: string): Promise<void> {
     UPDATE "bots_ai_providers"
     SET "refused_bricks" = jsonb_set("refused_bricks", ARRAY[${botId}]::text[], to_jsonb(COALESCE(("refused_bricks" ->> ${botId})::int, 0) + 1))
     WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL`;
-}
-
-/**
- * A Brick's refusals are over: a reply worked, or its owner changed its model or its key (the old run says nothing about the new
- * choice), or the Brick is deleted. Takes just that Brick out, from every key, in one statement (`db` is the transaction a delete runs in).
- */
-export async function clearBrickRefusals(botId: string, db: Pick<typeof prisma, '$executeRaw'> = prisma): Promise<void> {
-  await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botId}::text WHERE jsonb_exists("refused_bricks", ${botId})`;
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */

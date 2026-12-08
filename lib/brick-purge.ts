@@ -5,7 +5,7 @@ import { computerTimeInBooks, providerFor } from '@/lib/computer';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
-import { clearBrickRefusals } from '@/lib/ai-key-health';
+import { clearBrickRefusals } from '@/lib/ai-key-refusals';
 
 /**
  * The final purge of a deleted Brick (audit F08, GPT 6.10; Khalid, 17 Nov: when a Brick is deleted, delete EVERYTHING, keep nothing).

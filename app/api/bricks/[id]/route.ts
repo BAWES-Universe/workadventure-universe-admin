@@ -10,7 +10,7 @@ import { ownsBrick } from '@/lib/brick';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { keepToolCallSetting } from '@/lib/bot-config-helpers';
-import { clearBrickRefusals } from '@/lib/ai-key-health';
+import { clearBrickRefusals } from '@/lib/ai-key-refusals';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { corsHeaders } from '@/lib/cors';
 
