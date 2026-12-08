@@ -10,3 +10,10 @@ UPDATE "artifacts" SET "follows_latest" = true WHERE "open_scope" = 'link' AND "
 -- 2. The title each version had, so Restore brings back the title with the version. Existing versions stay empty: restoring
 --    one keeps the title the artifact has now.
 ALTER TABLE "artifact_versions" ADD COLUMN "title" VARCHAR(120);
+
+-- 3. When each version was last published, for "Was published <time>" in Version history. The version that is published now gets the
+--    time its artifact was published; versions published earlier are not known and stay empty.
+ALTER TABLE "artifact_versions" ADD COLUMN "published_at" TIMESTAMP(3);
+UPDATE "artifact_versions" AS v SET "published_at" = a."published_at"
+  FROM "artifacts" AS a
+  WHERE v."artifact_id" = a."id" AND v."number" = a."published_version" AND a."published_at" IS NOT NULL;

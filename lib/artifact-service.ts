@@ -228,6 +228,8 @@ export interface VersionView {
   number: number;
   /** The title the artifact had when this version was made; null for a version from before titles were kept. */
   title: string | null;
+  /** The last time it was published, for "Was published <time>"; null for one that never was (or was published before this was kept). */
+  publishedAt: string | null;
   summary: string | null;
   askedByName: string | null;
   sizeBytes: number;
@@ -245,7 +247,7 @@ export interface VersionView {
   urlExpiresAt?: string;
 }
 
-type VersionRow = { number: number; title?: string | null; summary: string | null; askedByName: string | null; sizeBytes: number; createdAt: Date; fileKey: string; media?: unknown };
+type VersionRow = { number: number; title?: string | null; publishedAt?: Date | null; summary: string | null; askedByName: string | null; sizeBytes: number; createdAt: Date; fileKey: string; media?: unknown };
 
 /** What a bot is told about a version: the same, without the file's address (only the game opens the file). */
 export type BotVersionView = Omit<VersionView, 'url'>;
@@ -254,6 +256,7 @@ function botVersionView(row: VersionRow): BotVersionView {
   return {
     number: row.number,
     title: row.title ?? null,
+    publishedAt: row.publishedAt?.toISOString() ?? null,
     summary: row.summary,
     askedByName: row.askedByName,
     sizeBytes: row.sizeBytes,
@@ -892,12 +895,18 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
     const row = await findVersion(artifact, input.version ?? artifact.latestVersion);
     // Only while it is still shared the way it was read: its owner may have made it "Just you" from another window in this
     // moment, and a published version must never be written onto an artifact that just went private
-    const { count } = await prisma.artifact.updateMany({
-      where: { id: artifact.id, openScope: artifact.openScope },
-      // `updatedAt` is written as it was: publishing is not an edit, so "Edited <time>" in the window's header stays the time of the last change
-      data: { publishedVersion: row.number, publishedTitle: artifact.title, publishedAt: now, followsLatest: false, updatedAt: artifact.updatedAt },
+    const landed = await prisma.$transaction(async (tx) => {
+      const { count } = await tx.artifact.updateMany({
+        where: { id: artifact.id, openScope: artifact.openScope },
+        // `updatedAt` is written as it was: publishing is not an edit, so "Edited <time>" in the window's header stays the time of the last change
+        data: { publishedVersion: row.number, publishedTitle: artifact.title, publishedAt: now, followsLatest: false, updatedAt: artifact.updatedAt },
+      });
+      if (count !== 1) return false;
+      // The version remembers when it went live, for "Was published <time>" in Version history
+      await tx.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
+      return true;
     });
-    if (count !== 1) continue;
+    if (!landed) continue;
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
   }
   throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');

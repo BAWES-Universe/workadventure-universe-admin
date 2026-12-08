@@ -547,6 +547,32 @@ describe('artifact Publish', () => {
     });
   });
 
+  describe('Version history remembers when each version was published', () => {
+    it('says when a version last went live, and keeps it after another is published or the page is unpublished', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      await publishAs(person('owner'), id, true);
+      await ask(id, PAGE_2);
+      const first = db.versions.find((v) => v.artifactId === id && v.number === 1)!.publishedAt as Date;
+      expect(first).toBeInstanceOf(Date);
+      await publishAs(person('owner'), id, true);
+      await call(unpublish, { viewer: viewer(person('owner'), true) }, { id });
+      const list = await call(versions, { viewer: viewer(person('owner'), true) }, { id });
+      expect(list.body.versions.map((v: { number: number; publishedAt: string | null }) => [v.number, v.publishedAt !== null])).toEqual([
+        [2, true],
+        [1, true],
+      ]);
+      expect(db.versions.find((v) => v.artifactId === id && v.number === 1)!.publishedAt).toEqual(first);
+    });
+
+    it('is empty for a version that was never published', async () => {
+      const id = await makePage();
+      await ask(id, PAGE_2);
+      const list = await call(versions, { viewer: viewer(person('owner'), true) }, { id });
+      expect(list.body.versions.every((v: { publishedAt: string | null }) => v.publishedAt === null)).toBe(true);
+    });
+  });
+
   describe('"Edited" in the window\'s header', () => {
     it('is the time of the last change: publishing and unpublishing are not edits', async () => {
       const id = await makePage();
