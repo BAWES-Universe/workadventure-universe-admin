@@ -2119,9 +2119,8 @@ model BotsAiProvider {
   healthCheckedAt   DateTime? @map("health_checked_at")
   // Replies in a row the provider turned down as a request it will not take (a 400, say): the key is not Down for it and
   // nothing moves, but the key shows "Refusing requests" from the third and the owner is told once. One reply that works
-  // clears both. refusedSince is when the run began (the notice's once-per-run key).
+  // clears both.
   refusedReplies    Int      @default(0) @map("refused_replies")
-  refusedSince      DateTime? @map("refused_since")
   // The owner's own Bricks whose replies made up the run (at most 20): the key page offers its buttons only for these.
   refusedBotIds     String[] @default([]) @map("refused_bot_ids")
   ifDown            String   @default("universe-ai") @map("if_down") @db.VarChar(20)

@@ -50,7 +50,7 @@ export function judgeFailedReply(status: number | undefined, rejected = false): 
   return { counts: true };
 }
 
-/** Replies in a row the provider must turn down before the key says "Refusing requests" and its owner is told (once). */
+/** Replies in a row the provider must turn down before the key says "Refusing requests" (its owner is told once, in the chat, by the bot server). */
 export const REFUSED_REPLIES_TO_SHOW = 3;
 
 /**
@@ -69,8 +69,6 @@ export const RESTING_LINE = 'I’m resting right now. Try me again later.';
 
 const KIND_NOTICE = 'ai-key-down';
 const noticePrefix = (providerId: string) => `down:${providerId}:`;
-const REFUSING_NOTICE = 'ai-key-refusing';
-const refusingPrefix = (providerId: string) => `refusing:${providerId}:`;
 
 export interface KeyRow {
   providerId: string;
@@ -136,33 +134,6 @@ export async function markDown(key: KeyRow, reason: DownReason, now = new Date()
 /** Dismisses the "is down" and "refusing" notices of a key that is being removed, so they don't point at a key that no longer exists. */
 export async function clearDownNotice(ownerId: string, providerId: string): Promise<void> {
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
-  await clearNotices(ownerId, REFUSING_NOTICE, refusingPrefix(providerId));
-}
-
-/**
- * Tells the owner once per run that the key's model refuses their Bricks' replies. Nothing moves: both ways out are buttons the
- * owner presses (on the key's card, or in the chat the same words reach). Never throws: a notice that could not be written must
- * not lose the report.
- */
-async function tellOwnerRefusing(key: Pick<KeyRow, 'providerId' | 'ownerId' | 'settings' | 'model'>, count: number, refusedSince: Date, botId: string): Promise<void> {
-  if (!key.ownerId) return;
-  try {
-    const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
-    const label = info?.label ?? 'The provider';
-    const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { aiModel: true } });
-    const model = bot?.aiModel ?? key.model ?? null;
-    await addNotice({
-      userId: key.ownerId,
-      kind: REFUSING_NOTICE,
-      dedupeKey: `${refusingPrefix(key.providerId)}${refusedSince.toISOString()}`,
-      title: `Your ${label} key's model refused ${count} replies`,
-      badge: 'Refusing',
-      body: `Your Brick tried to answer${model ? ` on ${model}` : ''} and ${label} turned each one down. Pick another model, or let this Brick use Universe AI. Nothing moves unless you press.`,
-      href: '/admin/you/ai-keys',
-    });
-  } catch (error) {
-    console.error('[AiKeys] Could not tell the key owner about refusals:', error instanceof Error ? error.message : 'unknown');
-  }
 }
 
 /** How many of the owner's Bricks one run remembers: enough for a real key, a bound for a bad one. */
@@ -170,28 +141,22 @@ const REFUSED_BOTS_MAX = 20;
 
 /**
  * One more reply the provider turned down as a request it will not take. Only the key owner's own Bricks count (a room bot in a
- * universe the key is lent to, or any other bot on it, would make the owner's notice and buttons point at a Brick that never
- * failed). The run starts at the first (its time is the notice's once-per-run key, set in the same statement as the count, so
- * replies landing together cannot lose it), and from the third the key shows "Refusing requests" and the owner is told. A key
- * being revoked meanwhile leaves nothing to count.
+ * universe the key is lent to, or any other bot on it, would make the key card's buttons point at a Brick that never failed). From
+ * the third the key shows "Refusing requests". The owner is told once in the chat the Brick answers in (by the bot server, which
+ * sends the card), so nothing is written here besides the count. A key being revoked meanwhile leaves nothing to count.
  */
 async function noteRefusal(key: KeyRow, botId?: string): Promise<void> {
   if (!botId || !key.ownerId) return;
   const brick = await prisma.bot.findFirst({ where: { id: botId, ownerId: key.ownerId, roomId: null, deletedAt: null }, select: { id: true } });
   if (!brick) return;
-  const rows = await prisma.$queryRaw<{ refused_replies: number; refused_since: Date }[]>`
+  await prisma.$executeRaw`
     UPDATE "bots_ai_providers"
     SET "refused_replies" = "refused_replies" + 1,
-        "refused_since" = COALESCE("refused_since", now()),
         "refused_bot_ids" = CASE
           WHEN ${botId} = ANY("refused_bot_ids") OR cardinality("refused_bot_ids") >= ${REFUSED_BOTS_MAX} THEN "refused_bot_ids"
           ELSE array_append("refused_bot_ids", ${botId})
         END
-    WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL
-    RETURNING "refused_replies", "refused_since"`;
-  const bumped = rows[0];
-  if (!bumped) return;
-  if (bumped.refused_replies === REFUSED_REPLIES_TO_SHOW) await tellOwnerRefusing(key, bumped.refused_replies, bumped.refused_since, botId);
+    WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL`;
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */
@@ -340,7 +305,7 @@ export async function recordReply(
   if (outcome.ok) {
     if (key.failedReplies > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0 } });
     // One reply that works is the proof the model takes that Brick's requests. The run is the refusing Bricks' together: a Brick that
-    // works leaves it, and when the last one has left "Refusing requests" goes and the notice with it. A reply of a Brick that was never
+    // works leaves it, and when the last one has left "Refusing requests" goes. A reply of a Brick that was never
     // refused changes nothing. A passing check does not do this (the tiny request it sends is the one that passed all along).
     if (key.refusedReplies > 0) {
       const refused = key.refusedBotIds;
@@ -351,14 +316,7 @@ export async function recordReply(
         await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { refusedBotIds: left } });
         return;
       }
-      await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { refusedReplies: 0, refusedSince: null, refusedBotIds: [] } });
-      if (key.ownerId) {
-        try {
-          await clearNotices(key.ownerId, REFUSING_NOTICE, refusingPrefix(providerId));
-        } catch (error) {
-          console.error('[AiKeys] Could not clear the refusing notice:', error instanceof Error ? error.message : 'unknown');
-        }
-      }
+      await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { refusedReplies: 0, refusedBotIds: [] } });
     }
     return;
   }
