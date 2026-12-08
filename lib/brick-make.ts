@@ -78,11 +78,16 @@ export async function makeBrickOnce(
   requestKey?: string | null,
   /** The limit as the caller read it before its transaction opened; read here when the caller has not. */
   newPerHour?: number,
+  /**
+   * The Brick that is making this one, when it was asked for in chat. Only makeBrickFromChat passes it, from the Brick
+   * that asked (never from anything a request says): it is the "Made by" of the new Brick's hello.
+   */
+  madeByBrickId?: string | null,
 ): Promise<{ brick: BrickCard; created: boolean }> {
   // Read before any transaction holds a connection: a caller whose transaction is open has the limit already
   const limit = newPerHour ?? (await getBrickLimits()).newPerHour;
   // Counted and written under one lock, or two makes at once could both slip in under the limit
-  if ((db as unknown) === prisma) return prisma.$transaction((tx) => makeBrickOnce(ownerId, input, tx, requestKey, limit));
+  if ((db as unknown) === prisma) return prisma.$transaction((tx) => makeBrickOnce(ownerId, input, tx, requestKey, limit, madeByBrickId));
   await lockNewBricks(db, ownerId);
   if (requestKey) {
     const first = await db.bot.findFirst({ where: { ownerId, createRequestKey: requestKey }, select: { ...CARD_SELECT, deletedAt: true, createRequestName: true } });
@@ -104,13 +109,21 @@ export async function makeBrickOnce(
     chatInstructions: input.chatInstructions?.trim() || null,
     hello: input.hello || null,
     createRequestKey: requestKey ?? null,
+    madeByBrickId: madeByBrickId ?? null,
   }, db);
   return { brick: toCard(bot, false), created: true };
 }
 
 /** Makes a Brick for this person and answers with its card. Throws NewBricksLimit when they have made too many this hour. */
-export async function makeBrick(ownerId: string, input: NewBrickInput, db: Prisma.TransactionClient = prisma, newPerHour?: number): Promise<BrickCard> {
-  return (await makeBrickOnce(ownerId, input, db, undefined, newPerHour)).brick;
+export async function makeBrick(
+  ownerId: string,
+  input: NewBrickInput,
+  db: Prisma.TransactionClient = prisma,
+  newPerHour?: number,
+  /** See makeBrickOnce: the Brick that made this one in chat. */
+  madeByBrickId?: string | null,
+): Promise<BrickCard> {
+  return (await makeBrickOnce(ownerId, input, db, undefined, newPerHour, madeByBrickId)).brick;
 }
 
 /** What the bot server sends when a person asks their Brick for another one. */
@@ -166,7 +179,8 @@ export async function makeBrickFromChat(viaBrickId: string, input: z.infer<typeo
         });
         if (there) return { made: false as const, id: there.id };
       }
-      return { made: true as const, brick: await makeBrick(ownerId, brick, tx, newPerHour) };
+      // The maker is the Brick that asked (already shown to be this person's own by ownerAskingThrough), never anything in the request
+      return { made: true as const, brick: await makeBrick(ownerId, brick, tx, newPerHour, viaBrickId) };
     });
   try {
     // A Brick found can be deleted before the list is read: then the look is made again under the same lock, so two asks that both lost it

@@ -420,6 +420,7 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
     ['a key', { aiProviderRef: 'key-1' }],
     ['a voice', { voiceEnabled: true }],
     ['a switch', { enabled: false }],
+    ['a maker', { madeByBrickId: 'brick-of-omar' }],
   ])('refuses a Brick that names %s, and makes nothing', async (_what, extra) => {
     const response = await makeMine(request('/api/bricks', SARA, { method: 'POST', body: { name: 'Recipe Brick', ...extra } }));
     expect(response.status).toBe(400);
