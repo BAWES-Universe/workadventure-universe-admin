@@ -14,7 +14,7 @@ import { DELETE as remove } from '@/app/api/artifacts/[id]/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { openByLink, pruneExpired, resetPruneClock } from '@/lib/artifact-service';
-import { addBot, addUser, db, fakeFiles, fakePrisma } from '../../helpers/artifacts-db';
+import { addBot, addUser, db, fakeFiles, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
@@ -505,6 +505,7 @@ describe('artifacts', () => {
       const closed = await call(open, { viewer: viewer(person('stranger'), false) }, { id: made.artifact.id, ...asGame });
       expect(closed.status).toBe(404);
       await call(share, { viewer: viewer(person('owner')), openScope: 'link' }, { id: made.artifact.id, method: 'PUT', ...asGame });
+      legacyLink(made.artifact.id);
       const opened = await call(open, { viewer: viewer(person('stranger'), false) }, { id: made.artifact.id, ...asGame });
       expect(opened.status).toBe(200);
       await call(share, { viewer: viewer(person('owner')), openScope: 'chat' }, { id: made.artifact.id, method: 'PUT', ...asGame });
@@ -539,7 +540,12 @@ describe('artifacts', () => {
   describe('who can reach an artifact (nothing leaks between people, chats or bots)', () => {
     const OTHER_BUBBLE = { kind: 'nearby', ref: 'bubble-2' };
     const opening = (id: string, who: Who, inChat: boolean, chat: object | null) => call(open, { viewer: viewer(who, inChat, chat) }, { id, ...asGame });
-    const sharing = (id: string, body: object) => call(share, { viewer: viewer(person('owner'), false, null), ...body }, { id, method: 'PUT', ...asGame });
+    // These tests are about who can open an artifact shared by link, as links worked before Publish had a first step: they show the latest
+    const sharing = async (id: string, body: object) => {
+      const res = await call(share, { viewer: viewer(person('owner'), false, null), ...body }, { id, method: 'PUT', ...asGame });
+      if ((body as { openScope?: string }).openScope === 'link' && res.status === 200) legacyLink(id);
+      return res;
+    };
 
     it('opens for the owner from anywhere, with or without the game vouching for a chat', async () => {
       const made = await makeApp();
@@ -940,6 +946,7 @@ describe('artifacts', () => {
     it('gives the person their own artifact, in no chat, that only they can open', async () => {
       const made = await makeApp();
       await call(share, { viewer: viewer(person('owner')), openScope: 'link' }, { id: made.artifact.id, method: 'PUT', ...asGame });
+      legacyLink(made.artifact.id);
       const res = await call(copy, { viewer: viewer(person('stranger'), false) }, { id: made.artifact.id, ...asGame });
       expect(res.status).toBe(200);
       expect(res.body.artifact).toMatchObject({ title: 'Quests board', owner: { name: 'Stranger' }, version: 1, makerName: 'Scout', chatKind: null, copiedFromId: made.artifact.id, openScope: 'chat', changeScope: 'owner' });
@@ -1002,7 +1009,12 @@ describe('artifacts', () => {
 
   describe('delete', () => {
     const opening = (id: string, who: Who, inChat: boolean, chat: object | null) => call(open, { viewer: viewer(who, inChat, chat) }, { id, ...asGame });
-    const sharing = (id: string, body: object) => call(share, { viewer: viewer(person('owner'), false, null), ...body }, { id, method: 'PUT', ...asGame });
+    // These tests are about who can open an artifact shared by link, as links worked before Publish had a first step: they show the latest
+    const sharing = async (id: string, body: object) => {
+      const res = await call(share, { viewer: viewer(person('owner'), false, null), ...body }, { id, method: 'PUT', ...asGame });
+      if ((body as { openScope?: string }).openScope === 'link' && res.status === 200) legacyLink(id);
+      return res;
+    };
     const removing = (id: string, who: Who = person('owner'), extra: { inChat?: boolean; token?: string } = {}) =>
       call(remove, { viewer: viewer(who, extra.inChat ?? true) }, { id, method: 'DELETE', token: extra.token ?? ADMIN_TOKEN });
 
@@ -1083,7 +1095,12 @@ describe('artifacts', () => {
   });
 
   describe('the public link page', () => {
-    const sharing = (id: string, body: object) => call(share, { viewer: viewer(person('owner'), false, null), ...body }, { id, method: 'PUT', ...asGame });
+    // These tests are about who can open an artifact shared by link, as links worked before Publish had a first step: they show the latest
+    const sharing = async (id: string, body: object) => {
+      const res = await call(share, { viewer: viewer(person('owner'), false, null), ...body }, { id, method: 'PUT', ...asGame });
+      if ((body as { openScope?: string }).openScope === 'link' && res.status === 200) legacyLink(id);
+      return res;
+    };
     const page = (id: string) => openByLink(id, { files: fakeFiles, now: new Date() });
 
     it('shows the latest version of what the owner shared by link, and nothing about the people', async () => {

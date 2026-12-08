@@ -133,7 +133,7 @@ const client: Row = {
     create: async ({ data, include }: Row) => {
       const { versions, ...fields } = data;
       const now = new Date();
-      const row = { ownerId: null, chatKind: null, chatRef: null, openScope: 'chat', changeScope: 'owner', latestVersion: 1, publishedVersion: null, publishedTitle: null, publishedAt: null, copiedFromId: null, expiresAt: null, createdAt: now, updatedAt: now, ...fields };
+      const row = { ownerId: null, chatKind: null, chatRef: null, openScope: 'chat', changeScope: 'owner', latestVersion: 1, publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, copiedFromId: null, expiresAt: null, createdAt: now, updatedAt: now, ...fields };
       db.artifacts.push(row);
       if (versions?.create) createVersion({ artifactId: row.id, ...versions.create });
       return withOwner(row, include);
@@ -176,13 +176,14 @@ const client: Row = {
     count: async ({ where = {} }: Row) => db.artifacts.filter((a) => matches(a, where)).length,
     updateMany: async ({ where, data }: Row) => {
       const rows = db.artifacts.filter((a) => matches(a, where));
-      rows.forEach((row) => Object.assign(row, data, { updatedAt: new Date() }));
+      // As the real client does for an @updatedAt column: now, unless the call wrote it itself
+      rows.forEach((row) => Object.assign(row, { updatedAt: new Date() }, data));
       return { count: rows.length };
     },
     update: async ({ where, data, include }: Row) => {
       const row = db.artifacts.find((a) => a.id === where.id);
       if (!row) throw new Error('not found');
-      Object.assign(row, data, { updatedAt: new Date() });
+      Object.assign(row, { updatedAt: new Date() }, data);
       return withOwner(row, include);
     },
     deleteMany: async ({ where }: Row) => {
@@ -279,3 +280,13 @@ const client: Row = {
 };
 
 export const fakePrisma = client;
+
+/**
+ * An artifact the way it was before Publish had a first step (Orbit migration 20261208220000): shared by link and never published, so its
+ * link shows every change. Sharing by link from now on starts as not published yet; tests of the older behaviour call this after sharing.
+ */
+export function legacyLink(id: string) {
+  const row = db.artifacts.find((a) => a.id === id);
+  if (!row || row.openScope !== 'link') throw new Error('legacyLink needs an artifact shared by link');
+  row.followsLatest = true;
+}

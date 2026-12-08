@@ -243,6 +243,10 @@ model Artifact {
   publishedVersion Int?      @map("published_version")
   publishedTitle   String?   @map("published_title") @db.VarChar(120)
   publishedAt      DateTime? @map("published_at")
+  // An older page shared by link, from before Publish had a first step: its link shows the latest version, every change goes
+  // live. Only pages that were shared that way when this shipped have it (migration 20261208220000); Publish, Unpublish and
+  // sharing any other way turn it off for good, and a page shared by link from now on opens for visitors only once published.
+  followsLatest    Boolean   @default(false) @map("follows_latest")
   copiedFromId  String?   @map("copied_from_id")
   expiresAt     DateTime? @map("expires_at")
   createdAt     DateTime  @default(now()) @map("created_at")
@@ -265,6 +269,9 @@ model ArtifactVersion {
   number       Int
   // What changed, in a line
   summary      String?  @db.VarChar(300)
+  // The title the artifact had when this version was made, so Restore brings it back with the version. Null for a version
+  // from before this was kept: restoring one of those keeps the title it has now.
+  title        String?  @db.VarChar(120)
   // Who asked for this version: the person (null for a guest) and the name they had then
   askedById    String?  @map("asked_by_id")
   askedByName  String?  @map("asked_by_name") @db.VarChar(100)

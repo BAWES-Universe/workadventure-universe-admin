@@ -13,7 +13,9 @@ import { POST as chatList } from '@/app/api/artifacts/chat/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { openByLink, resetPruneClock } from '@/lib/artifact-service';
-import { addBot, addUser, db, fakePrisma } from '../../helpers/artifacts-db';
+import { POST as unpublish } from '@/app/api/artifacts/[id]/unpublish/route';
+import { POST as restore } from '@/app/api/artifacts/[id]/restore/route';
+import { addBot, addUser, db, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
@@ -66,6 +68,8 @@ async function ask(id: string, content: string, title?: string) {
 const shareAs = (id: string, openScope: string) => call(share, { viewer: viewer(person('owner'), true), openScope }, { id, method: 'PUT' });
 const publishAs = (who: Who, id: string, inChat: boolean, version?: number) => call(publish, { viewer: viewer(who, inChat), ...(version ? { version } : {}) }, { id });
 const openAs = (who: Who, id: string, inChat: boolean, version?: number) => call(open, { viewer: viewer(who, inChat), ...(version ? { version } : {}) }, { id });
+const listOutside = async (who: Who) => ((await call(chatList, { viewer: viewer(who, false) })).body.artifacts ?? []) as { id: string; title: string }[];
+const listInChat = async (who: Who) => ((await call(chatList, { viewer: viewer(who, true) })).body.artifacts ?? []) as { id: string; title: string }[];
 const htmlOf = (url: string) => db.files.get(url.replace('https://files.example.test/', ''));
 
 describe('artifact Publish', () => {
@@ -297,9 +301,10 @@ describe('artifact Publish', () => {
   });
 
   describe('a link', () => {
-    it('that was never published works as it always did: the latest version, for everyone', async () => {
+    it('that was never published works as it always did, for an older page: the latest version, for everyone', async () => {
       const id = await makePage();
       await shareAs(id, 'link');
+      legacyLink(id);
       await ask(id, PAGE_2);
       expect((await openAs(person('stranger'), id, false)).body.version.number).toBe(2);
       expect((await openByLink(id)).version).toBe(2);
@@ -357,6 +362,8 @@ describe('artifact Publish', () => {
       const other = await makePage('Other');
       const never = await makePage('Never published');
       for (const id of [drafted, other, never]) await shareAs(id, 'link');
+      // An older page whose link shows every change, never published
+      legacyLink(never);
       await publishAs(person('owner'), drafted, true);
       await publishAs(person('owner'), other, true);
       await ask(drafted, PAGE_2);
@@ -372,6 +379,221 @@ describe('artifact Publish', () => {
       const inside = await listFor(person('friend'), true);
       expect(inside.artifacts.map((a) => a.id)).toEqual([drafted, never, other]);
       expect(inside.artifacts[0].updatedAt).toBe(T3.toISOString());
+    });
+  });
+
+  // ---- Publish round 2 (Khalid, 9 Dec): a first step for every new link, Unpublish, and versions that keep their title -----------------------
+
+  describe('a page shared by link from now on', () => {
+    it('opens for nobody outside until its owner publishes: not the latest, not a version, not a copy, not a payment', async () => {
+      const id = await makePage();
+      const shared = await shareAs(id, 'link');
+      expect(shared.body.artifact).toMatchObject({ openScope: 'link', published: null, followsLatest: false });
+      await expect(openByLink(id)).rejects.toMatchObject({ code: 'not_found', status: 404 });
+      expect((await openAs(guest, id, false)).status).toBe(404);
+      expect((await openAs(person('stranger'), id, false)).status).toBe(404);
+      expect((await call(versions, { viewer: viewer(person('stranger'), false) }, { id })).status).toBe(404);
+      expect((await call(code, { viewer: viewer(person('stranger'), false) }, { id, number: '1' })).status).toBe(404);
+      expect((await call(copy, { viewer: viewer(person('stranger'), false) }, { id })).status).toBe(404);
+      expect((await call(pay, { viewer: viewer(person('stranger'), false) }, { id })).status).toBe(404);
+      expect(await listOutside(person('stranger'))).toEqual([]);
+      // Its owner and the people in its chat open the latest, as they always did
+      expect((await openAs(person('owner'), id, true)).status).toBe(200);
+      expect((await openAs(person('friend'), id, true)).status).toBe(200);
+      expect((await listInChat(person('friend'))).map((a) => a.title)).toEqual(['Summer meetup']);
+      // Publishing opens it, at the version that was published
+      await ask(id, PAGE_2);
+      await publishAs(person('owner'), id, true);
+      expect((await openByLink(id)).version).toBe(2);
+      expect((await openAs(person('stranger'), id, false)).status).toBe(200);
+      expect(await listOutside(person('stranger'))).toHaveLength(1);
+    });
+
+    it('is closed for a visitor again when it is shared by link a second time after being shared another way', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      legacyLink(id);
+      expect((await openAs(person('stranger'), id, false)).status).toBe(200);
+      await shareAs(id, 'chat');
+      expect(db.artifacts[0].followsLatest).toBe(false);
+      await shareAs(id, 'link');
+      expect((await openAs(person('stranger'), id, false)).status).toBe(404);
+    });
+
+    it('stays "Every change goes live" while it is shared by link again and again the same way', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      legacyLink(id);
+      await shareAs(id, 'link');
+      expect(db.artifacts[0].followsLatest).toBe(true);
+      expect((await openAs(person('stranger'), id, false)).status).toBe(200);
+    });
+  });
+
+  describe('an older page whose link shows every change', () => {
+    it('says so, and is pinned at what was published once its owner publishes: that is "Only publish when I choose"', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      legacyLink(id);
+      await ask(id, PAGE_2);
+      const before = await openAs(person('owner'), id, true);
+      expect(before.body.artifact).toMatchObject({ followsLatest: true, published: null });
+      expect((await openAs(person('stranger'), id, false)).body.version.number).toBe(2);
+      const res = await publishAs(person('owner'), id, true);
+      expect(res.body.artifact).toMatchObject({ followsLatest: false, published: { version: 2 } });
+      await ask(id, PAGE_3);
+      // People keep seeing it as it was when the owner chose, not the newer change
+      expect((await openAs(person('stranger'), id, false)).body.version.number).toBe(2);
+      expect((await openAs(person('friend'), id, true)).body.version.number).toBe(3);
+      expect(db.artifacts[0].followsLatest).toBe(false);
+    });
+
+    it('is not "Every change goes live" for Public, nor once it is published', async () => {
+      const id = await makePage();
+      await shareAs(id, 'public');
+      expect((await openAs(person('owner'), id, true)).body.artifact.followsLatest).toBe(false);
+      db.artifacts[0].followsLatest = true;
+      expect((await openAs(person('owner'), id, true)).body.artifact.followsLatest).toBe(false);
+      await expect(openByLink(id)).rejects.toMatchObject({ code: 'not_found' });
+    });
+  });
+
+  describe('Unpublish', () => {
+    const unpublishAs = (who: Who, id: string, inChat: boolean) => call(unpublish, { viewer: viewer(who, inChat) }, { id });
+
+    async function published() {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      await publishAs(person('owner'), id, true);
+      return id;
+    }
+
+    it('is the owner alone: a person in its chat is told no, someone outside that it is not there, and a bot has no route', async () => {
+      const id = await published();
+      expect((await unpublishAs(person('friend'), id, true)).status).toBe(403);
+      expect((await unpublishAs(person('stranger'), id, false)).status).toBe(403);
+      expect((await call(unpublish, { viewer: viewer(person('owner'), true) }, { id, token: BOT_TOKEN })).status).toBe(401);
+      expect((await call(unpublish, { viewer: viewer(person('owner'), true) }, { id, token: null })).status).toBe(401);
+      expect(db.artifacts[0].publishedVersion).toBe(1);
+      const hidden = await makePage();
+      await shareAs(hidden, 'public');
+      expect((await unpublishAs(person('stranger'), hidden, false)).status).toBe(404);
+    });
+
+    it('has nothing to do for "Just you" and "People in this chat"', async () => {
+      const id = await makePage();
+      expect(await unpublishAs(person('owner'), id, true)).toMatchObject({ status: 409, body: { error: 'not_shared' } });
+      await shareAs(id, 'me');
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(409);
+    });
+
+    it('takes the page away from visitors at once, whoever has it open, and leaves the owner and the chat the latest', async () => {
+      const id = await published();
+      await ask(id, PAGE_2);
+      expect((await openAs(person('stranger'), id, false)).status).toBe(200);
+      const res = await unpublishAs(person('owner'), id, true);
+      expect(res.status).toBe(200);
+      expect(res.body.artifact).toMatchObject({ openScope: 'link', published: null, followsLatest: false });
+      expect(db.artifacts[0]).toMatchObject({ publishedVersion: null, publishedTitle: null, publishedAt: null });
+      // The visitor's next look, the public page, its versions, a copy: all not there, and never the latest in its place
+      expect((await openAs(person('stranger'), id, false)).status).toBe(404);
+      expect((await openAs(guest, id, false)).status).toBe(404);
+      await expect(openByLink(id)).rejects.toMatchObject({ code: 'not_found' });
+      expect((await call(versions, { viewer: viewer(person('stranger'), false) }, { id })).status).toBe(404);
+      expect((await call(copy, { viewer: viewer(person('stranger'), false) }, { id })).status).toBe(404);
+      expect((await call(pay, { viewer: viewer(person('stranger'), false) }, { id })).status).toBe(404);
+      expect(await listOutside(person('stranger'))).toEqual([]);
+      expect((await openAs(person('owner'), id, false)).body.version.number).toBe(2);
+      expect((await openAs(person('friend'), id, true)).body.version.number).toBe(2);
+    });
+
+    it('may be asked again, and the page can be published again afterwards', async () => {
+      const id = await published();
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+      await ask(id, PAGE_2);
+      expect((await publishAs(person('owner'), id, true)).status).toBe(200);
+      expect((await openByLink(id)).version).toBe(2);
+    });
+
+    it('ends "Every change goes live" for an older page', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      legacyLink(id);
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+      expect(db.artifacts[0].followsLatest).toBe(false);
+      expect((await openAs(person('stranger'), id, false)).status).toBe(404);
+    });
+
+    it('does not unpublish a page that went "Just you" after the owner pressed the button', async () => {
+      const id = await published();
+      const real = fakePrisma.artifact.findUnique;
+      let first = true;
+      const spy = jest.spyOn(fakePrisma.artifact, 'findUnique').mockImplementation(async (args: unknown) => {
+        const row = await real(args);
+        // Another window makes it private right after this call read it
+        if (first) {
+          first = false;
+          const read = { ...row };
+          db.artifacts[0].openScope = 'me';
+          return read;
+        }
+        return row;
+      });
+      const res = await unpublishAs(person('owner'), id, true);
+      spy.mockRestore();
+      expect(res.status).toBe(409);
+      expect(db.artifacts[0].publishedVersion).toBe(1);
+    });
+  });
+
+  describe('"Edited" in the window\'s header', () => {
+    it('is the time of the last change: publishing and unpublishing are not edits', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      const edited = new Date('2026-12-08T09:40:00Z');
+      db.artifacts[0].updatedAt = edited;
+      await publishAs(person('owner'), id, true);
+      expect(db.artifacts[0].updatedAt).toEqual(edited);
+      await call(unpublish, { viewer: viewer(person('owner'), true) }, { id });
+      expect(db.artifacts[0].updatedAt).toEqual(edited);
+    });
+  });
+
+  describe('Restore keeps the title of the version', () => {
+    const restoreAs = (id: string, number: number) => call(restore, { viewer: viewer(person('owner'), true), number }, { id });
+
+    it('brings the title back with the version, as a new current version, and visitors keep seeing what was published', async () => {
+      const id = await makePage('Summer meetup');
+      await shareAs(id, 'link');
+      await publishAs(person('owner'), id, true);
+      await ask(id, PAGE_2, 'Summer meetup: who is coming');
+      const list = await call(versions, { viewer: viewer(person('owner'), true) }, { id });
+      expect(list.body.versions.map((v: { number: number; title: string }) => [v.number, v.title])).toEqual([
+        [2, 'Summer meetup: who is coming'],
+        [1, 'Summer meetup'],
+      ]);
+      const res = await restoreAs(id, 1);
+      expect(res.status).toBe(200);
+      expect(res.body.artifact).toMatchObject({ title: 'Summer meetup', version: 3 });
+      expect(res.body.version).toMatchObject({ number: 3, title: 'Summer meetup' });
+      expect(db.artifacts[0].title).toBe('Summer meetup');
+      // Nothing changes for visitors until the owner publishes
+      expect((await openAs(person('stranger'), id, false)).body).toMatchObject({ version: { number: 1 }, artifact: { title: 'Summer meetup', version: 1 } });
+      expect(db.artifacts[0]).toMatchObject({ publishedVersion: 1 });
+    });
+
+    it('leaves the title as it is for a version from before titles were kept', async () => {
+      const id = await makePage('Summer meetup');
+      await ask(id, PAGE_2, 'Summer meetup: who is coming');
+      db.versions.find((v) => v.artifactId === id && v.number === 1)!.title = null;
+      const res = await restoreAs(id, 1);
+      expect(res.body.artifact.title).toBe('Summer meetup: who is coming');
+    });
+
+    it('is not offered for the version that is current already', async () => {
+      const id = await makePage();
+      expect(await restoreAs(id, 1)).toMatchObject({ status: 409, body: { error: 'already_latest' } });
     });
   });
 });
