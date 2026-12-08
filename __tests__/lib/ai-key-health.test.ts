@@ -316,6 +316,15 @@ describe('recordReply', () => {
       expect(notice).not.toHaveBeenCalled();
     });
 
+    it('has no limit on how many Bricks it counts: the statement holds no entry cap, so the 21st Brick\'s third refusal counts like the first Brick\'s', async () => {
+      db.findFirst.mockResolvedValue(row());
+      await recordReply('key-1', { ok: false, status: 400 }, 'brick-21');
+      expect(raw).toHaveBeenCalledTimes(1);
+      expect(sqlOf()).not.toContain('jsonb_object_keys');
+      expect(sqlOf()).not.toContain('CASE');
+      expect(raw.mock.calls[0].slice(1)).toEqual(['brick-21', 'brick-21', 'key-1']);
+    });
+
     it('only the key owner\'s own Bricks count: a room bot or a bot of someone else leaves the run alone', async () => {
       db.findFirst.mockResolvedValue(row());
       bot.findFirst.mockResolvedValue(null);
@@ -371,6 +380,13 @@ describe('recordReply', () => {
     it('a Down key reports nothing new, as before', async () => {
       db.findFirst.mockResolvedValue(row({ downSince: new Date() }));
       await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      expect(raw).not.toHaveBeenCalled();
+    });
+
+    it('clearBrickRefusals runs in the transaction it is given (a purge takes the Brick out in the step that deletes it)', async () => {
+      const tx = { $executeRaw: jest.fn().mockResolvedValue(1) };
+      await clearBrickRefusals('bot-1', tx as never);
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
       expect(raw).not.toHaveBeenCalled();
     });
 

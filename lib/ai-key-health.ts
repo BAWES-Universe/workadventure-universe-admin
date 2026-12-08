@@ -136,9 +136,6 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
 }
 
-/** How many of the owner's Bricks one key remembers a run for: enough for a real key, a bound for a bad one. */
-const REFUSED_BRICKS_MAX = 20;
-
 /** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
 export function readRefusedBricks(value: unknown): Record<string, number> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -155,7 +152,8 @@ export function readRefusedBricks(value: unknown): Record<string, number> {
  * each Brick has its own count: one refused once is never shown with another's run. From a Brick's third the key shows "Refusing
  * requests" for it. The owner is told once in the chat the Brick answers in (by the bot server, which sends the card), so nothing
  * is written here besides the count, in ONE statement so replies landing together cannot lose each other. A key being revoked
- * meanwhile leaves nothing to count.
+ * meanwhile leaves nothing to count. There is no fixed limit on Bricks: only the owner's own live Bricks can be in the list, and a
+ * Brick that is deleted takes its entry out (`clearBrickRefusals`), so it never holds more than the owner has.
  */
 async function noteRefusal(key: KeyRow, botId?: string): Promise<void> {
   if (!botId || !key.ownerId) return;
@@ -163,20 +161,16 @@ async function noteRefusal(key: KeyRow, botId?: string): Promise<void> {
   if (!brick) return;
   await prisma.$executeRaw`
     UPDATE "bots_ai_providers"
-    SET "refused_bricks" = CASE
-      WHEN jsonb_exists("refused_bricks", ${botId}) OR (SELECT count(*) FROM jsonb_object_keys("refused_bricks")) < ${REFUSED_BRICKS_MAX}
-      THEN jsonb_set("refused_bricks", ARRAY[${botId}]::text[], to_jsonb(COALESCE(("refused_bricks" ->> ${botId})::int, 0) + 1))
-      ELSE "refused_bricks"
-    END
+    SET "refused_bricks" = jsonb_set("refused_bricks", ARRAY[${botId}]::text[], to_jsonb(COALESCE(("refused_bricks" ->> ${botId})::int, 0) + 1))
     WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL`;
 }
 
 /**
  * A Brick's refusals are over: a reply worked, or its owner changed its model or its key (the old run says nothing about the new
- * choice). Takes just that Brick out, from every key, in one statement.
+ * choice), or the Brick is deleted. Takes just that Brick out, from every key, in one statement (`db` is the transaction a delete runs in).
  */
-export async function clearBrickRefusals(botId: string): Promise<void> {
-  await prisma.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botId}::text WHERE jsonb_exists("refused_bricks", ${botId})`;
+export async function clearBrickRefusals(botId: string, db: Pick<typeof prisma, '$executeRaw'> = prisma): Promise<void> {
+  await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botId}::text WHERE jsonb_exists("refused_bricks", ${botId})`;
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */

@@ -5,6 +5,7 @@ import { computerTimeInBooks, providerFor } from '@/lib/computer';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
+import { clearBrickRefusals } from '@/lib/ai-key-health';
 
 /**
  * The final purge of a deleted Brick (audit F08, GPT 6.10; Khalid, 17 Nov: when a Brick is deleted, delete EVERYTHING, keep nothing).
@@ -78,6 +79,8 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       // of it on the sweeps of the next days (lib/brick-delete.ts `recentlyRemovedBricks`), so an id is never lost to a request nobody read
       await tx.brickRemoval.upsert({ where: { botId: id }, create: { botId: id, removedAt: now }, update: { removedAt: now } });
       const botId = { botId: id };
+      // Its owner's keys forget its refusal count
+      await clearBrickRefusals(id, tx);
       await tx.botsConversation.deleteMany({ where: botId });
       await tx.botsMemory.deleteMany({ where: botId });
       await tx.botMemoryForget.deleteMany({ where: botId });
