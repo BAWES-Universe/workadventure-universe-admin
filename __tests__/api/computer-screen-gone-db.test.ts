@@ -14,7 +14,7 @@ import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { giveComputer, handBack, handBackWhenScreenGone, recoverControl, remindWaitingJobs, requestHandover, screenIsGone, startJob, takeOver } from '@/lib/computer';
-import { authorizeHumanInput, CONTROL_TIMING, readControl } from '@/lib/computer-control';
+import { authorizeHumanInput, beginTransition, CONTROL_TIMING, readControl } from '@/lib/computer-control';
 import { keepReportTold, reportsToTell } from '@/lib/computer-report';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -166,6 +166,20 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect((await tellings(jobId)).map((one) => one.kind)).toEqual(['screen_back']);
       expect((await takeOver(sara.brickId, sara.id, NOW)).ok).toBe(true);
       expect(await mine(jobId)).toEqual([]);
+    });
+
+    it('the line is kept, not made stale, while the computer is still going back, and said once the job is Brick’s again', async () => {
+      const { sara, jobId } = await held(5);
+      const row = await readControl(sara.brickId);
+      expect(await beginTransition(sara.brickId, 'human_ready', row?.epoch ?? 0, 'returning')).not.toBeNull();
+      await prisma.computerJobTelling.create({ data: { jobId, seq: 1, kind: 'screen_back', createdAt: NOW } });
+      // A read of what is to be told in the middle of the return: not offered, and not marked stale
+      expect(await mine(jobId)).toEqual([]);
+      expect((await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId } })).staleAt).toBeNull();
+      // The leader died: the sweep finishes the return, and the line is offered
+      await prisma.brickComputer.updateMany({ where: { botId: sara.brickId }, data: { controlLeaseUntil: new Date(Date.now() - 1000) } });
+      await recoverControl(NOW);
+      expect((await mine(jobId)).map((one) => one.kind)).toEqual(['screen_back']);
     });
 
     it('the person’s own Hand back is never told back to them, and writes no line', async () => {
