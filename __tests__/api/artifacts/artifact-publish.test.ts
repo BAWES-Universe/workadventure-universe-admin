@@ -507,6 +507,33 @@ describe('artifact Publish', () => {
       expect((await openAs(person('friend'), id, true)).body.version.number).toBe(2);
     });
 
+    it('takes back the address a visitor kept: the files move, the old ones go, and the owner still opens the page', async () => {
+      const id = await published();
+      await ask(id, PAGE_2);
+      const handedOut = (await openAs(person('stranger'), id, false)).body.version.url as string;
+      expect(await htmlOf(handedOut)).toBe(PAGE_1);
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+      // The address the visitor kept no longer holds anything, for every version
+      expect(db.files.has(handedOut.replace('https://files.example.test/', ''))).toBe(false);
+      const after = (await openAs(person('owner'), id, false)).body.version;
+      expect(after.url).not.toBe(handedOut);
+      expect(await htmlOf(after.url)).toBe(PAGE_2);
+      // And the page can still be published again, from the new addresses
+      expect((await publishAs(person('owner'), id, true, 1)).status).toBe(200);
+      expect(await htmlOf((await openAs(person('stranger'), id, false)).body.version.url)).toBe(PAGE_1);
+    });
+
+    it('tells a visitor only the published title, never one the page had before it was renamed', async () => {
+      const id = await makePage('Q4 salaries draft');
+      await shareAs(id, 'link');
+      await ask(id, PAGE_2, 'Team page');
+      await publishAs(person('owner'), id, true);
+      const seen = await openAs(person('stranger'), id, false);
+      expect(seen.body.version.title).toBe('Team page');
+      const list = (await call(versions, { viewer: viewer(person('stranger'), false) }, { id })).body.versions as { title: string | null }[];
+      expect(list.map((one) => one.title)).toEqual(['Team page']);
+    });
+
     it('may be asked again, and the page can be published again afterwards', async () => {
       const id = await published();
       expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
