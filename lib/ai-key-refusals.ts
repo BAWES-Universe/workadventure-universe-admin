@@ -9,10 +9,15 @@ export async function clearBrickRefusals(botId: string, db: Pick<typeof prisma, 
 }
 
 /**
- * The same for several Bricks at once (a key's model changed and its Bricks moved with it): one statement, from every key. `db` is the
- * transaction the move runs in, so a Brick never sits on its new model with the run it had on the old one.
+ * The same for several Bricks at once (a key's model changed and its Bricks moved with it): one statement. With `onlyKey` it touches that
+ * key's row alone (the move's transaction already holds that row, so it takes no other lock and two edits on two keys cannot wait on each
+ * other); without it, every key. `db` is the transaction the move runs in, so a Brick never sits on its new model with the run it had on the old one.
  */
-export async function clearBricksRefusals(botIds: string[], db: Pick<typeof prisma, '$executeRaw'> = prisma): Promise<void> {
+export async function clearBricksRefusals(botIds: string[], db: Pick<typeof prisma, '$executeRaw'> = prisma, onlyKey?: string): Promise<void> {
   if (botIds.length === 0) return;
+  if (onlyKey) {
+    await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botIds}::text[] WHERE "provider_id" = ${onlyKey} AND jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
+    return;
+  }
   await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botIds}::text[] WHERE jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
 }

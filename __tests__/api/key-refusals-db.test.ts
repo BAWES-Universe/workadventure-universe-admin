@@ -108,6 +108,19 @@ run('a key\'s refused replies, in a real database', () => {
     expect(Object.keys(await runOf(two)).sort()).toEqual([bricks[2].id, bricks[3].id].sort());
   });
 
+  it('with one key named it touches that key\'s row alone, and a stale run on another key is cleared by the call without one', async () => {
+    const sara = await person('sara');
+    const one = await keyOf(sara.id);
+    const two = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Switched' });
+    for (const providerId of [one, two]) await recordReply(providerId, { ok: false, status: 400 }, brick.id);
+    await clearBricksRefusals([brick.id], prisma, one);
+    expect(await runOf(one)).toEqual({});
+    expect(await runOf(two)).toEqual({ [brick.id]: 1 });
+    await clearBricksRefusals([brick.id]);
+    expect(await runOf(two)).toEqual({});
+  });
+
   it('is taken out with the Brick when the Brick is purged', async () => {
     const sara = await person('sara');
     const providerId = await keyOf(sara.id);

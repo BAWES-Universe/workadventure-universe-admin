@@ -216,9 +216,23 @@ describe('editSavedKey', () => {
     expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-2', aiModel: 'gpt-4o-mini', roomId: null }, select: { id: true } });
     expect(db.bot.findMany.mock.invocationCallOrder[0]).toBeLessThan(db.bot.updateMany.mock.invocationCallOrder[0]);
     const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
-    expect(raw).toHaveBeenCalledTimes(1);
-    expect(raw.mock.calls[0][0].join('?')).toContain('"refused_bricks" - ?::text[]');
-    expect(raw.mock.calls[0].slice(1)).toEqual([['brick-a', 'brick-b'], ['brick-a', 'brick-b']]);
+    // Inside the transaction: this key's own row only (the one already locked), so two edits on two keys never wait on each other
+    expect(raw).toHaveBeenCalledTimes(2);
+    expect(raw.mock.calls[0][0].join('?')).toContain('"refused_bricks" - ?::text[] WHERE "provider_id" = ?');
+    expect(raw.mock.calls[0].slice(1)).toEqual([['brick-a', 'brick-b'], 'key-2', ['brick-a', 'brick-b']]);
+    // After it, outside it: the same Bricks' stale runs on any other key (a failed cleanup there never undoes the save)
+    expect(raw.mock.calls[1][0].join('?')).not.toContain('"provider_id" = ?');
+    expect(raw.mock.calls[1].slice(1)).toEqual([['brick-a', 'brick-b'], ['brick-a', 'brick-b']]);
+    expect(raw.mock.invocationCallOrder[0]).toBeLessThan(raw.mock.invocationCallOrder[1]);
+  });
+
+  it('a failed cleanup on the other keys never undoes the save', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue(openai);
+    db.bot.findMany.mockResolvedValue([{ id: 'brick-a' }]);
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
+    const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
+    raw.mockResolvedValueOnce(1).mockRejectedValueOnce(new Error('db down'));
+    expect(await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' })).toMatchObject({ ok: true, model: 'gpt-4.1' });
   });
 
   it('clears nothing when no Brick was on the old model', async () => {
