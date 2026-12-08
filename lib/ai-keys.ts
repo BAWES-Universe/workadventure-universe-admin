@@ -48,6 +48,10 @@ export interface AiKeySummary {
   status: 'working' | 'down';
   downSince: string | null;
   downReason: DownReason | null;
+  /** Replies in a row the provider turned down as a request it will not take; 3 or more is "Refusing requests" (the key is still Working). */
+  refusedReplies: number;
+  /** The owner's own Bricks running on this key, with the model each replies with: the ones a refusing key's buttons act on. */
+  bricks: { id: string; name: string; model: string | null }[];
   /** What its bots do while it is down. */
   ifDown: 'universe-ai' | 'stop';
   /** The reply limits of bots on this key (#666), the recommended value for any its owner never changed. */
@@ -80,7 +84,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
   const rows = await prisma.botsAiProvider.findMany({
     where: { ownerId },
     orderBy: { createdAt: 'asc' },
-    select: { providerId: true, name: true, model: true, endpoint: true, apiKeyLast4: true, settings: true, createdAt: true, downSince: true, downReason: true, ifDown: true, replyLimits: true },
+    select: { providerId: true, name: true, model: true, endpoint: true, apiKeyLast4: true, settings: true, createdAt: true, downSince: true, downReason: true, refusedReplies: true, ifDown: true, replyLimits: true },
   });
   if (rows.length === 0) return [];
   const usage = await prisma.botsAiUsage.groupBy({
@@ -92,7 +96,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
 
   // Where each key is lent, and which bots run on it there (a bot is on a key when its ref is the key's id)
   const ids = rows.map((row) => row.providerId);
-  const [lends, bots, perBot] = await Promise.all([
+  const [lends, bots, perBot, bricks] = await Promise.all([
     prisma.aiKeyLend.findMany({
       where: { providerId: { in: ids } },
       orderBy: { lentAt: 'asc' },
@@ -107,6 +111,12 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       by: ['providerId', 'botId'],
       where: { providerId: { in: ids }, error: false, timestamp: { gte: startOfMonth() } },
       _sum: { apiCalls: true },
+    }),
+    // The owner's Bricks have no room, so the lends above never list them
+    prisma.bot.findMany({
+      where: { ownerId, aiProviderRef: { in: ids }, deletedAt: null },
+      orderBy: { name: 'asc' },
+      select: { id: true, name: true, aiProviderRef: true, aiModel: true },
     }),
   ]);
   const repliesOf = new Map(perBot.map((entry) => [`${entry.providerId}:${entry.botId}`, Number(entry._sum.apiCalls ?? 0)]));
@@ -145,6 +155,8 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       status: row.downSince ? 'down' : 'working',
       downSince: row.downSince ? row.downSince.toISOString() : null,
       downReason: row.downSince ? asDownReason(row.downReason) : null,
+      refusedReplies: row.downSince ? 0 : row.refusedReplies,
+      bricks: bricks.filter((brick) => brick.aiProviderRef === row.providerId).map((brick) => ({ id: brick.id, name: brick.name, model: brick.aiModel ?? row.model })),
       ifDown: isIfDown(row.ifDown) ? row.ifDown : 'universe-ai',
       limits: readReplyLimits(row.replyLimits),
       createdAt: row.createdAt.toISOString(),

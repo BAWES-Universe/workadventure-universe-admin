@@ -50,11 +50,27 @@ export function judgeFailedReply(status: number | undefined, rejected = false): 
   return { counts: true };
 }
 
+/** Replies in a row the provider must turn down before the key says "Refusing requests" and its owner is told (once). */
+export const REFUSED_REPLIES_TO_SHOW = 3;
+
+/**
+ * Did the provider turn this one request down as something it will not take (a 400, a 422...)? That says nothing about the
+ * key, so it never counts toward Down (`judgeFailedReply`), but a run of them is what "the model refused" means. Left out: the
+ * statuses that already have a meaning of their own (401/403 rejected, 402 credit, 404 model gone, 408 and 429 busy) and 413,
+ * which is one conversation too long for the model, not a model that cannot run a Brick.
+ */
+export function isModelRefusal(status: number | undefined): boolean {
+  if (status === undefined || status < 400 || status >= 500) return false;
+  return ![401, 402, 403, 404, 408, 413, 429].includes(status);
+}
+
 /** The one line visitors see from a bot that is resting because its key is down and its owner chose Stop replying. */
 export const RESTING_LINE = 'I’m resting right now. Try me again later.';
 
 const KIND_NOTICE = 'ai-key-down';
 const noticePrefix = (providerId: string) => `down:${providerId}:`;
+const REFUSING_NOTICE = 'ai-key-refusing';
+const refusingPrefix = (providerId: string) => `refusing:${providerId}:`;
 
 export interface KeyRow {
   providerId: string;
@@ -117,9 +133,55 @@ export async function markDown(key: KeyRow, reason: DownReason, now = new Date()
   return true;
 }
 
-/** Dismisses the "is down" notice of a key that is being removed, so it doesn't point at a key that no longer exists. */
+/** Dismisses the "is down" and "refusing" notices of a key that is being removed, so they don't point at a key that no longer exists. */
 export async function clearDownNotice(ownerId: string, providerId: string): Promise<void> {
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
+  await clearNotices(ownerId, REFUSING_NOTICE, refusingPrefix(providerId));
+}
+
+/**
+ * Tells the owner once per run that the key's model refuses their Bricks' replies. Nothing moves: both ways out are buttons the
+ * owner presses (on the key's card, or in the chat the same words reach). Never throws: a notice that could not be written must
+ * not lose the report.
+ */
+async function tellOwnerRefusing(key: Pick<KeyRow, 'providerId' | 'ownerId' | 'settings' | 'model'>, count: number, botId?: string): Promise<void> {
+  if (!key.ownerId) return;
+  try {
+    const run = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { refusedSince: true } });
+    if (!run?.refusedSince) return;
+    const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
+    const label = info?.label ?? 'The provider';
+    const bot = botId ? await prisma.bot.findUnique({ where: { id: botId }, select: { aiModel: true } }) : null;
+    const model = bot?.aiModel ?? key.model ?? null;
+    await addNotice({
+      userId: key.ownerId,
+      kind: REFUSING_NOTICE,
+      dedupeKey: `${refusingPrefix(key.providerId)}${run.refusedSince.toISOString()}`,
+      title: `Your ${label} key's model refused ${count} replies`,
+      badge: 'Refusing',
+      body: `Your Brick tried to answer${model ? ` on ${model}` : ''} and ${label} turned each one down. Pick another model, or let this Brick use Universe AI. Nothing moves unless you press.`,
+      href: '/admin/you/ai-keys',
+    });
+  } catch (error) {
+    console.error('[AiKeys] Could not tell the key owner about refusals:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+/**
+ * One more reply the provider turned down as a request it will not take. The run starts at the first (its time is the notice's
+ * once-per-run key), and from the third the key shows "Refusing requests" and the owner is told. A key being revoked meanwhile
+ * leaves nothing to count.
+ */
+async function noteRefusal(key: KeyRow, botId?: string): Promise<void> {
+  const bumped = await prisma.botsAiProvider
+    .update({ where: { providerId: key.providerId }, data: { refusedReplies: { increment: 1 } }, select: { refusedReplies: true, refusedSince: true } })
+    .catch((error: unknown) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') return null;
+      throw error;
+    });
+  if (!bumped) return;
+  if (!bumped.refusedSince) await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, refusedSince: null }, data: { refusedSince: new Date() } });
+  if (bumped.refusedReplies === REFUSED_REPLIES_TO_SHOW) await tellOwnerRefusing(key, bumped.refusedReplies, botId);
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */
@@ -261,16 +323,32 @@ export async function recordReply(
   outcome: { ok: true } | { ok: false; rejected?: boolean; status?: number },
   botId?: string,
 ): Promise<void> {
-  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true } });
+  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true, refusedReplies: true } });
   if (!key) return;
   // Already Down: replies are not going through this key now, so a report says nothing new
   if (key.downSince) return;
   if (outcome.ok) {
     if (key.failedReplies > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0 } });
+    // One reply that works is the proof the model takes Bricks' requests: "Refusing requests" goes and the notice with it. A passing
+    // check does not do this (the tiny request it sends is the one that passed all along).
+    if (key.refusedReplies > 0) {
+      await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { refusedReplies: 0, refusedSince: null } });
+      if (key.ownerId) {
+        try {
+          await clearNotices(key.ownerId, REFUSING_NOTICE, refusingPrefix(providerId));
+        } catch (error) {
+          console.error('[AiKeys] Could not clear the refusing notice:', error instanceof Error ? error.message : 'unknown');
+        }
+      }
+    }
     return;
   }
   const verdict = judgeFailedReply(outcome.status, outcome.rejected === true);
-  if (!verdict.counts) return;
+  if (!verdict.counts) {
+    // Counted for nothing toward Down (the key is not the problem), but a run of them is what the owner is told about
+    if (!outcome.rejected && isModelRefusal(outcome.status)) await noteRefusal(key, botId);
+    return;
+  }
   if (verdict.down) {
     const decided = verdict.down === 'model' && botId ? await moveBotOffGoneModel(key, botId) : false;
     if (decided === true) return;

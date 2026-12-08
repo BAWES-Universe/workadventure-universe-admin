@@ -2117,6 +2117,11 @@ model BotsAiProvider {
   downReason        String?  @map("down_reason") @db.VarChar(20)
   failedReplies     Int      @default(0) @map("failed_replies")
   healthCheckedAt   DateTime? @map("health_checked_at")
+  // Replies in a row the provider turned down as a request it will not take (a 400, say): the key is not Down for it and
+  // nothing moves, but the key shows "Refusing requests" from the third and the owner is told once. One reply that works
+  // clears both. refusedSince is when the run began (the notice's once-per-run key).
+  refusedReplies    Int      @default(0) @map("refused_replies")
+  refusedSince      DateTime? @map("refused_since")
   ifDown            String   @default("universe-ai") @map("if_down") @db.VarChar(20)
   // A personal key's reply limits (#666), set by its owner: only the ones they changed (lib/bot-limits.ts fills in the
   // rest with the recommended values). A server provider has none: Universe AI's are saved in app_settings.
