@@ -182,7 +182,7 @@ function shownTo(artifact: ArtifactRow, asker: Asker, requested?: number | null)
 async function findShown(artifact: ArtifactRow, shown: Shown) {
   try {
     const row = await findVersion(artifact, shown.number);
-    await stillShown(artifact.id, shown);
+    await stillShown(artifact, shown);
     return row;
   } catch (error) {
     if (shown.pinned && error instanceof ArtifactError && error.code === 'version_not_found') throw new ArtifactError('not_found', 404, 'No such artifact.');
@@ -191,14 +191,17 @@ async function findShown(artifact: ArtifactRow, shown: Shown) {
 }
 
 /**
- * A visitor's read of the page and of its version are two queries. Unpublishing (or publishing over an older link) moves the files and
- * clears what was published in one step, so a read that landed between the two could hold the address of the new copy of a page that is no
- * longer published. Asked again after the version was read: if what the visitor was shown is no longer what is published, it is not there.
+ * A read of the page and the read of its version are two queries. Unpublishing, publishing over an older link and becoming "Just you" move
+ * the files in one step with the change itself, so a read that landed between the two could hold the address of the new copy of a page that
+ * is no longer there for this person. Asked again after the version was read: if who can open it changed, or what a visitor was shown is no
+ * longer what is published, it is not there. A "Just you" page needs no check: no address of it was ever handed out.
  */
-async function stillShown(artifactId: string, shown: Shown): Promise<void> {
-  if (!shown.pinned && !shown.visitor) return;
-  const fresh = await prisma.artifact.findUnique({ where: { id: artifactId }, select: { openScope: true, publishedVersion: true, followsLatest: true } });
-  const same = fresh && (shown.pinned ? fresh.publishedVersion === shown.number : fresh.publishedVersion === null && linkFollowsLatest(fresh));
+async function stillShown(artifact: Pick<ArtifactRow, 'id' | 'openScope'>, shown: Shown): Promise<void> {
+  if (isJustYou(artifact)) return;
+  const fresh = await prisma.artifact.findUnique({ where: { id: artifact.id }, select: { openScope: true, publishedVersion: true, followsLatest: true } });
+  let same = !!fresh && fresh.openScope === artifact.openScope;
+  if (fresh && same && shown.pinned) same = fresh.publishedVersion === shown.number;
+  if (fresh && same && shown.visitor) same = fresh.publishedVersion === null && linkFollowsLatest(fresh);
   if (!same) throw new ArtifactError('not_found', 404, 'No such artifact.');
 }
 
@@ -835,7 +838,7 @@ export async function listVersions(id: string, viewer: Viewer, ctx: Context = de
   const shown = shownTo(artifact, who);
   const rows = await prisma.artifactVersion.findMany({ where: { artifactId: artifact.id, ...(shown.pinned ? { number: shown.number } : {}) }, orderBy: { number: 'desc' } });
   if (shown.pinned && rows.length === 0) throw new ArtifactError('not_found', 404, 'No such artifact.');
-  await stillShown(artifact.id, shown);
+  await stillShown(artifact, shown);
   return { versions: rows.map((row) => versionView(row, addressOf(artifact, row, files), undefined, shown)) };
 }
 

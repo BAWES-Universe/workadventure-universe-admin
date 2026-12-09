@@ -647,6 +647,23 @@ describe('artifact Publish', () => {
       expect(res.status).toBe(404);
     });
 
+    it('tells a visitor, and a person in the chat, it is not there when "Just you" lands between reading the page and reading its version', async () => {
+      const id = await published();
+      for (const [who, inChat] of [[person('stranger'), false], [person('friend'), true]] as const) {
+        db.artifacts[0].openScope = 'link';
+        const real = fakePrisma.artifactVersion.findUnique;
+        const spy = jest.spyOn(fakePrisma.artifactVersion, 'findUnique').mockImplementation(async (args: unknown) => {
+          const row = await real(args);
+          // The page becomes private right after this read of the version
+          db.artifacts[0].openScope = 'me';
+          return row;
+        });
+        const res = await openAs(who, id, inChat);
+        spy.mockRestore();
+        expect(res.status).toBe(404);
+      }
+    });
+
     it('ends "Every change goes live" for an older page', async () => {
       const id = await makePage();
       await shareAs(id, 'link');
