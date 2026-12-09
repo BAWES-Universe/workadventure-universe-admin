@@ -36,6 +36,7 @@ import { POST as link } from '@/app/api/ready-made/link/route';
 import { grantToBrick, readConnection } from '@/lib/app-connections';
 import { GET as gitGet } from '@/app/api/git/[...path]/route';
 import { checkGitKey } from '@/lib/github/git-relay';
+import { MAX_REPO_KEYS, saveRepoKey as saveOneRepoKey } from '@/lib/github/access';
 import { createBrick } from '@/lib/brick-create';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -454,6 +455,7 @@ run('Connect GitHub for Bricks, in a real database', () => {
       'GET https://api.github.com/repos/acme/tools/installation': { status: 404, body: { message: 'Not Found' } },
       'GET https://api.github.com/orgs/acme/installation': { status: 404, body: { message: 'Not Found' } },
       'GET https://api.github.com/app/installation-requests': { body: [] },
+      'GET https://api.github.com/user/installations': { body: { installations: [] } },
       'GET https://api.github.com/user': (init: RequestInit) =>
         (init.headers as Record<string, string>).Authorization === 'Bearer github_pat_tools' ? { body: { login: 'sara-gh' } } : { body: { login: 'sara-gh', id: 501 } },
       'GET https://api.github.com/repos/acme/tools': (init: RequestInit) =>
@@ -497,6 +499,25 @@ run('Connect GitHub for Bricks, in a real database', () => {
     pretendGitHub({ 'DELETE https://api.github.com/applications/Iv1.client/grant': { status: 204 } });
     expect((await disconnectApp(request(`/api/me/apps/${id}`, { method: 'DELETE' }), params({ connectionId: id }))).status).toBe(204);
     expect(await prisma.gitHubRepoKey.count({ where: { connectionId: id } })).toBe(0);
+  });
+
+  it('keeps at most the cap of keys for one repository each, also when two are saved at the same moment', async () => {
+    await makeApp();
+    const id = await signedIn();
+    await prisma.gitHubRepoKey.createMany({
+      data: Array.from({ length: MAX_REPO_KEYS - 1 }, (_, i) => ({ connectionId: id, repo: `acme/r${i}`, keyCipher: encryptApiKey('github_pat_x'), login: 'sara-gh' })),
+    });
+    const github = (async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === '/user') return new Response(JSON.stringify({ login: 'sara-gh' }), { status: 200 });
+      const name = path.split('/').pop();
+      return new Response(JSON.stringify({ full_name: `acme/${name}`, permissions: { push: true } }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const both = await Promise.all([saveOneRepoKey(id, 'acme/new-a', 'github_pat_a', github), saveOneRepoKey(id, 'acme/new-b', 'github_pat_b', github)]);
+    expect(both.map((one) => one.status).sort()).toEqual(['saved', 'too_many']);
+    expect(await prisma.gitHubRepoKey.count({ where: { connectionId: id } })).toBe(MAX_REPO_KEYS);
+    // Replacing a key already kept still works at the cap
+    expect((await saveOneRepoKey(id, 'acme/r0', 'github_pat_new', github)).status).toBe('saved');
   });
 
   it('takes a key of the person’s own after GitHub accepts it, uses it as it is, and switches back', async () => {

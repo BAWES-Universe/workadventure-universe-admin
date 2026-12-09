@@ -140,6 +140,48 @@ async function seenBy(token: string | null, repo: string, fetchImpl: FetchLike):
   return answer.status === 404 ? 'hidden' : null;
 }
 
+/**
+ * Whether Universe's App is let into the repository, as the person's own installations show it (read with their own token, never as the
+ * App): in (the App is on the account with every repository, or this one ticked among those the person can see), partly (on the account,
+ * this one not among them), none (not on the account for them), or null when GitHub cannot be asked now. A public repository the sign-in
+ * can read is not "in" just because it reads: the App must be let in there to change it. A repository the person can't see answers the
+ * same as one that is not there.
+ */
+type Place = 'in' | 'partly' | 'none';
+
+const MAX_LISTED_PAGES = 10;
+
+interface InstallationRow {
+  id?: number;
+  account?: { login?: string } | null;
+  repository_selection?: 'all' | 'selected';
+}
+
+async function placeFor(token: string | null, repo: string, fetchImpl: FetchLike): Promise<Place | null> {
+  if (!token) return null;
+  const [owner] = repo.split('/');
+  const listed = await gitHubRequest<{ installations?: InstallationRow[] }>(token, '/user/installations?per_page=100', {}, fetchImpl).catch(() => null);
+  if (!listed?.ok) return null;
+  const row = (listed.data.installations ?? []).find((one) => typeof one.id === 'number' && one.account?.login?.toLowerCase() === owner.toLowerCase());
+  if (!row) return 'none';
+  if (row.repository_selection === 'all') return 'in';
+  const wanted = repo.toLowerCase();
+  for (let page = 1; page <= MAX_LISTED_PAGES; page += 1) {
+    const repos = await gitHubRequest<{ total_count?: number; repositories?: { full_name?: string }[] }>(
+      token,
+      `/user/installations/${row.id}/repositories?per_page=100&page=${page}`,
+      {},
+      fetchImpl,
+    ).catch(() => null);
+    if (!repos?.ok) return null;
+    const rows = repos.data.repositories ?? [];
+    if (rows.some((one) => one.full_name?.toLowerCase() === wanted)) return 'in';
+    if (rows.length < 100 || page * 100 >= (repos.data.total_count ?? 0)) return 'partly';
+  }
+  // More than a thousand picked repositories: it cannot be told from here
+  return null;
+}
+
 /** Whether the person may change the repository on GitHub (push), as their own token sees it; null when it cannot be read. */
 async function canChange(token: string | null, repo: string, fetchImpl: FetchLike): Promise<boolean | null> {
   const sight = await seenBy(token, repo, fetchImpl);
@@ -179,8 +221,11 @@ export async function accessCase(
   }
   // A key of the person's own works wherever they may work: the App's place does not matter, only what they may do there
   if (input.ownKey) return may();
-  // The sign-in through Universe's App reaches only repositories the App is let into: what it sees says it all, and nothing is asked
-  // as the App, so no one learns of a repository their own sign-in can't see
+  // Whether Universe is let in there, from the person's own installations (read with their token; nothing is asked as the App, so no
+  // one learns of a repository their own sign-in can't see), then what their sign-in may do there
+  const place = await placeFor(input.token, repo, fetchImpl);
+  if (place === null) return unknown;
+  if (place !== 'in') return card('not_let_in', place === 'partly');
   const sight = await seenBy(input.token, repo, fetchImpl);
   if (sight === null) return unknown;
   if (sight === 'hidden') return card('not_let_in');
@@ -229,17 +274,19 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
     const may = await canChange(signIn, repo, fetchImpl);
     return { ...base, partly: false, state: may === null ? 'unknown' : may ? 'in' : 'read_only' };
   }
-  // Only the person's own sign-in is asked about the repository (it reaches only what Universe's App is let into and they may see):
-  // the App is never asked, so this tells no one about a repository they can't see
-  const sight = await seenBy(signIn, repo, fetchImpl);
+  // Only the person's own sign-in is asked (their installations, then the repository): the App is never asked about a repository or
+  // an account, so this tells no one about a repository they can't see
+  const place = await placeFor(signIn, repo, fetchImpl);
+  const sight = place === 'in' ? await seenBy(signIn, repo, fetchImpl) : null;
   if (sight === 'push') return { ...base, partly: false, state: 'in' };
   if (hasKey) return { ...base, partly: false, state: 'key' };
   if (sight === 'read') return { ...base, partly: false, state: 'read_only' };
-  if (sight === null) return { ...base, partly: false, state: 'unknown' };
+  if (place === null || (place === 'in' && sight === null)) return { ...base, partly: false, state: 'unknown' };
+  const partly = place === 'partly';
   // Their own requests to owners, read as the App: only requests this person made
   const waiting = await waitingRequests(app, auth?.githubId, [], fetchImpl);
   const asked = waiting.some((one) => one.account.toLowerCase() === seen.account.toLowerCase());
-  return { ...base, partly: false, state: asked ? 'waiting' : 'not_let_in' };
+  return { ...base, partly, state: asked ? 'waiting' : 'not_let_in' };
 }
 
 /* ------------------------------------------------------------------ keys for one repository */
@@ -276,7 +323,16 @@ const attempts = new Map<string, number[]>();
  * A person may do this `limit` times a minute (per kind): these routes ask GitHub on their behalf. Kept in this server's memory, like
  * the key checks of Apps (lib/ai-key-models.ts): enough to stop a loop or a probe, not a quota.
  */
+/** Past this many people counted, those with nothing in the last minute are swept out, so the count never grows without end. */
+const SWEEP_PAST = 1000;
+
+/** How many counts are kept now (for tests of the sweep). */
+export const countedAttempts = (): number => attempts.size;
+
 export function allowAttempt(kind: 'access' | 'repo_key', userId: string, limit: number, now = Date.now()): boolean {
+  if (attempts.size > SWEEP_PAST) {
+    for (const [id, times] of attempts) if (times.every((at) => now - at >= 60_000)) attempts.delete(id);
+  }
   const id = `${kind}:${userId}`;
   const recent = (attempts.get(id) ?? []).filter((at) => now - at < 60_000);
   const allowed = recent.length < limit;
@@ -306,13 +362,20 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
   if (there.data.permissions?.push !== true) return { status: 'read_only' };
   const kept = typeof there.data.full_name === 'string' && cleanRepo(there.data.full_name) ? there.data.full_name : repo;
   const keyCipher = encryptApiKey(key);
-  const already = await prisma.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } }, select: { id: true } });
-  if (!already && (await prisma.gitHubRepoKey.count({ where: { connectionId } })) >= MAX_REPO_KEYS) return { status: 'too_many' };
-  await prisma.gitHubRepoKey.upsert({
-    where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } },
-    create: { connectionId, repo: repoKeyOf(kept), keyCipher, login: me.data.login.slice(0, 100) },
-    update: { keyCipher, login: me.data.login.slice(0, 100) },
+  const login = me.data.login.slice(0, 100);
+  // The count and the save are one step under the connection's lock: saves at the same moment cannot pass the cap together
+  const outcome = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT 1 FROM "app_connections" WHERE "id" = ${connectionId} FOR UPDATE`;
+    const already = await tx.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } }, select: { id: true } });
+    if (!already && (await tx.gitHubRepoKey.count({ where: { connectionId } })) >= MAX_REPO_KEYS) return 'too_many' as const;
+    await tx.gitHubRepoKey.upsert({
+      where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } },
+      create: { connectionId, repo: repoKeyOf(kept), keyCipher, login },
+      update: { keyCipher, login },
+    });
+    return 'saved' as const;
   });
+  if (outcome === 'too_many') return { status: 'too_many' };
   return { status: 'saved', repo: kept, login: me.data.login };
 }
 
