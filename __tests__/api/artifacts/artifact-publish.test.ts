@@ -653,6 +653,27 @@ describe('artifact Publish', () => {
         expect(copiesOf(id)).toHaveLength(1);
       });
 
+      // The owner takes the page back, or publishes another version of it, in the very moment the copy is made
+      it.each([
+        ['takes it back', (id: string) => call(unpublish, { viewer: viewer(person('owner'), true) }, { id })],
+        ['publishes an earlier version', (id: string) => publishAs(person('owner'), id, true, 1)],
+      ])('makes no copy when the owner %s at the same moment', async (_name, owner) => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        await ask(id, PAGE_2);
+        await publishAs(person('owner'), id, true);
+        const step = fakePrisma.$transaction;
+        jest.spyOn(fakePrisma, '$transaction').mockImplementationOnce(async (fn: unknown, options: unknown) => {
+          expect((await owner(id)).status).toBe(200);
+          return step(fn as never, options as never);
+        });
+        const res = await call(change, everyone(id), { id, token: BOT_TOKEN });
+        expect(res).toMatchObject({ status: 409, body: { error: 'stale_version' } });
+        expect(copiesOf(id)).toHaveLength(0);
+        // Asking again once it is settled is judged afresh, as before
+        expect((await call(change, everyone(id), { id, token: BOT_TOKEN })).status).toBe(404);
+      });
+
       it('changes it in its own chat as before, whatever is published', async () => {
         const id = await makePage();
         await shareAs(id, 'link');
