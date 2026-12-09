@@ -49,12 +49,16 @@ export async function POST(request: NextRequest) {
     const verdict = await checkAppUse(botId, serverId, { requesterKey, forOwner });
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
     if (!verdict.allowed) return json(request, { allowed: false, reason: verdict.reason }, 403);
+    // A check is only for Universe's own GitHub: any other server (a person's own server that happens to name a tool like one of GitHub's,
+    // another ready-made App, adapter on or off) is told plainly that Orbit takes no check there, so the bot server judges it as before
+    const refusedCheck = () => json(request, { error: 'That message is not one an app link takes here', code: 'refused' }, 400);
+    if (check && !verdict.readyMade) return refusedCheck();
     if (!verdict.readyMade) return json(request, { error: 'Not found' }, 404);
     const row = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { connectionId: true, connection: { select: { ownerId: true, source: true } } } });
     if (!row?.connectionId || !row.connection?.ownerId) return json(request, { allowed: false, reason: 'gone' }, 404);
     const github = row.connection.source === 'github';
+    if (check && (!github || message.method !== 'tools/call')) return refusedCheck();
     if (!github && !adapterIsOn()) return json(request, { error: 'Not found' }, 404);
-    if (check && (!github || message.method !== 'tools/call')) return json(request, { error: 'That message is not one an app link takes here', code: 'refused' }, 400);
     const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null };
     const outcome = github ? await linkGitHub({ ...linkInput, ...(check ? { check: true } : {}) }) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {

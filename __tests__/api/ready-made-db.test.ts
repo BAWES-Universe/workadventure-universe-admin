@@ -560,6 +560,26 @@ run('ready-made apps through the adapter, in a real database', () => {
       expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(0);
     });
 
+    it('takes a workflow check only for Universe’s own GitHub: any other server is told plainly, adapter on or off, and nothing is sent or counted', async () => {
+      const { adapter, serverId } = await connectedAndGranted();
+      const message = { jsonrpc: '2.0', id: 'workflow-check', method: 'tools/call', params: { name: 'github_write_files', arguments: { repo: 'acme/tools' } } };
+      const refused = async (id: string) => {
+        const response = await link(id, { message, check: true });
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ code: 'refused' });
+      };
+      await refused(serverId);
+      setAdapterForTests(null);
+      await refused(serverId);
+      // A person's own server that names a tool like one of GitHub's
+      setAdapterForTests(fake());
+      const own = await createConnection(sara, { name: 'Own', serverUrl: 'https://own.example.com/mcp', authType: 'none', source: 'link' });
+      const grant = await grantToBrick(sara, own.id, saraBrick);
+      await refused((grant as { id: string }).id);
+      expect(adapter.callLink).not.toHaveBeenCalled();
+      expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(0);
+    });
+
     it('counts a tool run through the link like a use, once for each call id, and needs a call id', async () => {
       const { adapter, serverId } = await connectedAndGranted();
       const message = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: { query: 'secret code' } } };
