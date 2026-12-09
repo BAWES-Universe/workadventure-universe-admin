@@ -221,8 +221,9 @@ describe('editSavedKey', () => {
     expect(raw.mock.calls[0][0].join('?')).toContain('"refused_bricks" - ?::text[] WHERE "provider_id" = ?');
     expect(raw.mock.calls[0].slice(1)).toEqual([['brick-a', 'brick-b'], 'key-2', ['brick-a', 'brick-b']]);
     // After it, outside it: the same Bricks' stale runs on any other key (a failed cleanup there never undoes the save)
-    expect(raw.mock.calls[1][0].join('?')).not.toContain('"provider_id" = ?');
-    expect(raw.mock.calls[1].slice(1)).toEqual([['brick-a', 'brick-b'], ['brick-a', 'brick-b']]);
+    // ...and never the edited key again: the transaction already cleared its row
+    expect(raw.mock.calls[1][0].join('?')).toContain('WHERE "provider_id" <> ?');
+    expect(raw.mock.calls[1].slice(1)).toEqual([['brick-a', 'brick-b'], 'key-2', ['brick-a', 'brick-b']]);
     expect(raw.mock.invocationCallOrder[0]).toBeLessThan(raw.mock.invocationCallOrder[1]);
   });
 

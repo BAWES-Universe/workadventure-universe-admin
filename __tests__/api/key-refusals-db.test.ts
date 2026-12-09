@@ -114,10 +114,21 @@ run('a key\'s refused replies, in a real database', () => {
     const two = await keyOf(sara.id);
     const brick = await createBrick({ ownerId: sara.id, name: 'Switched' });
     for (const providerId of [one, two]) await recordReply(providerId, { ok: false, status: 400 }, brick.id);
-    await clearBricksRefusals([brick.id], prisma, one);
+    await clearBricksRefusals([brick.id], prisma, { onlyKey: one });
     expect(await runOf(one)).toEqual({});
     expect(await runOf(two)).toEqual({ [brick.id]: 1 });
     await clearBricksRefusals([brick.id]);
+    expect(await runOf(two)).toEqual({});
+  });
+
+  it('with one key excepted it clears every other key and leaves that key\'s row untouched (the key the move already cleared)', async () => {
+    const sara = await person('sara');
+    const one = await keyOf(sara.id);
+    const two = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Excepted' });
+    for (const providerId of [one, two]) await recordReply(providerId, { ok: false, status: 400 }, brick.id);
+    await clearBricksRefusals([brick.id], prisma, { exceptKey: one });
+    expect(await runOf(one)).toEqual({ [brick.id]: 1 });
     expect(await runOf(two)).toEqual({});
   });
 

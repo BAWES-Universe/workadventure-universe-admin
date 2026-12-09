@@ -104,8 +104,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     // a save here never replaces what Apps or another save put there a moment ago, and a Brick deleted (or handed on) a moment ago
     // is left exactly as it is until Undo
     const saved = await prisma.$transaction(async (tx) => {
-      const held = await tx.$queryRaw<{ behavior_config: unknown }[]>(Prisma.sql`SELECT "behavior_config" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
-      if (held.length === 0) return false;
+      const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
+      if (held.length === 0) return null;
       // Only the keys sent change; the rest of what is saved there stays
       const current = held[0].behavior_config;
       const storedConfig = current && typeof current === 'object' && !Array.isArray(current) ? (current as Record<string, unknown>) : {};
@@ -132,15 +132,18 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           updatedById: owner.userId,
         },
       });
-      return true;
+      // What it runs on, as held now (the Brick's row is held, so no other save changes it meanwhile): this is what the save is compared with, not what was read before
+      // the hold. A save that moves it, or sends a model, starts its run of refused replies clean IN this save: one that cannot be cleared is not saved at all, so a
+      // retry still sees the old choice and clears it again, and the new choice is never shown with the old one's run
+      const heldRef = held[0].ai_provider_ref;
+      const newRef = change.aiProviderRef !== undefined ? change.aiProviderRef : heldRef;
+      const assignmentChanged = newRef !== heldRef || (change.aiModel !== undefined && change.aiModel !== held[0].ai_model);
+      if (assignmentChanged) await clearBrickRefusals(id, tx);
+      return { assignmentChanged };
     });
     if (!saved) return brickJson(request, { error: 'Brick not found' }, 404);
     // What it runs on changed: the notices that said where it was are out of date
-    if (nextRef !== brick.aiProviderRef || (change.aiModel !== undefined && change.aiModel !== brick.aiModel)) {
-      await clearBotRunsOnNotices(id);
-      // A run of refusals belongs to the model and key it was on: the new choice starts clean (a failed cleanup never undoes the save)
-      await clearBrickRefusals(id).catch((error: unknown) => console.error('Could not clear the Brick\'s refusals:', error instanceof Error ? error.message : 'unknown'));
-    }
+    if (saved.assignmentChanged) await clearBotRunsOnNotices(id);
     const card = (await listBricks(owner.userId)).find((one) => one.id === id);
     return card ? brickJson(request, { brick: card }) : brickJson(request, { error: 'Brick not found' }, 404);
   } catch (error) {

@@ -128,7 +128,7 @@ beforeEach(() => {
   db.bot.findUnique.mockResolvedValue(brick);
   db.bot.update.mockResolvedValue(brick);
   // The Brick's row held for the write: what the config holds there is read again under the hold
-  db.$queryRaw.mockImplementation(async () => [{ behavior_config: brick.behaviorConfig }]);
+  db.$queryRaw.mockImplementation(async () => [{ behavior_config: brick.behaviorConfig, ai_provider_ref: brick.aiProviderRef, ai_model: brick.aiModel }]);
   db.$transaction.mockImplementation(async (work: (tx: unknown) => unknown) => work({ $queryRaw: db.$queryRaw, bot: { update: db.bot.update } }));
   ensure.mockResolvedValue({ brick: card, made: true, deleted: false });
   list.mockResolvedValue([card]);
@@ -313,8 +313,8 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       // Inside the transaction, so on the transaction's own connection (never a second one while that is held)
       expect(dropOthersVisionKey).toHaveBeenCalledWith(brick.behaviorConfig, SARA.id, expect.objectContaining({ $queryRaw: db.$queryRaw }));
       expect(clearBotRunsOnNotices).toHaveBeenCalledWith(BRICK_ID);
-      // Its old run of refused replies belonged to the old choice
-      expect(clearBrickRefusals).toHaveBeenCalledWith(BRICK_ID);
+      // Its old run of refused replies belonged to the old choice: cleared inside the save, on the transaction's own connection
+      expect(clearBrickRefusals).toHaveBeenCalledWith(BRICK_ID, expect.objectContaining({ $queryRaw: db.$queryRaw }));
     });
 
     it('saves a model picked on the key, and writes nothing when the key is not its owner’s', async () => {
@@ -330,11 +330,29 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       expect(db.bot.update).not.toHaveBeenCalled();
     });
 
-    it('a new model alone also starts its refusals clean, and a failed cleanup never undoes the save', async () => {
-      (clearBrickRefusals as jest.Mock).mockRejectedValueOnce(new Error('db down'));
+    it('a new model alone also starts its refusals clean, inside the save', async () => {
       const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
       expect(response.status).toBe(200);
-      expect(clearBrickRefusals).toHaveBeenCalledWith(BRICK_ID);
+      expect(clearBrickRefusals).toHaveBeenCalledWith(BRICK_ID, expect.anything());
+    });
+
+    it('a cleanup that fails rolls the whole save back, so a retry still sees the old choice and clears it again', async () => {
+      // The transaction mock lets the error out as the real one does (it rolls back and rethrows)
+      (clearBrickRefusals as jest.Mock).mockRejectedValueOnce(new Error('db down'));
+      const failed = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(failed.status).toBe(500);
+      expect(clearBotRunsOnNotices).not.toHaveBeenCalled();
+      const retry = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(retry.status).toBe(200);
+      expect(clearBrickRefusals).toHaveBeenCalledTimes(2);
+    });
+
+    it('compares with the model and key held under the lock, not the copy read before it', async () => {
+      // Another save already put this model on it a moment ago: nothing moved now, so nothing is cleared
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: brick.aiProviderRef, ai_model: 'm-3' }]);
+      await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(clearBrickRefusals).not.toHaveBeenCalled();
+      expect(clearBotRunsOnNotices).not.toHaveBeenCalled();
     });
 
     it('does not touch what it runs on, or its notices, when a save says nothing about it', async () => {

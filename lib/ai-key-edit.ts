@@ -205,13 +205,13 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
       moved = moving.map((brick) => brick.id);
       // This key's own row only, which this transaction already holds: a stale run another key holds for one of them is cleared after, outside it,
       // so two edits on two of one owner's keys never wait on each other's rows
-      await clearBricksRefusals(moved, tx, id);
+      await clearBricksRefusals(moved, tx, { onlyKey: id });
     }
     return saved.count;
   });
   if (count === 0) return { ok: false, status: 409, message: 'This key changed while it was checked. Open Edit again.' };
   // A refusal report that landed after a Brick switched keys can leave its run on another key: gone too (a failed cleanup never undoes the save)
-  if (moved.length > 0) await clearBricksRefusals(moved).catch((error: unknown) => console.error('[AiKeys] Could not clear the moved Bricks\' refusals on other keys:', error instanceof Error ? error.message : 'unknown'));
+  if (moved.length > 0) await clearBricksRefusals(moved, prisma, { exceptKey: id }).catch((error: unknown) => console.error('[AiKeys] Could not clear the moved Bricks\' refusals on other keys:', error instanceof Error ? error.message : 'unknown'));
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
   // It just answered a real chat call, so a key that was Down is Working again
