@@ -307,7 +307,7 @@ describe('recordReply', () => {
 
     it.each([400, 422, 409])('a %s never counts toward Down: failed_replies and downSince stay as they are', async (status) => {
       db.findFirst.mockResolvedValue(row({ failedReplies: 1 }));
-      await recordReply('key-1', { ok: false, status }, 'bot-1');
+      await recordReply('key-1', { ok: false, status }, 'bot-1', 'm-key');
       expect(raw).toHaveBeenCalledTimes(1);
       expect(db.update).not.toHaveBeenCalled();
       expect(db.updateMany).not.toHaveBeenCalled();
@@ -316,7 +316,7 @@ describe('recordReply', () => {
 
     it('counts the refusal for that Brick alone, in ONE statement, and writes no notice (the owner is told in the chat, by the bot server)', async () => {
       db.findFirst.mockResolvedValue(row());
-      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-key');
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).toContain('jsonb_set("refused_bricks"');
       expect(sqlOf()).toContain("COALESCE((\"refused_bricks\" ->> ?)::int, 0) + 1");
@@ -326,7 +326,7 @@ describe('recordReply', () => {
 
     it('has no limit on how many Bricks it counts: the statement holds no entry cap, so the 21st Brick\'s third refusal counts like the first Brick\'s', async () => {
       db.findFirst.mockResolvedValue(row());
-      await recordReply('key-1', { ok: false, status: 400 }, 'brick-21');
+      await recordReply('key-1', { ok: false, status: 400 }, 'brick-21', 'm-key');
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).not.toContain('jsonb_object_keys');
       expect(sqlOf()).not.toContain('CASE');
@@ -336,7 +336,7 @@ describe('recordReply', () => {
     it('only the key owner\'s own Bricks count: a room bot or a bot of someone else leaves the run alone', async () => {
       db.findFirst.mockResolvedValue(row());
       brickRows = [];
-      await recordReply('key-1', { ok: false, status: 400 }, 'room-bot');
+      await recordReply('key-1', { ok: false, status: 400 }, 'room-bot', 'm-key');
       // The Brick is read as the key owner's own, live, with no room, held FOR SHARE
       const brickQuery = query.mock.calls.map((call) => (call[0] as string[]).join('?')).find((text) => text.includes('FROM "bots"')) as string;
       expect(brickQuery).toContain('"owner_id" = ? AND "room_id" IS NULL AND "deleted_at" IS NULL FOR SHARE');
@@ -346,7 +346,7 @@ describe('recordReply', () => {
 
     it('takes the key\'s row first and reads the Brick after it, so a move saving at the same moment is seen (and its clear is not undone)', async () => {
       db.findFirst.mockResolvedValue(row());
-      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-key');
       expect(query.mock.calls[0][0].join('?')).toContain('"provider_id" = ? AND "owner_id" IS NOT NULL FOR UPDATE');
       expect(query.mock.calls[1][0].join('?')).toContain('FROM "bots"');
       expect(query.mock.invocationCallOrder[1]).toBeLessThan(raw.mock.invocationCallOrder[0]);
@@ -381,9 +381,17 @@ describe('recordReply', () => {
     it('a key revoked while the report is counted leaves nothing to count', async () => {
       db.findFirst.mockResolvedValue(row());
       keyRows = [];
-      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-key');
       expect(query).toHaveBeenCalledTimes(1);
       expect(raw).not.toHaveBeenCalled();
+    });
+
+    it('a report with no model never changes a run: it counts for the key\'s health only (a reply served to someone else on a lend-narrowed model, or an older bot server)', async () => {
+      db.findFirst.mockResolvedValue(row({ refusedBricks: { 'bot-1': 2 } }));
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      await recordReply('key-1', { ok: true }, 'bot-1');
+      expect(raw).not.toHaveBeenCalled();
+      expect(query).not.toHaveBeenCalled();
     });
 
     it('a report with no bot id counts nothing', async () => {
@@ -394,7 +402,7 @@ describe('recordReply', () => {
 
     it('later refusals write no notice and move nothing', async () => {
       db.findFirst.mockResolvedValue(row({ refusedBricks: { 'bot-1': 2 } }));
-      for (let i = 0; i < 3; i++) await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      for (let i = 0; i < 3; i++) await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-key');
       expect(notice).not.toHaveBeenCalled();
       expect(db.updateMany).not.toHaveBeenCalled();
       expect(db.update).not.toHaveBeenCalled();
@@ -402,7 +410,7 @@ describe('recordReply', () => {
 
     it('a reply that works for a refused Brick takes only that Brick out of this key\'s row, once it is seen to be on this key (the same checks as a refusal)', async () => {
       db.findFirst.mockResolvedValue(row({ refusedBricks: { 'bot-1': 3, 'bot-2': 1 } }));
-      await recordReply('key-1', { ok: true }, 'bot-1');
+      await recordReply('key-1', { ok: true }, 'bot-1', 'm-key');
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).toContain('"refused_bricks" - ?::text[] WHERE "provider_id" = ?');
       expect(raw.mock.calls[0].slice(1)).toEqual([['bot-1'], 'key-1', ['bot-1']]);
@@ -425,13 +433,13 @@ describe('recordReply', () => {
 
     it('a reply that works for a Brick that was never refused changes nothing', async () => {
       db.findFirst.mockResolvedValue(row({ refusedBricks: { 'bot-1': 3 } }));
-      await recordReply('key-1', { ok: true }, 'bot-9');
+      await recordReply('key-1', { ok: true }, 'bot-9', 'm-key');
       expect(raw).not.toHaveBeenCalled();
     });
 
     it('a working reply with no run changes nothing', async () => {
       db.findFirst.mockResolvedValue(row());
-      await recordReply('key-1', { ok: true }, 'bot-1');
+      await recordReply('key-1', { ok: true }, 'bot-1', 'm-key');
       expect(raw).not.toHaveBeenCalled();
       expect(db.updateMany).not.toHaveBeenCalled();
     });

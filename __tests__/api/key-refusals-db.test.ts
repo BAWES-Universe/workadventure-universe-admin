@@ -83,7 +83,7 @@ run('a key\'s refused replies, in a real database', () => {
     const bricks = [];
     for (let i = 0; i < 25; i++) bricks.push(await createBrick({ ownerId: sara.id, name: `Brick ${i}` }));
     await putOn(providerId, ...bricks.map((brick) => brick.id));
-    for (let round = 0; round < 3; round++) for (const brick of bricks) await recordReply(providerId, { ok: false, status: 400 }, brick.id);
+    for (let round = 0; round < 3; round++) for (const brick of bricks) await recordReply(providerId, { ok: false, status: 400 }, brick.id, 'gpt-x');
     const counts = await runOf(providerId);
     expect(Object.keys(counts)).toHaveLength(25);
     for (const brick of bricks) expect(counts[brick.id]).toBe(3);
@@ -99,9 +99,9 @@ run('a key\'s refused replies, in a real database', () => {
     const other = await createBrick({ ownerId: sara.id, name: 'Other' });
     const his = await createBrick({ ownerId: omar.id, name: 'His' });
     await putOn(providerId, mine.id, other.id, his.id);
-    for (const id of [mine.id, other.id, his.id, mine.id]) await recordReply(providerId, { ok: false, status: 400 }, id);
+    for (const id of [mine.id, other.id, his.id, mine.id]) await recordReply(providerId, { ok: false, status: 400 }, id, 'gpt-x');
     expect(await runOf(providerId)).toEqual({ [mine.id]: 2, [other.id]: 1 });
-    await recordReply(providerId, { ok: true }, mine.id);
+    await recordReply(providerId, { ok: true }, mine.id, 'gpt-x');
     expect(await runOf(providerId)).toEqual({ [other.id]: 1 });
     await clearBrickRefusals(other.id);
     expect(await runOf(providerId)).toEqual({});
@@ -150,7 +150,7 @@ run('a key\'s refused replies, in a real database', () => {
     const key = await keyOf(sara.id);
     const brick = await createBrick({ ownerId: sara.id, name: 'Raced' });
     await putOn(key, brick.id);
-    await recordReply(key, { ok: false, status: 400 }, brick.id);
+    await recordReply(key, { ok: false, status: 400 }, brick.id, 'gpt-x');
     let keyHeld!: () => void;
     const keyIsHeld = new Promise<void>((resolve) => { keyHeld = resolve; });
     let letEditGo!: () => void;
@@ -197,7 +197,7 @@ run('a key\'s refused replies, in a real database', () => {
     const brick = await createBrick({ ownerId: sara.id, name: 'Undone' });
     const other = await createBrick({ ownerId: sara.id, name: 'Stays' });
     await putOn(key, brick.id, other.id);
-    for (const id of [brick.id, other.id]) for (let i = 0; i < 3; i++) await recordReply(key, { ok: false, status: 400 }, id);
+    for (const id of [brick.id, other.id]) for (let i = 0; i < 3; i++) await recordReply(key, { ok: false, status: 400 }, id, 'gpt-x');
     expect(await runOf(key)).toEqual({ [brick.id]: 3, [other.id]: 3 });
     await deleteBrick(brick.id, sara.id, NOW);
     expect(await runOf(key)).toEqual({ [other.id]: 3 });
@@ -269,13 +269,25 @@ run('a key\'s refused replies, in a real database', () => {
       await clearBrickRefusals(brick.id, tx);
     });
     await isMarked;
-    const late = recordReply(key, { ok: false, status: 400 }, brick.id);
+    const late = recordReply(key, { ok: false, status: 400 }, brick.id, 'gpt-x');
     await waitUntilBlockedOnLock();
     finish();
     await Promise.all([deleting, late]);
     expect(await runOf(key)).toEqual({});
     await prisma.bot.update({ where: { id: brick.id }, data: { deletedAt: null, goneAt: null, enabled: true, enabledBeforeDelete: null } });
     expect(await runOf(key)).toEqual({});
+  });
+
+  it('a report with no model changes no run, either way: it is for the key\'s health only', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Modelless' });
+    await putOn(key, brick.id);
+    await recordReply(key, { ok: false, status: 400 }, brick.id);
+    expect(await runOf(key)).toEqual({});
+    await stale(key, brick.id, 2);
+    await recordReply(key, { ok: true }, brick.id);
+    expect(await runOf(key)).toEqual({ [brick.id]: 2 });
   });
 
   it('a late working reply from a model the Brick has left clears nothing of the run it has now', async () => {
@@ -297,7 +309,7 @@ run('a key\'s refused replies, in a real database', () => {
     const gone = await createBrick({ ownerId: sara.id, name: 'Gone' });
     const stays = await createBrick({ ownerId: sara.id, name: 'Stays' });
     await putOn(providerId, gone.id, stays.id);
-    for (const id of [gone.id, stays.id]) await recordReply(providerId, { ok: false, status: 400 }, id);
+    for (const id of [gone.id, stays.id]) await recordReply(providerId, { ok: false, status: 400 }, id, 'gpt-x');
     await deleteBrick(gone.id, sara.id, NOW);
     expect(await purgeBrick(gone.id, new Date(NOW.getTime() + 8 * DAY))).toBe('purged');
     expect(await runOf(providerId)).toEqual({ [stays.id]: 1 });

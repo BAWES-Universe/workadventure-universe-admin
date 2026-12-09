@@ -10,8 +10,9 @@ import { recordReply } from '@/lib/ai-key-health';
  * counts against the key (a rejection, no credit or a missing model at once, other availability errors two in a row,
  * and a 400 never) (#374). Which key it is
  * comes from the bot, never from the request, so a report can only ever count against the key the bot runs on. A report also says which key
- * and model the reply was sent on (`providerId`, `model`): one for a key or model the bot has since left is dropped, so a late report
- * never counts against what the bot moved to.
+ * and model the reply was sent on (`providerId`, `model`): one for a key the bot has since left is dropped, and a Brick's run of refused replies is
+ * changed only by a report that names the model it is on now, so a late report never counts against what the bot moved to. A report with no
+ * `model` (a reply served to someone else on a model a lend narrowed, or an older bot server) counts for the key's health only.
  *
  * Auth: service token only. Answers 204 whatever happens to the key, so a report never slows or breaks a reply: the report
  * is recorded after the answer, since a missing model has Orbit ask the provider for another one, which takes a while.
