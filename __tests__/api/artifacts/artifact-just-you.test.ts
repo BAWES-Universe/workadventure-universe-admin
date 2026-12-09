@@ -19,7 +19,7 @@ import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { getSessionUser } from '@/lib/auth-session';
 import { moveStepMs, openByLink, pruneExpired, resetPruneClock } from '@/lib/artifact-service';
 import { hashOf, passCookieValue } from '@/lib/artifact-pass';
-import { addBot, addUser, db, fakeFiles, fakePrisma } from '../../helpers/artifacts-db';
+import { addBot, addUser, db, fakeFiles, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
@@ -290,6 +290,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
     it('never falls back to a link: the public page has nothing, whether it was shared by link before or not', async () => {
       const id = await makePage();
       expect((await shareAs(person('owner'), id, { openScope: 'link' })).status).toBe(200);
+      legacyLink(id);
       await expect(openByLink(id)).resolves.toMatchObject({ title: 'Trip budget' });
       await justYou(id);
       await expect(openByLink(id)).rejects.toMatchObject({ code: 'not_found', status: 404 });
@@ -1245,6 +1246,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       expect(res.body.version.url).toBe(`${BUCKET}${versionRows(id)[0].fileKey}`);
       expect((await openAs(person('stranger'), id, false)).body.error).toBe('not_found');
       expect((await shareAs(person('owner'), id, { openScope: 'link' })).body.artifact.openScope).toBe('link');
+      legacyLink(id);
       expect((await openAs(person('stranger'), id, false)).status).toBe(200);
       expect(bucketKeys()).toEqual(before);
       expect(db.passes).toEqual([]);
