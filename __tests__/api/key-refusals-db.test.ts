@@ -252,6 +252,45 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await runOf(key)).toEqual({});
   });
 
+  it('a refusal that arrives while the Brick is being deleted waits for the delete and is dropped, so Undo never brings back a count for it', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Deleting' });
+    await putOn(key, brick.id);
+    let marked!: () => void;
+    const isMarked = new Promise<void>((resolve) => { marked = resolve; });
+    let finish!: () => void;
+    const mayFinish = new Promise<void>((resolve) => { finish = resolve; });
+    // The delete, as deleteBrick runs it: no run on any key yet, so it holds the Brick's row and no key's
+    const deleting = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`UPDATE "bots" SET "deleted_at" = ${NOW}, "gone_at" = ${new Date(NOW.getTime() + DAY)}, "enabled_before_delete" = "enabled", "enabled" = false WHERE "id" = ${brick.id}`;
+      marked();
+      await mayFinish;
+      await clearBrickRefusals(brick.id, tx);
+    });
+    await isMarked;
+    const late = recordReply(key, { ok: false, status: 400 }, brick.id);
+    await waitUntilBlockedOnLock();
+    finish();
+    await Promise.all([deleting, late]);
+    expect(await runOf(key)).toEqual({});
+    await prisma.bot.update({ where: { id: brick.id }, data: { deletedAt: null, goneAt: null, enabled: true, enabledBeforeDelete: null } });
+    expect(await runOf(key)).toEqual({});
+  });
+
+  it('a late working reply from a model the Brick has left clears nothing of the run it has now', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Model' });
+    await putOn(key, brick.id);
+    await prisma.bot.update({ where: { id: brick.id }, data: { aiModel: 'gpt-new' } });
+    await stale(key, brick.id, 2);
+    await recordReply(key, { ok: true }, brick.id, 'gpt-old');
+    expect(await runOf(key)).toEqual({ [brick.id]: 2 });
+    await recordReply(key, { ok: true }, brick.id, 'gpt-new');
+    expect(await runOf(key)).toEqual({});
+  });
+
   it('is taken out with the Brick when the Brick is purged', async () => {
     const sara = await person('sara');
     const providerId = await keyOf(sara.id);

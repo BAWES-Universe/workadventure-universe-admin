@@ -26,11 +26,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
     const { ok, rejected, status, providerId, model } = body as { ok: boolean; rejected?: unknown; status?: unknown; providerId?: unknown; model?: unknown };
     const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+    // Where the reply went out is text of a key id's and a model's size, or it is not there: a malformed one is refused, never counted unchecked
+    if ((providerId !== undefined && (typeof providerId !== 'string' || providerId.length === 0 || providerId.length > 100)) || (model !== undefined && (typeof model !== 'string' || model.length === 0 || model.length > 255))) {
+      return NextResponse.json({ error: 'Expected providerId and model as short text' }, { status: 400 });
+    }
     const bot = await prisma.bot.findUnique({ where: { id }, select: { aiProviderRef: true } });
     if (!bot?.aiProviderRef) return new NextResponse(null, { status: 204 });
     // Sent on another key than the bot is on now: it moved while the reply was on its way, and the report says nothing about the new key
-    if (typeof providerId === 'string' && providerId !== bot.aiProviderRef) return new NextResponse(null, { status: 204 });
-    const sentOn = typeof model === 'string' && model.length > 0 && model.length <= 255 ? model : undefined;
+    if (providerId !== undefined && providerId !== bot.aiProviderRef) return new NextResponse(null, { status: 204 });
+    const sentOn = typeof model === 'string' ? model : undefined;
     void Promise.resolve(recordReply(bot.aiProviderRef, ok ? { ok: true } : { ok: false, rejected: rejected === true, status: httpStatus }, id, sentOn)).catch(
       (error: unknown) => {
         console.error('[BotAi] Health report failed:', error instanceof Error ? error.message : 'unknown');

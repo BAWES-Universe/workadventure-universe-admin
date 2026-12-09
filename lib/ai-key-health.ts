@@ -136,7 +136,7 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
 }
 
-import { clearBrickRefusals } from '@/lib/ai-key-refusals';
+import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 export { clearBrickRefusals, clearBricksRefusals } from '@/lib/ai-key-refusals';
 
 /** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
@@ -161,21 +161,28 @@ export function readRefusedBricks(value: unknown): Record<string, number> {
 async function noteRefusal(key: KeyRow, botId?: string, model?: string): Promise<void> {
   if (!botId || !key.ownerId) return;
   const ownerId = key.ownerId;
-  // The key's row is taken first, the order a key edit and a Brick save take it in, and the Brick is read AFTER that: a move or a model change that was
-  // saving meanwhile holds this row until it is committed (and has already cleared the old run), so this either counts before it and is cleared by it,
-  // or reads what it saved and finds a report that belongs to the old choice. The report says which key and model it was sent on (`model`), and one that
-  // is not the Brick's now is dropped: an old model's refusal is never added to the new model's run
   await prisma.$transaction(async (tx) => {
-    const held = await tx.$queryRaw<{ model: string | null }[]>`SELECT "model" FROM "bots_ai_providers" WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL FOR UPDATE`;
-    if (held.length === 0) return;
-    const brick = await tx.bot.findFirst({ where: { id: botId, ownerId, roomId: null, deletedAt: null }, select: { aiProviderRef: true, aiModel: true } });
-    if (!brick || brick.aiProviderRef !== key.providerId) return;
-    if (model !== undefined && (brick.aiModel ?? held[0].model) !== model) return;
+    if (!(await stillOnThisChoice(tx, key.providerId, ownerId, botId, model))) return;
     await tx.$executeRaw`
       UPDATE "bots_ai_providers"
       SET "refused_bricks" = jsonb_set("refused_bricks", ARRAY[${botId}]::text[], to_jsonb(COALESCE(("refused_bricks" ->> ${botId})::int, 0) + 1))
       WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL`;
   });
+}
+
+/**
+ * True when the Brick is, at this moment, its owner's live Brick on this key and (when the report names one) on the model the reply went out on.
+ * The key's row is taken first, the order a key edit and a Brick save take it in, and the Brick is read AFTER that, held FOR SHARE: a move or a model
+ * change saving meanwhile holds this row until it is committed (and has already cleared the old run), and a delete in progress is waited for, so a
+ * report is either counted before such a change and cleared by it, or reads what it saved and finds a report that belongs to the old choice (dropped).
+ * What counts or clears for the old choice never lands on the new one. The caller holds the key's row until its transaction ends.
+ */
+async function stillOnThisChoice(tx: Pick<typeof prisma, '$queryRaw'>, providerId: string, ownerId: string, botId: string, model?: string): Promise<boolean> {
+  const key = await tx.$queryRaw<{ model: string | null }[]>`SELECT "model" FROM "bots_ai_providers" WHERE "provider_id" = ${providerId} AND "owner_id" IS NOT NULL FOR UPDATE`;
+  if (key.length === 0) return false;
+  const brick = await tx.$queryRaw<{ ai_provider_ref: string | null; ai_model: string | null }[]>`SELECT "ai_provider_ref", "ai_model" FROM "bots" WHERE "id" = ${botId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "deleted_at" IS NULL FOR SHARE`;
+  if (brick.length === 0 || brick[0].ai_provider_ref !== providerId) return false;
+  return model === undefined || (brick[0].ai_model ?? key[0].model) === model;
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */
@@ -327,7 +334,14 @@ export async function recordReply(
     if (key.failedReplies > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0 } });
     // One reply that works is the proof the model takes that Brick's requests: it leaves the run, the others stay. A reply of a Brick that was
     // never refused changes nothing. A passing check does not do this (the tiny request it sends is the one that passed all along).
-    if (botId && jsonHas(key.refusedBricks, botId)) await clearBrickRefusals(botId);
+    // ...and only that reply: a late one that went out on a model the Brick has left says nothing about the one it is on now (this key's row only,
+    // which is the one this holds: a stale run on another key is cleared by the change that moved the Brick)
+    if (botId && key.ownerId && jsonHas(key.refusedBricks, botId)) {
+      const ownerId = key.ownerId;
+      await prisma.$transaction(async (tx) => {
+        if (await stillOnThisChoice(tx, providerId, ownerId, botId, model)) await clearBricksRefusals([botId], tx, { onlyKey: providerId });
+      });
+    }
     return;
   }
   const verdict = judgeFailedReply(outcome.status, outcome.rejected === true);

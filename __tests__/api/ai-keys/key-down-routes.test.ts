@@ -145,11 +145,18 @@ describe('POST /api/bots/:id/ai-health', () => {
     expect(recordReply).not.toHaveBeenCalled();
   });
 
+  it('refuses a malformed report instead of counting it unchecked: a key id or model that is not short text', async () => {
+    for (const bad of [{ providerId: 12 }, { providerId: '' }, { providerId: 'x'.repeat(101) }, { providerId: 'key-1', model: 7 }, { providerId: 'key-1', model: '' }, { providerId: 'key-1', model: 'm'.repeat(256) }, { model: { a: 1 } }]) {
+      const response = await post({ ok: false, ...bad });
+      expect(response.status).toBe(400);
+    }
+    expect(recordReply).not.toHaveBeenCalled();
+  });
+
   it('passes the model the reply was sent on, for the key the bot is still on', async () => {
     await post({ ok: false, providerId: 'key-1', model: 'm-1' });
-    await post({ ok: false, providerId: 'key-1', model: 12 });
-    await post({ ok: false, providerId: 'key-1', model: '' });
-    expect((recordReply as jest.Mock).mock.calls.map((call) => call[3])).toEqual(['m-1', undefined, undefined]);
+    await post({ ok: true, providerId: 'key-1', model: 'm-2' });
+    expect((recordReply as jest.Mock).mock.calls.map((call) => call[3])).toEqual(['m-1', 'm-2']);
   });
 
   it('passes a rejection and a good reply through', async () => {
