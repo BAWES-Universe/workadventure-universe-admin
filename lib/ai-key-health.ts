@@ -158,14 +158,24 @@ export function readRefusedBricks(value: unknown): Record<string, number> {
  * meanwhile leaves nothing to count. There is no fixed limit on Bricks: only the owner's own live Bricks can be in the list, and a
  * Brick that is deleted takes its entry out (`clearBrickRefusals`), so it never holds more than the owner has.
  */
-async function noteRefusal(key: KeyRow, botId?: string): Promise<void> {
+async function noteRefusal(key: KeyRow, botId?: string, model?: string): Promise<void> {
   if (!botId || !key.ownerId) return;
-  const brick = await prisma.bot.findFirst({ where: { id: botId, ownerId: key.ownerId, roomId: null, deletedAt: null }, select: { id: true } });
-  if (!brick) return;
-  await prisma.$executeRaw`
-    UPDATE "bots_ai_providers"
-    SET "refused_bricks" = jsonb_set("refused_bricks", ARRAY[${botId}]::text[], to_jsonb(COALESCE(("refused_bricks" ->> ${botId})::int, 0) + 1))
-    WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL`;
+  const ownerId = key.ownerId;
+  // The key's row is taken first, the order a key edit and a Brick save take it in, and the Brick is read AFTER that: a move or a model change that was
+  // saving meanwhile holds this row until it is committed (and has already cleared the old run), so this either counts before it and is cleared by it,
+  // or reads what it saved and finds a report that belongs to the old choice. The report says which key and model it was sent on (`model`), and one that
+  // is not the Brick's now is dropped: an old model's refusal is never added to the new model's run
+  await prisma.$transaction(async (tx) => {
+    const held = await tx.$queryRaw<{ model: string | null }[]>`SELECT "model" FROM "bots_ai_providers" WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL FOR UPDATE`;
+    if (held.length === 0) return;
+    const brick = await tx.bot.findFirst({ where: { id: botId, ownerId, roomId: null, deletedAt: null }, select: { aiProviderRef: true, aiModel: true } });
+    if (!brick || brick.aiProviderRef !== key.providerId) return;
+    if (model !== undefined && (brick.aiModel ?? held[0].model) !== model) return;
+    await tx.$executeRaw`
+      UPDATE "bots_ai_providers"
+      SET "refused_bricks" = jsonb_set("refused_bricks", ARRAY[${botId}]::text[], to_jsonb(COALESCE(("refused_bricks" ->> ${botId})::int, 0) + 1))
+      WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL`;
+  });
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */
@@ -306,6 +316,8 @@ export async function recordReply(
   providerId: string,
   outcome: { ok: true } | { ok: false; rejected?: boolean; status?: number },
   botId?: string,
+  /** The model the reply was sent on, as the bot server was told it: a refusal is counted only while the Brick is still on it. */
+  model?: string,
 ): Promise<void> {
   const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true, refusedBricks: true } });
   if (!key) return;
@@ -321,7 +333,7 @@ export async function recordReply(
   const verdict = judgeFailedReply(outcome.status, outcome.rejected === true);
   if (!verdict.counts) {
     // Counted for nothing toward Down (the key is not the problem), but a run of them is what the owner is told about
-    if (!outcome.rejected && isModelRefusal(outcome.status)) await noteRefusal(key, botId);
+    if (!outcome.rejected && isModelRefusal(outcome.status)) await noteRefusal(key, botId, model);
     return;
   }
   if (verdict.down) {

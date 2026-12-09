@@ -5,7 +5,7 @@ import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, type KeyRow } from '@/lib/ai-key-health';
 
-jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn() } }));
+jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeModels: jest.fn(), probeChat: jest.fn() }));
 jest.mock('@/lib/ai-key-model-gone', () => ({ moveBotOffGoneModel: jest.fn() }));
@@ -287,14 +287,19 @@ describe('recordReply', () => {
   describe('a provider that turns requests down (400, 422, 409)', () => {
     const bot = prisma.bot as unknown as { findUnique: jest.Mock; findFirst: jest.Mock };
     const raw = prisma.$executeRaw as unknown as jest.Mock;
+    const query = prisma.$queryRaw as unknown as jest.Mock;
     const sqlOf = () => (raw.mock.calls[0][0] as string[]).join('?');
     beforeEach(() => {
       bot.findUnique.mockReset();
       bot.findFirst.mockReset();
       raw.mockReset();
       raw.mockResolvedValue(1);
-      // By default the refusing bot is one of the key owner's own Bricks
-      bot.findFirst.mockResolvedValue({ id: 'bot-1' });
+      // By default the refusing bot is one of the key owner's own Bricks, on this key and the key's own model
+      bot.findFirst.mockResolvedValue({ aiProviderRef: 'key-1', aiModel: null });
+      query.mockReset();
+      query.mockResolvedValue([{ model: 'm-key' }]);
+      (prisma.$transaction as jest.Mock).mockReset();
+      (prisma.$transaction as jest.Mock).mockImplementation(async (work: (tx: unknown) => unknown) => work({ $queryRaw: query, $executeRaw: raw, bot: { findFirst: bot.findFirst } }));
     });
 
     it.each([400, 422, 409])('a %s never counts toward Down: failed_replies and downSince stay as they are', async (status) => {
@@ -329,7 +334,49 @@ describe('recordReply', () => {
       db.findFirst.mockResolvedValue(row());
       bot.findFirst.mockResolvedValue(null);
       await recordReply('key-1', { ok: false, status: 400 }, 'room-bot');
-      expect(bot.findFirst).toHaveBeenCalledWith({ where: { id: 'room-bot', ownerId: 'owner', roomId: null, deletedAt: null }, select: { id: true } });
+      expect(bot.findFirst).toHaveBeenCalledWith({ where: { id: 'room-bot', ownerId: 'owner', roomId: null, deletedAt: null }, select: { aiProviderRef: true, aiModel: true } });
+      expect(raw).not.toHaveBeenCalled();
+    });
+
+    it('takes the key\'s row first and reads the Brick after it, so a move saving at the same moment is seen (and its clear is not undone)', async () => {
+      db.findFirst.mockResolvedValue(row());
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      expect(query.mock.calls[0][0].join('?')).toContain('"provider_id" = ? AND "owner_id" IS NOT NULL FOR UPDATE');
+      expect(query.mock.invocationCallOrder[0]).toBeLessThan(bot.findFirst.mock.invocationCallOrder[0]);
+      expect(bot.findFirst.mock.invocationCallOrder[0]).toBeLessThan(raw.mock.invocationCallOrder[0]);
+    });
+
+    it('a refusal for a Brick that moved to another key meanwhile is dropped, not counted for either key', async () => {
+      db.findFirst.mockResolvedValue(row());
+      bot.findFirst.mockResolvedValue({ aiProviderRef: 'key-2', aiModel: null });
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-key');
+      expect(raw).not.toHaveBeenCalled();
+    });
+
+    it('counts a refusal only while the Brick is still on the model it was sent on: its own pick, else the key\'s', async () => {
+      db.findFirst.mockResolvedValue(row());
+      // Its own pick, unchanged
+      bot.findFirst.mockResolvedValue({ aiProviderRef: 'key-1', aiModel: 'm-own' });
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-own');
+      expect(raw).toHaveBeenCalledTimes(1);
+      // The key's own model, which it follows
+      raw.mockClear();
+      bot.findFirst.mockResolvedValue({ aiProviderRef: 'key-1', aiModel: null });
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-key');
+      expect(raw).toHaveBeenCalledTimes(1);
+      // A report for the model it has since left (a late one) counts for nothing
+      raw.mockClear();
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-old');
+      bot.findFirst.mockResolvedValue({ aiProviderRef: 'key-1', aiModel: 'm-new' });
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-own');
+      expect(raw).not.toHaveBeenCalled();
+    });
+
+    it('a key revoked while the report is counted leaves nothing to count', async () => {
+      db.findFirst.mockResolvedValue(row());
+      query.mockResolvedValue([]);
+      await recordReply('key-1', { ok: false, status: 400 }, 'bot-1');
+      expect(bot.findFirst).not.toHaveBeenCalled();
       expect(raw).not.toHaveBeenCalled();
     });
 

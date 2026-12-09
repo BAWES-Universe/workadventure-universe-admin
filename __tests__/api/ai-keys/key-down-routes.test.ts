@@ -133,17 +133,29 @@ describe('POST /api/bots/:id/ai-health', () => {
     expect(recordReply).not.toHaveBeenCalled();
   });
 
-  it('counts a failed reply against the key the bot runs on, never one named in the request', async () => {
-    const response = await post({ ok: false, providerId: 'someone-elses-key' });
+  it('counts a failed reply against the key the bot runs on, with the bot\'s id so a missing model moves only that bot (#575)', async () => {
+    const response = await post({ ok: false });
     expect(response.status).toBe(204);
-    // The bot's id goes along, so a missing model moves only that bot (#575)
-    expect(recordReply).toHaveBeenCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1');
+    expect(recordReply).toHaveBeenCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined);
+  });
+
+  it('drops a report for a key the bot has since left: it counts for nothing, and never for the key it is on now', async () => {
+    const response = await post({ ok: false, providerId: 'the-key-it-left', model: 'm-1' });
+    expect(response.status).toBe(204);
+    expect(recordReply).not.toHaveBeenCalled();
+  });
+
+  it('passes the model the reply was sent on, for the key the bot is still on', async () => {
+    await post({ ok: false, providerId: 'key-1', model: 'm-1' });
+    await post({ ok: false, providerId: 'key-1', model: 12 });
+    await post({ ok: false, providerId: 'key-1', model: '' });
+    expect((recordReply as jest.Mock).mock.calls.map((call) => call[3])).toEqual(['m-1', undefined, undefined]);
   });
 
   it('passes a rejection and a good reply through', async () => {
     await post({ ok: false, rejected: true });
     await post({ ok: true });
-    expect((recordReply as jest.Mock).mock.calls).toEqual([['key-1', { ok: false, rejected: true, status: undefined }, 'b1'], ['key-1', { ok: true }, 'b1']]);
+    expect((recordReply as jest.Mock).mock.calls).toEqual([['key-1', { ok: false, rejected: true, status: undefined }, 'b1', undefined], ['key-1', { ok: true }, 'b1', undefined]]);
   });
 
   it('passes the provider’s HTTP status along when it is a real one, and drops anything else', async () => {

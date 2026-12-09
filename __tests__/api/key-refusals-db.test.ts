@@ -16,7 +16,7 @@ import { setArchiveStoreForTests } from '@/lib/computer-archives';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { saveMeterSettings } from '@/lib/meter';
 import { createBrick } from '@/lib/brick-create';
-import { deleteBrick } from '@/lib/brick-delete';
+import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
 import { clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
@@ -44,6 +44,15 @@ async function keyOf(ownerId: string) {
   await prisma.botsAiProvider.create({ data: { providerId, name: 'Own key', type: 'openai', enabled: true, ownerId, model: 'gpt-x' } });
   return providerId;
 }
+
+/** The Brick runs on this key (a refusal counts only for the key the Brick is on). */
+const putOn = async (providerId: string, ...ids: string[]) => {
+  await prisma.bot.updateMany({ where: { id: { in: ids } }, data: { aiProviderRef: providerId } });
+};
+/** A run of refused replies a key kept for a Brick before the Brick left it (set straight, as the old report left it). */
+const stale = async (providerId: string, botId: string, count = 1) => {
+  await prisma.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" || jsonb_build_object(${botId}::text, ${count}::int) WHERE "provider_id" = ${providerId}`;
+};
 
 const runOf = async (providerId: string) => readRefusedBricks((await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).refusedBricks);
 
@@ -73,6 +82,7 @@ run('a key\'s refused replies, in a real database', () => {
     const providerId = await keyOf(sara.id);
     const bricks = [];
     for (let i = 0; i < 25; i++) bricks.push(await createBrick({ ownerId: sara.id, name: `Brick ${i}` }));
+    await putOn(providerId, ...bricks.map((brick) => brick.id));
     for (let round = 0; round < 3; round++) for (const brick of bricks) await recordReply(providerId, { ok: false, status: 400 }, brick.id);
     const counts = await runOf(providerId);
     expect(Object.keys(counts)).toHaveLength(25);
@@ -88,6 +98,7 @@ run('a key\'s refused replies, in a real database', () => {
     const mine = await createBrick({ ownerId: sara.id, name: 'Mine' });
     const other = await createBrick({ ownerId: sara.id, name: 'Other' });
     const his = await createBrick({ ownerId: omar.id, name: 'His' });
+    await putOn(providerId, mine.id, other.id, his.id);
     for (const id of [mine.id, other.id, his.id, mine.id]) await recordReply(providerId, { ok: false, status: 400 }, id);
     expect(await runOf(providerId)).toEqual({ [mine.id]: 2, [other.id]: 1 });
     await recordReply(providerId, { ok: true }, mine.id);
@@ -102,7 +113,7 @@ run('a key\'s refused replies, in a real database', () => {
     const two = await keyOf(sara.id);
     const bricks = [];
     for (let i = 0; i < 4; i++) bricks.push(await createBrick({ ownerId: sara.id, name: `Moved ${i}` }));
-    for (const providerId of [one, two]) for (const brick of bricks) await recordReply(providerId, { ok: false, status: 400 }, brick.id);
+    for (const providerId of [one, two]) for (const brick of bricks) await stale(providerId, brick.id);
     await clearBricksRefusals([]);
     expect(Object.keys(await runOf(one))).toHaveLength(4);
     await clearBricksRefusals([bricks[0].id, bricks[1].id, 'not-a-brick']);
@@ -115,7 +126,7 @@ run('a key\'s refused replies, in a real database', () => {
     const one = await keyOf(sara.id);
     const two = await keyOf(sara.id);
     const brick = await createBrick({ ownerId: sara.id, name: 'Switched' });
-    for (const providerId of [one, two]) await recordReply(providerId, { ok: false, status: 400 }, brick.id);
+    for (const providerId of [one, two]) await stale(providerId, brick.id);
     await clearBricksRefusals([brick.id], prisma, { onlyKey: one });
     expect(await runOf(one)).toEqual({});
     expect(await runOf(two)).toEqual({ [brick.id]: 1 });
@@ -128,7 +139,7 @@ run('a key\'s refused replies, in a real database', () => {
     const one = await keyOf(sara.id);
     const two = await keyOf(sara.id);
     const brick = await createBrick({ ownerId: sara.id, name: 'Excepted' });
-    for (const providerId of [one, two]) await recordReply(providerId, { ok: false, status: 400 }, brick.id);
+    for (const providerId of [one, two]) await stale(providerId, brick.id);
     await clearBricksRefusals([brick.id], prisma, { exceptKey: one });
     expect(await runOf(one)).toEqual({ [brick.id]: 1 });
     expect(await runOf(two)).toEqual({});
@@ -138,6 +149,7 @@ run('a key\'s refused replies, in a real database', () => {
     const sara = await person('sara');
     const key = await keyOf(sara.id);
     const brick = await createBrick({ ownerId: sara.id, name: 'Raced' });
+    await putOn(key, brick.id);
     await recordReply(key, { ok: false, status: 400 }, brick.id);
     let keyHeld!: () => void;
     const keyIsHeld = new Promise<void>((resolve) => { keyHeld = resolve; });
@@ -179,11 +191,73 @@ run('a key\'s refused replies, in a real database', () => {
     await lockKeysOfRun(brick.id, prisma, mine, sara.id);
   });
 
+  it('is taken out with the Brick when it is deleted, so Undo gives it back to a key that has not refused it since', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Undone' });
+    const other = await createBrick({ ownerId: sara.id, name: 'Stays' });
+    await putOn(key, brick.id, other.id);
+    for (const id of [brick.id, other.id]) for (let i = 0; i < 3; i++) await recordReply(key, { ok: false, status: 400 }, id);
+    expect(await runOf(key)).toEqual({ [brick.id]: 3, [other.id]: 3 });
+    await deleteBrick(brick.id, sara.id, NOW);
+    expect(await runOf(key)).toEqual({ [other.id]: 3 });
+    await undoBrickDelete(brick.id, sara.id, NOW);
+    expect(await runOf(key)).toEqual({ [other.id]: 3 });
+  });
+
+  it('counts a refusal only for the key and model the Brick is on: a late report for what it left is dropped', async () => {
+    const sara = await person('sara');
+    const one = await keyOf(sara.id);
+    const two = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Moves' });
+    await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: one, aiModel: 'gpt-own' } });
+    // Sent on the model it is on: counted. Sent on another model (it changed since): dropped
+    await recordReply(one, { ok: false, status: 400 }, brick.id, 'gpt-own');
+    await recordReply(one, { ok: false, status: 400 }, brick.id, 'gpt-old');
+    expect(await runOf(one)).toEqual({ [brick.id]: 1 });
+    // With no model of its own it follows the key's model
+    await prisma.bot.update({ where: { id: brick.id }, data: { aiModel: null } });
+    await recordReply(one, { ok: false, status: 400 }, brick.id, 'gpt-x');
+    expect(await runOf(one)).toEqual({ [brick.id]: 2 });
+    // Moved to the other key: a late report for the first is dropped, for either key
+    await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: two } });
+    await recordReply(one, { ok: false, status: 400 }, brick.id, 'gpt-x');
+    expect(await runOf(one)).toEqual({ [brick.id]: 2 });
+    expect(await runOf(two)).toEqual({});
+  });
+
+  it('a refusal that arrives while its Brick is being moved waits for the move and is then dropped, never added to the new choice', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Racing' });
+    await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: key, aiModel: 'gpt-old' } });
+    let keyHeld!: () => void;
+    const held = new Promise<void>((resolve) => { keyHeld = resolve; });
+    let finishMove!: () => void;
+    const mayFinish = new Promise<void>((resolve) => { finishMove = resolve; });
+    // The move, as a model change saves it: the key's row held, the model changed, the run cleared, committed last
+    const move = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${key} FOR UPDATE`;
+      await tx.bot.update({ where: { id: brick.id }, data: { aiModel: 'gpt-new' } });
+      await clearBrickRefusals(brick.id, tx);
+      keyHeld();
+      await mayFinish;
+    });
+    await held;
+    // The old model's refusal reaches Orbit now: it must wait for the key's row, then see the new model
+    const late = recordReply(key, { ok: false, status: 400 }, brick.id, 'gpt-old');
+    await waitUntilBlockedOnLock();
+    finishMove();
+    await Promise.all([move, late]);
+    expect(await runOf(key)).toEqual({});
+  });
+
   it('is taken out with the Brick when the Brick is purged', async () => {
     const sara = await person('sara');
     const providerId = await keyOf(sara.id);
     const gone = await createBrick({ ownerId: sara.id, name: 'Gone' });
     const stays = await createBrick({ ownerId: sara.id, name: 'Stays' });
+    await putOn(providerId, gone.id, stays.id);
     for (const id of [gone.id, stays.id]) await recordReply(providerId, { ok: false, status: 400 }, id);
     await deleteBrick(gone.id, sara.id, NOW);
     expect(await purgeBrick(gone.id, new Date(NOW.getTime() + 8 * DAY))).toBe('purged');
