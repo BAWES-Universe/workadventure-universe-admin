@@ -149,7 +149,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
     chat.mockResolvedValueOnce({ ok: true });
     followers.mockResolvedValue([{ id: 'b1' }, { id: 'b2' }]);
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
-    expect(followers).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null }, select: { id: true } });
+    expect(followers).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'owner' }, select: { id: true } });
     expect(rawRun).toHaveBeenCalledTimes(1);
     expect(rawRun.mock.calls[0].slice(1)).toEqual([['b1', 'b2'], 'key-1', ['b1', 'b2']]);
   });
