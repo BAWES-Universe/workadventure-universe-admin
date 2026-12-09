@@ -567,6 +567,31 @@ describe('artifact Publish', () => {
       expect((await openByLink(id)).version).toBe(2);
     });
 
+    it('takes back the addresses an older "Every change goes live" page handed out when it is shared another way', async () => {
+      for (const next of ['public', 'chat']) {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        legacyLink(id);
+        const kept = (await openAs(person('stranger'), id, false)).body.version.url as string;
+        expect(await htmlOf(kept)).toBe(PAGE_1);
+        expect((await shareAs(id, next)).status).toBe(200);
+        if (next === 'chat') {
+          expect((await shareAs(id, 'link')).status).toBe(200);
+        }
+        expect(db.files.has(kept.replace('https://files.example.test/', ''))).toBe(false);
+        expect(db.artifacts.find((row) => row.id === id)?.followsLatest).toBe(false);
+        // The owner still opens it, from the new address
+        expect(await htmlOf((await openAs(person('owner'), id, true)).body.version.url)).toBe(PAGE_1);
+      }
+    });
+
+    it('does not tell a visitor of an older "Every change goes live" page who asked for the latest change either', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      legacyLink(id);
+      expect((await openAs(person('stranger'), id, false)).body.version).toMatchObject({ summary: null, askedByName: null });
+    });
+
     it('ends "Every change goes live" for an older page', async () => {
       const id = await makePage();
       await shareAs(id, 'link');

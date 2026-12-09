@@ -160,6 +160,8 @@ interface Shown {
   title: string;
   /** The owner's published version is what is shown, so only that version may be opened, listed, copied or read. */
   pinned: boolean;
+  /** Someone outside, shown the latest of an older "Every change goes live" page: not told what was asked for or by whom. */
+  visitor?: boolean;
 }
 
 function shownTo(artifact: ArtifactRow, asker: Asker, requested?: number | null): Shown {
@@ -169,7 +171,7 @@ function shownTo(artifact: ArtifactRow, asker: Asker, requested?: number | null)
     // An older page whose link shows every change keeps doing so until its owner publishes (Publish round 2). Anything else
     // shared by link that is not published is not there for a visitor: never the latest in its place. That is Public with
     // nothing published (game #2115), a page that was never published, and one that was unpublished.
-    if (linkFollowsLatest(artifact)) return latest;
+    if (linkFollowsLatest(artifact)) return { ...latest, visitor: true };
     throw new ArtifactError('not_found', 404, 'No such artifact.');
   }
   if (requested != null && requested !== artifact.publishedVersion) throw new ArtifactError('version_not_found', 404, 'No such version.');
@@ -259,8 +261,8 @@ function botVersionView(row: VersionRow, shown?: Shown): BotVersionView {
     title: shown?.pinned ? shown.title : (row.title ?? null),
     publishedAt: row.publishedAt?.toISOString() ?? null,
     // What was asked for, and who asked, is not told to someone who is shown the published version: it is for the owner and the chat
-    summary: shown?.pinned ? null : row.summary,
-    askedByName: shown?.pinned ? null : row.askedByName,
+    summary: shown?.pinned || shown?.visitor ? null : row.summary,
+    askedByName: shown?.pinned || shown?.visitor ? null : row.askedByName,
     sizeBytes: row.sizeBytes,
     createdAt: row.createdAt.toISOString(),
     media: mediaOf(row).map(({ name, contentType, sizeBytes }) => ({ name, contentType, sizeBytes })),
@@ -860,6 +862,18 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // Becoming "Just you" is more than a word in a column: its files move first (see makeJustYou)
     if (data.openScope === 'me' && !isJustYou(artifact)) {
       await makeJustYou(artifact, data.changeScope, ctx);
+      return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
+    }
+    // An older link that showed every change handed out direct file addresses to everyone with it. Sharing another way ends that, so
+    // those addresses stop opening in the same step (as when it is unpublished)
+    if (data.followsLatest === false) {
+      try {
+        await moveFiles(artifact, ctx, data);
+      } catch (error) {
+        if (error instanceof ArtifactError && error.code === 'stale_version') continue;
+        // The change was made; only the removal of the old files was refused, and they stay listed for the next tidy-up
+        if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
+      }
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
     // Only for who could open it when it was read. Its owner may have opened it to others from another window in this
