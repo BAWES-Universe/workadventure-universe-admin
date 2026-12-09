@@ -334,6 +334,24 @@ describe('where a repository stands, for the card', () => {
     const again = fakeGitHub([ORG, ORG_PICKED, NOT_TICKED]);
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', again.impl)).toMatchObject({ state: 'not_let_in' });
     expect(again.calls).toEqual([]);
+    // On a set clock: just under 10 s after the look it is still kept, at 10 s GitHub is asked again
+    const clock = jest.spyOn(Date, 'now');
+    try {
+      forgetAccessLooks();
+      clock.mockReturnValue(1_000_000);
+      expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_PICKED, NOT_TICKED]).impl)).toMatchObject({ state: 'not_let_in' });
+      clock.mockReturnValue(1_009_999);
+      const kept = fakeGitHub([ORG, ORG_ALL, CAN_PUSH]);
+      expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', kept.impl)).toMatchObject({ state: 'not_let_in' });
+      expect(kept.calls).toEqual([]);
+      clock.mockReturnValue(1_010_000);
+      const fresh = fakeGitHub([ORG, ORG_ALL, CAN_PUSH]);
+      expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fresh.impl)).toMatchObject({ state: 'in' });
+      expect(fresh.calls.length).toBeGreaterThan(0);
+    } finally {
+      clock.mockRestore();
+      forgetAccessLooks();
+    }
     // A key saved meanwhile is read fresh: the card says so at once
     keys.set('c|bawes-universe/universe-ux', { keyCipher: encryptApiKey('github_pat_x'), login: 'sara', createdAt: new Date(), updatedAt: new Date() });
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([]).impl)).toMatchObject({ state: 'key' });
