@@ -673,7 +673,17 @@ async function changeInACopy(
         // for this copy to be saved, or has been saved before this looks. Without it, the owner could make it "Just you" between the look and the
         // copy, and someone else would get a copy of what was just made private
         await holdForCopy(tx, artifact.id);
-        const same = await tx.artifact.count({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope } });
+        // What is published counts too: a reply for everyone here was let in because the version it copies is the one that is published, so a
+        // Publish or an Unpublish at the same moment (it writes the same row, so it is seen here) means that version may no longer be shown
+        const same = await tx.artifact.count({
+          where: {
+            id: artifact.id,
+            openScope: artifact.openScope,
+            changeScope: artifact.changeScope,
+            publishedVersion: artifact.publishedVersion,
+            followsLatest: artifact.followsLatest,
+          },
+        });
         if (same !== 1) throw new ArtifactError('stale_version', 409, 'The owner changed how it is shared at the same moment; read it again.');
       }
       return tx.artifact.create({
