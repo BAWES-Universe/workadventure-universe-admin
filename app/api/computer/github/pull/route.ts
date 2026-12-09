@@ -9,7 +9,7 @@ export const runtime = 'nodejs';
 
 const bodySchema = z
   .object({
-    repo: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/),
+    repo: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/),
     head: z.string().min(1).max(255),
     base: z.string().min(1).max(255).optional(),
     title: z.string().min(1).max(256),

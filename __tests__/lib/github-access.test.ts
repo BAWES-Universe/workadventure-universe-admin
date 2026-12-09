@@ -344,6 +344,30 @@ describe('where a repository stands, for the card', () => {
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_ALL, CAN_PUSH]).impl)).toMatchObject({ state: 'in' });
   });
 
+  it('a look kept for one sign-in is never read for another (a new sign-in or another GitHub account)', async () => {
+    const connection = jest.requireMock('@/lib/github/connection') as { gitHubToken: jest.Mock };
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_ALL, CAN_PUSH]).impl)).toMatchObject({ state: 'in' });
+    connection.gitHubToken.mockResolvedValueOnce({ status: 'ok', token: 'ghu_other', login: 'other' });
+    const other = fakeGitHub([ORG, NO_INSTALLS]);
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', other.impl)).toMatchObject({ state: 'not_let_in' });
+    expect(other.calls.length).toBeGreaterThan(0);
+  });
+
+  it('tells a saved key’s state and id even when GitHub can’t say whose account it is', async () => {
+    keys.set('c|bawes-universe/universe-ux', { keyCipher: 'not-a-cipher', login: 'sara', createdAt: new Date(), updatedAt: new Date() });
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([['GET', '/users/BAWES-Universe', 503, {}]]).impl)).toMatchObject({
+      state: 'key_unreadable',
+      hasKey: true,
+      keyId: keyIdOf('not-a-cipher'),
+      letInUrl: null,
+      keyPageUrl: null,
+      shareUrl: null,
+    });
+    // No key: nothing to tell
+    keys.clear();
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([['GET', '/users/BAWES-Universe', 503, {}]]).impl)).toBeNull();
+  });
+
   it('a saved key Universe can no longer read is said so, never taken for no key', async () => {
     keys.set('c|bawes-universe/universe-ux', { keyCipher: 'not-a-cipher', login: 'sara', createdAt: new Date(), updatedAt: new Date() });
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_ALL, CAN_PUSH]).impl)).toMatchObject({ state: 'key_unreadable', hasKey: true });
@@ -372,6 +396,13 @@ describe('a key for just one repository', () => {
     expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_k', fakeGitHub([USER]).impl)).toEqual({ status: 'not_this_repo' });
     expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_k', fakeGitHub([USER, READS_ONLY]).impl)).toEqual({ status: 'read_only' });
     expect(await saveRepoKey('c', 'nope', 'github_pat_k', fakeGitHub([USER]).impl)).toEqual({ status: 'bad_repo' });
+    expect(keys.size).toBe(0);
+  });
+
+  it('GitHub’s rate limit (a 403 that says so) is not a refused key, on either check', async () => {
+    const limited = (path: string): Route => ['GET', path, 403, { message: 'API rate limit exceeded for user ID 7.' }];
+    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([limited('/user')]).impl)).toEqual({ status: 'unavailable' });
+    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([USER, limited('/repos/BAWES-Universe/universe-ux')]).impl)).toEqual({ status: 'unavailable' });
     expect(keys.size).toBe(0);
   });
 
@@ -446,6 +477,20 @@ describe('a key for just one repository', () => {
     });
     expect(await tokenRefused('c', 'BAWES-Universe/universe-ux', { token: 'github_pat_ok', repoKey: true })).toBe('replaced');
     expect(await tokenForRepo('c', 'BAWES-Universe/universe-ux')).toMatchObject({ token: 'github_pat_newer', repoKey: true });
+  });
+
+  it('a refused key removes only the stored value the call read it from: the same key saved again meanwhile is kept', async () => {
+    await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([USER, CAN_PUSH]).impl);
+    const used = await tokenForRepo('c', 'BAWES-Universe/universe-ux');
+    expect(used).toMatchObject({ status: 'ok', repoKey: true, keyCipher: expect.any(String) });
+    // Saved again (same key, new stored value) before GitHub's 401 on the old read comes back
+    await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([USER, CAN_PUSH]).impl);
+    expect(await tokenRefused('c', 'BAWES-Universe/universe-ux', used as { token: string; repoKey: boolean; keyCipher: string })).toBe('replaced');
+    expect(keys.size).toBe(1);
+    // A refusal of the key as it is now removes it
+    const now = await tokenForRepo('c', 'BAWES-Universe/universe-ux');
+    expect(await tokenRefused('c', 'BAWES-Universe/universe-ux', now as { token: string; repoKey: boolean; keyCipher: string })).toBe('forgotten');
+    expect(keys.size).toBe(0);
   });
 
   it('a refused key whose saved value can no longer be read is said so, not called a newer key', async () => {

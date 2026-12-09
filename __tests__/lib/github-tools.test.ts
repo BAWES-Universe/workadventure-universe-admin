@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { appJwt, buildManifest, installUrl, OWN_KEY_PAGE } from '@/lib/github/app';
+import { gitHubRequest, isRateLimited } from '@/lib/github/api';
 import { GITHUB_TOOLS, runGitHubTool } from '@/lib/github/tools';
 
 /** A pretend GitHub: each call is matched by method and path, in order, and every call is kept to look at. */
@@ -93,6 +94,49 @@ describe('what a Brick can do on GitHub', () => {
     const result = await runGitHubTool('t', 'github_get_repo', { repo: '../../user' }, github.impl);
     expect(result).toEqual({ text: 'Give the repository as owner/name.', isError: true, changedNothing: true });
     expect(github.calls).toHaveLength(0);
+  });
+
+  it('refuses a file path or branch with a . or .. part before asking GitHub (it would step out to another repository)', async () => {
+    const github = fakeGitHub([]);
+    for (const args of [
+      { repo: 'o/r', path: '../../other/repo/contents/x' },
+      { repo: 'o/r', path: 'src/./a.ts' },
+    ]) {
+      const result = await runGitHubTool('t', 'github_read_file', args, github.impl);
+      expect(result.isError).toBe(true);
+      expect(result.changedNothing).toBe(true);
+      expect(result.text).toMatch(/may not have \. or \.\. in it/);
+    }
+    for (const branch of ['main/../../x', '..']) {
+      const result = await runGitHubTool('t', 'github_write_files', { repo: 'o/r', branch, message: 'm', files: [{ path: 'a.txt', content: 'A' }] }, github.impl);
+      expect(result).toMatchObject({ isError: true, text: 'A branch name may not have . or .. in it.' });
+    }
+    expect(github.calls).toHaveLength(0);
+  });
+
+  it('refuses a repository named . or .. (it would step out of /repos) but keeps names with dots in them', async () => {
+    const github = fakeGitHub([['GET', '/repos/o/.github', 200, { default_branch: 'main', private: false, description: null }]]);
+    for (const repo of ['o/.', 'o/..']) {
+      expect(await runGitHubTool('t', 'github_get_repo', { repo }, github.impl)).toEqual({ text: 'Give the repository as owner/name.', isError: true, changedNothing: true });
+    }
+    expect(github.calls).toHaveLength(0);
+    expect((await runGitHubTool('t', 'github_get_repo', { repo: 'o/.github' }, github.impl)).isError).toBe(false);
+  });
+
+  it('keeps a name that only has dots in it, like .github or a..b', async () => {
+    const github = fakeGitHub([['GET', '/repos/o/r/contents/.github/a..b.yml', 200, { type: 'file', encoding: 'base64', content: Buffer.from('x').toString('base64') }]]);
+    const result = await runGitHubTool('t', 'github_read_file', { repo: 'o/r', path: '.github/a..b.yml' }, github.impl);
+    expect(result).toEqual({ text: 'x', isError: false, changedNothing: true });
+  });
+
+  it('says GitHub is limiting how often it is asked for a rate-limited 403, with no card (no denied)', async () => {
+    const github = fakeGitHub([['GET', '/repos/o/r', 403, { message: 'API rate limit exceeded for user ID 1.' }, { 'x-ratelimit-remaining': '0' }]]);
+    const result = await runGitHubTool('t', 'github_get_repo', { repo: 'o/r' }, github.impl);
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/limiting how often/);
+    expect(result).not.toHaveProperty('denied');
+    const plain = fakeGitHub([['GET', '/repos/o/r', 403, { message: 'Resource not accessible by integration' }]]);
+    expect(await runGitHubTool('t', 'github_get_repo', { repo: 'o/r' }, plain.impl)).toMatchObject({ isError: true, denied: 403 });
   });
 
   it('reads a file as text', async () => {
@@ -400,5 +444,34 @@ describe('Run a workflow', () => {
     const result = await runGitHubTool('ghu_x', 'github_run_workflow', { repo: 'acme/tools', workflow: 'deploy.yml', branch: 'main', inputs: [{ value: 'prod' }] }, github.impl);
     expect(result).toMatchObject({ text: 'Input 1 needs a name and a value.', isError: true });
     expect(github.calls).toHaveLength(0);
+  });
+});
+
+describe('asking GitHub', () => {
+  const h = (values: Record<string, string>) => new Headers(values);
+  it('tells a rate limit from a no', () => {
+    expect(isRateLimited(429, h({}), null)).toBe(true);
+    expect(isRateLimited(403, h({ 'x-ratelimit-remaining': '0' }), {})).toBe(true);
+    expect(isRateLimited(403, h({ 'retry-after': '60' }), {})).toBe(true);
+    expect(isRateLimited(403, h({}), { message: 'You have exceeded a secondary rate limit.' })).toBe(true);
+    expect(isRateLimited(403, h({ 'x-ratelimit-remaining': '4999' }), { message: 'Resource not accessible by integration' })).toBe(false);
+    expect(isRateLimited(404, h({ 'x-ratelimit-remaining': '0' }), {})).toBe(false);
+  });
+
+  it('never sends a path that steps out of itself, written plainly or as %2e', async () => {
+    const fetchImpl = jest.fn(async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
+    for (const path of ['/repos/o/r/contents/../../x/y/contents/a', '/repos/o/r/./contents', '/repos/o/r/contents/%2e%2e/%2E%2E/x/y', '/repos/o/r/contents/.%2e/z']) {
+      await expect(gitHubRequest('t', path, {}, fetchImpl)).rejects.toThrow('step out');
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await gitHubRequest('t', '/repos/o/r/contents/.github/a..b?ref=x/../y', {}, fetchImpl);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks a rate-limited answer', async () => {
+    const limited = (async () => new Response(JSON.stringify({ message: 'API rate limit exceeded' }), { status: 403, headers: { 'x-ratelimit-remaining': '0' } })) as unknown as typeof fetch;
+    expect(await gitHubRequest('t', '/user', {}, limited)).toMatchObject({ status: 403, rateLimited: true });
+    const no = (async () => new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 })) as unknown as typeof fetch;
+    expect(await gitHubRequest('t', '/user', {}, no)).not.toHaveProperty('rateLimited');
   });
 });

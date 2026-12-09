@@ -113,11 +113,13 @@ export async function linkGitHub(
       // Not signed in (or the sign-in was lost): only what a key saved for one repository can still run (tools on one repository), so
       // the Brick neither offers what it cannot do nor hides what it can. No key: no tools until the owner signs in again
       const token = await gitHubToken(input.connectionId, fetchImpl);
-      if (token.status === 'unavailable') return { status: 'unavailable' };
       const allowed = GITHUB_TOOLS.filter((tool) => judge!.judge(tool.name).setting !== 'off');
       if (token.status === 'ok') return { status: 'done', answer: rpc(id, { tools: allowed }) };
+      // The sign-in needs Reconnect, or could not be renewed just now: keys saved for one repository still work there
       const keys = await prisma.gitHubRepoKey.count({ where: { connectionId: input.connectionId } });
-      return { status: 'done', answer: rpc(id, { tools: keys > 0 ? allowed.filter((tool) => takesOneRepo(tool.name)) : [] }) };
+      if (keys > 0) return { status: 'done', answer: rpc(id, { tools: allowed.filter((tool) => takesOneRepo(tool.name)) }) };
+      if (token.status === 'unavailable') return { status: 'unavailable' };
+      return { status: 'done', answer: rpc(id, { tools: [] }) };
     }
     default: {
       const params = (input.message.params ?? {}) as { name?: unknown; arguments?: unknown };

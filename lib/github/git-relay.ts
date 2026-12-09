@@ -78,7 +78,7 @@ export async function recheckGitKey(authorization: string | null, before: GitPas
   return same ? now : null;
 }
 
-const REPO_RE = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?$/;
+const REPO_RE = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/(?!\.{1,2}(?:\.git)?$)([A-Za-z0-9._-]{1,100}?)(?:\.git)?$/;
 const SERVICES = new Set(['git-upload-pack', 'git-receive-pack']);
 
 export interface RelayTarget {
@@ -250,7 +250,13 @@ export async function refusedOverwrite(
   return null;
 }
 
-/** Whether GitHub says `newId` comes after `oldId` (ahead of it, or the same): GitHub's compare. Anything else, or no answer, is no. */
+/** GitHub turned the token itself away (401) while a push was checked: told apart from "does not build on it". */
+class TokenTurnedAway extends Error {}
+
+/**
+ * Whether GitHub says `newId` comes after `oldId` (ahead of it, or the same): GitHub's compare. Anything else, or no answer, is no;
+ * a 401 is the token turned away, thrown as TokenTurnedAway so the push is answered like any other refused token.
+ */
 async function commitFollows(repo: string, oldId: string, newId: string, token: string, fetchImpl: FetchLike): Promise<boolean> {
   if (!/^[0-9a-f]{40}$/.test(oldId) || !/^[0-9a-f]{40}$/.test(newId)) return false;
   try {
@@ -259,10 +265,12 @@ async function commitFollows(repo: string, oldId: string, newId: string, token: 
       redirect: 'manual',
       signal: AbortSignal.timeout(20_000),
     });
+    if (answer.status === 401) throw new TokenTurnedAway();
     if (!answer.ok) return false;
     const body = (await answer.json()) as { status?: unknown };
     return body.status === 'ahead' || body.status === 'identical';
-  } catch {
+  } catch (error) {
+    if (error instanceof TokenTurnedAway) throw error;
     return false;
   }
 }
@@ -370,9 +378,17 @@ export async function relayGit(
   if (token.status !== 'ok') return { status: 'unavailable' };
   if (checkedPush && input.body) {
     // Needs the owner's token (it may ask GitHub), so it comes after the token; nothing was sent to GitHub before it passes
-    const overwrite = await refusedOverwrite(checkedPush.updates, input.body, encoding, checkedPush.packAt, (oldId, newId) =>
-      commitFollows(target.repo, oldId, newId, token.token, fetchImpl),
-    );
+    let overwrite: string | null;
+    try {
+      overwrite = await refusedOverwrite(checkedPush.updates, input.body, encoding, checkedPush.packAt, (oldId, newId) =>
+        commitFollows(target.repo, oldId, newId, token.token, fetchImpl),
+      );
+    } catch (error) {
+      if (!(error instanceof TokenTurnedAway)) throw error;
+      // The same as a 401 on the push itself: a saved key is forgotten (or kept when a newer one replaced it), a sign-in is marked
+      const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+      return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
+    }
     if (overwrite) return { status: 'refused', message: overwrite, response: rejectedPush(checkedPush.updates, overwrite, checkedPush.capabilities) };
   }
   if (target.step === 'git-receive-pack' && input.recheck) {

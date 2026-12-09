@@ -178,17 +178,14 @@ async function checkedOperation(operation: string, appConnectionId?: string | nu
   // Universe's own GitHub (its connection's key is '@github') is no entry of the list, but everyone knows it by name: a note about it
   // says "GitHub App" (permission card, 7 Dec 2026), kept under the same name the Apps page shows its row by
   // `app:github` (what such a note is kept under) is the same App, sent by its kept name
-  if (key === '@github' || key === 'github') return { operation: 'app:github', appNames: new Map([['github', 'GitHub']]) };
+  if (key === '@github' || key === 'github') return { operation: 'app:github', appNames: new Map(GITHUB_NAMES) };
   if (!key) return { operation: operation.startsWith('app:') ? 'app' : operation, appNames: new Map() };
   const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
   return entry ? { operation: `app:${entry.key}`, appNames: new Map([[entry.key, entry.name.slice(0, 40)]]) } : { operation: 'app', appNames: new Map() };
 }
 
-/** The App names a kept operation's title is written with, read again from what was kept (a connection gone since does not change it). */
-async function keptNames(operation: string): Promise<Map<string, string>> {
-  if (!operation.startsWith('app:')) return new Map();
-  return (await checkedOperation(operation)).appNames;
-}
+/** Universe's own GitHub, by the name everyone knows it by: fixed, so a note kept about it keeps its title whatever changes since. */
+const GITHUB_NAMES: ReadonlyMap<string, string> = new Map([['github', 'GitHub']]);
 
 // ---------------------------------------------------------------- intake
 
@@ -252,7 +249,19 @@ function receiptOf(row: KeptRow, title: string, wordsPreview: string): NoteOutco
   };
 }
 
-const KEPT_SELECT = { id: true, kind: true, area: true, operation: true, failure: true, retried: true, effect: true, takeBackSealed: true, takenBackAt: true } as const;
+const KEPT_SELECT = {
+  id: true,
+  kind: true,
+  area: true,
+  operation: true,
+  failure: true,
+  retried: true,
+  effect: true,
+  takeBackSealed: true,
+  takenBackAt: true,
+  // The title its problem was kept under: a replay names the App as it was named then
+  problem: { select: { title: true } },
+} as const;
 
 /**
  * Keeps one note and counts it into its problem (the same kind, area, tool and failure), or starts one. A note on a problem marked fixed
@@ -285,7 +294,13 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
     const kept = await tx.brickReportNote.findUnique({ where: { botId_ref: { botId: bot.id, ref: input.ref } }, select: KEPT_SELECT });
     // The same title as the first time, from the operation kept then (GitHub disconnected since must not turn it into "an App")
     if (kept) {
-      const title = kept.operation === note.operation ? note.title : reportTitle({ area: kept.area as ReportArea, operation: kept.operation, failure: kept.failure as ReportFailure }, await keptNames(kept.operation));
+      // Read in this transaction only (no other connection is taken while it holds one); a catalog entry since removed or taken by
+      // another App never renames it: the problem's kept title, else Universe's GitHub by its fixed name, else no App name at all
+      const title =
+        kept.operation === note.operation
+          ? note.title
+          : (kept.problem?.title ??
+            reportTitle({ area: kept.area as ReportArea, operation: kept.operation, failure: kept.failure as ReportFailure }, kept.operation === 'app:github' ? GITHUB_NAMES : new Map()));
       return receiptOf(kept, title, wordsPreview);
     }
     const today = await tx.brickReportNote.count({ where: { botId: bot.id, day } });

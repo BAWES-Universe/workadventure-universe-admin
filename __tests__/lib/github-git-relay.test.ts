@@ -372,6 +372,8 @@ describe('reading a git address and a push', () => {
     expect(readRelayPath(['acme', 'tools', 'git-receive-pack'])).toEqual({ repo: 'acme/tools', step: 'git-receive-pack' });
     expect(readRelayPath(['acme', 'tools.git', 'info', 'lfs', 'objects'])).toBeNull();
     expect(readRelayPath(['..', 'x', 'info', 'refs'])).toBeNull();
+    for (const name of ['.', '..', '..git', '...git']) expect(readRelayPath(['acme', name, 'info', 'refs'])).toBeNull();
+    expect(readRelayPath(['acme', '.github.git', 'info', 'refs'])).toEqual({ repo: 'acme/.github', step: 'info/refs' });
     expect(readRelayPath(['acme', 'tools.git', 'HEAD'])).toBeNull();
   });
 
@@ -467,6 +469,32 @@ describe('reading a git address and a push', () => {
     const outcome = await relayGit(PASS, { repo: 'acme/tools', step: 'info/refs' }, { method: 'GET', search: '?service=git-upload-pack', contentType: null, contentEncoding: null, gitProtocol: null, body: null }, refused);
     expect(outcome).toMatchObject({ status: 'key_refused' });
     expect(access.tokenRefused).toHaveBeenLastCalledWith('c', 'acme/tools', expect.objectContaining({ token: 'github_pat_repo', repoKey: true }));
+  });
+
+  it('answers a token GitHub turns away while a push is checked (the compare) as a refused key, never as an overwrite', async () => {
+    const access = jest.requireMock('@/lib/github/access') as { tokenForRepo: jest.Mock; tokenRefused: jest.Mock };
+    access.tokenForRepo.mockResolvedValueOnce({ status: 'ok', token: 'github_pat_repo', login: null, repoKey: true, keyCipher: 'c1' });
+    access.tokenRefused.mockResolvedValueOnce('forgotten');
+    const line = (text: string) => `${(text.length + 4).toString(16).padStart(4, '0')}${text}`;
+    // Moves an existing branch to a commit GitHub already has (an empty pack): only GitHub's compare can tell whether it builds on it
+    const header = Buffer.alloc(12);
+    header.write('PACK', 0, 'ascii');
+    header.writeUInt32BE(2, 4);
+    header.writeUInt32BE(0, 8);
+    const body = Buffer.concat([Buffer.from(`${line(`${'a'.repeat(40)} ${'b'.repeat(40)} refs/heads/main\0report-status\n`)}0000`), header, Buffer.alloc(20)]);
+    const github = jest.fn(async (url: string) =>
+      url.startsWith('https://api.github.com/') ? new Response('{"message":"Bad credentials"}', { status: 401 }) : new Response('', { status: 500 }),
+    ) as unknown as typeof fetch & jest.Mock;
+    const outcome = await relayGit(
+      PASS,
+      { repo: 'acme/tools', step: 'git-receive-pack' },
+      { method: 'POST', search: '', contentType: 'application/x-git-receive-pack-request', contentEncoding: null, gitProtocol: null, body },
+      github,
+    );
+    expect(outcome).toEqual({ status: 'key_refused', cleanup: 'forgotten' });
+    expect(access.tokenRefused).toHaveBeenLastCalledWith('c', 'acme/tools', expect.objectContaining({ token: 'github_pat_repo', keyCipher: 'c1' }));
+    // Nothing was pushed
+    expect(github.mock.calls.every(([url]) => String(url).startsWith('https://api.github.com/'))).toBe(true);
   });
 
   it('carries what became of the refused key (a newer one saved meanwhile is the next try), and sends nothing with a key it can’t read', async () => {

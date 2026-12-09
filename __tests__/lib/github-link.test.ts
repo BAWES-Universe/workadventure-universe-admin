@@ -161,6 +161,13 @@ describe('what the Brick may do with each GitHub action (second guard after the 
   it('lists only the tools on one repository while the sign-in needs Reconnect and a key for one repository is saved', async () => {
     jest.mocked(gitHubToken).mockResolvedValue({ status: 'reconnect', reason: 'refused' });
     expect(await listed()).toEqual([]);
+    // The sign-in could not be renewed just now and no key is saved: GitHub can't be reached
+    jest.mocked(gitHubToken).mockResolvedValueOnce({ status: 'unavailable' });
+    expect((await list()).status).toBe('unavailable');
+    // With a key saved, the tools on one repository are still listed
+    jest.mocked(prisma.gitHubRepoKey.count).mockResolvedValueOnce(1);
+    jest.mocked(gitHubToken).mockResolvedValueOnce({ status: 'unavailable' });
+    expect(await listed()).toContain('github_read_file');
     jest.mocked(prisma.gitHubRepoKey.count).mockResolvedValue(1);
     try {
       const names = await listed();

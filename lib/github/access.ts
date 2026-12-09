@@ -28,7 +28,7 @@ export { listRepoKeys } from '@/lib/github/connection';
  * the bot server.
  */
 
-const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 
 /** "owner/name" as GitHub writes it (a trailing .git taken off), or null when it is not one. */
 export function cleanRepo(value: unknown): string | null {
@@ -311,15 +311,35 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
   const token = await gitHubToken(connection.id, fetchImpl);
   const signIn = token.status === 'ok' ? token.token : null;
   const login = token.status === 'ok' ? token.login : auth?.login ?? null;
-  const lookId = `${ownerId}|${repoKeyOf(repo)}|${signIn ? 'in' : 'out'}`;
+  // The saved key first: it decides what the card says, and Remove needs its id even when GitHub can't be asked
+  const saved = await savedKey(connection.id, repo);
+  const hasKey = saved.status !== 'none';
+  const keyId = saved.status !== 'none' ? keyIdOf(saved.cipher) : undefined;
+  // Kept per sign-in (a hash of its token): a new sign-in, or another GitHub account, never reads what the old one saw
+  const who = signIn ? createHash('sha256').update(`github-look:${signIn}`).digest('hex').slice(0, 24) : 'none';
+  const lookId = `${ownerId}|${repoKeyOf(repo)}|${who}`;
   const now = Date.now();
   const before = keptLook(lookId, now);
   const seen = before?.seen ?? (await accountOf(signIn, repo.split('/')[0], login, fetchImpl));
-  if (!seen) return null;
+  if (!seen) {
+    if (saved.status === 'none') return null;
+    // GitHub can't say whose account it is just now: the key's state and its id are still told, with no pages to open
+    return {
+      state: saved.status === 'ok' ? 'key' : 'key_unreadable',
+      repo,
+      account: repo.split('/')[0],
+      accountType: 'Organization',
+      yours: false,
+      partly: false,
+      letInUrl: null,
+      keyPageUrl: null,
+      shareUrl: null,
+      hasKey,
+      keyId,
+    };
+  }
   const look: KeptLook = before ?? { at: now, seen };
   if (!before) keepLook(lookId, look);
-  const saved = await savedKey(connection.id, repo);
-  const hasKey = saved.status !== 'none';
   const base = {
     repo: `${seen.account}/${repo.split('/')[1]}`,
     account: seen.account,
@@ -330,7 +350,7 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
     keyPageUrl: seen.accountType === 'Organization' || seen.yours ? keyPageUrl(repo, seen.account) : null,
     shareUrl: installUrl(app),
     hasKey,
-    ...(saved.status !== 'none' ? { keyId: keyIdOf(saved.cipher) } : {}),
+    ...(keyId ? { keyId } : {}),
   };
   // A saved key is what a Brick's next try on this repository runs with (tokenForRepo), whatever the sign-in may do: the card says the
   // key's state, so it never says "in" for a sign-in the retry would not use. Removing the key hands the repository back to the sign-in
@@ -436,15 +456,17 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
   const me = await gitHubRequest<{ login?: string }>(key, '/user', {}, fetchImpl).catch(() => null);
   if (!me) return { status: 'unavailable' };
   // GitHub down or busy is no word about the key: only a plain no (401, 403) says it does not take it
-  if (me.status >= 500 || me.status === 429) return { status: 'unavailable' };
+  if (me.status >= 500 || me.rateLimited) return { status: 'unavailable' };
   if (!me.ok || typeof me.data.login !== 'string') return { status: 'refused' };
   const [owner, name] = repo.split('/');
   const there = await gitHubRequest<{ full_name?: string; permissions?: { push?: boolean } }>(key, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, {}, fetchImpl).catch(() => null);
   if (!there) return { status: 'unavailable' };
+  // GitHub's limit (a 403 can be one) says nothing about the key: try again in a while
+  if (there.rateLimited) return { status: 'unavailable' };
   if (there.status === 404 || there.status === 403) return { status: 'not_this_repo' };
   // The repository was renamed or moved (GitHub's 301, never followed with a key on it): the person is asked for its current owner/name
   if (there.status === 301 || there.status === 302 || there.status === 307 || there.status === 308) return { status: 'moved' };
-  if (!there.ok) return there.status >= 500 || there.status === 429 ? { status: 'unavailable' } : { status: 'refused' };
+  if (!there.ok) return there.status >= 500 ? { status: 'unavailable' } : { status: 'refused' };
   if (there.data.permissions?.push !== true) return { status: 'read_only' };
   const kept = typeof there.data.full_name === 'string' && cleanRepo(there.data.full_name) ? there.data.full_name : repo;
   const keyCipher = encryptApiKey(key);
@@ -472,11 +494,12 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
  * The token a call on `repo` runs with: the person's key for just this repository when they saved one, otherwise their sign-in (or
  * the key of their own that replaces it). `repoKey` says which, so a refusal of it is put on the key and not on the sign-in.
  */
-export type RepoTokenOutcome = (TokenOutcome & { repoKey?: boolean }) | { status: 'key_unreadable' };
+/** `keyCipher`: the stored value the key was read from, so a refusal of it removes that very key and never one saved since. */
+export type RepoTokenOutcome = (TokenOutcome & { repoKey?: boolean; keyCipher?: string }) | { status: 'key_unreadable' };
 
 export async function tokenForRepo(connectionId: string, repo: unknown, fetchImpl: FetchLike = fetch): Promise<RepoTokenOutcome> {
   const saved = await savedKey(connectionId, repo);
-  if (saved.status === 'ok') return { status: 'ok', token: saved.key, login: null, repoKey: true };
+  if (saved.status === 'ok') return { status: 'ok', token: saved.key, login: null, repoKey: true, keyCipher: saved.cipher };
   // A key is saved but can't be read: nothing runs with the sign-in in its place (the person chose the key for this repository)
   if (saved.status === 'unreadable') return { status: 'key_unreadable' };
   return gitHubToken(connectionId, fetchImpl);
@@ -489,8 +512,8 @@ export async function tokenForRepo(connectionId: string, repo: unknown, fetchImp
 export type KeyCleanup = 'forgotten' | 'replaced' | 'unreadable';
 
 /** GitHub refused a token outright (401): a key for one repository is forgotten, the sign-in is marked for a new sign-in. */
-export async function tokenRefused(connectionId: string, repo: unknown, token: { token: string; repoKey?: boolean }): Promise<KeyCleanup | null> {
-  if (token.repoKey) return repoKeyRefused(connectionId, repo, token.token);
+export async function tokenRefused(connectionId: string, repo: unknown, token: { token: string; repoKey?: boolean; keyCipher?: string }): Promise<KeyCleanup | null> {
+  if (token.repoKey) return repoKeyRefused(connectionId, repo, token.token, token.keyCipher);
   await gitHubTokenRefused(connectionId, token.token);
   return null;
 }
@@ -533,24 +556,28 @@ export async function dropRepoKey(connectionId: string, rawRepo: unknown, keyId?
  * GitHub turned a key for one repository away outright (401): it is forgotten, only while it is still the key that was refused. The row is
  * deleted by the very stored value the refused key was read from, so a newer key saved between the read and the delete is never removed.
  */
-export async function repoKeyRefused(connectionId: string, rawRepo: unknown, refusedKey: string): Promise<KeyCleanup> {
+export async function repoKeyRefused(connectionId: string, rawRepo: unknown, refusedKey: string, usedCipher?: string): Promise<KeyCleanup> {
   const repo = cleanRepo(rawRepo);
   if (!repo) return 'forgotten';
-  const now = await savedKey(connectionId, repo);
-  if (now.status === 'none') return 'forgotten';
-  // What is saved now can't be read: the next try stops there (the person is asked to save a new key or remove it)
-  if (now.status === 'unreadable') return 'unreadable';
-  if (now.key !== refusedKey) return 'replaced';
-  const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo), keyCipher: now.cipher } });
-  // Not there any more under that value: a newer key took its place between the read and the delete
+  // The stored value the call read the key from: only that one goes. Read again here only when the caller did not say (the same key
+  // saved again meanwhile gets a new stored value, and is kept)
+  let cipher = usedCipher;
+  if (!cipher) {
+    const now = await savedKey(connectionId, repo);
+    if (now.status === 'none') return 'forgotten';
+    if (now.status === 'unreadable') return 'unreadable';
+    if (now.key !== refusedKey) return 'replaced';
+    cipher = now.cipher;
+  }
+  const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo), keyCipher: cipher } });
   if (gone.count > 0) return 'forgotten';
+  // Not there under that value: removed meanwhile, or another key took its place
   const after = await savedKey(connectionId, repo);
   return after.status === 'none' ? 'forgotten' : after.status === 'unreadable' ? 'unreadable' : 'replaced';
 }
 
 /* ------------------------------------------------------------------ the Brick's words */
 
-/** What the Brick reads after GitHub's no when the card is shown: plain words for the person, no settings path, no error code. */
 /**
  * What the Brick reads after GitHub's no when the card is shown: plain words for the person, no settings path, no error code.
  * `changedNothing` is the tool's own word that nothing happened on GitHub: only then does the Brick say so and simply try the same again.

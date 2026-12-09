@@ -176,7 +176,8 @@ function labelList(value: unknown): string[] | undefined {
   return value as string[];
 }
 
-const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+/** owner/name; a name of only . or .. would step out of /repos once the address is read (GitHub allows neither). */
+const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 
 function repoPath(value: unknown): string {
   if (typeof value !== 'string' || !REPO_RE.test(value.trim())) throw new ToolError('Give the repository as owner/name.');
@@ -228,16 +229,21 @@ function workflowInputs(value: unknown): Record<string, string> | undefined {
   return inputs;
 }
 
-const filePath = (path: string) =>
-  path
-    .replace(/^\/+/, '')
-    .split('/')
-    .filter(Boolean)
-    .map(encodeURIComponent)
-    .join('/');
+/** A `.` or `..` part would step out of the repository once the address is read (a key saved for one repository goes along). */
+const STEP_OUT = /^\.{1,2}$/;
 
-/** A ref name as it goes in a path (branch names keep their slashes). */
-const refPath = (ref: string) => ref.split('/').map(encodeURIComponent).join('/');
+const filePath = (path: string) => {
+  const parts = path.replace(/^\/+/, '').split('/').filter(Boolean);
+  if (parts.some((part) => STEP_OUT.test(part))) throw new ToolError('A path may not have . or .. in it: give it from the top of the repository.');
+  return parts.map(encodeURIComponent).join('/');
+};
+
+/** A ref name as it goes in a path (branch names keep their slashes; git allows no . or .. part in them either). */
+const refPath = (ref: string) => {
+  const parts = ref.split('/');
+  if (parts.some((part) => STEP_OUT.test(part))) throw new ToolError('A branch name may not have . or .. in it.');
+  return parts.map(encodeURIComponent).join('/');
+};
 
 const cut = (value: string, max = MAX_TEXT) => (value.length > max ? `${value.slice(0, max)}\n… (cut: ${value.length - max} more characters)` : value);
 
@@ -247,6 +253,8 @@ const out = (value: unknown): ToolResult => ({ text: cut(typeof value === 'strin
 function refusal(answer: GitHubAnswer, what: string): ToolResult {
   const message = gitHubMessage(answer);
   if (answer.status === 401) return { text: 'GitHub no longer takes this sign-in. The owner needs to reconnect GitHub in Apps.', isError: true, unauthorized: true };
+  // GitHub's limit on how often it is asked (a 403 can be one): nothing about access, so no card; it works again in a while
+  if (answer.rateLimited) return { text: `GitHub is limiting how often it can be asked just now, so ${what} did not happen. Try again in a few minutes.`, isError: true };
   if (answer.status === 404 || answer.status === 403) {
     // Universe then looks at why (lib/github/link.ts, lib/github/access.ts) and adds plain words, and the person gets a card when it is a way in
     return {

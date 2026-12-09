@@ -114,8 +114,10 @@ run('Brick reports', () => {
     else process.env.BOT_SERVICE_TOKEN = envBefore;
     if (keyBefore === undefined) delete process.env.ENCRYPTION_KEY;
     else process.env.ENCRYPTION_KEY = keyBefore;
-    await prisma.brickReportNote.deleteMany({ where: { OR: [{ problemId: { in: [...problems] } }, { botId: { in: [...bricks] } }] } });
-    await prisma.brickReportProblem.deleteMany({ where: { id: { in: [...problems] } } });
+    // Only this run's own notes, then only the problems no other run's notes still hold (Universe's own GitHub is one shared problem,
+    // app:github, which another run on the same database may be using)
+    await prisma.brickReportNote.deleteMany({ where: { botId: { in: [...bricks] } } });
+    await prisma.brickReportProblem.deleteMany({ where: { id: { in: [...problems] }, notes: { none: {} } } });
     await prisma.user.deleteMany({ where: { id: { in: [sara, omar, boss] } } });
     await prisma.$disconnect();
   });
@@ -199,6 +201,25 @@ run('Brick reports', () => {
       expect(again.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
     } finally {
       await prisma.appConnection.deleteMany({ where: { id: github.id } });
+    }
+  });
+
+  it('sent again after its App was renamed in the catalog and its connection removed, the receipt keeps the first title (CodeRabbit)', async () => {
+    const [saraBrick] = await freshPair();
+    const key = `ren-${tag}`;
+    await prisma.appCatalogEntry.create({ data: { key, name: 'Report Mail', blurb: 'Test', serverUrl: 'https://example.test/mcp' } });
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/mcp', catalogKey: key } });
+    try {
+      const first = note(saraBrick, 'renamed', { area: 'apps', operation: 'app', appConnectionId: connection.id, failure: 'failed' });
+      expect((await send(first)).json.note).toMatchObject({ operation: `app:${key}`, title: 'Failed: Report Mail App' });
+      await prisma.appConnection.delete({ where: { id: connection.id } });
+      await prisma.appCatalogEntry.update({ where: { key }, data: { name: 'Other Mail' } });
+      const again = await send(first);
+      expect(again.json.again).toBe(true);
+      expect(again.json.note).toMatchObject({ operation: `app:${key}`, title: 'Failed: Report Mail App' });
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: connection.id } });
+      await prisma.appCatalogEntry.delete({ where: { key } });
     }
   });
 
