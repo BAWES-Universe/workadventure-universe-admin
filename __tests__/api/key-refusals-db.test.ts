@@ -164,6 +164,21 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await runOf(key)).toEqual({});
   });
 
+  it('takes the key the Brick runs on only when it is the owner\'s own, never a key that is someone else\'s', async () => {
+    const sara = await person('sara');
+    const other = await person('other');
+    const mine = await keyOf(sara.id);
+    const theirs = await keyOf(other.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Locked' });
+    // A key that is not Sara's is never held for her save, even when the Brick's row names it
+    const held = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${theirs} FOR UPDATE`;
+      await lockKeysOfRun(brick.id, prisma as never, theirs, sara.id);
+    });
+    await expect(held).resolves.toBeUndefined();
+    await lockKeysOfRun(brick.id, prisma, mine, sara.id);
+  });
+
   it('is taken out with the Brick when the Brick is purged', async () => {
     const sara = await person('sara');
     const providerId = await keyOf(sara.id);

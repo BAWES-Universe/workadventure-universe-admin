@@ -349,7 +349,7 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
 
     it('takes the keys holding its run before the Brick\'s own row, only when the save can move it', async () => {
       await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
-      expect(lockKeysOfRun).toHaveBeenCalledWith(BRICK_ID, expect.objectContaining({ $queryRaw: db.$queryRaw }), 'universe-ai');
+      expect(lockKeysOfRun).toHaveBeenCalledWith(BRICK_ID, expect.objectContaining({ $queryRaw: db.$queryRaw }), 'universe-ai', SARA.id);
       expect((lockKeysOfRun as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(db.$queryRaw.mock.invocationCallOrder[0]);
       (lockKeysOfRun as jest.Mock).mockClear();
       await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { name: 'Helper' } }), params());
@@ -363,6 +363,29 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', updatedById: SARA.id } });
       expect(clearBrickRefusals).not.toHaveBeenCalled();
       expect(dropOthersVisionKey).not.toHaveBeenCalled();
+    });
+
+    it('goes round once more with the key it is on now when another save moved it between the read and the hold', async () => {
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-2', ai_model: null }]);
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(response.status).toBe(200);
+      // First with the key read before ('universe-ai'), then with the key held ('key-2'); the save is written once
+      expect((lockKeysOfRun as jest.Mock).mock.calls.map((call) => call[2])).toEqual(['universe-ai', 'key-2']);
+      expect(db.bot.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('goes round once more when the database ends the save as the loser of a deadlock, and not for any other error', async () => {
+      (lockKeysOfRun as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('Raw query failed. Code: `40P01`. Message: `deadlock detected`'), { code: 'P2010' }));
+      db.bot.findUnique.mockResolvedValue({ ...brick, aiProviderRef: 'key-2' });
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-2', ai_model: null }]);
+      expect((await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params())).status).toBe(200);
+      expect(lockKeysOfRun).toHaveBeenCalledTimes(2);
+      (lockKeysOfRun as jest.Mock).mockClear();
+      db.bot.findUnique.mockResolvedValue(brick);
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: brick.aiProviderRef, ai_model: null }]);
+      (lockKeysOfRun as jest.Mock).mockRejectedValueOnce(new Error('connection lost'));
+      expect((await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params())).status).toBe(500);
+      expect(lockKeysOfRun).toHaveBeenCalledTimes(1);
     });
 
     it('compares with the model and key held under the lock, not the copy read before it', async () => {
