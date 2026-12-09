@@ -186,10 +186,19 @@ run('Brick reports', () => {
     const [saraBrick] = await freshPair();
     const github = await prisma.appConnection.create({ data: { ownerId: sara, name: 'GitHub', serverUrl: 'https://api.github.com', source: 'github', catalogKey: '@github' } });
     try {
-      const sent = await send(note(saraBrick, 'x', { area: 'apps', operation: 'app', appConnectionId: github.id, failure: 'not_allowed' }));
+      const first = note(saraBrick, 'x', { area: 'apps', operation: 'app', appConnectionId: github.id, failure: 'not_allowed' });
+      const sent = await send(first);
       expect(sent.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
-    } finally {
+      // Sent by the name it is kept under: the same operation and title
+      const byName = await send(note(saraBrick, 'x_by_name', { area: 'apps', operation: 'app:github', failure: 'not_allowed' }));
+      expect(byName.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+      // GitHub disconnected, then the same note sent again: the receipt keeps the first title
       await prisma.appConnection.delete({ where: { id: github.id } });
+      const again = await send(first);
+      expect(again.json.again).toBe(true);
+      expect(again.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: github.id } });
     }
   });
 

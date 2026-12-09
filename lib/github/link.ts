@@ -4,7 +4,7 @@ import { personKeyOf } from '@/lib/meter-values';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import type { FetchLike } from '@/lib/github/api';
 import { gitHubToken, GITHUB_SOURCE } from '@/lib/github/connection';
-import { GITHUB_TOOLS, isGitHubTool, repoOfCall, runGitHubTool } from '@/lib/github/tools';
+import { GITHUB_TOOLS, isGitHubTool, repoOfCall, runGitHubTool, takesOneRepo } from '@/lib/github/tools';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { offWords, refusalAnswer } from '@/lib/app-actions/link-guard';
 import { ACCESS_META_KEY, accessCase, accessWords, cleanRepo, connectionKind, REACHABLE_WORDS, tokenForRepo, tokenRefused, UNKNOWN_WORDS, type GitHubAccessCard } from '@/lib/github/access';
@@ -56,7 +56,7 @@ async function firstTime(input: { botId: string; ownerId: string; connectionId: 
  * card for the person (lib/github/access.ts). Never throws: when it cannot tell, the Brick is told so.
  */
 async function explainRefusal(
-  input: { connectionId: string; repo: unknown; token: string; usedRepoKey: boolean; status: 403 | 404 },
+  input: { connectionId: string; repo: unknown; token: string | null; usedRepoKey: boolean; status: 403 | 404; changedNothing: boolean; unreadableKey?: boolean },
   fetchImpl: FetchLike,
 ): Promise<{ words: string; card?: GitHubAccessCard }> {
   try {
@@ -64,7 +64,7 @@ async function explainRefusal(
     if (!repo) return { words: UNKNOWN_WORDS };
     const kind = await connectionKind(input.connectionId);
     const found = await accessCase({ repo, token: input.token, login: input.usedRepoKey ? null : kind.login, ownKey: kind.ownKey && !input.usedRepoKey, usedRepoKey: input.usedRepoKey, status: input.status }, fetchImpl);
-    if (found.kind === 'card') return { words: accessWords(found.card), card: found.card };
+    if (found.kind === 'card') return { words: accessWords(found.card, { changedNothing: input.changedNothing, unreadableKey: input.unreadableKey }), card: found.card };
     return { words: found.kind === 'reachable' ? REACHABLE_WORDS : UNKNOWN_WORDS };
   } catch (error) {
     console.error('[GitHub] Could not look at a refusal:', error instanceof Error ? error.message : 'unknown');
@@ -110,10 +110,14 @@ export async function linkGitHub(
     case 'notifications/initialized':
       return { status: 'done', answer: { status: 202, contentType: null, sessionId: null, body: '' } };
     case 'tools/list': {
-      // Not signed in (or the sign-in was lost): no tools, so the Brick does not offer what it cannot do
+      // Not signed in (or the sign-in was lost): only what a key saved for one repository can still run (tools on one repository), so
+      // the Brick neither offers what it cannot do nor hides what it can. No key: no tools until the owner signs in again
       const token = await gitHubToken(input.connectionId, fetchImpl);
       if (token.status === 'unavailable') return { status: 'unavailable' };
-      return { status: 'done', answer: rpc(id, { tools: token.status === 'ok' ? GITHUB_TOOLS.filter((tool) => judge!.judge(tool.name).setting !== 'off') : [] }) };
+      const allowed = GITHUB_TOOLS.filter((tool) => judge!.judge(tool.name).setting !== 'off');
+      if (token.status === 'ok') return { status: 'done', answer: rpc(id, { tools: allowed }) };
+      const keys = await prisma.gitHubRepoKey.count({ where: { connectionId: input.connectionId } });
+      return { status: 'done', answer: rpc(id, { tools: keys > 0 ? allowed.filter((tool) => takesOneRepo(tool.name)) : [] }) };
     }
     default: {
       const params = (input.message.params ?? {}) as { name?: unknown; arguments?: unknown };
@@ -128,6 +132,17 @@ export async function linkGitHub(
       const repo = repoOfCall(params.name, args);
       const token = await tokenForRepo(input.connectionId, repo, fetchImpl);
       if (token.status === 'unavailable') return { status: 'unavailable' };
+      // The key saved for this repository can't be read any more: nothing runs (not even with the sign-in in its place), and the person
+      // gets the key card to save a new one or remove it. Nothing is kept, so the same call may be asked again once it is fixed
+      if (token.status === 'key_unreadable') {
+        const signIn = await gitHubToken(input.connectionId, fetchImpl);
+        const why = await explainRefusal(
+          { connectionId: input.connectionId, repo, token: signIn.status === 'ok' ? signIn.token : null, usedRepoKey: true, status: 403, changedNothing: true, unreadableKey: true },
+          fetchImpl,
+        );
+        const text = why.card ? why.words : `Universe can no longer read the key the person saved for ${cleanRepo(repo)}, so nothing was sent to GitHub. Tell them in one short line that it has to be saved again, or removed to use their GitHub sign-in.`;
+        return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text }], isError: true, ...(why.card ? { _meta: { [ACCESS_META_KEY]: why.card } } : {}) }) };
+      }
       if (token.status === 'reconnect') {
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
       }
@@ -152,15 +167,21 @@ export async function linkGitHub(
       // go, so the same call may be asked again. A change GitHub made or may have made stays asked, so it is never made twice.
       if (result.changedNothing) await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
       // A key for one repository that GitHub no longer takes is forgotten; the sign-in itself is left alone
-      if (result.unauthorized) await tokenRefused(input.connectionId, repo, token);
+      const cleanup = result.unauthorized ? await tokenRefused(input.connectionId, repo, token) : null;
       if (result.unauthorized && token.repoKey) {
-        const words = `GitHub no longer takes the key the person saved for ${cleanRepo(repo)}, so Universe forgot it. Nothing was changed. Tell them in one short line, and that the next try uses their GitHub sign-in.`;
+        const words =
+          cleanup === 'replaced'
+            ? `GitHub no longer takes the key that was used for ${cleanRepo(repo)}, and the person has saved a newer one since. Nothing was changed. Tell them in one short line, and that the next try uses the newer key.`
+            : `GitHub no longer takes the key the person saved for ${cleanRepo(repo)}, so Universe forgot it. Nothing was changed. Tell them in one short line, and that the next try uses their GitHub sign-in.`;
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: words }], isError: true }) };
       }
       // The card is about the repository the call worked on; Make my own copy says no about the original, so it gets one too
       const about = repo ?? (params.name === 'github_fork_repo' ? args.repo : undefined);
       if (result.isError && result.denied && cleanRepo(about)) {
-        const why = await explainRefusal({ connectionId: input.connectionId, repo: about, token: token.token, usedRepoKey: token.repoKey === true, status: result.denied }, fetchImpl);
+        const why = await explainRefusal(
+          { connectionId: input.connectionId, repo: about, token: token.token, usedRepoKey: token.repoKey === true, status: result.denied, changedNothing: result.changedNothing === true },
+          fetchImpl,
+        );
         return {
           status: 'done',
           answer: rpc(id, { content: [{ type: 'text', text: `${result.text} ${why.words}` }], isError: true, ...(why.card ? { _meta: { [ACCESS_META_KEY]: why.card } } : {}) }),

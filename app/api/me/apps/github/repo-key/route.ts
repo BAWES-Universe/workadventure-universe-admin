@@ -23,6 +23,7 @@ const NOT_SAVED: Record<string, { error: string; status: number }> = {
   read_only: { error: 'This key can only read that repository. Its account needs to be able to change it', status: 400 },
   not_one_repo_key: { error: 'Paste a fine-grained key (it starts with github_pat_) made for just this repository', status: 400 },
   too_many: { error: `Universe keeps up to ${MAX_REPO_KEYS} keys like this. Remove one under Apps, GitHub first`, status: 409 },
+  moved: { error: 'That repository was renamed or moved on GitHub. Use its current owner/name', status: 400 },
   bad_repo: { error: NOT_FOUND, status: 404 },
   gone: { error: NOT_FOUND, status: 404 },
   unavailable: { error: 'GitHub could not be reached just now', status: 502 },

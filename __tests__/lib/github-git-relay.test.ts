@@ -465,8 +465,21 @@ describe('reading a git address and a push', () => {
     jest.mocked(gitHubTokenRefused).mockClear();
     const refused = (async () => new Response('Bad credentials', { status: 401 })) as unknown as typeof fetch;
     const outcome = await relayGit(PASS, { repo: 'acme/tools', step: 'info/refs' }, { method: 'GET', search: '?service=git-upload-pack', contentType: null, contentEncoding: null, gitProtocol: null, body: null }, refused);
-    expect(outcome).toEqual({ status: 'key_refused' });
+    expect(outcome).toMatchObject({ status: 'key_refused' });
     expect(access.tokenRefused).toHaveBeenLastCalledWith('c', 'acme/tools', expect.objectContaining({ token: 'github_pat_repo', repoKey: true }));
+  });
+
+  it('carries what became of the refused key (a newer one saved meanwhile is the next try), and sends nothing with a key it can’t read', async () => {
+    const access = jest.requireMock('@/lib/github/access') as { tokenForRepo: jest.Mock; tokenRefused: jest.Mock };
+    access.tokenForRepo.mockResolvedValueOnce({ status: 'ok', token: 'github_pat_repo', login: null, repoKey: true });
+    access.tokenRefused.mockResolvedValueOnce('replaced');
+    const refused = (async () => new Response('Bad credentials', { status: 401 })) as unknown as typeof fetch;
+    const get = { method: 'GET', search: '?service=git-upload-pack', contentType: null, contentEncoding: null, gitProtocol: null, body: null };
+    expect(await relayGit(PASS, { repo: 'acme/tools', step: 'info/refs' }, get, refused)).toEqual({ status: 'key_refused', cleanup: 'replaced' });
+    access.tokenForRepo.mockResolvedValueOnce({ status: 'key_unreadable' });
+    const noGitHub = jest.fn() as unknown as typeof fetch & jest.Mock;
+    expect(await relayGit(PASS, { repo: 'acme/tools', step: 'info/refs' }, get, noGitHub)).toEqual({ status: 'key_unreadable' });
+    expect(noGitHub).not.toHaveBeenCalled();
   });
 });
 

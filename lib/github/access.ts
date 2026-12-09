@@ -56,7 +56,7 @@ export interface GitHubAccessCard {
 export const ACCESS_META_KEY = 'universe/github_access';
 
 /** Where the repository stands for this person now, as the card shows it. */
-export type AccessState = 'in' | 'key' | 'waiting' | 'not_let_in' | 'read_only' | 'unknown';
+export type AccessState = 'in' | 'key' | 'key_unreadable' | 'waiting' | 'not_let_in' | 'read_only' | 'unknown';
 
 export interface AccessLook {
   state: AccessState;
@@ -75,8 +75,12 @@ export interface AccessLook {
   hasKey: boolean;
 }
 
-/** The rights a Brick needs on one repository, as GitHub's new-token page takes them (least that does the Brick's GitHub work). */
-const KEY_RIGHTS: Readonly<Record<string, 'read' | 'write'>> = { contents: 'write', pull_requests: 'write', issues: 'write', actions: 'read', statuses: 'read' };
+/**
+ * The rights a Brick needs on one repository, as GitHub's new-token page takes them: the same as Universe's App asks for (lib/github/app.ts),
+ * so a key does what the App would. Actions is write: running a workflow and running a check again need it (GitHub REST, "Create a
+ * workflow dispatch event", "Re-run a workflow").
+ */
+const KEY_RIGHTS: Readonly<Record<string, 'read' | 'write'>> = { contents: 'write', pull_requests: 'write', issues: 'write', actions: 'write', statuses: 'read' };
 
 /**
  * GitHub's page for a new fine-grained key, filled in (GitHub's template URL, changelog 26 Aug 2025): its name, what it is for, the account
@@ -150,6 +154,8 @@ async function seenBy(token: string | null, repo: string, fetchImpl: FetchLike):
 type Place = 'in' | 'partly' | 'none';
 
 const MAX_LISTED_PAGES = 10;
+/** The person's installations are read this many pages of 100 at most; past that it cannot be told from here. */
+const MAX_INSTALLATION_PAGES = 5;
 
 interface InstallationRow {
   id?: number;
@@ -160,10 +166,17 @@ interface InstallationRow {
 async function placeFor(token: string | null, repo: string, fetchImpl: FetchLike): Promise<Place | null> {
   if (!token) return null;
   const [owner] = repo.split('/');
-  const listed = await gitHubRequest<{ installations?: InstallationRow[] }>(token, '/user/installations?per_page=100', {}, fetchImpl).catch(() => null);
-  if (!listed?.ok) return null;
-  const row = (listed.data.installations ?? []).find((one) => typeof one.id === 'number' && one.account?.login?.toLowerCase() === owner.toLowerCase());
-  if (!row) return 'none';
+  // GitHub lists 100 installations a page: the owner's may be on a later one, so "none" is said only once the whole list was read
+  let row: InstallationRow | undefined;
+  for (let page = 1; !row; page += 1) {
+    if (page > MAX_INSTALLATION_PAGES) return null;
+    const listed = await gitHubRequest<{ total_count?: number; installations?: InstallationRow[] }>(token, `/user/installations?per_page=100&page=${page}`, {}, fetchImpl).catch(() => null);
+    if (!listed?.ok) return null;
+    const rows = listed.data.installations ?? [];
+    row = rows.find((one) => typeof one.id === 'number' && one.account?.login?.toLowerCase() === owner.toLowerCase());
+    if (!row && (rows.length < 100 || page * 100 >= (listed.data.total_count ?? 0))) return 'none';
+  }
+  if (!row) return null;
   if (row.repository_selection === 'all') return 'in';
   const wanted = repo.toLowerCase();
   for (let page = 1; page <= MAX_LISTED_PAGES; page += 1) {
@@ -213,11 +226,13 @@ export async function accessCase(
     return answer === false ? card('read_only') : answer === true ? { kind: 'reachable' } : unknown;
   };
   // A key for just this repository said no. A 403 is the key short of rights (GitHub answers a protected branch or a rule with other
-  // codes); a 404 is the key not reaching the repository, unless the key reads it fine, when it is what was asked that is not there
+  // codes); a 404 is the key not reaching the repository (GitHub hides it from the key too), unless the key reads it fine, when it is
+  // what was asked that is not there. A look that fails tells nothing about the key: it is not called refused then
   if (input.usedRepoKey) {
     if (input.status === 403) return card('key_refused');
-    const answer = await canChange(input.token, repo, fetchImpl);
-    return answer === null ? card('key_refused') : answer ? { kind: 'reachable' } : card('read_only');
+    const sight = await seenBy(input.token, repo, fetchImpl);
+    if (sight === null) return unknown;
+    return sight === 'hidden' ? card('key_refused') : sight === 'push' ? { kind: 'reachable' } : card('read_only');
   }
   // A key of the person's own works wherever they may work: the App's place does not matter, only what they may do there
   if (input.ownKey) return may();
@@ -258,7 +273,8 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
   const login = token.status === 'ok' ? token.login : auth?.login ?? null;
   const seen = await accountOf(signIn, repo.split('/')[0], login, fetchImpl);
   if (!seen) return null;
-  const hasKey = !!(await prisma.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId: connection.id, repo: repoKeyOf(repo) } }, select: { id: true } }));
+  const saved = await savedKey(connection.id, repo);
+  const hasKey = saved.status !== 'none';
   const base = {
     repo: `${seen.account}/${repo.split('/')[1]}`,
     account: seen.account,
@@ -270,6 +286,10 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
     shareUrl: installUrl(app),
     hasKey,
   };
+  // A saved key is what a Brick's next try on this repository runs with (tokenForRepo), whatever the sign-in may do: the card says the
+  // key's state, so it never says "in" for a sign-in the retry would not use. Removing the key hands the repository back to the sign-in
+  if (saved.status === 'unreadable') return { ...base, partly: false, state: 'key_unreadable' };
+  if (saved.status === 'ok') return { ...base, partly: false, state: 'key' };
   if (auth?.ownKey) {
     const may = await canChange(signIn, repo, fetchImpl);
     return { ...base, partly: false, state: may === null ? 'unknown' : may ? 'in' : 'read_only' };
@@ -279,7 +299,6 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
   const place = await placeFor(signIn, repo, fetchImpl);
   const sight = place === 'in' ? await seenBy(signIn, repo, fetchImpl) : null;
   if (sight === 'push') return { ...base, partly: false, state: 'in' };
-  if (hasKey) return { ...base, partly: false, state: 'key' };
   if (sight === 'read') return { ...base, partly: false, state: 'read_only' };
   if (place === null || (place === 'in' && sight === null)) return { ...base, partly: false, state: 'unknown' };
   const partly = place === 'partly';
@@ -291,22 +310,28 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
 
 /* ------------------------------------------------------------------ keys for one repository */
 
-/** The key saved for this repository on this connection, or null. */
-export async function repoKeyFor(connectionId: string, rawRepo: unknown): Promise<string | null> {
+/**
+ * The key saved for this repository on this connection: none, the key (with the stored value it was read from), or one Universe can no
+ * longer read (its encryption key changed). An unreadable key is never taken for none: the sign-in is not used in its place, and the
+ * person is asked to save a new key or remove it.
+ */
+export type SavedKey = { status: 'none' } | { status: 'ok'; key: string; cipher: string } | { status: 'unreadable'; cipher: string };
+
+export async function savedKey(connectionId: string, rawRepo: unknown): Promise<SavedKey> {
   const repo = cleanRepo(rawRepo);
-  if (!repo) return null;
+  if (!repo) return { status: 'none' };
   const row = await prisma.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(repo) } }, select: { keyCipher: true } });
-  if (!row) return null;
+  if (!row) return { status: 'none' };
   try {
-    return decryptApiKey(row.keyCipher);
+    return { status: 'ok', key: decryptApiKey(row.keyCipher), cipher: row.keyCipher };
   } catch {
-    return null;
+    return { status: 'unreadable', cipher: row.keyCipher };
   }
 }
 
 export type RepoKeyOutcome =
   | { status: 'saved'; repo: string; login: string }
-  | { status: 'refused' | 'not_this_repo' | 'read_only' | 'unavailable' | 'bad_repo' | 'not_one_repo_key' | 'too_many' | 'gone' };
+  | { status: 'refused' | 'not_this_repo' | 'read_only' | 'unavailable' | 'bad_repo' | 'not_one_repo_key' | 'too_many' | 'gone' | 'moved' };
 
 /** GitHub's fine-grained keys start so: only they can be held to chosen repositories. A classic key reaches everything its account can. */
 export const ONE_REPO_KEY_PREFIX = 'github_pat_';
@@ -357,12 +382,16 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
   if (!isOneRepoKey(key)) return { status: 'not_one_repo_key' };
   const me = await gitHubRequest<{ login?: string }>(key, '/user', {}, fetchImpl).catch(() => null);
   if (!me) return { status: 'unavailable' };
+  // GitHub down or busy is no word about the key: only a plain no (401, 403) says it does not take it
+  if (me.status >= 500 || me.status === 429) return { status: 'unavailable' };
   if (!me.ok || typeof me.data.login !== 'string') return { status: 'refused' };
   const [owner, name] = repo.split('/');
   const there = await gitHubRequest<{ full_name?: string; permissions?: { push?: boolean } }>(key, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, {}, fetchImpl).catch(() => null);
   if (!there) return { status: 'unavailable' };
   if (there.status === 404 || there.status === 403) return { status: 'not_this_repo' };
-  if (!there.ok) return there.status >= 500 ? { status: 'unavailable' } : { status: 'refused' };
+  // The repository was renamed or moved (GitHub's 301, never followed with a key on it): the person is asked for its current owner/name
+  if (there.status === 301 || there.status === 302 || there.status === 307 || there.status === 308) return { status: 'moved' };
+  if (!there.ok) return there.status >= 500 || there.status === 429 ? { status: 'unavailable' } : { status: 'refused' };
   if (there.data.permissions?.push !== true) return { status: 'read_only' };
   const kept = typeof there.data.full_name === 'string' && cleanRepo(there.data.full_name) ? there.data.full_name : repo;
   const keyCipher = encryptApiKey(key);
@@ -390,17 +419,39 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
  * The token a call on `repo` runs with: the person's key for just this repository when they saved one, otherwise their sign-in (or
  * the key of their own that replaces it). `repoKey` says which, so a refusal of it is put on the key and not on the sign-in.
  */
-export async function tokenForRepo(connectionId: string, repo: unknown, fetchImpl: FetchLike = fetch): Promise<TokenOutcome & { repoKey?: boolean }> {
-  const key = cleanRepo(repo) ? await repoKeyFor(connectionId, repo) : null;
-  if (key) return { status: 'ok', token: key, login: null, repoKey: true };
+export type RepoTokenOutcome = (TokenOutcome & { repoKey?: boolean }) | { status: 'key_unreadable' };
+
+export async function tokenForRepo(connectionId: string, repo: unknown, fetchImpl: FetchLike = fetch): Promise<RepoTokenOutcome> {
+  const saved = await savedKey(connectionId, repo);
+  if (saved.status === 'ok') return { status: 'ok', token: saved.key, login: null, repoKey: true };
+  // A key is saved but can't be read: nothing runs with the sign-in in its place (the person chose the key for this repository)
+  if (saved.status === 'unreadable') return { status: 'key_unreadable' };
   return gitHubToken(connectionId, fetchImpl);
 }
 
+/**
+ * What became of a key for one repository that GitHub turned away: forgotten (the next try uses the sign-in), or already replaced by a
+ * newer key saved meanwhile (the next try uses that one).
+ */
+export type KeyCleanup = 'forgotten' | 'replaced';
+
 /** GitHub refused a token outright (401): a key for one repository is forgotten, the sign-in is marked for a new sign-in. */
-export async function tokenRefused(connectionId: string, repo: unknown, token: { token: string; repoKey?: boolean }): Promise<void> {
-  if (token.repoKey) await repoKeyRefused(connectionId, repo, token.token);
-  else await gitHubTokenRefused(connectionId, token.token);
+export async function tokenRefused(connectionId: string, repo: unknown, token: { token: string; repoKey?: boolean }): Promise<KeyCleanup | null> {
+  if (token.repoKey) return repoKeyRefused(connectionId, repo, token.token);
+  await gitHubTokenRefused(connectionId, token.token);
+  return null;
 }
+
+/** The words for a computer (git relay, pull request) after GitHub turned a saved key away, by what became of it. */
+export function keyRefusedMessage(cleanup: KeyCleanup | null): string {
+  return cleanup === 'replaced'
+    ? 'GitHub no longer takes the key that was used for this repository, and the owner has saved a newer one since. Try again: the next try uses the newer key.'
+    : "GitHub no longer takes the key the owner saved for this repository, so Universe forgot it. Try again: the next try uses the owner's GitHub sign-in.";
+}
+
+/** The words for a computer when the key the owner saved for this repository can no longer be read by Universe. */
+export const KEY_UNREADABLE_MESSAGE =
+  "Universe can no longer read the key the owner saved for this repository, so nothing was sent to GitHub. The owner needs to save a new key for it, or remove it to use their GitHub sign-in (Apps, GitHub).";
 
 /** Remove: the key for this repository is forgotten (only GitHub can delete the key itself). True when one was there. */
 export async function dropRepoKey(connectionId: string, rawRepo: unknown): Promise<boolean> {
@@ -410,27 +461,46 @@ export async function dropRepoKey(connectionId: string, rawRepo: unknown): Promi
   return gone.count > 0;
 }
 
-/** GitHub turned a key for one repository away outright (401): it is forgotten, only while it is still the key that was refused. */
-export async function repoKeyRefused(connectionId: string, rawRepo: unknown, refusedKey: string): Promise<void> {
+/**
+ * GitHub turned a key for one repository away outright (401): it is forgotten, only while it is still the key that was refused. The row is
+ * deleted by the very stored value the refused key was read from, so a newer key saved between the read and the delete is never removed.
+ */
+export async function repoKeyRefused(connectionId: string, rawRepo: unknown, refusedKey: string): Promise<KeyCleanup> {
   const repo = cleanRepo(rawRepo);
-  if (!repo) return;
-  const now = await repoKeyFor(connectionId, repo);
-  if (now === refusedKey) await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo) } });
+  if (!repo) return 'forgotten';
+  const now = await savedKey(connectionId, repo);
+  if (now.status === 'none') return 'forgotten';
+  if (now.status !== 'ok' || now.key !== refusedKey) return 'replaced';
+  const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo), keyCipher: now.cipher } });
+  // Not there any more under that value: a newer key took its place between the read and the delete
+  if (gone.count > 0) return 'forgotten';
+  return (await savedKey(connectionId, repo)).status === 'none' ? 'forgotten' : 'replaced';
 }
 
 /* ------------------------------------------------------------------ the Brick's words */
 
 /** What the Brick reads after GitHub's no when the card is shown: plain words for the person, no settings path, no error code. */
-export function accessWords(card: GitHubAccessCard): string {
+/**
+ * What the Brick reads after GitHub's no when the card is shown: plain words for the person, no settings path, no error code.
+ * `changedNothing` is the tool's own word that nothing happened on GitHub: only then does the Brick say so and simply try the same again.
+ * When an earlier step may have gone through (Commit files makes the files before GitHub refuses the branch), it checks GitHub first.
+ */
+export function accessWords(card: GitHubAccessCard, result: { changedNothing: boolean; unreadableKey?: boolean } = { changedNothing: true }): string {
   const name = card.repo.split('/')[1];
   const tail = 'Universe shows the person a card with the way in, so do not name settings pages, GitHub errors or codes. Keep the work you were doing in this chat, and do not ask for it again.';
+  const nothing = result.changedNothing ? 'Nothing was changed. ' : `Part of it may already have been done on GitHub (the tool's answer above says what). `;
+  const again = (when: string) =>
+    result.changedNothing ? `${when}, do the same again.` : `${when}, first look on GitHub at what is already there, then do only what is missing.`;
   switch (card.case) {
     case 'read_only':
-      return `The person can read ${card.repo} but not change it, and only its maintainers can change that. Nothing was changed. Tell them in one short line that you can't change ${name} for them and that their changes are safe with you. Offer to put the changes in their own copy of ${name} (Make my own copy, github_fork_repo) and to open a pull request from it. ${tail}`;
+      return `The person can read ${card.repo} but not change it, and only its maintainers can change that. ${nothing}Tell them in one short line that you can't change ${name} for them and that their changes are safe with you. Offer to put the changes in their own copy of ${name} (Make my own copy, github_fork_repo) and to open a pull request from it. ${tail}`;
     case 'key_refused':
-      return `It was tried with the key the person saved for ${card.repo}, and that key does not have the rights for it, or it ran out. Nothing was changed. Tell them in one short line that the key for ${name} can't do this, and that the card shows how to make a new one or let Universe in instead. Once they say it is done, try again. ${tail}`;
+      if (result.unreadableKey) {
+        return `The person saved a key for ${card.repo}, and Universe can no longer read it, so nothing was sent to GitHub. Tell them in one short line that the key for ${name} has to be saved again, and that the card lets them make a new one, or remove it and use their GitHub sign-in. ${again('Once they say it is done')} ${tail}`;
+      }
+      return `It was tried with the key the person saved for ${card.repo}, and that key does not have the rights for it, or it ran out. ${nothing}Tell them in one short line that the key for ${name} can't do this, and that the card lets them make a new one, or remove it and use their GitHub sign-in. ${again('Once they say it is done')} ${tail}`;
     default:
-      return `Universe is not let into ${card.repo} yet${card.partly ? ` (it is in ${card.account}, but ${name} is not ticked)` : ''}. Nothing was changed. Tell them in one short line that you can't reach ${name} yet and that their changes are safe with you. ${card.yours ? 'It is their own account, so they can let Universe in themselves from the card.' : `The card lets them let Universe in, or ask the owners of ${card.account} if they are not one; it also offers a key for just this repository.`} When they say it is in (or the chat says so), do the same again. ${tail}`;
+      return `Universe is not let into ${card.repo} yet${card.partly ? ` (it is in ${card.account}, but ${name} is not ticked)` : ''}. ${nothing}Tell them in one short line that you can't reach ${name} yet and that their changes are safe with you. ${card.yours ? 'It is their own account, so they can let Universe in themselves from the card.' : `The card lets them let Universe in, or ask the owners of ${card.account} if they are not one; it also offers a key for just this repository.`} ${again('When they say it is in (or the chat says so)')} ${tail}`;
   }
 }
 

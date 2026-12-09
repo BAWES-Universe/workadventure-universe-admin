@@ -1,5 +1,5 @@
 import { createGunzip } from 'zlib';
-import { tokenForRepo, tokenRefused } from '@/lib/github/access';
+import { tokenForRepo, tokenRefused, type KeyCleanup } from '@/lib/github/access';
 import type { FetchLike } from '@/lib/github/api';
 import { jobGitAccess } from '@/lib/github/git-login';
 import type { ComputerStep } from '@/lib/github/judge';
@@ -270,7 +270,8 @@ async function commitFollows(repo: string, oldId: string, newId: string, token: 
 export type RelayOutcome =
   | { status: 'pass'; response: Response }
   | { status: 'refused'; message: string; response: Response }
-  | { status: 'reconnect' | 'key_refused' | 'unavailable' | 'too_big' | 'bad_request' | 'revoked' };
+  | { status: 'key_refused'; cleanup: KeyCleanup | null }
+  | { status: 'reconnect' | 'key_unreadable' | 'unavailable' | 'too_big' | 'bad_request' | 'revoked' };
 
 /** What a computer that may only read is told when it tries to push. */
 export const READ_ONLY_MESSAGE = 'This computer may only read from GitHub for this job (the job is only to look), so pushing is not allowed.';
@@ -364,6 +365,8 @@ export async function relayGit(
   // A key the owner saved for just this repository is used for it (the permission card); otherwise their sign-in
   const token = await tokenForRepo(pass.connectionId, target.repo, fetchImpl);
   if (token.status === 'reconnect') return { status: 'reconnect' };
+  // A key saved for this repository that Universe can't read: nothing goes to GitHub, not even with the sign-in in its place
+  if (token.status === 'key_unreadable') return { status: 'key_unreadable' };
   if (token.status !== 'ok') return { status: 'unavailable' };
   if (checkedPush && input.body) {
     // Needs the owner's token (it may ask GitHub), so it comes after the token; nothing was sent to GitHub before it passes
@@ -411,8 +414,8 @@ export async function relayGit(
   if (upstream.status === 401) {
     // GitHub refused the token itself. A key saved for just this repository is forgotten (the sign-in is fine, and the next try uses
     // it); a refused sign-in shows Reconnect in Apps
-    await tokenRefused(pass.connectionId, target.repo, token);
-    return { status: token.repoKey ? 'key_refused' : 'reconnect' };
+    const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+    return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
   }
   const out = new Headers();
   for (const name of ['content-type', 'cache-control', 'expires', 'pragma']) {

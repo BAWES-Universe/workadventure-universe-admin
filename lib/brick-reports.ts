@@ -177,10 +177,17 @@ async function checkedOperation(operation: string, appConnectionId?: string | nu
   }
   // Universe's own GitHub (its connection's key is '@github') is no entry of the list, but everyone knows it by name: a note about it
   // says "GitHub App" (permission card, 7 Dec 2026), kept under the same name the Apps page shows its row by
-  if (key === '@github') return { operation: 'app:github', appNames: new Map([['github', 'GitHub']]) };
+  // `app:github` (what such a note is kept under) is the same App, sent by its kept name
+  if (key === '@github' || key === 'github') return { operation: 'app:github', appNames: new Map([['github', 'GitHub']]) };
   if (!key) return { operation: operation.startsWith('app:') ? 'app' : operation, appNames: new Map() };
   const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
   return entry ? { operation: `app:${entry.key}`, appNames: new Map([[entry.key, entry.name.slice(0, 40)]]) } : { operation: 'app', appNames: new Map() };
+}
+
+/** The App names a kept operation's title is written with, read again from what was kept (a connection gone since does not change it). */
+async function keptNames(operation: string): Promise<Map<string, string>> {
+  if (!operation.startsWith('app:')) return new Map();
+  return (await checkedOperation(operation)).appNames;
 }
 
 // ---------------------------------------------------------------- intake
@@ -276,7 +283,11 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
     // keep one reference twice, and two alike notes never start two problems
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-bot:${bot.id}`}, 0))`;
     const kept = await tx.brickReportNote.findUnique({ where: { botId_ref: { botId: bot.id, ref: input.ref } }, select: KEPT_SELECT });
-    if (kept) return receiptOf(kept, note.title, wordsPreview);
+    // The same title as the first time, from the operation kept then (GitHub disconnected since must not turn it into "an App")
+    if (kept) {
+      const title = kept.operation === note.operation ? note.title : reportTitle({ area: kept.area as ReportArea, operation: kept.operation, failure: kept.failure as ReportFailure }, await keptNames(kept.operation));
+      return receiptOf(kept, title, wordsPreview);
+    }
     const today = await tx.brickReportNote.count({ where: { botId: bot.id, day } });
     if (today >= NOTES_PER_BRICK_PER_DAY) return { sent: false as const, reason: 'limit' as const };
     const problemKey = { kind: note.kind, area: note.area, operation: note.operation, failure: note.failure };

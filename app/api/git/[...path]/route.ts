@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { KEY_UNREADABLE_MESSAGE, keyRefusedMessage } from '@/lib/github/access';
 import { checkGitKey, MAX_PUSH_BYTES, readCapped, readRelayPath, recheckGitKey, relayGit, UPLOAD_GRACE_SECONDS } from '@/lib/github/git-relay';
 
 export const runtime = 'nodejs';
@@ -58,7 +59,9 @@ async function handle(request: NextRequest, { params }: Params): Promise<NextRes
     case 'reconnect':
       return plain("GitHub asked for a new sign-in: the Brick's owner needs to reconnect GitHub in Apps.", 403);
     case 'key_refused':
-      return plain("GitHub no longer takes the key the owner saved for this repository, so Universe forgot it. Try again: the next try uses the owner's GitHub sign-in.", 403);
+      return plain(keyRefusedMessage(outcome.cleanup), 403);
+    case 'key_unreadable':
+      return plain(KEY_UNREADABLE_MESSAGE, 403);
     case 'too_big':
       return plain('This push is too big for Universe to pass on.', 413);
     case 'bad_request':

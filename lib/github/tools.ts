@@ -125,6 +125,9 @@ const ON_ONE_REPO = new Set(
  * tool that takes none (Who am I, List my repositories, Make a repository) is ignored, so no saved key is ever used for a call that is
  * not about its repository.
  */
+/** Whether a tool works on one repository (so a key saved for that repository can run it). */
+export const takesOneRepo = (name: string): boolean => ON_ONE_REPO.has(name);
+
 export function repoOfCall(name: string, args: Record<string, unknown>): unknown {
   return ON_ONE_REPO.has(name) ? args.repo : undefined;
 }
