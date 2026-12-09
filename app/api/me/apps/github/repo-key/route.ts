@@ -14,7 +14,7 @@ export async function OPTIONS(request: NextRequest) {
 }
 
 const saveSchema = z.object({ repo: z.string().trim().min(3).max(140), key: z.string().trim().min(10).max(500) }).strict();
-const dropSchema = z.object({ repo: z.string().trim().min(3).max(140) }).strict();
+const dropSchema = z.object({ repo: z.string().trim().min(3).max(140), keyId: z.string().regex(/^[a-f0-9]{24}$/).optional() }).strict();
 
 /** What the person reads when a key is not saved, by why. */
 const NOT_SAVED: Record<string, { error: string; status: number }> = {
@@ -54,14 +54,19 @@ export async function POST(request: NextRequest) {
   });
 }
 
-/** DELETE /api/me/apps/github/repo-key { repo } - Remove: the key for that repository is forgotten (only GitHub can delete the key itself). */
+/**
+ * DELETE /api/me/apps/github/repo-key { repo, keyId? } - Remove: the key for that repository is forgotten (only GitHub can delete the key
+ * itself). The card sends the `keyId` its look showed: only that key goes, and 409 `key_changed` when a newer one was saved meanwhile.
+ */
 export async function DELETE(request: NextRequest) {
   return appsRoute(request, METHODS, 'removing a GitHub key for one repository', async (user, respond) => {
     const parsed = dropSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success || !cleanRepo(parsed.data.repo)) return respond({ error: NOT_FOUND }, 404);
     const connection = await existingGitHub(user.id);
     if (!connection) return respond({ error: NOT_FOUND }, 404);
-    await dropRepoKey(connection.id, parsed.data.repo);
+    // With the card's keyId only that key goes: a newer one saved meanwhile is kept, and the card asks again (409)
+    const dropped = await dropRepoKey(connection.id, parsed.data.repo, parsed.data.keyId);
+    if (dropped === 'changed') return respond({ error: 'A newer key was saved for this repository. Look again', code: 'key_changed' }, 409);
     return respond({ repo: cleanRepo(parsed.data.repo) });
   });
 }

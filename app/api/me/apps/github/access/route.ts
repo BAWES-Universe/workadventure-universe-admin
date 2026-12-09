@@ -14,7 +14,8 @@ export async function OPTIONS(request: NextRequest) {
 /**
  * GET /api/me/apps/github/access?repo=owner/name - where one repository stands for the person's own GitHub, for the card a Brick shows
  * when GitHub said no (mock approved 7 Dec 2026): `state` is in, key (a key for just this repository is saved), waiting (the person's
- * request waits for the owners), not_let_in, read_only or unknown; with the GitHub pages the card opens (letInUrl, keyPageUrl, shareUrl).
+ * request waits for the owners), not_let_in, read_only or unknown; with the GitHub pages the card opens (letInUrl, keyPageUrl, shareUrl),
+ * and `keyId` (a hash naming the saved key, for Remove). What GitHub said is kept 10 seconds per person and repository.
  * Read as the person (their sign-in) and as Universe's App (whether it is let in, and the person's waiting requests). 404 without a
  * GitHub connection, a repository that is not one, or an account GitHub does not know. 429 past 30 looks a minute (the card asks about
  * every 5 seconds while the person is on GitHub, and when they come back).

@@ -67,6 +67,8 @@ import {
   countedAttempts,
   MAX_REPO_KEYS,
   dropRepoKey,
+  forgetAccessLooks,
+  keyIdOf,
   keyPageUrl,
   keyRefusedMessage,
   letInUrl,
@@ -110,6 +112,7 @@ const ask = (over: Partial<Parameters<typeof accessCase>[0]> = {}) => ({ repo: '
 
 beforeEach(() => {
   keys.clear();
+  forgetAccessLooks();
   connectionHeld = true;
   connectionRow = { id: 'c', source: 'github', catalogKey: '@github', authConfig: encryptApiKey(JSON.stringify({ provider: 'github', accessToken: 'ghu_sara', login: 'sara', githubId: 7 })) };
 });
@@ -284,8 +287,12 @@ describe('where a repository stands, for the card', () => {
       shareUrl: 'https://github.com/apps/bawes-universe/installations/new',
       hasKey: false,
     });
+    // Each step comes after the few seconds a look is kept
+    forgetAccessLooks();
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, NO_INSTALLS, waiting]).impl)).toMatchObject({ state: 'waiting', partly: false });
+    forgetAccessLooks();
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_PICKED, TICKED, CAN_PUSH]).impl)).toMatchObject({ state: 'in' });
+    forgetAccessLooks();
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_PICKED, TICKED, READS_ONLY]).impl)).toMatchObject({ state: 'read_only' });
   });
 
@@ -296,6 +303,7 @@ describe('where a repository stands, for the card', () => {
   it('a repository the person can’t see answers like one that is not there, and the App is never asked about it', async () => {
     const hiddenOne = fakeGitHub([ORG, IN, ON_ORG, ORG_PICKED, NOT_TICKED]);
     const hidden = await lookAtAccess('o', 'BAWES-Universe/universe-ux', hiddenOne.impl);
+    forgetAccessLooks();
     const missing = await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_PICKED, NOT_TICKED]).impl);
     expect(hidden).toEqual(missing);
     expect(askedAsApp(hiddenOne.calls)).toEqual([]);
@@ -310,12 +318,30 @@ describe('where a repository stands, for the card', () => {
     keys.set('c|bawes-universe/universe-ux', { keyCipher: encryptApiKey('github_pat_x'), login: 'sara', createdAt: new Date(), updatedAt: new Date() });
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, NO_INSTALLS]).impl)).toMatchObject({ state: 'key', hasKey: true });
     // Universe let in and the sign-in may push: still the key, since the next try runs with it (not "in" for a sign-in it won't use)
+    forgetAccessLooks();
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_ALL, CAN_PUSH]).impl)).toMatchObject({ state: 'key', hasKey: true });
     // Removed: the sign-in is what the next try uses, and it is in
     await dropRepoKey('c', 'BAWES-Universe/universe-ux');
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_ALL, CAN_PUSH]).impl)).toMatchObject({ state: 'in', hasKey: false });
     const omar: Route = ['GET', '/users/omar', 200, { id: 8, login: 'omar', type: 'User' }];
     expect(await lookAtAccess('o', 'omar/site', fakeGitHub([omar, NO_INSTALLS]).impl)).toMatchObject({ yours: false, keyPageUrl: null });
+  });
+
+  it('keeps what GitHub said for a few seconds, so the card asking every 5 seconds does not spend the person’s GitHub limit', async () => {
+    const first = fakeGitHub([ORG, ORG_PICKED, NOT_TICKED]);
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', first.impl)).toMatchObject({ state: 'not_let_in' });
+    expect(first.calls.length).toBeGreaterThan(0);
+    const again = fakeGitHub([ORG, ORG_PICKED, NOT_TICKED]);
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', again.impl)).toMatchObject({ state: 'not_let_in' });
+    expect(again.calls).toEqual([]);
+    // A key saved meanwhile is read fresh: the card says so at once
+    keys.set('c|bawes-universe/universe-ux', { keyCipher: encryptApiKey('github_pat_x'), login: 'sara', createdAt: new Date(), updatedAt: new Date() });
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([]).impl)).toMatchObject({ state: 'key' });
+    // A look GitHub could not answer is not kept
+    keys.clear();
+    forgetAccessLooks();
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ['GET', '/user/installations', 503, {}]]).impl)).toMatchObject({ state: 'unknown' });
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_ALL, CAN_PUSH]).impl)).toMatchObject({ state: 'in' });
   });
 
   it('a saved key Universe can no longer read is said so, never taken for no key', async () => {
@@ -422,6 +448,13 @@ describe('a key for just one repository', () => {
     expect(await tokenForRepo('c', 'BAWES-Universe/universe-ux')).toMatchObject({ token: 'github_pat_newer', repoKey: true });
   });
 
+  it('a refused key whose saved value can no longer be read is said so, not called a newer key', async () => {
+    keys.set('c|bawes-universe/universe-ux', { keyCipher: 'not-a-cipher', login: 'sara', createdAt: new Date(), updatedAt: new Date() });
+    expect(await tokenRefused('c', 'BAWES-Universe/universe-ux', { token: 'github_pat_ok', repoKey: true })).toBe('unreadable');
+    expect(keyRefusedMessage('unreadable')).toContain('can no longer read');
+    expect(keyRefusedMessage('unreadable')).not.toContain('newer');
+  });
+
   it('a computer is told the next try uses the sign-in only when the key was really forgotten', () => {
     expect(keyRefusedMessage('forgotten')).toContain("the next try uses the owner's GitHub sign-in");
     expect(keyRefusedMessage('replaced')).toContain('the next try uses the newer key');
@@ -430,8 +463,26 @@ describe('a key for just one repository', () => {
 
   it('Remove forgets it', async () => {
     await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([USER, CAN_PUSH]).impl);
-    expect(await dropRepoKey('c', 'BAWES-Universe/Universe-ux')).toBe(true);
-    expect(await dropRepoKey('c', 'BAWES-Universe/universe-ux')).toBe(false);
+    expect(await dropRepoKey('c', 'BAWES-Universe/Universe-ux')).toBe('removed');
+    expect(await dropRepoKey('c', 'BAWES-Universe/universe-ux')).toBe('none');
+  });
+
+  it('Remove from a card takes only the key that card showed, never a newer one saved meanwhile', async () => {
+    await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([USER, CAN_PUSH]).impl);
+    const shown = await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG]).impl);
+    expect(shown?.keyId).toMatch(/^[a-f0-9]{24}$/);
+    // The id names the stored value only by a hash: neither the key nor its stored value is in the answer
+    expect(JSON.stringify(shown)).not.toContain('github_pat_ok');
+    expect(JSON.stringify(shown)).not.toContain(keys.get('c|bawes-universe/universe-ux')!.keyCipher);
+    // Another tab saves a newer key; the old card's Remove leaves it
+    await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_newer', fakeGitHub([USER, CAN_PUSH]).impl);
+    expect(await dropRepoKey('c', 'BAWES-Universe/universe-ux', shown!.keyId)).toBe('changed');
+    expect(await tokenForRepo('c', 'BAWES-Universe/universe-ux')).toMatchObject({ token: 'github_pat_newer' });
+    const now = await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG]).impl);
+    expect(now?.keyId).not.toBe(shown!.keyId);
+    expect(await dropRepoKey('c', 'BAWES-Universe/universe-ux', now!.keyId)).toBe('removed');
+    expect(keys.size).toBe(0);
+    expect(keyIdOf('x')).not.toBe(keyIdOf('y'));
   });
 });
 

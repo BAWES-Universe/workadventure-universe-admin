@@ -169,11 +169,17 @@ export async function linkGitHub(
       // A key for one repository that GitHub no longer takes is forgotten; the sign-in itself is left alone
       const cleanup = result.unauthorized ? await tokenRefused(input.connectionId, repo, token) : null;
       if (result.unauthorized && token.repoKey) {
-        const words =
+        const name = cleanRepo(repo);
+        // Only the tool's own word that nothing happened lets the Brick say so (a commit may be made before the key runs out)
+        const nothing = result.changedNothing ? 'Nothing was changed.' : 'Part of it may already have been done on GitHub, so look there first before trying again.';
+        const next =
           cleanup === 'replaced'
-            ? `GitHub no longer takes the key that was used for ${cleanRepo(repo)}, and the person has saved a newer one since. Nothing was changed. Tell them in one short line, and that the next try uses the newer key.`
-            : `GitHub no longer takes the key the person saved for ${cleanRepo(repo)}, so Universe forgot it. Nothing was changed. Tell them in one short line, and that the next try uses their GitHub sign-in.`;
-        return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: words }], isError: true }) };
+            ? `GitHub no longer takes the key that was used for ${name}, and the person has saved a newer one since. ${nothing} Tell them in one short line, and that the next try uses the newer key.`
+            : cleanup === 'unreadable'
+              ? `GitHub no longer takes the key that was used for ${name}, and Universe can't read the key saved for it now. ${nothing} Tell them in one short line that the key for it has to be saved again, or removed to use their GitHub sign-in.`
+              : `GitHub no longer takes the key the person saved for ${name}, so Universe forgot it. ${nothing} Tell them in one short line, and that the next try uses their GitHub sign-in.`;
+        // Not the tool's own words: they are about the sign-in ("reconnect"), which is fine here
+        return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: next }], isError: true }) };
       }
       // The card is about the repository the call worked on; Make my own copy says no about the original, so it gets one too
       const about = repo ?? (params.name === 'github_fork_repo' ? args.repo : undefined);

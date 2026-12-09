@@ -334,6 +334,9 @@ describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)
     const result = resultOf(await call('deny-3', github, OPEN_ISSUE));
     expect((github.mock.calls[0] as unknown as [string, RequestInit])[1].headers).toMatchObject({ Authorization: 'Bearer github_pat_repo' });
     expect(result.content[0].text).toContain('Universe forgot it');
+    // Only a call that certainly changed nothing says so; nothing about reconnecting the sign-in, which is fine
+    expect(result.content[0].text).toContain('Nothing was changed.');
+    expect(result.content[0].text).not.toContain('reconnect');
     expect(gitHubTokenRefused).not.toHaveBeenCalledWith('c', 'github_pat_repo');
     // Deleted only by the very stored value the refused key was read from
     expect(prisma.gitHubRepoKey.deleteMany).toHaveBeenLastCalledWith({ where: { connectionId: 'c', repo: 'acme/tools', keyCipher: cipher } });

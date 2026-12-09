@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { gitHubRequest, type FetchLike } from '@/lib/github/api';
@@ -73,6 +74,8 @@ export interface AccessLook {
   shareUrl: string | null;
   /** A key for just this repository is saved. */
   hasKey: boolean;
+  /** Which saved key that is (a hash, never the key or its stored value): Remove sends it back, so it never takes a newer key. */
+  keyId?: string;
 }
 
 /**
@@ -258,6 +261,43 @@ export const UNKNOWN_WORDS =
 /* ------------------------------------------------------------------ the card's look */
 
 /**
+ * What GitHub said about one repository for one person, kept a few seconds: the card asks every 5 seconds while the person is on GitHub,
+ * and one look can take up to ~18 GitHub calls (installation and repository pages) on the person's own sign-in, plus one as the App,
+ * whose limit every person shares. The saved key is always read fresh (it decides what the card says first).
+ */
+const LOOK_KEPT_MS = 10_000;
+const LOOKS_KEPT_MAX = 1000;
+interface KeptLook {
+  at: number;
+  seen: Seen;
+  /** Universe's place there, what the sign-in sees, and whether the person's own request waits: read only when no key is saved. */
+  rest?: { place: Place | null; sight: Sight | null; asked: boolean };
+}
+const kept = new Map<string, KeptLook>();
+
+/** Forgets every kept look (tests; a key saved or removed does not need it, the key is read fresh). */
+export const forgetAccessLooks = (): void => kept.clear();
+
+function keptLook(id: string, now: number): KeptLook | undefined {
+  const one = kept.get(id);
+  if (one && now - one.at < LOOK_KEPT_MS) return one;
+  if (one) kept.delete(id);
+  return undefined;
+}
+
+function keepLook(id: string, look: KeptLook): void {
+  if (kept.size >= LOOKS_KEPT_MAX) {
+    for (const [other, one] of kept) if (look.at - one.at >= LOOK_KEPT_MS) kept.delete(other);
+    // Still full of fresh looks: the oldest goes
+    if (kept.size >= LOOKS_KEPT_MAX) kept.delete(kept.keys().next().value as string);
+  }
+  kept.set(id, look);
+}
+
+/** An id for the saved key the card can send back with Remove, so Remove never takes a newer key: a hash of the stored value, never the value. */
+export const keyIdOf = (cipher: string): string => createHash('sha256').update(`github-repo-key:${cipher}`).digest('hex').slice(0, 24);
+
+/**
  * Where `repo` stands for the person whose GitHub this is, for the card as it opens and while it waits: in (Universe or a key can work
  * there), a request waiting for the owners, or still not let in. Null when the person has no GitHub connection or the repository is not one.
  */
@@ -271,8 +311,13 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
   const token = await gitHubToken(connection.id, fetchImpl);
   const signIn = token.status === 'ok' ? token.token : null;
   const login = token.status === 'ok' ? token.login : auth?.login ?? null;
-  const seen = await accountOf(signIn, repo.split('/')[0], login, fetchImpl);
+  const lookId = `${ownerId}|${repoKeyOf(repo)}|${signIn ? 'in' : 'out'}`;
+  const now = Date.now();
+  const before = keptLook(lookId, now);
+  const seen = before?.seen ?? (await accountOf(signIn, repo.split('/')[0], login, fetchImpl));
   if (!seen) return null;
+  const look: KeptLook = before ?? { at: now, seen };
+  if (!before) keepLook(lookId, look);
   const saved = await savedKey(connection.id, repo);
   const hasKey = saved.status !== 'none';
   const base = {
@@ -285,6 +330,7 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
     keyPageUrl: seen.accountType === 'Organization' || seen.yours ? keyPageUrl(repo, seen.account) : null,
     shareUrl: installUrl(app),
     hasKey,
+    ...(saved.status !== 'none' ? { keyId: keyIdOf(saved.cipher) } : {}),
   };
   // A saved key is what a Brick's next try on this repository runs with (tokenForRepo), whatever the sign-in may do: the card says the
   // key's state, so it never says "in" for a sign-in the retry would not use. Removing the key hands the repository back to the sign-in
@@ -296,16 +342,23 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
   }
   // Only the person's own sign-in is asked (their installations, then the repository): the App is never asked about a repository or
   // an account, so this tells no one about a repository they can't see
-  const place = await placeFor(signIn, repo, fetchImpl);
-  const sight = place === 'in' ? await seenBy(signIn, repo, fetchImpl) : null;
+  const rest = look.rest ?? (await readRest(signIn, repo, seen, app, auth?.githubId, fetchImpl));
+  // Only an answer is kept: a look GitHub could not give is asked again next time
+  if (rest.place !== null && !(rest.place === 'in' && rest.sight === null)) look.rest = rest;
+  const { place, sight, asked } = rest;
   if (sight === 'push') return { ...base, partly: false, state: 'in' };
   if (sight === 'read') return { ...base, partly: false, state: 'read_only' };
   if (place === null || (place === 'in' && sight === null)) return { ...base, partly: false, state: 'unknown' };
-  const partly = place === 'partly';
+  return { ...base, partly: place === 'partly', state: asked ? 'waiting' : 'not_let_in' };
+}
+
+async function readRest(signIn: string | null, repo: string, seen: Seen, app: GitHubApp, githubId: number | undefined, fetchImpl: FetchLike): Promise<NonNullable<KeptLook['rest']>> {
+  const place = await placeFor(signIn, repo, fetchImpl);
+  const sight = place === 'in' ? await seenBy(signIn, repo, fetchImpl) : null;
+  if (place === null || place === 'in') return { place, sight, asked: false };
   // Their own requests to owners, read as the App: only requests this person made
-  const waiting = await waitingRequests(app, auth?.githubId, [], fetchImpl);
-  const asked = waiting.some((one) => one.account.toLowerCase() === seen.account.toLowerCase());
-  return { ...base, partly, state: asked ? 'waiting' : 'not_let_in' };
+  const waiting = await waitingRequests(app, githubId, [], fetchImpl);
+  return { place, sight, asked: waiting.some((one) => one.account.toLowerCase() === seen.account.toLowerCase()) };
 }
 
 /* ------------------------------------------------------------------ keys for one repository */
@@ -433,7 +486,7 @@ export async function tokenForRepo(connectionId: string, repo: unknown, fetchImp
  * What became of a key for one repository that GitHub turned away: forgotten (the next try uses the sign-in), or already replaced by a
  * newer key saved meanwhile (the next try uses that one).
  */
-export type KeyCleanup = 'forgotten' | 'replaced';
+export type KeyCleanup = 'forgotten' | 'replaced' | 'unreadable';
 
 /** GitHub refused a token outright (401): a key for one repository is forgotten, the sign-in is marked for a new sign-in. */
 export async function tokenRefused(connectionId: string, repo: unknown, token: { token: string; repoKey?: boolean }): Promise<KeyCleanup | null> {
@@ -444,21 +497,33 @@ export async function tokenRefused(connectionId: string, repo: unknown, token: {
 
 /** The words for a computer (git relay, pull request) after GitHub turned a saved key away, by what became of it. */
 export function keyRefusedMessage(cleanup: KeyCleanup | null): string {
-  return cleanup === 'replaced'
-    ? 'GitHub no longer takes the key that was used for this repository, and the owner has saved a newer one since. Try again: the next try uses the newer key.'
-    : "GitHub no longer takes the key the owner saved for this repository, so Universe forgot it. Try again: the next try uses the owner's GitHub sign-in.";
+  if (cleanup === 'replaced') return 'GitHub no longer takes the key that was used for this repository, and the owner has saved a newer one since. Try again: the next try uses the newer key.';
+  if (cleanup === 'unreadable') return `GitHub no longer takes the key that was used for this repository. ${KEY_UNREADABLE_MESSAGE}`;
+  return "GitHub no longer takes the key the owner saved for this repository, so Universe forgot it. Try again: the next try uses the owner's GitHub sign-in.";
 }
 
 /** The words for a computer when the key the owner saved for this repository can no longer be read by Universe. */
 export const KEY_UNREADABLE_MESSAGE =
   "Universe can no longer read the key the owner saved for this repository, so nothing was sent to GitHub. The owner needs to save a new key for it, or remove it to use their GitHub sign-in (Apps, GitHub).";
 
-/** Remove: the key for this repository is forgotten (only GitHub can delete the key itself). True when one was there. */
-export async function dropRepoKey(connectionId: string, rawRepo: unknown): Promise<boolean> {
+/**
+ * Remove: the key for this repository is forgotten (only GitHub can delete the key itself). With `keyId` (from the card) only that very
+ * key is: a newer key saved meanwhile (another tab, the Apps page) is kept, and the answer is `changed`. Without it (the Apps page list,
+ * which names the repository) whatever key is saved there goes.
+ */
+export async function dropRepoKey(connectionId: string, rawRepo: unknown, keyId?: string): Promise<'removed' | 'none' | 'changed'> {
   const repo = cleanRepo(rawRepo);
-  if (!repo) return false;
-  const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo) } });
-  return gone.count > 0;
+  if (!repo) return 'none';
+  if (keyId === undefined) {
+    const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo) } });
+    return gone.count > 0 ? 'removed' : 'none';
+  }
+  const row = await prisma.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(repo) } }, select: { keyCipher: true } });
+  if (!row) return 'none';
+  if (keyIdOf(row.keyCipher) !== keyId) return 'changed';
+  // By the very stored value: a key saved between the read and the delete is kept
+  const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo), keyCipher: row.keyCipher } });
+  return gone.count > 0 ? 'removed' : 'changed';
 }
 
 /**
@@ -470,11 +535,14 @@ export async function repoKeyRefused(connectionId: string, rawRepo: unknown, ref
   if (!repo) return 'forgotten';
   const now = await savedKey(connectionId, repo);
   if (now.status === 'none') return 'forgotten';
-  if (now.status !== 'ok' || now.key !== refusedKey) return 'replaced';
+  // What is saved now can't be read: the next try stops there (the person is asked to save a new key or remove it)
+  if (now.status === 'unreadable') return 'unreadable';
+  if (now.key !== refusedKey) return 'replaced';
   const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo), keyCipher: now.cipher } });
   // Not there any more under that value: a newer key took its place between the read and the delete
   if (gone.count > 0) return 'forgotten';
-  return (await savedKey(connectionId, repo)).status === 'none' ? 'forgotten' : 'replaced';
+  const after = await savedKey(connectionId, repo);
+  return after.status === 'none' ? 'forgotten' : after.status === 'unreadable' ? 'unreadable' : 'replaced';
 }
 
 /* ------------------------------------------------------------------ the Brick's words */

@@ -479,7 +479,13 @@ run('Connect GitHub for Bricks, in a real database', () => {
     const row = await prisma.gitHubRepoKey.findFirstOrThrow({ where: { connectionId: id } });
     expect(row.keyCipher).not.toContain('github_pat_tools');
     expect(decryptApiKey(row.keyCipher)).toBe('github_pat_tools');
-    expect(await (await lookAtAccess(request('/api/me/apps/github/access?repo=acme/tools'))).json()).toMatchObject({ state: 'key', hasKey: true });
+    const keyLook = await (await lookAtAccess(request('/api/me/apps/github/access?repo=acme/tools'))).json();
+    expect(keyLook).toMatchObject({ state: 'key', hasKey: true, keyId: expect.stringMatching(/^[a-f0-9]{24}$/) });
+    // Remove from a card that showed another key (one saved since in another tab) keeps the saved one
+    const stale = await dropRepoKey(request('/api/me/apps/github/repo-key', { method: 'DELETE', body: { repo: 'acme/tools', keyId: 'a'.repeat(24) } }));
+    expect(stale.status).toBe(409);
+    expect((await stale.json()).code).toBe('key_changed');
+    expect(await prisma.gitHubRepoKey.count({ where: { connectionId: id } })).toBe(1);
     // The GitHub page lists it (never the key)
     pretendGitHub({ ...github, 'GET https://api.github.com/user/installations': { body: { installations: [] } } });
     const page = await (await readApp(request(`/api/me/apps/${id}`), params({ connectionId: id }))).json();
