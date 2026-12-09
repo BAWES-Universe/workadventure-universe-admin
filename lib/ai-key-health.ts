@@ -305,9 +305,18 @@ async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Pr
   const settings: Record<string, unknown> = { ...(((saved ? saved.settings : key.settings) as Record<string, unknown> | null) ?? {}) };
   if (Object.keys(caps).length > 0) settings.caps = caps;
   else delete settings.caps;
-  const { count } = await prisma.botsAiProvider.updateMany({
-    where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null },
-    data: { model, settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null },
+  const count = await prisma.$transaction(async (tx) => {
+    const saved = await tx.botsAiProvider.updateMany({
+      where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null },
+      data: { model, settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null },
+    });
+    // The Bricks with no model of their own follow the key's, so they changed models with it: the refusals they had on the old model are not the new one's, and are
+    // taken out in the same step (this key's row, which the update holds). Bricks on a model of their own keep theirs, and so does a check that leaves the model as it was
+    if (saved.count > 0 && (key.model ?? null) !== model) {
+      const following = await tx.bot.findMany({ where: { aiProviderRef: key.providerId, roomId: null, aiModel: null }, select: { id: true } });
+      await clearBricksRefusals(following.map((brick) => brick.id), tx, { onlyKey: key.providerId });
+    }
+    return saved.count;
   });
   // Someone changed the model meanwhile: theirs stands
   if (count === 0) return;

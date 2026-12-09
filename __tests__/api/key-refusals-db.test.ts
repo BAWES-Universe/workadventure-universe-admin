@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn(), captureMessage: jest.fn() }));
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
+jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeModels: jest.fn(), probeChat: jest.fn() }));
 
 import { prisma } from '@/lib/db';
 import { memoryStore } from '../helpers/archive-store';
@@ -18,7 +19,8 @@ import { saveMeterSettings } from '@/lib/meter';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
-import { clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
+import { checkAndRecord, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
+import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
@@ -105,6 +107,30 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await runOf(providerId)).toEqual({ [other.id]: 1 });
     await clearBrickRefusals(other.id);
     expect(await runOf(providerId)).toEqual({});
+  });
+
+  it('a check that replaces the key\'s model takes out the runs of the Bricks that follow it, and keeps those on a model of their own and those of a check that changes nothing', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    const follower = await createBrick({ ownerId: sara.id, name: 'Follows' });
+    const explicit = await createBrick({ ownerId: sara.id, name: 'Own model' });
+    await putOn(providerId, follower.id, explicit.id);
+    await prisma.bot.update({ where: { id: explicit.id }, data: { aiModel: 'gpt-y' } });
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    await stale(providerId, follower.id, 2);
+    await stale(providerId, explicit.id, 2);
+    const keyRow = async () => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    const asRow = async () => ({ ...(await keyRow()), apiKeyEncrypted: null });
+    // The model stays (the check passes): nothing is cleared
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x'], facts: {} });
+    await checkAndRecord(await asRow());
+    expect(await runOf(providerId)).toEqual({ [follower.id]: 2, [explicit.id]: 2 });
+    // The check model is gone and another one answers: the follower's run goes, the other Brick's stays
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-z'], facts: {} });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockResolvedValueOnce({ ok: true });
+    await checkAndRecord(await asRow());
+    expect((await keyRow()).model).toBe('gpt-z');
+    expect(await runOf(providerId)).toEqual({ [explicit.id]: 2 });
   });
 
   it('several Bricks go in one statement (a key\'s model changed and its Bricks moved), from every key, and an empty list does nothing', async () => {

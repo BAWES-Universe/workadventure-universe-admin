@@ -5,7 +5,7 @@ import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, type KeyRow } from '@/lib/ai-key-health';
 
-jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
+jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeModels: jest.fn(), probeChat: jest.fn() }));
 jest.mock('@/lib/ai-key-model-gone', () => ({ moveBotOffGoneModel: jest.fn() }));
@@ -133,6 +133,37 @@ describe('recordReply: a missing model is about one bot (#575)', () => {
 });
 
 describe('checkAndRecord: a new check model (#575)', () => {
+  const followers = prisma.bot.findMany as jest.Mock;
+  const rawRun = prisma.$executeRaw as jest.Mock;
+  beforeEach(() => {
+    followers.mockReset();
+    followers.mockResolvedValue([]);
+    rawRun.mockReset();
+    (prisma.$transaction as jest.Mock).mockReset();
+    (prisma.$transaction as jest.Mock).mockImplementation(async (work: (tx: unknown) => unknown) => work({ botsAiProvider: db, bot: { findMany: followers }, $executeRaw: rawRun }));
+  });
+
+  it('clears the refusal runs of Bricks that follow the owner’s model when the check model is replaced, in the same transaction, and no others', async () => {
+    probe.mockResolvedValue({ ok: true, models: ['deepseek-chat'], facts: {} });
+    chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
+    chat.mockResolvedValueOnce({ ok: true });
+    followers.mockResolvedValue([{ id: 'b1' }, { id: 'b2' }]);
+    await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
+    expect(followers).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null }, select: { id: true } });
+    expect(rawRun).toHaveBeenCalledTimes(1);
+    expect(rawRun.mock.calls[0].slice(1)).toEqual([['b1', 'b2'], 'key-1', ['b1', 'b2']]);
+  });
+
+  it('clears nothing when the save did not take (the model was changed meanwhile)', async () => {
+    probe.mockResolvedValue({ ok: true, models: ['deepseek-chat'], facts: {} });
+    chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
+    chat.mockResolvedValueOnce({ ok: true });
+    db.updateMany.mockResolvedValue({ count: 0 });
+    followers.mockResolvedValue([{ id: 'b1' }]);
+    await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
+    expect(rawRun).not.toHaveBeenCalled();
+  });
+
   it('saves the model that answered in place of the gone one, with what the provider says about it', async () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-chat', 'deepseek-v4-pro'], facts: { 'deepseek-chat': { vision: false, tools: true } } });
     chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
