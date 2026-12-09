@@ -910,6 +910,19 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
     requireOwner(artifact, who);
     if (!isOpenByLink(artifact)) throw new ArtifactError('not_shared', 409, 'Share it with anyone with the link, or make it Public, before publishing.');
     const row = await findVersion(artifact, input.version ?? artifact.latestVersion);
+    // An older link that showed every change handed out direct file addresses for every version. Publishing ends that, so those
+    // addresses stop opening in the same step that publishes (the files move, as when it is unpublished)
+    if (linkFollowsLatest(artifact)) {
+      try {
+        await moveFiles(artifact, ctx, { publishedVersion: row.number, publishedTitle: artifact.title, publishedAt: now, followsLatest: false, updatedAt: artifact.updatedAt });
+      } catch (error) {
+        if (error instanceof ArtifactError && error.code === 'stale_version') continue;
+        // It is published: only the removal of the old files was refused, and they stay listed for the next tidy-up
+        if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
+      }
+      await prisma.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
+      return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
+    }
     // Only while it is still shared the way it was read: its owner may have made it "Just you" from another window in this
     // moment, and a published version must never be written onto an artifact that just went private
     const landed = await prisma.$transaction(async (tx) => {

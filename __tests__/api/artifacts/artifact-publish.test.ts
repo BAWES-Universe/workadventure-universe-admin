@@ -592,6 +592,21 @@ describe('artifact Publish', () => {
       expect((await openAs(person('stranger'), id, false)).body.version).toMatchObject({ summary: null, askedByName: null });
     });
 
+    it('takes back the addresses an older "Every change goes live" page handed out when its owner publishes', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      await ask(id, PAGE_2);
+      legacyLink(id);
+      const kept = (await openAs(person('stranger'), id, false)).body.version.url as string;
+      expect(await htmlOf(kept)).toBe(PAGE_2);
+      expect((await publishAs(person('owner'), id, true, 1)).status).toBe(200);
+      expect(db.files.has(kept.replace('https://files.example.test/', ''))).toBe(false);
+      expect(db.artifacts[0]).toMatchObject({ publishedVersion: 1, followsLatest: false });
+      const seen = (await openAs(person('stranger'), id, false)).body.version;
+      expect(seen.number).toBe(1);
+      expect(await htmlOf(seen.url)).toBe(PAGE_1);
+    });
+
     it('ends "Every change goes live" for an older page', async () => {
       const id = await makePage();
       await shareAs(id, 'link');
