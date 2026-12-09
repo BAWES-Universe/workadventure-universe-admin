@@ -622,6 +622,28 @@ describe('artifact Publish', () => {
         expect(copiesOf(id)).toHaveLength(0);
       });
 
+      it('makes no new version either when the bot that made the page is asked from another chat, and no copy of a Public page that is not published', async () => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        const same = await call(change, { ...everyone(id), botId: 'bot1' }, { id, token: BOT_TOKEN });
+        expect(same.status).toBe(404);
+        expect(db.versions.filter((version) => version.artifactId === id)).toHaveLength(1);
+        const other = await makePage('Other page');
+        await shareAs(other, 'public');
+        expect((await call(change, everyone(other), { id: other, token: BOT_TOKEN })).status).toBe(404);
+        expect(copiesOf(other)).toHaveLength(0);
+      });
+
+      it('tells someone who is not the owner, from another chat, that it is not there', async () => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        await call(publish, { viewer: viewer(person('owner'), true) }, { id });
+        await ask(id, PAGE_2);
+        const res = await call(change, { ...everyone(id), person: person('friend') }, { id, token: BOT_TOKEN });
+        expect(res.status).toBe(404);
+        expect(copiesOf(id)).toHaveLength(0);
+      });
+
       it('copies it when what is published is the latest', async () => {
         const id = await makePage();
         await shareAs(id, 'link');

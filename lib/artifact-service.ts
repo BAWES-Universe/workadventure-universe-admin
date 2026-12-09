@@ -988,7 +988,10 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     // Asked again with nothing published (and no older link that shows every change): already as wanted, so no file is copied again.
     // The old files an earlier answer could not remove are tried again, and the answer stays "done" as it was then
     if (artifact.publishedVersion === null && !linkFollowsLatest(artifact)) {
-      await closeOldAddresses(artifact.id, ctx).catch(() => undefined);
+      await closeOldAddresses(artifact.id, ctx).catch((error) => {
+        // A bucket that refused is already logged (and kept for the next tidy-up); anything else is, so a database fault is not lost
+        if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) console.error('Could not retry the old files of an unpublished artifact:', error instanceof Error ? error.message : 'unknown');
+      });
       return { artifact: viewOf(artifact) };
     }
     // Only while it is still shared the way it was read, and with no version made meanwhile, as when it becomes "Just you": the files
