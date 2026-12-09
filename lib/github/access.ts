@@ -81,9 +81,10 @@ export interface AccessLook {
 /**
  * The rights a Brick needs on one repository, as GitHub's new-token page takes them: the same as Universe's App asks for (lib/github/app.ts),
  * so a key does what the App would. Actions is write: running a workflow and running a check again need it (GitHub REST, "Create a
- * workflow dispatch event", "Re-run a workflow").
+ * workflow dispatch event", "Re-run a workflow"). Workflows is write: a commit or push that changes a file in .github/workflows needs it
+ * as well as Contents (GitHub, "Permissions required for fine-grained personal access tokens"), as the App has it.
  */
-const KEY_RIGHTS: Readonly<Record<string, 'read' | 'write'>> = { contents: 'write', pull_requests: 'write', issues: 'write', actions: 'write', statuses: 'read' };
+const KEY_RIGHTS: Readonly<Record<string, 'read' | 'write'>> = { contents: 'write', pull_requests: 'write', issues: 'write', actions: 'write', workflows: 'write', statuses: 'read' };
 
 /**
  * GitHub's page for a new fine-grained key, filled in (GitHub's template URL, changelog 26 Aug 2025): its name, what it is for, the account

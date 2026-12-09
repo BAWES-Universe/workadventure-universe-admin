@@ -269,6 +269,8 @@ describe('GitHub pages the card opens', () => {
       issues: 'write',
       // Running a workflow and running checks again need Actions write (as Universe's App has)
       actions: 'write',
+      // Changing a file in .github/workflows needs Workflows write as well as Contents (as Universe's App has)
+      workflows: 'write',
       statuses: 'read',
     });
     // The end date is GitHub's own default: Universe picks no number for it

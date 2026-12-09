@@ -55,6 +55,8 @@ const envBefore = process.env.BOT_SERVICE_TOKEN;
 const keyBefore = process.env.ENCRYPTION_KEY;
 const problems = new Set<string>();
 const bricks = new Set<string>();
+/** Every note this run kept, by id: a note whose Brick was deleted has no Brick left to find it by. */
+const notes = new Set<string>();
 const keep = (problemId: string | null | undefined) => {
   if (problemId) problems.add(problemId);
 };
@@ -88,6 +90,7 @@ async function send(body: Record<string, unknown>) {
   const response = await sendNote(request('/api/bricks/reports', { method: 'POST', body, token: SERVICE_TOKEN }));
   const json = (await response.json()) as Record<string, unknown>;
   if (json.sent === true) {
+    notes.add(json.id as string);
     const row = await prisma.brickReportNote.findUnique({ where: { id: json.id as string }, select: { problemId: true } });
     keep(row?.problemId);
   }
@@ -116,7 +119,7 @@ run('Brick reports', () => {
     else process.env.ENCRYPTION_KEY = keyBefore;
     // Only this run's own notes, then only the problems no other run's notes still hold (Universe's own GitHub is one shared problem,
     // app:github, which another run on the same database may be using)
-    await prisma.brickReportNote.deleteMany({ where: { botId: { in: [...bricks] } } });
+    await prisma.brickReportNote.deleteMany({ where: { OR: [{ botId: { in: [...bricks] } }, { id: { in: [...notes] } }] } });
     await prisma.brickReportProblem.deleteMany({ where: { id: { in: [...problems] }, notes: { none: {} } } });
     await prisma.user.deleteMany({ where: { id: { in: [sara, omar, boss] } } });
     await prisma.$disconnect();
