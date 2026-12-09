@@ -458,6 +458,32 @@ describe('artifact Publish', () => {
     });
   });
 
+  describe('Publish and a concurrent edit', () => {
+    it('does not restore an older edit time when a version is made while it publishes', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      const real = fakePrisma.artifact.findUnique;
+      let first = true;
+      const later = new Date(Date.now() + 60_000);
+      const spy = jest.spyOn(fakePrisma.artifact, 'findUnique').mockImplementation(async (args: unknown) => {
+        const row = await real(args);
+        if (first) {
+          first = false;
+          const read = { ...row };
+          // Another edit lands right after this read
+          db.artifacts[0].updatedAt = later;
+          return read;
+        }
+        return row;
+      });
+      const res = await publishAs(person('owner'), id, true);
+      spy.mockRestore();
+      expect(res.status).toBe(200);
+      expect(db.artifacts[0].updatedAt.getTime()).toBe(later.getTime());
+      expect(db.artifacts[0].publishedVersion).toBe(1);
+    });
+  });
+
   describe('Unpublish', () => {
     const unpublishAs = (who: Who, id: string, inChat: boolean) => call(unpublish, { viewer: viewer(who, inChat) }, { id });
 
@@ -605,6 +631,20 @@ describe('artifact Publish', () => {
       const seen = (await openAs(person('stranger'), id, false)).body.version;
       expect(seen.number).toBe(1);
       expect(await htmlOf(seen.url)).toBe(PAGE_1);
+    });
+
+    it('tells a visitor it is not there when Unpublish lands between reading the page and reading its version', async () => {
+      const id = await published();
+      const real = fakePrisma.artifactVersion.findUnique;
+      const spy = jest.spyOn(fakePrisma.artifactVersion, 'findUnique').mockImplementation(async (args: unknown) => {
+        const row = await real(args);
+        // The owner unpublishes right after this read of the version
+        db.artifacts[0].publishedVersion = null;
+        return row;
+      });
+      const res = await openAs(person('stranger'), id, false);
+      spy.mockRestore();
+      expect(res.status).toBe(404);
     });
 
     it('ends "Every change goes live" for an older page', async () => {

@@ -181,11 +181,25 @@ function shownTo(artifact: ArtifactRow, asker: Asker, requested?: number | null)
 /** The version a person is shown. A published version that is gone is not available, never the latest in its place. */
 async function findShown(artifact: ArtifactRow, shown: Shown) {
   try {
-    return await findVersion(artifact, shown.number);
+    const row = await findVersion(artifact, shown.number);
+    await stillShown(artifact.id, shown);
+    return row;
   } catch (error) {
     if (shown.pinned && error instanceof ArtifactError && error.code === 'version_not_found') throw new ArtifactError('not_found', 404, 'No such artifact.');
     throw error;
   }
+}
+
+/**
+ * A visitor's read of the page and of its version are two queries. Unpublishing (or publishing over an older link) moves the files and
+ * clears what was published in one step, so a read that landed between the two could hold the address of the new copy of a page that is no
+ * longer published. Asked again after the version was read: if what the visitor was shown is no longer what is published, it is not there.
+ */
+async function stillShown(artifactId: string, shown: Shown): Promise<void> {
+  if (!shown.pinned && !shown.visitor) return;
+  const fresh = await prisma.artifact.findUnique({ where: { id: artifactId }, select: { openScope: true, publishedVersion: true, followsLatest: true } });
+  const same = fresh && (shown.pinned ? fresh.publishedVersion === shown.number : fresh.publishedVersion === null && linkFollowsLatest(fresh));
+  if (!same) throw new ArtifactError('not_found', 404, 'No such artifact.');
 }
 
 /**
@@ -821,6 +835,7 @@ export async function listVersions(id: string, viewer: Viewer, ctx: Context = de
   const shown = shownTo(artifact, who);
   const rows = await prisma.artifactVersion.findMany({ where: { artifactId: artifact.id, ...(shown.pinned ? { number: shown.number } : {}) }, orderBy: { number: 'desc' } });
   if (shown.pinned && rows.length === 0) throw new ArtifactError('not_found', 404, 'No such artifact.');
+  await stillShown(artifact.id, shown);
   return { versions: rows.map((row) => versionView(row, addressOf(artifact, row, files), undefined, shown)) };
 }
 
@@ -914,20 +929,23 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
     // addresses stop opening in the same step that publishes (the files move, as when it is unpublished)
     if (linkFollowsLatest(artifact)) {
       try {
-        await moveFiles(artifact, ctx, { publishedVersion: row.number, publishedTitle: artifact.title, publishedAt: now, followsLatest: false, updatedAt: artifact.updatedAt });
+        // The version remembers when it went live in the same step that publishes
+        await moveFiles(artifact, ctx, { publishedVersion: row.number, publishedTitle: artifact.title, publishedAt: now, followsLatest: false, updatedAt: artifact.updatedAt }, async (tx) => {
+          await tx.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
+        });
       } catch (error) {
         if (error instanceof ArtifactError && error.code === 'stale_version') continue;
         // It is published: only the removal of the old files was refused, and they stay listed for the next tidy-up
         if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
       }
-      await prisma.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
     // Only while it is still shared the way it was read: its owner may have made it "Just you" from another window in this
     // moment, and a published version must never be written onto an artifact that just went private
     const landed = await prisma.$transaction(async (tx) => {
       const { count } = await tx.artifact.updateMany({
-        where: { id: artifact.id, openScope: artifact.openScope },
+        // Only for the artifact as it was read: an edit made meanwhile keeps its own `updatedAt`, and Publish asks again
+        where: { id: artifact.id, openScope: artifact.openScope, updatedAt: artifact.updatedAt },
         // `updatedAt` is written as it was: publishing is not an edit, so "Edited <time>" in the window's header stays the time of the last change
         data: { publishedVersion: row.number, publishedTitle: artifact.title, publishedAt: now, followsLatest: false, updatedAt: artifact.updatedAt },
       });
@@ -1015,7 +1033,7 @@ async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | und
  * to an address nobody was given, and `data` is written to the artifact in the same step that points every version at its copy.
  * Unpublishing uses it too (Publish round 2), so a link or a saved address from before stops opening the page.
  */
-async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.ArtifactUpdateManyMutationInput): Promise<void> {
+async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.ArtifactUpdateManyMutationInput, inStep?: (tx: Prisma.TransactionClient) => Promise<void>): Promise<void> {
   const { files } = ctx;
   const kind = artifact.kind as ArtifactKind;
   const versions = await prisma.artifactVersion.findMany({ where: { artifactId: artifact.id } });
@@ -1038,10 +1056,12 @@ async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.Artif
     await prisma.$transaction(async (tx) => {
       // Only for the artifact as it was read: a version made meanwhile would be left at an address that was handed out
       const moved = await tx.artifact.updateMany({
-        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope },
+        // `updatedAt` is only ever written as it was read (publishing and unpublishing are not edits): an edit made meanwhile must keep its own time
+        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
         data,
       });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
+      if (inStep) await inStep(tx);
       for (const move of moves) {
         // Only a version whose file is still where it was copied from. The same version number and the same sharing can
         // come round again with the files somewhere else (made "Just you" and opened to the chat again from another
