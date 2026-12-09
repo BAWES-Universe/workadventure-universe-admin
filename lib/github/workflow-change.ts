@@ -79,15 +79,24 @@ function treeBytes(entries: TreeEntry[]): Buffer {
 }
 
 const isFolder = (entry: TreeEntry) => entry.mode === '40000';
+/** A plain file, as git writes its mode (a symlink is 120000, a submodule 160000). */
+const FILE_MODES: ReadonlySet<string> = new Set(['100644', '100755']);
 
 /**
  * What a root tree holds as workflows, in one line that is the same exactly when the workflows are the same: each `workflows` entry (any
- * case) inside each `.github` folder (any case), by name, mode and id. A folder's id says all it holds, so nothing below is read. No
- * workflows is the empty line. Null when a tree on the way cannot be read.
+ * case) inside each `.github` folder (any case), by name, mode and id. A folder's id says all it holds, so nothing below is read. A root
+ * `.github` that is a plain file holds no workflows, but is in the line by mode and id, so a folder turning into one (or back) is a change.
+ * A root `.github` that is a symlink or a submodule points at something this can't read, so nothing can be sure (null). No workflows is
+ * the empty line. Null when a tree on the way cannot be read.
  */
 async function workflowsLine(root: TreeEntry[], tree: (id: string) => Promise<TreeEntry[] | null>): Promise<string | null> {
   const parts: string[] = [];
-  for (const github of root.filter((entry) => entry.name.toLowerCase() === '.github' && isFolder(entry))) {
+  for (const github of root.filter((entry) => entry.name.toLowerCase() === '.github')) {
+    if (!isFolder(github)) {
+      if (!FILE_MODES.has(github.mode)) return null;
+      parts.push(`${github.name} ${github.mode} ${github.id}`);
+      continue;
+    }
     const inside = await tree(github.id);
     if (!inside) return null;
     for (const entry of inside) if (entry.name.toLowerCase() === 'workflows') parts.push(`${github.name}/${entry.name} ${entry.mode} ${entry.id}`);
@@ -300,7 +309,9 @@ export async function pushVerdict(get: RepoGet, updates: readonly PushedRef[], p
       }
     }
     for (const update of updates) {
-      if (!HEX40.test(update.newId)) return 'unsure';
+      // A deleted branch: the git relay refuses every delete before this is read (git-relay.ts refusedPush), so none reaches here. Were one
+      // to, it is not judged as a change of workflow files: it is simply not sure, and nothing goes
+      if (!HEX40.test(update.newId) || ZERO.test(update.newId)) return 'unsure';
       const from = ZERO.test(update.oldId) ? await defaultTip() : update.oldId;
       // A new branch in a repository with no default branch yet: compared with nothing, so any workflow is a change
       if (from === null) {

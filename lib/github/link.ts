@@ -89,18 +89,26 @@ export interface WorkflowCheckAnswer {
 /**
  * A call the person said yes to on a card: the bot server runs an approved card with the claimed attempt's id as the call's id, so Orbit
  * finds the card from the call itself, never from anything the model wrote. It counts only while that attempt is the one claimed and its
- * lease runs, for this Brick, this tool and exactly these arguments (the digest the card was saved with). Once: a call id is counted once
+ * lease runs, for this Brick, this GitHub link of it (the card's server is the one the call goes through: a card made for another link of
+ * the Brick never counts here), this tool and exactly these arguments (the digest the card was saved with). Once: a call id is counted once
  * (firstTime), and the claim is one attempt. Null when the call is no such card's.
  */
-export async function approvedCall(botId: string, callId: string | null, tool: string, args: Record<string, unknown>, now: Date = new Date()): Promise<{ coversWorkflows: boolean } | null> {
-  if (!callId) return null;
+export async function approvedCall(
+  botId: string,
+  serverId: string | null,
+  callId: string | null,
+  tool: string,
+  args: Record<string, unknown>,
+  now: Date = new Date(),
+): Promise<{ coversWorkflows: boolean } | null> {
+  if (!callId || !serverId) return null;
   const attempt = await prisma.botActionAttempt.findUnique({
     where: { id: callId },
     select: { state: true, leaseExpiresAt: true, request: { select: { botId: true, toolName: true, status: true, connectionRef: true, argumentsDigest: true, coversWorkflows: true } } },
   });
   if (!attempt || attempt.state !== 'claimed' || attempt.leaseExpiresAt.getTime() <= now.getTime()) return null;
   const card = attempt.request;
-  if (card.botId !== botId || card.status !== 'running' || card.toolName !== tool) return null;
+  if (card.botId !== botId || card.connectionRef !== serverId || card.status !== 'running' || card.toolName !== tool) return null;
   if (digestOf(card.toolName, card.connectionRef, args) !== card.argumentsDigest) return null;
   return { coversWorkflows: card.coversWorkflows };
 }
@@ -164,7 +172,7 @@ async function checkCall(
 }
 
 export async function linkGitHub(
-  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean },
+  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string },
   fetchImpl: FetchLike = fetch,
 ): Promise<GitHubLinkOutcome> {
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -255,7 +263,7 @@ export async function linkGitHub(
       const tool = params.name;
       const plan = WORKFLOW_TOOLS.has(tool)
         ? await workflowPlan(
-            { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judge!, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.callId, tool, args) },
+            { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judge!, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args) },
             fetchImpl,
           )
         : { pins: {}, ask: false };

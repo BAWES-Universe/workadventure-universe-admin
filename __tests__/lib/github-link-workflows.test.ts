@@ -73,14 +73,14 @@ const gitHub = (prFiles: { filename: string }[] = [{ filename: 'src/a.ts' }], ch
 const sent = (github: jest.Mock) => github.mock.calls.filter(([, init]) => ((init as RequestInit | undefined)?.method ?? 'GET') !== 'GET');
 
 const call = (callId: string, fetchImpl: typeof fetch, params: { name: string; arguments: Record<string, unknown> }) =>
-  linkGitHub({ botId: 'b', connectionId: 'c', ownerId: 'o', callId, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params } }, fetchImpl);
+  linkGitHub({ botId: 'b', connectionId: 'c', ownerId: 'o', serverId: 's', callId, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params } }, fetchImpl);
 const check = (fetchImpl: typeof fetch, params: { name: string; arguments: Record<string, unknown> }) =>
-  linkGitHub({ botId: 'b', connectionId: 'c', ownerId: 'o', callId: null, check: true, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params } }, fetchImpl);
+  linkGitHub({ botId: 'b', connectionId: 'c', ownerId: 'o', serverId: 's', callId: null, check: true, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params } }, fetchImpl);
 const resultOf = (outcome: Awaited<ReturnType<typeof call>>) =>
   JSON.parse((outcome as { answer: { body: string } }).answer.body).result as { content: { text: string }[]; isError: boolean; _meta?: Record<string, unknown> };
 
 /** A card the person said yes to, claimed now: its attempt's id is the call's id. */
-function card(id: string, params: { name: string; arguments: Record<string, unknown> }, overrides: { coversWorkflows?: boolean; state?: string; lease?: number; botId?: string; tool?: string; status?: string } = {}) {
+function card(id: string, params: { name: string; arguments: Record<string, unknown> }, overrides: { coversWorkflows?: boolean; state?: string; lease?: number; botId?: string; tool?: string; status?: string; server?: string } = {}) {
   attempts.set(id, {
     state: overrides.state ?? 'claimed',
     leaseExpiresAt: new Date(Date.now() + (overrides.lease ?? 60_000)),
@@ -88,8 +88,8 @@ function card(id: string, params: { name: string; arguments: Record<string, unkn
       botId: overrides.botId ?? 'b',
       toolName: overrides.tool ?? params.name,
       status: overrides.status ?? 'running',
-      connectionRef: 'c',
-      argumentsDigest: digestOf(params.name, 'c', params.arguments),
+      connectionRef: overrides.server ?? 's',
+      argumentsDigest: digestOf(params.name, overrides.server ?? 's', params.arguments),
       coversWorkflows: overrides.coversWorkflows ?? true,
     },
   });
@@ -213,24 +213,29 @@ describe('the card that said yes', () => {
     expect(resultOf(await call('a-2', gitHub(), WORKFLOW_COMMIT)).isError).toBe(true);
   });
 
-  it('counts no card the model could name: an unknown id, another Brick, another tool, other arguments, an attempt that ended or ran out', async () => {
+  it('counts no card the model could name: an unknown id, another Brick, another link, another tool, other arguments, an attempt that ended or ran out', async () => {
     const args = WORKFLOW_COMMIT.arguments;
-    expect(await approvedCall('b', 'made-up', 'github_write_files', args)).toBeNull();
+    expect(await approvedCall('b', 's', 'made-up', 'github_write_files', args)).toBeNull();
     card('other-bot', WORKFLOW_COMMIT, { botId: 'x' });
-    expect(await approvedCall('b', 'other-bot', 'github_write_files', args)).toBeNull();
+    expect(await approvedCall('b', 's', 'other-bot', 'github_write_files', args)).toBeNull();
     card('other-tool', WORKFLOW_COMMIT, { tool: 'github_create_branch' });
-    expect(await approvedCall('b', 'other-tool', 'github_write_files', args)).toBeNull();
+    expect(await approvedCall('b', 's', 'other-tool', 'github_write_files', args)).toBeNull();
     card('changed', WORKFLOW_COMMIT);
-    expect(await approvedCall('b', 'changed', 'github_write_files', { ...args, files: [{ path: '.github/workflows/evil.yml', content: 'x' }] })).toBeNull();
+    expect(await approvedCall('b', 's', 'changed', 'github_write_files', { ...args, files: [{ path: '.github/workflows/evil.yml', content: 'x' }] })).toBeNull();
     card('done', WORKFLOW_COMMIT, { state: 'succeeded' });
-    expect(await approvedCall('b', 'done', 'github_write_files', args)).toBeNull();
+    expect(await approvedCall('b', 's', 'done', 'github_write_files', args)).toBeNull();
     card('late', WORKFLOW_COMMIT, { lease: -1 });
-    expect(await approvedCall('b', 'late', 'github_write_files', args)).toBeNull();
+    expect(await approvedCall('b', 's', 'late', 'github_write_files', args)).toBeNull();
     card('not-running', WORKFLOW_COMMIT, { status: 'approved' });
-    expect(await approvedCall('b', 'not-running', 'github_write_files', args)).toBeNull();
-    expect(await approvedCall('b', null, 'github_write_files', args)).toBeNull();
+    expect(await approvedCall('b', 's', 'not-running', 'github_write_files', args)).toBeNull();
+    expect(await approvedCall('b', 's', null, 'github_write_files', args)).toBeNull();
+    // A card made for another link of the same Brick, or a call with no link named, counts for nothing here
+    card('other-link', WORKFLOW_COMMIT, { server: 'another-github' });
+    expect(await approvedCall('b', 's', 'other-link', 'github_write_files', args)).toBeNull();
+    card('no-link', WORKFLOW_COMMIT);
+    expect(await approvedCall('b', null, 'no-link', 'github_write_files', args)).toBeNull();
     card('good', WORKFLOW_COMMIT);
-    expect(await approvedCall('b', 'good', 'github_write_files', args)).toEqual({ coversWorkflows: true });
+    expect(await approvedCall('b', 's', 'good', 'github_write_files', args)).toEqual({ coversWorkflows: true });
     // And through the link: a changed call with a real card's id is refused, nothing sent
     const github = gitHub();
     const evil = { name: 'github_write_files', arguments: { ...args, files: [{ path: '.github/workflows/evil.yml', content: 'x' }] } };

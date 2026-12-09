@@ -4,7 +4,7 @@
  * for what the repository had before the push, as GitHub would.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, renameSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, renameSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import type { GitHubAnswer } from '@/lib/github/api';
@@ -183,6 +183,27 @@ describe('a push, from its own pack', () => {
     await expect(pushVerdict(repo.gitHub([base]), [{ oldId: base, newId: tip }], pack.subarray(0, pack.length - 30), async () => base)).resolves.toBe('unsure');
     await expect(pushVerdict(repo.gitHub([base]), [{ oldId: base, newId: tip }], Buffer.from('PACK nonsense'), async () => base)).resolves.toBe('unsure');
     await expect(pushVerdict(repo.gitHub([base]), [{ oldId: base, newId: tip }], null, async () => base)).resolves.toBe('unsure');
+  });
+
+  it('is unsure when the root .github is a symlink (what it points at can’t be read), and sees a .github folder turned into a file', async () => {
+    rmSync(join(repo.dir, '.github'), { recursive: true, force: true });
+    repo.write('ci/workflows/ci.yml', 'on: push\n');
+    symlinkSync('ci', join(repo.dir, '.github'));
+    // The folder becomes a symlink
+    const linked = repo.commit('symlinked .github');
+    await expect(verdictOf(linked)).resolves.toBe('unsure');
+    // A symlinked .github already on GitHub, its target's workflow edited: still not sure
+    repo.write('ci/workflows/ci.yml', 'on: [push, pull_request]\n');
+    const edited = repo.commit('edit through the symlink');
+    await expect(verdictOf(edited, linked, [linked])).resolves.toBe('unsure');
+    repo.git('reset', '-q', '--hard', base);
+    rmSync(join(repo.dir, '.github'), { recursive: true, force: true });
+    repo.write('.github', 'not a folder\n');
+    await expect(verdictOf(repo.commit('.github as a file'))).resolves.toBe('changes');
+  });
+
+  it('is not sure of a deleted branch (the relay refuses every delete before reading the push)', async () => {
+    await expect(pushVerdict(repo.gitHub([base]), [{ oldId: base, newId: ZERO }], repo.pack(base, [base]), async () => base)).resolves.toBe('unsure');
   });
 
   it('is unsure when a tip is in neither the pack nor GitHub', async () => {
