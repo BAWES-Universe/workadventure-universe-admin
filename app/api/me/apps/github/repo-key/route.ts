@@ -24,6 +24,7 @@ const NOT_SAVED: Record<string, { error: string; status: number }> = {
   not_one_repo_key: { error: 'Paste a fine-grained key (it starts with github_pat_) made for just this repository', status: 400 },
   too_many: { error: `Universe keeps up to ${MAX_REPO_KEYS} keys like this. Remove one under Apps, GitHub first`, status: 409 },
   bad_repo: { error: NOT_FOUND, status: 404 },
+  gone: { error: NOT_FOUND, status: 404 },
   unavailable: { error: 'GitHub could not be reached just now', status: 502 },
 };
 

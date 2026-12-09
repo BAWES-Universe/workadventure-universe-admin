@@ -7,12 +7,14 @@ import crypto from 'crypto';
 const keys = new Map<string, { keyCipher: string; login: string | null; updatedAt: Date; createdAt: Date }>();
 const keyId = (where: { connectionId_repo: { connectionId: string; repo: string } }) => `${where.connectionId_repo.connectionId}|${where.connectionId_repo.repo}`;
 let connectionRow: Record<string, unknown> | null = null;
+// Whether the connection's row is still there when a key is saved (Disconnect may take it meanwhile)
+let connectionHeld = true;
 
 jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(async (run: (tx: unknown) => Promise<unknown>) => {
       const { prisma } = jest.requireMock('@/lib/db');
-      return run({ ...prisma, $queryRaw: jest.fn(async () => []) });
+      return run({ ...prisma, $queryRaw: jest.fn(async () => (connectionHeld ? [{ one: 1 }] : [])) });
     }),
     appConnection: {
       findFirst: jest.fn(async () => connectionRow),
@@ -102,6 +104,7 @@ const ask = (over: Partial<Parameters<typeof accessCase>[0]> = {}) => ({ repo: '
 
 beforeEach(() => {
   keys.clear();
+  connectionHeld = true;
   connectionRow = { id: 'c', source: 'github', catalogKey: '@github', authConfig: encryptApiKey(JSON.stringify({ provider: 'github', accessToken: 'ghu_sara', login: 'sara', githubId: 7 })) };
 });
 
@@ -281,6 +284,12 @@ describe('a key for just one repository', () => {
     expect(keys.size).toBe(0);
   });
 
+  it('keeps nothing when the connection went away while GitHub was asked', async () => {
+    connectionHeld = false;
+    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([USER, CAN_PUSH]).impl)).toEqual({ status: 'gone' });
+    expect(keys.size).toBe(0);
+  });
+
   it('keeps up to the cap of keys, and replacing one already kept still works at the cap', async () => {
     for (let i = 0; i < MAX_REPO_KEYS; i += 1) keys.set(`c|bawes-universe/r${i}`, { keyCipher: 'x', login: 'sara', createdAt: new Date(), updatedAt: new Date() });
     const repoR0: Route = ['GET', '/repos/BAWES-Universe/r0', 200, { full_name: 'BAWES-Universe/r0', permissions: { push: true } }];
@@ -330,6 +339,22 @@ describe('tries a minute', () => {
     expect(countedAttempts()).toBeGreaterThan(1000);
     allowAttempt('access', 'late', 30, at + 60_000);
     expect(countedAttempts()).toBeLessThan(10);
+  });
+
+  it('sweeps at most every few seconds while many people are active', () => {
+    const at = 9_000_000;
+    // Many people active now: each call would otherwise walk them all
+    for (let i = 0; i < 1100; i += 1) allowAttempt('access', `busy-${i}`, 30, at);
+    const every = jest.spyOn(Array.prototype, 'every');
+    try {
+      allowAttempt('access', 'one', 30, at + 1);
+      allowAttempt('access', 'two', 30, at + 2);
+      const walks = every.mock.calls.length;
+      allowAttempt('access', 'three', 30, at + 3);
+      expect(every.mock.calls.length).toBe(walks);
+    } finally {
+      every.mockRestore();
+    }
   });
 });
 

@@ -306,7 +306,7 @@ export async function repoKeyFor(connectionId: string, rawRepo: unknown): Promis
 
 export type RepoKeyOutcome =
   | { status: 'saved'; repo: string; login: string }
-  | { status: 'refused' | 'not_this_repo' | 'read_only' | 'unavailable' | 'bad_repo' | 'not_one_repo_key' | 'too_many' };
+  | { status: 'refused' | 'not_this_repo' | 'read_only' | 'unavailable' | 'bad_repo' | 'not_one_repo_key' | 'too_many' | 'gone' };
 
 /** GitHub's fine-grained keys start so: only they can be held to chosen repositories. A classic key reaches everything its account can. */
 export const ONE_REPO_KEY_PREFIX = 'github_pat_';
@@ -319,18 +319,22 @@ export const isOneRepoKey = (key: string): boolean => key.startsWith(ONE_REPO_KE
 
 const attempts = new Map<string, number[]>();
 
-/**
- * A person may do this `limit` times a minute (per kind): these routes ask GitHub on their behalf. Kept in this server's memory, like
- * the key checks of Apps (lib/ai-key-models.ts): enough to stop a loop or a probe, not a quota.
- */
 /** Past this many people counted, those with nothing in the last minute are swept out, so the count never grows without end. */
 const SWEEP_PAST = 1000;
+/** A sweep walks every count: at most one every few seconds, also while many people are active. */
+const SWEEP_EVERY_MS = 5000;
+let sweptAt = Number.NEGATIVE_INFINITY;
 
 /** How many counts are kept now (for tests of the sweep). */
 export const countedAttempts = (): number => attempts.size;
 
+/**
+ * A person may do this `limit` times a minute (per kind): these routes ask GitHub on their behalf. Kept in this server's memory, like
+ * the key checks of Apps (lib/ai-key-models.ts): enough to stop a loop or a probe, not a quota.
+ */
 export function allowAttempt(kind: 'access' | 'repo_key', userId: string, limit: number, now = Date.now()): boolean {
-  if (attempts.size > SWEEP_PAST) {
+  if (attempts.size > SWEEP_PAST && now - sweptAt >= SWEEP_EVERY_MS) {
+    sweptAt = now;
     for (const [id, times] of attempts) if (times.every((at) => now - at >= 60_000)) attempts.delete(id);
   }
   const id = `${kind}:${userId}`;
@@ -365,7 +369,10 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
   const login = me.data.login.slice(0, 100);
   // The count and the save are one step under the connection's lock: saves at the same moment cannot pass the cap together
   const outcome = await prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT 1 FROM "app_connections" WHERE "id" = ${connectionId} FOR UPDATE`;
+    // NO KEY UPDATE is enough: two saves still wait on each other, and other rows tied to the connection are not held up
+    const held = await tx.$queryRaw<Array<{ one: number }>>`SELECT 1 AS one FROM "app_connections" WHERE "id" = ${connectionId} FOR NO KEY UPDATE`;
+    // The connection went away (Disconnect) while GitHub was asked: nothing is kept
+    if (held.length === 0) return 'gone' as const;
     const already = await tx.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } }, select: { id: true } });
     if (!already && (await tx.gitHubRepoKey.count({ where: { connectionId } })) >= MAX_REPO_KEYS) return 'too_many' as const;
     await tx.gitHubRepoKey.upsert({
@@ -375,7 +382,7 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
     });
     return 'saved' as const;
   });
-  if (outcome === 'too_many') return { status: 'too_many' };
+  if (outcome !== 'saved') return { status: outcome };
   return { status: 'saved', repo: kept, login: me.data.login };
 }
 
