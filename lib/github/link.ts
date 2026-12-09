@@ -4,7 +4,11 @@ import { personKeyOf } from '@/lib/meter-values';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import type { FetchLike } from '@/lib/github/api';
 import { gitHubToken, GITHUB_SOURCE } from '@/lib/github/connection';
-import { GITHUB_TOOLS, isGitHubTool, repoOfCall, runGitHubTool, takesOneRepo } from '@/lib/github/tools';
+import { checkWorkflows, GITHUB_TOOLS, isGitHubTool, repoOfCall, runGitHubTool, takesOneRepo, WORKFLOW_TOOLS, type ToolResult, type WorkflowPins } from '@/lib/github/tools';
+import { CHANGE_WORKFLOWS } from '@/lib/github/actions';
+import { WORKFLOW_WORDS } from '@/lib/github/workflow-change';
+import { digestOf } from '@/lib/bot-actions';
+import type { ActionJudge } from '@/lib/app-actions/grant';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { offWords, refusalAnswer } from '@/lib/app-actions/link-guard';
 import { ACCESS_META_KEY, accessCase, accessWords, cleanRepo, connectionKind, REACHABLE_WORDS, tokenForRepo, tokenRefused, UNKNOWN_WORDS, type GitHubAccessCard } from '@/lib/github/access';
@@ -72,6 +76,61 @@ async function explainRefusal(
   }
 }
 
+/** Where the bot server's gate reads what Orbit found before a GitHub change (check mode): whether its card must ask about a workflow. */
+export const WORKFLOW_CHECK_META_KEY = 'universe/github_workflows';
+
+export interface WorkflowCheckAnswer {
+  /** The card must also ask about changing a workflow (its added line), and its tap is that OK. */
+  ask: boolean;
+  /** Nothing may run: the words the Brick reads (Off, a key, or Universe couldn't be sure). */
+  stop?: string;
+}
+
+/**
+ * A call the person said yes to on a card: the bot server runs an approved card with the claimed attempt's id as the call's id, so Orbit
+ * finds the card from the call itself, never from anything the model wrote. It counts only while that attempt is the one claimed and its
+ * lease runs, for this Brick, this tool and exactly these arguments (the digest the card was saved with). Once: a call id is counted once
+ * (firstTime), and the claim is one attempt. Null when the call is no such card's.
+ */
+export async function approvedCall(botId: string, callId: string | null, tool: string, args: Record<string, unknown>, now: Date = new Date()): Promise<{ coversWorkflows: boolean } | null> {
+  if (!callId) return null;
+  const attempt = await prisma.botActionAttempt.findUnique({
+    where: { id: callId },
+    select: { state: true, leaseExpiresAt: true, request: { select: { botId: true, toolName: true, status: true, connectionRef: true, argumentsDigest: true, coversWorkflows: true } } },
+  });
+  if (!attempt || attempt.state !== 'claimed' || attempt.leaseExpiresAt.getTime() <= now.getTime()) return null;
+  const card = attempt.request;
+  if (card.botId !== botId || card.status !== 'running' || card.toolName !== tool) return null;
+  if (digestOf(card.toolName, card.connectionRef, args) !== card.argumentsDigest) return null;
+  return { coversWorkflows: card.coversWorkflows };
+}
+
+/**
+ * Change workflow files, judged with the action's own choice (consensus 9 Dec 2026): what stops this call, or the pins to run it with.
+ * Universe must be sure unless both choices are Right away and no key is used; then nothing is read. When sure it changes a workflow:
+ * Off stops it, a key for one repository stops it, and Asks first needs a card that asked about it (`approved`); Asks first on the
+ * action's own choice is the gate's to ask, as for every action. A failed read is the tool's own answer.
+ */
+async function workflowPlan(
+  input: { token: string; usesKey: boolean; name: string; args: Record<string, unknown>; judge: ActionJudge; brick: string; repo: unknown; approved: () => Promise<{ coversWorkflows: boolean } | null> },
+  fetchImpl: FetchLike,
+): Promise<{ stop: ToolResult; why: 'failed' | 'unsure' | 'off' | 'key' | 'ask' } | { pins: WorkflowPins; ask: boolean }> {
+  const own = input.judge.judge(input.name);
+  const workflows = input.judge.judge(CHANGE_WORKFLOWS);
+  if (!input.usesKey && own.setting === 'rightAway' && workflows.setting === 'rightAway') return { pins: {}, ask: false };
+  const checked = await checkWorkflows(input.token, input.name, input.args, fetchImpl);
+  if ('failed' in checked) return { stop: checked.failed, why: 'failed' };
+  const stop = (why: 'unsure' | 'off' | 'key' | 'ask', text: string) => ({ stop: { text, isError: true, changedNothing: true }, why });
+  if (checked.verdict === 'unsure') return stop('unsure', WORKFLOW_WORDS.unsure);
+  if (checked.verdict === 'same') return { pins: checked.pins, ask: false };
+  if (workflows.setting === 'off') return stop('off', WORKFLOW_WORDS.off(input.brick));
+  if (input.usesKey) return stop('key', WORKFLOW_WORDS.key(cleanRepo(input.repo) ?? 'this repository', input.brick));
+  if (workflows.setting === 'asksFirst' && !(await input.approved())?.coversWorkflows) {
+    return stop('ask', `${workflows.title} asks first for ${input.brick} in GitHub, and this changes a workflow, so nothing was changed. Ask for it again: the person gets a card for it.`);
+  }
+  return { pins: checked.pins, ask: workflows.setting === 'asksFirst' };
+}
+
 const rpc = (id: unknown, result: unknown, status = 200): LinkAnswer => ({
   status,
   contentType: 'application/json',
@@ -79,8 +138,33 @@ const rpc = (id: unknown, result: unknown, status = 200): LinkAnswer => ({
   body: JSON.stringify({ jsonrpc: '2.0', id: id ?? null, result }),
 });
 
+/** Check mode: what the gate's card must ask, or why nothing may run. Never runs or counts anything. */
+async function checkCall(
+  input: { botId: string; connectionId: string; message: Record<string, unknown>; name: string; botName: string; judge: ActionJudge; id: unknown },
+  fetchImpl: FetchLike,
+): Promise<GitHubLinkOutcome> {
+  const answer = (found: WorkflowCheckAnswer) => ({ status: 'done' as const, answer: rpc(input.id, { content: [], _meta: { [WORKFLOW_CHECK_META_KEY]: found } }) });
+  const params = (input.message.params ?? {}) as { arguments?: unknown };
+  const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
+  const verdict = input.judge.judge(input.name);
+  if (verdict.setting === 'off') return answer({ ask: false, stop: offWords([verdict], input.botName, 'GitHub') });
+  if (!WORKFLOW_TOOLS.has(input.name)) return answer({ ask: false });
+  const repo = repoOfCall(input.name, args);
+  const token = await tokenForRepo(input.connectionId, repo, fetchImpl);
+  // No token now: the call itself says why (and shows its card), so nothing is added here
+  if (token.status !== 'ok') return answer({ ask: false });
+  const plan = await workflowPlan({ token: token.token, usesKey: token.repoKey === true, name: input.name, args, judge: input.judge, brick: input.botName, repo, approved: async () => null }, fetchImpl);
+  if ('stop' in plan) {
+    // Asks first with no card yet: that is the card's to ask. A read that failed is the call's own answer, said when it runs
+    if (plan.why === 'ask') return answer({ ask: true });
+    if (plan.why === 'failed') return answer({ ask: false });
+    return answer({ ask: false, stop: plan.stop.text });
+  }
+  return answer({ ask: plan.ask });
+}
+
 export async function linkGitHub(
-  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null },
+  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean },
   fetchImpl: FetchLike = fetch,
 ): Promise<GitHubLinkOutcome> {
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -123,7 +207,10 @@ export async function linkGitHub(
     }
     default: {
       const params = (input.message.params ?? {}) as { name?: unknown; arguments?: unknown };
-      if (typeof params.name !== 'string' || !isGitHubTool(params.name) || !input.callId) return { status: 'refused' };
+      if (typeof params.name !== 'string' || !isGitHubTool(params.name)) return { status: 'refused' };
+      // Check mode (the gate, before its card): only reads, runs nothing, counts nothing
+      if (input.check) return checkCall({ ...input, name: params.name, botName: bot.name, judge: judge!, id }, fetchImpl);
+      if (!input.callId) return { status: 'refused' };
       // Off for this Brick: nothing runs, nothing is kept, and the Brick is told so it can say it and offer what it may do
       const verdict = judge!.judge(params.name);
       if (verdict.setting === 'off') return { status: 'done', answer: refusalAnswer(id, offWords([verdict], bot.name, 'GitHub')) };
@@ -164,7 +251,18 @@ export async function linkGitHub(
         params.name === 'github_write_files' && branch.setting !== 'rightAway'
           ? `This branch is not there yet, and making it is ${branch.title}, which ${branch.setting === 'off' ? `is off for ${bot.name} in GitHub` : 'asks first'}. Nothing was committed.${branch.setting === 'off' ? ' Commit onto a branch that is already there instead.' : ` Use ${branch.title} first, then commit again.`}`
           : undefined;
-      const result = await runGitHubTool(token.token, params.name, args, fetchImpl, { ...(handStartedRerun ? { handStartedRerun } : {}), ...(newBranchStop ? { newBranchStop } : {}) });
+      // A change that may touch a workflow is checked first (only reads): a stop changes nothing, and the pins keep what was checked
+      const tool = params.name;
+      const plan = WORKFLOW_TOOLS.has(tool)
+        ? await workflowPlan(
+            { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judge!, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.callId, tool, args) },
+            fetchImpl,
+          )
+        : { pins: {}, ask: false };
+      const result =
+        'stop' in plan
+          ? plan.stop
+          : await runGitHubTool(token.token, params.name, args, fetchImpl, { ...(handStartedRerun ? { handStartedRerun } : {}), ...(newBranchStop ? { newBranchStop } : {}), pins: plan.pins });
       // Certain that nothing changed on GitHub (only looked, answered or not, or GitHub turned the change down): the call is let
       // go, so the same call may be asked again. A change GitHub made or may have made stays asked, so it is never made twice.
       if (result.changedNothing) await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });

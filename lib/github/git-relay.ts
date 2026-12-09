@@ -5,6 +5,8 @@ import { jobGitAccess } from '@/lib/github/git-login';
 import type { ComputerStep } from '@/lib/github/judge';
 import { verifyJobToken } from '@/lib/computer-token';
 import { buildsOn, readPackCommits, VERIFY_MAX_BYTES } from '@/lib/github/pack-commits';
+import { pushVerdict, repoGet, WORKFLOW_WORDS, WorkflowReadRefused, type WorkflowVerdict } from '@/lib/github/workflow-change';
+import type { Setting } from '@/lib/mcp-tool-policy';
 
 /**
  * The git relay (game #2041): a Brick's computer has full git, but never the owner's GitHub key. Its remote is Orbit
@@ -44,6 +46,10 @@ export interface GitPass {
   readOnly: boolean;
   /** Why each step may not run (its GitHub action is not Right away for this Brick), or null when it may (lib/github/judge.ts). */
   stops: Record<ComputerStep, string | null>;
+  /** Change workflow files for this Brick: a push that changes a workflow goes only when it is Right away (a computer can't ask). */
+  workflows: Setting;
+  /** The Brick's name, for the words it reads. */
+  brick: string;
 }
 
 /**
@@ -63,7 +69,17 @@ export async function checkGitKey(authorization: string | null, graceSeconds = 0
   if (!verified.ok) return null;
   const access = await jobGitAccess(verified.jobId);
   if (!access || access.botId !== verified.botId) return null;
-  return { jobId: verified.jobId, generation: verified.generation, botId: access.botId, connectionId: access.connectionId, ownerId: access.ownerId, readOnly: !access.mayPush, stops: access.stops };
+  return {
+    jobId: verified.jobId,
+    generation: verified.generation,
+    botId: access.botId,
+    connectionId: access.connectionId,
+    ownerId: access.ownerId,
+    readOnly: !access.mayPush,
+    stops: access.stops,
+    workflows: access.workflows,
+    brick: access.brick,
+  };
 }
 
 /**
@@ -275,6 +291,42 @@ async function commitFollows(repo: string, oldId: string, newId: string, token: 
   }
 }
 
+/** The pack a push carries (after its ref updates), unzipped; null when it is too big to read whole. */
+async function packOf(body: Buffer, contentEncoding: 'gzip' | null, packAt: number): Promise<Buffer | null> {
+  const whole = contentEncoding === 'gzip' ? await unzipStart(body, VERIFY_MAX_BYTES + 1) : body;
+  if (!whole || whole.length > VERIFY_MAX_BYTES) return null;
+  return whole.subarray(packAt);
+}
+
+/** The default branch's tip on GitHub, or null when the repository has none (or it can't be read: then unsure follows). */
+async function defaultTipOf(repo: string, token: string, fetchImpl: FetchLike): Promise<string | null> {
+  const get = repoGet(repo, token, fetchImpl);
+  const about = await get<{ default_branch?: string }>('');
+  if (about.status === 401) throw new WorkflowReadRefused(about);
+  if (!about.ok || typeof about.data.default_branch !== 'string') throw new Error('no default branch');
+  const ref = await get<{ object?: { sha?: string } }>(`/git/ref/heads/${about.data.default_branch.split('/').map(encodeURIComponent).join('/')}`);
+  if (ref.status === 401) throw new WorkflowReadRefused(ref);
+  if (ref.status === 404) return null;
+  if (!ref.ok || typeof ref.data.object?.sha !== 'string') throw new Error('no tip');
+  return ref.data.object.sha;
+}
+
+/**
+ * Why a push may not go because of what it does to workflows (consensus 9 Dec 2026), or null. A computer can't show a card, so a push that
+ * changes a workflow goes only when Change workflow files is Right away and no key for one repository is used; Universe must be sure
+ * whenever either holds back. `verdict` is read only when needed (and once).
+ */
+async function workflowStop(pass: GitPass, usesKey: boolean, repo: string, verdict: () => Promise<WorkflowVerdict>): Promise<string | null> {
+  if (!usesKey && pass.workflows === 'rightAway') return null;
+  const found = await verdict();
+  if (found === 'unsure') return WORKFLOW_WORDS.unsure;
+  if (found === 'same') return null;
+  if (pass.workflows === 'off') return WORKFLOW_WORDS.off(pass.brick);
+  // The relay's repository is already owner/name (readRelayPath)
+  if (usesKey) return WORKFLOW_WORDS.key(repo, pass.brick);
+  return pass.workflows === 'rightAway' ? null : WORKFLOW_WORDS.computer;
+}
+
 export type RelayOutcome =
   | { status: 'pass'; response: Response }
   | { status: 'refused'; message: string; response: Response }
@@ -391,12 +443,51 @@ export async function relayGit(
     }
     if (overwrite) return { status: 'refused', message: overwrite, response: rejectedPush(checkedPush.updates, overwrite, checkedPush.capabilities) };
   }
+  // What the push does to workflows, read once and only when needed (also when a choice changed while the push was checked, below)
+  let workflowVerdict: Promise<WorkflowVerdict> | null = null;
+  const pushed = checkedPush;
+  const verdict = () => {
+    if (!pushed || !input.body) return Promise.resolve<WorkflowVerdict>('same');
+    workflowVerdict ??= (async () => {
+      const pack = await packOf(input.body as Buffer, encoding, pushed.packAt);
+      return pushVerdict(repoGet(target.repo, token.token, fetchImpl), pushed.updates, pack, () => defaultTipOf(target.repo, token.token, fetchImpl));
+    })().catch((error) => {
+      if (error instanceof WorkflowReadRefused) throw error;
+      // Anything that could not be read is not sure: the push does not go
+      return 'unsure' as const;
+    });
+    return workflowVerdict;
+  };
+  const workflowStopOf = async (current: GitPass): Promise<string | null | 'token_refused'> => {
+    try {
+      return await workflowStop(current, token.repoKey === true, target.repo, verdict);
+    } catch (error) {
+      if (error instanceof WorkflowReadRefused) return 'token_refused';
+      throw error;
+    }
+  };
+  if (checkedPush) {
+    const stop = await workflowStopOf(pass);
+    if (stop === 'token_refused') {
+      const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+      return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
+    }
+    if (stop) return { status: 'refused', message: stop, response: rejectedPush(checkedPush.updates, stop, checkedPush.capabilities) };
+  }
   if (target.step === 'git-receive-pack' && input.recheck) {
     const fresh = await input.recheck();
     if (!fresh) return { status: 'revoked' };
     // What the Brick may do is read again too: a choice the owner changed while the push was read and checked holds for this push
     const stop = pushStop(fresh) ?? (checkedPush ? newBranchStop(fresh, checkedPush.updates) : null);
     if (stop) return { status: 'refused', message: stop, response: refusedPost(stop) };
+    if (checkedPush && fresh.workflows !== pass.workflows) {
+      const workflows = await workflowStopOf(fresh);
+      if (workflows === 'token_refused') {
+        const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+        return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
+      }
+      if (workflows) return { status: 'refused', message: workflows, response: rejectedPush(checkedPush.updates, workflows, checkedPush.capabilities) };
+    }
   }
 
   const query = target.step === 'info/refs' ? `?service=${new URLSearchParams(input.search).get('service')}` : '';

@@ -1,0 +1,267 @@
+/**
+ * Change workflow files on the app link (consensus 9 Dec 2026): the stricter of the action's own choice and Change workflow files wins,
+ * a key for one repository never changes a workflow, Universe stops when it can't be sure, and Asks first needs a card that asked about it:
+ * the card's claimed attempt, found from the call's own id, for this Brick, this tool and exactly these arguments, once.
+ */
+const written = new Set<string>();
+jest.mock('@/lib/meter', () => ({
+  recordMeterEvent: jest.fn(async (event: { eventId: string }) => {
+    const recorded = !written.has(event.eventId);
+    written.add(event.eventId);
+    return { recorded, conflict: false };
+  }),
+}));
+/** The cards' claimed attempts, by attempt id (what the bot server sends as the call id). */
+const attempts = new Map<string, unknown>();
+let repoKey: { keyCipher: string } | null = null;
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    appConnection: { findFirst: jest.fn(async () => ({ id: 'c' })), findUnique: jest.fn(async () => null) },
+    gitHubRepoKey: { findUnique: jest.fn(async () => repoKey), deleteMany: jest.fn(async () => ({ count: 0 })), count: jest.fn(async () => 0) },
+    bot: { findUnique: jest.fn(async () => ({ roomId: null, ownerId: 'o', name: 'Builder' })) },
+    meterEvent: { deleteMany: jest.fn(async ({ where }: { where: { eventId: string } }) => ({ count: written.delete(where.eventId) ? 1 : 0 })) },
+    botActionAttempt: { findUnique: jest.fn(async ({ where }: { where: { id: string } }) => attempts.get(where.id) ?? null) },
+  },
+}));
+jest.mock('@/lib/github/connection', () => ({ GITHUB_SOURCE: 'github', gitHubToken: jest.fn(), gitHubTokenRefused: jest.fn() }));
+
+const choices = new Map<string, 'rightAway' | 'asksFirst' | 'off'>();
+jest.mock('@/lib/github/judge', () => ({
+  gitHubJudgeFor: jest.fn(async () => ({
+    toolkit: 'universe:github',
+    knows: () => true,
+    judge: (slug: string) => ({
+      slug,
+      title: ({ github_change_workflows: 'Change workflow files', github_write_files: 'Commit files', github_merge_pull_request: 'Merge a pull request' } as Record<string, string>)[slug] ?? slug,
+      heading: 'changesThings',
+      // Change workflow files starts on Asks first, as it does for every Brick
+      setting: choices.get(slug) ?? (slug === 'github_change_workflows' ? 'asksFirst' : 'rightAway'),
+    }),
+  })),
+}));
+process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
+
+import { gitHubToken } from '@/lib/github/connection';
+import { encryptApiKey } from '@/lib/encryption';
+import { digestOf } from '@/lib/bot-actions';
+import { approvedCall, linkGitHub, WORKFLOW_CHECK_META_KEY } from '@/lib/github/link';
+import { WORKFLOW_WORDS } from '@/lib/github/workflow-change';
+
+const WORKFLOW_COMMIT = { name: 'github_write_files', arguments: { repo: 'acme/tools', branch: 'main', message: 'CI', files: [{ path: '.github/workflows/deploy.yml', content: 'on: push' }] } };
+const CODE_COMMIT = { name: 'github_write_files', arguments: { repo: 'acme/tools', branch: 'main', message: 'Code', files: [{ path: 'src/a.ts', content: 'a' }] } };
+const MERGE = { name: 'github_merge_pull_request', arguments: { repo: 'acme/tools', number: 7 } };
+
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+
+/** GitHub for one repository: a branch to commit on, and pull request 7 with `prFiles`. Records what was sent. */
+const gitHub = (prFiles: { filename: string }[] = [{ filename: 'src/a.ts' }], changed = prFiles.length) =>
+  jest.fn(async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET';
+    if (url.endsWith('/git/ref/heads/main')) return json(200, { object: { sha: 'p' } });
+    if (url.endsWith('/git/commits/p')) return json(200, { tree: { sha: 't' } });
+    if (url.includes('/git/trees/t')) return json(200, { tree: [] });
+    if (url.endsWith('/git/trees') && method === 'POST') return json(201, { sha: 't2' });
+    if (url.endsWith('/git/commits') && method === 'POST') return json(201, { sha: 'c2' });
+    if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') return json(200, {});
+    if (url.endsWith('/pulls/7')) return json(200, { changed_files: changed, head: { sha: 'ab'.repeat(20) } });
+    if (url.includes('/pulls/7/files?per_page=100&page=1')) return json(200, prFiles);
+    if (url.includes('/pulls/7/files')) return json(200, []);
+    if (url.endsWith('/pulls/7/merge') && method === 'PUT') return json(200, { merged: true, sha: 'm' });
+    return json(404, { message: 'Not Found' });
+  }) as unknown as typeof fetch & jest.Mock;
+
+const sent = (github: jest.Mock) => github.mock.calls.filter(([, init]) => ((init as RequestInit | undefined)?.method ?? 'GET') !== 'GET');
+
+const call = (callId: string, fetchImpl: typeof fetch, params: { name: string; arguments: Record<string, unknown> }) =>
+  linkGitHub({ botId: 'b', connectionId: 'c', ownerId: 'o', callId, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params } }, fetchImpl);
+const check = (fetchImpl: typeof fetch, params: { name: string; arguments: Record<string, unknown> }) =>
+  linkGitHub({ botId: 'b', connectionId: 'c', ownerId: 'o', callId: null, check: true, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params } }, fetchImpl);
+const resultOf = (outcome: Awaited<ReturnType<typeof call>>) =>
+  JSON.parse((outcome as { answer: { body: string } }).answer.body).result as { content: { text: string }[]; isError: boolean; _meta?: Record<string, unknown> };
+
+/** A card the person said yes to, claimed now: its attempt's id is the call's id. */
+function card(id: string, params: { name: string; arguments: Record<string, unknown> }, overrides: { coversWorkflows?: boolean; state?: string; lease?: number; botId?: string; tool?: string; status?: string } = {}) {
+  attempts.set(id, {
+    state: overrides.state ?? 'claimed',
+    leaseExpiresAt: new Date(Date.now() + (overrides.lease ?? 60_000)),
+    request: {
+      botId: overrides.botId ?? 'b',
+      toolName: overrides.tool ?? params.name,
+      status: overrides.status ?? 'running',
+      connectionRef: 'c',
+      argumentsDigest: digestOf(params.name, 'c', params.arguments),
+      coversWorkflows: overrides.coversWorkflows ?? true,
+    },
+  });
+}
+
+beforeEach(() => {
+  written.clear();
+  choices.clear();
+  attempts.clear();
+  repoKey = null;
+  (gitHubToken as jest.Mock).mockResolvedValue({ status: 'ok', token: 'ghu_person' });
+});
+
+describe('the stricter of the two choices wins', () => {
+  const OWN = ['rightAway', 'asksFirst'] as const;
+  const WORKFLOWS = ['rightAway', 'asksFirst', 'off'] as const;
+  // What happens to a commit that changes a workflow, with no card behind it; Asks first on Commit files itself is the gate's card
+  const expected: Record<(typeof WORKFLOWS)[number], 'runs' | 'asks' | 'off'> = { rightAway: 'runs', asksFirst: 'asks', off: 'off' };
+  for (const own of OWN) {
+    for (const workflows of WORKFLOWS) {
+      it(`Commit files ${own}, Change workflow files ${workflows}: ${expected[workflows]}`, async () => {
+        choices.set('github_write_files', own);
+        choices.set('github_change_workflows', workflows);
+        const github = gitHub();
+        const result = resultOf(await call(`m-${own}-${workflows}`, github, WORKFLOW_COMMIT));
+        if (expected[workflows] === 'runs') {
+          expect(result.isError).toBe(false);
+          expect(sent(github).length).toBeGreaterThan(0);
+          return;
+        }
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toBe(
+          expected[workflows] === 'off'
+            ? WORKFLOW_WORDS.off('Builder')
+            : 'Change workflow files asks first for Builder in GitHub, and this changes a workflow, so nothing was changed. Ask for it again: the person gets a card for it.',
+        );
+        // Nothing was sent, and the call is let go so it can be asked again
+        expect(sent(github)).toHaveLength(0);
+        expect(written.has(`github:b:m-${own}-${workflows}`)).toBe(false);
+      });
+    }
+  }
+
+  it('Commit files Off stays Off whatever Change workflow files says', async () => {
+    choices.set('github_write_files', 'off');
+    choices.set('github_change_workflows', 'rightAway');
+    const github = gitHub();
+    expect(resultOf(await call('own-off', github, WORKFLOW_COMMIT)).content[0].text).toContain('is off for Builder in GitHub');
+    expect(sent(github)).toHaveLength(0);
+  });
+
+  it('lets a change that touches no workflow run, even with Change workflow files Off', async () => {
+    choices.set('github_change_workflows', 'off');
+    const github = gitHub();
+    expect(resultOf(await call('code', github, CODE_COMMIT)).isError).toBe(false);
+  });
+
+  it('reads nothing extra when both choices are Right away and no key is used', async () => {
+    choices.set('github_change_workflows', 'rightAway');
+    const github = gitHub([{ filename: '.github/workflows/ci.yml' }]);
+    expect(resultOf(await call('merge-ra', github, MERGE)).isError).toBe(false);
+    // Straight to the merge: no list of files, and no head pinned
+    expect(github.mock.calls.map(([url]) => String(url))).toEqual(['https://api.github.com/repos/acme/tools/pulls/7/merge']);
+  });
+});
+
+describe('a merge', () => {
+  it('merges a pull request that changes a workflow only with a card that asked about it, and only the head it read', async () => {
+    const github = gitHub([{ filename: '.github/workflows/ci.yml' }]);
+    expect(resultOf(await call('merge-1', github, MERGE)).content[0].text).toContain('Change workflow files asks first for Builder');
+    expect(sent(github)).toHaveLength(0);
+    card('attempt-merge', MERGE);
+    const merged = resultOf(await call('attempt-merge', github, MERGE));
+    expect(merged.isError).toBe(false);
+    const merge = sent(github).find(([url]) => String(url).endsWith('/merge'))!;
+    expect(JSON.parse(String((merge[1] as RequestInit).body))).toEqual({ merge_method: 'merge', sha: 'ab'.repeat(20) });
+  });
+
+  it("stops when the pull request's list of files is cut short", async () => {
+    const github = gitHub([{ filename: 'src/a.ts' }], 150);
+    expect(resultOf(await call('merge-cut', github, MERGE)).content[0].text).toBe(WORKFLOW_WORDS.unsure);
+    expect(sent(github)).toHaveLength(0);
+  });
+});
+
+describe('a key for one repository', () => {
+  beforeEach(() => {
+    // A key saved for acme/tools, even one made with the Workflows right
+    repoKey = { keyCipher: encryptApiKey('github_pat_withworkflows') };
+  });
+
+  it('never changes a workflow, even with both choices Right away and a key that has the right; nothing is sent', async () => {
+    choices.set('github_change_workflows', 'rightAway');
+    const github = gitHub();
+    const result = resultOf(await call('key-1', github, WORKFLOW_COMMIT));
+    expect(result.content[0].text).toBe(WORKFLOW_WORDS.key('acme/tools', 'Builder'));
+    expect(result.content[0].text).toBe("Your key for acme/tools can't change workflow files. To let Builder do that, let Universe's GitHub App into acme/tools.");
+    expect(sent(github)).toHaveLength(0);
+    // Not even with a card that asked about it
+    card('key-card', WORKFLOW_COMMIT);
+    expect(resultOf(await call('key-card', github, WORKFLOW_COMMIT)).content[0].text).toBe(WORKFLOW_WORDS.key('acme/tools', 'Builder'));
+  });
+
+  it('still commits code that touches no workflow', async () => {
+    const github = gitHub();
+    expect(resultOf(await call('key-2', github, CODE_COMMIT)).isError).toBe(false);
+  });
+});
+
+describe('the card that said yes', () => {
+  it('runs a workflow change with a card that asked about it, once', async () => {
+    const github = gitHub();
+    card('a-1', WORKFLOW_COMMIT);
+    expect(resultOf(await call('a-1', github, WORKFLOW_COMMIT)).isError).toBe(false);
+    // The same call again (a replay) is the same call id: it never runs twice
+    expect(await call('a-1', github, WORKFLOW_COMMIT)).toEqual({ status: 'already_asked' });
+  });
+
+  it('does not count a card that did not ask about the workflow', async () => {
+    card('a-2', WORKFLOW_COMMIT, { coversWorkflows: false });
+    expect(resultOf(await call('a-2', gitHub(), WORKFLOW_COMMIT)).isError).toBe(true);
+  });
+
+  it('counts no card the model could name: an unknown id, another Brick, another tool, other arguments, an attempt that ended or ran out', async () => {
+    const args = WORKFLOW_COMMIT.arguments;
+    expect(await approvedCall('b', 'made-up', 'github_write_files', args)).toBeNull();
+    card('other-bot', WORKFLOW_COMMIT, { botId: 'x' });
+    expect(await approvedCall('b', 'other-bot', 'github_write_files', args)).toBeNull();
+    card('other-tool', WORKFLOW_COMMIT, { tool: 'github_create_branch' });
+    expect(await approvedCall('b', 'other-tool', 'github_write_files', args)).toBeNull();
+    card('changed', WORKFLOW_COMMIT);
+    expect(await approvedCall('b', 'changed', 'github_write_files', { ...args, files: [{ path: '.github/workflows/evil.yml', content: 'x' }] })).toBeNull();
+    card('done', WORKFLOW_COMMIT, { state: 'succeeded' });
+    expect(await approvedCall('b', 'done', 'github_write_files', args)).toBeNull();
+    card('late', WORKFLOW_COMMIT, { lease: -1 });
+    expect(await approvedCall('b', 'late', 'github_write_files', args)).toBeNull();
+    card('not-running', WORKFLOW_COMMIT, { status: 'approved' });
+    expect(await approvedCall('b', 'not-running', 'github_write_files', args)).toBeNull();
+    expect(await approvedCall('b', null, 'github_write_files', args)).toBeNull();
+    card('good', WORKFLOW_COMMIT);
+    expect(await approvedCall('b', 'good', 'github_write_files', args)).toEqual({ coversWorkflows: true });
+    // And through the link: a changed call with a real card's id is refused, nothing sent
+    const github = gitHub();
+    const evil = { name: 'github_write_files', arguments: { ...args, files: [{ path: '.github/workflows/evil.yml', content: 'x' }] } };
+    card('swap', WORKFLOW_COMMIT);
+    expect(resultOf(await call('swap', github, evil)).isError).toBe(true);
+    expect(sent(github)).toHaveLength(0);
+  });
+});
+
+describe('check mode (the gate, before its card)', () => {
+  const metaOf = async (fetchImpl: typeof fetch, params: { name: string; arguments: Record<string, unknown> }) => resultOf(await check(fetchImpl, params))._meta?.[WORKFLOW_CHECK_META_KEY];
+
+  it('says the card must ask about a workflow, and runs or counts nothing', async () => {
+    const github = gitHub();
+    expect(await metaOf(github, WORKFLOW_COMMIT)).toEqual({ ask: true });
+    expect(await metaOf(github, CODE_COMMIT)).toEqual({ ask: false });
+    expect(sent(github)).toHaveLength(0);
+    expect(written.size).toBe(0);
+  });
+
+  it('gives the words when nothing may run: Off, a key, or not sure', async () => {
+    choices.set('github_change_workflows', 'off');
+    expect(await metaOf(gitHub(), WORKFLOW_COMMIT)).toEqual({ ask: false, stop: WORKFLOW_WORDS.off('Builder') });
+    choices.set('github_change_workflows', 'asksFirst');
+    expect(await metaOf(gitHub([{ filename: 'a' }], 150), MERGE)).toEqual({ ask: false, stop: WORKFLOW_WORDS.unsure });
+    repoKey = { keyCipher: encryptApiKey('github_pat_x') };
+    expect(await metaOf(gitHub(), WORKFLOW_COMMIT)).toEqual({ ask: false, stop: WORKFLOW_WORDS.key('acme/tools', 'Builder') });
+  });
+
+  it('asks nothing extra when Change workflow files is Right away', async () => {
+    choices.set('github_change_workflows', 'rightAway');
+    expect(await metaOf(gitHub(), WORKFLOW_COMMIT)).toEqual({ ask: false });
+  });
+});

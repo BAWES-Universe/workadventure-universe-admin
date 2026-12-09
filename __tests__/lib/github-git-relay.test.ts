@@ -29,7 +29,7 @@ import { gzipSync } from 'zlib';
 import { gitHubTokenRefused } from '@/lib/github/connection';
 import { MAX_PUSH_BYTES, readCapped, readEncoding, readPushCommands, readRelayPath, refusedPush, relayGit } from '@/lib/github/git-relay';
 
-const PASS = { jobId: 'j', generation: 0, botId: 'b', connectionId: 'c', ownerId: 'o', readOnly: false, stops: { read: null, push: null, branch: null, pullRequest: null } };
+const PASS = { jobId: 'j', generation: 0, botId: 'b', connectionId: 'c', ownerId: 'o', readOnly: false, stops: { read: null, push: null, branch: null, pullRequest: null }, workflows: 'rightAway' as 'rightAway' | 'asksFirst' | 'off', brick: 'Builder' };
 
 /** "github.com", played by git http-backend over a bare repository: answers what the relay sends it, and keeps what it was sent. */
 function pretendGitHub(root: string) {
@@ -45,6 +45,31 @@ function pretendGitHub(root: string) {
       const isAncestor = (a: string, b: string) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: dir }).status === 0;
       const status = compare[2] === compare[3] ? 'identical' : isAncestor(compare[2], compare[3]) ? 'ahead' : isAncestor(compare[3], compare[2]) ? 'behind' : 'diverged';
       return new Response(JSON.stringify({ status }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    // GitHub's git data reads (the workflow check), played by git itself over the bare repository
+    const data = /^\/repos\/([^/]+\/[^/]+)(\/git\/(?:ref\/heads\/(.+)|trees\/([0-9a-f]{40})|commits\/([0-9a-f]{40})))?$/.exec(parsed.pathname);
+    if (parsed.host === 'api.github.com' && data) {
+      const dir = path.join(root, `${data[1]}.git`);
+      const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      const read = (...args: string[]) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+      if (!data[2]) return reply(200, { default_branch: 'main' });
+      if (data[3]) {
+        const tip = read('rev-parse', '--verify', '-q', `refs/heads/${data[3]}`);
+        return tip.status === 0 ? reply(200, { object: { sha: tip.stdout.trim() } }) : reply(404, { message: 'Not Found' });
+      }
+      const id = data[4] ?? data[5];
+      const type = read('cat-file', '-t', id);
+      if (data[4]) {
+        if (type.status !== 0 || type.stdout.trim() !== 'tree') return reply(404, { message: 'Not Found' });
+        const tree = read('ls-tree', id).stdout.split('\n').filter(Boolean).map((line) => {
+          const [meta, name] = line.split('\t');
+          const [mode, kind, sha] = meta.split(' ');
+          return { path: name, mode, type: kind, sha };
+        });
+        return reply(200, { sha: id, truncated: false, tree });
+      }
+      if (type.status !== 0 || type.stdout.trim() !== 'commit') return reply(404, { message: 'Not Found' });
+      return reply(200, { sha: id, tree: { sha: read('rev-parse', `${id}^{tree}`).stdout.trim() } });
     }
     const env = {
       ...process.env,
@@ -91,6 +116,8 @@ const hasHttpBackend = (() => {
 })();
 
 (hasHttpBackend ? describe : describe.skip)('the git relay, with real git on both sides', () => {
+  /** What the computer's job key says it may do; a test may change Change workflow files for itself */
+  let pass: typeof PASS = PASS;
   let work: string;
   let server: http.Server;
   let port = 0;
@@ -133,7 +160,7 @@ const hasHttpBackend = (() => {
         res.writeHead(404).end();
         return;
       }
-      const outcome = await relayGit(PASS, target, {
+      const outcome = await relayGit(pass, target, {
         method: req.method ?? 'GET',
         search: url.search,
         contentType: req.headers['content-type'] ?? null,
@@ -363,6 +390,76 @@ const hasHttpBackend = (() => {
     expect(await handPush(clone, [{ old: two, id: amended, ref: 'refs/heads/zip' }], one, 'deflate')).toMatchObject({ status: 400, text: 'bad_request' });
     // ...and sent plain it is judged just the same
     expect((await handPush(clone, [{ old: two, id: amended, ref: 'refs/heads/zip' }], one, null)).text).toContain('never overwrite');
+  });
+
+  describe('a push that changes a workflow (Change workflow files, consensus 9 Dec 2026)', () => {
+    const access = jest.requireMock('@/lib/github/access') as { tokenForRepo: jest.Mock };
+    afterEach(() => {
+      pass = PASS;
+      access.tokenForRepo.mockImplementation((connectionId: string) => (jest.requireMock('@/lib/github/connection') as { gitHubToken: (id: string) => unknown }).gitHubToken(connectionId));
+    });
+    const bare = () => path.join(work, 'github', 'acme', 'tools.git');
+    /** A clone with one new commit: a workflow file, or plain code. */
+    const cloneWith = async (name: string, file: string) => {
+      const clone = path.join(work, name);
+      expect(await tryGit(work, 'clone', '-q', `http://127.0.0.1:${port}/api/git/acme/tools.git`, clone)).toMatchObject({ ok: true });
+      execFileSync('mkdir', ['-p', path.dirname(path.join(clone, file))]);
+      writeFileSync(path.join(clone, file), `${name}\n`);
+      git(clone, 'add', '.');
+      git(clone, '-c', 'user.name=sara', '-c', 'user.email=1+sara@users.noreply.github.com', 'commit', '-qm', name);
+      return clone;
+    };
+    const branches = () => git(bare(), 'branch', '--list');
+
+    it('turns down a push that adds a workflow while Change workflow files asks first: a computer can’t ask, and nothing reaches GitHub', async () => {
+      pass = { ...PASS, workflows: 'asksFirst' };
+      const clone = await cloneWith('wf-ask', '.github/workflows/deploy.yml');
+      const pushed = await tryGit(clone, 'push', 'origin', 'HEAD:refs/heads/wf-ask');
+      expect(pushed.ok).toBe(false);
+      expect(pushed.out).toContain("A computer can't ask you first, and this push changes a workflow. Nothing was pushed.");
+      expect(branches()).not.toContain('wf-ask');
+    });
+
+    it('lets plain code through while Change workflow files asks first (Universe is sure it changes no workflow)', async () => {
+      pass = { ...PASS, workflows: 'asksFirst' };
+      const clone = await cloneWith('wf-code', 'src/code.ts');
+      expect(await tryGit(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/wf-code')).toMatchObject({ ok: true });
+      expect(branches()).toContain('wf-code');
+    });
+
+    it('says it is off when Change workflow files is Off, and lets it through when it is Right away', async () => {
+      pass = { ...PASS, workflows: 'off' };
+      const clone = await cloneWith('wf-off', '.github/workflows/ci.yml');
+      const pushed = await tryGit(clone, 'push', 'origin', 'HEAD:refs/heads/wf-off');
+      expect(pushed.out).toContain('Changing workflow files is off for Builder in GitHub. Nothing was changed.');
+      expect(branches()).not.toContain('wf-off');
+      pass = { ...PASS, workflows: 'rightAway' };
+      expect(await tryGit(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/wf-off')).toMatchObject({ ok: true });
+    });
+
+    it('never pushes a workflow change with a key for one repository, even when both choices are Right away', async () => {
+      access.tokenForRepo.mockImplementation(async () => ({ status: 'ok', token: 'github_pat_x', login: null, repoKey: true, keyCipher: 'k' }));
+      const clone = await cloneWith('wf-key', '.github/workflows/ci.yml');
+      const pushed = await tryGit(clone, 'push', 'origin', 'HEAD:refs/heads/wf-key');
+      expect(pushed.out).toContain("Your key for acme/tools can't change workflow files. To let Builder do that, let Universe's GitHub App into acme/tools.");
+      expect(branches()).not.toContain('wf-key');
+    });
+
+    it('is not sure, and turns the push down, when GitHub can’t show what the pack leans on', async () => {
+      pass = { ...PASS, workflows: 'asksFirst' };
+      const clone = await cloneWith('wf-unsure', 'src/unsure.ts');
+      const realImpl = upstream.impl;
+      // GitHub's git data reads fail: nothing about the push can be proved
+      upstream.impl = (async (url: string, init?: RequestInit) =>
+        url.includes('/git/trees/') || url.includes('/git/commits/') ? new Response('{}', { status: 500 }) : realImpl(url, init)) as typeof fetch;
+      try {
+        const pushed = await tryGit(clone, 'push', 'origin', 'HEAD:refs/heads/wf-unsure');
+        expect(pushed.out).toContain("Universe couldn't check whether this changes a workflow, so nothing was changed. Try a smaller change.");
+        expect(branches()).not.toContain('wf-unsure');
+      } finally {
+        upstream.impl = realImpl;
+      }
+    });
   });
 });
 

@@ -11,8 +11,9 @@ import { GITHUB_TOOLS } from '@/lib/github/tools';
  * changes can be seen by others, so it is Changes things (Makes new things is only for what stays private, like a draft). Nothing
  * deletes or sends out: there is no tool that deletes a repository, a branch or a tag.
  *
- * Every heading of a Brick's GitHub starts on Right away (it works as its owner says in chat, game #2041). One action starts on its own
- * choice instead: Run a workflow asks first, since a deploy is hard to take back (Khalid, 26 Nov 2026). A person can change either.
+ * Every heading of a Brick's GitHub starts on Right away (it works as its owner says in chat, game #2041). Two actions start on their own
+ * choice instead: Run a workflow asks first, since a deploy is hard to take back (Khalid, 26 Nov 2026), and Change workflow files asks first
+ * (consensus 9 Dec 2026). A person can change either.
  */
 
 /** The key Universe's GitHub list is kept under (`app_actions.toolkit`): a provider's App names never hold a colon. */
@@ -58,14 +59,32 @@ const WORDS: Readonly<Record<string, string>> = {
 /** Actions that start on their own choice. */
 const STARTS_ON: Readonly<Record<string, Setting>> = { github_run_workflow: 'asksFirst' };
 
-/** Every GitHub action in the tools' order, sorted by Universe. */
-export const GITHUB_ACTIONS: readonly OwnAction[] = GITHUB_TOOLS.map((tool) => ({
-  slug: tool.name,
-  title: tool.title,
-  description: WORDS[tool.name] ?? tool.description,
-  heading: tool.annotations.readOnlyHint ? 'looksUp' : 'changesThings',
-  ...(STARTS_ON[tool.name] ? { startsOn: STARTS_ON[tool.name] } : {}),
-}));
+/**
+ * Change workflow files (consensus 9 Dec 2026): not a tool but a choice that is judged, together with the action's own, whenever a change
+ * would leave a branch with a different .github/workflows (Commit files, a push, Make a branch, Merge a pull request; see
+ * lib/github/workflow-change.ts). The stricter of the two wins. A workflow can run with the repository's secrets, so it starts on Asks first,
+ * and a Brick that never had this row (every Brick before it) is judged Asks first too, never its heading's Right away.
+ */
+export const CHANGE_WORKFLOWS = 'github_change_workflows';
+const CHANGE_WORKFLOWS_ACTION: OwnAction = {
+  slug: CHANGE_WORKFLOWS,
+  title: 'Change workflow files',
+  description: "Adds, changes or deletes a GitHub Actions workflow. It can run with this repository's secrets.",
+  heading: 'changesThings',
+  startsOn: 'asksFirst',
+};
+
+/** Every GitHub action in the tools' order, sorted by Universe; Change workflow files sits right before Run a workflow. */
+export const GITHUB_ACTIONS: readonly OwnAction[] = GITHUB_TOOLS.flatMap((tool) => {
+  const action: OwnAction = {
+    slug: tool.name,
+    title: tool.title,
+    description: WORDS[tool.name] ?? tool.description,
+    heading: tool.annotations.readOnlyHint ? 'looksUp' : 'changesThings',
+    ...(STARTS_ON[tool.name] ? { startsOn: STARTS_ON[tool.name] } : {}),
+  };
+  return tool.name === 'github_run_workflow' ? [CHANGE_WORKFLOWS_ACTION, action] : [action];
+});
 
 /** Universe's own lists of actions, by key: only GitHub today. Null for a provider's App (its list comes from the provider). */
 export function ownActionList(key: string): readonly OwnAction[] | null {

@@ -1,4 +1,5 @@
 import { gitHubMessage, gitHubRequest, type FetchLike, type GitHubAnswer } from '@/lib/github/api';
+import { mergeVerdict, newBranchVerdict, WorkflowReadRefused, writeFilesVerdict, type RepoGet, type WorkflowVerdict } from '@/lib/github/workflow-change';
 
 /**
  * What a Brick can do on GitHub (game #2041), always as its owner with the owner's own sign-in. Served by Orbit as an app link
@@ -281,6 +282,68 @@ export interface RunOptions {
    * the Brick reads. A commit onto a branch that is there runs as usual. Left out, Commit files makes a new branch as it always did.
    */
   newBranchStop?: string;
+  /**
+   * What a workflow check read (checkWorkflows), used as it was read so what was checked is what is changed: Make a branch starts at this
+   * commit, and Merge a pull request merges only this head (GitHub refuses the merge if the head moved since).
+   */
+  pins?: WorkflowPins;
+}
+
+export interface WorkflowPins {
+  /** Make a branch: the commit it starts at. */
+  from?: string;
+  /** Merge a pull request: the head it was read at. */
+  head?: string;
+}
+
+/** The tools that can change what a branch holds, so a workflow (lib/github/workflow-change.ts). */
+export const WORKFLOW_TOOLS: ReadonlySet<string> = new Set(['github_write_files', 'github_create_branch', 'github_merge_pull_request']);
+
+export type WorkflowCheck = { verdict: WorkflowVerdict; pins: WorkflowPins } | { failed: ToolResult };
+
+/**
+ * Whether this call would change the repository's workflows, read before anything is sent (only reads). What it read goes with the call
+ * (`pins`). A call that can't be read (a bad argument, GitHub saying no) is the tool's own answer, so the Brick reads the same as it would
+ * from the tool; a token GitHub turned away is that too.
+ */
+export async function checkWorkflows(token: string, name: string, args: Record<string, unknown>, fetchImpl: FetchLike = fetch): Promise<WorkflowCheck> {
+  const request: Request = <T = unknown>(path: string, init?: { method?: string; body?: unknown; accept?: string }) => gitHubRequest<T>(token, path, init ?? {}, fetchImpl);
+  try {
+    switch (name) {
+      case 'github_write_files':
+        return { verdict: writeFilesVerdict(filesOf(args).map((file) => file.path)), pins: {} };
+      case 'github_create_branch': {
+        const repo = repoPath(args.repo);
+        const tip = await headOf(request, repo, await defaultBranch(request, repo));
+        const from = await startOf(request, repo, args);
+        if (!tip) return { verdict: 'unsure', pins: { from } };
+        return { verdict: await newBranchVerdict(repoGetOf(request, repo), from, tip), pins: { from } };
+      }
+      case 'github_merge_pull_request': {
+        const checked = await mergeVerdict(repoGetOf(request, repoPath(args.repo)), whole(args.number, 'number'));
+        return { verdict: checked.verdict, pins: checked.head ? { head: checked.head } : {} };
+      }
+      default:
+        return { verdict: 'same', pins: {} };
+    }
+  } catch (error) {
+    if (error instanceof WorkflowReadRefused) return { failed: refusal(error.answer, 'checking the workflows') };
+    if (error instanceof ToolError) {
+      const failed: ToolResult = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
+      if (error.denied) failed.denied = error.denied;
+      return { failed: { ...failed, changedNothing: true } };
+    }
+    console.error('[GitHub] Workflow check failed:', name, error instanceof Error ? error.message : 'unknown');
+    return { verdict: 'unsure', pins: {} };
+  }
+}
+
+const repoGetOf = (request: Request, repo: string): RepoGet => (path) => request(`${repo}${path}`);
+
+/** Where Make a branch starts: its `from` (a branch or a commit), else the default branch. */
+async function startOf(request: Request, repo: string, args: Record<string, unknown>): Promise<string> {
+  const from = text(args.from, 'from', false) ?? (await defaultBranch(request, repo));
+  return (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
 }
 
 export async function runGitHubTool(token: string, name: string, args: Record<string, unknown>, fetchImpl: FetchLike = fetch, options: RunOptions = {}): Promise<ToolResult> {
@@ -518,7 +581,8 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const repo = repoPath(args.repo);
       const branch = text(args.branch, 'branch') as string;
       const from = text(args.from, 'from', false) ?? (await defaultBranch(request, repo));
-      const sha = (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
+      // Where the workflow check read it, when one was made: the branch starts exactly there
+      const sha = options.pins?.from ?? (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
       const answer = await request(`${repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${branch}`, sha } });
       return answer.ok ? out({ branch, from, sha }) : refusal(answer, `making branch ${branch}`);
     }
@@ -545,7 +609,9 @@ async function run(request: Request, name: string, args: Record<string, unknown>
     case 'github_merge_pull_request': {
       const method = text(args.method, 'method', false) ?? 'merge';
       if (!['merge', 'squash', 'rebase'].includes(method)) throw new ToolError('method is merge, squash or rebase.');
-      const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body: { merge_method: method } });
+      // Only the head the workflow check read, when one was made: GitHub refuses the merge (409) if the head moved since
+      const body = { merge_method: method, ...(options.pins?.head ? { sha: options.pins.head } : {}) };
+      const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body });
       return answer.ok ? out({ merged: answer.data.merged, sha: answer.data.sha }) : refusal(answer, 'merging');
     }
     case 'github_update_issue': {
@@ -632,13 +698,10 @@ async function modesOf(request: Request, repo: string, treeSha: string, paths: s
   return modes;
 }
 
-/** One commit that writes (or deletes) files on a branch, through GitHub's git data API. The branch is made when it is new. */
-async function writeFiles(request: Request, args: Record<string, unknown>, options: RunOptions): Promise<ToolResult> {
-  const repo = repoPath(args.repo);
-  const branch = text(args.branch, 'branch') as string;
-  const message = text(args.message, 'message') as string;
+/** The files of Commit files, read and checked: each path from the top of the repository, never inside .git. */
+function filesOf(args: Record<string, unknown>): ({ path: string; delete: true } | { path: string; content: string; executable: boolean })[] {
   if (!Array.isArray(args.files) || args.files.length === 0 || args.files.length > 100) throw new ToolError('files is a list of 1 to 100 files.');
-  const files = args.files.map((file, index) => {
+  return args.files.map((file, index) => {
     if (!file || typeof file !== 'object') throw new ToolError(`File ${index + 1} is not a file.`);
     const entry = file as { path?: unknown; content?: unknown; delete?: unknown; executable?: unknown };
     const path = text(entry.path, `files[${index}].path`) as string;
@@ -649,6 +712,14 @@ async function writeFiles(request: Request, args: Record<string, unknown>, optio
     if (typeof entry.content !== 'string') throw new ToolError(`files[${index}] needs content (or delete: true).`);
     return { path: clean, content: entry.content, executable: entry.executable === true };
   });
+}
+
+/** One commit that writes (or deletes) files on a branch, through GitHub's git data API. The branch is made when it is new. */
+async function writeFiles(request: Request, args: Record<string, unknown>, options: RunOptions): Promise<ToolResult> {
+  const repo = repoPath(args.repo);
+  const branch = text(args.branch, 'branch') as string;
+  const message = text(args.message, 'message') as string;
+  const files = filesOf(args);
 
   let parent = await headOf(request, repo, branch);
   let made = false;

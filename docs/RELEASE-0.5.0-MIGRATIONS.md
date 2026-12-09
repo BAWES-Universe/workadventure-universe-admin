@@ -310,4 +310,5 @@ the statements it sends keep working against the new columns, which are all null
 220. `20261208220000_artifact_publish_states`
 221. `20261209110000_github_repo_keys`
 222. `20261209193000_brick_report_note_title`
+223. `20261209220000_bot_action_covers_workflows`
 <!-- migrations:end -->

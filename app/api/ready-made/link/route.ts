@@ -25,6 +25,11 @@ const bodySchema = z
     sessionId: z.string().trim().min(1).max(500).optional(),
     /** Required for tools/call (it is a use, counted once for each id): the bot server's own id for this call. */
     callId: z.string().trim().min(1).max(200).optional(),
+    /**
+     * Universe's own GitHub only: a tools/call that is only checked, never run or counted, so the gate knows before its card whether the
+     * call changes a workflow (the card then asks about it too) or may not run at all (lib/github/link.ts, WORKFLOW_CHECK_META_KEY).
+     */
+    check: z.literal(true).optional(),
   })
   .strict();
 
@@ -40,7 +45,7 @@ export async function POST(request: NextRequest) {
   return serviceRoute(request, 'sending to an app link', async () => {
     const body = await readBody(request, bodySchema);
     if (body.response) return body.response;
-    const { botId, serverId, requesterKey, forOwner, message, sessionId, callId } = body.data;
+    const { botId, serverId, requesterKey, forOwner, message, sessionId, callId, check } = body.data;
     const verdict = await checkAppUse(botId, serverId, { requesterKey, forOwner });
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
     if (!verdict.allowed) return json(request, { allowed: false, reason: verdict.reason }, 403);
@@ -49,8 +54,9 @@ export async function POST(request: NextRequest) {
     if (!row?.connectionId || !row.connection?.ownerId) return json(request, { allowed: false, reason: 'gone' }, 404);
     const github = row.connection.source === 'github';
     if (!github && !adapterIsOn()) return json(request, { error: 'Not found' }, 404);
+    if (check && (!github || message.method !== 'tools/call')) return json(request, { error: 'That message is not one an app link takes here', code: 'refused' }, 400);
     const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null };
-    const outcome = github ? await linkGitHub(linkInput) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
+    const outcome = github ? await linkGitHub({ ...linkInput, ...(check ? { check: true } : {}) }) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {
       case 'done':
         return json(request, outcome.answer);

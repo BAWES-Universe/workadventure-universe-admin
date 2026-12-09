@@ -1,0 +1,243 @@
+/**
+ * Whether a change changes a repository's GitHub Actions workflows (lib/github/workflow-change.ts, consensus 9 Dec 2026): from paths, a pull
+ * request's full file list, and a push's own pack. Pushes are made by a real git, thin as `git push` sends them, and "GitHub" answers only
+ * for what the repository had before the push, as GitHub would.
+ */
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, renameSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import type { GitHubAnswer } from '@/lib/github/api';
+import { PackObjects } from '@/lib/github/pack-commits';
+import { mergeVerdict, newBranchVerdict, pathTouchesWorkflows, pushVerdict, writeFilesVerdict, WorkflowReadRefused, type RepoGet } from '@/lib/github/workflow-change';
+
+const answer = <T,>(status: number, data: T): GitHubAnswer<T> => ({ status, ok: status >= 200 && status < 300, data, location: null });
+
+describe('which paths are workflows', () => {
+  it('counts the workflows folder, anything in it, and .github itself (a file there replaces the folder)', () => {
+    for (const path of ['.github/workflows/ci.yml', '.github/workflows', '.github', '/.github/workflows/deep/x.yml', '.GitHub/Workflows/ci.yml', '.github/workflows/']) {
+      expect(pathTouchesWorkflows(path)).toBe(true);
+    }
+    for (const path of ['.github/dependabot.yml', '.github/ISSUE_TEMPLATE/bug.md', 'docs/.github/workflows/ci.yml', 'workflows/ci.yml', '.githubx/workflows/a.yml']) {
+      expect(pathTouchesWorkflows(path)).toBe(false);
+    }
+  });
+
+  it('judges Commit files by the paths it writes or deletes', () => {
+    expect(writeFilesVerdict(['README.md', 'src/a.ts'])).toBe('same');
+    expect(writeFilesVerdict(['README.md', '.github/workflows/deploy.yml'])).toBe('changes');
+  });
+});
+
+/** A repository on disk, its history made with real git. */
+class Repo {
+  readonly dir = mkdtempSync(join(tmpdir(), 'wf-'));
+  constructor() {
+    this.git('init', '-q', '-b', 'main');
+    this.git('config', 'user.email', 't@example.test');
+    this.git('config', 'user.name', 't');
+    this.git('config', 'commit.gpgsign', 'false');
+  }
+  git(...args: string[]): string {
+    return execFileSync('git', args, { cwd: this.dir, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', HOME: this.dir } }).trim();
+  }
+  write(path: string, text: string) {
+    mkdirSync(dirname(join(this.dir, path)), { recursive: true });
+    writeFileSync(join(this.dir, path), text);
+  }
+  remove(path: string) {
+    unlinkSync(join(this.dir, path));
+  }
+  move(from: string, to: string) {
+    mkdirSync(dirname(join(this.dir, to)), { recursive: true });
+    renameSync(join(this.dir, from), join(this.dir, to));
+  }
+  commit(message: string): string {
+    this.git('add', '-A');
+    this.git('commit', '-q', '--allow-empty', '-m', message);
+    return this.git('rev-parse', 'HEAD');
+  }
+  /** A thin pack of what `tip` has and `have` (what GitHub has) does not, as `git push` sends it. */
+  pack(tip: string, have: string[]): Buffer {
+    const input = [tip, ...have.map((id) => `^${id}`)].join('\n') + '\n';
+    return execFileSync('git', ['pack-objects', '--stdout', '--thin', '--revs', '-q'], { cwd: this.dir, input, env: { ...process.env, HOME: this.dir } });
+  }
+  /** GitHub as it is before the push: it answers only for objects reachable from `have`. */
+  gitHub(have: string[], options: { refuseTrees?: boolean; status401?: boolean } = {}): RepoGet & jest.Mock {
+    const known = new Set(have.length ? this.git('rev-list', '--objects', ...have).split('\n').map((line) => line.split(' ')[0]) : []);
+    const type = (id: string) => this.git('cat-file', '-t', id);
+    return jest.fn(async (path: string) => {
+      if (options.status401) return answer(401, { message: 'Bad credentials' });
+      if (path === '') return answer(200, { default_branch: 'main' });
+      const ref = /^\/git\/ref\/heads\/(.+)$/.exec(path);
+      if (ref) return answer(200, { object: { sha: have[0] } });
+      const tree = /^\/git\/trees\/([0-9a-f]{40})$/.exec(path);
+      if (tree) {
+        if (options.refuseTrees || !known.has(tree[1]) || type(tree[1]) !== 'tree') return answer(404, { message: 'Not Found' });
+        const entries = this.git('ls-tree', tree[1])
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => {
+            const [meta, name] = line.split('\t');
+            const [mode, kind, sha] = meta.split(' ');
+            return { path: name, mode, type: kind, sha };
+          });
+        return answer(200, { sha: tree[1], truncated: false, tree: entries });
+      }
+      const commit = /^\/git\/commits\/([0-9a-f]{40})$/.exec(path);
+      if (commit) {
+        if (!known.has(commit[1])) return answer(404, { message: 'Not Found' });
+        return answer(200, { sha: commit[1], tree: { sha: this.git('rev-parse', `${commit[1]}^{tree}`) } });
+      }
+      return answer(404, { message: 'Not Found' });
+    }) as unknown as RepoGet & jest.Mock;
+  }
+  close() {
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+}
+
+const ZERO = '0'.repeat(40);
+
+describe('a push, from its own pack', () => {
+  let repo: Repo;
+  let base: string;
+  beforeEach(() => {
+    repo = new Repo();
+    // Big enough that git stores changed files and folders as deltas of the ones GitHub has (a thin pack, as `git push` sends)
+    repo.write('README.md', 'hello\n');
+    for (let i = 0; i < 40; i += 1) repo.write(`file-${i}.txt`, `${'line\n'.repeat(50)}${i}\n`);
+    for (let i = 0; i < 20; i += 1) repo.write(`.github/note-${i}.md`, `${'note\n'.repeat(50)}${i}\n`);
+    repo.write('src/a.ts', `${'// padding line for a delta\n'.repeat(80)}export const a = 1;\n`);
+    repo.write('.github/workflows/ci.yml', 'on: push\n');
+    repo.write('.github/dependabot.yml', 'version: 2\n');
+    base = repo.commit('base');
+  });
+  afterEach(() => repo.close());
+
+  const verdictOf = (tip: string, old = base, have = [base], options: { refuseTrees?: boolean } = {}) =>
+    pushVerdict(repo.gitHub(have, options), [{ oldId: old, newId: tip }], repo.pack(tip, have), async () => base);
+
+  it('lets a push that changes no workflow be sure (a thin pack is put together from what GitHub has)', async () => {
+    repo.write('src/a.ts', `${'// padding line for a delta\n'.repeat(80)}export const a = 2;\n`);
+    repo.write('.github/dependabot.yml', 'version: 3\n');
+    const tip = repo.commit('code only');
+    // The pack really is thin: some of its objects are deltas of objects only GitHub has
+    expect(PackObjects.read(repo.pack(tip, [base]))!.missingBases().length).toBeGreaterThan(0);
+    await expect(verdictOf(tip)).resolves.toBe('same');
+  });
+
+  it('sees a workflow added, changed, deleted, and renamed into or out of the folder', async () => {
+    repo.write('.github/workflows/deploy.yml', 'on: push\n');
+    await expect(verdictOf(repo.commit('add'))).resolves.toBe('changes');
+    repo.git('reset', '-q', '--hard', base);
+    repo.write('.github/workflows/ci.yml', 'on: [push, pull_request]\n');
+    await expect(verdictOf(repo.commit('change'))).resolves.toBe('changes');
+    repo.git('reset', '-q', '--hard', base);
+    repo.remove('.github/workflows/ci.yml');
+    await expect(verdictOf(repo.commit('delete'))).resolves.toBe('changes');
+    repo.git('reset', '-q', '--hard', base);
+    repo.move('.github/workflows/ci.yml', 'docs/ci.yml');
+    await expect(verdictOf(repo.commit('rename out'))).resolves.toBe('changes');
+    repo.git('reset', '-q', '--hard', base);
+    repo.move('README.md', '.github/workflows/readme.yml');
+    await expect(verdictOf(repo.commit('rename in'))).resolves.toBe('changes');
+  });
+
+  it('checks every new commit against its parent: a workflow added and taken out again in the same push is still a change', async () => {
+    repo.write('.github/workflows/evil.yml', 'on: push\n');
+    repo.commit('add');
+    repo.remove('.github/workflows/evil.yml');
+    const tip = repo.commit('take out');
+    await expect(verdictOf(tip)).resolves.toBe('changes');
+  });
+
+  it('sees a merge commit that brings a workflow in from another line', async () => {
+    repo.git('checkout', '-q', '-b', 'side');
+    repo.write('.github/workflows/side.yml', 'on: push\n');
+    const side = repo.commit('side workflow');
+    repo.git('checkout', '-q', 'main');
+    repo.write('src/b.ts', 'b\n');
+    repo.commit('main work');
+    repo.git('merge', '-q', '--no-edit', 'side');
+    const tip = repo.git('rev-parse', 'HEAD');
+    // GitHub has the side branch already: only main's new commits and the merge are in the pack
+    await expect(verdictOf(tip, base, [base, side])).resolves.toBe('changes');
+  });
+
+  it('compares a new branch with the default branch’s tip, also when the push carries nothing (a commit GitHub has)', async () => {
+    repo.write('.github/workflows/ci.yml', 'on: pull_request\n');
+    const newer = repo.commit('newer workflow on main');
+    // A new branch at the older commit: its workflow differs from main's tip
+    const get = repo.gitHub([newer]);
+    await expect(pushVerdict(get, [{ oldId: ZERO, newId: base }], repo.pack(base, [newer]), async () => newer)).resolves.toBe('changes');
+    // And at main's tip itself: the same
+    await expect(pushVerdict(repo.gitHub([newer]), [{ oldId: ZERO, newId: newer }], repo.pack(newer, [newer]), async () => newer)).resolves.toBe('same');
+  });
+
+  it('is unsure when a delta’s base can’t be read, the pack is cut or bent, or the push was too big to read', async () => {
+    repo.write('src/a.ts', 'export const a = 3;\n');
+    const tip = repo.commit('code');
+    await expect(verdictOf(tip, base, [base], { refuseTrees: true })).resolves.toBe('unsure');
+    const pack = repo.pack(tip, [base]);
+    await expect(pushVerdict(repo.gitHub([base]), [{ oldId: base, newId: tip }], pack.subarray(0, pack.length - 30), async () => base)).resolves.toBe('unsure');
+    await expect(pushVerdict(repo.gitHub([base]), [{ oldId: base, newId: tip }], Buffer.from('PACK nonsense'), async () => base)).resolves.toBe('unsure');
+    await expect(pushVerdict(repo.gitHub([base]), [{ oldId: base, newId: tip }], null, async () => base)).resolves.toBe('unsure');
+  });
+
+  it('is unsure when a tip is in neither the pack nor GitHub', async () => {
+    await expect(pushVerdict(repo.gitHub([base]), [{ oldId: base, newId: 'e'.repeat(40) }], repo.pack(base, [base]), async () => base)).resolves.toBe('unsure');
+  });
+
+  it('passes a token GitHub turned away on, never as unsure', async () => {
+    repo.write('src/a.ts', 'x\n');
+    const tip = repo.commit('code');
+    await expect(pushVerdict(repo.gitHub([base], { status401: true } as never), [{ oldId: base, newId: tip }], repo.pack(tip, [base]), async () => base)).rejects.toBeInstanceOf(WorkflowReadRefused);
+  });
+});
+
+describe('Make a branch from another commit', () => {
+  it('compares where it starts with the default branch’s tip', async () => {
+    const repo = new Repo();
+    try {
+      repo.write('.github/workflows/ci.yml', 'on: push\n');
+      const old = repo.commit('old');
+      repo.write('.github/workflows/ci.yml', 'on: pull_request\n');
+      const tip = repo.commit('tip');
+      repo.write('README.md', 'more\n');
+      const later = repo.commit('later, same workflows');
+      await expect(newBranchVerdict(repo.gitHub([later]), old, later)).resolves.toBe('changes');
+      await expect(newBranchVerdict(repo.gitHub([later]), tip, later)).resolves.toBe('same');
+      // GitHub can't show one of them: unsure
+      await expect(newBranchVerdict(repo.gitHub([later]), 'f'.repeat(40), later)).resolves.toBe('unsure');
+    } finally {
+      repo.close();
+    }
+  });
+});
+
+describe('Merge a pull request', () => {
+  const HEAD = 'c'.repeat(40);
+  const pr = (changed: number, pages: { filename: string; previous_filename?: string }[][]): RepoGet =>
+    (async (path: string) => {
+      if (path === '/pulls/7') return answer(200, { changed_files: changed, head: { sha: HEAD } });
+      const page = /^\/pulls\/7\/files\?per_page=100&page=(\d+)$/.exec(path);
+      if (page) return answer(200, pages[Number(page[1]) - 1] ?? []);
+      return answer(404, {});
+    }) as RepoGet;
+  const files = (n: number, from = 0) => Array.from({ length: n }, (_, i) => ({ filename: `src/f${from + i}.ts` }));
+
+  it('reads the whole list of files, page by page, and keeps the head it read', async () => {
+    await expect(mergeVerdict(pr(150, [files(100), files(50, 100)]), 7)).resolves.toEqual({ verdict: 'same', head: HEAD });
+    await expect(mergeVerdict(pr(150, [files(100), [...files(49, 100), { filename: '.github/workflows/ci.yml' }]]), 7)).resolves.toEqual({ verdict: 'changes', head: HEAD });
+  });
+
+  it('sees a workflow renamed out of the folder by its old name', async () => {
+    await expect(mergeVerdict(pr(1, [[{ filename: 'docs/ci.yml', previous_filename: '.github/workflows/ci.yml' }]]), 7)).resolves.toMatchObject({ verdict: 'changes' });
+  });
+
+  it('is unsure when the list is cut short or GitHub lists too many files to be sure', async () => {
+    await expect(mergeVerdict(pr(150, [files(100)]), 7)).resolves.toMatchObject({ verdict: 'unsure' });
+    await expect(mergeVerdict(pr(3001, []), 7)).resolves.toMatchObject({ verdict: 'unsure' });
+  });
+});

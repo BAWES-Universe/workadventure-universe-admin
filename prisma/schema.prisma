@@ -3366,6 +3366,8 @@ model BotActionRequest {
   argumentsDigest String    @map("arguments_digest") @db.VarChar(64)
   // What "allow more" would remember if tapped, fixed by the bot server when it makes the card; null = not offered.
   rememberScope   Json?     @map("remember_scope")
+  // The card also said "This changes a GitHub Actions workflow" (Change workflow files, consensus 9 Dec 2026): its tap is that OK too.
+  coversWorkflows Boolean   @default(false) @map("covers_workflows")
   status          String    @default("waiting") @db.VarChar(20)
   closedReason    String?   @map("closed_reason") @db.VarChar(20)
   // Goes up with every change; a tap carries the one it saw.
