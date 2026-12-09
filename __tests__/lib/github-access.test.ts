@@ -24,6 +24,7 @@ jest.mock('@/lib/db', () => ({
         return {};
       }),
       deleteMany: jest.fn(async ({ where }: { where: { connectionId: string; repo: string } }) => ({ count: keys.delete(`${where.connectionId}|${where.repo}`) ? 1 : 0 })),
+      count: jest.fn(async ({ where }: { where: { connectionId: string } }) => [...keys.keys()].filter((id) => id.startsWith(`${where.connectionId}|`)).length),
       findMany: jest.fn(async ({ where }: { where: { connectionId: string } }) =>
         [...keys.entries()].filter(([id]) => id.startsWith(`${where.connectionId}|`)).map(([id, row]) => ({ repo: id.split('|')[1], login: row.login, updatedAt: row.updatedAt })),
       ),
@@ -50,7 +51,9 @@ import { gitHubTokenRefused } from '@/lib/github/connection';
 import {
   accessCase,
   accessWords,
+  allowAttempt,
   cleanRepo,
+  MAX_REPO_KEYS,
   dropRepoKey,
   keyPageUrl,
   letInUrl,
@@ -79,7 +82,6 @@ function fakeGitHub(routes: Route[]) {
 
 const ORG: Route = ['GET', '/users/BAWES-Universe', 200, { id: 4242, login: 'BAWES-Universe', type: 'Organization' }];
 const SARA: Route = ['GET', '/users/sara', 200, { id: 7, login: 'sara', type: 'User' }];
-const NOT_IN: Route = ['GET', '/repos/BAWES-Universe/universe-ux/installation', 404, { message: 'Not Found' }];
 const IN: Route = ['GET', '/repos/BAWES-Universe/universe-ux/installation', 200, { id: 1 }];
 const ON_ORG: Route = ['GET', '/orgs/BAWES-Universe/installation', 200, { id: 1 }];
 const CAN_PUSH: Route = ['GET', '/repos/BAWES-Universe/universe-ux', 200, { full_name: 'BAWES-Universe/universe-ux', permissions: { push: true } }];
@@ -92,37 +94,42 @@ beforeEach(() => {
   connectionRow = { id: 'c', source: 'github', catalogKey: '@github', authConfig: encryptApiKey(JSON.stringify({ provider: 'github', accessToken: 'ghu_sara', login: 'sara', githubId: 7 })) };
 });
 
+// Only the person's own requests may be read as the App; never whether the App is in a repository or on an account
+const askedAsApp = (calls: { url: string }[]) => calls.filter((one) => new URL(one.url).pathname.endsWith('/installation'));
+
 describe('which case a refusal is', () => {
-  it('Universe not let into the repository, and not on the account at all', async () => {
-    const github = fakeGitHub([ORG, NOT_IN]);
+  it('the sign-in does not reach the repository: Universe is not let in there', async () => {
+    const github = fakeGitHub([ORG]);
     expect(await accessCase(ask(), github.impl)).toEqual({
       kind: 'card',
       card: { repo: 'BAWES-Universe/universe-ux', account: 'BAWES-Universe', accountType: 'Organization', case: 'not_let_in', yours: false, partly: false },
     });
-    // Asked as the App (a JWT), never with the person's token
-    expect(github.calls.find((one) => one.url.endsWith('/installation'))?.auth).toMatch(/^Bearer ey/);
+    // Asked with the person's own sign-in only
+    expect(github.calls.find((one) => one.url.endsWith('/repos/BAWES-Universe/universe-ux'))?.auth).toBe('Bearer ghu_sara');
   });
 
-  it('on the account, but this repository is not ticked (the 7 Dec case)', async () => {
-    const found = await accessCase(ask(), fakeGitHub([ORG, NOT_IN, ON_ORG]).impl);
-    expect(found).toMatchObject({ kind: 'card', card: { case: 'not_let_in', partly: true } });
+  it('never asks as Universe’s App about a repository the person can’t see, so it tells nothing about it', async () => {
+    // Universe is on the account and in the repository, but the person's sign-in does not see it
+    const github = fakeGitHub([ORG, IN, ON_ORG]);
+    expect(await accessCase(ask(), github.impl)).toMatchObject({ kind: 'card', card: { case: 'not_let_in', partly: false } });
+    expect(askedAsApp(github.calls)).toEqual([]);
   });
 
   it('the person’s own account: they can let it in themselves', async () => {
-    const github = fakeGitHub([SARA, ['GET', '/repos/sara/notes/installation', 404, {}]]);
+    const github = fakeGitHub([SARA]);
     expect(await accessCase(ask({ repo: 'sara/notes' }), github.impl)).toMatchObject({ kind: 'card', card: { yours: true, accountType: 'User', case: 'not_let_in' } });
   });
 
-  it('let in, but the person may only read', async () => {
-    expect(await accessCase(ask(), fakeGitHub([ORG, IN, READS_ONLY]).impl)).toMatchObject({ kind: 'card', card: { case: 'read_only' } });
+  it('the sign-in reads it but may not change it', async () => {
+    expect(await accessCase(ask(), fakeGitHub([ORG, READS_ONLY]).impl)).toMatchObject({ kind: 'card', card: { case: 'read_only' } });
   });
 
-  it('let in and the person may change it: no card, what was asked is not there or a rule said no', async () => {
-    expect(await accessCase(ask({ status: 404 }), fakeGitHub([ORG, IN, CAN_PUSH]).impl)).toEqual({ kind: 'reachable' });
+  it('the sign-in may change it: no card, what was asked is not there or a rule said no', async () => {
+    expect(await accessCase(ask({ status: 404 }), fakeGitHub([ORG, CAN_PUSH]).impl)).toEqual({ kind: 'reachable' });
   });
 
-  it('cannot tell when GitHub does not answer about the App, or the account is unknown', async () => {
-    expect(await accessCase(ask(), fakeGitHub([ORG, ['GET', '/repos/BAWES-Universe/universe-ux/installation', 500, {}]]).impl)).toEqual({ kind: 'unknown' });
+  it('cannot tell when GitHub does not answer, or the account is unknown', async () => {
+    expect(await accessCase(ask(), fakeGitHub([ORG, ['GET', '/repos/BAWES-Universe/universe-ux', 500, {}]]).impl)).toEqual({ kind: 'unknown' });
     expect(await accessCase(ask(), fakeGitHub([]).impl)).toEqual({ kind: 'unknown' });
     expect(await accessCase(ask({ repo: 'not a repo' }), fakeGitHub([ORG]).impl)).toEqual({ kind: 'unknown' });
   });
@@ -178,29 +185,36 @@ describe('GitHub pages the card opens', () => {
 describe('where a repository stands, for the card', () => {
   it('not let in, then asked (the person’s request waits for the owners), then in', async () => {
     const waiting: Route = ['GET', '/app/installation-requests', 200, [{ account: { login: 'BAWES-Universe', type: 'Organization' }, requester: { id: 7 } }]];
-    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, NOT_IN, ON_ORG]).impl)).toMatchObject({
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG]).impl)).toMatchObject({
       state: 'not_let_in',
-      partly: true,
+      partly: false,
       letInUrl: 'https://github.com/apps/bawes-universe/installations/new/permissions?target_id=4242',
       keyPageUrl: expect.stringContaining('/settings/personal-access-tokens/new'),
       shareUrl: 'https://github.com/apps/bawes-universe/installations/new',
       hasKey: false,
     });
-    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, NOT_IN, waiting]).impl)).toMatchObject({ state: 'waiting' });
-    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, IN, CAN_PUSH]).impl)).toMatchObject({ state: 'in' });
-    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, IN, READS_ONLY]).impl)).toMatchObject({ state: 'read_only' });
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, waiting]).impl)).toMatchObject({ state: 'waiting' });
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, CAN_PUSH]).impl)).toMatchObject({ state: 'in' });
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, READS_ONLY]).impl)).toMatchObject({ state: 'read_only' });
+  });
+
+  it('a repository the person can’t see says only “not let in”: the App is never asked about it', async () => {
+    // Universe is in a private repository of the account that this person's sign-in does not see
+    const github = fakeGitHub([ORG, IN, ON_ORG]);
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', github.impl)).toMatchObject({ state: 'not_let_in', partly: false });
+    expect(askedAsApp(github.calls)).toEqual([]);
   });
 
   it('only someone else’s request is not this person’s', async () => {
     const others: Route = ['GET', '/app/installation-requests', 200, [{ account: { login: 'BAWES-Universe', type: 'Organization' }, requester: { id: 99 } }]];
-    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, NOT_IN, others]).impl)).toMatchObject({ state: 'not_let_in' });
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, others]).impl)).toMatchObject({ state: 'not_let_in' });
   });
 
   it('a saved key for the repository counts as a way in; no key page for another person’s own account', async () => {
     keys.set('c|bawes-universe/universe-ux', { keyCipher: encryptApiKey('github_pat_x'), login: 'sara', createdAt: new Date(), updatedAt: new Date() });
-    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, NOT_IN]).impl)).toMatchObject({ state: 'key', hasKey: true });
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG]).impl)).toMatchObject({ state: 'key', hasKey: true });
     const omar: Route = ['GET', '/users/omar', 200, { id: 8, login: 'omar', type: 'User' }];
-    expect(await lookAtAccess('o', 'omar/site', fakeGitHub([omar, ['GET', '/repos/omar/site/installation', 404, {}]]).impl)).toMatchObject({ yours: false, keyPageUrl: null });
+    expect(await lookAtAccess('o', 'omar/site', fakeGitHub([omar]).impl)).toMatchObject({ yours: false, keyPageUrl: null });
   });
 
   it('nothing for a person with no GitHub, or a name that is not a repository', async () => {
@@ -222,11 +236,29 @@ describe('a key for just one repository', () => {
   });
 
   it('is refused when GitHub does not take it, it does not reach the repository, or it can only read it', async () => {
-    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'bad', fakeGitHub([['GET', '/user', 401, {}]]).impl)).toEqual({ status: 'refused' });
-    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'k', fakeGitHub([USER]).impl)).toEqual({ status: 'not_this_repo' });
-    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'k', fakeGitHub([USER, READS_ONLY]).impl)).toEqual({ status: 'read_only' });
-    expect(await saveRepoKey('c', 'nope', 'k', fakeGitHub([USER]).impl)).toEqual({ status: 'bad_repo' });
+    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_bad', fakeGitHub([['GET', '/user', 401, {}]]).impl)).toEqual({ status: 'refused' });
+    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_k', fakeGitHub([USER]).impl)).toEqual({ status: 'not_this_repo' });
+    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_k', fakeGitHub([USER, READS_ONLY]).impl)).toEqual({ status: 'read_only' });
+    expect(await saveRepoKey('c', 'nope', 'github_pat_k', fakeGitHub([USER]).impl)).toEqual({ status: 'bad_repo' });
     expect(keys.size).toBe(0);
+  });
+
+  it('takes only a fine-grained key, never a classic one that reaches everything its account can', async () => {
+    for (const key of ['ghp_0123456789abcdef', 'gho_0123456789abcdef', 'ghu_0123456789abcdef', 'github_pat_with space']) {
+      const github = fakeGitHub([USER, CAN_PUSH]);
+      expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', key, github.impl)).toEqual({ status: 'not_one_repo_key' });
+      // Not even sent to GitHub
+      expect(github.calls).toEqual([]);
+    }
+    expect(keys.size).toBe(0);
+  });
+
+  it('keeps up to the cap of keys, and replacing one already kept still works at the cap', async () => {
+    for (let i = 0; i < MAX_REPO_KEYS; i += 1) keys.set(`c|bawes-universe/r${i}`, { keyCipher: 'x', login: 'sara', createdAt: new Date(), updatedAt: new Date() });
+    const repoR0: Route = ['GET', '/repos/BAWES-Universe/r0', 200, { full_name: 'BAWES-Universe/r0', permissions: { push: true } }];
+    expect(await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([USER, CAN_PUSH]).impl)).toEqual({ status: 'too_many' });
+    expect(await saveRepoKey('c', 'BAWES-Universe/r0', 'github_pat_ok', fakeGitHub([USER, repoR0]).impl)).toMatchObject({ status: 'saved' });
+    expect(keys.size).toBe(MAX_REPO_KEYS);
   });
 
   it('is used for that repository only (any case of its name), and the sign-in everywhere else', async () => {
@@ -251,6 +283,17 @@ describe('a key for just one repository', () => {
     await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([USER, CAN_PUSH]).impl);
     expect(await dropRepoKey('c', 'BAWES-Universe/Universe-ux')).toBe(true);
     expect(await dropRepoKey('c', 'BAWES-Universe/universe-ux')).toBe(false);
+  });
+});
+
+describe('tries a minute', () => {
+  it('lets a person do it up to the limit, per kind, then again a minute later', () => {
+    const at = 1_000_000;
+    for (let i = 0; i < 3; i += 1) expect(allowAttempt('access', 'u1', 3, at)).toBe(true);
+    expect(allowAttempt('access', 'u1', 3, at)).toBe(false);
+    expect(allowAttempt('repo_key', 'u1', 3, at)).toBe(true);
+    expect(allowAttempt('access', 'u2', 3, at)).toBe(true);
+    expect(allowAttempt('access', 'u1', 3, at + 60_001)).toBe(true);
   });
 });
 

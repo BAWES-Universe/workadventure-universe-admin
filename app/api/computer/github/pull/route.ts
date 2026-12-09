@@ -47,6 +47,9 @@ export async function POST(request: NextRequest) {
     if (fresh.stops.pullRequest) return no(fresh.stops.pullRequest, 403);
     const made = await runGitHubTool(token.token, 'github_create_pull_request', parsed.data);
     if (made.unauthorized) await tokenRefused(pass.connectionId, parsed.data.repo, token);
+    if (made.unauthorized && token.repoKey) {
+      return no("GitHub no longer takes the key the owner saved for this repository, so Universe forgot it. Try again: the next try uses the owner's GitHub sign-in.", 403);
+    }
     if (made.isError) return no(made.text.slice(0, 500), 422);
     const answer = JSON.parse(made.text) as { number?: number; url?: string };
     return NextResponse.json({ ok: true, number: answer.number, url: answer.url }, { headers: { 'Cache-Control': 'no-store' } });

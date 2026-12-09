@@ -57,6 +57,8 @@ async function handle(request: NextRequest, { params }: Params): Promise<NextRes
       return needPass();
     case 'reconnect':
       return plain("GitHub asked for a new sign-in: the Brick's owner needs to reconnect GitHub in Apps.", 403);
+    case 'key_refused':
+      return plain("GitHub no longer takes the key the owner saved for this repository, so Universe forgot it. Try again: the next try uses the owner's GitHub sign-in.", 403);
     case 'too_big':
       return plain('This push is too big for Universe to pass on.', 413);
     case 'bad_request':

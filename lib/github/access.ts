@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { gitHubRequest, type FetchLike } from '@/lib/github/api';
-import { appJwt, getGitHubApp, GITHUB_WEB, installUrl, type GitHubApp } from '@/lib/github/app';
+import { getGitHubApp, GITHUB_WEB, installUrl, type GitHubApp } from '@/lib/github/app';
 import { GITHUB_CATALOG_KEY, gitHubToken, gitHubTokenRefused, isGitHubConnection, readGitHubAuth, waitingRequests, type TokenOutcome } from '@/lib/github/connection';
 export { listRepoKeys } from '@/lib/github/connection';
 
@@ -124,29 +124,26 @@ async function accountOf(token: string | null, owner: string, login: string | nu
   };
 }
 
-/** Whether the person may change the repository on GitHub (push), as their own sign-in sees it; null when it cannot be read. */
-async function canChange(token: string | null, repo: string, fetchImpl: FetchLike): Promise<boolean | null> {
+/**
+ * What the person's own token sees of the repository: push (they may change it), read (only read it), hidden (GitHub answers 404: it
+ * is not there for them, or a sign-in through Universe's App does not reach it because the App is not let in there), or null when
+ * GitHub cannot be asked now. Only the person's own token is asked: Universe's App never tells anyone about a repository they can't see.
+ */
+type Sight = 'push' | 'read' | 'hidden';
+
+async function seenBy(token: string | null, repo: string, fetchImpl: FetchLike): Promise<Sight | null> {
   if (!token) return null;
   const [owner, name] = repo.split('/');
   const answer = await gitHubRequest<{ permissions?: { push?: boolean } }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, {}, fetchImpl).catch(() => null);
-  if (!answer?.ok) return null;
-  return answer.data.permissions?.push === true;
-}
-
-/** Whether Universe's App is let into the repository (true), not (false), or it cannot be told now (null). Read as the App. */
-async function appIn(app: GitHubApp, repo: string, fetchImpl: FetchLike): Promise<boolean | null> {
-  const [owner, name] = repo.split('/');
-  const answer = await gitHubRequest(appJwt(app), `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/installation`, {}, fetchImpl).catch(() => null);
   if (!answer) return null;
-  if (answer.ok) return true;
-  return answer.status === 404 ? false : null;
+  if (answer.ok) return answer.data.permissions?.push === true ? 'push' : 'read';
+  return answer.status === 404 ? 'hidden' : null;
 }
 
-/** Whether Universe's App is on the account at all (some of its repositories). */
-async function appOnAccount(app: GitHubApp, seen: Seen, fetchImpl: FetchLike): Promise<boolean> {
-  const path = seen.accountType === 'Organization' ? `/orgs/${encodeURIComponent(seen.account)}/installation` : `/users/${encodeURIComponent(seen.account)}/installation`;
-  const answer = await gitHubRequest(appJwt(app), path, {}, fetchImpl).catch(() => null);
-  return !!answer?.ok;
+/** Whether the person may change the repository on GitHub (push), as their own token sees it; null when it cannot be read. */
+async function canChange(token: string | null, repo: string, fetchImpl: FetchLike): Promise<boolean | null> {
+  const sight = await seenBy(token, repo, fetchImpl);
+  return sight === 'push' ? true : sight === 'read' ? false : null;
 }
 
 /**
@@ -182,10 +179,12 @@ export async function accessCase(
   }
   // A key of the person's own works wherever they may work: the App's place does not matter, only what they may do there
   if (input.ownKey) return may();
-  const inside = await appIn(app, repo, fetchImpl);
-  if (inside === null) return unknown;
-  if (!inside) return card('not_let_in', await appOnAccount(app, seen, fetchImpl));
-  return may();
+  // The sign-in through Universe's App reaches only repositories the App is let into: what it sees says it all, and nothing is asked
+  // as the App, so no one learns of a repository their own sign-in can't see
+  const sight = await seenBy(input.token, repo, fetchImpl);
+  if (sight === null) return unknown;
+  if (sight === 'hidden') return card('not_let_in');
+  return sight === 'read' ? card('read_only') : { kind: 'reachable' };
 }
 
 /** The Brick's words when Universe is let in and the person may change the repository: GitHub's no is about what was asked. */
@@ -230,18 +229,17 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
     const may = await canChange(signIn, repo, fetchImpl);
     return { ...base, partly: false, state: may === null ? 'unknown' : may ? 'in' : 'read_only' };
   }
-  const inside = await appIn(app, repo, fetchImpl);
-  if (inside === true) {
-    const may = await canChange(signIn, repo, fetchImpl);
-    if (may === false) return { ...base, partly: false, state: hasKey ? 'key' : 'read_only' };
-    return { ...base, partly: false, state: may === null ? 'unknown' : 'in' };
-  }
-  const partly = inside === false ? await appOnAccount(app, seen, fetchImpl) : false;
-  if (hasKey) return { ...base, partly, state: 'key' };
-  if (inside === null) return { ...base, partly, state: 'unknown' };
+  // Only the person's own sign-in is asked about the repository (it reaches only what Universe's App is let into and they may see):
+  // the App is never asked, so this tells no one about a repository they can't see
+  const sight = await seenBy(signIn, repo, fetchImpl);
+  if (sight === 'push') return { ...base, partly: false, state: 'in' };
+  if (hasKey) return { ...base, partly: false, state: 'key' };
+  if (sight === 'read') return { ...base, partly: false, state: 'read_only' };
+  if (sight === null) return { ...base, partly: false, state: 'unknown' };
+  // Their own requests to owners, read as the App: only requests this person made
   const waiting = await waitingRequests(app, auth?.githubId, [], fetchImpl);
   const asked = waiting.some((one) => one.account.toLowerCase() === seen.account.toLowerCase());
-  return { ...base, partly, state: asked ? 'waiting' : 'not_let_in' };
+  return { ...base, partly: false, state: asked ? 'waiting' : 'not_let_in' };
 }
 
 /* ------------------------------------------------------------------ keys for one repository */
@@ -259,7 +257,34 @@ export async function repoKeyFor(connectionId: string, rawRepo: unknown): Promis
   }
 }
 
-export type RepoKeyOutcome = { status: 'saved'; repo: string; login: string } | { status: 'refused' | 'not_this_repo' | 'read_only' | 'unavailable' | 'bad_repo' };
+export type RepoKeyOutcome =
+  | { status: 'saved'; repo: string; login: string }
+  | { status: 'refused' | 'not_this_repo' | 'read_only' | 'unavailable' | 'bad_repo' | 'not_one_repo_key' | 'too_many' };
+
+/** GitHub's fine-grained keys start so: only they can be held to chosen repositories. A classic key reaches everything its account can. */
+export const ONE_REPO_KEY_PREFIX = 'github_pat_';
+
+/** The most keys one GitHub connection keeps (one per repository); the list on the GitHub page shows them all. */
+export const MAX_REPO_KEYS = 100;
+
+/** Whether a pasted key is a fine-grained one: the only kind kept for one repository. */
+export const isOneRepoKey = (key: string): boolean => key.startsWith(ONE_REPO_KEY_PREFIX) && /^[A-Za-z0-9_]+$/.test(key);
+
+const attempts = new Map<string, number[]>();
+
+/**
+ * A person may do this `limit` times a minute (per kind): these routes ask GitHub on their behalf. Kept in this server's memory, like
+ * the key checks of Apps (lib/ai-key-models.ts): enough to stop a loop or a probe, not a quota.
+ */
+export function allowAttempt(kind: 'access' | 'repo_key', userId: string, limit: number, now = Date.now()): boolean {
+  const id = `${kind}:${userId}`;
+  const recent = (attempts.get(id) ?? []).filter((at) => now - at < 60_000);
+  const allowed = recent.length < limit;
+  if (allowed) recent.push(now);
+  if (recent.length > 0) attempts.set(id, recent);
+  else attempts.delete(id);
+  return allowed;
+}
 
 /**
  * Saves a key for one repository after GitHub says it works there: it reads the repository, and the account it belongs to may change it.
@@ -268,6 +293,8 @@ export type RepoKeyOutcome = { status: 'saved'; repo: string; login: string } | 
 export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: string, fetchImpl: FetchLike = fetch): Promise<RepoKeyOutcome> {
   const repo = cleanRepo(rawRepo);
   if (!repo) return { status: 'bad_repo' };
+  // Only a fine-grained key can be held to this repository: a classic key would let a Brick reach everything its account can
+  if (!isOneRepoKey(key)) return { status: 'not_one_repo_key' };
   const me = await gitHubRequest<{ login?: string }>(key, '/user', {}, fetchImpl).catch(() => null);
   if (!me) return { status: 'unavailable' };
   if (!me.ok || typeof me.data.login !== 'string') return { status: 'refused' };
@@ -279,6 +306,8 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
   if (there.data.permissions?.push !== true) return { status: 'read_only' };
   const kept = typeof there.data.full_name === 'string' && cleanRepo(there.data.full_name) ? there.data.full_name : repo;
   const keyCipher = encryptApiKey(key);
+  const already = await prisma.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } }, select: { id: true } });
+  if (!already && (await prisma.gitHubRepoKey.count({ where: { connectionId } })) >= MAX_REPO_KEYS) return { status: 'too_many' };
   await prisma.gitHubRepoKey.upsert({
     where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } },
     create: { connectionId, repo: repoKeyOf(kept), keyCipher, login: me.data.login.slice(0, 100) },

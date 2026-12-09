@@ -114,6 +114,21 @@ export const GITHUB_TOOLS: ToolDefinition[] = [
 const NAMES = new Set(GITHUB_TOOLS.map((tool) => tool.name));
 export const isGitHubTool = (name: string) => NAMES.has(name);
 
+/** Tools whose own definition works on one repository (its `repo` argument). Make my own copy is not one: the copy lands in the
+ * account of the token that makes it, so it always runs with the person's own sign-in. */
+const ON_ONE_REPO = new Set(
+  GITHUB_TOOLS.filter((tool) => tool.name !== 'github_fork_repo' && 'repo' in ((tool.inputSchema.properties as Record<string, unknown> | undefined) ?? {})).map((tool) => tool.name),
+);
+
+/**
+ * The repository a call works on, when its tool takes one: only then may a key saved for one repository run it. An extra `repo` on a
+ * tool that takes none (Who am I, List my repositories, Make a repository) is ignored, so no saved key is ever used for a call that is
+ * not about its repository.
+ */
+export function repoOfCall(name: string, args: Record<string, unknown>): unknown {
+  return ON_ONE_REPO.has(name) ? args.repo : undefined;
+}
+
 /** The most text a tool hands back: a long file or log is cut, and says so. */
 const MAX_TEXT = 60_000;
 const LOG_TAIL = 30_000;

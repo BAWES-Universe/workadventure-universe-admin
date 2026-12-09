@@ -270,7 +270,7 @@ async function commitFollows(repo: string, oldId: string, newId: string, token: 
 export type RelayOutcome =
   | { status: 'pass'; response: Response }
   | { status: 'refused'; message: string; response: Response }
-  | { status: 'reconnect' | 'unavailable' | 'too_big' | 'bad_request' | 'revoked' };
+  | { status: 'reconnect' | 'key_refused' | 'unavailable' | 'too_big' | 'bad_request' | 'revoked' };
 
 /** What a computer that may only read is told when it tries to push. */
 export const READ_ONLY_MESSAGE = 'This computer may only read from GitHub for this job (the job is only to look), so pushing is not allowed.';
@@ -409,9 +409,10 @@ export async function relayGit(
     clearTimeout(timer);
   }
   if (upstream.status === 401) {
-    // GitHub refused the token itself: the owner sees Reconnect in Apps
+    // GitHub refused the token itself. A key saved for just this repository is forgotten (the sign-in is fine, and the next try uses
+    // it); a refused sign-in shows Reconnect in Apps
     await tokenRefused(pass.connectionId, target.repo, token);
-    return { status: 'reconnect' };
+    return { status: token.repoKey ? 'key_refused' : 'reconnect' };
   }
   const out = new Headers();
   for (const name of ['content-type', 'cache-control', 'expires', 'pragma']) {

@@ -4,7 +4,7 @@ import { personKeyOf } from '@/lib/meter-values';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import type { FetchLike } from '@/lib/github/api';
 import { gitHubToken, GITHUB_SOURCE } from '@/lib/github/connection';
-import { GITHUB_TOOLS, isGitHubTool, runGitHubTool } from '@/lib/github/tools';
+import { GITHUB_TOOLS, isGitHubTool, repoOfCall, runGitHubTool } from '@/lib/github/tools';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { offWords, refusalAnswer } from '@/lib/app-actions/link-guard';
 import { ACCESS_META_KEY, accessCase, accessWords, cleanRepo, connectionKind, REACHABLE_WORDS, tokenForRepo, tokenRefused, UNKNOWN_WORDS, type GitHubAccessCard } from '@/lib/github/access';
@@ -124,7 +124,9 @@ export async function linkGitHub(
       const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
       // The token first: when none can be had (or the owner must sign in again) nothing runs and nothing is kept, so the same call
       // may be asked again once it can work. A key saved for just this repository is used for it, whatever the sign-in's state
-      const token = await tokenForRepo(input.connectionId, args.repo, fetchImpl);
+      // Only a tool that works on one repository names one: an extra `repo` on any other tool never picks a saved key
+      const repo = repoOfCall(params.name, args);
+      const token = await tokenForRepo(input.connectionId, repo, fetchImpl);
       if (token.status === 'unavailable') return { status: 'unavailable' };
       if (token.status === 'reconnect') {
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
@@ -150,13 +152,15 @@ export async function linkGitHub(
       // go, so the same call may be asked again. A change GitHub made or may have made stays asked, so it is never made twice.
       if (result.changedNothing) await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
       // A key for one repository that GitHub no longer takes is forgotten; the sign-in itself is left alone
-      if (result.unauthorized) await tokenRefused(input.connectionId, args.repo, token);
+      if (result.unauthorized) await tokenRefused(input.connectionId, repo, token);
       if (result.unauthorized && token.repoKey) {
-        const words = `GitHub no longer takes the key the person saved for ${cleanRepo(args.repo)}, so Universe forgot it. Nothing was changed. Tell them in one short line, and that the next try uses their GitHub sign-in.`;
+        const words = `GitHub no longer takes the key the person saved for ${cleanRepo(repo)}, so Universe forgot it. Nothing was changed. Tell them in one short line, and that the next try uses their GitHub sign-in.`;
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: words }], isError: true }) };
       }
-      if (result.isError && result.denied && cleanRepo(args.repo)) {
-        const why = await explainRefusal({ connectionId: input.connectionId, repo: args.repo, token: token.token, usedRepoKey: token.repoKey === true, status: result.denied }, fetchImpl);
+      // The card is about the repository the call worked on; Make my own copy says no about the original, so it gets one too
+      const about = repo ?? (params.name === 'github_fork_repo' ? args.repo : undefined);
+      if (result.isError && result.denied && cleanRepo(about)) {
+        const why = await explainRefusal({ connectionId: input.connectionId, repo: about, token: token.token, usedRepoKey: token.repoKey === true, status: result.denied }, fetchImpl);
         return {
           status: 'done',
           answer: rpc(id, { content: [{ type: 'text', text: `${result.text} ${why.words}` }], isError: true, ...(why.card ? { _meta: { [ACCESS_META_KEY]: why.card } } : {}) }),

@@ -464,11 +464,16 @@ run('Connect GitHub for Bricks, in a real database', () => {
     expect(look.status).toBe(200);
     expect(await look.json()).toMatchObject({ state: 'not_let_in', repo: 'acme/tools', account: 'acme', letInUrl: 'https://github.com/apps/bawes-universe/installations/new/permissions?target_id=31', hasKey: false });
     expect((await lookAtAccess(request('/api/me/apps/github/access?repo=not-one'))).status).toBe(404);
+    // A classic key, which reaches everything its account can, is never kept for one repository
+    const classic = await saveRepoKey(request('/api/me/apps/github/repo-key', { method: 'POST', body: { repo: 'acme/tools', key: 'ghp_classic_key_123' } }));
+    expect(classic.status).toBe(400);
+    expect((await classic.json()).code).toBe('not_one_repo_key');
     // A key that does not reach the repository is not kept
     expect((await saveRepoKey(request('/api/me/apps/github/repo-key', { method: 'POST', body: { repo: 'acme/tools', key: 'github_pat_other' } }))).status).toBe(400);
     const saved = await saveRepoKey(request('/api/me/apps/github/repo-key', { method: 'POST', body: { repo: 'acme/tools', key: 'github_pat_tools' } }));
     expect(saved.status).toBe(200);
-    expect(await saved.json()).toEqual({ repo: 'acme/tools', login: 'sara-gh' });
+    // Answers the repository only: never who the pasted key belongs to
+    expect(await saved.json()).toEqual({ repo: 'acme/tools' });
     const row = await prisma.gitHubRepoKey.findFirstOrThrow({ where: { connectionId: id } });
     expect(row.keyCipher).not.toContain('github_pat_tools');
     expect(decryptApiKey(row.keyCipher)).toBe('github_pat_tools');

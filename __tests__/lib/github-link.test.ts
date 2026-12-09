@@ -321,4 +321,19 @@ describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)
     expect(prisma.gitHubRepoKey.deleteMany).toHaveBeenCalled();
     jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
   });
+
+  it('never uses a saved key for a tool that takes no repository, even when the call adds one', async () => {
+    jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue({ keyCipher: encryptApiKey('github_pat_repo') } as never);
+    try {
+      for (const [index, name] of ['github_list_repos', 'github_whoami', 'github_create_repo', 'github_fork_repo'].entries()) {
+        const github = jest.fn(async () => new Response(JSON.stringify(name === 'github_whoami' ? { login: 'sara' } : []), { status: 200 })) as unknown as typeof fetch & jest.Mock;
+        await call(`extra-${index}`, github, { name, arguments: { repo: 'acme/tools', name: 'copy' } });
+        for (const [, init] of github.mock.calls as unknown as [string, RequestInit][]) {
+          expect(init.headers).toMatchObject({ Authorization: 'Bearer ghu_x' });
+        }
+      }
+    } finally {
+      jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
+    }
+  });
 });

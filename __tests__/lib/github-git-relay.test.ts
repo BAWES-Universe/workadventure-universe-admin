@@ -458,6 +458,16 @@ describe('reading a git address and a push', () => {
     expect(await refs(refused)).toEqual({ status: 'reconnect' });
     expect(gitHubTokenRefused).toHaveBeenCalledWith('c', 'ghu_owner');
   });
+
+  it('says the saved key was refused, not that GitHub needs a new sign-in, when GitHub turns away a key for this repository', async () => {
+    const access = jest.requireMock('@/lib/github/access') as { tokenForRepo: jest.Mock; tokenRefused: jest.Mock };
+    access.tokenForRepo.mockResolvedValueOnce({ status: 'ok', token: 'github_pat_repo', login: null, repoKey: true });
+    jest.mocked(gitHubTokenRefused).mockClear();
+    const refused = (async () => new Response('Bad credentials', { status: 401 })) as unknown as typeof fetch;
+    const outcome = await relayGit(PASS, { repo: 'acme/tools', step: 'info/refs' }, { method: 'GET', search: '?service=git-upload-pack', contentType: null, contentEncoding: null, gitProtocol: null, body: null }, refused);
+    expect(outcome).toEqual({ status: 'key_refused' });
+    expect(access.tokenRefused).toHaveBeenLastCalledWith('c', 'acme/tools', expect.objectContaining({ token: 'github_pat_repo', repoKey: true }));
+  });
 });
 
 describe('looking at the sign-in again before a push goes to GitHub', () => {
