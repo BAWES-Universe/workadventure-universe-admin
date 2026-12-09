@@ -226,6 +226,47 @@ run('Brick reports', () => {
     }
   });
 
+  it('sent again, a receipt keeps its own first title: App renamed while its connection stays, or a later note retitled the problem (CodeRabbit)', async () => {
+    const [saraBrick] = await freshPair();
+    const key = `own-${tag}`;
+    await prisma.appCatalogEntry.create({ data: { key, name: 'First Mail', blurb: 'Test', serverUrl: 'https://example.test/mcp' } });
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/mcp', catalogKey: key } });
+    try {
+      const first = note(saraBrick, 'own_title', { area: 'apps', operation: 'app', appConnectionId: connection.id, failure: 'failed' });
+      expect((await send(first)).json.note).toMatchObject({ title: 'Failed: First Mail App' });
+      expect((await prisma.brickReportNote.findFirstOrThrow({ where: { botId: saraBrick, ref: first.ref as string } })).title).toBe('Failed: First Mail App');
+      // Renamed while the connection stays: the same operation, a new name today, the first receipt unchanged
+      await prisma.appCatalogEntry.update({ where: { key }, data: { name: 'Second Mail' } });
+      expect((await send(first)).json.note).toMatchObject({ title: 'Failed: First Mail App' });
+      // Another note retitles the shared problem, then the connection goes: still the first title, not the problem's newer one
+      expect((await send(note(saraBrick, 'own_title_later', { area: 'apps', operation: `app:${key}`, failure: 'failed' }))).json.note).toMatchObject({ title: 'Failed: Second Mail App' });
+      await prisma.appConnection.delete({ where: { id: connection.id } });
+      const again = await send(first);
+      expect(again.json.again).toBe(true);
+      expect(again.json.note).toMatchObject({ operation: `app:${key}`, title: 'Failed: First Mail App' });
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: connection.id } });
+      await prisma.appCatalogEntry.delete({ where: { key } });
+    }
+  });
+
+  it('a note kept before titles were stored still answers as before: its problem’s title', async () => {
+    const [saraBrick] = await freshPair();
+    const key = `old-${tag}`;
+    await prisma.appCatalogEntry.create({ data: { key, name: 'Old Mail', blurb: 'Test', serverUrl: 'https://example.test/mcp' } });
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/mcp', catalogKey: key } });
+    try {
+      const first = note(saraBrick, 'old_title', { area: 'apps', operation: 'app', appConnectionId: connection.id, failure: 'failed' });
+      const sent = await send(first);
+      await prisma.brickReportNote.update({ where: { id: sent.json.id as string }, data: { title: null } });
+      await prisma.appConnection.delete({ where: { id: connection.id } });
+      expect((await send(first)).json.note).toMatchObject({ operation: `app:${key}`, title: 'Failed: Old Mail App' });
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: connection.id } });
+      await prisma.appCatalogEntry.delete({ where: { key } });
+    }
+  });
+
   it('an App with the longest catalog key (60) is kept with its name, by key or by connection (Sentry)', async () => {
     const [saraBrick] = await freshPair();
     const key = `long-${tag}-`.padEnd(60, 'k');

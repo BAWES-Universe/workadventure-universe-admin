@@ -1895,6 +1895,9 @@ model BrickReportNote {
   area         String              @db.VarChar(20)
   operation    String              @db.VarChar(64)
   failure      String              @db.VarChar(20)
+  // The title its receipt showed when it was kept (fixed words only): the same note sent again answers it, whatever was renamed since.
+  // Empty on notes kept before it was stored
+  title        String?             @db.VarChar(80)
   retried      Boolean             @default(false)
   // The person's own words, cleaned, only when they pressed Send on them
   words        String              @default("") @db.VarChar(280)

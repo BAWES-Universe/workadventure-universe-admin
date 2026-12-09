@@ -259,7 +259,8 @@ const KEPT_SELECT = {
   effect: true,
   takeBackSealed: true,
   takenBackAt: true,
-  // The title its problem was kept under: a replay names the App as it was named then
+  // The title its receipt showed (notes kept since it is stored), else the title its problem was kept under
+  title: true,
   problem: { select: { title: true } },
 } as const;
 
@@ -294,13 +295,15 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
     const kept = await tx.brickReportNote.findUnique({ where: { botId_ref: { botId: bot.id, ref: input.ref } }, select: KEPT_SELECT });
     // The same title as the first time, from the operation kept then (GitHub disconnected since must not turn it into "an App")
     if (kept) {
-      // Read in this transaction only (no other connection is taken while it holds one); a catalog entry since removed or taken by
-      // another App never renames it: the problem's kept title, else Universe's GitHub by its fixed name, else no App name at all
+      // Read in this transaction only (no other connection is taken while it holds one). The title it was kept with, so an App renamed,
+      // removed or taken by another since never renames the receipt. A note kept before titles were stored: today's title for the same
+      // operation, else its problem's title, else Universe's GitHub by its fixed name, else no App name at all
       const title =
-        kept.operation === note.operation
+        kept.title ??
+        (kept.operation === note.operation
           ? note.title
           : (kept.problem?.title ??
-            reportTitle({ area: kept.area as ReportArea, operation: kept.operation, failure: kept.failure as ReportFailure }, kept.operation === 'app:github' ? GITHUB_NAMES : new Map()));
+            reportTitle({ area: kept.area as ReportArea, operation: kept.operation, failure: kept.failure as ReportFailure }, kept.operation === 'app:github' ? GITHUB_NAMES : new Map())));
       return receiptOf(kept, title, wordsPreview);
     }
     const today = await tx.brickReportNote.count({ where: { botId: bot.id, day } });
@@ -331,6 +334,7 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
         area: note.area,
         operation: note.operation,
         failure: note.failure,
+        title: note.title.slice(0, 80),
         retried: note.retried,
         effect: note.effect,
         context,
