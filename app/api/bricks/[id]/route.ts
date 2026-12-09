@@ -110,6 +110,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       if (movesIt) await lockKeysOfRun(id, tx, lockRef, owner.userId);
       const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
       if (held.length === 0) return null;
+      // A model picked on its own was checked against the key it was on when it was read: when another save moved it since, that model may not be on the key it is on now
+      if (change.aiModel !== undefined && change.aiProviderRef === undefined && held[0].ai_provider_ref !== brick.aiProviderRef) return { conflict: true as const };
       // Another save moved it between the read the key to take came from and the hold: the key rows taken are the old key's, so this goes round once more with the key it is on now
       if (movesIt && held[0].ai_provider_ref !== lockRef) return { again: held[0].ai_provider_ref };
       // Only the keys sent change; the rest of what is saved there stays
@@ -156,8 +158,9 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       if (!movesIt || !lost(error)) throw error;
       return attempt((await prisma.bot.findUnique({ where: { id }, select: { aiProviderRef: true } }))?.aiProviderRef ?? brick.aiProviderRef);
     });
+    if (saved && 'conflict' in saved) return brickJson(request, { error: 'This Brick changed while it was saved. Open it again.' }, 409);
     if (saved && 'again' in saved) saved = await attempt(saved.again ?? null);
-    if (saved && 'again' in saved) throw new Error('The Brick moved again while it was being saved');
+    if (saved && ('again' in saved || 'conflict' in saved)) throw new Error('The Brick moved again while it was being saved');
     if (!saved) return brickJson(request, { error: 'Brick not found' }, 404);
     // What it runs on changed: the notices that said where it was are out of date
     if (saved.assignmentChanged) await clearBotRunsOnNotices(id);

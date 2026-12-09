@@ -365,9 +365,17 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       expect(dropOthersVisionKey).not.toHaveBeenCalled();
     });
 
-    it('goes round once more with the key it is on now when another save moved it between the read and the hold', async () => {
+    it('a model picked on its own is refused with a 409 when another save moved the Brick to another key since the model was checked, and writes nothing', async () => {
       db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-2', ai_model: null }]);
       const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(response.status).toBe(409);
+      expect(db.bot.update).not.toHaveBeenCalled();
+      expect(clearBrickRefusals).not.toHaveBeenCalled();
+    });
+
+    it('goes round once more with the key it is on now when another save moved it between the read and the hold', async () => {
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-2', ai_model: null }]);
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1' } }), params());
       expect(response.status).toBe(200);
       // First with the key read before ('universe-ai'), then with the key held ('key-2'); the save is written once
       expect((lockKeysOfRun as jest.Mock).mock.calls.map((call) => call[2])).toEqual(['universe-ai', 'key-2']);
