@@ -19,6 +19,8 @@ import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
 import { clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
+import { lockKeysOfRun } from '@/lib/ai-key-refusals';
+import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -130,6 +132,36 @@ run('a key\'s refused replies, in a real database', () => {
     await clearBricksRefusals([brick.id], prisma, { exceptKey: one });
     expect(await runOf(one)).toEqual({ [brick.id]: 1 });
     expect(await runOf(two)).toEqual({});
+  });
+
+  it('a save of the Brick and an edit of its key at the same moment never deadlock: the save takes the key rows before the Brick\'s row, as the edit takes its key and then its Bricks', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Raced' });
+    await recordReply(key, { ok: false, status: 400 }, brick.id);
+    let keyHeld!: () => void;
+    const keyIsHeld = new Promise<void>((resolve) => { keyHeld = resolve; });
+    let letEditGo!: () => void;
+    const editMayGo = new Promise<void>((resolve) => { letEditGo = resolve; });
+    // The key edit: its key's row first, then (once the save is waiting) the Brick's row it moves
+    const edit = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${key} FOR UPDATE`;
+      keyHeld();
+      await editMayGo;
+      await tx.bot.updateMany({ where: { id: brick.id }, data: { aiModel: 'gpt-y' } });
+    });
+    await keyIsHeld;
+    // The save of the Brick: the key rows first, so it waits there, holding nothing the edit needs
+    const save = prisma.$transaction(async (tx) => {
+      await lockKeysOfRun(brick.id, tx, key);
+      await tx.$queryRaw`SELECT 1 FROM "bots" WHERE "id" = ${brick.id} FOR UPDATE`;
+      await tx.bot.update({ where: { id: brick.id }, data: { aiModel: 'gpt-z' } });
+      await clearBrickRefusals(brick.id, tx);
+    });
+    await waitUntilBlockedOnLock();
+    letEditGo();
+    await expect(Promise.all([edit, save])).resolves.toBeDefined();
+    expect(await runOf(key)).toEqual({});
   });
 
   it('is taken out with the Brick when the Brick is purged', async () => {

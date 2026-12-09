@@ -10,7 +10,7 @@ import { ownsBrick } from '@/lib/brick';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { keepToolCallSetting } from '@/lib/bot-config-helpers';
-import { clearBrickRefusals } from '@/lib/ai-key-refusals';
+import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { corsHeaders } from '@/lib/cors';
 
@@ -104,14 +104,21 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     // a save here never replaces what Apps or another save put there a moment ago, and a Brick deleted (or handed on) a moment ago
     // is left exactly as it is until Undo
     const saved = await prisma.$transaction(async (tx) => {
+      // A key edit takes its key's row and then the Bricks' rows it moves: the keys holding this Brick's run (and the key it runs on) are taken first, in
+      // the same order, so a save here and an edit of its key at the same moment never wait on each other. Only a save that can move it needs them
+      if (change.aiProviderRef !== undefined || change.aiModel !== undefined) await lockKeysOfRun(id, tx, brick.aiProviderRef);
       const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
       if (held.length === 0) return null;
       // Only the keys sent change; the rest of what is saved there stays
       const current = held[0].behavior_config;
       const storedConfig = current && typeof current === 'object' && !Array.isArray(current) ? (current as Record<string, unknown>) : {};
       let behaviorConfig = change.behaviorConfig ? keepToolCallSetting(storedConfig, { ...storedConfig, ...change.behaviorConfig }) : undefined;
+      // Where it runs now, as held (the Brick's row is held, so no other save changes it meanwhile): everything below that depends on the key it was on
+      // is decided from this, not from what was read before the hold
+      const heldRef = held[0].ai_provider_ref;
+      const newRef = change.aiProviderRef !== undefined ? change.aiProviderRef : heldRef;
       // Moving it to another key moves its images off a key that is not its owner's
-      if (nextRef !== brick.aiProviderRef) {
+      if (newRef !== heldRef) {
         const withoutVision = await dropOthersVisionKey(behaviorConfig ?? storedConfig, owner.userId, tx);
         if (withoutVision) behaviorConfig = withoutVision;
       }
@@ -125,7 +132,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           ...(change.characterTextureId !== undefined ? { characterTextureId: change.characterTextureId } : {}),
           ...(change.aiProviderRef !== undefined ? { aiProviderRef: change.aiProviderRef } : {}),
           // A model belongs to one key: a Brick moved to another key without a model picked starts on that key's own
-          ...(change.aiModel !== undefined ? { aiModel: change.aiModel } : nextRef !== brick.aiProviderRef ? { aiModel: null } : {}),
+          ...(change.aiModel !== undefined ? { aiModel: change.aiModel } : newRef !== heldRef ? { aiModel: null } : {}),
           ...(change.behaviorType !== undefined ? { behaviorType: change.behaviorType } : {}),
           ...(behaviorConfig !== undefined ? { behaviorConfig: behaviorConfig as Prisma.InputJsonValue } : {}),
           ...(change.companionTextureId !== undefined ? { companionTextureId: change.companionTextureId } : {}),
@@ -135,8 +142,6 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       // What it runs on, as held now (the Brick's row is held, so no other save changes it meanwhile): this is what the save is compared with, not what was read before
       // the hold. A save that moves it, or sends a model, starts its run of refused replies clean IN this save: one that cannot be cleared is not saved at all, so a
       // retry still sees the old choice and clears it again, and the new choice is never shown with the old one's run
-      const heldRef = held[0].ai_provider_ref;
-      const newRef = change.aiProviderRef !== undefined ? change.aiProviderRef : heldRef;
       const assignmentChanged = newRef !== heldRef || (change.aiModel !== undefined && change.aiModel !== held[0].ai_model);
       if (assignmentChanged) await clearBrickRefusals(id, tx);
       return { assignmentChanged };

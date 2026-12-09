@@ -23,7 +23,7 @@ import { BRICK_HAS_NO_ROOM } from '@/lib/brick';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { clearBotRunsOnNotices } from '@/lib/notices';
-import { clearBrickRefusals } from '@/lib/ai-key-refusals';
+import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
@@ -54,7 +54,7 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/ai-provider-ref', () => ({ checkAiProviderRef: jest.fn(async () => null), checkBotModel: jest.fn(async () => null) }));
 jest.mock('@/lib/bot-vision', () => ({ ...jest.requireActual('@/lib/bot-vision'), checkConfigVision: jest.fn(async () => null), dropOthersVisionKey: jest.fn(async () => null) }));
 jest.mock('@/lib/notices', () => ({ ...jest.requireActual('@/lib/notices'), clearBotRunsOnNotices: jest.fn(async () => undefined) }));
-jest.mock('@/lib/ai-key-refusals', () => ({ ...jest.requireActual('@/lib/ai-key-refusals'), clearBrickRefusals: jest.fn(async () => undefined) }));
+jest.mock('@/lib/ai-key-refusals', () => ({ ...jest.requireActual('@/lib/ai-key-refusals'), clearBrickRefusals: jest.fn(async () => undefined), lockKeysOfRun: jest.fn(async () => undefined) }));
 
 const db = prisma as unknown as { bot: Record<'findUnique' | 'update', jest.Mock>; user: Record<'findUnique', jest.Mock>; userPreference: Record<'findUnique', jest.Mock>; $queryRaw: jest.Mock; $transaction: jest.Mock };
 const session = getSessionUser as jest.Mock;
@@ -345,6 +345,24 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       const retry = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
       expect(retry.status).toBe(200);
       expect(clearBrickRefusals).toHaveBeenCalledTimes(2);
+    });
+
+    it('takes the keys holding its run before the Brick\'s own row, only when the save can move it', async () => {
+      await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(lockKeysOfRun).toHaveBeenCalledWith(BRICK_ID, expect.objectContaining({ $queryRaw: db.$queryRaw }), 'universe-ai');
+      expect((lockKeysOfRun as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(db.$queryRaw.mock.invocationCallOrder[0]);
+      (lockKeysOfRun as jest.Mock).mockClear();
+      await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { name: 'Helper' } }), params());
+      expect(lockKeysOfRun).not.toHaveBeenCalled();
+    });
+
+    it('decides the model reset from the key held under the lock: a save that finds it already moved writes no reset and clears nothing', async () => {
+      // Another save moved it to key-1 a moment ago; this one (read before that) also sends key-1
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-1', ai_model: 'm-9' }]);
+      await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1' } }), params());
+      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', updatedById: SARA.id } });
+      expect(clearBrickRefusals).not.toHaveBeenCalled();
+      expect(dropOthersVisionKey).not.toHaveBeenCalled();
     });
 
     it('compares with the model and key held under the lock, not the copy read before it', async () => {
