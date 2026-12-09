@@ -12,7 +12,9 @@ jest.mock('@/lib/meter', () => ({
 }));
 jest.mock('@/lib/db', () => ({
   prisma: {
-    appConnection: { findFirst: jest.fn(async () => ({ id: 'c' })) },
+    appConnection: { findFirst: jest.fn(async () => ({ id: 'c' })), findUnique: jest.fn(async () => null) },
+    // No key for one repository unless a test saves one
+    gitHubRepoKey: { findUnique: jest.fn(async () => null), deleteMany: jest.fn(async () => ({ count: 0 })) },
     bot: { findUnique: jest.fn(async () => ({ roomId: null, ownerId: 'o', name: 'Nudge' })) },
     meterEvent: {
       deleteMany: jest.fn(async ({ where }: { where: { eventId: string } }) => ({ count: written.delete(where.eventId) ? 1 : 0 })),
@@ -40,7 +42,14 @@ jest.mock('@/lib/github/judge', () => ({
   })),
 }));
 
+// What a refusal is (lib/github/access.ts, tested on its own): set per test; the rest of the module is the real one
+process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
+jest.mock('@/lib/github/access', () => ({ ...jest.requireActual('@/lib/github/access'), accessCase: jest.fn(async () => ({ kind: 'unknown' })) }));
+
 import { gitHubToken, gitHubTokenRefused } from '@/lib/github/connection';
+import { accessCase } from '@/lib/github/access';
+import { prisma } from '@/lib/db';
+import { encryptApiKey } from '@/lib/encryption';
 import { recordMeterEvent } from '@/lib/meter';
 import { linkGitHub } from '@/lib/github/link';
 
@@ -271,5 +280,45 @@ describe('what the Brick may do with each GitHub action (second guard after the 
       expect(text(await rerun('re-5', github))).toContain('GitHub said no to reading the run');
       expect(github).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)', () => {
+  beforeEach(() => {
+    written.clear();
+    choices.clear();
+    jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_x', login: 'sara' });
+  });
+  const denied = () => jest.fn(async () => new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 })) as unknown as typeof fetch;
+  const resultOf = (outcome: Awaited<ReturnType<typeof call>>) => JSON.parse((outcome as { answer: { body: string } }).answer.body).result;
+
+  it('gives the Brick plain words and the person a card (in the result’s _meta), and nothing is kept so it can be asked again', async () => {
+    const card = { repo: 'acme/tools', account: 'acme', accountType: 'Organization', case: 'not_let_in', yours: false, partly: true };
+    jest.mocked(accessCase).mockResolvedValueOnce({ kind: 'card', card } as never);
+    const result = resultOf(await call('deny-1', denied(), OPEN_ISSUE));
+    expect(result.isError).toBe(true);
+    expect(result._meta).toEqual({ 'universe/github_access': card });
+    expect(result.content[0].text).toContain('GitHub said no to opening the issue (403');
+    expect(result.content[0].text).toContain('Universe is not let into acme/tools yet');
+    expect(written.has('github:b:deny-1')).toBe(false);
+    expect(accessCase).toHaveBeenLastCalledWith(expect.objectContaining({ repo: 'acme/tools', token: 'ghu_x', usedRepoKey: false, status: 403 }), expect.anything());
+  });
+
+  it('says what was asked may not be there when Universe is let in and the person may change it; no card', async () => {
+    jest.mocked(accessCase).mockResolvedValueOnce({ kind: 'reachable' });
+    const result = resultOf(await call('deny-2', denied(), OPEN_ISSUE));
+    expect(result._meta).toBeUndefined();
+    expect(result.content[0].text).toContain('may not exist');
+  });
+
+  it('runs with the key saved for that repository, and a key GitHub no longer takes is forgotten (never the sign-in)', async () => {
+    jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue({ keyCipher: encryptApiKey('github_pat_repo') } as never);
+    const github = jest.fn(async () => new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 })) as unknown as typeof fetch & jest.Mock;
+    const result = resultOf(await call('deny-3', github, OPEN_ISSUE));
+    expect((github.mock.calls[0] as unknown as [string, RequestInit])[1].headers).toMatchObject({ Authorization: 'Bearer github_pat_repo' });
+    expect(result.content[0].text).toContain('Universe forgot it');
+    expect(gitHubTokenRefused).not.toHaveBeenCalledWith('c', 'github_pat_repo');
+    expect(prisma.gitHubRepoKey.deleteMany).toHaveBeenCalled();
+    jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
   });
 });

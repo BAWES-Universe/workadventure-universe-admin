@@ -57,6 +57,13 @@ export const GITHUB_TOOLS: ToolDefinition[] = [
   look('github_list_ci_runs', 'List workflow runs', 'Recent workflow runs of a repository, with their ids (for running them again).', { repo: REPO, branch: { type: 'string' } }, ['repo']),
   look('github_ci_job_log', 'Read a check log', 'The end of one check’s log (the job id comes from Read checks).', { repo: REPO, job_id: NUMBER }, ['repo', 'job_id']),
   make('github_create_repo', 'Make a repository', 'A new repository in the owner’s account, or in an organization where Universe’s GitHub app works.', { name: { type: 'string' }, owner: { type: 'string', description: 'An organization; the owner’s own account when left out' }, private: { type: 'boolean' }, description: { type: 'string' } }, ['name']),
+  make(
+    'github_fork_repo',
+    'Make my own copy',
+    'A copy (fork) of a repository in the owner’s own account, to change and open a pull request from when they may only read the original. The copy is ready a few seconds later.',
+    { repo: REPO, name: { type: 'string', description: 'A name for the copy; the original’s name when left out' } },
+    ['repo'],
+  ),
   make('github_create_branch', 'Make a branch', 'A new branch, from another branch or commit (the default branch when left out).', { repo: REPO, branch: { type: 'string' }, from: { type: 'string' } }, ['repo', 'branch']),
   make('github_write_files', 'Commit files', 'One commit on a branch that writes (or deletes) files. Makes the branch from the default branch when it does not exist yet.', {
     repo: REPO,
@@ -122,6 +129,8 @@ export interface ToolResult {
    * happened.
    */
   changedNothing?: boolean;
+  /** GitHub refused the call on the repository (403, or 404 that may be one): Universe looks at why, for the person's card. */
+  denied?: 403 | 404;
 }
 
 class ToolError extends Error {
@@ -129,6 +138,8 @@ class ToolError extends Error {
     message: string,
     /** GitHub refused the token itself, found by a step inside a tool: kept so the person is still asked to sign in again. */
     readonly unauthorized = false,
+    /** GitHub refused a step on the repository (403 or 404): kept so Universe can look at why. */
+    readonly denied?: 403 | 404,
   ) {
     super(message);
   }
@@ -137,7 +148,7 @@ class ToolError extends Error {
 /** Stops the tool with GitHub's refusal, keeping whether it was the sign-in itself that GitHub turned down. */
 function refused(answer: GitHubAnswer, what: string): never {
   const result = refusal(answer, what);
-  throw new ToolError(result.text, result.unauthorized === true);
+  throw new ToolError(result.text, result.unauthorized === true, result.denied);
 }
 
 /** A list of label names: every entry must be text (an empty list is allowed and clears them). Undefined when not given. */
@@ -219,9 +230,11 @@ function refusal(answer: GitHubAnswer, what: string): ToolResult {
   const message = gitHubMessage(answer);
   if (answer.status === 401) return { text: 'GitHub no longer takes this sign-in. The owner needs to reconnect GitHub in Apps.', isError: true, unauthorized: true };
   if (answer.status === 404 || answer.status === 403) {
+    // Universe then looks at why (lib/github/link.ts, lib/github/access.ts) and adds plain words, and the person gets a card when it is a way in
     return {
-      text: `GitHub said no to ${what} (${answer.status}: ${message}). Either it does not exist, the owner cannot do this there, or Universe's GitHub app is not added where it lives (the owner can add it under Apps, GitHub, Where it works).`,
+      text: `GitHub said no to ${what} (${answer.status}: ${message}).`,
       isError: true,
+      denied: answer.status,
     };
   }
   return { text: `GitHub said no to ${what} (${answer.status}: ${message}).`, isError: true };
@@ -263,7 +276,10 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   try {
     result = await run(request, name, args ?? {}, fetchImpl, options);
   } catch (error) {
-    if (error instanceof ToolError) result = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
+    if (error instanceof ToolError) {
+      result = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
+      if (error.denied) result.denied = error.denied;
+    }
     else {
       console.error('[GitHub] Tool failed:', name, error instanceof Error ? error.message : 'unknown');
       result = {
@@ -464,6 +480,13 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const answer = await request<{ full_name: string; html_url: string; default_branch: string }>(toOrg ? `/orgs/${encodeURIComponent(owner as string)}/repos` : '/user/repos', { method: 'POST', body });
       if (!answer.ok) return refusal(answer, 'making the repository');
       return out({ repo: answer.data.full_name, url: answer.data.html_url, defaultBranch: answer.data.default_branch });
+    }
+    case 'github_fork_repo': {
+      const repo = repoPath(args.repo);
+      const name = text(args.name, 'name', false)?.trim();
+      if (name !== undefined && !/^[A-Za-z0-9._-]{1,100}$/.test(name)) throw new ToolError('A name may hold letters, digits, dots, dashes and underscores only.');
+      const answer = await request<{ full_name?: string; html_url?: string }>(`${repo}/forks`, { method: 'POST', body: { default_branch_only: true, ...(name ? { name } : {}) } });
+      return answer.ok ? out({ repo: answer.data.full_name, url: answer.data.html_url, note: 'The copy may take a few seconds before it can be written to.' }) : refusal(answer, 'making a copy');
     }
     case 'github_create_branch': {
       const repo = repoPath(args.repo);

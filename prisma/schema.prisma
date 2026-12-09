@@ -1563,6 +1563,7 @@ model AppConnection {
   keyCalls    AppKeyCall[]
   pageJobs    AppPageJob[]
   pageOrders  AppPageOrder[]
+  repoKeys    GitHubRepoKey[]
 
   @@unique([ownerId, catalogKey])
   @@unique([ownerId, providerToolkit])
@@ -1571,6 +1572,25 @@ model AppConnection {
   @@index([ownerId])
   @@index([universeId])
   @@map("app_connections")
+}
+
+// A key for one GitHub repository (Brick permission card, mock approved 7 Dec 2026): a token the person made on GitHub for just this
+// repository, used for it instead of the sign-in. Kept encrypted, never shown again and never given to a Brick or the bot server. It goes
+// with the GitHub connection (Disconnect deletes it) and with Remove on the GitHub page. `repo` is owner/name in lower case.
+model GitHubRepoKey {
+  id           String   @id @default(uuid())
+  connectionId String   @map("connection_id")
+  repo         String   @db.VarChar(140)
+  keyCipher    String   @map("key_cipher") @db.Text
+  // The GitHub account the key belongs to, as GitHub said when it was saved
+  login        String?  @db.VarChar(100)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  connection AppConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  @@unique([connectionId, repo])
+  @@map("github_repo_keys")
 }
 
 // A person's own app lent to a universe (#2001 step 7), like an AI key: with limits, taken back at any time. Lending moves no bot;

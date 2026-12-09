@@ -175,6 +175,9 @@ async function checkedOperation(operation: string, appConnectionId?: string | nu
     const connection = await prisma.appConnection.findUnique({ where: { id: appConnectionId }, select: { catalogKey: true } });
     key = connection?.catalogKey ?? null;
   }
+  // Universe's own GitHub (its connection's key is '@github') is no entry of the list, but everyone knows it by name: a note about it
+  // says "GitHub App" (permission card, 7 Dec 2026), kept under the same name the Apps page shows its row by
+  if (key === '@github') return { operation: 'app:github', appNames: new Map([['github', 'GitHub']]) };
   if (!key) return { operation: operation.startsWith('app:') ? 'app' : operation, appNames: new Map() };
   const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
   return entry ? { operation: `app:${entry.key}`, appNames: new Map([[entry.key, entry.name.slice(0, 40)]]) } : { operation: 'app', appNames: new Map() };

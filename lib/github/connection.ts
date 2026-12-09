@@ -455,6 +455,8 @@ export interface GitHubWhere {
   ownKeyPage: string;
   /** False when GitHub could not be asked right now: the lists are then empty, not known to be. */
   known: boolean;
+  /** Repositories with a key of their own (the permission card): never the keys. */
+  repoKeys: { repo: string; login: string | null; savedAt: string }[];
 }
 
 interface InstallationRow {
@@ -480,6 +482,7 @@ export async function whereItWorks(connection: AppConnection, fetchImpl: FetchLi
     installUrl: installUrl(app),
     ownKeyPage: OWN_KEY_PAGE,
     known: false,
+    repoKeys: await listRepoKeys(connection.id),
   };
   // A pasted key works wherever the person can work: there are no places to list
   if (!auth?.accessToken || auth.ownKey) return { ...where, known: !!auth?.ownKey };
@@ -507,8 +510,14 @@ export async function whereItWorks(connection: AppConnection, fetchImpl: FetchLi
   return where;
 }
 
+/** The repositories this connection has a key for, for the GitHub page (never the keys). */
+export async function listRepoKeys(connectionId: string): Promise<{ repo: string; login: string | null; savedAt: string }[]> {
+  const rows = await prisma.gitHubRepoKey.findMany({ where: { connectionId }, orderBy: { createdAt: 'asc' }, select: { repo: true, login: true, updatedAt: true }, take: 100 });
+  return rows.map((row) => ({ repo: row.repo, login: row.login, savedAt: row.updatedAt.toISOString() }));
+}
+
 /** The person's own requests that wait for an owner's OK (the app's pending installation requests, read as the app). */
-async function waitingRequests(app: GitHubApp, githubId: number | undefined, places: GitHubPlace[], fetchImpl: FetchLike): Promise<GitHubWhere['waiting']> {
+export async function waitingRequests(app: GitHubApp, githubId: number | undefined, places: GitHubPlace[], fetchImpl: FetchLike): Promise<GitHubWhere['waiting']> {
   if (!githubId) return [];
   try {
     const answer = await gitHubRequest<{ account?: { login?: string; type?: string }; requester?: { id?: number } }[]>(appJwt(app), '/app/installation-requests?per_page=100', {}, fetchImpl);

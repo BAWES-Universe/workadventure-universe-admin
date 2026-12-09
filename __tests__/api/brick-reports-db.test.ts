@@ -182,6 +182,17 @@ run('Brick reports', () => {
     }
   });
 
+  it('Universe’s own GitHub is named "GitHub App" (it is no catalog entry), never "an App" (permission card, 7 Dec 2026)', async () => {
+    const [saraBrick] = await freshPair();
+    const github = await prisma.appConnection.create({ data: { ownerId: sara, name: 'GitHub', serverUrl: 'https://api.github.com', source: 'github', catalogKey: '@github' } });
+    try {
+      const sent = await send(note(saraBrick, 'x', { area: 'apps', operation: 'app', appConnectionId: github.id, failure: 'not_allowed' }));
+      expect(sent.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+    } finally {
+      await prisma.appConnection.delete({ where: { id: github.id } });
+    }
+  });
+
   it('an App with the longest catalog key (60) is kept with its name, by key or by connection (Sentry)', async () => {
     const [saraBrick] = await freshPair();
     const key = `long-${tag}-`.padEnd(60, 'k');

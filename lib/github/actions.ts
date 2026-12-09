@@ -43,6 +43,7 @@ const WORDS: Readonly<Record<string, string>> = {
   github_list_ci_runs: 'Recent workflow runs of a repository',
   github_ci_job_log: 'The end of one CI job’s log',
   github_create_repo: 'A new repository in your account, private unless asked',
+  github_fork_repo: 'A copy of a repository in your account, to work in when you may only read the original',
   github_create_branch: 'A new branch, from another branch or commit',
   github_write_files: 'One commit on a branch that writes or deletes files',
   github_create_pull_request: 'A pull request from a branch, draft or ready',

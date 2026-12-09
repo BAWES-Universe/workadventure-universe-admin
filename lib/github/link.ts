@@ -3,10 +3,11 @@ import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import type { FetchLike } from '@/lib/github/api';
-import { gitHubToken, gitHubTokenRefused, GITHUB_SOURCE } from '@/lib/github/connection';
+import { gitHubToken, GITHUB_SOURCE } from '@/lib/github/connection';
 import { GITHUB_TOOLS, isGitHubTool, runGitHubTool } from '@/lib/github/tools';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { offWords, refusalAnswer } from '@/lib/app-actions/link-guard';
+import { ACCESS_META_KEY, accessCase, accessWords, cleanRepo, connectionKind, REACHABLE_WORDS, tokenForRepo, tokenRefused, UNKNOWN_WORDS, type GitHubAccessCard } from '@/lib/github/access';
 
 /**
  * A person's GitHub, answered by Orbit itself as an app link (game #2041): the bot server sends it the same messages it sends any
@@ -48,6 +49,27 @@ async function firstTime(input: { botId: string; ownerId: string; connectionId: 
     detail: { toolkit: 'github', tool: input.tool, connectionId: input.connectionId },
   });
   return written.recorded;
+}
+
+/**
+ * GitHub said no on a repository (403, or a 404 that may be one): Universe looks at why, adds plain words for the Brick, and gives the
+ * card for the person (lib/github/access.ts). Never throws: when it cannot tell, the Brick is told so.
+ */
+async function explainRefusal(
+  input: { connectionId: string; repo: unknown; token: string; usedRepoKey: boolean; status: 403 | 404 },
+  fetchImpl: FetchLike,
+): Promise<{ words: string; card?: GitHubAccessCard }> {
+  try {
+    const repo = cleanRepo(input.repo);
+    if (!repo) return { words: UNKNOWN_WORDS };
+    const kind = await connectionKind(input.connectionId);
+    const found = await accessCase({ repo, token: input.token, login: input.usedRepoKey ? null : kind.login, ownKey: kind.ownKey && !input.usedRepoKey, usedRepoKey: input.usedRepoKey, status: input.status }, fetchImpl);
+    if (found.kind === 'card') return { words: accessWords(found.card), card: found.card };
+    return { words: found.kind === 'reachable' ? REACHABLE_WORDS : UNKNOWN_WORDS };
+  } catch (error) {
+    console.error('[GitHub] Could not look at a refusal:', error instanceof Error ? error.message : 'unknown');
+    return { words: UNKNOWN_WORDS };
+  }
 }
 
 const rpc = (id: unknown, result: unknown, status = 200): LinkAnswer => ({
@@ -99,9 +121,10 @@ export async function linkGitHub(
       // Off for this Brick: nothing runs, nothing is kept, and the Brick is told so it can say it and offer what it may do
       const verdict = judge!.judge(params.name);
       if (verdict.setting === 'off') return { status: 'done', answer: refusalAnswer(id, offWords([verdict], bot.name, 'GitHub')) };
+      const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
       // The token first: when none can be had (or the owner must sign in again) nothing runs and nothing is kept, so the same call
-      // may be asked again once it can work
-      const token = await gitHubToken(input.connectionId, fetchImpl);
+      // may be asked again once it can work. A key saved for just this repository is used for it, whatever the sign-in's state
+      const token = await tokenForRepo(input.connectionId, args.repo, fetchImpl);
       if (token.status === 'unavailable') return { status: 'unavailable' };
       if (token.status === 'reconnect') {
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
@@ -109,7 +132,6 @@ export async function linkGitHub(
       if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, callId: input.callId, tool: params.name }))) {
         return { status: 'already_asked' };
       }
-      const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
       // Running again a run that was started by hand (a deploy) is starting it again: it follows Run a workflow's choice, so it is done
       // here only when that is Right away, and otherwise through Run a workflow, which the gate asks for first
       const workflow = judge!.judge('github_run_workflow');
@@ -127,7 +149,19 @@ export async function linkGitHub(
       // Certain that nothing changed on GitHub (only looked, answered or not, or GitHub turned the change down): the call is let
       // go, so the same call may be asked again. A change GitHub made or may have made stays asked, so it is never made twice.
       if (result.changedNothing) await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
-      if (result.unauthorized) await gitHubTokenRefused(input.connectionId, token.token);
+      // A key for one repository that GitHub no longer takes is forgotten; the sign-in itself is left alone
+      if (result.unauthorized) await tokenRefused(input.connectionId, args.repo, token);
+      if (result.unauthorized && token.repoKey) {
+        const words = `GitHub no longer takes the key the person saved for ${cleanRepo(args.repo)}, so Universe forgot it. Nothing was changed. Tell them in one short line, and that the next try uses their GitHub sign-in.`;
+        return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: words }], isError: true }) };
+      }
+      if (result.isError && result.denied && cleanRepo(args.repo)) {
+        const why = await explainRefusal({ connectionId: input.connectionId, repo: args.repo, token: token.token, usedRepoKey: token.repoKey === true, status: result.denied }, fetchImpl);
+        return {
+          status: 'done',
+          answer: rpc(id, { content: [{ type: 'text', text: `${result.text} ${why.words}` }], isError: true, ...(why.card ? { _meta: { [ACCESS_META_KEY]: why.card } } : {}) }),
+        };
+      }
       return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: result.text }], isError: result.isError }) };
     }
   }

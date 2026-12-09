@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
-import { gitHubToken, gitHubTokenRefused } from '@/lib/github/connection';
+import { tokenForRepo, tokenRefused } from '@/lib/github/access';
 import { checkGitKey, READ_ONLY_MESSAGE, recheckGitKey } from '@/lib/github/git-relay';
 import { runGitHubTool } from '@/lib/github/tools';
 
@@ -37,7 +37,7 @@ export async function POST(request: NextRequest) {
     if (pass.stops.pullRequest) return no(pass.stops.pullRequest, 403);
     const parsed = bodySchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return no('Say repo (owner/name), head (the branch you pushed) and title.', 400);
-    const token = await gitHubToken(pass.connectionId);
+    const token = await tokenForRepo(pass.connectionId, parsed.data.repo);
     if (token.status === 'reconnect') return no("GitHub asked for a new sign-in: the Brick's owner needs to reconnect GitHub in Apps.", 403);
     if (token.status !== 'ok') return no('GitHub could not be reached just now.', 502);
     // A pull request is a change on GitHub: the key is looked at once more right before it is made
@@ -46,7 +46,7 @@ export async function POST(request: NextRequest) {
     if (fresh.readOnly) return no(READ_ONLY_MESSAGE, 403);
     if (fresh.stops.pullRequest) return no(fresh.stops.pullRequest, 403);
     const made = await runGitHubTool(token.token, 'github_create_pull_request', parsed.data);
-    if (made.unauthorized) await gitHubTokenRefused(pass.connectionId, token.token);
+    if (made.unauthorized) await tokenRefused(pass.connectionId, parsed.data.repo, token);
     if (made.isError) return no(made.text.slice(0, 500), 422);
     const answer = JSON.parse(made.text) as { number?: number; url?: string };
     return NextResponse.json({ ok: true, number: answer.number, url: answer.url }, { headers: { 'Cache-Control': 'no-store' } });

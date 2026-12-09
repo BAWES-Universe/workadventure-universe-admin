@@ -16,6 +16,14 @@ jest.mock('@/lib/github/connection', () => ({
   gitHubTokenRefused: jest.fn(async () => undefined),
   gitHubToken: jest.fn(async () => ({ status: 'ok', token: 'ghu_owner', login: 'sara' })),
 }));
+// No key for one repository here: the owner's sign-in is used, as before (a saved key is tested in github-access.test.ts)
+jest.mock('@/lib/github/access', () => {
+  const connection = jest.requireMock('@/lib/github/connection');
+  return {
+    tokenForRepo: jest.fn((connectionId: string) => connection.gitHubToken(connectionId)),
+    tokenRefused: jest.fn((connectionId: string, _repo: unknown, token: { token: string }) => connection.gitHubTokenRefused(connectionId, token.token)),
+  };
+});
 
 import { gzipSync } from 'zlib';
 import { gitHubTokenRefused } from '@/lib/github/connection';

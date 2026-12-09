@@ -314,11 +314,32 @@ describe('what a Brick can do on GitHub', () => {
     expect(result).toMatchObject({ isError: true, unauthorized: true });
   });
 
-  it('points at Where it works when GitHub hides a repository', async () => {
-    const github = fakeGitHub([['GET', '/repos/o/r', 404, { message: 'Not Found' }]]);
-    const result = await runGitHubTool('t', 'github_get_repo', { repo: 'o/r' }, github.impl);
-    expect(result.isError).toBe(true);
-    expect(result.text).toContain('Where it works');
+  it('marks a refusal on a repository (403 or 404) so Universe can look at why, and says only what GitHub said', async () => {
+    const github = fakeGitHub([
+      ['GET', '/repos/o/r', 404, { message: 'Not Found' }],
+      ['GET', '/repos/o/s', 403, { message: 'Resource not accessible by integration' }],
+    ]);
+    const hidden = await runGitHubTool('t', 'github_get_repo', { repo: 'o/r' }, github.impl);
+    expect(hidden).toMatchObject({ isError: true, denied: 404, changedNothing: true });
+    expect(hidden.text).toBe('GitHub said no to reading the repository (404: Not Found).');
+    const refused = await runGitHubTool('t', 'github_get_repo', { repo: 'o/s' }, github.impl);
+    expect(refused).toMatchObject({ isError: true, denied: 403 });
+  });
+
+  it('keeps the mark when a step inside a tool is refused', async () => {
+    const github = fakeGitHub([['GET', '/repos/o/r', 403, { message: 'Resource not accessible by integration' }]]);
+    const result = await runGitHubTool('t', 'github_create_branch', { repo: 'o/r', branch: 'x' }, github.impl);
+    expect(result).toMatchObject({ isError: true, denied: 403 });
+  });
+
+  it('makes the person’s own copy of a repository (a fork of its default branch), and checks a name given for it', async () => {
+    const github = fakeGitHub([['POST', '/repos/o/r/forks', 202, { full_name: 'sara/r', html_url: 'https://github.com/sara/r' }]]);
+    const result = await runGitHubTool('t', 'github_fork_repo', { repo: 'o/r' }, github.impl);
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.text)).toMatchObject({ repo: 'sara/r', url: 'https://github.com/sara/r' });
+    expect(github.calls[0].body).toEqual({ default_branch_only: true });
+    const bad = await runGitHubTool('t', 'github_fork_repo', { repo: 'o/r', name: '../x' }, github.impl);
+    expect(bad).toMatchObject({ isError: true, changedNothing: true });
   });
 
   it('reads the end of a CI log from where GitHub keeps it, without sending the token there', async () => {

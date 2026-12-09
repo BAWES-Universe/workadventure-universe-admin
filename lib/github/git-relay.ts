@@ -1,5 +1,5 @@
 import { createGunzip } from 'zlib';
-import { gitHubToken, gitHubTokenRefused } from '@/lib/github/connection';
+import { tokenForRepo, tokenRefused } from '@/lib/github/access';
 import type { FetchLike } from '@/lib/github/api';
 import { jobGitAccess } from '@/lib/github/git-login';
 import type { ComputerStep } from '@/lib/github/judge';
@@ -361,7 +361,8 @@ export async function relayGit(
       checkedPush = read;
     }
   }
-  const token = await gitHubToken(pass.connectionId, fetchImpl);
+  // A key the owner saved for just this repository is used for it (the permission card); otherwise their sign-in
+  const token = await tokenForRepo(pass.connectionId, target.repo, fetchImpl);
   if (token.status === 'reconnect') return { status: 'reconnect' };
   if (token.status !== 'ok') return { status: 'unavailable' };
   if (checkedPush && input.body) {
@@ -409,7 +410,7 @@ export async function relayGit(
   }
   if (upstream.status === 401) {
     // GitHub refused the token itself: the owner sees Reconnect in Apps
-    await gitHubTokenRefused(pass.connectionId, token.token);
+    await tokenRefused(pass.connectionId, target.repo, token);
     return { status: 'reconnect' };
   }
   const out = new Headers();

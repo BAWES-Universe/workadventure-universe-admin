@@ -27,6 +27,8 @@ import { POST as finish } from '@/app/api/me/apps/github/finish/route';
 import { GET as installed } from '@/app/api/github/installed/route';
 import { POST as webhook } from '@/app/api/github/webhook/route';
 import { POST as saveKey, DELETE as dropKey } from '@/app/api/me/apps/github/key/route';
+import { POST as saveRepoKey, DELETE as dropRepoKey } from '@/app/api/me/apps/github/repo-key/route';
+import { GET as lookAtAccess } from '@/app/api/me/apps/github/access/route';
 import { POST as createPage } from '@/app/api/admin/github-app/create/route';
 import { GET as created } from '@/app/api/admin/github-app/created/route';
 import { GET as listServers } from '@/app/api/bots/[id]/mcp-servers/route';
@@ -439,7 +441,57 @@ run('Connect GitHub for Bricks, in a real database', () => {
       addPlaceUrl: 'https://github.com/apps/bawes-universe/installations/select_target',
       installUrl: 'https://github.com/apps/bawes-universe/installations/new',
       ownKeyPage: 'https://github.com/settings/tokens/new?scopes=repo,workflow,read:org&description=Universe',
+      repoKeys: [],
     });
+  });
+
+  it('the permission card (7 Dec 2026): where a repository stands, a key for just that repository, its Remove, and Disconnect takes it too', async () => {
+    await makeApp();
+    const id = await signedIn();
+    mockUser.current = { id: sara };
+    const github = {
+      'GET https://api.github.com/users/acme': { body: { id: 31, login: 'acme', type: 'Organization' } },
+      'GET https://api.github.com/repos/acme/tools/installation': { status: 404, body: { message: 'Not Found' } },
+      'GET https://api.github.com/orgs/acme/installation': { status: 404, body: { message: 'Not Found' } },
+      'GET https://api.github.com/app/installation-requests': { body: [] },
+      'GET https://api.github.com/user': (init: RequestInit) =>
+        (init.headers as Record<string, string>).Authorization === 'Bearer github_pat_tools' ? { body: { login: 'sara-gh' } } : { body: { login: 'sara-gh', id: 501 } },
+      'GET https://api.github.com/repos/acme/tools': (init: RequestInit) =>
+        (init.headers as Record<string, string>).Authorization === 'Bearer github_pat_tools' ? { body: { full_name: 'acme/tools', permissions: { push: true } } } : { status: 404, body: {} },
+    };
+    pretendGitHub(github);
+    const look = await lookAtAccess(request('/api/me/apps/github/access?repo=acme/tools'));
+    expect(look.status).toBe(200);
+    expect(await look.json()).toMatchObject({ state: 'not_let_in', repo: 'acme/tools', account: 'acme', letInUrl: 'https://github.com/apps/bawes-universe/installations/new/permissions?target_id=31', hasKey: false });
+    expect((await lookAtAccess(request('/api/me/apps/github/access?repo=not-one'))).status).toBe(404);
+    // A key that does not reach the repository is not kept
+    expect((await saveRepoKey(request('/api/me/apps/github/repo-key', { method: 'POST', body: { repo: 'acme/tools', key: 'github_pat_other' } }))).status).toBe(400);
+    const saved = await saveRepoKey(request('/api/me/apps/github/repo-key', { method: 'POST', body: { repo: 'acme/tools', key: 'github_pat_tools' } }));
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({ repo: 'acme/tools', login: 'sara-gh' });
+    const row = await prisma.gitHubRepoKey.findFirstOrThrow({ where: { connectionId: id } });
+    expect(row.keyCipher).not.toContain('github_pat_tools');
+    expect(decryptApiKey(row.keyCipher)).toBe('github_pat_tools');
+    expect(await (await lookAtAccess(request('/api/me/apps/github/access?repo=acme/tools'))).json()).toMatchObject({ state: 'key', hasKey: true });
+    // The GitHub page lists it (never the key)
+    pretendGitHub({ ...github, 'GET https://api.github.com/user/installations': { body: { installations: [] } } });
+    const page = await (await readApp(request(`/api/me/apps/${id}`), params({ connectionId: id }))).json();
+    expect(page.github.repoKeys).toEqual([{ repo: 'acme/tools', login: 'sara-gh', savedAt: expect.any(String) }]);
+    expect(JSON.stringify(page)).not.toContain('github_pat_tools');
+    // Someone else has no GitHub here: nothing to look at, nothing to save
+    const omar = (await prisma.user.create({ data: { uuid: `omar-${tag}`, email: `omar-${tag}@example.test`, name: 'Omar' } })).id;
+    mockUser.current = { id: omar };
+    expect((await lookAtAccess(request('/api/me/apps/github/access?repo=acme/tools'))).status).toBe(404);
+    expect((await saveRepoKey(request('/api/me/apps/github/repo-key', { method: 'POST', body: { repo: 'acme/tools', key: 'github_pat_tools' } }))).status).toBe(404);
+    mockUser.current = { id: sara };
+    // Remove, then save again and Disconnect: the key goes with the connection
+    expect((await dropRepoKey(request('/api/me/apps/github/repo-key', { method: 'DELETE', body: { repo: 'ACME/tools' } }))).status).toBe(200);
+    expect(await prisma.gitHubRepoKey.count({ where: { connectionId: id } })).toBe(0);
+    pretendGitHub(github);
+    await saveRepoKey(request('/api/me/apps/github/repo-key', { method: 'POST', body: { repo: 'acme/tools', key: 'github_pat_tools' } }));
+    pretendGitHub({ 'DELETE https://api.github.com/applications/Iv1.client/grant': { status: 204 } });
+    expect((await disconnectApp(request(`/api/me/apps/${id}`, { method: 'DELETE' }), params({ connectionId: id }))).status).toBe(204);
+    expect(await prisma.gitHubRepoKey.count({ where: { connectionId: id } })).toBe(0);
   });
 
   it('takes a key of the person’s own after GitHub accepts it, uses it as it is, and switches back', async () => {
