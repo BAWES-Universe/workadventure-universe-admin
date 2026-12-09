@@ -199,7 +199,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
         ...(closed.length > 0 ? { OR: [{ roomId: null }, { NOT: { room: { world: { universeId: { in: closed } } } } }] } : {}),
       };
       // The key is locked, so the bots found are the bots moved. Their run of refusals was on the model they leave: the new one starts clean, in the same step
-      const moving = await tx.bot.findMany({ where: { ...where, roomId: null }, select: { id: true } });
+      // That is the Bricks on the old model and the Bricks with no model of their own, which follow the key's model and so change with it (CodeRabbit)
+      const moving = await tx.bot.findMany({ where: { aiProviderRef: id, roomId: null, OR: [{ aiModel: from }, { aiModel: null }] }, select: { id: true } });
       await tx.bot.updateMany({ where, data: { aiModel: model } });
       moved = moving.map((brick) => brick.id);
       // This key's own row only, which this transaction already holds: a stale run another key holds for one of them is cleared after, outside it,

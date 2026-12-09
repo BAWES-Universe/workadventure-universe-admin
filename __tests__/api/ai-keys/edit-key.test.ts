@@ -212,8 +212,8 @@ describe('editSavedKey', () => {
     db.bot.findMany.mockResolvedValue([{ id: 'brick-a' }, { id: 'brick-b' }]);
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
     await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
-    // The Bricks (no room) that were on the old model are found first, under the key's lock, then moved
-    expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-2', aiModel: 'gpt-4o-mini', roomId: null }, select: { id: true } });
+    // The Bricks (no room) that were on the old model, or have none of their own and follow the key's, are found first, under the key's lock, then moved
+    expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-2', roomId: null, OR: [{ aiModel: 'gpt-4o-mini' }, { aiModel: null }] }, select: { id: true } });
     expect(db.bot.findMany.mock.invocationCallOrder[0]).toBeLessThan(db.bot.updateMany.mock.invocationCallOrder[0]);
     const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
     // Inside the transaction: this key's own row only (the one already locked), so two edits on two keys never wait on each other
