@@ -498,7 +498,10 @@ export async function tokenRefused(connectionId: string, repo: unknown, token: {
 /** The words for a computer (git relay, pull request) after GitHub turned a saved key away, by what became of it. */
 export function keyRefusedMessage(cleanup: KeyCleanup | null): string {
   if (cleanup === 'replaced') return 'GitHub no longer takes the key that was used for this repository, and the owner has saved a newer one since. Try again: the next try uses the newer key.';
-  if (cleanup === 'unreadable') return `GitHub no longer takes the key that was used for this repository. ${KEY_UNREADABLE_MESSAGE}`;
+  // The refused key was sent (so not "nothing was sent"); what is saved now can't be read
+  if (cleanup === 'unreadable') {
+    return 'GitHub no longer takes the key that was used for this repository, and Universe can no longer read the key saved for it now. The owner needs to save a new key for it, or remove it to use their GitHub sign-in (Apps, GitHub).';
+  }
   return "GitHub no longer takes the key the owner saved for this repository, so Universe forgot it. Try again: the next try uses the owner's GitHub sign-in.";
 }
 

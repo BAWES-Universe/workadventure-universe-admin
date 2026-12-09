@@ -453,6 +453,8 @@ describe('a key for just one repository', () => {
     expect(await tokenRefused('c', 'BAWES-Universe/universe-ux', { token: 'github_pat_ok', repoKey: true })).toBe('unreadable');
     expect(keyRefusedMessage('unreadable')).toContain('can no longer read');
     expect(keyRefusedMessage('unreadable')).not.toContain('newer');
+    // The refused key itself was sent to GitHub: never "nothing was sent"
+    expect(keyRefusedMessage('unreadable')).not.toContain('nothing was sent');
   });
 
   it('a computer is told the next try uses the sign-in only when the key was really forgotten', () => {
