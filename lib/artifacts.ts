@@ -326,6 +326,15 @@ export function seesPublishedOnly(artifact: Pick<ArtifactRules, 'ownerId' | 'cha
   return !(asker.inChat && artifact.chatRef !== null);
 }
 
+/**
+ * An older page whose link shows the latest version, as every link did before Publish (Orbit migration 20261208220000): only
+ * for "Anyone with the link" and only while nothing is published. Every other page shared by link opens for visitors only once
+ * its owner has published it.
+ */
+export function linkFollowsLatest(artifact: { openScope: string; followsLatest: boolean; publishedVersion: number | null }): boolean {
+  return artifact.openScope === 'link' && artifact.followsLatest && artifact.publishedVersion === null;
+}
+
 /** "Just you": its owner keeps it to themselves. Nobody else opens it, in its chat or by a link. */
 export function isJustYou(artifact: Pick<ArtifactRules, 'openScope'>): boolean {
   return artifact.openScope === 'me';
