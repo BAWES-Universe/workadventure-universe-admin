@@ -563,7 +563,13 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
   const reader = readerOf(who, input);
   if (!inBotsReach(artifact, reader, input)) throw new ArtifactError('not_found', 404, 'No such artifact.');
   // The new version's card lands in front of everyone here, so it has to be one all of them may open
-  if (reader !== who) requireOpen(artifact, { ...reader, inChat: inThisChat(artifact, input.chat) }, now);
+  if (reader !== who) {
+    const asker = { ...reader, inChat: inThisChat(artifact, input.chat) };
+    requireOpen(artifact, asker, now);
+    // And only what they are shown may be taken in: nothing from a link page that is not published, and not a draft newer than what is
+    // published (a reply for everyone here makes a copy they can all open, which would hand them what visitors do not get)
+    if (shownTo(artifact, asker).number !== artifact.latestVersion) throw new ArtifactError('not_found', 404, 'No such artifact.');
+  }
   if (!canAskForChange(artifact, who, inThisChat(artifact, input.chat), now)) {
     // Someone who cannot even open it hears the same as for an artifact that is not there
     if (!canOpen(artifact, { ...who, inChat: inThisChat(artifact, input.chat) }, now)) throw cannotOpen(artifact, inThisChat(artifact, input.chat));
@@ -979,16 +985,23 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     shownTo(artifact, who);
     requireOwner(artifact, who);
     if (!isOpenByLink(artifact)) throw new ArtifactError('not_shared', 409, 'It is not shared with anyone with the link, so there is nothing to unpublish.');
-    // Asked again with nothing published (and no older link that shows every change): already as wanted, so no file is copied again
-    if (artifact.publishedVersion === null && !linkFollowsLatest(artifact)) return { artifact: viewOf(artifact) };
+    // Asked again with nothing published (and no older link that shows every change): already as wanted, so no file is copied again.
+    // The old files an earlier answer could not remove are tried again, and the answer stays "done" as it was then
+    if (artifact.publishedVersion === null && !linkFollowsLatest(artifact)) {
+      await closeOldAddresses(artifact.id, ctx).catch((error) => {
+        // A bucket that refused is already logged (and kept for the next tidy-up); anything else is, so a database fault is not lost
+        if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) console.error('Could not retry the old files of an unpublished artifact:', error instanceof Error ? error.message : 'unknown');
+      });
+      return { artifact: viewOf(artifact) };
+    }
     // Only while it is still shared the way it was read, and with no version made meanwhile, as when it becomes "Just you": the files
     // move to addresses nobody was given in the same step, so an address a visitor kept stops opening the page
     try {
       await moveFiles(artifact, ctx, { publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, updatedAt: artifact.updatedAt });
     } catch (error) {
       if (error instanceof ArtifactError && error.code === 'stale_version') continue;
-      // It is unpublished: only the removal of the old files was refused. They stay listed and every tidy-up tries again, so the owner is
-      // not told it failed (asking again would copy everything a second time for nothing)
+      // It is unpublished: only the removal of the old files was refused. They stay listed and every tidy-up tries again (and so does
+      // asking again, above), so the owner is not told it failed
       if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
     }
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
