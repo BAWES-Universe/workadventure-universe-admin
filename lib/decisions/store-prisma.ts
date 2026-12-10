@@ -1,0 +1,184 @@
+import { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
+import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport } from '@/lib/decisions/types';
+import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
+
+type Db = Prisma.TransactionClient | typeof prisma;
+
+const toRevision = (row: { id: string; slot: string; number: number; state: string; providerId: string; protocol: string; model: string; policyVersion: string; fallback: Prisma.JsonValue; capabilities: Prisma.JsonValue; validation: Prisma.JsonValue; createdById: string | null; createdAt: Date; validatedAt: Date | null }): RevisionRecord => {
+  const fallback = row.fallback as FallbackConfig | null;
+  return {
+    id: row.id,
+    slot: row.slot as DecisionSlotId,
+    number: row.number,
+    state: row.state as RevisionState,
+    providerId: row.providerId,
+    protocol: isProtocol(row.protocol) ? row.protocol : 'decision',
+    model: row.model,
+    policyVersion: row.policyVersion,
+    fallback: fallback && typeof fallback === 'object' ? fallback : null,
+    capabilities: (row.capabilities as RevisionRecord['capabilities']) ?? null,
+    validation: (row.validation as ValidationReport | null) ?? null,
+    createdById: row.createdById,
+    createdAt: row.createdAt,
+    validatedAt: row.validatedAt,
+  };
+};
+
+const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string; fingerprint: string; dedupeKey: string; revisionId: string | null; status: string; attempts: number; runAfter: Date; createdAt: Date; updatedAt: Date }): JobRecord => ({
+  id: row.id,
+  slot: row.slot as DecisionSlotId,
+  mode: row.mode === 'shadow' ? 'shadow' : 'live',
+  subjectRef: row.subjectRef,
+  fingerprint: row.fingerprint,
+  dedupeKey: row.dedupeKey,
+  revisionId: row.revisionId,
+  status: row.status as JobStatus,
+  attempts: row.attempts,
+  runAfter: row.runAfter,
+  createdAt: row.createdAt,
+  updatedAt: row.updatedAt,
+});
+
+const json = (value: unknown): Prisma.InputJsonValue | typeof Prisma.JsonNull => (value === null || value === undefined ? Prisma.JsonNull : (value as Prisma.InputJsonValue));
+
+function build(db: Db): DecisionStore {
+  const store: DecisionStore = {
+    async transaction(work) {
+      if (db !== prisma) return work(store);
+      return prisma.$transaction(async (tx) => work(build(tx)));
+    },
+    async getSlot(slot) {
+      const row = await db.decisionSlot.upsert({ where: { slot }, create: { slot }, update: {} });
+      return { slot, liveRevisionId: row.liveRevisionId, candidateRevisionId: row.candidateRevisionId, previousLiveRevisionId: row.previousLiveRevisionId } satisfies SlotRecord;
+    },
+    async setSlot(slot, patch, expected) {
+      await db.decisionSlot.upsert({ where: { slot }, create: { slot }, update: {} });
+      const where: Prisma.DecisionSlotWhereInput = { slot };
+      if (expected) {
+        if ('liveRevisionId' in expected) where.liveRevisionId = expected.liveRevisionId ?? null;
+        if ('candidateRevisionId' in expected) where.candidateRevisionId = expected.candidateRevisionId ?? null;
+        if ('previousLiveRevisionId' in expected) where.previousLiveRevisionId = expected.previousLiveRevisionId ?? null;
+      }
+      const result = await db.decisionSlot.updateMany({ where, data: patch });
+      return result.count === 1;
+    },
+    async getRevision(id) {
+      const row = await db.decisionRevision.findUnique({ where: { id } });
+      return row && isDecisionSlot(row.slot) ? toRevision(row) : null;
+    },
+    async listRevisions(slot) {
+      const rows = await db.decisionRevision.findMany({ where: { slot }, orderBy: { number: 'desc' } });
+      return rows.map(toRevision);
+    },
+    async createRevision(revision) {
+      // The number is one more than the highest; the unique (slot, number) refuses two at once, and the caller can retry
+      const last = await db.decisionRevision.findFirst({ where: { slot: revision.slot }, orderBy: { number: 'desc' }, select: { number: true } });
+      const row = await db.decisionRevision.create({
+        data: {
+          slot: revision.slot,
+          number: (last?.number ?? 0) + 1,
+          state: 'saved',
+          providerId: revision.providerId,
+          protocol: revision.protocol,
+          model: revision.model,
+          policyVersion: revision.policyVersion,
+          fallback: json(revision.fallback),
+          createdById: revision.createdById,
+        },
+      });
+      return toRevision(row);
+    },
+    async updateRevision(id, patch, from) {
+      const data: Prisma.DecisionRevisionUpdateManyMutationInput = {};
+      if (patch.state !== undefined) data.state = patch.state;
+      if (patch.capabilities !== undefined) data.capabilities = json(patch.capabilities);
+      if (patch.validation !== undefined) data.validation = json(patch.validation);
+      if (patch.validatedAt !== undefined) data.validatedAt = patch.validatedAt;
+      const result = await db.decisionRevision.updateMany({ where: { id, ...(from ? { state: from } : {}) }, data });
+      return result.count === 1;
+    },
+    async addEvent(event) {
+      await db.decisionEvent.create({ data: { slot: event.slot, revisionId: event.revisionId, action: event.action, actorId: event.actorId, evidence: json(event.evidence) } });
+    },
+    async listEvents(slot, limit) {
+      const rows = await db.decisionEvent.findMany({ where: { slot }, orderBy: { createdAt: 'desc' }, take: limit });
+      return rows.map((row) => ({ id: row.id, slot: row.slot as DecisionSlotId, revisionId: row.revisionId, action: row.action, actorId: row.actorId, evidence: row.evidence, createdAt: row.createdAt }) satisfies ChangeEvent & { id: string; createdAt: Date });
+    },
+    async getUniverseAiProvider(providerId) {
+      // Server providers only (no owner): a Brick's or a person's key is never a route
+      const row = await db.botsAiProvider.findFirst({ where: { providerId, ownerId: null, enabled: true }, select: { providerId: true, name: true } });
+      return row ? { id: row.providerId, name: row.name } : null;
+    },
+    async findJobByKey(dedupeKey) {
+      const row = await db.decisionJob.findUnique({ where: { dedupeKey } });
+      return row ? toJob(row) : null;
+    },
+    async createJob(job) {
+      return toJob(await db.decisionJob.create({ data: { ...job, attempts: 0 } }));
+    },
+    async getJob(id) {
+      const row = await db.decisionJob.findUnique({ where: { id } });
+      return row ? toJob(row) : null;
+    },
+    async updateJob(id, patch, from) {
+      const result = await db.decisionJob.updateMany({
+        where: { id, status: { in: from } },
+        data: { ...(patch.status ? { status: patch.status } : {}), ...(patch.revisionId !== undefined ? { revisionId: patch.revisionId } : {}), ...(patch.runAfter ? { runAfter: patch.runAfter } : {}), ...(patch.resetAttempts ? { attempts: 0 } : {}) },
+      });
+      return result.count === 1;
+    },
+    async countOpenJobs(slot) {
+      return db.decisionJob.count({ where: { slot, status: { in: ['queued', 'running', 'waiting'] } } });
+    },
+    async claimNext(slot, mode, now, leaseMs) {
+      const stale = new Date(now.getTime() - leaseMs);
+      const candidates = await db.decisionJob.findMany({
+        where: { slot, ...(mode ? { mode } : {}), OR: [{ status: 'queued', runAfter: { lte: now } }, { status: 'running', updatedAt: { lt: stale } }] },
+        orderBy: { createdAt: 'asc' },
+        take: 5,
+      });
+      for (const candidate of candidates) {
+        const won = await db.decisionJob.updateMany({
+          where: { id: candidate.id, status: candidate.status, updatedAt: candidate.updatedAt },
+          data: { status: 'running', attempts: { increment: 1 } },
+        });
+        if (won.count === 1) {
+          const row = await db.decisionJob.findUnique({ where: { id: candidate.id } });
+          if (row) return toJob(row);
+        }
+      }
+      return null;
+    },
+    async listWaiting(slot, mode) {
+      return (await db.decisionJob.findMany({ where: { slot, mode, status: 'waiting' }, orderBy: { createdAt: 'asc' } })).map(toJob);
+    },
+    async listPinned(slot, revisionId, statuses) {
+      return (await db.decisionJob.findMany({ where: { slot, revisionId, status: { in: statuses } } })).map(toJob);
+    },
+    async addLog(entry) {
+      await db.decisionLog.create({
+        data: {
+          jobId: entry.jobId,
+          slot: entry.slot,
+          revisionId: entry.revisionId,
+          mode: entry.mode,
+          subjectRef: entry.subjectRef,
+          verdict: entry.verdict,
+          reasonCode: entry.reasonCode,
+          provider: entry.provider,
+          model: entry.model,
+          usage: json(entry.usage),
+          latencyMs: entry.latencyMs,
+          errorCode: entry.errorCode,
+          usedFallback: entry.usedFallback,
+        },
+      });
+    },
+  };
+  return store;
+}
+
+/** The Prisma-backed store. A transaction here runs the work on one connection, so a promote or a roll back moves its pointers and states together. */
+export const prismaDecisionStore: DecisionStore = build(prisma);

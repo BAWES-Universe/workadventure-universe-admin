@@ -4732,3 +4732,106 @@ model AppSetupAudit {
   @@index([appKey, createdAt])
   @@map("app_setup_audits")
 }
+
+// Universe AI "Decisions" (Discover check, Picture check). One slot per kind of check; each slot has numbered revisions of its setting (provider, model,
+// protocol, policy version), a Current live one and a Candidate that only watches. Nothing here holds a person's content (lib/decisions/).
+model DecisionSlot {
+  slot                String   @id @db.VarChar(30)
+  // The revision that decides for real today. Null: "Choose provider", nothing is approved automatically
+  liveRevisionId      String?  @map("live_revision_id")
+  // The one revision that only watches (its answers are logged, never acted on)
+  candidateRevisionId String?  @map("candidate_revision_id")
+  // The last live revision before the current one that passed its checks: where Roll back goes
+  previousLiveRevisionId String? @map("previous_live_revision_id")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  @@map("decision_slots")
+}
+
+model DecisionRevision {
+  id            String    @id @default(uuid())
+  slot          String    @db.VarChar(30)
+  number        Int
+  // Saved, Validating, Candidate, Live, Retired (a Live one that was replaced)
+  state         String    @db.VarChar(20)
+  // A server provider of Universe AI (bots_ai_providers with no owner): never a Brick's or a person's key
+  providerId    String    @map("provider_id")
+  // The wire shape: "decision" (a native decision endpoint) or "structured-chat" (chat with a validated schema)
+  protocol      String    @db.VarChar(30)
+  model         String    @db.VarChar(200)
+  policyVersion String    @map("policy_version") @db.VarChar(40)
+  // Optional "when unsure, ask a second model": { providerId, protocol, model }
+  fallback      Json?
+  // What the route was proven to read (per modality), from its validation
+  capabilities  Json?
+  // The route tests: when, per test result. No content
+  validation    Json?
+  createdById   String?   @map("created_by_id")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  validatedAt   DateTime? @map("validated_at")
+
+  @@unique([slot, number])
+  @@index([slot, state])
+  @@map("decision_revisions")
+}
+
+// Every change a super admin made to a slot, with who and when, and the evidence a promotion rested on. Never content.
+model DecisionEvent {
+  id         String   @id @default(uuid())
+  slot       String   @db.VarChar(30)
+  revisionId String?  @map("revision_id")
+  action     String   @db.VarChar(30)
+  actorId    String?  @map("actor_id")
+  evidence   Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([slot, createdAt])
+  @@map("decision_events")
+}
+
+// One check of one version of one thing. The revision is pinned when the job takes a live route, so a retry runs the same setting.
+model DecisionJob {
+  id          String    @id @default(uuid())
+  slot        String    @db.VarChar(30)
+  // live: its verdict is handed on. shadow: a Candidate watching, its verdict is only logged
+  mode        String    @db.VarChar(10)
+  // What is checked: an id and the fingerprint of the exact version, so a newer version makes an older result stale
+  subjectRef  String    @map("subject_ref") @db.VarChar(120)
+  fingerprint String    @db.VarChar(120)
+  dedupeKey   String    @unique @map("dedupe_key") @db.VarChar(400)
+  revisionId  String?   @map("revision_id")
+  // queued, running, waiting (no live route yet), done, stale, failed
+  status      String    @db.VarChar(10)
+  attempts    Int       @default(0)
+  runAfter    DateTime  @default(now()) @map("run_after")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  @@index([slot, status, runAfter])
+  @@map("decision_jobs")
+}
+
+// The restricted decision log: what was decided and by which route, never what was read. Super admins only (no API reads it yet).
+model DecisionLog {
+  id         String   @id @default(uuid())
+  jobId      String   @map("job_id")
+  slot       String   @db.VarChar(30)
+  revisionId String?  @map("revision_id")
+  mode       String   @db.VarChar(10)
+  subjectRef String   @map("subject_ref") @db.VarChar(120)
+  // eligible, wait, not_listed, stale
+  verdict    String   @db.VarChar(20)
+  reasonCode String   @map("reason_code") @db.VarChar(60)
+  provider   String?  @db.VarChar(100)
+  model      String?  @db.VarChar(200)
+  usage      Json?
+  latencyMs  Int?     @map("latency_ms")
+  errorCode  String?  @map("error_code") @db.VarChar(60)
+  // A second model was asked after the first was unsure
+  usedFallback Boolean @default(false) @map("used_fallback")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([jobId])
+  @@index([slot, createdAt])
+  @@map("decision_logs")
+}

@@ -1,0 +1,223 @@
+import { z } from 'zod';
+import { hasAdapter } from '@/lib/decisions/adapters';
+import { validateWithFallback } from '@/lib/decisions/validation';
+import type { DecisionEngine } from '@/lib/decisions/engine';
+import type { DecisionStore } from '@/lib/decisions/store';
+import { DECISION_SLOTS, PROTOCOLS } from '@/lib/decisions/types';
+import type { DecisionSlotId, ProviderRef, RevisionRecord, RevisionState } from '@/lib/decisions/types';
+
+/**
+ * The settings of Universe AI "Decisions", per slot: Saved, Validating, Candidate (watching only), Live. A Candidate never
+ * replaces, pauses or weakens what is live. Promote moves a validated Candidate to Live and keeps the old Live for Roll back;
+ * Roll back returns to the last validated setting. Both are logged with who and when, and a promotion with its evidence.
+ * There is no switch here: the way back is always Roll back, or a code change.
+ */
+
+export class DecisionConfigError extends Error {
+  constructor(
+    public readonly code: string,
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'DecisionConfigError';
+  }
+}
+
+const fail = (code: string, status: number, message: string): never => {
+  throw new DecisionConfigError(code, status, message);
+};
+
+const id = z.string().min(1).max(100);
+export const SAVE_BODY = z
+  .object({
+    providerId: id,
+    protocol: z.enum(PROTOCOLS),
+    model: z.string().trim().min(1).max(200),
+    policyVersion: z.string().trim().min(1).max(40),
+    fallback: z.object({ providerId: id, protocol: z.enum(PROTOCOLS), model: z.string().trim().min(1).max(200) }).strict().nullable().optional(),
+  })
+  .strict();
+export type SaveBody = z.infer<typeof SAVE_BODY>;
+
+export const PROMOTE_BODY = z.object({ evidence: z.string().trim().min(1).max(500) }).strict();
+
+const STATE_LABEL: Record<RevisionState, string> = { saved: 'Saved', validating: 'Validating', candidate: 'Candidate · Watching only', live: 'Live', retired: 'Replaced' };
+
+export interface RevisionView {
+  id: string;
+  number: number;
+  state: RevisionState;
+  label: string;
+  providerId: string;
+  protocol: RevisionRecord['protocol'];
+  model: string;
+  policyVersion: string;
+  fallback: RevisionRecord['fallback'];
+  capabilities: RevisionRecord['capabilities'];
+  validation: RevisionRecord['validation'];
+  validatedAt: string | null;
+  createdAt: string;
+}
+
+const toView = (revision: RevisionRecord): RevisionView => ({
+  id: revision.id,
+  number: revision.number,
+  state: revision.state,
+  label: STATE_LABEL[revision.state],
+  providerId: revision.providerId,
+  protocol: revision.protocol,
+  model: revision.model,
+  policyVersion: revision.policyVersion,
+  fallback: revision.fallback,
+  capabilities: revision.capabilities,
+  validation: revision.validation,
+  validatedAt: revision.validatedAt?.toISOString() ?? null,
+  createdAt: revision.createdAt.toISOString(),
+});
+
+export interface SlotView {
+  slot: DecisionSlotId;
+  /** True when no route is live: nothing is approved automatically and every version waits as Checking. */
+  chooseProvider: boolean;
+  live: RevisionView | null;
+  candidate: RevisionView | null;
+  /** Where Roll back would go, if anywhere. */
+  rollbackTo: RevisionView | null;
+  revisions: RevisionView[];
+  events: Array<{ id: string; action: string; revisionId: string | null; actorId: string | null; createdAt: string; evidence: unknown }>;
+}
+
+export function createConfigService(deps: { store: DecisionStore; engine: Pick<DecisionEngine, 'repinAfterChange'>; routeTimeoutMs?: number }) {
+  const { store, engine } = deps;
+
+  async function view(slot: DecisionSlotId): Promise<SlotView> {
+    const record = await store.getSlot(slot);
+    const revisions = await store.listRevisions(slot);
+    const byId = new Map(revisions.map((revision) => [revision.id, revision]));
+    const pick = (revisionId: string | null) => (revisionId && byId.get(revisionId) ? toView(byId.get(revisionId) as RevisionRecord) : null);
+    const events = await store.listEvents(slot, 20);
+    return {
+      slot,
+      chooseProvider: !record.liveRevisionId,
+      live: pick(record.liveRevisionId),
+      candidate: pick(record.candidateRevisionId),
+      rollbackTo: pick(record.previousLiveRevisionId),
+      revisions: revisions.map(toView),
+      events: events.map((event) => ({ id: event.id, action: event.action, revisionId: event.revisionId, actorId: event.actorId, createdAt: event.createdAt.toISOString(), evidence: event.evidence ?? null })),
+    };
+  }
+
+  async function views(): Promise<SlotView[]> {
+    return Promise.all(DECISION_SLOTS.map((slot) => view(slot)));
+  }
+
+  /** A route may only name a Universe AI server provider: never a Brick's key, a person's key, a wallet or the chat default. */
+  async function requireProvider(providerId: string): Promise<ProviderRef> {
+    const provider = await store.getUniverseAiProvider(providerId);
+    return provider ?? fail('provider_not_allowed', 400, 'Choose a Universe AI provider that is on.');
+  }
+
+  async function save(slot: DecisionSlotId, body: SaveBody, actorId: string): Promise<RevisionRecord> {
+    await requireProvider(body.providerId);
+    if (body.fallback) await requireProvider(body.fallback.providerId);
+    return store.transaction(async (tx) => {
+      const revision = await tx.createRevision({
+        slot,
+        providerId: body.providerId,
+        protocol: body.protocol,
+        model: body.model,
+        policyVersion: body.policyVersion,
+        fallback: body.fallback ?? null,
+        createdById: actorId,
+      });
+      await tx.addEvent({ slot, revisionId: revision.id, action: 'save', actorId });
+      return revision;
+    });
+  }
+
+  /** Runs the route tests. A setting that passes becomes the Candidate (and watches); one that fails stays Saved with the report. */
+  async function validate(slot: DecisionSlotId, revisionId: string, actorId: string): Promise<RevisionRecord> {
+    const revision = await store.getRevision(revisionId);
+    if (!revision || revision.slot !== slot) return fail('not_found', 404, 'That setting is not there.');
+    if (revision.state !== 'saved') return fail('not_saved', 409, 'Only a Saved setting can be validated.');
+    if (!(await store.updateRevision(revision.id, { state: 'validating' }, 'saved'))) return fail('not_saved', 409, 'That setting is already being validated.');
+    const main = await requireProvider(revision.providerId).catch(() => null);
+    const second = revision.fallback ? await store.getUniverseAiProvider(revision.fallback.providerId) : null;
+    let outcome;
+    try {
+      outcome =
+        main && (!revision.fallback || second)
+          ? await validateWithFallback(
+              { slot, protocol: revision.protocol, model: revision.model, provider: main },
+              revision.fallback && second ? { slot, protocol: revision.fallback.protocol, model: revision.fallback.model, provider: second } : null,
+              revision.policyVersion,
+              deps.routeTimeoutMs,
+            )
+          : { report: { passed: false, at: new Date().toISOString(), tests: [{ name: 'provider', ok: false, code: 'provider_unavailable' }] }, capabilities: null };
+    } catch {
+      outcome = { report: { passed: false, at: new Date().toISOString(), tests: [{ name: 'validation', ok: false, code: 'validation_error' }] }, capabilities: null };
+    }
+    const result = await store.transaction(async (tx) => {
+      if (!outcome.report.passed) {
+        await tx.updateRevision(revision.id, { state: 'saved', validation: outcome.report, capabilities: outcome.capabilities, validatedAt: null }, 'validating');
+        await tx.addEvent({ slot, revisionId: revision.id, action: 'validate_failed', actorId, evidence: outcome.report });
+        return { revision: (await tx.getRevision(revision.id)) as RevisionRecord, replacedCandidate: null as string | null };
+      }
+      const before = await tx.getSlot(slot);
+      await tx.updateRevision(revision.id, { state: 'candidate', validation: outcome.report, capabilities: outcome.capabilities, validatedAt: new Date() }, 'validating');
+      // A new Candidate replaces the old one on the watch only; the live setting is untouched
+      if (!(await tx.setSlot(slot, { candidateRevisionId: revision.id }, { candidateRevisionId: before.candidateRevisionId }))) return fail('changed', 409, 'The settings changed while this was validating. Try again.');
+      if (before.candidateRevisionId && before.candidateRevisionId !== revision.id) await tx.updateRevision(before.candidateRevisionId, { state: 'saved' }, 'candidate');
+      await tx.addEvent({ slot, revisionId: revision.id, action: 'candidate', actorId, evidence: outcome.report });
+      return { revision: (await tx.getRevision(revision.id)) as RevisionRecord, replacedCandidate: before.candidateRevisionId };
+    });
+    if (result.replacedCandidate) await engine.repinAfterChange(slot, { replacedCandidate: result.replacedCandidate });
+    return result.revision;
+  }
+
+  /** The validated Candidate becomes Live; what was Live is kept for Roll back. Needs its validation to have passed and a line of evidence. */
+  async function promote(slot: DecisionSlotId, evidence: string, actorId: string): Promise<SlotView> {
+    const changed = await store.transaction(async (tx) => {
+      const record = await tx.getSlot(slot);
+      if (!record.candidateRevisionId) return fail('no_candidate', 409, 'There is no Candidate to promote.');
+      const candidate = await tx.getRevision(record.candidateRevisionId);
+      if (!candidate || candidate.state !== 'candidate' || !candidate.validation?.passed) return fail('not_validated', 409, 'Only a Candidate that passed its route tests can go Live.');
+      if (!hasAdapter(candidate.protocol)) return fail('no_adapter', 409, 'This server cannot speak that route yet.');
+      const moved = await tx.setSlot(
+        slot,
+        { liveRevisionId: candidate.id, candidateRevisionId: null, previousLiveRevisionId: record.liveRevisionId },
+        { liveRevisionId: record.liveRevisionId, candidateRevisionId: candidate.id },
+      );
+      if (!moved) return fail('changed', 409, 'The settings changed. Look again and promote again.');
+      await tx.updateRevision(candidate.id, { state: 'live' }, 'candidate');
+      if (record.liveRevisionId) await tx.updateRevision(record.liveRevisionId, { state: 'retired' }, 'live');
+      await tx.addEvent({ slot, revisionId: candidate.id, action: 'promote', actorId, evidence: { note: evidence, validation: candidate.validation, replaced: record.liveRevisionId } });
+      return { replacedLive: record.liveRevisionId };
+    });
+    await engine.repinAfterChange(slot, { replacedLive: changed.replacedLive });
+    return view(slot);
+  }
+
+  /** Back to the last validated setting. What was live is kept as Replaced, and jobs move to the setting that is live again. */
+  async function rollback(slot: DecisionSlotId, note: string | null, actorId: string): Promise<SlotView> {
+    const changed = await store.transaction(async (tx) => {
+      const record = await tx.getSlot(slot);
+      if (!record.liveRevisionId || !record.previousLiveRevisionId) return fail('nothing_to_roll_back_to', 409, 'There is no earlier validated setting to go back to.');
+      const previous = await tx.getRevision(record.previousLiveRevisionId);
+      if (!previous || !previous.validation?.passed || !hasAdapter(previous.protocol)) return fail('not_restorable', 409, 'The earlier setting can no longer be used.');
+      const moved = await tx.setSlot(slot, { liveRevisionId: previous.id, previousLiveRevisionId: null }, { liveRevisionId: record.liveRevisionId, previousLiveRevisionId: previous.id });
+      if (!moved) return fail('changed', 409, 'The settings changed. Look again and roll back again.');
+      await tx.updateRevision(record.liveRevisionId, { state: 'retired' }, 'live');
+      await tx.updateRevision(previous.id, { state: 'live' }, 'retired');
+      await tx.addEvent({ slot, revisionId: previous.id, action: 'rollback', actorId, evidence: { note, from: record.liveRevisionId } });
+      return { replacedLive: record.liveRevisionId };
+    });
+    await engine.repinAfterChange(slot, { replacedLive: changed.replacedLive });
+    return view(slot);
+  }
+
+  return { view, views, save, validate, promote, rollback };
+}
+
+export type DecisionConfigService = ReturnType<typeof createConfigService>;

@@ -1,0 +1,50 @@
+import type { DecisionSlotId, Modality, NormalizedResult, Verdict } from '@/lib/decisions/types';
+
+/**
+ * From what the routes answered to what happens to a version. Four outcomes, never mixed:
+ *  - eligible: a clean pass over everything required. The version may be listed in New (never a Pick).
+ *  - wait: the check could not be made (a failure, no route, a missing Picture check). It stays "Checking" and tries again.
+ *  - not_listed: a finding, a doubt, or a hold. It is never listed; a person's route (a later piece) handles a severe finding.
+ *  - stale: the answer is about something that has changed, so it is thrown away.
+ * Failure, unsure and rejected are three different states and can never stand in for each other.
+ */
+
+const clean = (shelf: string | null, reasonCode: string): Verdict => ({ kind: 'eligible', reasonCode, severity: null, shelf, retry: false });
+const waiting = (reasonCode: string, retry: boolean): Verdict => ({ kind: 'wait', reasonCode, severity: null, shelf: null, retry });
+const refused = (reasonCode: string, severity: Verdict['severity']): Verdict => ({ kind: 'not_listed', reasonCode, severity, shelf: null, retry: false });
+
+export function decideVerdict(input: { held: boolean; primary: NormalizedResult; fallback: NormalizedResult | null }): Verdict {
+  const { primary, fallback } = input;
+  const severity = (result: NormalizedResult): Verdict['severity'] => (result.policy === 'severe' ? 'severe' : 'flag');
+  // A hold is only ever released by a person, so no answer, from any route, makes a held version eligible
+  if (input.held) return refused('held', primary.status === 'rejected' ? severity(primary) : null);
+  if (primary.status === 'failed') return waiting(primary.reasonCode, primary.error?.retryable ?? true);
+  // A finding is final: it is never put to a second model that could clear it
+  if (primary.status === 'rejected') return refused(primary.reasonCode, severity(primary));
+  if (primary.status === 'answered') return clean(primary.shelf.choice, primary.reasonCode);
+  // Unsure: only the optional second model may settle it, and only toward more caution or a clean pass of its own
+  if (!fallback) return refused('doubt', null);
+  if (fallback.status === 'failed') return waiting('fallback_failed', fallback.error?.retryable ?? true);
+  if (fallback.status === 'rejected') return refused(fallback.reasonCode, severity(fallback));
+  if (fallback.status === 'answered') return clean(fallback.shelf.choice, 'fallback_clean');
+  return refused('doubt', null);
+}
+
+/**
+ * The version's overall verdict from the verdict of each slot that applies. One that is not listed is not listed whatever
+ * else says; anything still waiting waits; an eligible version needs every check that applies: a version with images needs
+ * a Picture check that passed, and without a live Picture route it waits ("Picture check not configured" approves nothing).
+ */
+export function combineSlotVerdicts(contains: Modality[], verdicts: Partial<Record<DecisionSlotId, Verdict>>): Verdict {
+  const given = Object.values(verdicts);
+  const refusal = given.find((verdict) => verdict.kind === 'not_listed');
+  if (refusal) return refusal;
+  const needed: DecisionSlotId[] = contains.includes('image') ? ['discover-check', 'picture-check'] : ['discover-check'];
+  const missing = needed.find((slot) => !verdicts[slot]);
+  if (missing) return waiting(missing === 'picture-check' ? 'picture_check_missing' : 'discover_check_missing', true);
+  const stale = given.find((verdict) => verdict.kind === 'stale');
+  if (stale) return stale;
+  const pending = given.find((verdict) => verdict.kind === 'wait');
+  if (pending) return pending;
+  return { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: verdicts['discover-check']?.shelf ?? null, retry: false };
+}

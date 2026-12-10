@@ -1,0 +1,192 @@
+/**
+ * Universe AI "Decisions": the provider-neutral shapes of the automatic Discover check and Picture check
+ * (agreed contract: discover-review-agreed-v2-1.md section 4). Nothing in this folder holds a person's content past one
+ * check: the decision log keeps what was decided and by which route, never what was read.
+ */
+
+export const DECISION_SLOTS = ['discover-check', 'picture-check'] as const;
+export type DecisionSlotId = (typeof DECISION_SLOTS)[number];
+export const isDecisionSlot = (value: unknown): value is DecisionSlotId => typeof value === 'string' && (DECISION_SLOTS as readonly string[]).includes(value);
+
+/** The two wire shapes a route can speak: a native decision endpoint, or chat that must answer in a schema we validate. */
+export const PROTOCOLS = ['decision', 'structured-chat'] as const;
+export type Protocol = (typeof PROTOCOLS)[number];
+export const isProtocol = (value: unknown): value is Protocol => typeof value === 'string' && (PROTOCOLS as readonly string[]).includes(value);
+
+export type Modality = 'text' | 'image' | 'audio' | 'video';
+export type Coverage = 'full' | 'partial' | 'none';
+
+/** What a super admin sees on a slot: Saved, Validating, Candidate (watching only) or Live. Retired is a replaced Live one, kept for the log. */
+export type RevisionState = 'saved' | 'validating' | 'candidate' | 'live' | 'retired';
+
+/** What the policy says about a version: nothing found, a general flag, a serious finding, or no answer. */
+export type PolicyAnswer = 'pass' | 'flag' | 'severe' | 'unknown';
+
+/**
+ * What one check of one version is given. It can only be made by a SubjectGate (subject-gate.ts) from an item that is On
+ * Discover: the scope is a literal, so a team Library copy or a private item has no way to be typed into the engine.
+ */
+export interface DecisionInput {
+  scope: 'on-discover';
+  slot: DecisionSlotId;
+  subjectRef: string;
+  fingerprint: string;
+  /** Bounded text of the version (title, description, readable text). */
+  text: string;
+  textTruncated: boolean;
+  /** Media the route is asked to read, by reference; never bytes in a log. */
+  media: Array<{ kind: Exclude<Modality, 'text'>; ref: string }>;
+  /** What must be covered before an automatic pass counts. Text is always in it for the Discover check. */
+  required: Modality[];
+  policyVersion: string;
+  /** The shelves a choice may name, by their stable ids. */
+  shelves: string[];
+}
+
+/** What a gate hands the engine for one version: the content, and everything the verdict rules need to know about it. */
+export interface DecisionSubject {
+  scope: 'on-discover';
+  subjectRef: string;
+  fingerprint: string;
+  text: string;
+  textTruncated: boolean;
+  media: DecisionInput['media'];
+  /** What the version contains, so a format with images, audio or video is never approved on text alone. */
+  contains: Modality[];
+  shelves: string[];
+  /** The version is under a hold: no model answer can ever clear it. */
+  held: boolean;
+}
+
+export interface Usage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  images: number | null;
+  /** In micro-dollars as the route billed it; null when the route does not say (then it is unknown, never zero). */
+  costMicros: number | null;
+}
+
+/** Failure, unsure and rejected are three different states; a model that answered cleanly is "answered". */
+export type ResultStatus = 'answered' | 'unsure' | 'rejected' | 'failed';
+
+export interface NormalizedResult {
+  status: ResultStatus;
+  policy: PolicyAnswer;
+  /** The shelf the route chose, only when it is a known shelf and it said how sure it was; otherwise null (unknown). */
+  shelf: { choice: string | null; confidence: number | null };
+  coverage: Partial<Record<Modality, Coverage>>;
+  /** 0 (sure) to 1 (unsure) as the route reported it; null = unknown. A self-reported number, never a calibrated probability. */
+  uncertainty: number | null;
+  reasonCode: string;
+  /** What actually answered, which may differ from what was asked for. */
+  provider: string;
+  model: string;
+  usage: Usage;
+  latencyMs: number;
+  error: { code: string; retryable: boolean } | null;
+}
+
+/** What an adapter hands back before normalizing: the provider's own answer, plus who really answered and what it cost. */
+export interface RawAnswer {
+  body: unknown;
+  provider: string;
+  model: string;
+  usage?: Partial<Usage>;
+}
+
+export interface DecisionAdapter {
+  protocol: Protocol;
+  /** What this route was built to read, per modality. Proven by validation, never assumed. */
+  capabilities: Partial<Record<Modality, boolean>>;
+  decide(input: DecisionInput, options: { signal: AbortSignal }): Promise<RawAnswer>;
+}
+
+/** A Universe AI provider (a server provider with no owner), without its key. Keys are read by an adapter, never by the engine. */
+export interface ProviderRef {
+  id: string;
+  name: string;
+}
+
+export interface FallbackConfig {
+  providerId: string;
+  protocol: Protocol;
+  model: string;
+}
+
+export interface RevisionRecord {
+  id: string;
+  slot: DecisionSlotId;
+  number: number;
+  state: RevisionState;
+  providerId: string;
+  protocol: Protocol;
+  model: string;
+  policyVersion: string;
+  fallback: FallbackConfig | null;
+  capabilities: Partial<Record<Modality, boolean>> | null;
+  validation: ValidationReport | null;
+  createdById: string | null;
+  createdAt: Date;
+  validatedAt: Date | null;
+}
+
+export interface ValidationReport {
+  passed: boolean;
+  at: string;
+  /** One line per test: name, ok, a short code. No content. */
+  tests: Array<{ name: string; ok: boolean; code: string }>;
+}
+
+export interface SlotRecord {
+  slot: DecisionSlotId;
+  liveRevisionId: string | null;
+  candidateRevisionId: string | null;
+  previousLiveRevisionId: string | null;
+}
+
+export type JobMode = 'live' | 'shadow';
+export type JobStatus = 'queued' | 'running' | 'waiting' | 'done' | 'stale' | 'failed';
+
+export interface JobRecord {
+  id: string;
+  slot: DecisionSlotId;
+  mode: JobMode;
+  subjectRef: string;
+  fingerprint: string;
+  dedupeKey: string;
+  revisionId: string | null;
+  status: JobStatus;
+  attempts: number;
+  runAfter: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export type VerdictKind = 'eligible' | 'wait' | 'not_listed' | 'stale';
+
+export interface Verdict {
+  kind: VerdictKind;
+  reasonCode: string;
+  /** Rejected on a finding: how serious. Only the restricted route (a later piece) acts on severe. */
+  severity: 'flag' | 'severe' | null;
+  /** The shelf to suggest, only for an eligible verdict. */
+  shelf: string | null;
+  /** The route should be tried again later (a failure, never an unsure or a rejection). */
+  retry: boolean;
+}
+
+export interface DecisionLogEntry {
+  jobId: string;
+  slot: DecisionSlotId;
+  revisionId: string | null;
+  mode: JobMode;
+  subjectRef: string;
+  verdict: VerdictKind;
+  reasonCode: string;
+  provider: string | null;
+  model: string | null;
+  usage: Usage | null;
+  latencyMs: number | null;
+  errorCode: string | null;
+  usedFallback: boolean;
+}

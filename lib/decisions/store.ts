@@ -1,0 +1,99 @@
+import type {
+  DecisionLogEntry,
+  DecisionSlotId,
+  FallbackConfig,
+  JobMode,
+  JobRecord,
+  JobStatus,
+  Modality,
+  ProviderRef,
+  RevisionRecord,
+  RevisionState,
+  SlotRecord,
+  ValidationReport,
+} from '@/lib/decisions/types';
+
+export interface NewRevision {
+  slot: DecisionSlotId;
+  providerId: string;
+  protocol: RevisionRecord['protocol'];
+  model: string;
+  policyVersion: string;
+  fallback: FallbackConfig | null;
+  createdById: string | null;
+}
+
+export interface RevisionPatch {
+  state?: RevisionState;
+  capabilities?: Partial<Record<Modality, boolean>> | null;
+  validation?: ValidationReport | null;
+  validatedAt?: Date | null;
+}
+
+export interface SlotPatch {
+  liveRevisionId?: string | null;
+  candidateRevisionId?: string | null;
+  previousLiveRevisionId?: string | null;
+}
+
+export interface NewJob {
+  slot: DecisionSlotId;
+  mode: JobMode;
+  subjectRef: string;
+  fingerprint: string;
+  dedupeKey: string;
+  revisionId: string | null;
+  status: JobStatus;
+  runAfter: Date;
+}
+
+export interface JobPatch {
+  status?: JobStatus;
+  revisionId?: string | null;
+  runAfter?: Date;
+  resetAttempts?: boolean;
+}
+
+export interface ChangeEvent {
+  slot: DecisionSlotId;
+  revisionId: string | null;
+  action: string;
+  actorId: string | null;
+  evidence?: unknown;
+}
+
+/**
+ * Everything the engine and the settings service read and write, so both are tested without a database and run on Prisma
+ * (store-prisma.ts). Every method that changes a job or a slot is a single compare-and-set, so two workers or two super
+ * admins at once can never both win.
+ */
+export interface DecisionStore {
+  transaction<T>(work: (store: DecisionStore) => Promise<T>): Promise<T>;
+  getSlot(slot: DecisionSlotId): Promise<SlotRecord>;
+  /** Moves the slot's pointers only if `expected` still holds (each named pointer equals what the caller saw); false when someone else changed it. */
+  setSlot(slot: DecisionSlotId, patch: SlotPatch, expected?: SlotPatch): Promise<boolean>;
+  getRevision(id: string): Promise<RevisionRecord | null>;
+  listRevisions(slot: DecisionSlotId): Promise<RevisionRecord[]>;
+  createRevision(revision: NewRevision): Promise<RevisionRecord>;
+  /** Only when the revision is still in `from` (when given): the one that validates cannot be validated twice. */
+  updateRevision(id: string, patch: RevisionPatch, from?: RevisionState): Promise<boolean>;
+  addEvent(event: ChangeEvent): Promise<void>;
+  listEvents(slot: DecisionSlotId, limit: number): Promise<Array<ChangeEvent & { id: string; createdAt: Date }>>;
+  /** A server provider of Universe AI (no owner, enabled): null for anything else, a Brick's or a person's key included. */
+  getUniverseAiProvider(providerId: string): Promise<ProviderRef | null>;
+
+  findJobByKey(dedupeKey: string): Promise<JobRecord | null>;
+  createJob(job: NewJob): Promise<JobRecord>;
+  getJob(id: string): Promise<JobRecord | null>;
+  /** Changes a job only while it is in `from`; false otherwise. */
+  updateJob(id: string, patch: JobPatch, from: JobStatus[]): Promise<boolean>;
+  /** Jobs that hold room in the queue: queued, running or waiting. */
+  countOpenJobs(slot: DecisionSlotId): Promise<number>;
+  /** Takes the oldest due queued job (or a running one whose worker went away) and marks it running, counting the attempt. */
+  claimNext(slot: DecisionSlotId, mode: JobMode | null, now: Date, leaseMs: number): Promise<JobRecord | null>;
+  /** Waiting jobs of a slot, for putting back in line when a route goes live. */
+  listWaiting(slot: DecisionSlotId, mode: JobMode): Promise<JobRecord[]>;
+  /** Jobs of a slot still pinned to a revision that just stopped being the one they should run on. */
+  listPinned(slot: DecisionSlotId, revisionId: string, statuses: JobStatus[]): Promise<JobRecord[]>;
+  addLog(entry: DecisionLogEntry): Promise<void>;
+}
