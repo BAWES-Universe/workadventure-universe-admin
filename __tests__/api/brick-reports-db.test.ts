@@ -13,6 +13,7 @@ jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => 
 
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
+import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
 import {
   NOTES_PER_BRICK_PER_DAY,
   RECEIPT_WAIT_MS,
@@ -179,6 +180,112 @@ run('Brick reports', () => {
       await prisma.appConnection.deleteMany({ where: { id: { in: [fromCatalog.id, own.id] } } });
     } finally {
       await prisma.appCatalogEntry.delete({ where: { key } });
+    }
+  });
+
+  it('GitHub and a ready-made App are named from Universe\'s own lists, by key or by connection; one no list knows is just "an App"', async () => {
+    const [saraBrick] = await freshPair();
+    const toolkit = `ready${tag}`;
+    await prisma.providerApp.create({
+      data: { key: toolkit, name: 'Ready Mail', nameKey: 'readymail', slugKey: toolkit, categories: [], groups: [], connect: 'oauth', authSchemes: [], providerOrder: 1 },
+    });
+    const github = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Sara GitHub', serverUrl: 'https://example.test/gh', catalogKey: '@github' } });
+    const readyMade = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Blue Plover binder', serverUrl: 'https://example.test/rm', providerToolkit: toolkit } });
+    const unknownToolkit = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/u', providerToolkit: `nolist${tag}` } });
+    try {
+      const byKey = await send(note(saraBrick, 'gh1', { area: 'apps', operation: 'app:github', failure: 'not_allowed' }));
+      expect(byKey.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+      const byConnection = await send(note(saraBrick, 'gh2', { area: 'apps', operation: 'app', appConnectionId: github.id, failure: 'not_allowed' }));
+      expect(byConnection.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+      const ready = await send(note(saraBrick, 'rm1', { area: 'apps', operation: `app:${toolkit}`, appConnectionId: readyMade.id, failure: 'signed_out' }));
+      expect(ready.json.note).toMatchObject({ operation: `app:${toolkit}`, title: 'Signed out: Ready Mail App' });
+      const readyByConnection = await send(note(saraBrick, 'rm2', { area: 'apps', operation: 'app', appConnectionId: readyMade.id, failure: 'failed' }));
+      expect(readyByConnection.json.note).toMatchObject({ operation: `app:${toolkit}`, title: 'Failed: Ready Mail App' });
+      // Neither the name a person gave nor an unlisted key is kept
+      const unlisted = await send(note(saraBrick, 'rm3', { area: 'apps', operation: 'app', appConnectionId: unknownToolkit.id, failure: 'failed' }));
+      expect(unlisted.json.note).toMatchObject({ operation: 'app', title: 'Failed: an App' });
+      const unlistedKey = await send(note(saraBrick, 'rm4', { area: 'apps', operation: `app:nolist${tag}`, failure: 'failed' }));
+      expect(unlistedKey.json.note).toMatchObject({ operation: 'app', title: 'Failed: an App' });
+      for (const sent of [byConnection, ready, readyByConnection, unlisted]) {
+        const row = await prisma.brickReportNote.findUniqueOrThrow({ where: { id: sent.json.id as string } });
+        expect(JSON.stringify(row)).not.toContain('Blue Plover');
+        expect(JSON.stringify(row)).not.toContain(readyMade.id);
+      }
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: { in: [github.id, readyMade.id, unknownToolkit.id] } } });
+      await prisma.providerApp.delete({ where: { key: toolkit } });
+    }
+  });
+
+  it('a connection only names an App for its own Brick owner; a stale catalog key does not hide the ready-made App; names are cut by whole characters (Opus)', async () => {
+    const [saraBrick, omarBrick] = await freshPair();
+    const toolkit = `stale${tag}`;
+    await prisma.providerApp.create({
+      data: { key: toolkit, name: 'Stale Mail', nameKey: 'stalemail', slugKey: toolkit, categories: [], groups: [], connect: 'oauth', authSchemes: [], providerOrder: 1 },
+    });
+    const saras = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/s', catalogKey: `gone-${tag}`, providerToolkit: toolkit } });
+    try {
+      // Her own Brick: the catalog key is not listed any more, the toolkit is, so the App is still named
+      const own = await send(note(saraBrick, 'st1', { area: 'apps', operation: 'app', appConnectionId: saras.id, failure: 'failed' }));
+      expect(own.json.note).toMatchObject({ operation: `app:${toolkit}`, title: 'Failed: Stale Mail App' });
+      // Someone else's Brick naming her connection learns nothing about it
+      const other = await send(note(omarBrick, 'st2', { area: 'apps', operation: 'app', appConnectionId: saras.id, failure: 'failed' }));
+      expect(other.json.note).toMatchObject({ operation: 'app', title: 'Failed: an App' });
+    } finally {
+      await prisma.appConnection.delete({ where: { id: saras.id } });
+      await prisma.providerApp.delete({ where: { key: toolkit } });
+    }
+  });
+
+  it('GitHub sent as @github, a name that comes only from a super admin, a key that fails the pattern, and a long name with an emoji (Opus)', async () => {
+    const [saraBrick] = await freshPair();
+    const key = `byhand${tag}`;
+    // The route only lets a key of letters, digits and . _ - through: @github is for the lib (the bot server sends app:github), and a bad key is refused
+    const direct = await recordReportNote({ botId: saraBrick, personKey: `person:${saraBrick}`, ref: ref(), kind: 'problem', area: 'apps', operation: 'app:@github', failure: 'not_allowed', retried: false, effect: 'stopped' });
+    expect(direct).toMatchObject({ sent: true, note: { operation: 'app:github', title: 'Not allowed: GitHub App' } });
+    for (const operation of ['app:Bad Key', 'app:UPPER', `app:${'k'.repeat(61)}`, 'app:']) {
+      expect((await send(note(saraBrick, 'bad', { area: 'apps', operation, failure: 'failed' }))).status).toBe(400);
+    }
+    // In the lib (past the route) a key that fails the pattern is never looked up: an App with no name
+    const badKey = await recordReportNote({ botId: saraBrick, personKey: `person:${saraBrick}`, ref: ref(), kind: 'problem', area: 'apps', operation: 'app:Bad Key', failure: 'failed', retried: false, effect: 'stopped' });
+    expect(badKey).toMatchObject({ sent: true, note: { operation: 'app', title: 'Failed: an App' } });
+    // A name only a super admin set (no row in the provider's list), 39 letters then two emoji: cut at 40 characters, the second emoji dropped whole
+    const name = `${'n'.repeat(39)}😀😀`;
+    await changeReadyMadeApps({ apps: { [key]: { name } } }, boss);
+    try {
+      const sent = await send(note(saraBrick, 'by_hand', { area: 'apps', operation: `app:${key}`, failure: 'failed' }));
+      expect(sent.json.note).toMatchObject({ operation: `app:${key}`, title: `Failed: ${'n'.repeat(39)}😀 App` });
+      expect(JSON.stringify(sent.json.note)).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+    } finally {
+      await changeReadyMadeApps({ apps: { [key]: null } }, boss);
+    }
+  });
+
+  it('a ready-made App whose key starts with an underscore is named by its connection; a title of long emoji names is cut by whole characters (CodeRabbit)', async () => {
+    const [saraBrick] = await freshPair();
+    const toolkit = `_${tag}1`;
+    await prisma.providerApp.create({
+      data: { key: toolkit, name: 'Under Mail', nameKey: 'undermail', slugKey: `x${tag}1`, categories: [], groups: [], connect: 'oauth', authSchemes: [], providerOrder: 1 },
+    });
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/_', providerToolkit: toolkit } });
+    const emoji = `e${tag}`;
+    const longName = '😀'.repeat(40);
+    await prisma.providerApp.create({
+      data: { key: emoji, name: longName, nameKey: emoji, slugKey: emoji, categories: [], groups: [], connect: 'oauth', authSchemes: [], providerOrder: 2 },
+    });
+    try {
+      // The route does not let a key start with an underscore, so this goes through the connection
+      const named = await send(note(saraBrick, 'us1', { area: 'apps', operation: 'app', appConnectionId: connection.id, failure: 'failed' }));
+      expect(named.json.note).toMatchObject({ operation: `app:${toolkit}`, title: 'Failed: Under Mail App' });
+      // 40 emoji are 80 UTF-16 units: the whole title ("Not allowed: " + name + " App") is cut by characters and never ends on half of one
+      const sent = await send(note(saraBrick, 'us2', { area: 'apps', operation: `app:${emoji}`, failure: 'not_allowed' }));
+      const title = (sent.json.note as { title: string }).title;
+      expect(title.startsWith('Not allowed: 😀')).toBe(true);
+      expect(Array.from(title).length).toBeLessThanOrEqual(80);
+      expect(title).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+    } finally {
+      await prisma.appConnection.delete({ where: { id: connection.id } });
+      await prisma.providerApp.deleteMany({ where: { key: { in: [toolkit, emoji] } } });
     }
   });
 

@@ -2,6 +2,9 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
+import { GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
+import { isAppKey } from '@/lib/provider-apps/key';
+import { namesOf } from '@/lib/provider-apps/resolve';
 
 /**
  * Brick reports (mock "Brick reports inbox"): when a Brick can't do something, a tool or App fails, someone corrects it, or it has an idea,
@@ -156,29 +159,48 @@ function operationWords(operation: string, area: ReportArea, appNames: ReadonlyM
   return AREA_TITLE[area];
 }
 
+/** At most `max` characters, cut by whole characters (code points), never through an emoji or other two-part character. */
+function cutTo(text: string, max: number): string {
+  return text.length <= max ? text : Array.from(text).slice(0, max).join('');
+}
+
 /** A note's title, from fixed words only: "Signed out: Gmail App", "Can’t do it yet: Pages", "Timed out: an App". Never words from a chat. */
 export function reportTitle(note: { area: ReportArea; operation: string; failure: ReportFailure }, appNames: ReadonlyMap<string, string> = new Map()): string {
   // A check that told the same thing again (mock "tell once", 6 Dec): the title is the problem itself; its area ("Checks and goals") is shown beside it
   if (note.failure === 'repeated') return FAILURE_WORDS.repeated;
-  return `${FAILURE_WORDS[note.failure]}: ${operationWords(note.operation, note.area, appNames)}`.slice(0, TITLE_MAX);
+  return cutTo(`${FAILURE_WORDS[note.failure]}: ${operationWords(note.operation, note.area, appNames)}`, TITLE_MAX);
 }
 
 /**
- * `app:<key>` stays only for an App in the catalog (with its name for the title); any other App is `app`, with no name. An App the bot
- * server knows only by its connection (`app` with `appConnectionId`) is named by the catalog entry that connection came from, if any: the
- * name a person gave their own App is never used, and the connection is only looked up, never kept.
+ * `app:<key>` stays only for an App Universe knows by a public name: one in the catalog, GitHub through Universe's own GitHub App, or a ready-made
+ * App the provider lists (its name from that list, or a super admin's own); any other App is `app`, with no name. An App the bot server knows only
+ * by its connection (`app` with `appConnectionId`) is named by the catalog entry, GitHub or ready-made App that connection was made from, if any: the
+ * name a person gave their own App is never used, and the connection is only looked up (and only the Brick owner's own), never kept.
  */
-async function checkedOperation(operation: string, appConnectionId?: string | null): Promise<{ operation: string; appNames: Map<string, string> }> {
-  let key: string | null = null;
-  if (operation.startsWith('app:')) key = operation.slice(4);
+async function checkedOperation(operation: string, ownerId: string, appConnectionId?: string | null): Promise<{ operation: string; appNames: Map<string, string> }> {
+  const unnamed = { operation: operation.startsWith('app:') ? 'app' : operation, appNames: new Map<string, string>() };
+  // The keys to try, in order. A connection is only looked at when it is the Brick owner's own: one from anyone else names nothing.
+  let keys: string[] = [];
+  if (operation.startsWith('app:')) keys = [operation.slice(4)];
   else if (operation === 'app' && appConnectionId) {
-    const connection = await prisma.appConnection.findUnique({ where: { id: appConnectionId }, select: { catalogKey: true } });
-    key = connection?.catalogKey ?? null;
+    const connection = await prisma.appConnection.findFirst({ where: { id: appConnectionId, ownerId }, select: { catalogKey: true, providerToolkit: true } });
+    // A catalog key no list knows any more does not hide the ready-made App the connection was also made from
+    keys = [connection?.catalogKey, connection?.providerToolkit].filter((one): one is string => !!one);
   }
-  if (!key) return { operation: operation.startsWith('app:') ? 'app' : operation, appNames: new Map() };
-  const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
-  return entry ? { operation: `app:${entry.key}`, appNames: new Map([[entry.key, entry.name.slice(0, 40)]]) } : { operation: 'app', appNames: new Map() };
+  for (const key of keys) {
+    // GitHub through Universe's own App (its connection is kept under '@github', the older ready-made one under 'github'): never a catalog key
+    if (key === GITHUB_CATALOG_KEY || key === GITHUB_ROW_KEY) return { operation: `app:${GITHUB_ROW_KEY}`, appNames: new Map([[GITHUB_ROW_KEY, 'GitHub']]) };
+    const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
+    if (entry) return { operation: `app:${entry.key}`, appNames: new Map([[entry.key, cutName(entry.name)]]) };
+    // A ready-made App: only one the provider's list (or a super admin) names is kept, by that public name
+    const readyMade = isAppKey(key) ? (await namesOf([key])).get(key) : undefined;
+    if (readyMade) return { operation: `app:${key}`, appNames: new Map([[key, cutName(readyMade)]]) };
+  }
+  return unnamed;
 }
+
+/** An App's public name, at most 40 characters, cut by whole characters (never through an emoji or other two-part character). */
+const cutName = (name: string) => cutTo(name, 40);
 
 // ---------------------------------------------------------------- intake
 
@@ -253,7 +275,7 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
   // Only a Brick sends notes: a room bot has no owner, and a deleted Brick is off
   const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { id: true, ownerId: true, deletedAt: true } });
   if (!bot || !bot.ownerId || bot.deletedAt) return { sent: false, reason: 'unknown_brick' };
-  const { operation, appNames } = await checkedOperation(input.operation, input.appConnectionId);
+  const { operation, appNames } = await checkedOperation(input.operation, bot.ownerId, input.appConnectionId);
   const note: SentNote = {
     kind: input.kind,
     area: input.area,
