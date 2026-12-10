@@ -172,24 +172,32 @@ const APP_KEY = /^[a-z0-9][a-z0-9_.-]{0,59}$/;
  * `app:<key>` stays only for an App Universe knows by a public name: one in the catalog, GitHub through Universe's own GitHub App, or a ready-made
  * App the provider lists (its name from that list, or a super admin's own); any other App is `app`, with no name. An App the bot server knows only
  * by its connection (`app` with `appConnectionId`) is named by the catalog entry, GitHub or ready-made App that connection was made from, if any: the
- * name a person gave their own App is never used, and the connection is only looked up, never kept.
+ * name a person gave their own App is never used, and the connection is only looked up (and only the Brick owner's own), never kept.
  */
-async function checkedOperation(operation: string, appConnectionId?: string | null): Promise<{ operation: string; appNames: Map<string, string> }> {
-  let key: string | null = null;
-  if (operation.startsWith('app:')) key = operation.slice(4);
+async function checkedOperation(operation: string, ownerId: string, appConnectionId?: string | null): Promise<{ operation: string; appNames: Map<string, string> }> {
+  const unnamed = { operation: operation.startsWith('app:') ? 'app' : operation, appNames: new Map<string, string>() };
+  // The keys to try, in order. A connection is only looked at when it is the Brick owner's own: one from anyone else names nothing.
+  let keys: string[] = [];
+  if (operation.startsWith('app:')) keys = [operation.slice(4)];
   else if (operation === 'app' && appConnectionId) {
-    const connection = await prisma.appConnection.findUnique({ where: { id: appConnectionId }, select: { catalogKey: true, providerToolkit: true } });
-    key = connection?.catalogKey ?? connection?.providerToolkit ?? null;
+    const connection = await prisma.appConnection.findFirst({ where: { id: appConnectionId, ownerId }, select: { catalogKey: true, providerToolkit: true } });
+    // A catalog key no list knows any more does not hide the ready-made App the connection was also made from
+    keys = [connection?.catalogKey, connection?.providerToolkit].filter((one): one is string => !!one);
   }
-  if (!key) return { operation: operation.startsWith('app:') ? 'app' : operation, appNames: new Map() };
-  // GitHub through Universe's own App (its connection is kept under '@github', the older ready-made one under 'github'): never a catalog key
-  if (key === GITHUB_CATALOG_KEY || key === GITHUB_ROW_KEY) return { operation: `app:${GITHUB_ROW_KEY}`, appNames: new Map([[GITHUB_ROW_KEY, 'GitHub']]) };
-  const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
-  if (entry) return { operation: `app:${entry.key}`, appNames: new Map([[entry.key, entry.name.slice(0, 40)]]) };
-  // A ready-made App: only one the provider's list (or a super admin) names is kept, by that public name
-  const readyMade = APP_KEY.test(key) ? (await namesOf([key])).get(key) : undefined;
-  return readyMade ? { operation: `app:${key}`, appNames: new Map([[key, readyMade.slice(0, 40)]]) } : { operation: 'app', appNames: new Map() };
+  for (const key of keys) {
+    // GitHub through Universe's own App (its connection is kept under '@github', the older ready-made one under 'github'): never a catalog key
+    if (key === GITHUB_CATALOG_KEY || key === GITHUB_ROW_KEY) return { operation: `app:${GITHUB_ROW_KEY}`, appNames: new Map([[GITHUB_ROW_KEY, 'GitHub']]) };
+    const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
+    if (entry) return { operation: `app:${entry.key}`, appNames: new Map([[entry.key, cutName(entry.name)]]) };
+    // A ready-made App: only one the provider's list (or a super admin) names is kept, by that public name
+    const readyMade = APP_KEY.test(key) ? (await namesOf([key])).get(key) : undefined;
+    if (readyMade) return { operation: `app:${key}`, appNames: new Map([[key, cutName(readyMade)]]) };
+  }
+  return unnamed;
 }
+
+/** An App's public name, at most 40 characters, cut by whole characters (never through an emoji or other two-part character). */
+const cutName = (name: string) => Array.from(name).slice(0, 40).join('');
 
 // ---------------------------------------------------------------- intake
 
@@ -264,7 +272,7 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
   // Only a Brick sends notes: a room bot has no owner, and a deleted Brick is off
   const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { id: true, ownerId: true, deletedAt: true } });
   if (!bot || !bot.ownerId || bot.deletedAt) return { sent: false, reason: 'unknown_brick' };
-  const { operation, appNames } = await checkedOperation(input.operation, input.appConnectionId);
+  const { operation, appNames } = await checkedOperation(input.operation, bot.ownerId, input.appConnectionId);
   const note: SentNote = {
     kind: input.kind,
     area: input.area,

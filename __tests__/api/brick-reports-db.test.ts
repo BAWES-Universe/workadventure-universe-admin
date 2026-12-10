@@ -13,6 +13,7 @@ jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => 
 
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
+import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
 import {
   NOTES_PER_BRICK_PER_DAY,
   RECEIPT_WAIT_MS,
@@ -213,6 +214,50 @@ run('Brick reports', () => {
     } finally {
       await prisma.appConnection.deleteMany({ where: { id: { in: [github.id, readyMade.id, unknownToolkit.id] } } });
       await prisma.providerApp.delete({ where: { key: toolkit } });
+    }
+  });
+
+  it('a connection only names an App for its own Brick owner; a stale catalog key does not hide the ready-made App; names are cut by whole characters (Opus)', async () => {
+    const [saraBrick, omarBrick] = await freshPair();
+    const toolkit = `stale${tag}`;
+    await prisma.providerApp.create({
+      data: { key: toolkit, name: 'Stale Mail', nameKey: 'stalemail', slugKey: toolkit, categories: [], groups: [], connect: 'oauth', authSchemes: [], providerOrder: 1 },
+    });
+    const saras = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/s', catalogKey: `gone-${tag}`, providerToolkit: toolkit } });
+    try {
+      // Her own Brick: the catalog key is not listed any more, the toolkit is, so the App is still named
+      const own = await send(note(saraBrick, 'st1', { area: 'apps', operation: 'app', appConnectionId: saras.id, failure: 'failed' }));
+      expect(own.json.note).toMatchObject({ operation: `app:${toolkit}`, title: 'Failed: Stale Mail App' });
+      // Someone else's Brick naming her connection learns nothing about it
+      const other = await send(note(omarBrick, 'st2', { area: 'apps', operation: 'app', appConnectionId: saras.id, failure: 'failed' }));
+      expect(other.json.note).toMatchObject({ operation: 'app', title: 'Failed: an App' });
+    } finally {
+      await prisma.appConnection.delete({ where: { id: saras.id } });
+      await prisma.providerApp.delete({ where: { key: toolkit } });
+    }
+  });
+
+  it('GitHub sent as @github, a name that comes only from a super admin, a key that fails the pattern, and a long name with an emoji (Opus)', async () => {
+    const [saraBrick] = await freshPair();
+    const key = `byhand${tag}`;
+    // The route only lets a key of letters, digits and . _ - through: @github is for the lib (the bot server sends app:github), and a bad key is refused
+    const direct = await recordReportNote({ botId: saraBrick, personKey: `person:${saraBrick}`, ref: ref(), kind: 'problem', area: 'apps', operation: 'app:@github', failure: 'not_allowed', retried: false, effect: 'stopped' });
+    expect(direct).toMatchObject({ sent: true, note: { operation: 'app:github', title: 'Not allowed: GitHub App' } });
+    for (const operation of ['app:Bad Key', 'app:UPPER', `app:${'k'.repeat(61)}`, 'app:']) {
+      expect((await send(note(saraBrick, 'bad', { area: 'apps', operation, failure: 'failed' }))).status).toBe(400);
+    }
+    // In the lib (past the route) a key that fails the pattern is never looked up: an App with no name
+    const badKey = await recordReportNote({ botId: saraBrick, personKey: `person:${saraBrick}`, ref: ref(), kind: 'problem', area: 'apps', operation: 'app:Bad Key', failure: 'failed', retried: false, effect: 'stopped' });
+    expect(badKey).toMatchObject({ sent: true, note: { operation: 'app', title: 'Failed: an App' } });
+    // A name only a super admin set (no row in the provider's list), 39 letters then two emoji: cut at 40 characters, the second emoji dropped whole
+    const name = `${'n'.repeat(39)}😀😀`;
+    await changeReadyMadeApps({ apps: { [key]: { name } } }, boss);
+    try {
+      const sent = await send(note(saraBrick, 'by_hand', { area: 'apps', operation: `app:${key}`, failure: 'failed' }));
+      expect(sent.json.note).toMatchObject({ operation: `app:${key}`, title: `Failed: ${'n'.repeat(39)}😀 App` });
+      expect(JSON.stringify(sent.json.note)).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+    } finally {
+      await changeReadyMadeApps({ apps: { [key]: null } }, boss);
     }
   });
 
