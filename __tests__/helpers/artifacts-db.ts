@@ -257,6 +257,10 @@ const client: Row = {
   },
   // Holding a row is all the service asks of a query written out by hand
   $queryRaw: async () => [],
+  // The advisory lock Discover takes before it moves a listing, and "no Discover setting for this artifact": nothing to move
+  // (the listing rules have their own tests against a real database: __tests__/api/discover-listing-db.test.ts)
+  $executeRaw: async () => 0,
+  discoverItem: { findUnique: async () => null },
   // As the database does: a step that fails leaves no row changed. (The bucket is no part of it, as in real life.)
   $transaction: async (fn: (tx: Row) => Promise<unknown>) => {
     const how = db.nextSteps.shift();

@@ -5,6 +5,7 @@ import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
+import { discoverStatus, reconcileDiscover, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -913,7 +914,12 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // Only for who could open it when it was read. Its owner may have opened it to others from another window in this
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
-    const { count } = await prisma.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope }, data });
+    const count = await prisma.$transaction(async (tx) => {
+      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope }, data });
+      // Narrower access takes the listing off in the same step (Discover, D13)
+      if (written === 1) await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
+      return written;
+    });
     if (count !== 1) continue;
     // "Just you" asked for again: it is not called done while the bucket still holds a file from before (see makeJustYou)
     if (data.openScope === 'me') await closeOldAddresses(artifact.id, ctx);
@@ -971,6 +977,8 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
       if (count !== 1) return false;
       // The version remembers when it went live, for "Was published <time>" in Version history
       await tx.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
+      // D13 (Discover): the version that was on Discover leaves in this same step, and the new one waits to be checked
+      await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
       return true;
     });
     if (!landed) continue;
@@ -1017,6 +1025,31 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
   }
   throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
+}
+
+/**
+ * "On Discover" and the shelf of an artifact, for its owner (Discover listing core). Setting it on sends nothing anywhere: the version that is
+ * published now becomes a candidate and waits to be checked; a draft never is one. Only the owner; someone else who can open it gets 403,
+ * someone who cannot gets 404.
+ */
+export async function setArtifactDiscover(id: string, viewer: Viewer, input: DiscoverInput, ctx: Context = defaultContext()): Promise<{ discover: DiscoverStatus }> {
+  const { now } = ctx;
+  const artifact = await loadArtifact(id, now);
+  const who = await whoIsLooking(artifact, viewer);
+  requireOpen(artifact, who, now);
+  requireOwner(artifact, who);
+  if (!who.userId) throw new ArtifactError('sign_in_required', 403, 'Sign in to put it on Discover.');
+  return { discover: await setOnDiscover({ kind: 'artifact', id: artifact.id }, input, who.userId, now) };
+}
+
+/** Where an artifact stands on Discover, for its owner. */
+export async function readArtifactDiscover(id: string, viewer: Viewer, ctx: Context = defaultContext()): Promise<{ discover: DiscoverStatus }> {
+  const { now } = ctx;
+  const artifact = await loadArtifact(id, now);
+  const who = await whoIsLooking(artifact, viewer);
+  requireOpen(artifact, who, now);
+  requireOwner(artifact, who);
+  return { discover: await discoverStatus({ kind: 'artifact', id: artifact.id }, now) };
 }
 
 /** How many files are copied at once while an artifact's files move. */
@@ -1088,6 +1121,8 @@ async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.Artif
       });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
       if (inStep) await inStep(tx);
+      // Whatever `data` changed (unpublishing, "Just you", sharing another way, publishing over an older link) moves its Discover listing in the same step
+      await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now: ctx.now });
       for (const move of moves) {
         // Only a version whose file is still where it was copied from. The same version number and the same sharing can
         // come round again with the files somewhere else (made "Just you" and opened to the chat again from another

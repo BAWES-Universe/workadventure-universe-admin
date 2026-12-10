@@ -58,6 +58,7 @@ model User {
   brickCheckRecords BrickCheckRecord[]
   brickTemplates    BrickTemplate[] @relation("BrickTemplateMaker")
   brickTemplatesPicked BrickTemplate[] @relation("BrickTemplatePickedBy")
+  discoverShelfLocks DiscoverItem[] @relation("DiscoverShelfLockedBy")
   brickTemplateStars BrickTemplateStar[]
   brickTemplateMadeBy BrickTemplateUse[] @relation("BrickTemplateUseMaker")
   guestBrickHandovers GuestBrickHandover[]
@@ -256,6 +257,7 @@ model Artifact {
   versions ArtifactVersion[]
   passes   ArtifactPass[]
   pageJobs AppPageJob[]
+  discover DiscoverItem?
 
   @@index([ownerId, updatedAt])
   @@index([makerBotId])
@@ -1337,6 +1339,7 @@ model BrickTemplate {
   versions BrickTemplateVersion[]
   uses     BrickTemplateUse[]
   stars    BrickTemplateStar[]
+  discover DiscoverItem?
 
   @@index([audience, stoppedAt])
   @@index([pickedAt])
@@ -4731,4 +4734,106 @@ model AppSetupAudit {
 
   @@index([appKey, createdAt])
   @@map("app_setup_audits")
+}
+
+
+// ---- Discover (10 Dec 2026, listing core) -----------------------------------------------------------------------
+// "On Discover" is a setting of the item (an artifact or a Brick template), never a submission. Only the exact version that is
+// published now can ever be a candidate, and every published version is checked on its own (DiscoverListing). Nothing here is
+// shown to anyone yet: the game's Discover screens come later and read through lib/discover.ts.
+
+// A shelf of Discover (Games, Other, ...): a stable id and slug, a label in each language and safe aliases. Renaming changes a
+// label only. A retired shelf is never deleted: its items show in New until someone moves them on purpose.
+model DiscoverShelf {
+  id        String    @id @default(uuid())
+  // Never changes: addresses and filters use it
+  slug      String    @unique @db.VarChar(60)
+  labelEn   String    @map("label_en") @db.VarChar(80)
+  labelAr   String    @map("label_ar") @db.VarChar(80)
+  aliases   String[]  @default([])
+  order     Int       @default(0)
+  retiredAt DateTime? @map("retired_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  autoItems  DiscoverItem[] @relation("DiscoverShelfAuto")
+  makerItems DiscoverItem[] @relation("DiscoverShelfMaker")
+  lockItems  DiscoverItem[] @relation("DiscoverShelfLock")
+
+  @@map("discover_shelves")
+}
+
+// What the maker and Universe chose for one artifact or one template (exactly one of the two ids is set: discover_items_one_subject).
+// The shelf is one primary shelf per item. Precedence: an admin lock beats the maker's choice, which beats the automatic one.
+// "none" (New only) is an explicit answer, different from "unanswered". A new version clears the automatic shelf only.
+model DiscoverItem {
+  id              String    @id @default(uuid())
+  artifactId      String?   @unique @map("artifact_id")
+  brickTemplateId String?   @unique @map("brick_template_id")
+  // The maker's switch for the item. Turning it on sends nothing anywhere by itself: it makes the published version a candidate.
+  onDiscover      Boolean   @default(false) @map("on_discover")
+  // The automatic suggestion (null = unsure or not run yet)
+  shelfAutoId     String?   @map("shelf_auto_id")
+  // unanswered | shelf | none
+  makerShelfState String    @default("unanswered") @map("maker_shelf_state") @db.VarChar(12)
+  makerShelfId    String?   @map("maker_shelf_id")
+  // unlocked | shelf | none
+  lockState       String    @default("unlocked") @map("lock_state") @db.VarChar(12)
+  lockShelfId     String?   @map("lock_shelf_id")
+  lockedById      String?   @map("locked_by_id")
+  lockedAt        DateTime? @map("locked_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  artifact      Artifact?       @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  brickTemplate BrickTemplate?  @relation(fields: [brickTemplateId], references: [id], onDelete: Cascade)
+  shelfAuto     DiscoverShelf?  @relation("DiscoverShelfAuto", fields: [shelfAutoId], references: [id], onDelete: Restrict)
+  makerShelf    DiscoverShelf?  @relation("DiscoverShelfMaker", fields: [makerShelfId], references: [id], onDelete: Restrict)
+  lockShelf     DiscoverShelf?  @relation("DiscoverShelfLock", fields: [lockShelfId], references: [id], onDelete: Restrict)
+  lockedBy      User?           @relation("DiscoverShelfLockedBy", fields: [lockedById], references: [id], onDelete: SetNull)
+  listings      DiscoverListing[]
+
+  @@map("discover_items")
+}
+
+// One published version of one item and where it stands: checking | on_discover | needs_changes | cant_verify | off.
+// `reasonCode` is one of the fixed codes in lib/discover-reasons.ts (never model prose). `epoch` counts how many times this
+// version entered Checking: a check result carries the epoch it was asked for and is refused when it is not the current one.
+model DiscoverListing {
+  id            String    @id @default(uuid())
+  itemId        String    @map("item_id")
+  versionNumber Int       @map("version_number")
+  state         String    @db.VarChar(20)
+  reasonCode    String?   @map("reason_code") @db.VarChar(40)
+  epoch         Int       @default(1)
+  // When it last entered Checking: the queue the check engine reads (lib/discover.ts listChecking)
+  checkQueuedAt DateTime? @map("check_queued_at")
+  // When it became On Discover: the order of New
+  listedAt      DateTime? @map("listed_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  item DiscoverItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, versionNumber])
+  @@index([state, listedAt])
+  @@index([state, checkQueuedAt])
+  @@map("discover_listings")
+}
+
+// What changed in Discover and who changed it (a listing moved, a shelf moved, a lock set). Ids and codes only: never titles,
+// content, pictures or allegations.
+model DiscoverEvent {
+  id        String   @id @default(uuid())
+  itemId    String?  @map("item_id")
+  listingId String?  @map("listing_id")
+  // listing | shelf | lock | shelf_record
+  kind      String   @db.VarChar(20)
+  // The person who did it; null when Orbit did it by itself
+  actorId   String?  @map("actor_id")
+  data      Json     @default("{}")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([itemId, createdAt])
+  @@map("discover_events")
 }

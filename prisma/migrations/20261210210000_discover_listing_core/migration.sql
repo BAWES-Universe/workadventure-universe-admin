@@ -1,0 +1,95 @@
+-- Discover listing core (10 Dec 2026): the "On Discover" setting of an item, a listing per published version, shelves and a log.
+-- Additive only: no existing table or column changes, so an older Orbit running beside this one never meets any of it.
+
+CREATE TABLE "discover_shelves" (
+    "id" TEXT NOT NULL,
+    "slug" VARCHAR(60) NOT NULL,
+    "label_en" VARCHAR(80) NOT NULL,
+    "label_ar" VARCHAR(80) NOT NULL,
+    "aliases" TEXT[] DEFAULT ARRAY[]::TEXT[],
+    "order" INTEGER NOT NULL DEFAULT 0,
+    "retired_at" TIMESTAMP(3),
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMP(3) NOT NULL,
+
+    CONSTRAINT "discover_shelves_pkey" PRIMARY KEY ("id")
+);
+
+CREATE UNIQUE INDEX "discover_shelves_slug_key" ON "discover_shelves"("slug");
+
+CREATE TABLE "discover_items" (
+    "id" TEXT NOT NULL,
+    "artifact_id" TEXT,
+    "brick_template_id" TEXT,
+    "on_discover" BOOLEAN NOT NULL DEFAULT false,
+    "shelf_auto_id" TEXT,
+    "maker_shelf_state" VARCHAR(12) NOT NULL DEFAULT 'unanswered',
+    "maker_shelf_id" TEXT,
+    "lock_state" VARCHAR(12) NOT NULL DEFAULT 'unlocked',
+    "lock_shelf_id" TEXT,
+    "locked_by_id" TEXT,
+    "locked_at" TIMESTAMP(3),
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMP(3) NOT NULL,
+
+    CONSTRAINT "discover_items_pkey" PRIMARY KEY ("id"),
+    -- An item is exactly one thing: an artifact or a template
+    CONSTRAINT "discover_items_one_subject" CHECK (("artifact_id" IS NULL) <> ("brick_template_id" IS NULL)),
+    -- A choice names a shelf exactly when it is "shelf"
+    CONSTRAINT "discover_items_maker_choice" CHECK (
+      "maker_shelf_state" IN ('unanswered', 'shelf', 'none') AND (("maker_shelf_state" = 'shelf') = ("maker_shelf_id" IS NOT NULL))
+    ),
+    CONSTRAINT "discover_items_lock_choice" CHECK (
+      "lock_state" IN ('unlocked', 'shelf', 'none') AND (("lock_state" = 'shelf') = ("lock_shelf_id" IS NOT NULL))
+    )
+);
+
+CREATE UNIQUE INDEX "discover_items_artifact_id_key" ON "discover_items"("artifact_id");
+CREATE UNIQUE INDEX "discover_items_brick_template_id_key" ON "discover_items"("brick_template_id");
+
+CREATE TABLE "discover_listings" (
+    "id" TEXT NOT NULL,
+    "item_id" TEXT NOT NULL,
+    "version_number" INTEGER NOT NULL,
+    "state" VARCHAR(20) NOT NULL,
+    "reason_code" VARCHAR(40),
+    "epoch" INTEGER NOT NULL DEFAULT 1,
+    "check_queued_at" TIMESTAMP(3),
+    "listed_at" TIMESTAMP(3),
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMP(3) NOT NULL,
+
+    CONSTRAINT "discover_listings_pkey" PRIMARY KEY ("id"),
+    CONSTRAINT "discover_listings_state" CHECK ("state" IN ('checking', 'on_discover', 'needs_changes', 'cant_verify', 'off'))
+);
+
+CREATE UNIQUE INDEX "discover_listings_item_id_version_number_key" ON "discover_listings"("item_id", "version_number");
+CREATE INDEX "discover_listings_state_listed_at_idx" ON "discover_listings"("state", "listed_at");
+CREATE INDEX "discover_listings_state_check_queued_at_idx" ON "discover_listings"("state", "check_queued_at");
+
+CREATE TABLE "discover_events" (
+    "id" TEXT NOT NULL,
+    "item_id" TEXT,
+    "listing_id" TEXT,
+    "kind" VARCHAR(20) NOT NULL,
+    "actor_id" TEXT,
+    "data" JSONB NOT NULL DEFAULT '{}',
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "discover_events_pkey" PRIMARY KEY ("id")
+);
+
+CREATE INDEX "discover_events_item_id_created_at_idx" ON "discover_events"("item_id", "created_at");
+
+ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_artifact_id_fkey" FOREIGN KEY ("artifact_id") REFERENCES "artifacts"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_brick_template_id_fkey" FOREIGN KEY ("brick_template_id") REFERENCES "brick_templates"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_shelf_auto_id_fkey" FOREIGN KEY ("shelf_auto_id") REFERENCES "discover_shelves"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_maker_shelf_id_fkey" FOREIGN KEY ("maker_shelf_id") REFERENCES "discover_shelves"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_lock_shelf_id_fkey" FOREIGN KEY ("lock_shelf_id") REFERENCES "discover_shelves"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_locked_by_id_fkey" FOREIGN KEY ("locked_by_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "discover_listings" ADD CONSTRAINT "discover_listings_item_id_fkey" FOREIGN KEY ("item_id") REFERENCES "discover_items"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- The two shelves the first catalogue has: Games (playable games only, never templates for making games) and Other
+INSERT INTO "discover_shelves" ("id", "slug", "label_en", "label_ar", "aliases", "order", "updated_at") VALUES
+  (gen_random_uuid()::text, 'games', 'Games', 'ألعاب', ARRAY['game', 'games', 'play', 'العاب', 'لعبة']::TEXT[], 0, CURRENT_TIMESTAMP),
+  (gen_random_uuid()::text, 'other', 'Other', 'أخرى', ARRAY['other', 'misc', 'اخرى']::TEXT[], 1, CURRENT_TIMESTAMP);

@@ -1,0 +1,607 @@
+/**
+ * Discover listing core (10 Dec 2026) against a real database: "On Discover" is a setting of the item, only the published version is ever a
+ * candidate, and every D13 path takes the old listing off at once (a new version, a rollback, unpublishing, narrower access, deleting, turning
+ * the setting off, a Brick that waits deleted). A check result lands only for the exact check that was asked for. Shelves: one primary shelf,
+ * admin lock over the maker over the automatic one, "None" apart from "not answered", a retired shelf sends its items to New. Runs only with
+ * ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database:
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest --runInBand __tests__/api/discover-listing-db.test.ts
+ */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+
+import { prisma } from '@/lib/db';
+import { getSessionUser } from '@/lib/auth-session';
+import { createBrick } from '@/lib/brick-create';
+import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
+import { lookAtTemplate, setTemplateDiscover, shareTemplate, stopSharing, type ShareChoices } from '@/lib/brick-templates';
+import { ArtifactError } from '@/lib/artifacts';
+import { deleteArtifact, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
+import type { ArtifactFiles } from '@/lib/artifact-storage';
+import { acceptCheckResult, discoverStatus, listChecking, listOnDiscover, lockShelf, recheckListing, unlockShelf, type ItemRef } from '@/lib/discover';
+import { DiscoverError, createShelf, listShelves, resolveShelf, retireShelf, updateShelf } from '@/lib/discover-shelves';
+import { GET as getShelves, POST as postShelf } from '@/app/api/admin/discover/shelves/route';
+import { PUT as putTemplateDiscover } from '@/app/api/bricks/[id]/template/discover/route';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+
+const tag = randomUUID().slice(0, 8);
+const NOW = new Date('2026-12-10T12:00:00Z');
+const at = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+
+/** The artifacts bucket, in memory: only what moving files needs. */
+const bucket = new Map<string, string>();
+const files: ArtifactFiles = {
+  async put(key, body) {
+    bucket.set(key, typeof body === 'string' ? body : Buffer.from(body).toString());
+  },
+  async get(key) {
+    return bucket.get(key) ?? '';
+  },
+  async read(key) {
+    return new TextEncoder().encode(bucket.get(key) ?? '');
+  },
+  async copy(from, to) {
+    bucket.set(to, bucket.get(from) ?? '');
+  },
+  async remove(keys) {
+    keys.forEach((key) => bucket.delete(key));
+  },
+  urlFor: (key) => `https://bucket.test/${key}`,
+};
+const ctx = (when = NOW): Context => ({ files, now: when });
+
+type Person = { id: string; uuid: string; email: string };
+let sara: Person, omar: Person;
+const users: string[] = [];
+const shelvesMade: string[] = [];
+
+const viewer = (person: Person): Viewer => ({ person: { signedIn: true, identifier: person.uuid, name: person.uuid }, inChat: false });
+
+async function artifact(owner: Person | null, options: { versions?: number; openScope?: string } = {}): Promise<string> {
+  const versions = options.versions ?? 3;
+  const made = await prisma.artifact.create({
+    data: { ownerId: owner?.id ?? null, makerBotId: `bot-${tag}`, makerName: 'Maker', title: 'Quest board', kind: 'page', openScope: options.openScope ?? 'link', latestVersion: versions },
+  });
+  for (let number = 1; number <= versions; number++) {
+    const fileKey = `${made.id}/v${number}-${randomUUID().slice(0, 6)}.html`;
+    bucket.set(fileKey, `<p>v${number}</p>`);
+    await prisma.artifactVersion.create({ data: { artifactId: made.id, number, fileKey, sizeBytes: 10 } });
+  }
+  return made.id;
+}
+
+const art = (id: string): ItemRef => ({ kind: 'artifact', id });
+const tpl = (id: string): ItemRef => ({ kind: 'brick_template', id });
+const listings = async (ref: ItemRef) => {
+  const item = await prisma.discoverItem.findUnique({ where: ref.kind === 'artifact' ? { artifactId: ref.id } : { brickTemplateId: ref.id } });
+  if (!item) return [];
+  return prisma.discoverListing.findMany({ where: { itemId: item.id }, orderBy: { versionNumber: 'asc' } });
+};
+const listing = async (ref: ItemRef, version: number) => (await listings(ref)).find((one) => one.versionNumber === version);
+const stateOf = async (ref: ItemRef, version: number) => (await listing(ref, version))?.state ?? null;
+const passes = (outcomeShelf?: string | null) => ({ kind: 'pass' as const, ...(outcomeShelf !== undefined ? { shelfId: outcomeShelf } : {}) });
+
+/** Answers the open check of this version with `outcome` (default: pass) and says whether it landed. */
+async function answer(ref: ItemRef, version: number, outcome: Parameters<typeof acceptCheckResult>[0]['outcome'] = passes()) {
+  const one = await listing(ref, version);
+  if (!one) throw new Error(`no listing for version ${version}`);
+  return acceptCheckResult({ listingId: one.id, epoch: one.epoch, outcome }, NOW);
+}
+/** Publishes `version` as its owner, with Discover on, and passes its check. */
+async function publishAndList(id: string, owner: Person, version: number) {
+  await publishArtifact(id, viewer(owner), { version }, ctx());
+  expect(await answer(art(id), version)).toMatchObject({ accepted: true });
+}
+const shelf = async (slug: string) => (await prisma.discoverShelf.findUniqueOrThrow({ where: { slug } })).id;
+const newShelf = async (name: string) => {
+  const made = await createShelf({ slug: `${name.toLowerCase().replace(/ /g, "-")}-${tag}`, labelEn: name, labelAr: `${name} ع`, aliases: [] }, null);
+  shelvesMade.push(made.id);
+  return made;
+};
+const inNew = async () => (await listOnDiscover({ shelf: 'new', limit: 100 }, NOW)).items;
+const inNewFor = async (ref: ItemRef) => (await inNew()).filter((one) => (ref.kind === 'artifact' ? one.subjectId === ref.id : one.subjectId === ref.id) && one.kind === ref.kind);
+
+run('Discover listing core, in a real database', () => {
+  const addressBefore = process.env.NEXT_PUBLIC_API_URL;
+  beforeAll(async () => {
+    // "Just you" needs Orbit's own address to serve the files from
+    process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example.test';
+    const person = async (name: string): Promise<Person> => {
+      const user = await prisma.user.create({ data: { uuid: `${name}-${tag}`, email: `${name}-${tag}@example.test`, name } });
+      users.push(user.id);
+      return { id: user.id, uuid: user.uuid, email: user.email! };
+    };
+    sara = await person('sara');
+    omar = await person('omar');
+  });
+
+  afterAll(async () => {
+    const items = await prisma.discoverItem.findMany({ where: { OR: [{ artifact: { ownerId: { in: users } } }, { brickTemplate: { makerId: { in: users } } }] }, select: { id: true } });
+    await prisma.discoverEvent.deleteMany({ where: { itemId: { in: items.map((item) => item.id) } } });
+    await prisma.user.deleteMany({ where: { id: { in: users } } });
+    await prisma.discoverEvent.deleteMany({ where: { kind: 'shelf_record', actorId: null } });
+    await prisma.discoverShelf.deleteMany({ where: { id: { in: shelvesMade } } });
+    if (addressBefore === undefined) delete process.env.NEXT_PUBLIC_API_URL;
+    else process.env.NEXT_PUBLIC_API_URL = addressBefore;
+    await prisma.$disconnect();
+  });
+
+  describe('the setting', () => {
+    it('is a setting of the item: on with nothing published makes no listing, and nothing is asked of anyone', async () => {
+      const id = await artifact(sara);
+      const { discover } = await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      expect(discover).toMatchObject({ on: true, state: 'not_listed', version: null, reason: { code: 'unpublished' } });
+      expect(await listings(art(id))).toHaveLength(0);
+      expect((await listChecking(500)).some((one) => one.subjectId === id)).toBe(false);
+    });
+
+    it('a draft newer than the published version is never a candidate: only the exact published version is', async () => {
+      const id = await artifact(sara, { versions: 4 });
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const rows = await listings(art(id));
+      expect(rows.map((one) => one.versionNumber)).toEqual([2]);
+      expect(rows[0]).toMatchObject({ state: 'checking', epoch: 1 });
+    });
+
+    it('turning it on when a version is already published starts its check, and the check queue names the version and the epoch to answer with', async () => {
+      const id = await artifact(sara);
+      await publishArtifact(id, viewer(sara), { version: 3 }, ctx());
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      const queued = (await listChecking(500)).find((one) => one.subjectId === id);
+      expect(queued).toMatchObject({ kind: 'artifact', version: 3, epoch: 1 });
+      expect(queued?.queuedAt).toBeInstanceOf(Date);
+    });
+
+    it('is the owner’s alone: someone who can open it by link is told no, a guest’s artifact cannot be listed, and nothing is stored for them', async () => {
+      const id = await artifact(sara);
+      await expect(setArtifactDiscover(id, viewer(omar), { on: true }, ctx())).rejects.toMatchObject({ status: 403 });
+      await expect(readArtifactDiscover(id, viewer(omar), ctx())).rejects.toMatchObject({ status: 403 });
+      expect(await prisma.discoverItem.count({ where: { artifactId: id } })).toBe(0);
+      const guestsId = await artifact(null);
+      await expect(setArtifactDiscover(guestsId, viewer(sara), { on: true }, ctx())).rejects.toBeInstanceOf(ArtifactError);
+    });
+
+    it('asks for something to change', async () => {
+      const id = await artifact(sara);
+      await expect(setArtifactDiscover(id, viewer(sara), {}, ctx())).rejects.toMatchObject({ code: 'nothing_to_change', status: 422 });
+    });
+  });
+
+  describe('D13: what takes a listing off at once', () => {
+    it('publishing a new version takes the old listing off in the same step and starts the new one; a late answer for the old one is dropped', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishAndList(id, sara, 2);
+      expect((await inNewFor(art(id))).map((one) => one.version)).toEqual([2]);
+      const old = await listing(art(id), 2);
+
+      await publishArtifact(id, viewer(sara), { version: 3 }, ctx());
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'off', reasonCode: 'new_version', listedAt: null });
+      expect(await listing(art(id), 3)).toMatchObject({ state: 'checking', epoch: 1 });
+      expect(await inNewFor(art(id))).toHaveLength(0);
+      // The answer to the old question arrives late
+      expect(await acceptCheckResult({ listingId: old!.id, epoch: old!.epoch, outcome: passes() }, NOW)).toEqual({ accepted: false, why: 'stale' });
+      expect(await stateOf(art(id), 2)).toBe('off');
+    });
+
+    it('rolling back to an older version never brings its listing back: it is checked again like any new version, with a new epoch', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishAndList(id, sara, 2);
+      await publishAndList(id, sara, 3);
+      const first = await listing(art(id), 2);
+      expect(first?.state).toBe('off');
+
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      expect(await stateOf(art(id), 3)).toBe('off');
+      const again = await listing(art(id), 2);
+      expect(again).toMatchObject({ state: 'checking', reasonCode: null, listedAt: null });
+      expect(again!.epoch).toBe(first!.epoch + 1);
+      expect(await inNewFor(art(id))).toHaveLength(0);
+      // The answer to its earlier life cannot land on this one
+      expect(await acceptCheckResult({ listingId: first!.id, epoch: first!.epoch, outcome: passes() }, NOW)).toMatchObject({ accepted: false });
+      expect(await answer(art(id), 2)).toMatchObject({ accepted: true });
+    });
+
+    it('publishing the same version again changes nothing: its listing, epoch and place in New stay', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishAndList(id, sara, 2);
+      const before = await listing(art(id), 2);
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx(at(5)));
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'on_discover', epoch: before!.epoch });
+      expect(await inNewFor(art(id))).toHaveLength(1);
+    });
+
+    it('unpublishing takes it off at once and beats a pending check', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const pending = await listing(art(id), 2);
+      await unpublishArtifact(id, viewer(sara), ctx());
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'off', reasonCode: 'unpublished' });
+      expect(await acceptCheckResult({ listingId: pending!.id, epoch: pending!.epoch, outcome: passes() }, NOW)).toEqual({ accepted: false, why: 'stale' });
+      expect(await inNewFor(art(id))).toHaveLength(0);
+    });
+
+    it('narrower access takes it off at once; sharing wide again and publishing is a new check, never the old listing back', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishAndList(id, sara, 2);
+      const listed = await listing(art(id), 2);
+      await setSharing(id, viewer(sara), { openScope: 'chat' }, ctx());
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'off', reasonCode: 'access_narrowed' });
+      expect(await inNewFor(art(id))).toHaveLength(0);
+      await setSharing(id, viewer(sara), { openScope: 'link' }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const again = await listing(art(id), 2);
+      expect(again).toMatchObject({ state: 'checking' });
+      expect(again!.epoch).toBe(listed!.epoch + 1);
+    });
+
+    it('becoming Just you (files move) takes it off in the same step', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishAndList(id, sara, 2);
+      await setSharing(id, viewer(sara), { openScope: 'me' }, ctx());
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'off', reasonCode: 'access_narrowed' });
+      expect(await inNewFor(art(id))).toHaveLength(0);
+    });
+
+    it('turning the setting Off takes it off and beats a pending check; turning it on again is a new check', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const pending = await listing(art(id), 2);
+      const off = await setArtifactDiscover(id, viewer(sara), { on: false }, ctx());
+      expect(off.discover).toMatchObject({ on: false, state: 'off' });
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'off', reasonCode: 'owner_off' });
+      expect(await acceptCheckResult({ listingId: pending!.id, epoch: pending!.epoch, outcome: passes() }, NOW)).toEqual({ accepted: false, why: 'stale' });
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'checking', epoch: pending!.epoch + 1 });
+    });
+
+    it('deleting goes with every listing, and a late answer finds nothing', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const pending = await listing(art(id), 2);
+      await deleteArtifact(id, viewer(sara), ctx());
+      expect(await prisma.discoverListing.count({ where: { id: pending!.id } })).toBe(0);
+      expect(await prisma.discoverItem.count({ where: { artifactId: id } })).toBe(0);
+      expect(await acceptCheckResult({ listingId: pending!.id, epoch: pending!.epoch, outcome: passes() }, NOW)).toEqual({ accepted: false, why: 'stale' });
+    });
+
+    it('is checked again at the moment a result lands: a change made outside the usual paths still beats it', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const pending = await listing(art(id), 2);
+      // Someone changes the row by hand: nothing called the hooks
+      await prisma.artifact.update({ where: { id }, data: { publishedVersion: 3 } });
+      expect(await acceptCheckResult({ listingId: pending!.id, epoch: pending!.epoch, outcome: passes() }, NOW)).toEqual({ accepted: false, why: 'stale' });
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'off', reasonCode: 'new_version' });
+      expect(await listing(art(id), 3)).toMatchObject({ state: 'checking' });
+    });
+
+    it('is never shown if it outlived the step that should have taken it off', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishAndList(id, sara, 2);
+      expect(await inNewFor(art(id))).toHaveLength(1);
+      await prisma.artifact.update({ where: { id }, data: { openScope: 'me' } });
+      expect(await inNewFor(art(id))).toHaveLength(0);
+      await prisma.artifact.update({ where: { id }, data: { openScope: 'public', publishedVersion: 3 } });
+      expect(await inNewFor(art(id))).toHaveLength(0);
+      await prisma.artifact.update({ where: { id }, data: { publishedVersion: 2 } });
+      expect(await inNewFor(art(id))).toHaveLength(1);
+      await prisma.artifact.update({ where: { id }, data: { expiresAt: at(-1) } });
+      expect(await inNew()).not.toContainEqual(expect.objectContaining({ subjectId: id }));
+    });
+  });
+
+  describe('what a check may do', () => {
+    it('a pass lists it in New, a fixed reason holds it back, a different code is refused, and the maker reads the reason in both languages', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      await expect(answer(art(id), 2, { kind: 'needs_changes', reason: 'free text from a model' as never })).rejects.toMatchObject({ code: 'invalid_reason' });
+      expect(await answer(art(id), 2, { kind: 'needs_changes', reason: 'does_not_load' })).toEqual({ accepted: true, state: 'needs_changes' });
+      const status = await readArtifactDiscover(id, viewer(sara), ctx());
+      expect(status.discover).toMatchObject({ state: 'needs_changes', version: 2, reason: { code: 'does_not_load' } });
+      expect(status.discover.reason?.en).toMatch(/\S/);
+      expect(status.discover.reason?.ar).toMatch(/\S/);
+      expect(await inNewFor(art(id))).toHaveLength(0);
+      // Needs changes waits for a new version
+      await publishArtifact(id, viewer(sara), { version: 3 }, ctx());
+      expect(await listing(art(id), 3)).toMatchObject({ state: 'checking' });
+    });
+
+    it('an answer is taken once: the same one again is stale', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const one = await listing(art(id), 2);
+      expect(await acceptCheckResult({ listingId: one!.id, epoch: one!.epoch, outcome: passes() }, NOW)).toMatchObject({ accepted: true });
+      expect(await acceptCheckResult({ listingId: one!.id, epoch: one!.epoch, outcome: { kind: 'cant_verify', reason: 'too_large' } }, NOW)).toEqual({ accepted: false, why: 'stale' });
+      expect(await stateOf(art(id), 2)).toBe('on_discover');
+    });
+
+    it('cannot be verified yet: asked again later with a new epoch, so the earlier question can never land', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const first = await listing(art(id), 2);
+      expect(await answer(art(id), 2, { kind: 'cant_verify', reason: 'coverage_missing' })).toEqual({ accepted: true, state: 'cant_verify' });
+      expect(await recheckListing(first!.id, NOW)).toBe(true);
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'checking', epoch: first!.epoch + 1 });
+      // A listing that needs changes is not asked again
+      expect(await answer(art(id), 2, { kind: 'needs_changes', reason: 'policy' })).toMatchObject({ accepted: true });
+      expect(await recheckListing(first!.id, NOW)).toBe(false);
+    });
+
+    it('never grants a Pick: a pass leaves a template unpicked, and a new version takes a pick away', async () => {
+      const brick = await createBrick({ ownerId: sara.id, name: 'Pick Brick', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
+      try {
+        const template = await share(brick.id, sara);
+        await setTemplateDiscover(brick.id, sara.id, { on: true });
+        await answer(tpl(template), 1);
+        expect((await prisma.brickTemplate.findUniqueOrThrow({ where: { id: template } })).pickedAt).toBeNull();
+        await prisma.brickTemplate.update({ where: { id: template }, data: { pickedAt: NOW, pickedById: sara.id } });
+        await prisma.bot.update({ where: { id: brick.id }, data: { chatInstructions: 'Keep my recipes, and my menus.' } });
+        await share(brick.id, sara);
+        expect((await prisma.brickTemplate.findUniqueOrThrow({ where: { id: template } })).pickedAt).toBeNull();
+        expect(await stateOf(tpl(template), 1)).toBe('off');
+        expect(await stateOf(tpl(template), 2)).toBe('checking');
+      } finally {
+        await prisma.bot.deleteMany({ where: { id: brick.id } });
+      }
+    });
+  });
+
+  describe('Brick templates', () => {
+    const makeBrick = (name: string) => createBrick({ ownerId: sara.id, name, description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
+
+    it('follow the same rules: a new share is a new check, stopping and a narrower audience take it off, a Brick that waits deleted is not on Discover and Undo checks it again', async () => {
+      const brick = await makeBrick('Recipe Brick');
+      try {
+        const template = await share(brick.id, sara);
+        expect((await setTemplateDiscover(brick.id, sara.id, { on: true }))?.state).toBe('checking');
+        expect(await answer(tpl(template), 1)).toMatchObject({ accepted: true });
+        expect((await inNew()).filter((one) => one.kind === 'brick_template' && one.subjectId === template)).toHaveLength(1);
+
+        // Same content again: no new version, nothing changes
+        await share(brick.id, sara);
+        expect(await stateOf(tpl(template), 1)).toBe('on_discover');
+
+        // A new version: the old one leaves at once
+        await prisma.bot.update({ where: { id: brick.id }, data: { chatInstructions: 'Keep my recipes and menus.' } });
+        await share(brick.id, sara);
+        expect(await listing(tpl(template), 1)).toMatchObject({ state: 'off', reasonCode: 'new_version' });
+        expect(await stateOf(tpl(template), 2)).toBe('checking');
+        expect(await answer(tpl(template), 2)).toMatchObject({ accepted: true });
+
+        // Only for people with the link: not a candidate
+        await share(brick.id, sara, { audience: 'link' });
+        expect(await listing(tpl(template), 2)).toMatchObject({ state: 'off', reasonCode: 'access_narrowed' });
+        await share(brick.id, sara, { audience: 'everyone' });
+        const back = await listing(tpl(template), 2);
+        expect(back).toMatchObject({ state: 'checking' });
+        expect(back!.epoch).toBe(2);
+        expect(await answer(tpl(template), 2)).toMatchObject({ accepted: true });
+
+        // Stop sharing
+        await stopSharing(brick.id, sara.id);
+        expect(await listing(tpl(template), 2)).toMatchObject({ state: 'off', reasonCode: 'unpublished' });
+        await share(brick.id, sara);
+        expect(await stateOf(tpl(template), 2)).toBe('checking');
+        expect(await answer(tpl(template), 2)).toMatchObject({ accepted: true });
+
+        // The Brick waits deleted: off at once; Undo gives a new check, not the listing back
+        await deleteBrick(brick.id, sara.id, NOW);
+        expect(await listing(tpl(template), 2)).toMatchObject({ state: 'off', reasonCode: 'unavailable' });
+        expect((await inNew()).some((one) => one.kind === 'brick_template' && one.subjectId === template)).toBe(false);
+        await undoBrickDelete(brick.id, sara.id, NOW);
+        expect(await stateOf(tpl(template), 2)).toBe('checking');
+      } finally {
+        await prisma.bot.deleteMany({ where: { id: brick.id } });
+      }
+    });
+
+    it('is the owner’s alone, and only for a Brick that was shared', async () => {
+      const brick = await makeBrick('Unshared Brick');
+      try {
+        expect(await setTemplateDiscover(brick.id, sara.id, { on: true })).toBeNull();
+        const template = await share(brick.id, sara);
+        expect(template).toBeTruthy();
+        expect(await setTemplateDiscover(brick.id, omar.id, { on: true })).toBeNull();
+        expect(await prisma.discoverItem.count({ where: { brickTemplateId: template } })).toBe(0);
+        // Through the route too
+        (getSessionUser as jest.Mock).mockResolvedValue({ id: omar.id, email: omar.email, name: 'x', isSuperAdmin: false });
+        const refused = await putTemplateDiscover(call('PUT', `/api/bricks/${brick.id}/template/discover`, { on: true }), { params: Promise.resolve({ id: brick.id }) });
+        expect(refused.status).toBe(404);
+        (getSessionUser as jest.Mock).mockResolvedValue({ id: sara.id, email: sara.email, name: 'x', isSuperAdmin: false });
+        const bad = await putTemplateDiscover(call('PUT', `/api/bricks/${brick.id}/template/discover`, { on: 'yes' }), { params: Promise.resolve({ id: brick.id }) });
+        expect(bad.status).toBe(400);
+        const ok = await putTemplateDiscover(call('PUT', `/api/bricks/${brick.id}/template/discover`, { on: true }), { params: Promise.resolve({ id: brick.id }) });
+        expect(ok.status).toBe(200);
+        expect((await ok.json()).discover).toMatchObject({ on: true, state: 'checking' });
+      } finally {
+        await prisma.bot.deleteMany({ where: { id: brick.id } });
+      }
+    });
+  });
+
+  describe('shelves', () => {
+    it('start with Games and Other, with a label in each language, and a plain edit changes a label only', async () => {
+      const seeded = await listShelves();
+      const games = seeded.find((one) => one.slug === 'games');
+      expect(games).toMatchObject({ label: { en: 'Games', ar: expect.stringMatching(/\S/) }, retired: false });
+      expect(seeded.find((one) => one.slug === 'other')).toBeTruthy();
+      const extra = await newShelf('Music');
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true, shelf: { shelfId: extra.id } as never }, ctx());
+      await publishAndList(id, sara, 2);
+      const before = await listing(art(id), 2);
+      await updateShelf(extra.id, { labelEn: 'Songs', labelAr: 'أغاني', aliases: ['Tunes ', 'tunes'] }, null);
+      const renamed = (await listShelves()).find((one) => one.id === extra.id);
+      expect(renamed).toMatchObject({ slug: extra.slug, label: { en: 'Songs', ar: 'أغاني' }, aliases: ['tunes'] });
+      // Nothing about the item moved
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'on_discover', epoch: before!.epoch });
+      expect((await listOnDiscover({ shelf: extra.id }, NOW)).items.map((one) => one.subjectId)).toEqual([id]);
+    });
+
+    it('keeps one word for one shelf', async () => {
+      const first = await newShelf('Art');
+      await updateShelf(first.id, { aliases: ['paint'] }, null);
+      await expect(createShelf({ slug: `art-${tag}`, labelEn: 'Again', labelAr: 'x', aliases: [] }, null)).rejects.toMatchObject({ code: 'slug_taken' });
+      await expect(createShelf({ slug: `paint-${tag}`, labelEn: 'Paint', labelAr: 'x', aliases: ['PAINT'] }, null).then((made) => shelvesMade.push(made.id))).rejects.toMatchObject({ code: 'alias_taken' });
+      await expect(updateShelf(first.id, { aliases: ['games'] }, null)).rejects.toMatchObject({ code: 'alias_taken' });
+    });
+
+    it('lock beats maker beats automatic; "None" is an answer of its own; "auto" gives the choice back', async () => {
+      const [games, other] = [await shelf('games'), await shelf('other')];
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      await answer(art(id), 2, passes(games));
+      const itemId = (await discoverStatus(art(id))).itemId!;
+      const shelfNow = async () => (await discoverStatus(art(id))).shelf;
+      // Automatic only
+      expect(await shelfNow()).toMatchObject({ chosen: games, source: 'auto' });
+      // The maker's answer wins over automatic
+      await setArtifactDiscover(id, viewer(sara), { shelf: { shelfId: other } as never }, ctx());
+      expect(await shelfNow()).toMatchObject({ chosen: other, source: 'maker' });
+      // "None (New only)" is an answer: no shelf, and it does not fall back to the automatic one
+      await setArtifactDiscover(id, viewer(sara), { shelf: 'none' }, ctx());
+      expect(await shelfNow()).toMatchObject({ chosen: null, source: 'maker', maker: { state: 'none' } });
+      expect((await listOnDiscover({ shelf: games }, NOW)).items.map((one) => one.subjectId)).not.toContain(id);
+      expect((await inNew()).map((one) => one.subjectId)).toContain(id);
+      // An admin lock wins over the maker, and says who set it
+      await lockShelf(itemId, games, sara.id, NOW);
+      expect(await shelfNow()).toMatchObject({ chosen: games, source: 'lock', lock: { state: 'shelf', shelfId: games, by: { id: sara.id } } });
+      expect((await listOnDiscover({ shelf: games }, NOW)).items.map((one) => one.subjectId)).toContain(id);
+      // The maker may still say what they want; the lock keeps winning
+      await setArtifactDiscover(id, viewer(sara), { shelf: { shelfId: other } as never }, ctx());
+      expect(await shelfNow()).toMatchObject({ chosen: games, source: 'lock' });
+      // A lock on None is a lock too
+      await lockShelf(itemId, null, sara.id, NOW);
+      expect(await shelfNow()).toMatchObject({ chosen: null, source: 'lock', lock: { state: 'none' } });
+      await unlockShelf(itemId, sara.id);
+      expect(await shelfNow()).toMatchObject({ chosen: other, source: 'maker', lock: null });
+      // "Use automatic choice" resets the maker's answer
+      await setArtifactDiscover(id, viewer(sara), { shelf: 'auto' }, ctx());
+      expect(await shelfNow()).toMatchObject({ chosen: games, source: 'auto', maker: { state: 'unanswered', shelfId: null } });
+    });
+
+    it('the SQL that lists a shelf and resolveShelf agree, for every combination', async () => {
+      const [games, other] = [await shelf('games'), await shelf('other')];
+      const retired = await newShelf('Old');
+      await retireShelf(retired.id, null, NOW);
+      const choices = [
+        { auto: null, maker: ['unanswered', null], lock: ['unlocked', null] },
+        { auto: games, maker: ['unanswered', null], lock: ['unlocked', null] },
+        { auto: games, maker: ['none', null], lock: ['unlocked', null] },
+        { auto: games, maker: ['shelf', other], lock: ['unlocked', null] },
+        { auto: games, maker: ['shelf', other], lock: ['shelf', games] },
+        { auto: games, maker: ['shelf', other], lock: ['none', null] },
+        { auto: games, maker: ['shelf', retired.id], lock: ['unlocked', null] },
+        { auto: retired.id, maker: ['unanswered', null], lock: ['unlocked', null] },
+      ] as const;
+      const owner = sara;
+      for (const [index, choice] of choices.entries()) {
+        const id = await artifact(owner);
+        await setArtifactDiscover(id, viewer(owner), { on: true }, ctx());
+        await publishArtifact(id, viewer(owner), { version: 2 }, ctx());
+        await answer(art(id), 2, passes());
+        await prisma.discoverItem.update({
+          where: { artifactId: id },
+          data: { shelfAutoId: choice.auto, makerShelfState: choice.maker[0], makerShelfId: choice.maker[1], lockState: choice.lock[0], lockShelfId: choice.lock[1] },
+        });
+        const facts = { shelfAutoId: choice.auto, makerShelfState: choice.maker[0], makerShelfId: choice.maker[1], lockState: choice.lock[0], lockShelfId: choice.lock[1] };
+        const expected = resolveShelf(facts, new Set([retired.id])).shelfId;
+        const listed = (await inNew()).find((one) => one.subjectId === id);
+        expect({ index, shelfId: listed?.shelfId }).toEqual({ index, shelfId: expected });
+        expect((await discoverStatus(art(id))).shelf.chosen).toBe(expected);
+        if (expected) expect((await listOnDiscover({ shelf: expected }, NOW)).items.map((one) => one.subjectId)).toContain(id);
+      }
+    });
+
+    it('a retired shelf sends its items to New, and nothing is moved for them', async () => {
+      const gone = await newShelf('Soon gone');
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true, shelf: { shelfId: gone.id } as never }, ctx());
+      await publishAndList(id, sara, 2);
+      expect((await listOnDiscover({ shelf: gone.id }, NOW)).items).toHaveLength(1);
+      await retireShelf(gone.id, null, NOW);
+      await retireShelf(gone.id, null, NOW);
+      expect((await listOnDiscover({ shelf: gone.id }, NOW)).items).toHaveLength(0);
+      expect((await inNewFor(art(id))).map((one) => one.shelfId)).toEqual([null]);
+      // The choice is still recorded, so remapping is a deliberate step
+      expect((await discoverStatus(art(id))).shelf.maker).toEqual({ state: 'shelf', shelfId: gone.id });
+      // A retired shelf cannot be picked
+      const another = await artifact(sara);
+      await expect(setArtifactDiscover(another, viewer(sara), { shelf: { shelfId: gone.id } as never }, ctx())).rejects.toBeInstanceOf(DiscoverError);
+    });
+
+    it('a new version clears only the automatic suggestion; the maker’s answer and the lock stay; moving between shelves restarts nothing', async () => {
+      const [games, other] = [await shelf('games'), await shelf('other')];
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true, shelf: { shelfId: other } as never }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      await answer(art(id), 2, passes(games));
+      const itemId = (await discoverStatus(art(id))).itemId!;
+      await lockShelf(itemId, games, sara.id, NOW);
+      const before = await listing(art(id), 2);
+      // Moving between shelves: only the shelf columns change
+      await setArtifactDiscover(id, viewer(sara), { shelf: 'none' }, ctx());
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'on_discover', epoch: before!.epoch });
+      await setArtifactDiscover(id, viewer(sara), { shelf: { shelfId: other } as never }, ctx());
+      // A new version
+      await publishArtifact(id, viewer(sara), { version: 3 }, ctx());
+      const status = await discoverStatus(art(id));
+      expect(status.shelf).toMatchObject({ auto: null, maker: { state: 'shelf', shelfId: other }, lock: { state: 'shelf', shelfId: games } });
+      // Every move was logged, with no content in it
+      const events = await prisma.discoverEvent.findMany({ where: { itemId }, orderBy: { createdAt: 'asc' } });
+      expect(events.filter((one) => one.kind === 'listing').length).toBeGreaterThanOrEqual(4);
+      expect(events.some((one) => one.kind === 'lock')).toBe(true);
+      expect(JSON.stringify(events.map((one) => one.data))).not.toMatch(/Quest board|<p>/);
+    });
+
+    it('is managed by super admins only, through the admin routes', async () => {
+      (getSessionUser as jest.Mock).mockResolvedValue({ id: sara.id, email: sara.email, name: 'x', isSuperAdmin: false });
+      expect((await getShelves(call('GET', '/api/admin/discover/shelves'))).status).toBe(403);
+      expect((await postShelf(call('POST', '/api/admin/discover/shelves', { slug: `x-${tag}`, labelEn: 'X', labelAr: 'س' }))).status).toBe(403);
+      const before = process.env.SUPER_ADMINS;
+      process.env.SUPER_ADMINS = sara.email;
+      try {
+        const made = await postShelf(call('POST', '/api/admin/discover/shelves', { slug: `route-${tag}`, labelEn: 'Route', labelAr: 'مسار' }));
+        expect(made.status).toBe(201);
+        shelvesMade.push((await made.json()).shelf.id);
+        const bad = await postShelf(call('POST', '/api/admin/discover/shelves', { slug: 'Not A Slug', labelEn: 'X', labelAr: 'س' }));
+        expect(bad.status).toBe(400);
+      } finally {
+        if (before === undefined) delete process.env.SUPER_ADMINS;
+        else process.env.SUPER_ADMINS = before;
+      }
+    });
+  });
+});
+
+const call = (method: string, url: string, body?: unknown) =>
+  new NextRequest(`http://localhost${url}`, { method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+
+/** Sara shares her Brick as a template, as the maker does: read the look, then share what was read. Returns the template's id. */
+async function share(botId: string, owner: Person, choices: Partial<ShareChoices> = {}): Promise<string> {
+  const full: ShareChoices = { leaveOutLook: false, optionalNeeds: [], routines: [], audience: 'everyone', ...choices };
+  const looked = await lookAtTemplate(botId, owner.id, full);
+  if (!looked.ok) throw new Error(looked.error);
+  const shared = await shareTemplate(botId, owner.id, { ...full, token: looked.look.token });
+  if (!shared.ok) throw new Error(shared.error);
+  return (await prisma.brickTemplate.findUniqueOrThrow({ where: { botId } })).id;
+}

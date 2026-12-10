@@ -9,6 +9,7 @@ import { stopComputerWork } from '@/lib/computer';
 import { purgeBrick, sweepPurges } from '@/lib/brick-purge';
 import { listBricks, listDeletedBricks, type BrickCard, type DeletedBrickCard } from '@/lib/brick-default';
 import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
+import { reconcileDiscover } from '@/lib/discover';
 
 /**
  * Deleting a Brick, with Undo (game #1996).
@@ -63,6 +64,9 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
       await pauseItemsOfDeletedBrick(tx, brickId);
       // Its run of refused replies goes with it: Undo gives the Brick back to a key that has not refused it since
       await clearBrickRefusals(brickId, tx);
+      // A Brick that waits deleted is not on Discover: its template's listing is off in the same step (Undo checks it again)
+      const template = await tx.brickTemplate.findUnique({ where: { botId: brickId }, select: { id: true } });
+      if (template) await reconcileDiscover(tx, { kind: 'brick_template', id: template.id }, { now });
     }
     return marked.length > 0;
   });
@@ -79,11 +83,18 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
  * Brick, back already.
  */
 export async function undoBrickDelete(brickId: string, ownerId: string, now: Date = new Date()): Promise<BrickCard | null> {
-  await prisma.$executeRaw(Prisma.sql`
-    UPDATE "bots"
-    SET "enabled" = COALESCE("enabled_before_delete", true), "deleted_at" = NULL, "gone_at" = NULL, "enabled_before_delete" = NULL,
-        "updated_by_id" = ${ownerId}, "updated_at" = ${now}
-    WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "deleted_at" IS NOT NULL AND "gone_at" > ${now}`);
+  await prisma.$transaction(async (tx) => {
+    const back = await tx.$executeRaw(Prisma.sql`
+      UPDATE "bots"
+      SET "enabled" = COALESCE("enabled_before_delete", true), "deleted_at" = NULL, "gone_at" = NULL, "enabled_before_delete" = NULL,
+          "updated_by_id" = ${ownerId}, "updated_at" = ${now}
+      WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "deleted_at" IS NOT NULL AND "gone_at" > ${now}`);
+    if (back > 0) {
+      // Its template (if it was on Discover) is a candidate again: a new check, never the old listing back
+      const template = await tx.brickTemplate.findUnique({ where: { botId: brickId }, select: { id: true } });
+      if (template) await reconcileDiscover(tx, { kind: 'brick_template', id: template.id }, { now });
+    }
+  });
   return (await listBricks(ownerId)).find((card) => card.id === brickId) ?? null;
 }
 
