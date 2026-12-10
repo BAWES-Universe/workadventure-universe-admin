@@ -36,7 +36,7 @@ import { Agent37Error, Agent37Unreached, TurnNotSent } from '@/lib/agent37/clien
 import { fenceMachine, finishJob, finishJobUnder, recordFinishIntent, settleTurnHold, underTurnHold, wakeIfStopped, setLeaderStopTimesForTests, giveComputer, handBack, runnableJobs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
 import { verifyJobToken } from '@/lib/computer-token';
 import { cutoffLockKey, lockCutoff, readFaultRows, recordFaults } from '@/lib/computer-faults';
-import { removeCommand } from '@/lib/computer-job-files';
+import { removeCommand, strayCommand } from '@/lib/computer-job-files';
 import { cancelJobTurn, prepareJob, reattachJobTurn, startTurn } from '@/lib/computer-broker';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -124,6 +124,20 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       expect(await prepareJob(next.job.id, RELAY, NOW)).toMatchObject({ ok: true });
       expect(fake.commands.some((entry) => entry.command === removeCommand(old))).toBe(true);
       expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: left.id } })).state).toBe('removed');
+    });
+
+    it('takes off the copy folders no job still going owns before the key is written (a restored snapshot can bring one back), and the key write is still the last command', async () => {
+      const { jobId } = await running();
+      fake.commands.length = 0;
+      expect(await prepareJob(jobId, RELAY, NOW)).toMatchObject({ ok: true });
+      const strayAt = fake.commands.findIndex((entry) => entry.command === strayCommand([jobId]));
+      expect(strayAt).toBeGreaterThanOrEqual(0);
+      expect(fake.commands.at(-1)?.command).toContain('relay.json');
+      expect(strayAt).toBeLessThan(fake.commands.length - 1);
+      // a machine that cannot answer it is no reason to fail the prepare
+      const again = await running();
+      fake.execAnswer = (command) => (command === strayCommand([again.jobId]) ? { exitCode: 3 } : {});
+      expect(await prepareJob(again.jobId, RELAY, NOW)).toMatchObject({ ok: true });
     });
 
     it('writes a new key and the relay’s address onto the machine, and the key is good', async () => {

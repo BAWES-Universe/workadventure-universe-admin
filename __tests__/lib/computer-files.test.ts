@@ -35,9 +35,9 @@ describe('the list of files on a computer', () => {
     expect(readFilesList({ items: [{ path: 'a', bytes: 1, modifiedAt: 'x' }, { path: 5 }], more: true, listedAt: 'y' })).toEqual({ items: [{ path: 'a', bytes: 1, modifiedAt: 'x' }], more: true, listedAt: 'y' });
   });
 
-  it('never lists the chat files copied onto the computer for a job (Inputs/<job id>/...), and keeps the person\'s own files under Inputs', () => {
+  it('lists what the shell lists: the pruning of chat copies is the shell\'s (Inputs/<job id> holding Orbit\'s mark), the parser never guesses by name', () => {
     const job = '0b8f3c1e-5d2a-4c7b-9e11-3a6f2d8c4b70';
-    const list = parseFilesList(`5\t1794679965.9\tInputs/${job}/review-pack.zip\n3\t1794679000.1\tnotes.txt\n7\t1794679001.1\tInputsAndMore/a.txt\n8\t1794679004.1\tInputs/.ended-${job}\n4\t1794679002.1\tInputs/notes.txt\n6\t1794679003.1\tInputs/mine/data.csv\n`, NOW);
-    expect(list.items.map((entry) => entry.path)).toEqual(['notes.txt', 'InputsAndMore/a.txt', 'Inputs/notes.txt', 'Inputs/mine/data.csv']);
+    const list = parseFilesList(`3\t1794679000.1\tnotes.txt\n7\t1794679001.1\tInputsAndMore/a.txt\n4\t1794679002.1\tInputs/notes.txt\n6\t1794679003.1\tInputs/mine/data.csv\n9\t1794679004.1\tInputs/${job}/my-own.txt\n`, NOW);
+    expect(list.items.map((entry) => entry.path)).toEqual(['notes.txt', 'InputsAndMore/a.txt', 'Inputs/notes.txt', 'Inputs/mine/data.csv', `Inputs/${job}/my-own.txt`]);
   });
 });

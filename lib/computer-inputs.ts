@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db';
-import { removeCommand } from '@/lib/computer-job-files';
+import { removeCommand, strayCommand } from '@/lib/computer-job-files';
 
 /** Cleanup of leftover copies of ended jobs: this many folders in a page, and at most this many pages in one run (more is left for the next job's end and said so). */
 const CLEANUP_PAGE = 10;
@@ -44,4 +44,19 @@ export async function sweepLeftoverInputs(
   // The last page was taken: only a job that is still waiting makes it "not clean" (a backlog of exactly the pages' size is clean)
   if (!incomplete && (await prisma.computerJobInput.findFirst({ where: waiting(), select: { id: true } }))) incomplete = true;
   return incomplete;
+}
+
+/**
+ * Takes off the computer every copy folder of Orbit's that no job of this Brick that is still going owns (see `strayCommand`): a restore from a saved copy of the disk can bring back the folder of a job that ended after the copy was
+ * taken, and the database's `removed` says nothing about what is on the machine. Run before a job works on the machine, with a short time of its own. True when the machine answered that nothing of that kind is left.
+ */
+export async function sweepStrayInputs(
+  botId: string,
+  provider: { exec: (ref: string, command: string, options?: { timeoutMs?: number }) => Promise<{ exitCode: number }> },
+  ref: string,
+  budgetMs: number = 5_000
+): Promise<boolean> {
+  const going = await prisma.computerJob.findMany({ where: { botId, status: { notIn: ['done', 'stopped', 'failed'] } }, select: { id: true } });
+  const answer = await provider.exec(ref, strayCommand(going.map((job) => job.id)), { timeoutMs: Math.max(1_000, budgetMs) }).catch(() => null);
+  return answer?.exitCode === 0;
 }
