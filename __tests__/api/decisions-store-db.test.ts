@@ -108,6 +108,37 @@ run('Universe AI Decisions on the Prisma store', () => {
     expect(claims.filter((claim) => claim !== null)).toHaveLength(1);
   });
 
+  it('two validations of two settings at once: neither is left Validating, and the Candidate is one of them', async () => {
+    const x = await config.save('picture-check', { providerId: SERVER_A, protocol: 'decision', model: 'model-vision', policyVersion: 'p1' }, 'admin');
+    const y = await config.save('picture-check', { providerId: SERVER_B, protocol: 'structured-chat', model: 'model-vision-b', policyVersion: 'p1' }, 'admin');
+    await Promise.allSettled([config.validate('picture-check', x.id, 'a'), config.validate('picture-check', y.id, 'b')]);
+    const states = (await store.listRevisions('picture-check')).map((revision) => revision.state);
+    expect(states).not.toContain('validating');
+    const slot = await store.getSlot('picture-check');
+    expect([x.id, y.id]).toContain(slot.candidateRevisionId);
+    expect(states.filter((state) => state === 'candidate')).toHaveLength(1);
+  });
+
+  it('many callers enqueueing at once never go past the bound', async () => {
+    const bounded = createEngine({ store, gate, timeoutMs: 500, maxOpenJobs: 3, logger: { warn: () => undefined } });
+    await prisma.decisionJob.deleteMany({ where: { slot: 'discover-check' } });
+    const results = await Promise.all(Array.from({ length: 10 }, (_, i) => bounded.enqueue('discover-check', `bound-${i}`, 'fp')));
+    expect(results.filter((result) => result.status === 'queued')).toHaveLength(3);
+    expect(results.filter((result) => result.status === 'refused')).toHaveLength(7);
+    expect(await store.countOpenJobs('discover-check')).toBe(3);
+  });
+
+  it('a worker that lost its claim cannot change the job, and a settled verdict is kept on the job', async () => {
+    await prisma.decisionJob.deleteMany({ where: { slot: 'discover-check' } });
+    gate.put(subjectOf('claim-1', 'A game.'));
+    await engine.enqueue('discover-check', 'claim-1', 'fp-claim-1-1');
+    const job = await store.claimNext('discover-check', 'live', new Date(), 300_000);
+    expect(job?.attempts).toBe(1);
+    expect(await store.updateJob(job?.id as string, { status: 'done' }, ['running'], 7)).toBe(false);
+    expect(await store.updateJob(job?.id as string, { status: 'queued', verdict: { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: 'games', retry: false } }, ['running'], 1)).toBe(true);
+    expect(await store.getJob(job?.id as string)).toMatchObject({ status: 'queued', verdict: { kind: 'eligible', shelf: 'games' } });
+  });
+
   it('a transaction that fails moves nothing', async () => {
     const before = await store.getSlot('picture-check');
     await expect(

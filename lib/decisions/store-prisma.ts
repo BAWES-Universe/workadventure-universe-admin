@@ -1,12 +1,12 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
-import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport } from '@/lib/decisions/types';
+import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict } from '@/lib/decisions/types';
 import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
-const toRevision = (row: { id: string; slot: string; number: number; state: string; providerId: string; protocol: string; model: string; policyVersion: string; fallback: Prisma.JsonValue; capabilities: Prisma.JsonValue; validation: Prisma.JsonValue; createdById: string | null; createdAt: Date; validatedAt: Date | null }): RevisionRecord => {
+const toRevision = (row: { id: string; slot: string; number: number; state: string; providerId: string; protocol: string; model: string; policyVersion: string; fallback: Prisma.JsonValue; capabilities: Prisma.JsonValue; validation: Prisma.JsonValue; createdById: string | null; createdAt: Date; validatedAt: Date | null; validatingSince: Date | null }): RevisionRecord => {
   const fallback = row.fallback as FallbackConfig | null;
   return {
     id: row.id,
@@ -23,10 +23,11 @@ const toRevision = (row: { id: string; slot: string; number: number; state: stri
     createdById: row.createdById,
     createdAt: row.createdAt,
     validatedAt: row.validatedAt,
+    validatingSince: row.validatingSince,
   };
 };
 
-const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string; fingerprint: string; dedupeKey: string; revisionId: string | null; status: string; attempts: number; runAfter: Date; createdAt: Date; updatedAt: Date }): JobRecord => ({
+const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string; fingerprint: string; dedupeKey: string; revisionId: string | null; status: string; attempts: number; verdict: Prisma.JsonValue; runAfter: Date; createdAt: Date; updatedAt: Date }): JobRecord => ({
   id: row.id,
   slot: row.slot as DecisionSlotId,
   mode: row.mode === 'shadow' ? 'shadow' : 'live',
@@ -36,6 +37,7 @@ const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string
   revisionId: row.revisionId,
   status: row.status as JobStatus,
   attempts: row.attempts,
+  verdict: row.verdict && typeof row.verdict === 'object' ? (row.verdict as unknown as Verdict) : null,
   runAfter: row.runAfter,
   createdAt: row.createdAt,
   updatedAt: row.updatedAt,
@@ -96,6 +98,7 @@ function build(db: Db): DecisionStore {
       if (patch.capabilities !== undefined) data.capabilities = json(patch.capabilities);
       if (patch.validation !== undefined) data.validation = json(patch.validation);
       if (patch.validatedAt !== undefined) data.validatedAt = patch.validatedAt;
+      if (patch.validatingSince !== undefined) data.validatingSince = patch.validatingSince;
       const result = await db.decisionRevision.updateMany({ where: { id, ...(from ? { state: from } : {}) }, data });
       return result.count === 1;
     },
@@ -122,12 +125,22 @@ function build(db: Db): DecisionStore {
       const row = await db.decisionJob.findUnique({ where: { id } });
       return row ? toJob(row) : null;
     },
-    async updateJob(id, patch, from) {
+    async updateJob(id, patch, from, claim) {
       const result = await db.decisionJob.updateMany({
-        where: { id, status: { in: from } },
-        data: { ...(patch.status ? { status: patch.status } : {}), ...(patch.revisionId !== undefined ? { revisionId: patch.revisionId } : {}), ...(patch.runAfter ? { runAfter: patch.runAfter } : {}), ...(patch.resetAttempts ? { attempts: 0 } : {}) },
+        where: { id, status: { in: from }, ...(claim !== undefined ? { attempts: claim } : {}) },
+        data: {
+          ...(patch.status ? { status: patch.status } : {}),
+          ...(patch.revisionId !== undefined ? { revisionId: patch.revisionId } : {}),
+          ...(patch.runAfter ? { runAfter: patch.runAfter } : {}),
+          ...(patch.resetAttempts ? { attempts: 0 } : {}),
+          ...(patch.verdict !== undefined ? { verdict: json(patch.verdict) } : {}),
+        },
       });
       return result.count === 1;
+    },
+    async lockSlotJobs(slot) {
+      // Only meaningful inside a transaction (the lock lasts until it ends)
+      await db.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`decision-jobs:${slot}`}))::text`;
     },
     async countOpenJobs(slot) {
       return db.decisionJob.count({ where: { slot, status: { in: ['queued', 'running', 'waiting'] } } });

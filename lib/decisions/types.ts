@@ -31,11 +31,13 @@ export interface DecisionInput {
   slot: DecisionSlotId;
   subjectRef: string;
   fingerprint: string;
-  /** Bounded text of the version (title, description, readable text). */
+  /** Bounded text of the version (title, description, readable text). The engine cuts it to MAX_TEXT_CHARS. */
   text: string;
   textTruncated: boolean;
   /** Media the route is asked to read, by reference; never bytes in a log. */
   media: Array<{ kind: Exclude<Modality, 'text'>; ref: string }>;
+  /** Some of the version's media was left out (more than the engine reads at once): what was not read is not covered. */
+  mediaTruncated: boolean;
   /** What must be covered before an automatic pass counts. Text is always in it for the Discover check. */
   required: Modality[];
   policyVersion: string;
@@ -128,6 +130,7 @@ export interface RevisionRecord {
   createdById: string | null;
   createdAt: Date;
   validatedAt: Date | null;
+  validatingSince: Date | null;
 }
 
 export interface ValidationReport {
@@ -157,6 +160,8 @@ export interface JobRecord {
   revisionId: string | null;
   status: JobStatus;
   attempts: number;
+  /** The settled verdict, kept when only the hand-over is left to retry. */
+  verdict: Verdict | null;
   runAfter: Date;
   createdAt: Date;
   updatedAt: Date;

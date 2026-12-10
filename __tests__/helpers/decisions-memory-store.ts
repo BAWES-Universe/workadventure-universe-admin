@@ -16,8 +16,22 @@ export class MemoryDecisionStore implements DecisionStore {
     this.providers.set(id, { id, name });
   }
 
+  /** As a SQL transaction does: when the work throws, everything it changed is put back. */
   async transaction<T>(work: (store: DecisionStore) => Promise<T>): Promise<T> {
-    return work(this);
+    const snapshot = structuredClone({ slots: this.slots, revisions: this.revisions, events: this.events, jobs: this.jobs, logs: this.logs });
+    try {
+      return await work(this);
+    } catch (error) {
+      this.slots = snapshot.slots;
+      this.revisions = snapshot.revisions;
+      this.events = snapshot.events;
+      this.jobs = snapshot.jobs;
+      this.logs = snapshot.logs;
+      throw error;
+    }
+  }
+  async lockSlotJobs(): Promise<void> {
+    // Nothing runs between an await and the next in these tests unless a test makes it
   }
   async getSlot(slot: DecisionSlotId): Promise<SlotRecord> {
     if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null });
@@ -42,7 +56,7 @@ export class MemoryDecisionStore implements DecisionStore {
   }
   async createRevision(revision: NewRevision) {
     const number = this.revisions.filter((existing) => existing.slot === revision.slot).length + 1;
-    const created: RevisionRecord = { ...revision, id: `rev-${this.revisions.length + 1}`, number, state: 'saved', capabilities: null, validation: null, createdAt: this.now(), validatedAt: null };
+    const created: RevisionRecord = { ...revision, id: `rev-${this.revisions.length + 1}`, number, state: 'saved', capabilities: null, validation: null, createdAt: this.now(), validatedAt: null, validatingSince: null };
     this.revisions.push(created);
     return { ...created };
   }
@@ -67,7 +81,7 @@ export class MemoryDecisionStore implements DecisionStore {
   }
   async createJob(job: NewJob) {
     if (this.jobs.some((existing) => existing.dedupeKey === job.dedupeKey)) throw new Error('unique');
-    const created: JobRecord = { ...job, id: `job-${this.jobs.length + 1}`, attempts: 0, createdAt: this.now(), updatedAt: this.now() };
+    const created: JobRecord = { ...job, id: `job-${this.jobs.length + 1}`, attempts: 0, verdict: null, createdAt: this.now(), updatedAt: this.now() };
     this.jobs.push(created);
     return { ...created };
   }
@@ -75,9 +89,10 @@ export class MemoryDecisionStore implements DecisionStore {
     const found = this.jobs.find((job) => job.id === id);
     return found ? { ...found } : null;
   }
-  async updateJob(id: string, patch: JobPatch, from: JobStatus[]) {
+  async updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number) {
     const found = this.jobs.find((job) => job.id === id);
-    if (!found || !from.includes(found.status)) return false;
+    if (!found || !from.includes(found.status) || (claim !== undefined && found.attempts !== claim)) return false;
+    if (patch.verdict !== undefined) found.verdict = patch.verdict;
     if (patch.status) found.status = patch.status;
     if (patch.revisionId !== undefined) found.revisionId = patch.revisionId;
     if (patch.runAfter) found.runAfter = patch.runAfter;

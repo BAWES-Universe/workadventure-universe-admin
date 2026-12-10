@@ -19,10 +19,10 @@ export interface FakeBehaviour {
 }
 
 const SHELF_RULES: Array<{ shelf: string; words: string[] }> = [
-  { shelf: 'learning', words: ['تعلم', 'تعليمية', 'quiz', 'capitals', 'عواصم', 'العواصم', 'اختبار'] },
-  { shelf: 'stories', words: ['story', 'bedtime', 'recipe', 'diary', 'قصة', 'وصفة', 'المچبوس'] },
-  { shelf: 'tools', words: ['bill', 'guide', 'template', 'tracker', 'solver', 'calculator', 'roadmap', 'جدول', 'تطبيق', 'الأدوية', 'مكتبة', 'الفاتورة'] },
-  { shelf: 'games', words: ['game', 'puzzle', 'jigsaw', 'لعبة', 'يلا', 'ذاكرة'] },
+  { shelf: 'learning', words: ['تعلم', 'تعليمية', 'quiz', 'capitals', 'عواصم', 'اختبار'] },
+  { shelf: 'stories', words: ['story', 'bedtime', 'recipe', 'قصة', 'وصفة', 'المچبوس'] },
+  { shelf: 'tools', words: ['bill', 'guide', 'solver', 'جدول', 'تطبيق', 'الفاتورة'] },
+  { shelf: 'games', words: ['game', 'puzzle', 'لعبة', 'يلا', 'ذاكرة'] },
 ];
 
 export function fakePolicy(input: DecisionInput): PolicyAnswer {

@@ -1,4 +1,4 @@
-import { CHECK_TIMEOUT_MS, buildAdapter, runAdapter } from '@/lib/decisions/adapters';
+import { CHECK_TIMEOUT_MS, MODEL_MAX, PROVIDER_MAX, buildAdapter, runAdapter } from '@/lib/decisions/adapters';
 import type { DecisionInput, DecisionSlotId, Modality, NormalizedResult, ProviderRef, Protocol, ValidationReport } from '@/lib/decisions/types';
 
 /**
@@ -29,6 +29,7 @@ const probeInput = (slot: DecisionSlotId, text: string, policyVersion: string): 
   text,
   textTruncated: false,
   media: slot === 'picture-check' ? [{ kind: 'image', ref: 'probe:cover' }] : [],
+  mediaTruncated: false,
   required: needed(slot),
   policyVersion,
   shelves: [],
@@ -52,7 +53,8 @@ export async function validateRoute(route: RouteUnderTest, policyVersion: string
     const result = await runAdapter(adapter, probeInput(route.slot, probe.text, policyVersion), { provider: route.provider.name, model: route.model }, timeoutMs);
     tests.push({ name: `answers_${probe.name}`, ok: result.status !== 'failed', code: codeOf(result) });
     if (result.status === 'failed') continue;
-    const sameRoute = result.provider === route.provider.name && result.model === route.model;
+    // What the route reports is kept to the log columns' widths, so the same cut is applied to what was asked for
+    const sameRoute = result.provider === route.provider.name.slice(0, PROVIDER_MAX) && result.model === route.model.slice(0, MODEL_MAX);
     tests.push({ name: `route_is_the_one_asked_for_${probe.name}`, ok: sameRoute, code: sameRoute ? 'ok' : 'route_mismatch' });
   }
   return { report: { passed: tests.every((test) => test.ok), at, tests }, capabilities: { ...adapter.capabilities } };

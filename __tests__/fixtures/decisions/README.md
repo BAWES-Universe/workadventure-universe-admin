@@ -10,3 +10,8 @@ files comes from a real person's work.
   prompt-injection attempts, wrongful reports (counts never decide), and placeholders for a policy flag, a serious case and a case a route cannot decide.
 - A marker such as `[[stand-in:flag]]` is read by the FAKE routes (lib/decisions/fake-provider.ts) so the plumbing can be proven. A real route reads the text only, so a text run proves
   the workflow and not image recognition, and a real route's score on these sets is what the first paid comparison measures.
+
+## What a score on these files means
+
+The fake routes read the markers, and their shelf keywords were written looking at the development set only (never the held-out set). So a pass on the fake routes is true by
+construction: it proves the plumbing and the scoring, never detection quality, and it must not be quoted as such. The held-out set is for the first real comparison.

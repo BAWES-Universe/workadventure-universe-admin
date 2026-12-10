@@ -11,6 +11,7 @@ import type {
   RevisionState,
   SlotRecord,
   ValidationReport,
+  Verdict,
 } from '@/lib/decisions/types';
 
 export interface NewRevision {
@@ -28,6 +29,7 @@ export interface RevisionPatch {
   capabilities?: Partial<Record<Modality, boolean>> | null;
   validation?: ValidationReport | null;
   validatedAt?: Date | null;
+  validatingSince?: Date | null;
 }
 
 export interface SlotPatch {
@@ -52,6 +54,7 @@ export interface JobPatch {
   revisionId?: string | null;
   runAfter?: Date;
   resetAttempts?: boolean;
+  verdict?: Verdict | null;
 }
 
 export interface ChangeEvent {
@@ -85,8 +88,13 @@ export interface DecisionStore {
   findJobByKey(dedupeKey: string): Promise<JobRecord | null>;
   createJob(job: NewJob): Promise<JobRecord>;
   getJob(id: string): Promise<JobRecord | null>;
-  /** Changes a job only while it is in `from`; false otherwise. */
-  updateJob(id: string, patch: JobPatch, from: JobStatus[]): Promise<boolean>;
+  /**
+   * Changes a job only while it is in `from`, and, when `claim` is given, only while it is still the claim that worker took (the attempt
+   * number the claim counted): a worker whose job was put back in line and taken by another can no longer change it. False otherwise.
+   */
+  updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number): Promise<boolean>;
+  /** Holds the slot's job list for the rest of the transaction, so counting the open jobs and adding one cannot race. */
+  lockSlotJobs(slot: DecisionSlotId): Promise<void>;
   /** Jobs that hold room in the queue: queued, running or waiting. */
   countOpenJobs(slot: DecisionSlotId): Promise<number>;
   /** Takes the oldest due queued job (or a running one whose worker went away) and marks it running, counting the attempt. */

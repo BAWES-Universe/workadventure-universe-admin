@@ -66,7 +66,7 @@ export interface World {
   goLive(slot: DecisionSlotId, providerId: string, model: string, options?: { protocol?: 'decision' | 'structured-chat'; fallback?: { providerId: string; protocol: 'decision' | 'structured-chat'; model: string } }): Promise<string>;
 }
 
-export function makeWorld(options: { maxOpenJobs?: number; maxAttempts?: number } = {}): World {
+export function makeWorld(options: { maxOpenJobs?: number; maxAttempts?: number; gateTimeoutMs?: number } = {}): World {
   clearAdapters();
   const store = new MemoryDecisionStore();
   store.addProvider('prov-a', 'fake-a');

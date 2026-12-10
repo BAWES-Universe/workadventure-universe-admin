@@ -4769,6 +4769,8 @@ model DecisionRevision {
   createdById   String?   @map("created_by_id")
   createdAt     DateTime  @default(now()) @map("created_at")
   validatedAt   DateTime? @map("validated_at")
+  // When the route tests started: a setting stuck in Validating (a request that died) is taken again after a few minutes
+  validatingSince DateTime? @map("validating_since")
 
   @@unique([slot, number])
   @@index([slot, state])
@@ -4803,6 +4805,8 @@ model DecisionJob {
   // queued, running, waiting (no live route yet), done, stale, failed
   status      String    @db.VarChar(10)
   attempts    Int       @default(0)
+  // The verdict once it is settled and waits only to be handed on (a failed hand-over is retried without asking the route again). Codes only, never content
+  verdict     Json?
   runAfter    DateTime  @default(now()) @map("run_after")
   createdAt   DateTime  @default(now()) @map("created_at")
   updatedAt   DateTime  @updatedAt @map("updated_at")

@@ -10,6 +10,7 @@ const input = (extra: Partial<DecisionInput> = {}): DecisionInput => ({
   text: 'A word search game.',
   textTruncated: false,
   media: [],
+  mediaTruncated: false,
   required: ['text'],
   policyVersion: 'p1',
   shelves: ['games', 'tools'],

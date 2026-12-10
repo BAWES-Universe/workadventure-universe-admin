@@ -22,11 +22,15 @@ import type {
 
 /** A route that failed to answer. The code is all that is kept: a provider's own message may echo what it was given. */
 export class AdapterError extends Error {
+  public readonly code: string;
   constructor(
-    public readonly code: string,
+    code: string,
     public readonly retryable: boolean,
   ) {
-    super(code);
+    // A code is a short word (the log columns are 60 characters, and a provider's own message could echo what it was given): anything else is a plain adapter_error
+    const safe = safeReason(code, 'adapter_error');
+    super(safe);
+    this.code = safe;
     this.name = 'AdapterError';
   }
 }
@@ -50,6 +54,10 @@ export function registerAdapter(protocol: Protocol, factory: AdapterFactory): vo
   registry.set(protocol, factory);
 }
 
+export function unregisterAdapter(protocol: Protocol): void {
+  registry.delete(protocol);
+}
+
 export function clearAdapters(): void {
   registry.clear();
 }
@@ -68,6 +76,9 @@ export function describeFallbackContext(fallback: FallbackConfig, provider: Prov
 }
 
 const REASON = /^[a-z0-9_.-]{1,60}$/;
+/** The widths of the log columns for the route that answered. */
+export const PROVIDER_MAX = 100;
+export const MODEL_MAX = 200;
 /** A reason from a route is kept only when it is a short code: a free-text reason could carry what the route read. */
 export function safeReason(value: unknown, fallback = 'unspecified'): string {
   return typeof value === 'string' && REASON.test(value) ? value : fallback;
@@ -154,15 +165,19 @@ export const SHELF_MIN_CONFIDENCE = 0.5;
  */
 export function deriveCoverage(
   capabilities: DecisionAdapter['capabilities'],
-  input: Pick<DecisionInput, 'required' | 'textTruncated' | 'media'>,
+  input: Pick<DecisionInput, 'required' | 'textTruncated' | 'media' | 'mediaTruncated'>,
   stated: Partial<Record<Modality, Coverage>>,
 ): Partial<Record<Modality, Coverage>> {
   const modalities = new Set<Modality>(['text', ...input.required, ...input.media.map((item) => item.kind)]);
+  const given = new Set<Modality>(input.media.map((item) => item.kind));
   const rank: Record<Coverage, number> = { none: 0, partial: 1, full: 2 };
   const out: Partial<Record<Modality, Coverage>> = {};
   for (const modality of modalities) {
     let coverage: Coverage = capabilities[modality] ? 'full' : 'none';
     if (modality === 'text' && input.textTruncated && coverage === 'full') coverage = 'partial';
+    // A picture, sound or video that was never handed over was not read, whatever the route can read
+    if (modality !== 'text' && !given.has(modality)) coverage = 'none';
+    else if (modality !== 'text' && input.mediaTruncated && coverage === 'full') coverage = 'partial';
     const said = stated[modality];
     if (said && rank[said] < rank[coverage]) coverage = said;
     out[modality] = coverage;
@@ -172,6 +187,7 @@ export function deriveCoverage(
 
 export function failureResult(error: unknown, route: { provider: string; model: string }, latencyMs: number): NormalizedResult {
   const known = error instanceof AdapterError ? error : null;
+  const cut = { provider: route.provider.slice(0, PROVIDER_MAX), model: route.model.slice(0, MODEL_MAX) };
   const aborted = error instanceof Error && error.name === 'AbortError';
   const code = known ? known.code : aborted ? 'timeout' : 'adapter_error';
   const retryable = known ? known.retryable : true;
@@ -182,8 +198,8 @@ export function failureResult(error: unknown, route: { provider: string; model: 
     coverage: {},
     uncertainty: null,
     reasonCode: code,
-    provider: route.provider,
-    model: route.model,
+    provider: cut.provider,
+    model: cut.model,
     usage: normalizeUsage(undefined),
     latencyMs,
     error: { code, retryable },
@@ -196,7 +212,7 @@ export function failureResult(error: unknown, route: { provider: string; model: 
  * Only a clean pass over everything required is "answered".
  */
 export function normalizeAnswer(adapter: DecisionAdapter, input: DecisionInput, raw: RawAnswer, latencyMs: number): NormalizedResult {
-  const route = { provider: typeof raw.provider === 'string' ? raw.provider.slice(0, 100) : 'unknown', model: typeof raw.model === 'string' ? raw.model.slice(0, 200) : 'unknown' };
+  const route = { provider: typeof raw.provider === 'string' ? raw.provider.slice(0, PROVIDER_MAX) : 'unknown', model: typeof raw.model === 'string' ? raw.model.slice(0, MODEL_MAX) : 'unknown' };
   const parsed = parseBody(adapter.protocol, raw.body);
   if (!parsed) return failureResult(new AdapterError('bad_schema', false), route, latencyMs);
   const coverage = deriveCoverage(adapter.capabilities, input, parsed.stated);

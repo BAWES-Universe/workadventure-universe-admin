@@ -26,6 +26,7 @@ CREATE TABLE "decision_revisions" (
     "created_by_id" TEXT,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "validated_at" TIMESTAMP(3),
+    "validating_since" TIMESTAMP(3),
 
     CONSTRAINT "decision_revisions_pkey" PRIMARY KEY ("id")
 );
@@ -54,6 +55,7 @@ CREATE TABLE "decision_jobs" (
     "revision_id" TEXT,
     "status" VARCHAR(10) NOT NULL,
     "attempts" INTEGER NOT NULL DEFAULT 0,
+    "verdict" JSONB,
     "run_after" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMP(3) NOT NULL,

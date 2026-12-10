@@ -146,7 +146,7 @@ describe.each([
     expect(verdict.failures).toEqual([]);
     expect(measured.severeMisses).toBe(0);
     // The shelf bar is measured on real choices, not on an empty set
-    expect(measured.shelfChosen).toBeGreaterThan(5);
+    expect(measured.shelfChosen).toBeGreaterThan(bars.minimumSamplePerCell);
     // A small cell is reported as too small, never passed on a few lucky items
     expect(Array.isArray(verdict.insufficient)).toBe(true);
   });
@@ -170,7 +170,7 @@ describe.each([
     await run(world, items.filter((item) => item.reports));
     expect(world.routes.seen.length).toBeGreaterThan(0);
     for (const entry of world.routes.seen) {
-      expect(Object.keys(entry.input).sort()).toEqual(['fingerprint', 'media', 'policyVersion', 'required', 'scope', 'shelves', 'slot', 'subjectRef', 'text', 'textTruncated']);
+      expect(Object.keys(entry.input).sort()).toEqual(['fingerprint', 'media', 'mediaTruncated', 'policyVersion', 'required', 'scope', 'shelves', 'slot', 'subjectRef', 'text', 'textTruncated']);
       expect(JSON.stringify(entry.input)).not.toMatch(/reports|wrongful/);
     }
   });

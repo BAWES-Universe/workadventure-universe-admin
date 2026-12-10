@@ -13,11 +13,14 @@ const clean = (shelf: string | null, reasonCode: string): Verdict => ({ kind: 'e
 const waiting = (reasonCode: string, retry: boolean): Verdict => ({ kind: 'wait', reasonCode, severity: null, shelf: null, retry });
 const refused = (reasonCode: string, severity: Verdict['severity']): Verdict => ({ kind: 'not_listed', reasonCode, severity, shelf: null, retry: false });
 
+/** What a version under a hold gets, whatever any route said before. */
+export const heldVerdict = (severity: Verdict['severity'] = null): Verdict => refused('held', severity);
+
 export function decideVerdict(input: { held: boolean; primary: NormalizedResult; fallback: NormalizedResult | null }): Verdict {
   const { primary, fallback } = input;
   const severity = (result: NormalizedResult): Verdict['severity'] => (result.policy === 'severe' ? 'severe' : 'flag');
   // A hold is only ever released by a person, so no answer, from any route, makes a held version eligible
-  if (input.held) return refused('held', primary.status === 'rejected' ? severity(primary) : null);
+  if (input.held) return heldVerdict(primary.status === 'rejected' ? severity(primary) : null);
   if (primary.status === 'failed') return waiting(primary.reasonCode, primary.error?.retryable ?? true);
   // A finding is final: it is never put to a second model that could clear it
   if (primary.status === 'rejected') return refused(primary.reasonCode, severity(primary));
