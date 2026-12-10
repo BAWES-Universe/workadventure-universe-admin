@@ -13,6 +13,7 @@ import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
+import { waitForLockWait } from '../helpers/wait-for-lock';
 import { giveComputer, handBack, handBackWhenScreenGone, recoverControl, remindWaitingJobs, requestHandover, screenIsGone, startJob, takeOver } from '@/lib/computer';
 import { authorizeHumanInput, beginTransition, CONTROL_TIMING, readControl } from '@/lib/computer-control';
 import { keepReportTold, reportsToTell } from '@/lib/computer-report';
@@ -208,7 +209,8 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       });
       await holds;
       const back = handBackWhenScreenGone(sara.brickId);
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      // Proof that the hand back is really waiting for the job's row (so its first look is behind it), not a delay that may be too short
+      await waitForLockWait(prisma, '%computer_jobs%FOR UPDATE%');
       // The person's screen asks for input now (a named socket, fully written) and only then does the hand back get the rows
       await prisma.brickInputSocket.create({ data: { id: 'sock-between', botId: sara.brickId, epoch, until: new Date(Date.now() + 8000) } });
       release();
@@ -266,6 +268,18 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect((await mine(jobId)).map((one) => one.kind)).toEqual(['screen_back']);
     });
 
+    it('the line is kept too when the job is already Brick’s again but the computer is still going back (the wake is pending), and said once the return is done', async () => {
+      const { sara, jobId } = await held(5);
+      const row = await readControl(sara.brickId);
+      expect(await beginTransition(sara.brickId, 'human_ready', row?.epoch ?? 0, 'returning')).not.toBeNull();
+      await prisma.computerJob.update({ where: { id: jobId }, data: { control: 'brick' } });
+      await prisma.computerJobTelling.create({ data: { jobId, seq: 1, kind: 'screen_back', createdAt: NOW } });
+      expect(await mine(jobId)).toEqual([]);
+      expect((await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId } })).staleAt).toBeNull();
+      await prisma.brickComputer.updateMany({ where: { botId: sara.brickId }, data: { controlState: 'agent' } });
+      expect((await mine(jobId)).map((one) => one.kind)).toEqual(['screen_back']);
+    });
+
     it('the person’s own Hand back is never told back to them, and writes no line', async () => {
       const { sara, jobId } = await held(5);
       expect((await handBack(sara.brickId, sara.id)).ok).toBe(true);
@@ -285,6 +299,20 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect(needs).toMatchObject({ kind: 'needs', waitingFor: 'signin', seq: 1, screenYours: true });
       await keepReportTold(jobId, 'needs', needs.seq);
       expect(await mine(jobId)).toEqual([]);
+    });
+  });
+
+  describe('a wait whose take over was blocked', () => {
+    it('is told, but never as a screen that is the person’s: the computer is still being checked and refuses input', async () => {
+      const { sara, jobId } = await running();
+      await requestHandover(jobId, 'signin', NOW);
+      await takeOver(sara.brickId, sara.id, NOW);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'fencing' } });
+      const [needs] = await mine(jobId);
+      expect(needs).toMatchObject({ kind: 'needs', waitingFor: 'signin' });
+      expect(needs.screenYours).toBeUndefined();
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready' } });
+      expect((await mine(jobId))[0]).toMatchObject({ screenYours: true });
     });
   });
 
@@ -334,6 +362,18 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       await prisma.computerJob.update({ where: { id: jobId }, data: { stretchStarted: new Date(NOW.getTime() + 1000) } });
       expect(await mine(jobId, NOW)).toEqual([]);
       expect((await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId } })).staleAt).not.toBeNull();
+    });
+
+    it('waits that already had their reminder never take the places of the batch: a later wait still gets its own', async () => {
+      const older = await waiting(8, 'older');
+      const newer = await waiting(6, 'newer');
+      // One place in the batch: the older wait is reminded first
+      expect(await remindWaitingJobs(NOW, 10, 1)).toBe(1);
+      expect((await tellings(older.jobId)).map((one) => one.kind)).toEqual(['reminder']);
+      // The next sweep passes over it and reaches the newer one, though the older still matches the window
+      expect(await remindWaitingJobs(NOW, 10, 1)).toBe(1);
+      expect((await tellings(newer.jobId)).map((one) => one.kind)).toEqual(['reminder']);
+      expect(await remindWaitingJobs(NOW, 10, 1)).toBe(0);
     });
 
     it('a later wait of the same job gets its own reminder', async () => {

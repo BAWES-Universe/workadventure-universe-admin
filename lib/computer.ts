@@ -4457,8 +4457,10 @@ export async function takeOver(botId: string, ownerId: string, now: Date = new D
     }
     if (row.state === 'human_ready') {
       // The person asked for the computer they already have (from chat, then opened the screen later): the wait for their screen starts again from this tap, so a screen that opens a little after is not "gone"
-      await prisma.brickComputer.updateMany({ where: { botId, controlState: 'human_ready', controlEpoch: row.epoch }, data: { humanReadyAt: new Date() } });
-      break;
+      const { count } = await prisma.brickComputer.updateMany({ where: { botId, controlState: 'human_ready', controlEpoch: row.epoch }, data: { humanReadyAt: new Date() } });
+      // A hand back that began after the look above (the screen was gone) changed the state under it: look again, so this tap waits for the return or takes the computer the usual way
+      if (count === 1) break;
+      continue;
     }
     // A change of hands is on its way: this request joins it rather than begin another or answer before it is done
     if (leaseLapsed(row, t)) {
@@ -4777,12 +4779,24 @@ export async function remindWaitingJobs(now: Date, computerWaitMinutes: number, 
   if (!(computerWaitMinutes > 0)) return 0;
   const half = new Date(now.getTime() - (computerWaitMinutes * 60 * 1000) / 2);
   const end = new Date(now.getTime() - computerWaitMinutes * 60 * 1000);
-  const due = await prisma.computerJob.findMany({
-    where: { status: 'waiting', control: 'brick', waitingFor: { not: null }, handoverUntold: false, finishIntent: { is: null }, bot: { deletedAt: null }, stretchStarted: { lte: half, gt: end } },
-    select: { id: true },
-    orderBy: { stretchStarted: 'asc' },
-    take: batch,
-  });
+  // Waits that already had their reminder are passed over BEFORE the batch is full: otherwise the oldest `batch` of them would take every sweep's places until they expired, and later waits would get none
+  const due: Array<{ id: string }> = [];
+  for (let skip = 0; due.length < batch; skip += batch) {
+    const page = await prisma.computerJob.findMany({
+      where: { status: 'waiting', control: 'brick', waitingFor: { not: null }, handoverUntold: false, finishIntent: { is: null }, bot: { deletedAt: null }, stretchStarted: { lte: half, gt: end } },
+      select: { id: true, stretchStarted: true },
+      orderBy: [{ stretchStarted: 'asc' }, { id: 'asc' }],
+      skip,
+      take: batch,
+    });
+    if (page.length === 0) break;
+    const said = await prisma.computerJobTelling.findMany({ where: { jobId: { in: page.map((one) => one.id) }, kind: 'reminder' }, select: { jobId: true, createdAt: true } });
+    for (const one of page) {
+      if (!one.stretchStarted || said.some((told) => told.jobId === one.id && told.createdAt >= one.stretchStarted!)) continue;
+      if (due.length < batch) due.push({ id: one.id });
+    }
+    if (page.length < batch) break;
+  }
   let written = 0;
   for (const { id } of due) {
     const done = await prisma.$transaction(async (tx) => {

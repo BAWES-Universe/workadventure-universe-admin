@@ -574,8 +574,10 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
     where: { status: 'waiting', ...(options.accepts?.includes('screen_yours') ? {} : { control: 'brick' as const }), waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null } },
     orderBy: [{ stretchStarted: 'asc' }, { id: 'asc' }],
     take: size,
-    include: { effects: EFFECTS },
+    // The computer's state comes with the wait: "the screen is yours" is only true once the take over's fence was proved (`human_ready`); a take over that is blocked (`fencing`) refuses input
+    include: { effects: EFFECTS, bot: { select: { computer: { select: { controlState: true } } } } },
   });
+  const screenIsPersons = new Set(waiting.filter((job) => job.control === 'person' && job.bot?.computer?.controlState === 'human_ready').map((job) => job.id));
   const jobs = [...ended, ...waiting];
   // The follow-up for an App that went out after all is offered only to a reader that said it understands it (an older game never sees the kind)
   const late = [...(options.accepts?.includes('late') ? await lateReportsSafely(size, now) : []), ...(await tellingReportsSafely(size, now, options.accepts ?? []))];
@@ -647,7 +649,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       files: [],
       handed: [],
       givenBack: false,
-      ...(job.control === 'person' ? { screenYours: true as const } : {}),
+      ...(screenIsPersons.has(job.id) ? { screenYours: true as const } : {}),
     });
   }
   return [...reports, ...late];

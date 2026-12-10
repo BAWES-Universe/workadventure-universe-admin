@@ -71,7 +71,7 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
     const newer = await prisma.computerJobTelling.count({ where: { jobId: one.jobId, seq: { gt: one.seq } } });
     const job = one.job;
     // `screen_back` is written when the hand back begins and is true once the job is Brick's again: while the computer is still going back (`returning`) it is neither offered nor made stale (the sweep finishes a return whose leader died)
-    if (one.kind === 'screen_back' && job.control === 'person' && job.bot?.computer?.controlState === 'returning') continue;
+    if (one.kind === 'screen_back' && job.bot?.computer?.controlState === 'returning') continue;
     const ended = job.status === 'done' || job.status === 'stopped' || job.status === 'failed';
     const limitPaused = job.status === 'queued' && job.queuedFor === 'paused' && (job.pausedWhy === 'allowance' || job.pausedWhy === 'rule');
     // `back_in_line` is true while the job waits in line (not paused); `carried_on` while it is not paused again; the others while the month or a limit still holds it
