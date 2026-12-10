@@ -134,10 +134,21 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       expect(strayAt).toBeGreaterThanOrEqual(0);
       expect(fake.commands.at(-1)?.command).toContain('relay.json');
       expect(strayAt).toBeLessThan(fake.commands.length - 1);
-      // a machine that cannot answer it is no reason to fail the prepare
-      const again = await running();
-      fake.execAnswer = (command) => (command === strayCommand([again.jobId]) ? { exitCode: 3 } : {});
-      expect(await prepareJob(again.jobId, RELAY, NOW)).toMatchObject({ ok: true });
+      // a machine that does not confirm the folders are gone (exit 3, or no answer) is no machine to work on: the prepare fails, no key is written, and the key made for it ends
+      for (const answer of ['exit', 'throw'] as const) {
+        const again = await running();
+        fake.execAnswer = (command) => {
+          if (command !== strayCommand([again.jobId])) return {};
+          if (answer === 'throw') throw new Error('no answer');
+          return { exitCode: 3 };
+        };
+        fake.commands.length = 0;
+        expect(await prepareJob(again.jobId, RELAY, NOW)).toEqual({ ok: false, reason: 'failed' });
+        expect(fake.commands.some((entry) => entry.command.includes('relay.json'))).toBe(false);
+        fake.execAnswer = () => ({});
+        // and once the machine confirms, the same job is prepared
+        expect(await prepareJob(again.jobId, RELAY, NOW)).toMatchObject({ ok: true });
+      }
     });
 
     it('writes a new key and the relay’s address onto the machine, and the key is good', async () => {

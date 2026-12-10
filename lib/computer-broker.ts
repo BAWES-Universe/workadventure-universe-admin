@@ -237,9 +237,13 @@ async function prepareClaimed(jobId: string, address: string, now: Date, claim: 
     `{ find "$d/jobs" -type f -mtime +7 -delete 2>/dev/null || :; } && ` +
     `{ ${gitPart.command}; } ) 9>"$d/relay.lock"`;
   // Any copy folder of Orbit's that no job still going owns is taken off BEFORE the key is written (so the key write stays the last command of the prepare): a restore from a saved copy of the disk can bring back the folder of a job
-  // that ended after the copy was taken (its row says `removed`, the machine says otherwise). Best effort, a short time of its own, never an answer for this prepare
+  // that ended after the copy was taken (its row says `removed`, the machine says otherwise). A short time of its own
   const owner_ = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { botId: true } }).catch(() => null);
-  if (owner_) await sweepStrayInputs(owner_.botId, live.provider, live.job.ref, 5_000).catch(() => false);
+  // Not confirmed gone (the machine did not answer 0): no job works on this machine yet. The key made for this prepare ends, and the runner asks again (a machine that cannot run this could not take the key either)
+  if (owner_ && !(await sweepStrayInputs(owner_.botId, live.provider, live.job.ref, 5_000).catch(() => false))) {
+    await endOwnKey(jobId, minted.token, now, claim, ownerEpoch);
+    return { ok: false, reason: 'failed' };
+  }
   try {
     const done = await live.provider.exec(live.job.ref, command, { timeoutMs: 30_000 });
     if (done.exitCode !== 0) {
