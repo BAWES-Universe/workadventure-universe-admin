@@ -703,6 +703,30 @@ describe('the copy command (Opus read of #1094)', () => {
     expect(spawnSync('sh', ['-n', '-c', command]).status).toBe(0);
   });
 
+  it('the python way stops a slow download at its own deadline, however steadily it trickles', () => {
+    const command = copyCommand('job-14', 'a.zip', LINK, 5);
+    expect(command).toContain('time.monotonic()');
+    const script = command.slice(command.indexOf("<<'PY'\n") + "<<'PY'\n".length, command.lastIndexOf('\nPY'));
+    // a download that gives a few bytes every 50 ms and never ends
+    const patch = [
+      'import time, urllib.request',
+      'class R:',
+      '    def read(self, n):',
+      '        time.sleep(0.05)',
+      '        return b"x"',
+      '    def __enter__(self): return self',
+      '    def __exit__(self, *a): return False',
+      'class O:',
+      '    def open(self, url, timeout=None): return R()',
+      'urllib.request.build_opener = lambda *a: O()',
+    ].join('\n');
+    const dir = mkdtempSync(join(tmpdir(), 'slow-'));
+    const started = Date.now();
+    const done = spawnSync('python3', ['-I', '-c', `${patch}\n${script}`], { env: { P_URL: 'https://files.example.test/x', P_OUT: join(dir, 'out'), P_MAX: '1000000', P_DEADLINE: '0.4' }, timeout: 20_000 });
+    expect(done.status).toBe(1);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
   it('two copies of one file at the same moment each use their own part file', () => {
     const dir = mkdtempSync(join(tmpdir(), 'two-'));
     const home = join(dir, 'home');
