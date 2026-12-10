@@ -229,25 +229,29 @@ export function newBranchVerdict(get: RepoGet, from: string, defaultTip: string)
 }
 
 /**
- * Merge a pull request: what the merge brings onto the base branch is the pull request's own changes, from where it left the base (the
- * merge base) to its head. Both are read as fixed commits, never as "the pull request now": the head read here is the one the merge pins
- * (GitHub refuses the merge if the head moved), and the merge base is the one of that very head and the base read with it. Their workflows
- * are compared tree to tree, as a push is, so a head pushed away and back while this reads can't make it see another change than the one
- * that merges.
+ * Merge a pull request: what the merge brings onto the base branch is judged on GitHub's own test merge of the pull request (its
+ * `merge_commit_sha`): a commit whose first parent is the base it merged onto and whose second parent is the head. Its workflows are
+ * compared with its first parent's, tree to tree, as a push is. That is exactly what merging changes on the base, also when the head
+ * merges older base commits in (where "a merge base" can be one of several and hide a revert). It counts only when its second parent is the
+ * head read here (the head the merge pins: GitHub refuses the merge if the head moved), and its first parent is the base branch's tip as
+ * read now. Anything else (no test merge yet, a conflict, a base that moved since GitHub made it, a commit that can't be read) is unsure.
  */
 export async function mergeVerdict(get: RepoGet, number: number): Promise<{ verdict: WorkflowVerdict; head: string | null }> {
   const reader = new Reader(get);
   let head: string | null = null;
   const verdict = await bounded(async () => {
-    const pr = await reader.read<{ head?: { sha?: string }; base?: { sha?: string } }>(`/pulls/${number}`);
+    const pr = await reader.read<{ head?: { sha?: string }; base?: { ref?: string }; merge_commit_sha?: string | null }>(`/pulls/${number}`);
     head = pr.ok && typeof pr.data.head?.sha === 'string' && HEX40.test(pr.data.head.sha) ? pr.data.head.sha : null;
-    const base = pr.ok && typeof pr.data.base?.sha === 'string' && HEX40.test(pr.data.base.sha) ? pr.data.base.sha : null;
-    if (!head || !base) return 'unsure';
-    // The merge base of these two commits, as GitHub works it out (per_page=1: the commits between are not needed)
-    const compared = await reader.read<{ merge_base_commit?: { sha?: string } }>(`/compare/${base}...${head}?per_page=1`);
-    const from = compared.ok && typeof compared.data.merge_base_commit?.sha === 'string' && HEX40.test(compared.data.merge_base_commit.sha) ? compared.data.merge_base_commit.sha : null;
-    if (!from) return 'unsure';
-    return reader.compare(from, head);
+    const baseRef = pr.ok && typeof pr.data.base?.ref === 'string' && pr.data.base.ref ? pr.data.base.ref : null;
+    const merged = pr.ok && typeof pr.data.merge_commit_sha === 'string' && HEX40.test(pr.data.merge_commit_sha) ? pr.data.merge_commit_sha : null;
+    if (!head || !baseRef || !merged) return 'unsure';
+    const commit = await reader.read<{ sha?: string; parents?: { sha?: string }[] }>(`/git/commits/${merged}`);
+    const parents = commit.ok && commit.data.sha === merged && Array.isArray(commit.data.parents) ? commit.data.parents.map((parent) => parent?.sha) : [];
+    if (parents.length !== 2 || parents[1] !== head || typeof parents[0] !== 'string' || !HEX40.test(parents[0])) return 'unsure';
+    // The base branch as it is now: a test merge made on an older tip is not what merging would do now
+    const tip = await reader.read<{ object?: { sha?: string } }>(`/git/ref/heads/${baseRef.split('/').map(encodeURIComponent).join('/')}`);
+    if (!tip.ok || tip.data.object?.sha !== parents[0]) return 'unsure';
+    return reader.compare(parents[0], merged);
   });
   return { verdict, head };
 }

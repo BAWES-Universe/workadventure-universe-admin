@@ -55,11 +55,11 @@ const json = (status: number, body: unknown) => new Response(JSON.stringify(body
 
 /**
  * GitHub for one repository: a branch to commit on, and pull request 7. `pr` says what the pull request's head does to workflows, compared
- * with where it left the base: changes them, keeps them, or GitHub gives no merge base (can't be sure). Records what was sent.
+ * with the base GitHub's test merge of it went onto: changes them, keeps them, or GitHub has no test merge (can't be sure). Records what was sent.
  */
 const BASE_SHA = 'ba'.repeat(20);
 const HEAD_SHA = 'ab'.repeat(20);
-const MERGE_BASE = 'e'.repeat(40);
+const MERGED = 'e'.repeat(40);
 const gitHub = (pr: 'changes' | 'same' | 'unsure' = 'same') =>
   jest.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
@@ -69,11 +69,11 @@ const gitHub = (pr: 'changes' | 'same' | 'unsure' = 'same') =>
     if (url.endsWith('/git/trees') && method === 'POST') return json(201, { sha: 't2' });
     if (url.endsWith('/git/commits') && method === 'POST') return json(201, { sha: 'c2' });
     if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') return json(200, {});
-    if (url.endsWith('/pulls/7')) return json(200, { head: { sha: HEAD_SHA }, base: { sha: BASE_SHA } });
-    if (url.includes(`/compare/${BASE_SHA}...${HEAD_SHA}`)) return pr === 'unsure' ? json(404, { message: 'Not Found' }) : json(200, { merge_base_commit: { sha: MERGE_BASE } });
+    if (url.endsWith('/pulls/7')) return json(200, { head: { sha: HEAD_SHA }, base: { ref: 'dev', sha: BASE_SHA }, merge_commit_sha: pr === 'unsure' ? null : MERGED });
+    if (url.endsWith('/git/ref/heads/dev')) return json(200, { object: { sha: BASE_SHA } });
     // Where the pull request left the base, and its head: the same root, or roots whose .github folders differ
     const commit = /\/git\/commits\/([0-9a-f]{40})$/.exec(url);
-    if (commit) return json(200, { sha: commit[1], tree: { sha: commit[1] === HEAD_SHA && pr === 'changes' ? '2'.repeat(40) : '1'.repeat(40) } });
+    if (commit) return json(200, { sha: commit[1], tree: { sha: commit[1] === MERGED && pr === 'changes' ? '2'.repeat(40) : '1'.repeat(40) }, parents: commit[1] === MERGED ? [{ sha: BASE_SHA }, { sha: HEAD_SHA }] : [] });
     const tree = /\/git\/trees\/([0-9a-f]{40})$/.exec(url);
     if (tree) {
       const github = tree[1] === '1'.repeat(40) ? '3'.repeat(40) : '4'.repeat(40);
@@ -194,7 +194,17 @@ describe('a merge', () => {
     expect(sent(github).some(([url]) => String(url).endsWith('/merge'))).toBe(true);
   });
 
-  it('stops when GitHub gives no merge base to compare the head with', async () => {
+  it('runs an approved workflow merge once after a sign-in GitHub turned away was put right, with the same card', async () => {
+    card('m-401', MERGE);
+    const refused = jest.fn(async () => json(401, { message: 'Bad credentials' })) as unknown as typeof fetch & jest.Mock;
+    expect(resultOf(await call('m-401', refused, MERGE)).isError).toBe(true);
+    const github = gitHub('changes');
+    expect(resultOf(await call('m-401', github, MERGE)).isError).toBe(false);
+    expect(await call('m-401', github, MERGE)).toEqual({ status: 'already_asked' });
+    expect(sent(github).filter(([url]) => String(url).endsWith('/merge'))).toHaveLength(1);
+  });
+
+  it('stops when GitHub has no test merge of the pull request to judge', async () => {
     const github = gitHub('unsure');
     expect(resultOf(await call('merge-cut', github, MERGE)).content[0].text).toBe(WORKFLOW_WORDS.unsure);
     expect(sent(github)).toHaveLength(0);

@@ -248,33 +248,43 @@ describe('Merge a pull request', () => {
   });
   afterEach(() => repo.close());
 
-  /** GitHub with pull request 7 from `head` onto `baseTip`; the merge base is git's own. Records every path asked. */
-  const withPull = (head: string, baseTip: string, have: string[], options: { mergeBase?: string | null } = {}) => {
-    const plain = repo.gitHub(have);
+  /** GitHub's test merge of `head` onto main as it is: first parent main, second parent the head. */
+  const testMerge = (head: string, onto = repo.git('rev-parse', 'main')) => {
+    const tree = repo.git('merge-tree', '--write-tree', onto, head).split('\n')[0];
+    return repo.git('commit-tree', tree, '-p', onto, '-p', head, '-m', 'test merge');
+  };
+
+  /** GitHub with pull request 7 from `head` onto main, its test merge `merged`; the base branch tip is `tip` (main now, unless told). */
+  const withPull = (head: string, merged: string | null, options: { tip?: string } = {}) => {
+    const tip = options.tip ?? repo.git('rev-parse', 'main');
+    const plain = repo.gitHub([...(merged ? [merged] : []), head, tip]);
     const asked: string[] = [];
     const get = (async (path: string) => {
       asked.push(path);
-      if (path === '/pulls/7') return answer(200, { head: { sha: head }, base: { sha: baseTip } });
-      if (path === `/compare/${baseTip}...${head}?per_page=1`) {
-        const mergeBase = options.mergeBase === undefined ? repo.git('merge-base', baseTip, head) : options.mergeBase;
-        return mergeBase === null ? answer(404, { message: 'Not Found' }) : answer(200, { merge_base_commit: { sha: mergeBase } });
+      if (path === '/pulls/7') return answer(200, { head: { sha: head }, base: { ref: 'main', sha: base }, merge_commit_sha: merged });
+      if (path === '/git/ref/heads/main') return answer(200, { object: { sha: tip } });
+      const commit = /^\/git\/commits\/([0-9a-f]{40})$/.exec(path);
+      if (commit && merged && commit[1] === merged) {
+        const parents = repo.git('rev-list', '--parents', '-n', '1', merged).split(' ').slice(1);
+        return answer(200, { sha: merged, tree: { sha: repo.git('rev-parse', `${merged}^{tree}`) }, parents: parents.map((sha) => ({ sha })) });
       }
       return plain(path);
     }) as RepoGet;
     return { get, asked };
   };
 
-  it('compares the head it pins with where the pull request left the base, tree to tree, and keeps that head', async () => {
+  it('judges GitHub’s test merge against the base it merged onto, and keeps the head it pins', async () => {
     repo.git('checkout', '-q', '-b', 'feature');
     repo.write('src/a.ts', 'a\n');
     const code = repo.commit('code only');
     repo.write('.github/workflows/deploy.yml', 'on: push\n');
     const workflow = repo.commit('adds a workflow');
-    const one = withPull(code, base, [code, workflow]);
+    repo.git('checkout', '-q', 'main');
+    const one = withPull(code, testMerge(code));
     await expect(mergeVerdict(one.get, 7)).resolves.toEqual({ verdict: 'same', head: code });
-    await expect(mergeVerdict(withPull(workflow, base, [workflow]).get, 7)).resolves.toEqual({ verdict: 'changes', head: workflow });
+    await expect(mergeVerdict(withPull(workflow, testMerge(workflow)).get, 7)).resolves.toEqual({ verdict: 'changes', head: workflow });
     // No list of files is read: a list is of the pull request "now", not of the head the merge pins
-    expect(one.asked.some((path) => path.includes('/files'))).toBe(false);
+    expect(one.asked.some((path) => path.includes('/files') || path.includes('/compare'))).toBe(false);
   });
 
   it('does not count a workflow the base branch changed since the pull request left it', async () => {
@@ -283,23 +293,45 @@ describe('Merge a pull request', () => {
     const head = repo.commit('code only');
     repo.git('checkout', '-q', 'main');
     repo.write('.github/workflows/ci.yml', 'on: [push, pull_request]\n');
-    const moved = repo.commit('main changed its workflow');
-    await expect(mergeVerdict(withPull(head, moved, [head, moved]).get, 7)).resolves.toEqual({ verdict: 'same', head });
+    repo.commit('main changed its workflow');
+    await expect(mergeVerdict(withPull(head, testMerge(head)).get, 7)).resolves.toEqual({ verdict: 'same', head });
+  });
+
+  it('sees a workflow put back by a head that merges older base commits in (a merge base alone could hide it)', async () => {
+    // main: base -> A (changes the workflow); the head started at base, reverted nothing, and merged A in, then put the old workflow back
+    repo.write('.github/workflows/ci.yml', 'on: [push, pull_request]\n');
+    const a = repo.commit('main changes its workflow');
+    repo.git('checkout', '-q', '-b', 'feature', base);
+    repo.write('src/a.ts', 'a\n');
+    repo.commit('code');
+    repo.git('merge', '-q', '--no-edit', a);
+    repo.write('.github/workflows/ci.yml', 'on: push\n');
+    const head = repo.commit('puts the old workflow back');
+    repo.git('checkout', '-q', 'main');
+    await expect(mergeVerdict(withPull(head, testMerge(head)).get, 7)).resolves.toMatchObject({ verdict: 'changes' });
   });
 
   it('sees a workflow moved out of the folder', async () => {
     repo.git('checkout', '-q', '-b', 'feature');
     repo.move('.github/workflows/ci.yml', 'docs/ci.yml');
     const head = repo.commit('rename out');
-    await expect(mergeVerdict(withPull(head, base, [head]).get, 7)).resolves.toMatchObject({ verdict: 'changes' });
+    repo.git('checkout', '-q', 'main');
+    await expect(mergeVerdict(withPull(head, testMerge(head)).get, 7)).resolves.toMatchObject({ verdict: 'changes' });
   });
 
-  it('is unsure when GitHub gives no merge base or a commit can’t be read, and passes a refused token on', async () => {
+  it('is unsure with no test merge, one of another head, one made on an older base tip, and passes a refused token on', async () => {
     repo.git('checkout', '-q', '-b', 'feature');
     repo.write('.github/workflows/ci.yml', 'on: pull_request\n');
-    const head = repo.commit('change');
-    await expect(mergeVerdict(withPull(head, base, [head], { mergeBase: null }).get, 7)).resolves.toMatchObject({ verdict: 'unsure', head });
-    await expect(mergeVerdict(withPull(head, base, [head], { mergeBase: 'e'.repeat(40) }).get, 7)).resolves.toMatchObject({ verdict: 'unsure' });
+    const old = repo.commit('change');
+    repo.write('src/b.ts', 'b\n');
+    const head = repo.commit('more');
+    repo.git('checkout', '-q', 'main');
+    await expect(mergeVerdict(withPull(head, null).get, 7)).resolves.toMatchObject({ verdict: 'unsure', head });
+    await expect(mergeVerdict(withPull(head, testMerge(old)).get, 7)).resolves.toMatchObject({ verdict: 'unsure' });
+    const merged = testMerge(head);
+    repo.write('src/c.ts', 'c\n');
+    const moved = repo.commit('main moved on');
+    await expect(mergeVerdict(withPull(head, merged, { tip: moved }).get, 7)).resolves.toMatchObject({ verdict: 'unsure' });
     const refused = (async () => answer(401, { message: 'Bad credentials' })) as RepoGet;
     await expect(mergeVerdict(refused, 7)).rejects.toBeInstanceOf(WorkflowReadRefused);
   });
