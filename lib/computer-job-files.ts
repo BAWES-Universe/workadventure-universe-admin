@@ -63,8 +63,12 @@ function judge(row: Row | null, botId: string, personId: string, now: Date, limi
   if (row.ownerId === null || row.ownerId !== personId || row.source !== 'person') return { ok: false, reason: 'file_not_yours' };
   // Only a file sent in the person's own direct chat with this Brick: nothing from a bubble or a group
   if (row.chatKind !== 'dm') return { ok: false, reason: 'file_not_dm' };
-  if (row.sizeBytes === null || row.sizeBytes <= 0 || row.sizeBytes > HANDOFF_MAX_BYTES) return { ok: false, reason: 'file_too_big' };
+  // An empty file is a file (the chat records it, the copy checks its size is exactly 0): only an unknown or negative size, or one over the biggest, is refused
+  if (row.sizeBytes === null || row.sizeBytes < 0 || row.sizeBytes > HANDOFF_MAX_BYTES) return { ok: false, reason: 'file_too_big' };
   const store = row.bucket && row.fileId ? { bucket: row.bucket, fileId: row.fileId } : row.url ? { url: row.url } : null;
+  // A file whose only address is a link the computer may not fetch (the copy takes https only, with no login in it) is refused HERE, so a start never begins a job whose file can only fail to arrive. It reads as "not there": the person's chat
+  // file always has a store address of its own, so this is a record made by hand
+  if (store && 'url' in store && !linkOk(store.url)) return { ok: false, reason: 'file_gone' };
   return { ok: true, file: { id: row.id, number: row.number, name: row.name, bytes: row.sizeBytes, store } };
 }
 
@@ -187,6 +191,8 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
     'fi',
     `[ "$(stat -c %s -- "$p" 2>/dev/null)" = "${Math.trunc(bytes)}" ] || { rm -f -- "$p"; exit 5; }`,
     `n=${shellQuote(inputNameOf(name))}`,
+    // A folder (or a link to one) that already has the file's name would take the part file INTO it and answer 0: the name has to be free or a plain file to replace
+    '[ ! -d "$d/$n" ] || { rm -f -- "$p"; exit 3; }',
     'chmod 600 "$p" && mv -f -- "$p" "$d/$n" || { rm -f -- "$p"; exit 3; }',
     // The job's removal may have come while this copy ran: its mark is made BEFORE it removes, so either its removal takes this file, or this look finds the mark and takes the file off
     '[ ! -e "$m" ] || { rm -f -- "$d/$n"; rmdir "$d" 2>/dev/null; exit 7; }',

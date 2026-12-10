@@ -143,7 +143,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
  * Every refusal is HTTP 200 `{ ok: false, reason }` with a reason from `START_REFUSALS` (lib/computer-values): Orbit never answers a start with 429 or another error status for a refusal, so a 429 is an intermediary's and the outcome of the start is not known (look it up by its key).
  *
  * `files: [{ ref }]` (file reading, step 5): the one chat file the person said yes to copy onto the computer for this job (`f12` or 12). Orbit reads the file from its own record and checks it again here: the person's own file, sent to this Brick in a
- * direct chat (`origin` must be `dm`), still there, not over 25 MB. Else HTTP 200 `{ ok: false, reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }` with nothing made or spent (kept on the key like any refusal). The job is made WITH its file, and
+ * direct chat (`origin` must be `dm`), still there, not over 25 MB. Else HTTP 200 `{ ok: false, reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }` with nothing made or spent (kept on the key like any refusal, for a start that acknowledges: header `X-Computer-Start-Acks: 1`; a keyed start without it keeps nothing, so its retry is looked at again and may start if the file has become available). The job is made WITH its file, and
  * `job.files` names it.
  *
  * `POST { action: 'start-retire', userId, isGuest?, attempt }` (round 8): the game gives up on a key of an earlier, DIFFERENT ask that it holds open and Orbit never answered. Under the person's lock a key with no attempt, or
