@@ -576,6 +576,113 @@ describe('artifact Publish', () => {
       expect(db.retired.length).toBeGreaterThan(0);
     });
 
+    it('tries the old files again when it is asked again, and is still told it is done', async () => {
+      const id = await published();
+      const failing = jest.spyOn(fakeFiles, 'remove').mockRejectedValue(new Error('bucket down'));
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+      failing.mockRestore();
+      // Nothing was removed while the bucket refused, and the files stay listed
+      expect(db.retired.length).toBeGreaterThan(0);
+      // The bucket works again: asking once more removes what is left, without copying anything
+      const keys = [...db.files.keys()].sort();
+      const before = db.retired.length;
+      expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+      expect(db.retired.length).toBeLessThan(before);
+      expect(db.retired).toHaveLength(0);
+      expect([...db.files.keys()].every((key) => keys.includes(key))).toBe(true);
+    });
+
+    describe('a reply other people read, from another chat, with a bot that did not make the page', () => {
+      const everyone = (id: string) => ({
+        botId: 'bot2',
+        person: person('owner'),
+        chat: OTHER_BUBBLE,
+        everyoneHere: true,
+        referencedArtifactIds: [id],
+        content: '<p>mine</p>',
+      });
+      const copiesOf = (id: string) => db.artifacts.filter((row) => row.copiedFromId === id);
+
+      it('makes no copy of a page that is shared by link but not published', async () => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        const res = await call(change, everyone(id), { id, token: BOT_TOKEN });
+        expect(res.status).toBe(404);
+        expect(copiesOf(id)).toHaveLength(0);
+      });
+
+      it('makes no copy of a draft that is newer than what is published', async () => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        await publishAs(person('owner'), id, true);
+        await ask(id, PAGE_2);
+        const res = await call(change, everyone(id), { id, token: BOT_TOKEN });
+        expect(res.status).toBe(404);
+        expect(copiesOf(id)).toHaveLength(0);
+      });
+
+      it('makes no new version either when the bot that made the page is asked from another chat, and no copy of a Public page that is not published', async () => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        const same = await call(change, { ...everyone(id), botId: 'bot1' }, { id, token: BOT_TOKEN });
+        expect(same.status).toBe(404);
+        expect(db.versions.filter((version) => version.artifactId === id)).toHaveLength(1);
+        const other = await makePage('Other page');
+        await shareAs(other, 'public');
+        expect((await call(change, everyone(other), { id: other, token: BOT_TOKEN })).status).toBe(404);
+        expect(copiesOf(other)).toHaveLength(0);
+      });
+
+      it('tells someone who is not the owner, from another chat, that it is not there', async () => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        await call(publish, { viewer: viewer(person('owner'), true) }, { id });
+        await ask(id, PAGE_2);
+        const res = await call(change, { ...everyone(id), person: person('friend') }, { id, token: BOT_TOKEN });
+        expect(res.status).toBe(404);
+        expect(copiesOf(id)).toHaveLength(0);
+      });
+
+      it('copies it when what is published is the latest', async () => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        await publishAs(person('owner'), id, true);
+        const res = await call(change, everyone(id), { id, token: BOT_TOKEN });
+        expect(res.status).toBe(200);
+        expect(copiesOf(id)).toHaveLength(1);
+      });
+
+      // The owner takes the page back, or publishes another version of it, in the very moment the copy is made
+      it.each([
+        ['takes it back', (id: string) => call(unpublish, { viewer: viewer(person('owner'), true) }, { id })],
+        ['publishes an earlier version', (id: string) => publishAs(person('owner'), id, true, 1)],
+      ])('makes no copy when the owner %s at the same moment', async (_name, owner) => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        await ask(id, PAGE_2);
+        await publishAs(person('owner'), id, true);
+        const step = fakePrisma.$transaction;
+        jest.spyOn(fakePrisma, '$transaction').mockImplementationOnce(async (fn: unknown, options: unknown) => {
+          expect((await owner(id)).status).toBe(200);
+          return step(fn as never, options as never);
+        });
+        const res = await call(change, everyone(id), { id, token: BOT_TOKEN });
+        expect(res).toMatchObject({ status: 409, body: { error: 'stale_version' } });
+        expect(copiesOf(id)).toHaveLength(0);
+        // Asking again once it is settled is judged afresh, as before
+        expect((await call(change, everyone(id), { id, token: BOT_TOKEN })).status).toBe(404);
+      });
+
+      it('changes it in its own chat as before, whatever is published', async () => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        const res = await call(change, { botId: 'bot1', person: person('owner'), chat: NEARBY, everyoneHere: true, content: PAGE_2 }, { id, token: BOT_TOKEN });
+        expect(res.status).toBe(200);
+        expect(res.body.artifact.version).toBe(2);
+      });
+    });
+
     it('does not tell a visitor what was asked for or who asked', async () => {
       const id = await published();
       const seen = await openAs(person('stranger'), id, false);

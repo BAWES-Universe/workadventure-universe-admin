@@ -8,6 +8,7 @@ import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { stopComputerWork } from '@/lib/computer';
 import { purgeBrick, sweepPurges } from '@/lib/brick-purge';
 import { listBricks, listDeletedBricks, type BrickCard, type DeletedBrickCard } from '@/lib/brick-default';
+import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
 
 /**
  * Deleting a Brick, with Undo (game #1996).
@@ -43,6 +44,8 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
   const { undoDays } = await getBrickLimits();
   const goneAt = new Date(now.getTime() + undoDays * DAY_MS);
   const deletedNow = await prisma.$transaction(async (tx) => {
+    // The keys holding this Brick's run are taken before its row, the order a key edit and a Brick save take them in
+    await lockKeysOfRun(brickId, tx);
     // One statement: the switch as it was is kept and turned off together with the mark, so a tap on the switch at the
     // same moment can't leave a deleted Brick on, or have Undo bring back the wrong state
     const marked = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
@@ -58,6 +61,8 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
       await tx.brickVisit.deleteMany({ where: { botId: brickId } });
       // Its goals and tasks stop at the same moment; Undo gives the Brick back without switching any of them on (game #2002)
       await pauseItemsOfDeletedBrick(tx, brickId);
+      // Its run of refused replies goes with it: Undo gives the Brick back to a key that has not refused it since
+      await clearBrickRefusals(brickId, tx);
     }
     return marked.length > 0;
   });

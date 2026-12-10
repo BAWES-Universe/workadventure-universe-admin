@@ -307,8 +307,10 @@ the statements it sends keep working against the new columns, which are all null
 217. `20261206130000_brick_input_sockets`
 218. `20261206150000_brick_check_records`
 219. `20261207060000_computer_job_outward_step_backfill`
-220. `20261208220000_artifact_publish_states`
-221. `20261209110000_github_repo_keys`
-222. `20261209193000_brick_report_note_title`
-223. `20261209220000_bot_action_covers_workflows`
+220. `20261208190000_key_refused_replies`
+221. `20261208220000_artifact_publish_states`
+222. `20261209110000_github_repo_keys`
+223. `20261209193000_brick_report_note_title`
+224. `20261209220000_bot_action_covers_workflows`
+225. `20261210020000_brick_made_by_brick`
 <!-- migrations:end -->

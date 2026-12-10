@@ -3,6 +3,10 @@ import { prisma } from '@/lib/db';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { grantKeyAppsToNewBrick } from '@/lib/app-direct/grants';
+import type { BrickRow } from '@/lib/brick-default';
+
+/** What a row needs to say who made the Brick: the maker's name, and whether it is still one of this person's Bricks. */
+export const MADE_BY_SELECT = { select: { id: true, name: true, ownerId: true, roomId: true, deletedAt: true, goneAt: true } } as const;
 
 /** What a new Brick starts with. Everything else is a bot's usual start. */
 export interface NewBrick {
@@ -18,6 +22,8 @@ export interface NewBrick {
   createRequestKey?: string | null;
   /** The name the keyed request asked for, kept so a retry is checked against it after a rename. */
   createRequestName?: string | null;
+  /** The Brick that made this one in its owner's chat with it. Set by makeBrickFromChat only, never from a request. */
+  madeByBrickId?: string | null;
 }
 
 /**
@@ -27,7 +33,7 @@ export interface NewBrick {
  * This is the one place a bot is written without a room, so every Brick starts the same way. The Brick everyone gets
  * (game #1995) is made through it, inside the transaction that claims the account's one row (see brick-default.ts).
  */
-export async function createBrick(input: NewBrick, db: Prisma.TransactionClient = prisma): Promise<Bot> {
+export async function createBrick(input: NewBrick, db: Prisma.TransactionClient = prisma): Promise<Bot & { madeByBrick: BrickRow['madeByBrick'] }> {
   // On its own the Brick and its starting access are written together or not at all: a failed grant never leaves a Brick that a retry would
   // make a second time. Inside a caller's transaction the caller's own commit decides.
   if ((db as unknown) === prisma) return prisma.$transaction((tx) => createBrick(input, tx));
@@ -46,7 +52,9 @@ export async function createBrick(input: NewBrick, db: Prisma.TransactionClient 
       behaviorType: 'idle',
       behaviorConfig: startWithToolCallsOn({}),
       aiProviderRef: UNIVERSE_AI_REF,
+      madeByBrickId: input.madeByBrickId ?? null,
     },
+    include: { madeByBrick: MADE_BY_SELECT },
   });
   // Every key app its owner has is available to it from the start (game #2044, default access)
   await grantKeyAppsToNewBrick(db, input.ownerId, brick.id);
