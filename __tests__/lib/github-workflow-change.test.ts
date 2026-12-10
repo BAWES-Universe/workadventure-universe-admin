@@ -3,13 +3,13 @@
  * request's full file list, and a push's own pack. Pushes are made by a real git, thin as `git push` sends them, and "GitHub" answers only
  * for what the repository had before the push, as GitHub would.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, renameSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import type { GitHubAnswer } from '@/lib/github/api';
 import { PackObjects } from '@/lib/github/pack-commits';
-import { mergeVerdict, newBranchVerdict, pathTouchesWorkflows, pushVerdict, writeFilesVerdict, WorkflowReadRefused, type RepoGet } from '@/lib/github/workflow-change';
+import { MERGE_WAITS_MS, mergeVerdict, newBranchVerdict, pathTouchesWorkflows, pushVerdict, writeFilesVerdict, WorkflowReadRefused, type RepoGet } from '@/lib/github/workflow-change';
 
 const answer = <T,>(status: number, data: T): GitHubAnswer<T> => ({ status, ok: status >= 200 && status < 300, data, location: null });
 
@@ -255,18 +255,26 @@ describe('Merge a pull request', () => {
   };
 
   /** GitHub with pull request 7 from `head` onto main, its test merge `merged`; the base branch tip is `tip` (main now, unless told). */
-  const withPull = (head: string, merged: string | null, options: { tip?: string } = {}) => {
+  const withPull = (head: string, merged: string | null, options: { tip?: string; mergeable?: boolean | null; later?: string } = {}) => {
     const tip = options.tip ?? repo.git('rev-parse', 'main');
-    const plain = repo.gitHub([...(merged ? [merged] : []), head, tip]);
+    const exists = (id: string) => spawnSync('git', ['cat-file', '-e', id], { cwd: repo.dir }).status === 0;
+    const plain = repo.gitHub([...(merged ? [merged] : []), ...(options.later ? [options.later] : []), head, tip].filter(exists));
     const asked: string[] = [];
+    let reads = 0;
     const get = (async (path: string) => {
       asked.push(path);
-      if (path === '/pulls/7') return answer(200, { head: { sha: head }, base: { ref: 'main', sha: base }, merge_commit_sha: merged });
+      if (path === '/pulls/7') {
+        reads += 1;
+        // GitHub still making the test merge on the first read, when told to have it `later`
+        const now = options.later && reads > 1 ? options.later : merged;
+        const mergeable = options.mergeable === undefined ? (now ? true : null) : options.mergeable;
+        return answer(200, { head: { sha: head }, base: { ref: 'main', sha: base }, merge_commit_sha: now, mergeable });
+      }
       if (path === '/git/ref/heads/main') return answer(200, { object: { sha: tip } });
       const commit = /^\/git\/commits\/([0-9a-f]{40})$/.exec(path);
-      if (commit && merged && commit[1] === merged) {
-        const parents = repo.git('rev-list', '--parents', '-n', '1', merged).split(' ').slice(1);
-        return answer(200, { sha: merged, tree: { sha: repo.git('rev-parse', `${merged}^{tree}`) }, parents: parents.map((sha) => ({ sha })) });
+      if (commit && (commit[1] === merged || commit[1] === options.later) && exists(commit[1])) {
+        const parents = repo.git('rev-list', '--parents', '-n', '1', commit[1]).split(' ').slice(1);
+        return answer(200, { sha: commit[1], tree: { sha: repo.git('rev-parse', `${commit[1]}^{tree}`) }, parents: parents.map((sha) => ({ sha })) });
       }
       return plain(path);
     }) as RepoGet;
@@ -319,20 +327,66 @@ describe('Merge a pull request', () => {
     await expect(mergeVerdict(withPull(head, testMerge(head)).get, 7)).resolves.toMatchObject({ verdict: 'changes' });
   });
 
-  it('is unsure with no test merge, one of another head, one made on an older base tip, and passes a refused token on', async () => {
+  it('says GitHub is still preparing the merge when its test merge is missing, of another head, or on an older base tip, after reading again', async () => {
     repo.git('checkout', '-q', '-b', 'feature');
     repo.write('.github/workflows/ci.yml', 'on: pull_request\n');
     const old = repo.commit('change');
     repo.write('src/b.ts', 'b\n');
     const head = repo.commit('more');
     repo.git('checkout', '-q', 'main');
-    await expect(mergeVerdict(withPull(head, null).get, 7)).resolves.toMatchObject({ verdict: 'unsure', head });
-    await expect(mergeVerdict(withPull(head, testMerge(old)).get, 7)).resolves.toMatchObject({ verdict: 'unsure' });
+    const waits: number[] = [];
+    const wait = async (ms: number) => void waits.push(ms);
+    const none = withPull(head, null);
+    await expect(mergeVerdict(none.get, 7, wait)).resolves.toEqual({ verdict: 'unsure', head, why: 'preparing' });
+    // Read again after each short wait, then no more
+    expect(none.asked.filter((path) => path === '/pulls/7')).toHaveLength(MERGE_WAITS_MS.length + 1);
+    expect(waits).toEqual([...MERGE_WAITS_MS]);
+    await expect(mergeVerdict(withPull(head, testMerge(old)).get, 7, wait)).resolves.toMatchObject({ verdict: 'unsure', why: 'preparing' });
     const merged = testMerge(head);
     repo.write('src/c.ts', 'c\n');
     const moved = repo.commit('main moved on');
-    await expect(mergeVerdict(withPull(head, merged, { tip: moved }).get, 7)).resolves.toMatchObject({ verdict: 'unsure' });
+    await expect(mergeVerdict(withPull(head, merged, { tip: moved }).get, 7, wait)).resolves.toMatchObject({ verdict: 'unsure', why: 'preparing' });
+  });
+
+  it('judges the test merge once GitHub has made it on a later read', async () => {
+    repo.git('checkout', '-q', '-b', 'feature');
+    repo.write('.github/workflows/ci.yml', 'on: pull_request\n');
+    const head = repo.commit('change');
+    repo.git('checkout', '-q', 'main');
+    await expect(mergeVerdict(withPull(head, null, { later: testMerge(head) }).get, 7, async () => undefined)).resolves.toEqual({ verdict: 'changes', head });
+  });
+
+  it('says so when GitHub says the pull request can’t merge, is plainly unsure when a commit can’t be read, and passes a refused token on', async () => {
+    repo.git('checkout', '-q', '-b', 'feature');
+    repo.write('src/a.ts', 'a\n');
+    const head = repo.commit('code');
+    repo.git('checkout', '-q', 'main');
+    await expect(mergeVerdict(withPull(head, null, { mergeable: false }).get, 7, async () => undefined)).resolves.toEqual({ verdict: 'unsure', head, why: 'conflict' });
+    await expect(mergeVerdict(withPull(head, 'e'.repeat(40)).get, 7, async () => undefined)).resolves.toEqual({ verdict: 'unsure', head });
     const refused = (async () => answer(401, { message: 'Bad credentials' })) as RepoGet;
     await expect(mergeVerdict(refused, 7)).rejects.toBeInstanceOf(WorkflowReadRefused);
+  });
+
+  it('sees a workflow put back when the head and the base cross-merged each other (two merge bases)', async () => {
+    // Two lines from base, each merging the other's first commit: criss-cross, so git (and GitHub) have two merge bases
+    repo.git('checkout', '-q', '-b', 'x', base);
+    repo.write('x.txt', 'x\n');
+    const x1 = repo.commit('x1');
+    repo.git('checkout', '-q', '-b', 'y', base);
+    repo.write('.github/workflows/ci.yml', 'on: [push, pull_request]\n');
+    const y1 = repo.commit('y1 changes the workflow');
+    repo.git('checkout', '-q', 'x');
+    repo.git('merge', '-q', '--no-edit', y1);
+    repo.git('checkout', '-q', 'y');
+    repo.git('merge', '-q', '--no-edit', x1);
+    const mainTip = repo.git('rev-parse', 'HEAD');
+    repo.git('branch', '-f', 'main', mainTip);
+    repo.git('checkout', '-q', 'x');
+    // The head puts the old workflow back
+    repo.write('.github/workflows/ci.yml', 'on: push\n');
+    const head = repo.commit('puts the old workflow back');
+    repo.git('checkout', '-q', 'main');
+    expect(repo.git('merge-base', '--all', mainTip, head).split('\n')).toHaveLength(2);
+    await expect(mergeVerdict(withPull(head, testMerge(head, mainTip)).get, 7)).resolves.toMatchObject({ verdict: 'changes', head });
   });
 });

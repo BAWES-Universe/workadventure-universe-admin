@@ -1,5 +1,5 @@
 import { gitHubMessage, gitHubRequest, type FetchLike, type GitHubAnswer } from '@/lib/github/api';
-import { mergeVerdict, newBranchVerdict, WorkflowReadRefused, writeFilesVerdict, type RepoGet, type WorkflowVerdict } from '@/lib/github/workflow-change';
+import { mergeVerdict, newBranchVerdict, WorkflowReadRefused, writeFilesVerdict, type MergeUnsure, type RepoGet, type WorkflowVerdict } from '@/lib/github/workflow-change';
 
 /**
  * What a Brick can do on GitHub (game #2041), always as its owner with the owner's own sign-in. Served by Orbit as an app link
@@ -299,7 +299,7 @@ export interface WorkflowPins {
 /** The tools that can change what a branch holds, so a workflow (lib/github/workflow-change.ts). */
 export const WORKFLOW_TOOLS: ReadonlySet<string> = new Set(['github_write_files', 'github_create_branch', 'github_merge_pull_request']);
 
-export type WorkflowCheck = { verdict: WorkflowVerdict; pins: WorkflowPins } | { failed: ToolResult };
+export type WorkflowCheck = { verdict: WorkflowVerdict; pins: WorkflowPins; why?: MergeUnsure } | { failed: ToolResult };
 
 /**
  * Whether this call would change the repository's workflows, read before anything is sent (only reads). What it read goes with the call
@@ -321,7 +321,7 @@ export async function checkWorkflows(token: string, name: string, args: Record<s
       }
       case 'github_merge_pull_request': {
         const checked = await mergeVerdict(repoGetOf(request, repoPath(args.repo)), whole(args.number, 'number'));
-        return { verdict: checked.verdict, pins: checked.head ? { head: checked.head } : {} };
+        return { verdict: checked.verdict, pins: checked.head ? { head: checked.head } : {}, ...(checked.why ? { why: checked.why } : {}) };
       }
       default:
         return { verdict: 'same', pins: {} };

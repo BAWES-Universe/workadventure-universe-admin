@@ -19,6 +19,10 @@ export const WORKFLOW_WORDS = {
   off: (brick: string) => `Changing workflow files is off for ${brick} in GitHub. Nothing was changed.`,
   computer: "A computer can't ask you first, and this push changes a workflow. Nothing was pushed.",
   unsure: "Universe couldn't check whether this changes a workflow, so nothing was changed. Try a smaller change.",
+  /** A merge whose test merge GitHub hasn't made (yet) for this head and the base as it is now. */
+  preparing: 'GitHub is still preparing this merge, so nothing was changed. Try again in a moment.',
+  /** A pull request GitHub says can't be merged as it is. */
+  conflict: "GitHub can't merge this pull request as it is (it has conflicts), so nothing was changed.",
   key: (repo: string, brick: string) => `Your key for ${repo} can't change workflow files. To let ${brick} do that, let Universe's GitHub App into ${repo}.`,
   /** The line the ask card adds. */
   cardLine: "This changes a GitHub Actions workflow. It can run with this repository's secrets.",
@@ -185,10 +189,17 @@ class Reader {
     const own = this.packCommits.get(commit);
     if (own) return own.tree;
     if (this.roots.has(commit)) return this.roots.get(commit) ?? null;
-    const answer = await this.ask<{ sha?: string; tree?: { sha?: string } }>(`/git/commits/${commit}`);
+    return (await this.commitOf(commit))?.tree ?? null;
+  }
+
+  /** A commit as GitHub has it (its root tree, kept for rootOf, and its parents), or null when it can't be read. */
+  async commitOf(commit: string): Promise<{ tree: string; parents: string[] } | null> {
+    const answer = await this.ask<{ sha?: string; tree?: { sha?: string }; parents?: { sha?: string }[] }>(`/git/commits/${commit}`);
     const root = answer.ok && answer.data.sha === commit && typeof answer.data.tree?.sha === 'string' && HEX40.test(answer.data.tree.sha) ? answer.data.tree.sha : null;
     this.roots.set(commit, root);
-    return root;
+    if (!root) return null;
+    const parents = Array.isArray(answer.data.parents) ? answer.data.parents.map((parent) => parent?.sha) : [];
+    return parents.every((sha): sha is string => typeof sha === 'string' && HEX40.test(sha)) ? { tree: root, parents } : null;
   }
 
   async lineOfTree(root: string): Promise<string | null> {
@@ -228,32 +239,61 @@ export function newBranchVerdict(get: RepoGet, from: string, defaultTip: string)
   return bounded(() => new Reader(get).compare(defaultTip, from));
 }
 
+/** Waits between reads of a pull request whose test merge GitHub is still making (a few seconds in all; each read counts as a lookup). */
+export const MERGE_WAITS_MS = [1_000, 2_000] as const;
+
+/** Why a merge could not be judged, when it is not the change itself: GitHub still making the test merge, or a conflict. */
+export type MergeUnsure = 'preparing' | 'conflict';
+
+let mergeWait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** Tests only: how a wait between reads of a pull request is spent. */
+export function setMergeWaitForTests(wait: ((ms: number) => Promise<void>) | null): void {
+  mergeWait = wait ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+}
+
 /**
  * Merge a pull request: what the merge brings onto the base branch is judged on GitHub's own test merge of the pull request (its
  * `merge_commit_sha`): a commit whose first parent is the base it merged onto and whose second parent is the head. Its workflows are
  * compared with its first parent's, tree to tree, as a push is. That is exactly what merging changes on the base, also when the head
  * merges older base commits in (where "a merge base" can be one of several and hide a revert). It counts only when its second parent is the
  * head read here (the head the merge pins: GitHub refuses the merge if the head moved), and its first parent is the base branch's tip as
- * read now. Anything else (no test merge yet, a conflict, a base that moved since GitHub made it, a commit that can't be read) is unsure.
+ * read now. GitHub makes the test merge in the background: while it has none for this head and tip, the pull request is read again after
+ * a short wait (MERGE_WAITS_MS), then `preparing`; a pull request GitHub says can't merge is `conflict`. A commit that can't be read is
+ * plain unsure.
  */
-export async function mergeVerdict(get: RepoGet, number: number): Promise<{ verdict: WorkflowVerdict; head: string | null }> {
+export async function mergeVerdict(
+  get: RepoGet,
+  number: number,
+  wait: (ms: number) => Promise<void> = mergeWait,
+): Promise<{ verdict: WorkflowVerdict; head: string | null; why?: MergeUnsure }> {
   const reader = new Reader(get);
   let head: string | null = null;
+  let why: MergeUnsure | undefined;
   const verdict = await bounded(async () => {
-    const pr = await reader.read<{ head?: { sha?: string }; base?: { ref?: string }; merge_commit_sha?: string | null }>(`/pulls/${number}`);
-    head = pr.ok && typeof pr.data.head?.sha === 'string' && HEX40.test(pr.data.head.sha) ? pr.data.head.sha : null;
-    const baseRef = pr.ok && typeof pr.data.base?.ref === 'string' && pr.data.base.ref ? pr.data.base.ref : null;
-    const merged = pr.ok && typeof pr.data.merge_commit_sha === 'string' && HEX40.test(pr.data.merge_commit_sha) ? pr.data.merge_commit_sha : null;
-    if (!head || !baseRef || !merged) return 'unsure';
-    const commit = await reader.read<{ sha?: string; parents?: { sha?: string }[] }>(`/git/commits/${merged}`);
-    const parents = commit.ok && commit.data.sha === merged && Array.isArray(commit.data.parents) ? commit.data.parents.map((parent) => parent?.sha) : [];
-    if (parents.length !== 2 || parents[1] !== head || typeof parents[0] !== 'string' || !HEX40.test(parents[0])) return 'unsure';
-    // The base branch as it is now: a test merge made on an older tip is not what merging would do now
-    const tip = await reader.read<{ object?: { sha?: string } }>(`/git/ref/heads/${baseRef.split('/').map(encodeURIComponent).join('/')}`);
-    if (!tip.ok || tip.data.object?.sha !== parents[0]) return 'unsure';
-    return reader.compare(parents[0], merged);
+    for (let attempt = 0; ; attempt += 1) {
+      const pr = await reader.read<{ head?: { sha?: string }; base?: { ref?: string }; merge_commit_sha?: string | null; mergeable?: boolean | null }>(`/pulls/${number}`);
+      head = pr.ok && typeof pr.data.head?.sha === 'string' && HEX40.test(pr.data.head.sha) ? pr.data.head.sha : null;
+      const baseRef = pr.ok && typeof pr.data.base?.ref === 'string' && pr.data.base.ref ? pr.data.base.ref : null;
+      if (!head || !baseRef) return 'unsure';
+      if (pr.data.mergeable === false) {
+        why = 'conflict';
+        return 'unsure';
+      }
+      const merged = typeof pr.data.merge_commit_sha === 'string' && HEX40.test(pr.data.merge_commit_sha) ? pr.data.merge_commit_sha : null;
+      const commit = merged ? await reader.commitOf(merged) : null;
+      if (merged && !commit) return 'unsure';
+      // The base branch as it is now: a test merge made on an older tip is not what merging would do now
+      const tip = commit ? await reader.read<{ object?: { sha?: string } }>(`/git/ref/heads/${baseRef.split('/').map(encodeURIComponent).join('/')}`) : null;
+      const ready = !!commit && pr.data.mergeable === true && commit.parents.length === 2 && commit.parents[1] === head && !!tip?.ok && tip.data.object?.sha === commit.parents[0];
+      if (ready && merged && commit) return reader.compare(commit.parents[0], merged);
+      if (attempt >= MERGE_WAITS_MS.length) {
+        why = 'preparing';
+        return 'unsure';
+      }
+      await wait(MERGE_WAITS_MS[attempt]);
+    }
   });
-  return { verdict, head };
+  return { verdict, head, ...(verdict === 'unsure' && why ? { why } : {}) };
 }
 
 export interface PushedRef {

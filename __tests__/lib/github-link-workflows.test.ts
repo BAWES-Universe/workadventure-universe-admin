@@ -45,7 +45,7 @@ import { gitHubToken } from '@/lib/github/connection';
 import { encryptApiKey } from '@/lib/encryption';
 import { digestOf } from '@/lib/bot-actions';
 import { approvedCall, linkGitHub, WORKFLOW_CHECK_META_KEY } from '@/lib/github/link';
-import { WORKFLOW_WORDS } from '@/lib/github/workflow-change';
+import { setMergeWaitForTests, WORKFLOW_WORDS } from '@/lib/github/workflow-change';
 
 const WORKFLOW_COMMIT = { name: 'github_write_files', arguments: { repo: 'acme/tools', branch: 'main', message: 'CI', files: [{ path: '.github/workflows/deploy.yml', content: 'on: push' }] } };
 const CODE_COMMIT = { name: 'github_write_files', arguments: { repo: 'acme/tools', branch: 'main', message: 'Code', files: [{ path: 'src/a.ts', content: 'a' }] } };
@@ -69,7 +69,7 @@ const gitHub = (pr: 'changes' | 'same' | 'unsure' = 'same') =>
     if (url.endsWith('/git/trees') && method === 'POST') return json(201, { sha: 't2' });
     if (url.endsWith('/git/commits') && method === 'POST') return json(201, { sha: 'c2' });
     if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') return json(200, {});
-    if (url.endsWith('/pulls/7')) return json(200, { head: { sha: HEAD_SHA }, base: { ref: 'dev', sha: BASE_SHA }, merge_commit_sha: pr === 'unsure' ? null : MERGED });
+    if (url.endsWith('/pulls/7')) return json(200, { head: { sha: HEAD_SHA }, base: { ref: 'dev', sha: BASE_SHA }, merge_commit_sha: pr === 'unsure' ? null : MERGED, mergeable: pr === 'unsure' ? null : true });
     if (url.endsWith('/git/ref/heads/dev')) return json(200, { object: { sha: BASE_SHA } });
     // Where the pull request left the base, and its head: the same root, or roots whose .github folders differ
     const commit = /\/git\/commits\/([0-9a-f]{40})$/.exec(url);
@@ -110,6 +110,7 @@ function card(id: string, params: { name: string; arguments: Record<string, unkn
 }
 
 beforeEach(() => {
+  setMergeWaitForTests(async () => undefined);
   written.clear();
   choices.clear();
   attempts.clear();
@@ -204,9 +205,9 @@ describe('a merge', () => {
     expect(sent(github).filter(([url]) => String(url).endsWith('/merge'))).toHaveLength(1);
   });
 
-  it('stops when GitHub has no test merge of the pull request to judge', async () => {
+  it('stops, saying GitHub is still preparing the merge, when it has no test merge of the pull request to judge', async () => {
     const github = gitHub('unsure');
-    expect(resultOf(await call('merge-cut', github, MERGE)).content[0].text).toBe(WORKFLOW_WORDS.unsure);
+    expect(resultOf(await call('merge-cut', github, MERGE)).content[0].text).toBe(WORKFLOW_WORDS.preparing);
     expect(sent(github)).toHaveLength(0);
   });
 });
@@ -296,7 +297,7 @@ describe('check mode (the gate, before its card)', () => {
     choices.set('github_change_workflows', 'off');
     expect(await metaOf(gitHub(), WORKFLOW_COMMIT)).toEqual({ ask: false, stop: WORKFLOW_WORDS.off('Builder') });
     choices.set('github_change_workflows', 'asksFirst');
-    expect(await metaOf(gitHub('unsure'), MERGE)).toEqual({ ask: false, stop: WORKFLOW_WORDS.unsure });
+    expect(await metaOf(gitHub('unsure'), MERGE)).toEqual({ ask: false, stop: WORKFLOW_WORDS.preparing });
     repoKey = { keyCipher: encryptApiKey('github_pat_x') };
     expect(await metaOf(gitHub(), WORKFLOW_COMMIT)).toEqual({ ask: false, stop: WORKFLOW_WORDS.key('acme/tools', 'Builder') });
   });

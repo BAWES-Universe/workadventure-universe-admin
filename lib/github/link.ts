@@ -129,7 +129,7 @@ async function workflowPlan(
   const checked = await checkWorkflows(input.token, input.name, input.args, fetchImpl);
   if ('failed' in checked) return { stop: checked.failed, why: 'failed' };
   const stop = (why: 'unsure' | 'off' | 'key' | 'ask', text: string) => ({ stop: { text, isError: true, changedNothing: true }, why });
-  if (checked.verdict === 'unsure') return stop('unsure', WORKFLOW_WORDS.unsure);
+  if (checked.verdict === 'unsure') return stop('unsure', checked.why ? WORKFLOW_WORDS[checked.why] : WORKFLOW_WORDS.unsure);
   if (checked.verdict === 'same') return { pins: checked.pins, ask: false };
   if (workflows.setting === 'off') return stop('off', WORKFLOW_WORDS.off(input.brick));
   if (input.usesKey) return stop('key', WORKFLOW_WORDS.key(cleanRepo(input.repo) ?? 'this repository', input.brick));
