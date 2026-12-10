@@ -1143,6 +1143,50 @@ describe('what the removal says (CodeRabbit round 2 on #1094)', () => {
     expect(remove('job-24', home)).toBe(0);
   });
 
+  it('the job is over: its removal leaves a mark first, a copy that starts later refuses (7) and makes no folder, and one that lands after the removal takes its file off again', async () => {
+    const jobId = randomUUID();
+    const home = mkdtempSync(join(dir, 'home-'));
+    // no Inputs at all: the removal makes Inputs and the mark, and says gone
+    expect(remove(jobId, home)).toBe(0);
+    expect(existsSync(join(home, 'Inputs', `.ended-${jobId}`))).toBe(true);
+    // a copy that only starts now refuses, and makes no folder
+    const bin = mkdtempSync(join(dir, 'bin-'));
+    writeFileSync(join(bin, 'curl'), '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\nhead -c 5 /dev/zero > "$out"\n');
+    chmodSync(join(bin, 'curl'), 0o755);
+    const env = envOf(home, `${bin}:/usr/bin:/bin`);
+    expect(spawnSync('sh', ['-c', copyCommand(jobId, 'a.zip', LINK, 5)], { env }).status).toBe(7);
+    expect(existsSync(join(home, 'Inputs', jobId))).toBe(false);
+    // another job is not blocked by it
+    const other = randomUUID();
+    expect(spawnSync('sh', ['-c', copyCommand(other, 'a.zip', LINK, 5)], { env }).status).toBe(0);
+    expect(existsSync(join(home, 'Inputs', other, 'a.zip'))).toBe(true);
+    // a copy already running when the removal comes: its removal takes the folder, and what lands after it is taken off by the copy itself
+    const late = randomUUID();
+    writeFileSync(join(bin, 'curl'), '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\nsleep 1\n# the download lands in a folder made again after the removal took it\nmkdir -p "$(dirname "$out")"\nhead -c 5 /dev/zero > "$out"\n');
+    const running = new Promise<number | null>((resolve) => {
+      const child = spawn('sh', ['-c', copyCommand(late, 'a.zip', LINK, 5)], { env });
+      child.on('close', (code) => resolve(code));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(remove(late, home)).toBe(0);
+    expect(await running).toBe(7);
+    expect(existsSync(join(home, 'Inputs', late))).toBe(false);
+    expect(readdirSync(join(home, 'Inputs')).filter((name) => name === late)).toEqual([]);
+  });
+
+  it('marks of other jobs older than a day are taken off by the next removal, and never the fresh ones', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    mkdirSync(join(home, 'Inputs'), { recursive: true });
+    const old = randomUUID();
+    const fresh = randomUUID();
+    writeFileSync(join(home, 'Inputs', `.ended-${old}`), '');
+    writeFileSync(join(home, 'Inputs', `.ended-${fresh}`), '');
+    spawnSync('touch', ['-d', '3 days ago', join(home, 'Inputs', `.ended-${old}`)]);
+    expect(remove(randomUUID(), home)).toBe(0);
+    expect(existsSync(join(home, 'Inputs', `.ended-${old}`))).toBe(false);
+    expect(existsSync(join(home, 'Inputs', `.ended-${fresh}`))).toBe(true);
+  });
+
   it('says it could not tell (3) when the home folder cannot be entered, and removes nothing', () => {
     const file = join(dir, 'not-a-folder');
     writeFileSync(file, 'x');
@@ -1187,6 +1231,8 @@ describe('the list of files asked from a computer leaves the job copies out befo
     const jobId = randomUUID();
     mkdirSync(join(home, 'Inputs', jobId), { recursive: true });
     writeFileSync(join(home, 'Inputs', jobId, 'copy.zip'), 'x');
+    // the mark a job's removal leaves is not the person's file either
+    writeFileSync(join(home, 'Inputs', `.ended-${randomUUID()}`), 'x');
     // the person's own files under Inputs are theirs: they stay in the list
     mkdirSync(join(home, 'Inputs', 'mine'), { recursive: true });
     writeFileSync(join(home, 'Inputs', 'notes.txt'), 'x');
@@ -1202,6 +1248,7 @@ describe('the list of files asked from a computer leaves the job copies out befo
     expect(out.split('\n').filter(Boolean)).toHaveLength(201);
     expect(out).not.toContain(jobId);
     expect(out).not.toContain('copy.zip');
+    expect(out).not.toContain('.ended-');
     // the person's own files under Inputs are in the list (newer than the 201 others), the job's copy is not
     expect(out).toContain('Inputs/notes.txt');
     expect(out).toContain('Inputs/mine/data.csv');

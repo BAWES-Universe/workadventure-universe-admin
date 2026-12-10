@@ -29,11 +29,11 @@ export const FILES_LIST_COMMAND = [
   'HOME_DIR="$HOME"',
   '[ -n "$HOME_DIR" ] || HOME_DIR=/home/node',
   'cd "$HOME_DIR" 2>/dev/null || exit 0',
-  String.raw`find . -maxdepth 5 -regextype posix-extended \( -path './.*' -o -regex '\./Inputs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -o -name node_modules -o -name __pycache__ \) -prune -o -type f -printf '%s\t%T@\t%P\n' 2>/dev/null | sort -t "$(printf '\t')" -k2,2nr | head -n 201`,
+  String.raw`find . -maxdepth 5 -regextype posix-extended \( -path './.*' -o -regex '\./Inputs/(\.ended-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -o -name node_modules -o -name __pycache__ \) -prune -o -type f -printf '%s\t%T@\t%P\n' 2>/dev/null | sort -t "$(printf '\t')" -k2,2nr | head -n 201`,
 ].join('\n');
 
 /** A path inside a job's own copy folder (`Inputs/<job id>/...`, the job id a uuid): only those are Orbit's; anything else the person keeps under `Inputs` is their own file and stays in the list. */
-const JOB_COPY_PATH = /^Inputs\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//;
+const JOB_COPY_PATH = /^Inputs\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/|\.ended-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$)/;
 
 /** A line that is not size, TAB, seconds, TAB, a clean relative path is dropped: nothing from the machine is trusted as it comes. */
 export function parseFilesList(stdout: string, now: Date): FilesList {
