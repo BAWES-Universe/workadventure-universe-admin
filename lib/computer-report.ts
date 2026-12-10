@@ -568,15 +568,23 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
     take: size,
     include: { effects: EFFECTS },
   });
-  const waiting = await prisma.computerJob.findMany({
+  const waitingRead = await prisma.computerJob.findMany({
     // Told whoever holds the screen (8 Dec) to a reader that says it knows `screen_yours`: a person who took over before they heard of the wait is still told once, and so is one whose screen was already theirs
     // (the phone notice is what brings them back). An older reader would say "Tap Take over" to a person who has the screen, so it is told a wait only while it is Brick's, as before
     where: { status: 'waiting', ...(options.accepts?.includes('screen_yours') ? {} : { control: 'brick' as const }), waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null } },
     orderBy: [{ stretchStarted: 'asc' }, { id: 'asc' }],
     take: size,
     // The computer's state comes with the wait: "the screen is yours" is only true once the take over's fence was proved (`human_ready`); a take over that is blocked (`fencing`) refuses input
-    include: { effects: EFFECTS, bot: { select: { computer: { select: { controlState: true } } } } },
+    include: { effects: EFFECTS, bot: { select: { computer: { select: { controlState: true, controlLeaseUntil: true, takeOverCheck: true } } } } },
   });
+  // A take over whose check is still running (the job is already the person's, the computer is `fencing` under a live lease and the check has not said `blocked`) is held back for a moment: told now, it
+  // would go out without "the screen is yours" and say "Tap Take over" to someone who has just tapped it, and a wait is told only once. It is offered once the check is over (`human_ready`), or
+  // blocked (the person is to be asked), or the lease lapsed
+  const checking = (job: (typeof waitingRead)[number]): boolean => {
+    const computer = job.bot?.computer;
+    return job.control === 'person' && computer?.controlState === 'fencing' && !!computer.controlLeaseUntil && computer.controlLeaseUntil.getTime() > Date.now() && computer.takeOverCheck !== 'blocked';
+  };
+  const waiting = waitingRead.filter((job) => !checking(job));
   const screenIsPersons = new Set(waiting.filter((job) => job.control === 'person' && job.bot?.computer?.controlState === 'human_ready').map((job) => job.id));
   const jobs = [...ended, ...waiting];
   // The follow-up for an App that went out after all is offered only to a reader that said it understands it (an older game never sees the kind)

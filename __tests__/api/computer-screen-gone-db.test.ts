@@ -302,6 +302,30 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
     });
   });
 
+  describe('a take over whose check is still running', () => {
+    it('is not told yet (it would go out without the screen being theirs, and a wait is told once); it is told as theirs when the check is over', async () => {
+      const { sara, jobId } = await running();
+      await requestHandover(jobId, 'signin', NOW);
+      await takeOver(sara.brickId, sara.id, NOW);
+      // The check is running: the computer is `fencing` under a live lease, the check has not said it is blocked
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'fencing', controlLeaseUntil: new Date(Date.now() + 60_000), takeOverCheck: null } });
+      expect(await mine(jobId)).toEqual([]);
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).handoverUntold).toBe(true);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready', controlLeaseUntil: null } });
+      expect((await mine(jobId))[0]).toMatchObject({ kind: 'needs', screenYours: true });
+    });
+
+    it('is told at once, without the screen being theirs, when the check said it is blocked (they are to be asked)', async () => {
+      const { sara, jobId } = await running();
+      await requestHandover(jobId, 'signin', NOW);
+      await takeOver(sara.brickId, sara.id, NOW);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'fencing', controlLeaseUntil: new Date(Date.now() + 60_000), takeOverCheck: 'blocked' } });
+      const [needs] = await mine(jobId);
+      expect(needs).toMatchObject({ kind: 'needs', waitingFor: 'signin' });
+      expect(needs.screenYours).toBeUndefined();
+    });
+  });
+
   describe('a wait whose take over was blocked', () => {
     it('is told, but never as a screen that is the person’s: the computer is still being checked and refuses input', async () => {
       const { sara, jobId } = await running();
