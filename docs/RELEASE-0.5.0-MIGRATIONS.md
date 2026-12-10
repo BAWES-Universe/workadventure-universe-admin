@@ -307,6 +307,6 @@ the statements it sends keep working against the new columns, which are all null
 217. `20261206130000_brick_input_sockets`
 218. `20261206150000_brick_check_records`
 219. `20261207060000_computer_job_outward_step_backfill`
-220. `20261208150000_brick_human_ready_at`
-221. `20261208220000_artifact_publish_states`
+220. `20261208220000_artifact_publish_states`
+221. `20261210010000_brick_human_ready_at`
 <!-- migrations:end -->

@@ -193,6 +193,40 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect((await tellings(jobId)).map((one) => one.kind)).toEqual(['screen_back']);
     });
 
+    it('a screen that comes back after the first look, while the hand back waits for the job’s row, is seen by the second look made under the lock: it keeps the screen and writes no line', async () => {
+      const { sara, jobId } = await held(30);
+      const epoch = (await readControl(sara.brickId))?.epoch ?? 0;
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let holding: () => void = () => undefined;
+      const holds = new Promise<void>((resolve) => (holding = resolve));
+      // The job's row is held: the hand back has passed its first look (the screen is gone) and waits here, before it takes the computer's row
+      const hold = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM "computer_jobs" WHERE "id" = ${jobId} FOR UPDATE`;
+        holding();
+        await gate;
+      });
+      await holds;
+      const back = handBackWhenScreenGone(sara.brickId);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      // The person's screen asks for input now (a named socket, fully written) and only then does the hand back get the rows
+      await prisma.brickInputSocket.create({ data: { id: 'sock-between', botId: sara.brickId, epoch, until: new Date(Date.now() + 8000) } });
+      release();
+      await hold;
+      expect(await back).toBe('skipped');
+      expect((await readControl(sara.brickId))?.state).toBe('human_ready');
+      expect(await tellings(jobId)).toEqual([]);
+    });
+
+    it('asking to take the computer again while the person already has it starts the wait for their screen again from that tap', async () => {
+      const { sara } = await held(30);
+      expect(await screenIsGone(sara.brickId)).toBe(true);
+      expect((await takeOver(sara.brickId, sara.id, NOW)).ok).toBe(true);
+      expect(await screenIsGone(sara.brickId)).toBe(false);
+      const row = await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId }, select: { humanReadyAt: true } });
+      expect(Date.now() - (row.humanReadyAt?.getTime() ?? 0)).toBeLessThan(10_000);
+    });
+
     it('two sweeps at the same moment hand back once and write one line', async () => {
       const { sara, jobId } = await held(5);
       const [a, b] = await Promise.all([handBackWhenScreenGone(sara.brickId), handBackWhenScreenGone(sara.brickId)]);
@@ -290,6 +324,16 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       await remindWaitingJobs(NOW, 10);
       await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'running', waitingFor: null } });
       expect(await mine(jobId, NOW)).toEqual([]);
+    });
+
+    it('a reminder not said yet is stale once its wait was answered and a new wait began: only the wait it was written in hears it', async () => {
+      const { jobId } = await waiting(7);
+      expect(await remindWaitingJobs(NOW, 10)).toBe(1);
+      expect(await mine(jobId, NOW)).toHaveLength(1);
+      // The job went on and asks again: a new stretch that began after the reminder was written
+      await prisma.computerJob.update({ where: { id: jobId }, data: { stretchStarted: new Date(NOW.getTime() + 1000) } });
+      expect(await mine(jobId, NOW)).toEqual([]);
+      expect((await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId } })).staleAt).not.toBeNull();
     });
 
     it('a later wait of the same job gets its own reminder', async () => {

@@ -4455,7 +4455,11 @@ export async function takeOver(botId: string, ownerId: string, now: Date = new D
       if (done === 'lost') continue;
       break;
     }
-    if (row.state === 'human_ready') break;
+    if (row.state === 'human_ready') {
+      // The person asked for the computer they already have (from chat, then opened the screen later): the wait for their screen starts again from this tap, so a screen that opens a little after is not "gone"
+      await prisma.brickComputer.updateMany({ where: { botId, controlState: 'human_ready', controlEpoch: row.epoch }, data: { humanReadyAt: new Date() } });
+      break;
+    }
     // A change of hands is on its way: this request joins it rather than begin another or answer before it is done
     if (leaseLapsed(row, t)) {
       const resumed = await resumeTransition(botId, row);

@@ -64,7 +64,7 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
     where: { toldAt: null, undeliverableAt: null, staleAt: null, job: { bot: { deletedAt: null } }, ...(kinds ? { kind: { in: [...kinds] } } : {}) },
     orderBy: [{ createdAt: 'asc' }, { jobId: 'asc' }, { seq: 'asc' }],
     take: Math.max(1, Math.min(limit, 200)),
-    include: { job: { select: { status: true, queuedFor: true, pausedWhy: true, pausedAt: true, control: true, bot: { select: { computer: { select: { controlState: true } } } } } } },
+    include: { job: { select: { status: true, queuedFor: true, pausedWhy: true, pausedAt: true, control: true, stretchStarted: true, bot: { select: { computer: { select: { controlState: true } } } } } } },
   });
   const out: Telling[] = [];
   for (const one of open) {
@@ -80,7 +80,7 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
     const pausedNow = job.status === 'queued' && job.queuedFor === 'paused';
     // ...and it is told only of a job that is running or waiting: one back in line (a person's manual restart into a busy queue, a start that did not take) is not carrying on yet (CodeRabbit on #1025, 57)
     const onTheMachine = job.status === 'running' || job.status === 'waiting';
-    // `screen_back` is true while Brick has the job again (it carried on): never said while the screen is the person's again or the job is paused. `reminder` is true while the job still waits, and Brick's to wait for (the person has not answered, nobody took it over since)
+    // `screen_back` is true while Brick has the job again (it carried on): never said while the screen is the person's again or the job is paused. `reminder` is true while the job still waits, and Brick's to wait for (the person has not answered, nobody took it over since), and only for the wait it was written in: one not yet said when that wait was answered and a new one began is stale, so two never land close together
     const stillTrue =
       !ended &&
       newer === 0 &&
@@ -91,7 +91,7 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
         : one.kind === 'screen_back'
         ? onTheMachine && !pausedNow && job.control === 'brick'
         : one.kind === 'reminder'
-        ? job.status === 'waiting' && job.control === 'brick'
+        ? job.status === 'waiting' && job.control === 'brick' && !!job.stretchStarted && one.createdAt.getTime() >= job.stretchStarted.getTime()
         : limitPaused && !!job.pausedAt && job.pausedAt.getTime() <= one.createdAt.getTime());
     if (!stillTrue) {
       await prisma.computerJobTelling.updateMany({ where: { id: one.id, toldAt: null, undeliverableAt: null, staleAt: null }, data: { staleAt: now } });
