@@ -34,8 +34,6 @@ CREATE TABLE "file_review_items" (
 CREATE INDEX "file_reviews_bot_id_person_id_status_idx" ON "file_reviews"("bot_id", "person_id", "status");
 CREATE INDEX "file_reviews_bot_file_id_idx" ON "file_reviews"("bot_file_id");
 CREATE UNIQUE INDEX "file_review_items_review_id_ordinal_key" ON "file_review_items"("review_id", "ordinal");
-CREATE INDEX "file_review_items_review_id_idx" ON "file_review_items"("review_id");
-
 ALTER TABLE "file_reviews" ADD CONSTRAINT "file_reviews_bot_id_fkey" FOREIGN KEY ("bot_id") REFERENCES "bots"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 ALTER TABLE "file_reviews" ADD CONSTRAINT "file_reviews_bot_file_id_fkey" FOREIGN KEY ("bot_file_id") REFERENCES "bot_files"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 ALTER TABLE "file_review_items" ADD CONSTRAINT "file_review_items_review_id_fkey" FOREIGN KEY ("review_id") REFERENCES "file_reviews"("id") ON DELETE CASCADE ON UPDATE CASCADE;

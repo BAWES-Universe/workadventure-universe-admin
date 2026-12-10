@@ -4807,6 +4807,5 @@ model FileReviewItem {
   review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
 
   @@unique([reviewId, ordinal])
-  @@index([reviewId])
   @@map("file_review_items")
 }

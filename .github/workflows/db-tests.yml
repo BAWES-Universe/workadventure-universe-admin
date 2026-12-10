@@ -1,0 +1,48 @@
+name: Database tests
+
+# Tests that need a real Postgres (they are skipped unless ROLES_DB_TEST=yes). Run here, against a throwaway database that
+# every migration is applied to, so the migrations and the code that uses them are proven together. Add a file to the list
+# below when its tests are written for a migrated throwaway database.
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  db-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: orbit-ci
+          POSTGRES_DB: orbit_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:orbit-ci@localhost:5432/orbit_ci
+      ROLES_DB_TEST: 'yes'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: 'npm'
+      - run: npm ci --ignore-scripts
+      - run: npx prisma generate --schema=prisma/schema.prisma
+      - name: Apply every migration
+        run: npx prisma migrate deploy --schema=prisma/schema.prisma
+      - name: The migrations match the schema
+        run: npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+      - name: Run the database tests
+        run: npx jest --runInBand __tests__/api/file-reviews-db.test.ts

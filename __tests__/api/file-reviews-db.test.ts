@@ -13,6 +13,7 @@ import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
 import { NOTE_CHARS, REVIEW_MAX_ITEMS, beginReview, endReview, findReview, itemNameOf, noteOf, recordItem, signatureOf } from '@/lib/file-reviews';
+import { forgetMyEverything, rememberingOf } from '@/lib/bot-memory-person';
 import { HANDOFF_MAX_BYTES } from '@/lib/computer-job-files';
 import { POST as BEGIN, GET as LOOK } from '@/app/api/bots/[id]/file-reviews/route';
 import { POST as KEEP, GET as READ } from '@/app/api/bots/[id]/file-reviews/[reviewId]/route';
@@ -111,6 +112,16 @@ run('long reviews of one chat file, in a real database', () => {
       const begun = await begin(sara, file, [{ name: 'a.txt' }, { name: 'a.txt' }, { name: `b${String.fromCharCode(0x202e)}.txt\n` }, { name: 'dir\\c.txt' }]);
       expect(begun.ok && begun.review.items.map((i) => i.name)).toEqual(['a.txt', 'b .txt', 'dir/c.txt']);
       expect(itemNameOf('x'.repeat(256))).toBeNull();
+    });
+
+    it('takes out invisible characters too: zero-width, direction marks (LRM, RLM, Arabic letter mark), the byte-order mark', async () => {
+      const sara = await owner('invisible');
+      const file = await fileOf(sara);
+      const odd = [0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x061c, 0xfeff].map((code) => String.fromCharCode(code)).join('');
+      const begun = await begin(sara, file, [{ name: `a${odd}b.txt` }], `Review${odd}pack`);
+      expect(begun.ok && begun.review.items.map((i) => i.name)).toEqual(['a b.txt']);
+      expect(begun.ok && begun.review.title).toBe('Review pack');
+      expect(noteOf(`note${odd}text`)).toBe('note text');
     });
 
     it('two beginnings at the same moment are one review', async () => {
@@ -224,6 +235,18 @@ run('long reviews of one chat file, in a real database', () => {
       expect(await prisma.fileReview.count({ where: { personId: sara.id } })).toBe(1);
     });
 
+    it('says so when carrying on would pass the cap, instead of dropping names: nothing is added, the review stays as it was', async () => {
+      const sara = await owner('overflow');
+      const file = await fileOf(sara);
+      const first = await begin(sara, file, Array.from({ length: REVIEW_MAX_ITEMS - 1 }, (_, i) => ({ name: `f${i}.txt` })));
+      if (!first.ok) throw new Error('no review');
+      await endReview(sara.brickId, sara.id, first.review.id, 'you_stopped');
+      expect(await begin(sara, file, [{ name: 'one-more.txt' }, { name: 'and-another.txt' }, ...Array.from({ length: REVIEW_MAX_ITEMS - 1 }, (_, i) => ({ name: `f${i}.txt` }))])).toEqual({ ok: false, reason: 'too_many' });
+      expect(await prisma.fileReviewItem.count({ where: { reviewId: first.review.id } })).toBe(REVIEW_MAX_ITEMS - 1);
+      // one more fits exactly
+      expect((await begin(sara, file, [{ name: 'one-more.txt' }, ...Array.from({ length: REVIEW_MAX_ITEMS - 1 }, (_, i) => ({ name: `f${i}.txt` }))])).ok).toBe(true);
+    });
+
     it('is a new review when the file was replaced, and the old notes are gone', async () => {
       const sara = await owner('changed');
       const file = await fileOf(sara);
@@ -285,6 +308,24 @@ run('long reviews of one chat file, in a real database', () => {
       await prisma.botFile.deleteMany({ where: { id: file.id } });
       expect(await prisma.fileReview.count({ where: { botId: sara.brickId } })).toBe(0);
       expect(await prisma.fileReviewItem.count({ where: { reviewId: begun.review.id } })).toBe(0);
+    });
+
+    it('goes with the person’s own Forget everything (their notes only, the file stays)', async () => {
+      const sara = await owner('forgetme');
+      const ben = await owner('forgetben');
+      const file = await fileOf(sara);
+      const benFile = await fileOf(ben);
+      const mine = await begin(sara, file);
+      const his = await begin(ben, benFile);
+      if (!mine.ok || !his.ok) throw new Error('no review');
+      await recordItem(sara.brickId, sara.id, mine.review.id, { name: 'Supplier-A contract.docx', state: 'reviewed', note: '3 problems', findings: 3 });
+      const who = await rememberingOf(sara.id);
+      await forgetMyEverything(sara.brickId, who!);
+      expect(await prisma.fileReview.count({ where: { personId: sara.id } })).toBe(0);
+      expect(await prisma.fileReviewItem.count({ where: { reviewId: mine.review.id } })).toBe(0);
+      expect(await prisma.botFile.count({ where: { id: file.id } })).toBe(1);
+      // somebody else's review, on the same Brick or another, is not touched
+      expect(await prisma.fileReview.count({ where: { personId: ben.id } })).toBe(1);
     });
 
     it('goes with the Brick', async () => {

@@ -137,8 +137,8 @@ export async function forgetMyItem(botId: string, who: Remembering, itemId: stri
 }
 
 /**
- * Forget everything the bot remembers about this person: its notes, how it feels about them and the lines it keeps of
- * the chat. The chat itself and their files stay (they are not what a bot remembers). Each thing is also kept as
+ * Forget everything the bot remembers about this person: its notes, how it feels about them, the lines it keeps of
+ * the chat and the notes of its file reviews. The chat itself and their files stay (they are not what a bot remembers). Each thing is also kept as
  * forgotten, so a restored row is as empty as this one, and the bot server drops the person from memory whole, as it
  * does for a Forget a manager pressed (see lib/bot-privacy.ts). Returns how many things were in the list.
  */
@@ -170,6 +170,8 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     for (const userUuid of new Set([...who.refs, ...rows.map((row) => row.userUuid)])) {
       await tx.botMemoryForget.create({ data: { botId, userUuid } });
     }
+    // What the Brick kept of a long file review (notes it wrote about their files) is something it remembers about them too: it goes with the rest. The files themselves stay
+    await tx.fileReview.deleteMany({ where: { botId, personId: who.userId } });
     return count;
   });
 }

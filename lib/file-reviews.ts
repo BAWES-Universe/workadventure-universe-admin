@@ -27,7 +27,8 @@ export type UnreadableReason = (typeof UNREADABLE_REASONS)[number];
 
 export type ReviewRefusal = FileRefusal | 'bad_input' | 'too_many' | 'not_found' | 'not_running' | 'unknown_item';
 
-const CONTROLS = new RegExp('[\\u0000-\\u001f\\u007f' + String.fromCharCode(0x2028, 0x2029) + String.fromCharCode(0x202a) + '-' + String.fromCharCode(0x202e) + String.fromCharCode(0x2066) + '-' + String.fromCharCode(0x2069) + ']', 'g');
+// Control characters, line separators, zero-width characters, direction marks (LRM/RLM/Arabic letter mark, embeddings and isolates) and the byte-order mark: none of them belongs in a name or note a person reads
+const CONTROLS = new RegExp('[\\u0000-\\u001f\\u007f' + [0x061c, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0xfeff].map((code) => String.fromCharCode(code)).join('') + String.fromCharCode(0x202a) + '-' + String.fromCharCode(0x202e) + String.fromCharCode(0x2066) + '-' + String.fromCharCode(0x2069) + ']', 'g');
 
 /** A name inside the reviewed file, as it is kept: its path with plain separators, no control character or direction mark, one line, at most 255 characters. */
 export function itemNameOf(value: unknown): string | null {
@@ -158,7 +159,9 @@ export async function beginReview(botId: string, personId: string, ref: unknown,
     if (before && before.fileSig === sig && before.status !== 'finished') {
       // Carry on: the same file, so its notes stay and nothing reviewed is read again
       const known = new Set(before.items.map((item) => item.name));
-      const fresh = members.filter((member) => !known.has(member.name)).slice(0, Math.max(0, REVIEW_MAX_ITEMS - before.items.length));
+      const fresh = members.filter((member) => !known.has(member.name));
+      // Never left out without saying so: a list that would pass the cap is refused as a fresh one is (found would otherwise undercount)
+      if (before.items.length + fresh.length > REVIEW_MAX_ITEMS) return { ok: false as const, reason: 'too_many' as const };
       if (fresh.length) {
         await tx.fileReviewItem.createMany({ data: fresh.map((member, index) => ({ reviewId: before.id, ordinal: before.items.length + index, name: member.name, state: member.state, reason: member.reason })) });
       }
