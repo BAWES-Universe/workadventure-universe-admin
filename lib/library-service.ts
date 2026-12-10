@@ -92,15 +92,38 @@ async function inLibrary<T>(universeId: string, work: (tx: Prisma.TransactionCli
   try {
     return await prisma.$transaction(
       async (tx) => {
+        // The wait for the lock ends in Postgres, not only in the client: Prisma's own timeout leaves the waiting statement (and the
+        // connection it holds) running until the lock is let go, and a crowd could use up the pool
+        await tx.$executeRaw`SELECT set_config('lock_timeout', ${`${lockWaitMs}ms`}, true)`;
         await lockLibrary(tx, universeId);
+        await tx.$executeRaw`SELECT set_config('lock_timeout', '0', true)`;
         return work(tx);
       },
-      { timeout: 20_000, maxWait: 10_000 },
+      { timeout: LIBRARY_TRANSACTION_MS, maxWait: LIBRARY_QUEUE_MS },
     );
   } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028') throw new ArtifactError('busy', 503, 'The Library is busy right now; try again in a moment.');
+    if (waitedTooLong(error)) throw new ArtifactError('busy', 503, 'The Library is busy right now; try again in a moment.');
     throw error;
   }
+}
+
+/** How long a write waits for its turn (Postgres ends the wait), and the time Prisma gives a whole write and a place in its queue. */
+export const LIBRARY_LOCK_WAIT_MS = 15_000;
+export const LIBRARY_TRANSACTION_MS = 20_000;
+export const LIBRARY_QUEUE_MS = 10_000;
+let lockWaitMs = LIBRARY_LOCK_WAIT_MS;
+
+/** For tests: how long a write waits for the lock (default LIBRARY_LOCK_WAIT_MS). */
+export function setLibraryLockWait(ms: number = LIBRARY_LOCK_WAIT_MS): void {
+  lockWaitMs = ms;
+}
+
+/** Prisma's transaction time ran out (P2028), or Postgres gave up waiting for the lock (55P03, as a raw statement error). */
+function waitedTooLong(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (error.code === 'P2028') return true;
+  const meta = error.meta as { code?: unknown; message?: unknown } | undefined;
+  return error.code === 'P2010' && (meta?.code === '55P03' || /lock timeout/i.test(String(meta?.message ?? error.message)));
 }
 
 const DEFAULT_LIBRARY_PASS_MINUTES = 60;

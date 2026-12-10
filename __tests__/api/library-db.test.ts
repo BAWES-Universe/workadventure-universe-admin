@@ -28,6 +28,9 @@ import {
   placeOnShelf,
   readTeamCopyForBrick,
   retireLibraryFiles,
+  setLibraryLockWait,
+  LIBRARY_QUEUE_MS,
+  LIBRARY_TRANSACTION_MS,
   removeFromShelf,
   renameShelf,
   reorderShelf,
@@ -1056,6 +1059,7 @@ run('the team Library (real database)', () => {
 
     test('a crowd that waits past the transaction time is told the Library is busy, not given a server error', async () => {
       const source = await makeArtifact('maker');
+      const filesBefore = store.files.size;
       const timedOut = new Prisma.PrismaClientKnownRequestError('Transaction already closed', { code: 'P2028', clientVersion: 'test' });
       const slow = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(timedOut as never);
       try {
@@ -1064,6 +1068,81 @@ run('the team Library (real database)', () => {
         slow.mockRestore();
       }
       expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      // The files that were being stored for it are removed again
+      expect(store.files.size).toBe(filesBefore);
+    });
+
+    test('a write waits for the Library lock only so long, ends the wait in Postgres, and is told to try again; the next one goes through', async () => {
+      const universeId = await fresh('busy', 'owner');
+      const owner = personOf('owner');
+      await listShelves(universeId, owner, ctx());
+      let release: () => void = () => undefined;
+      const hold = new Promise<void>((resolve) => (release = resolve));
+      let held: () => void = () => undefined;
+      const holding = new Promise<void>((resolve) => (held = resolve));
+      // Someone else holds this Library's lock
+      const holder = prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`library:${universeId}`}))`;
+          held();
+          await hold;
+        },
+        { timeout: 30_000 },
+      );
+      await holding;
+      setLibraryLockWait(300);
+      const started = Date.now();
+      try {
+        await expect(createShelf({ universeId, person: owner, name: 'Waiting' }, ctx())).rejects.toMatchObject({ code: 'busy', status: 503 });
+        expect(Date.now() - started).toBeLessThan(5000);
+        // It waited for the lock and no connection is left waiting: other statements run at once
+        expect(await prisma.libraryShelf.count({ where: { universeId, name: 'Waiting' } })).toBe(0);
+      } finally {
+        setLibraryLockWait();
+        release();
+        await holder;
+      }
+      expect((await createShelf({ universeId, person: owner, name: 'Waiting' }, ctx())).shelf.name).toBe('Waiting');
+    });
+
+    test('Library writes ask Prisma for room to queue and time to finish: 10 s and 20 s', async () => {
+      const universeId = await fresh('timing', 'owner');
+      const spy = jest.spyOn(prisma, '$transaction');
+      try {
+        await createShelf({ universeId, person: personOf('owner'), name: 'Timed' }, ctx());
+        const options = spy.mock.calls.map((call) => call[1]).find((given) => given && typeof given === 'object');
+        expect(options).toEqual({ timeout: LIBRARY_TRANSACTION_MS, maxWait: LIBRARY_QUEUE_MS });
+        expect(LIBRARY_TRANSACTION_MS).toBe(20_000);
+        expect(LIBRARY_QUEUE_MS).toBe(10_000);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    test('on update the chain walk stops at a missing origin, a cycle and a chain too long to be anyone’s own', async () => {
+      const mine = async (copiedFromId: string | null) => (await makeArtifact('maker', { copiedFromId: copiedFromId ?? undefined })).id;
+      const itemFor = async (sourceId: string) => {
+        const item = await prisma.libraryItem.create({
+          data: { universeId: universes.a, title: 'Chain', kind: 'page', makerBotId: 'bot-1', makerName: 'Scout', addedById: people.maker.id, addedByName: 'maker', sourceArtifactId: sourceId, latestVersion: 1 },
+        });
+        return item.id;
+      };
+      // An origin that is gone
+      const orphan = await mine(randomUUID());
+      expect(await refused(updateTeamCopy({ itemId: await itemFor(orphan), person: personOf('maker') }, ctx()))).toBe('no_authority');
+      // A cycle of two
+      const left = await mine(null);
+      const right = await mine(left);
+      await prisma.artifact.update({ where: { id: left }, data: { copiedFromId: right } });
+      expect(await refused(updateTeamCopy({ itemId: await itemFor(left), person: personOf('maker') }, ctx()))).toBe('no_authority');
+      // Twelve copies deep, every one of them the maker's own
+      let tail = await mine(null);
+      for (let depth = 0; depth < 12; depth++) tail = await mine(tail);
+      expect(await refused(updateTeamCopy({ itemId: await itemFor(tail), person: personOf('maker') }, ctx()))).toBe('no_authority');
+      // And a short, clean chain is fine: the same call gets past the check (it stops later, at "already current")
+      const origin = await mine(null);
+      const clean = await mine(origin);
+      expect(await refused(updateTeamCopy({ itemId: await itemFor(clean), person: personOf('maker') }, ctx()))).not.toBe('no_authority');
     });
 
     test('deleting a team copy takes one batch from the shared list of files to remove, never the whole of it', async () => {
