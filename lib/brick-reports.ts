@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
+import { isAppKey } from '@/lib/provider-apps/key';
 import { namesOf } from '@/lib/provider-apps/resolve';
 
 /**
@@ -158,15 +159,17 @@ function operationWords(operation: string, area: ReportArea, appNames: ReadonlyM
   return AREA_TITLE[area];
 }
 
+/** At most `max` characters, cut by whole characters (code points), never through an emoji or other two-part character. */
+function cutTo(text: string, max: number): string {
+  return text.length <= max ? text : Array.from(text).slice(0, max).join('');
+}
+
 /** A note's title, from fixed words only: "Signed out: Gmail App", "Can’t do it yet: Pages", "Timed out: an App". Never words from a chat. */
 export function reportTitle(note: { area: ReportArea; operation: string; failure: ReportFailure }, appNames: ReadonlyMap<string, string> = new Map()): string {
   // A check that told the same thing again (mock "tell once", 6 Dec): the title is the problem itself; its area ("Checks and goals") is shown beside it
   if (note.failure === 'repeated') return FAILURE_WORDS.repeated;
-  return `${FAILURE_WORDS[note.failure]}: ${operationWords(note.operation, note.area, appNames)}`.slice(0, TITLE_MAX);
+  return cutTo(`${FAILURE_WORDS[note.failure]}: ${operationWords(note.operation, note.area, appNames)}`, TITLE_MAX);
 }
-
-/** The most an App's own key can be: the same as a catalog key. */
-const APP_KEY = /^[a-z0-9][a-z0-9_.-]{0,59}$/;
 
 /**
  * `app:<key>` stays only for an App Universe knows by a public name: one in the catalog, GitHub through Universe's own GitHub App, or a ready-made
@@ -190,14 +193,14 @@ async function checkedOperation(operation: string, ownerId: string, appConnectio
     const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
     if (entry) return { operation: `app:${entry.key}`, appNames: new Map([[entry.key, cutName(entry.name)]]) };
     // A ready-made App: only one the provider's list (or a super admin) names is kept, by that public name
-    const readyMade = APP_KEY.test(key) ? (await namesOf([key])).get(key) : undefined;
+    const readyMade = isAppKey(key) ? (await namesOf([key])).get(key) : undefined;
     if (readyMade) return { operation: `app:${key}`, appNames: new Map([[key, cutName(readyMade)]]) };
   }
   return unnamed;
 }
 
 /** An App's public name, at most 40 characters, cut by whole characters (never through an emoji or other two-part character). */
-const cutName = (name: string) => Array.from(name).slice(0, 40).join('');
+const cutName = (name: string) => cutTo(name, 40);
 
 // ---------------------------------------------------------------- intake
 

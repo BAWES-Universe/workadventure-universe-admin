@@ -261,6 +261,34 @@ run('Brick reports', () => {
     }
   });
 
+  it('a ready-made App whose key starts with an underscore is named by its connection; a title of long emoji names is cut by whole characters (CodeRabbit)', async () => {
+    const [saraBrick] = await freshPair();
+    const toolkit = `_${tag}1`;
+    await prisma.providerApp.create({
+      data: { key: toolkit, name: 'Under Mail', nameKey: 'undermail', slugKey: `x${tag}1`, categories: [], groups: [], connect: 'oauth', authSchemes: [], providerOrder: 1 },
+    });
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/_', providerToolkit: toolkit } });
+    const emoji = `e${tag}`;
+    const longName = '😀'.repeat(40);
+    await prisma.providerApp.create({
+      data: { key: emoji, name: longName, nameKey: emoji, slugKey: emoji, categories: [], groups: [], connect: 'oauth', authSchemes: [], providerOrder: 2 },
+    });
+    try {
+      // The route does not let a key start with an underscore, so this goes through the connection
+      const named = await send(note(saraBrick, 'us1', { area: 'apps', operation: 'app', appConnectionId: connection.id, failure: 'failed' }));
+      expect(named.json.note).toMatchObject({ operation: `app:${toolkit}`, title: 'Failed: Under Mail App' });
+      // 40 emoji are 80 UTF-16 units: the whole title ("Not allowed: " + name + " App") is cut by characters and never ends on half of one
+      const sent = await send(note(saraBrick, 'us2', { area: 'apps', operation: `app:${emoji}`, failure: 'not_allowed' }));
+      const title = (sent.json.note as { title: string }).title;
+      expect(title.startsWith('Not allowed: 😀')).toBe(true);
+      expect(Array.from(title).length).toBeLessThanOrEqual(80);
+      expect(title).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+    } finally {
+      await prisma.appConnection.delete({ where: { id: connection.id } });
+      await prisma.providerApp.deleteMany({ where: { key: { in: [toolkit, emoji] } } });
+    }
+  });
+
   it('an App with the longest catalog key (60) is kept with its name, by key or by connection (Sentry)', async () => {
     const [saraBrick] = await freshPair();
     const key = `long-${tag}-`.padEnd(60, 'k');
