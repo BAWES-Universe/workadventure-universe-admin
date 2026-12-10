@@ -1339,7 +1339,17 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
         // The successor exists but the game has not confirmed it yet: that is `earlier` (the answer the person's lock gives), never this start's file refusal kept on its key
         if (after && 'existing' in after) {
           const made = await prisma.computerJob.findUnique({ where: { id: after.existing.id }, select: { id: true, status: true, startKey: true } });
-          if (made) return { done: { ok: false, reason: 'earlier', job: { id: made.id, status: made.status, state: startStateOf(made.status), attempt: made.startKey } } };
+          if (made) {
+            const earlierAnswer: Started = { ok: false, reason: 'earlier', job: { id: made.id, status: made.status, state: startStateOf(made.status), attempt: made.startKey } };
+            // Kept on this start's key before it is answered (the way a start that meets an unconfirmed job under the person's lock keeps it): a lost reply is answered the same by the key's own look. The successor is not acknowledged
+            if (input.startKey) {
+              const ownKey = { botId: input.botId, personId: input.personId, startKey: input.startKey };
+              const decided = await prisma.$transaction(async (tx) => !(await answerAttemptIn(tx, ownKey, { jobId: made.id })) && (await storedAnswerIn(tx, ownKey)));
+              // Another delivery of this key decided it first: its stored answer is the key's answer
+              if (decided) return { done: (await startAnsweredBefore(input.botId, input.personId, input.startKey, now)) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? earlierAnswer };
+            }
+            return { done: earlierAnswer };
+          }
         }
       }
       return { done: { ok: false, reason: checked.reason } };
@@ -1352,6 +1362,18 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   // The team paused computers: no new job starts (one already going finishes, and a job already in line waits with its work saved).
   // A retry of a run that already has its job was answered above, so a pause never hides the job a run already made
   if (await computersArePaused()) return { done: { ok: false, reason: 'paused' } };
+  // The job this run (or this key) made while the file was looked at again: a start that is only a second delivery of it is answered by that job, never by a refusal (its insert would have met the unique run or key)
+  const jobMadeMeanwhile = async (): Promise<Started | null> => {
+    if (input.runId) {
+      const same = await reuseJob(input.botId, { botId_runId: { botId: input.botId, runId: input.runId } }, now);
+      if (same) return same;
+    }
+    if (input.startKey) {
+      const same = await reuseJob(input.botId, { botId_personId_startKey: { botId: input.botId, personId: input.personId, startKey: input.startKey } }, now);
+      if (same) return same;
+    }
+    return null;
+  };
   let created;
   try {
     const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(files?.length ? { inputs: { create: files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
@@ -1428,7 +1450,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
         },
         { timeout: 15_000, maxWait: 15_000 },
       );
-      if ('fileGone' in decided) return { done: { ok: false, reason: 'file_gone' } };
+      if ('fileGone' in decided) return { done: (await jobMadeMeanwhile()) ?? { ok: false, reason: 'file_gone' } };
       if ('expired' in decided) return { done: { ok: false, reason: 'expired' } };
       if ('retired' in decided) return { done: { ok: false, reason: 'retired' } };
       if ('reanswer' in decided) return { done: (await startAnsweredBefore(input.botId, input.personId, input.startKey, now)) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? { ok: false, reason: 'expired' } };
@@ -1455,7 +1477,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
         return made;
       });
       // The chat file was removed after it was looked at: nothing is made
-      if (!created) return { done: { ok: false, reason: 'file_gone' } };
+      if (!created) return { done: (await jobMadeMeanwhile()) ?? { ok: false, reason: 'file_gone' } };
     }
   } catch (error) {
     // Two asks for the same run, or with the same key, or carrying on the same ended job, at once: the first made the job, the second finds it

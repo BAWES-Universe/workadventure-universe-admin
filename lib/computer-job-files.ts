@@ -25,10 +25,14 @@ export const HANDOFF_MAX_BYTES = 25 * 1024 * 1024;
 export const inputFolder = (jobId: string): string => `Inputs/${jobId}`;
 
 /**
- * The mark the job's removal leaves on the computer BEFORE it removes anything: the job is over. A copy command that only starts after the removal (its request was held up on the way) refuses to run, and one that
- * lands a file after it takes the file off again, so no order of the two leaves a file behind. Marks older than a day are taken off by the next removal.
+ * The mark the job's removal leaves on the computer BEFORE it removes anything: the job is over. It lives in Orbit's own folder (`.universe/ended`, a hidden folder of Orbit's, never the person's `Inputs`), one empty file named by the job id.
+ * A copy command that only starts after the removal (its request was held up on the way) refuses to run, and one that lands a file after it takes the file off again, so no order of the two leaves a file behind. Marks older than a day are taken
+ * off by the next removal (only in that folder: nothing the person keeps is ever looked at).
  */
-export const endedMark = (jobId: string): string => `Inputs/.ended-${jobId}`;
+export const endedMark = (jobId: string): string => `.universe/ended/${jobId}`;
+
+/** The file Orbit puts in a job's own copy folder: it says the folder is Orbit's (the list of the person's files leaves out only folders that hold it, and a sweep after a restore removes only folders that hold it). */
+export const JOB_FOLDER_MARK = '.orbit-job';
 
 export type FileRefusal = 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm';
 
@@ -154,6 +158,11 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
     'mkdir -p "$d" || exit 3',
     '[ -d "$d" ] && [ ! -L "$d" ] || exit 3',
     `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${folder}" ] || exit 3`,
+    // The folder says it is Orbit's (made without following a link: a link in its place is refused)
+    `t="$d/${JOB_FOLDER_MARK}"`,
+    '[ ! -L "$t" ] || exit 3',
+    '[ -e "$t" ] || ( set -C; : > "$t" ) 2>/dev/null',
+    '[ -f "$t" ] && [ ! -L "$t" ] || exit 3',
     // A part file of this attempt's own (its process number): a second copy of the same file, or one left from an attempt that was cut off, never writes or removes this one's
     'p="$d/.part.$$"',
     'trap \'rm -f -- "$p"\' EXIT HUP INT TERM',
@@ -195,7 +204,7 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
     '[ ! -d "$d/$n" ] || { rm -f -- "$p"; exit 3; }',
     'chmod 600 "$p" && mv -f -- "$p" "$d/$n" || { rm -f -- "$p"; exit 3; }',
     // The job's removal may have come while this copy ran: its mark is made BEFORE it removes, so either its removal takes this file, or this look finds the mark and takes the file off
-    '[ ! -e "$m" ] || { rm -f -- "$d/$n"; rmdir "$d" 2>/dev/null; exit 7; }',
+    `[ ! -e "$m" ] || { rm -f -- "$d/$n" "$d/${JOB_FOLDER_MARK}"; rmdir "$d" 2>/dev/null; exit 7; }`,
   ].join('\n');
 }
 
@@ -209,14 +218,21 @@ export const removeCommand = (jobId: string): string =>
     'umask 077',
     'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
     `d=${shellQuote(inputFolder(jobId))}`,
-    // `Inputs` must be a real folder that can be searched and written (a link in its place is never followed, and a folder that cannot be searched shows nothing in it, so a missing child there proves nothing)
+    `m=${shellQuote(endedMark(jobId))}`,
+    // The job is over, BEFORE anything is removed: a copy command of it that starts later refuses, and one that lands a file later takes it off again (see `endedMark`). The mark is made in Orbit's own folder, without
+    // following a link (a link in the way of the folder or of the mark is never written through), and with `set -C` so an existing name is never truncated
+    '[ ! -L .universe ] || exit 3',
+    'mkdir -p .universe/ended 2>/dev/null || exit 3',
+    '[ -d .universe/ended ] && [ ! -L .universe/ended ] || exit 3',
+    '[ ! -L "$m" ] || exit 3',
+    '[ -e "$m" ] || ( set -C; : > "$m" ) 2>/dev/null',
+    '[ -f "$m" ] && [ ! -L "$m" ] || exit 3',
+    // Marks of other jobs older than a day go: only in Orbit's own folder, only regular files
+    'find .universe/ended -maxdepth 1 -type f -mmin +1440 -exec rm -f -- {} + 2>/dev/null',
+    // `Inputs` must be a real folder that can be searched and written when it is there (a link in its place is never followed, and a folder that cannot be searched shows nothing in it, so a missing child there proves nothing)
     '[ -L Inputs ] && exit 3',
-    '[ -e Inputs ] || mkdir Inputs 2>/dev/null || exit 3',
+    '[ -e Inputs ] || exit 0',
     '[ -d Inputs ] && [ -x Inputs ] && [ -w Inputs ] || exit 3',
-    // The job is over, BEFORE anything is removed: a copy command of it that starts later refuses, and one that lands a file later takes it off again (see `endedMark`). Marks of other jobs older than a day go
-    `: > ${shellQuote(endedMark(jobId))} 2>/dev/null || exit 3`,
-    // Only Orbit's own marks: a real file named `.ended-<uuid>` directly in Inputs, never a link, a folder or a name of the person's own
-    `find Inputs -maxdepth 1 -type f -regextype posix-extended -regex 'Inputs/\\.ended-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -mmin +1440 -exec rm -f -- {} + 2>/dev/null`,
     // No folder of this job in it: nothing to remove
     '[ -e "$d" ] || [ -L "$d" ] || exit 0',
     // Only the job's own real folder: a link in the way is never followed, and is not "gone" either
@@ -225,6 +241,35 @@ export const removeCommand = (jobId: string): string =>
     'rm -rf -- "$d" 2>/dev/null',
     '[ ! -e "$d" ] && [ ! -L "$d" ] || exit 3',
   ].join('\n');
+
+const UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * The command that removes every copy folder of Orbit's on the computer except those of the jobs that are still going: a folder of a job that is over, or of none that this Brick knows, is Orbit's copy that came back (a restore from a
+ * saved copy of the disk that was taken while the job's file was on it). Only folders `Inputs/<uuid>` that hold Orbit's own mark (`JOB_FOLDER_MARK`) are touched, never a link, never a folder of the person's. Answers 0 when every one it found is gone.
+ */
+export function strayCommand(liveJobIds: string[]): string {
+  const keep = liveJobIds.filter((id) => UUID_ID.test(id)).join(' ');
+  return [
+    'umask 077',
+    'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
+    '[ -L Inputs ] && exit 3',
+    '[ -d Inputs ] || exit 0',
+    `keep=${shellQuote(` ${keep} `)}`,
+    'bad=0',
+    'for d in Inputs/*/; do',
+    '  d="${d%/}"',
+    '  [ -d "$d" ] && [ ! -L "$d" ] || continue',
+    `  [ -f "$d/${JOB_FOLDER_MARK}" ] && [ ! -L "$d/${JOB_FOLDER_MARK}" ] || continue`,
+    '  n="${d#Inputs/}"',
+    `  case "$n" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) continue ;; esac`,
+    '  case "$keep" in *" $n "*) continue ;; esac',
+    '  rm -rf -- "$d" 2>/dev/null',
+    '  [ ! -e "$d" ] || bad=1',
+    'done',
+    '[ "$bad" = 0 ] || exit 3',
+  ].join('\n');
+}
 
 /** The path of a copied file from the home folder: where the agent is told it is. */
 export const copiedPath = (jobId: string, name: string): string => `${inputFolder(jobId)}/${inputNameOf(name)}`;
