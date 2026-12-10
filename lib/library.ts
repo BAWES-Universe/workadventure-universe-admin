@@ -21,6 +21,15 @@ export const MAX_SHELVES = 50;
 export const MAX_SHELF_ITEMS = 200;
 /** A page of the list. */
 export const LIBRARY_PAGE_SIZE = 50;
+/**
+ * Most items one Library keeps (withdrawn ones count: they are still stored). Google's own published limit for one shared drive,
+ * the closest thing to a team Library there is: "a maximum of 500,000 items, including files, folders, shortcuts, and items in
+ * trash" (https://support.google.com/a/users/answer/7338880). How many bytes a team may store, and whether that follows a plan, is
+ * not decided here: that is a limit with money in it and waits for the owner.
+ */
+export const MAX_LIBRARY_ITEMS = 500_000;
+/** Open addresses kept for one person and one item: opening again past this ends the oldest, so a retry loop cannot pile them up. */
+export const MAX_OPEN_PASSES = 10;
 
 /**
  * Who is in a Library, as the service reads it (libraryAccess): a member of the Universe, or its owner, and not banned from it.
@@ -65,15 +74,21 @@ export interface HeldRole {
 
 const isAdministrator = (role: HeldRole) => has(BigInt(role.permissions), 'ADMINISTRATOR' as PermissionKey);
 
+/** What Admin and Editor are for: the Places permissions. A role the owner stripped of all of them no longer organizes anything. */
+const PLACES: readonly PermissionKey[] = ['MANAGE_WORLDS', 'MANAGE_ROOMS', 'EDIT_MAPS'];
+
+const stillPlaces = (role: HeldRole) => PLACES.some((key) => has(BigInt(role.permissions), key));
+
 /**
  * Organize (placement only: shelves, order, Start here, unshelve; agreed V9) is for the owner, a built-in Admin or Editor, and
- * Administrator. A built-in role counts only when it is held in EVERY world: the Library is the Universe's, so an Editor of one
- * world is an Editor of that world only. Administrator is always held in every world. A custom role gets it only by being
- * Administrator, until the bit exists.
+ * Administrator. A built-in role counts only when it is held in EVERY world (the Library is the Universe's, so an Editor of one
+ * world is an Editor of that world only) and only while it still carries a Places permission (an owner who took them all away
+ * took this away too). Administrator is always held in every world. A custom role gets it only by being Administrator, until
+ * the bit exists.
  */
 export function mayOrganize(owner: boolean, roles: readonly HeldRole[]): boolean {
   if (owner) return true;
-  return roles.some((role) => isAdministrator(role) || (role.allWorlds && (role.key === ADMIN_KEY || role.key === EDITOR_KEY)));
+  return roles.some((role) => isAdministrator(role) || (role.allWorlds && (role.key === ADMIN_KEY || role.key === EDITOR_KEY) && stillPlaces(role)));
 }
 
 /** Withdraw, restore and delete for good: the owner and Administrator only. Organizing never reaches them. */

@@ -5,6 +5,8 @@
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest --runInBand __tests__/api/library-db.test.ts
  */
 import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+import { Prisma } from '@prisma/client';
 
 import { prisma } from '@/lib/db';
 import { ensureBuiltInRoles } from '@/lib/roles';
@@ -12,20 +14,20 @@ import { flag } from '@/lib/permissions';
 import { joinUniverse, leaveUniverse } from '@/lib/universe-members';
 import { ArtifactError } from '@/lib/artifacts';
 import { servePrivateFile } from '@/lib/artifact-service';
+import { artifactFiles } from '@/lib/artifact-storage';
 import {
   addTeamCopy,
   createShelf,
   deleteShelf,
   deleteTeamCopy,
   libraryAccess,
-  libraryFileKeysOf,
   listShelves,
   listTeamCopyVersions,
   listTeamLibrary,
   openTeamCopy,
   placeOnShelf,
   readTeamCopyForBrick,
-  removeLibraryFiles,
+  retireLibraryFiles,
   removeFromShelf,
   renameShelf,
   reorderShelf,
@@ -35,6 +37,13 @@ import {
   withdrawTeamCopy,
 } from '@/lib/library-service';
 import { servePassFile } from '@/lib/pass-files';
+import { MAX_LIBRARY_ITEMS, MAX_OPEN_PASSES, MAX_SHELF_ITEMS, MAX_SHELVES } from '@/lib/library';
+import { POST as addRoute } from '@/app/api/library/items/route';
+import { POST as openRoute } from '@/app/api/library/items/[id]/open/route';
+import { POST as withdrawRoute } from '@/app/api/library/items/[id]/withdraw/route';
+import { POST as listRoute } from '@/app/api/library/list/route';
+import { POST as createShelfRoute } from '@/app/api/library/shelves/route';
+import { DELETE as deleteUniverseRoute } from '@/app/api/admin/universes/[id]/route';
 import { db as store, fakeFiles } from '../helpers/artifacts-db';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -283,12 +292,11 @@ run('the team Library (real database)', () => {
     test('a failed write leaves no file behind', async () => {
       const source = await makeArtifact('maker');
       const before = store.files.size;
-      const original = prisma.libraryItem.create;
-      (prisma.libraryItem as { create: unknown }).create = jest.fn().mockRejectedValue(new Error('the database is down'));
+      const down = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('the database is down') as never);
       try {
         await expect(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).rejects.toThrow('the database is down');
       } finally {
-        (prisma.libraryItem as { create: unknown }).create = original;
+        down.mockRestore();
       }
       expect(store.files.size).toBe(before);
     });
@@ -764,7 +772,8 @@ run('the team Library (real database)', () => {
       const universeId = await makeUniverse('c', who);
       const source = await makeArtifact(who, { media: true });
       const item = (await addTeamCopy({ universeId, person: personOf(who), artifactId: source.id }, ctx())).item;
-      const keys = await libraryFileKeysOf(universeId);
+      const versions = await prisma.libraryItemVersion.findMany({ where: { itemId: item.id } });
+      const keys = versions.flatMap((row) => [row.fileKey, ...(row.media as { key: string }[]).map((file) => file.key)]);
       expect(keys).toHaveLength(2);
       for (const key of keys) expect(store.files.has(key)).toBe(true);
       await createShelf({ universeId, person: personOf(who), name: 'Shelf' }, ctx());
@@ -772,8 +781,11 @@ run('the team Library (real database)', () => {
       expect(await prisma.libraryItem.count({ where: { id: item.id } })).toBe(0);
       expect(await prisma.libraryItemVersion.count({ where: { itemId: item.id } })).toBe(0);
       expect(await prisma.libraryShelf.count({ where: { universeId } })).toBe(0);
-      await removeLibraryFiles(keys, ctx());
+      // The database listed every file for removal as the version rows went; the bucket is asked once the Universe is gone
+      expect((await prisma.artifactRetiredFile.findMany({ where: { key: { in: keys } } })).map((row) => row.key).sort()).toEqual([...keys].sort());
+      await retireLibraryFiles(ctx());
       for (const key of keys) expect(store.files.has(key)).toBe(false);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: { in: keys } } })).toBe(0);
       // The person's own artifact is untouched
       expect(await prisma.artifact.count({ where: { id: source.id } })).toBe(1);
     });
@@ -820,6 +832,330 @@ run('the team Library (real database)', () => {
       // servePrivateFile alone, for the same address, finds no artifact pass
       expect(await refused(servePrivateFile(request(token, 1, 'index.html'), ctx()))).toBe('not_found');
       expect(await refused(servePassFile(request('y'.repeat(43), 1, 'index.html'), ctx()))).toBe('not_found');
+    });
+  });
+  describe('the second read of the PR: what others asked for, size, shelves, files, passes, routes', () => {
+    const fresh = async (key: string, owner: string) => makeUniverse(key, owner);
+
+    test('content someone else asked for is not the maker’s alone to give: any version up to the chosen one, a guest’s too', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const asked = (number: number, by: string | null) => prisma.artifactVersion.updateMany({ where: { artifactId: source.id, number }, data: { askedById: by ? people[by].id : null } });
+      // Version 2 was asked for by someone else in the chat: version 3, which builds on it, is refused, and so is version 2; version 1 is theirs
+      await asked(2, 'member');
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx()))).toBe('no_authority');
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 2 }, ctx()))).toBe('no_authority');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      // An unknown asker (a guest, or a version from before it was kept) counts as someone else
+      await asked(2, 'maker');
+      await asked(3, null);
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx()))).toBe('no_authority');
+      // Version 1, asked for by the maker alone, can be added
+      const added = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      expect(added.version.sourceVersion).toBe(1);
+      // Updating from a version someone else asked for is refused the same way, and from one the maker asked for is fine
+      expect(await refused(updateTeamCopy({ itemId: added.item.id, person: personOf('maker') }, ctx()))).toBe('no_authority');
+      await asked(3, 'maker');
+      expect((await updateTeamCopy({ itemId: added.item.id, person: personOf('maker') }, ctx())).version.number).toBe(2);
+    });
+
+    test('a Library keeps a limited number of items: the one that does not fit is refused, nothing is stored, and the count is read under the lock', async () => {
+      const source = await makeArtifact('maker');
+      const before = store.files.size;
+      const real = prisma.$transaction.bind(prisma) as (fn: (tx: Prisma.TransactionClient) => Promise<unknown>) => Promise<unknown>;
+      const full = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((fn: (tx: Prisma.TransactionClient) => Promise<unknown>) =>
+        real((tx) =>
+          fn(
+            new Proxy(tx, {
+              get: (target, key) => (key === 'libraryItem' ? new Proxy(target.libraryItem, { get: (item, method) => (method === 'count' ? async () => MAX_LIBRARY_ITEMS : item[method as keyof typeof item]) }) : target[key as keyof typeof target]),
+            }),
+          ),
+        )) as never);
+      try {
+        expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx()))).toBe('library_full');
+      } finally {
+        full.mockRestore();
+      }
+      expect(store.files.size).toBe(before);
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      // And it was only the count: the same add goes through
+      expect((await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item.title).toBeTruthy();
+    });
+
+    test('an item has a limited number of versions: the update past it is refused', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx())).item;
+      // The server's limit on versions (a super admin's setting) is 5 for this one read
+      const most = 5;
+      await prisma.libraryItem.update({ where: { id: item.id }, data: { latestVersion: most } });
+      const limit = jest.spyOn(prisma.appSetting, 'findUnique').mockResolvedValue({ key: 'bot-limits', value: { artifacts: { versions: most } } } as never);
+      try {
+        expect(await refused(updateTeamCopy({ itemId: item.id, person: personOf('maker') }, ctx()))).toBe('too_many_versions');
+        await prisma.libraryItem.update({ where: { id: item.id }, data: { latestVersion: most - 1 } });
+        expect((await updateTeamCopy({ itemId: item.id, person: personOf('maker') }, ctx())).version.number).toBe(most);
+      } finally {
+        limit.mockRestore();
+      }
+    });
+
+    test('an address a member opened lasts an hour, or what ARTIFACT_LIBRARY_PASS_MINUTES says, and only the newest few stay', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      const now = new Date();
+      const opened = await openTeamCopy(item.id, personOf('member'), null, { files: fakeFiles, now });
+      expect(new Date(opened.version.urlExpiresAt as string).getTime() - now.getTime()).toBe(60 * 60_000);
+      process.env.ARTIFACT_LIBRARY_PASS_MINUTES = '5';
+      try {
+        const short = await openTeamCopy(item.id, personOf('member'), null, { files: fakeFiles, now });
+        expect(new Date(short.version.urlExpiresAt as string).getTime() - now.getTime()).toBe(5 * 60_000);
+      } finally {
+        delete process.env.ARTIFACT_LIBRARY_PASS_MINUTES;
+      }
+      // Opening again and again (a retry loop) leaves a few open addresses, the newest of them, and nobody else's
+      const first = tokenOf(opened.version.url as string);
+      const tokens: string[] = [];
+      for (let time = 0; time < MAX_OPEN_PASSES + 6; time++) tokens.push(tokenOf((await openTeamCopy(item.id, personOf('second'), null, ctx())).version.url as string));
+      expect(await prisma.libraryPass.count({ where: { itemId: item.id, userId: people.second.id } })).toBe(MAX_OPEN_PASSES);
+      expect((await servePassFile(request(tokens[tokens.length - 1], 1, 'index.html'), ctx())).status).toBe(200);
+      expect(await refused(servePassFile(request(tokens[0], 1, 'index.html'), ctx()))).toBe('not_found');
+      // Another member's address was not touched
+      expect((await servePassFile(request(first, 1, 'index.html'), ctx())).status).toBe(200);
+    });
+
+    test('a member who was removed and joins again opens with an address they still hold, as the same person; never while out', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      await makeUser(`back${tag}`);
+      const who = `back${tag}`;
+      await join('a', who);
+      const token = tokenOf((await openTeamCopy(item.id, personOf(who), null, ctx())).version.url as string);
+      const page = await servePassFile(request(token, 1, 'index.html'), ctx());
+      expect(page.status).toBe(200);
+      const cookie = /^(af_[^=]+=[^;]+)/.exec(page.headers['Set-Cookie'])?.[1] as string;
+      await leaveUniverse(prisma, universes.a, people[who].id);
+      expect(await refused(servePassFile(request(token, 1, 'index.html', { cookies: cookie }), ctx()))).toBe('not_found');
+      await join('a', who);
+      expect(await libraryAccess(universes.a, people[who].id)).not.toBeNull();
+      expect((await servePassFile(request(token, 1, 'index.html', { cookies: cookie }), ctx())).status).toBe(200);
+    });
+
+    test('an Editor or Admin whose owner took every Places permission away no longer organizes; give one back and they do again', async () => {
+      const role = await prisma.role.findFirstOrThrow({ where: { universeId: universes.a, key: 'editor' } });
+      try {
+        await prisma.role.update({ where: { id: role.id }, data: { permissions: flag('SEND_MESSAGES') } });
+        expect(await libraryAccess(universes.a, people.editor.id)).toMatchObject({ organize: false, manage: false });
+        await prisma.role.update({ where: { id: role.id }, data: { permissions: flag('EDIT_MAPS') } });
+        expect(await libraryAccess(universes.a, people.editor.id)).toMatchObject({ organize: true, manage: false });
+      } finally {
+        await prisma.role.update({ where: { id: role.id }, data: { permissions: role.permissions } });
+      }
+    });
+
+    test('collections: names are one name whatever the case, at the same moment too; the limit holds under a crowd', async () => {
+      const universeId = await fresh('shelves', 'owner');
+      const owner = personOf('owner');
+      await createShelf({ universeId, person: owner, name: 'Onboarding' }, ctx());
+      expect(await refused(createShelf({ universeId, person: owner, name: 'onboarding' }, ctx()))).toBe('shelf_name_taken');
+      expect(await refused(createShelf({ universeId, person: owner, name: 'START HERE' }, ctx()))).toBe('shelf_name_taken');
+      // The database itself keeps them apart, whatever the service did
+      await expect(prisma.libraryShelf.create({ data: { universeId, name: 'ONBOARDING', nameKey: 'onboarding' } })).rejects.toMatchObject({ code: 'P2002' });
+      // The same moment: one lands
+      const raced = await Promise.all([createShelf({ universeId, person: owner, name: 'Race' }, ctx()), createShelf({ universeId, person: owner, name: 'race' }, ctx())].map((call) => refused(call)));
+      expect(raced.sort()).toEqual(['allowed', 'shelf_name_taken']);
+      // A shelf can change only the case of its own name
+      const shelf = (await listShelves(universeId, owner, ctx())).shelves.find((row) => row.name === 'Onboarding') as { id: string };
+      expect((await renameShelf({ shelfId: shelf.id, person: owner, name: 'ONBOARDING' }, ctx())).shelf.name).toBe('ONBOARDING');
+      // Up to the limit, and a crowd at the limit gets exactly what fits
+      const have = await prisma.libraryShelf.count({ where: { universeId, kind: 'collection' } });
+      for (let number = have; number < MAX_SHELVES - 2; number++) await createShelf({ universeId, person: owner, name: `Shelf ${number}` }, ctx());
+      const crowd = await Promise.all(Array.from({ length: 6 }, (_, number) => refused(createShelf({ universeId, person: owner, name: `Crowd ${number}` }, ctx()))));
+      expect(crowd.filter((answer) => answer === 'allowed')).toHaveLength(2);
+      expect(crowd.filter((answer) => answer === 'too_many_shelves')).toHaveLength(4);
+      expect(await prisma.libraryShelf.count({ where: { universeId, kind: 'collection' } })).toBe(MAX_SHELVES);
+    });
+
+    test('a shelf shows a limited number of items: a crowd placing at the limit gets what fits, with positions that never repeat', async () => {
+      const universeId = await fresh('crowd', 'owner');
+      const owner = personOf('owner');
+      const shelf = (await createShelf({ universeId, person: owner, name: 'Full' }, ctx())).shelf;
+      const rows = Array.from({ length: MAX_SHELF_ITEMS + 5 }, (_, number) => ({ id: randomUUID(), universeId, title: `Item ${number}`, kind: 'page', makerBotId: 'bot-1', makerName: 'Scout', addedByName: 'maker', latestVersion: 1 }));
+      await prisma.libraryItem.createMany({ data: rows });
+      await prisma.libraryShelfItem.createMany({ data: rows.slice(0, MAX_SHELF_ITEMS - 2).map((row, position) => ({ shelfId: shelf.id, itemId: row.id, position })) });
+      const crowd = await Promise.all(rows.slice(MAX_SHELF_ITEMS - 2, MAX_SHELF_ITEMS + 4).map((row) => refused(placeOnShelf({ shelfId: shelf.id, itemId: row.id, person: owner }, ctx()))));
+      expect(crowd.filter((answer) => answer === 'allowed')).toHaveLength(2);
+      expect(crowd.filter((answer) => answer === 'shelf_full')).toHaveLength(4);
+      const placed = await prisma.libraryShelfItem.findMany({ where: { shelfId: shelf.id } });
+      expect(placed).toHaveLength(MAX_SHELF_ITEMS);
+      expect(new Set(placed.map((row) => row.position)).size).toBe(MAX_SHELF_ITEMS);
+      // The same on the way in
+      const source = await makeArtifact('owner');
+      expect(await refused(addTeamCopy({ universeId, person: owner, artifactId: source.id, shelfId: shelf.id }, ctx()))).toBe('shelf_full');
+      expect(await prisma.libraryItem.count({ where: { universeId, sourceArtifactId: source.id } })).toBe(0);
+    });
+
+    test('two adds of one artifact at the same moment: one lands, the other is told where it is, and one set of files is left', async () => {
+      const source = await makeArtifact('maker');
+      const before = store.files.size;
+      const answers = await Promise.allSettled([1, 2].map(() => addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())));
+      expect(answers.filter((answer) => answer.status === 'fulfilled')).toHaveLength(1);
+      const lost = answers.find((answer) => answer.status === 'rejected') as PromiseRejectedResult;
+      expect(lost.reason).toMatchObject({ code: 'already_in_library', extra: { itemId: expect.any(String) } });
+      expect(store.files.size).toBe(before + 1);
+    });
+
+    test('deleted copies and Universes list their files in the database, and a bucket that is down leaves them listed for next time', async () => {
+      const source = await makeArtifact('maker', { versions: 2, media: true });
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx())).item;
+      await updateTeamCopy({ itemId: item.id, person: personOf('maker') }, ctx());
+      const versions = await prisma.libraryItemVersion.findMany({ where: { itemId: item.id } });
+      const keys = versions.flatMap((row) => [row.fileKey, ...(row.media as { key: string }[]).map((file) => file.key)]);
+      expect(keys).toHaveLength(3);
+      store.failRemove = true;
+      await deleteTeamCopy(item.id, personOf('root'), ctx());
+      store.failRemove = false;
+      // The bucket was down: every file of every version is still listed, and still there
+      expect(await prisma.artifactRetiredFile.count({ where: { key: { in: keys } } })).toBe(keys.length);
+      for (const key of keys) expect(store.files.has(key)).toBe(true);
+      await retireLibraryFiles(ctx());
+      for (const key of keys) expect(store.files.has(key)).toBe(false);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: { in: keys } } })).toBe(0);
+      // A delete that races an update still lists the version the update made: the list is made by the database at the delete
+      const racing = (await addTeamCopy({ universeId: universes.a, person: personOf('second'), artifactId: (await makeArtifact('second', { versions: 2 })).id, version: 1 }, ctx())).item;
+      await Promise.allSettled([updateTeamCopy({ itemId: racing.id, person: personOf('second') }, ctx()), deleteTeamCopy(racing.id, personOf('root'), ctx())]);
+      await retireLibraryFiles(ctx());
+      expect(await prisma.libraryItem.count({ where: { id: racing.id } })).toBe(0);
+      expect([...store.files.keys()].filter((key) => key.startsWith(`library/${universes.a}/${racing.id}/`))).toEqual([]);
+    });
+
+    test('who withdrew is kept as a link that lets go when their account goes', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      await withdrawTeamCopy(item.id, personOf('root'), ctx());
+      expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).withdrawnById).toBe(people.root.id);
+      await makeUser(`gonewd${tag}`);
+      await prisma.libraryItem.update({ where: { id: item.id }, data: { withdrawnById: people[`gonewd${tag}`].id } });
+      await prisma.user.delete({ where: { id: people[`gonewd${tag}`].id } });
+      const after = await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.withdrawnById).toBeNull();
+      expect(after.withdrawnAt).not.toBeNull();
+    });
+
+    test('search finds what has % or _ in it, and nothing else', async () => {
+      const source = await makeArtifact('maker');
+      await prisma.artifactVersion.updateMany({ where: { artifactId: source.id }, data: { title: `50% off_now ${tag}` } });
+      await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx());
+      for (const query of ['50%', 'off_now', `50% off_now ${tag}`]) {
+        const found = await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query }, ctx());
+        expect(found.items.map((row) => row.title)).toContain(`50% off_now ${tag}`);
+      }
+      // An underscore is not "any one letter"
+      expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: `off now ${tag}` }, ctx())).items).toEqual([]);
+      expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: `off_now ${tag}`.replace('_', 'x') }, ctx())).items).toEqual([]);
+    });
+
+    test('a race with a delete is a plain not found or a changed shelf, never a server error', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      const known = (code: string) => new Prisma.PrismaClientKnownRequestError('gone', { code, clientVersion: 'test' });
+      const open = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(known('P2003') as never);
+      try {
+        expect(await refused(openTeamCopy(item.id, personOf('member'), null, ctx()))).toBe('not_found');
+      } finally {
+        open.mockRestore();
+      }
+      const shelf = (await createShelf({ universeId: universes.a, person: personOf('owner'), name: `Race ${tag}` }, ctx())).shelf;
+      await placeOnShelf({ shelfId: shelf.id, itemId: item.id, person: personOf('owner') }, ctx());
+      const order = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(known('P2025') as never);
+      try {
+        expect(await refused(reorderShelf({ shelfId: shelf.id, itemIds: [item.id], person: personOf('owner') }, ctx()))).toBe('shelf_changed');
+      } finally {
+        order.mockRestore();
+      }
+    });
+  });
+
+  describe('the routes', () => {
+    const token = 'library-route-test-token';
+    let savedToken: string | undefined;
+    let bucket: jest.SpyInstance[] = [];
+    beforeAll(() => {
+      savedToken = process.env.ADMIN_API_TOKEN;
+      process.env.ADMIN_API_TOKEN = token;
+      // The routes use the real bucket client; here it is the in-memory one
+      bucket = (['put', 'get', 'read', 'copy', 'remove'] as const).map((method) => jest.spyOn(artifactFiles, method).mockImplementation(((...args: unknown[]) => (fakeFiles[method] as (...call: unknown[]) => unknown)(...args)) as never));
+    });
+    afterAll(() => {
+      for (const spy of bucket) spy.mockRestore();
+      if (savedToken === undefined) delete process.env.ADMIN_API_TOKEN;
+      else process.env.ADMIN_API_TOKEN = savedToken;
+    });
+
+    const call = async (handler: (request: NextRequest, context?: { params: Promise<Record<string, string>> }) => Promise<Response>, body: unknown, params: Record<string, string> = {}, auth: string | null = token) => {
+      const response = await handler(
+        new NextRequest('http://orbit.test/api/library', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...(auth ? { authorization: `Bearer ${auth}` } : {}) } }),
+        { params: Promise.resolve(params) },
+      );
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+    };
+
+    test('a call without the game’s token is turned away before anything is read', async () => {
+      const body = { universeId: universes.a, person: personOf('maker'), artifactId: 'x' };
+      expect((await call(addRoute, body, {}, null)).status).toBe(401);
+      expect((await call(addRoute, body, {}, 'wrong')).status).toBe(401);
+      expect((await call(listRoute, { universeId: universes.a, person: personOf('maker') }, {}, null)).status).toBe(401);
+    });
+
+    test('a request that does not fit its shape is a 400', async () => {
+      expect((await call(addRoute, { universeId: universes.a, person: { signedIn: true } })).status).toBe(400);
+      expect((await call(addRoute, { universeId: universes.a, person: personOf('maker'), artifactId: 'x', extra: 1 })).status).toBe(400);
+      expect((await call(listRoute, { person: personOf('maker') })).status).toBe(400);
+    });
+
+    test('the answers of the rules come out as their status and body: 404 for outsiders, 403 for what is not theirs, 409 with where it is', async () => {
+      const source = await makeArtifact('maker');
+      const mine = { universeId: universes.a, person: personOf('maker'), artifactId: source.id };
+      const added = await call(addRoute, mine);
+      expect(added.status).toBe(200);
+      const itemId = (added.body.item as { id: string }).id;
+      const again = await call(addRoute, mine);
+      expect(again.status).toBe(409);
+      expect(again.body).toMatchObject({ error: 'already_in_library', itemId });
+      expect((await call(addRoute, { ...mine, person: personOf('outsider') })).status).toBe(404);
+      const someoneElses = await makeArtifact('member');
+      const refusedAdd = await call(addRoute, { ...mine, artifactId: someoneElses.id });
+      expect(refusedAdd.status).toBe(404);
+      const notYours = await makeArtifact('maker', { copiedFromId: someoneElses.id });
+      expect((await call(addRoute, { ...mine, artifactId: notYours.id })).body).toMatchObject({ error: 'no_authority' });
+      expect((await call(addRoute, { ...mine, artifactId: notYours.id })).status).toBe(403);
+      // Open: a member 200 with an address, an outsider 404
+      const opened = await call(openRoute, { person: personOf('member') }, { id: itemId });
+      expect(opened.status).toBe(200);
+      expect((opened.body.version as { url: string }).url).toContain('/af/');
+      expect((await call(openRoute, { person: personOf('outsider') }, { id: itemId })).status).toBe(404);
+      // Withdraw: a member is told it is not theirs to do; the owner can
+      expect(await call(withdrawRoute, { person: personOf('member') }, { id: itemId })).toMatchObject({ status: 403, body: { error: 'manage_required' } });
+      expect((await call(withdrawRoute, { person: personOf('owner') }, { id: itemId })).status).toBe(200);
+      expect((await call(openRoute, { person: personOf('member') }, { id: itemId })).status).toBe(404);
+      // Shelves
+      expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('member'), name: 'Nope' })).status).toBe(403);
+      expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('outsider'), name: 'Nope' })).status).toBe(404);
+      expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('owner'), name: `Route ${tag}` })).status).toBe(200);
+    });
+
+    test('deleting a Universe through its route takes its Library and lists every file for the bucket, which is asked after the rows are gone', async () => {
+      await makeUser(`route${tag}`);
+      const who = `route${tag}`;
+      const universeId = await makeUniverse('d', who);
+      const source = await makeArtifact(who, { media: true });
+      const item = (await addTeamCopy({ universeId, person: personOf(who), artifactId: source.id }, ctx())).item;
+      const versions = await prisma.libraryItemVersion.findMany({ where: { itemId: item.id } });
+      const keys = versions.flatMap((row) => [row.fileKey, ...(row.media as { key: string }[]).map((file) => file.key)]);
+      expect(keys).toHaveLength(2);
+      const response = await deleteUniverseRoute(new NextRequest(`http://orbit.test/api/admin/universes/${universeId}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}` } }), { params: Promise.resolve({ id: universeId }) });
+      expect(response.status).toBe(200);
+      expect(await prisma.libraryItem.count({ where: { universeId } })).toBe(0);
+      // The rows went first (the keys were listed by the database as they did), then the bucket was asked, and nothing is left listed
+      for (const key of keys) expect(store.files.has(key)).toBe(false);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: { in: keys } } })).toBe(0);
     });
   });
 });

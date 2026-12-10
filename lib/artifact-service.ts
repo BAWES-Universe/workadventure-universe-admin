@@ -1163,10 +1163,11 @@ const RETIRE_BATCH = 500;
 const RETIRE_MAX_BATCHES = 8;
 
 /**
- * Removes the files whose addresses were handed out before their artifact became "Just you". They are listed in the
+ * Removes the files whose addresses were handed out before their artifact became "Just you", and those of deleted team copies (the
+ * database lists them as the version rows go, library_retire_version_files). They are listed in the
  * database, not in memory, so a restart never forgets one: a file stays listed until the bucket has removed it.
  */
-async function retireFiles(ctx: Context): Promise<void> {
+export async function retireFiles(ctx: Context): Promise<void> {
   for (let batch = 0; batch < RETIRE_MAX_BATCHES; batch++) {
     const rows = await prisma.artifactRetiredFile.findMany({ orderBy: { createdAt: 'asc' }, take: RETIRE_BATCH });
     if (rows.length === 0) return;

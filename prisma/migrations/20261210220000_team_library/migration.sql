@@ -43,6 +43,7 @@ CREATE TABLE "library_shelves" (
     "universe_id" TEXT NOT NULL,
     "kind" VARCHAR(20) NOT NULL DEFAULT 'collection',
     "name" VARCHAR(60) NOT NULL,
+    "name_key" VARCHAR(60) NOT NULL,
     "position" INTEGER NOT NULL DEFAULT 0,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -89,7 +90,7 @@ CREATE UNIQUE INDEX "library_item_versions_item_id_number_key" ON "library_item_
 CREATE INDEX "library_shelves_universe_id_position_idx" ON "library_shelves"("universe_id", "position");
 
 -- CreateIndex
-CREATE UNIQUE INDEX "library_shelves_universe_id_name_key" ON "library_shelves"("universe_id", "name");
+CREATE UNIQUE INDEX "library_shelves_universe_id_name_key_key" ON "library_shelves"("universe_id", "name_key");
 
 -- CreateIndex
 CREATE INDEX "library_shelf_items_item_id_idx" ON "library_shelf_items"("item_id");
@@ -113,6 +114,9 @@ ALTER TABLE "library_items" ADD CONSTRAINT "library_items_universe_id_fkey" FORE
 ALTER TABLE "library_items" ADD CONSTRAINT "library_items_added_by_id_fkey" FOREIGN KEY ("added_by_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 
 -- AddForeignKey
+ALTER TABLE "library_items" ADD CONSTRAINT "library_items_withdrawn_by_id_fkey" FOREIGN KEY ("withdrawn_by_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+
+-- AddForeignKey
 ALTER TABLE "library_item_versions" ADD CONSTRAINT "library_item_versions_item_id_fkey" FOREIGN KEY ("item_id") REFERENCES "library_items"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
@@ -133,3 +137,18 @@ ALTER TABLE "library_passes" ADD CONSTRAINT "library_passes_item_id_fkey" FOREIG
 -- AddForeignKey
 ALTER TABLE "library_passes" ADD CONSTRAINT "library_passes_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
+-- A team copy's files leave the bucket through the same list the "Just you" files use (artifact_retired_files), which a restart
+-- never forgets: whatever removes a version row, a delete, a cascade from the item or from the whole Universe, lists its page and
+-- its media here in the same statement, so no file is left behind by a race or by a bucket that was down.
+CREATE FUNCTION "library_retire_version_files"() RETURNS trigger AS $$
+BEGIN
+  INSERT INTO "artifact_retired_files" ("key") VALUES (OLD."file_key") ON CONFLICT DO NOTHING;
+  INSERT INTO "artifact_retired_files" ("key")
+    SELECT DISTINCT entry ->> 'key' FROM jsonb_array_elements(OLD."media") AS entry WHERE entry ->> 'key' IS NOT NULL
+    ON CONFLICT DO NOTHING;
+  RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER "library_item_versions_retire_files" AFTER DELETE ON "library_item_versions"
+  FOR EACH ROW EXECUTE FUNCTION "library_retire_version_files"();

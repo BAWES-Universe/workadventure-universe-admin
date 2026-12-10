@@ -12,21 +12,29 @@ describe('the team Library rules', () => {
   test('Organize is for the owner, an Admin or Editor held in every world, and Administrator; a Member, a custom role or a one-world Editor has Add only', () => {
     expect(mayOrganize(true, [])).toBe(true);
     expect(mayOrganize(false, [])).toBe(false);
-    expect(mayOrganize(false, [held('admin')])).toBe(true);
-    expect(mayOrganize(false, [held('editor', '0')])).toBe(true);
-    expect(mayOrganize(false, [held('editor', 0, false)])).toBe(false);
-    expect(mayOrganize(false, [held('admin', 0, false)])).toBe(false);
+    expect(mayOrganize(false, [held('admin', flag('MANAGE_WORLDS'))])).toBe(true);
+    expect(mayOrganize(false, [held('editor', flag('EDIT_MAPS'))])).toBe(true);
+    expect(mayOrganize(false, [held('editor', flag('MANAGE_ROOMS'), false)])).toBe(false);
+    expect(mayOrganize(false, [held('admin', flag('MANAGE_WORLDS'), false)])).toBe(false);
     expect(mayOrganize(false, [held('moderators', flag('ADMINISTRATOR'))])).toBe(true);
     expect(mayOrganize(false, [held('moderators', BigInt(flag('MANAGE_ROOMS')))])).toBe(false);
     expect(mayOrganize(false, [held('moderators'), held('helpers', flag('MANAGE_WORLDS'))])).toBe(false);
     // An Editor of one world and an Editor of the rest are two rows; each is read by itself
-    expect(mayOrganize(false, [held('editor', 0, false), held('editor', 0, true)])).toBe(true);
+    expect(mayOrganize(false, [held('editor', 0, false), held('editor', flag('EDIT_MAPS'), true)])).toBe(true);
+  });
+
+  test('an Editor or Admin whose owner took every Places permission away no longer organizes', () => {
+    expect(mayOrganize(false, [held('editor', 0)])).toBe(false);
+    expect(mayOrganize(false, [held('admin', 0)])).toBe(false);
+    expect(mayOrganize(false, [held('editor', flag('MANAGE_ROOMS'))])).toBe(true);
+    // Only the Places bits count: another permission does not stand in for them
+    expect(mayOrganize(false, [held('editor', flag('MANAGE_BOTS'))])).toBe(false);
   });
 
   test('Manage (withdraw, restore, delete) is for the owner and Administrators only, never for organizers', () => {
     expect(mayManage(true, [])).toBe(true);
     expect(mayManage(false, [held('moderators', flag('ADMINISTRATOR'))])).toBe(true);
-    expect(mayManage(false, [held('admin'), held('editor')])).toBe(false);
+    expect(mayManage(false, [held('admin', flag('MANAGE_WORLDS')), held('editor', flag('EDIT_MAPS'))])).toBe(false);
     expect(mayManage(false, [])).toBe(false);
   });
 

@@ -26,13 +26,12 @@ import {
   pagePolicy,
   passAddress,
   passFolderAddress,
-  passLifeMs,
 } from '@/lib/artifact-pass';
 import {
   PRIVATE_HEADERS,
   placeMedia,
   serveMedia,
-  removeFiles,
+  retireFiles,
   storing,
   tieToBrowser,
   type Context,
@@ -44,6 +43,8 @@ import {
 } from '@/lib/artifact-service';
 import {
   LIBRARY_PAGE_SIZE,
+  MAX_LIBRARY_ITEMS,
+  MAX_OPEN_PASSES,
   MAX_SHELVES,
   MAX_SHELF_ITEMS,
   MAX_SHELF_NAME_LENGTH,
@@ -74,6 +75,27 @@ import {
 const defaultContext = (): Context => ({ files: artifactFiles, now: new Date() });
 
 const notFound = () => new ArtifactError('not_found', 404, 'No such Library item.');
+
+/**
+ * Counts and limits are checked and written under one lock per Universe (held until the transaction ends), so two requests at the
+ * same moment cannot both pass a check that only one of them fits under. Writes to one Library wait for each other, no more.
+ */
+async function lockLibrary(tx: Prisma.TransactionClient, universeId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`library:${universeId}`}))`;
+}
+
+const DEFAULT_LIBRARY_PASS_MINUTES = 60;
+
+/**
+ * How long an address a member opened a team copy at lasts. Short on purpose: the media beside a page is served to whoever holds the
+ * address (the page itself is tied to one browser), so the address is what a member could hand on, and team content must not
+ * stay reachable that way for half a day. Short-lived addresses are the usual practice for files kept private and served by
+ * address (e.g. S3 presigned URLs and CloudFront signed URLs are made for minutes, not days). The game opens again when it ran out.
+ */
+export function libraryPassLifeMs(): number {
+  const minutes = Number(process.env.ARTIFACT_LIBRARY_PASS_MINUTES);
+  return (Number.isFinite(minutes) && minutes >= 1 ? minutes : DEFAULT_LIBRARY_PASS_MINUTES) * 60_000;
+}
 
 // ---- Who is in a Library ------------------------------------------------------------------------------------------
 
@@ -244,6 +266,25 @@ async function ownsWholeChain(source: { id: string; ownerId: string | null; copi
   return false;
 }
 
+/**
+ * Not for content other people asked for. A version someone else asked for (a person in the same chat, when the artifact let its
+ * openers ask for changes, or a guest) may hold what they wrote, and giving it to a team is not the maker's to decide alone: the
+ * team keeps it for good, past anyone's own sharing choices. So it counts only when every version up to the one chosen was asked
+ * for by the person adding it. (A version whose asker is unknown counts as someone else's.)
+ */
+async function requireAskedByThem(artifactId: string, upToVersion: number, userId: string): Promise<void> {
+  const others = await prisma.artifactVersion.count({
+    where: { artifactId, number: { lte: upToVersion }, OR: [{ askedById: null }, { askedById: { not: userId } }] },
+  });
+  if (others > 0) {
+    throw new ArtifactError(
+      'no_authority',
+      403,
+      'Something someone else asked for is part of this, so it is not yours alone to give to a team. Only what you asked for yourself can be added.',
+    );
+  }
+}
+
 export interface AddInput {
   universeId: string;
   person: Person;
@@ -282,6 +323,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const sourceVersion = input.version ?? source.latestVersion;
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
+  await requireAskedByThem(source.id, row.number, who.id);
   const existing = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true } });
   if (existing) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', { itemId: existing.id });
 
@@ -291,40 +333,54 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const itemId = randomUUID();
   const fileKey = libraryFileKey(input.universeId, itemId, 1, kind);
   const media = placeMedia(fileKey, { keep: mediaOf(row), add: [] });
-  const position = input.shelfId ? await nextShelfPosition(input.shelfId) : 0;
   let created: ItemRow & { versions: VersionRow[] };
   try {
     created = await storing(files, fileKey, kind, content, media, () =>
-      prisma.libraryItem.create({
-        data: {
-          id: itemId,
-          universeId: input.universeId,
-          title,
-          kind,
-          makerBotId: source.makerBotId,
-          makerName: source.makerName,
-          addedById: who.id,
-          addedByName: who.name,
-          sourceArtifactId: source.id,
-          versions: {
-            create: {
-              number: 1,
-              title,
-              summary: `Copy of version ${row.number}`,
-              sourceVersion: row.number,
-              addedById: who.id,
-              addedByName: who.name,
-              fileKey,
-              sizeBytes: row.sizeBytes,
-              media: media.files as unknown as Prisma.InputJsonValue,
+      prisma.$transaction(async (tx) => {
+        // The Library's size and its shelf are looked at and written under one lock, so a crowd adding at once cannot pass the limits
+        await lockLibrary(tx, input.universeId);
+        if ((await tx.libraryItem.count({ where: { universeId: input.universeId } })) >= MAX_LIBRARY_ITEMS) {
+          throw new ArtifactError('library_full', 409, `A Library keeps up to ${MAX_LIBRARY_ITEMS.toLocaleString('en-US')} items. Delete some to add more.`);
+        }
+        let position = 0;
+        if (input.shelfId) {
+          const placed = await tx.libraryShelfItem.aggregate({ where: { shelfId: input.shelfId }, _count: { _all: true }, _max: { position: true } });
+          if (placed._count._all >= MAX_SHELF_ITEMS) throw new ArtifactError('shelf_full', 409, `A shelf shows up to ${MAX_SHELF_ITEMS} items.`);
+          position = (placed._max.position ?? -1) + 1;
+        }
+        return tx.libraryItem.create({
+          data: {
+            id: itemId,
+            universeId: input.universeId,
+            title,
+            kind,
+            makerBotId: source.makerBotId,
+            makerName: source.makerName,
+            addedById: who.id,
+            addedByName: who.name,
+            sourceArtifactId: source.id,
+            versions: {
+              create: {
+                number: 1,
+                title,
+                summary: `Copy of version ${row.number}`,
+                sourceVersion: row.number,
+                addedById: who.id,
+                addedByName: who.name,
+                fileKey,
+                sizeBytes: row.sizeBytes,
+                media: media.files as unknown as Prisma.InputJsonValue,
+              },
             },
+            ...(input.shelfId ? { shelfItems: { create: { shelfId: input.shelfId, position } } } : {}),
           },
-          ...(input.shelfId ? { shelfItems: { create: { shelfId: input.shelfId, position } } } : {}),
-        },
-        include: { ...ITEM_INCLUDE, versions: true },
+          include: { ...ITEM_INCLUDE, versions: true },
+        });
       }),
     );
   } catch (error) {
+    // The shelf was deleted while this was being added
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
     // Two adds of the same artifact at the same moment: one lands, the other is told where it is
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
       const landed = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true } });
@@ -360,6 +416,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const sourceVersion = input.version ?? source.latestVersion;
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
+  await requireAskedByThem(source.id, row.number, who.id);
   const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } }, select: { sourceVersion: true } });
   if (current?.sourceVersion === row.number) throw new ArtifactError('already_current', 409, 'The team copy is already this version.');
   checkVersionRoom(item.latestVersion, (await getServerLimits()).artifacts.versions);
@@ -446,8 +503,19 @@ export async function openTeamCopy(itemId: string, person: Person, version?: num
     // Asked first: without Orbit's own address there is nowhere to serve it from, and no pass is left behind
     orbitAddress();
     const token = newSecret();
-    const expiresAt = new Date(now.getTime() + passLifeMs());
-    await prisma.libraryPass.create({ data: { tokenHash: hashOf(token), itemId: item.id, userId: who.id, expiresAt } });
+    const expiresAt = new Date(now.getTime() + libraryPassLifeMs());
+    try {
+      await prisma.$transaction(async (tx) => {
+        const made = await tx.libraryPass.create({ data: { tokenHash: hashOf(token), itemId: item.id, userId: who.id, expiresAt } });
+        // Only the newest few stay (this one always): opening again and again (a retry, a reload on every frame) never piles up open addresses
+        const older = await tx.libraryPass.findMany({ where: { itemId: item.id, userId: who.id, id: { not: made.id } }, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], skip: MAX_OPEN_PASSES - 1, select: { id: true } });
+        if (older.length > 0) await tx.libraryPass.deleteMany({ where: { id: { in: older.map((row) => row.id) } } });
+      });
+    } catch (error) {
+      // Deleted while it was being opened
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw notFound();
+      throw error;
+    }
     url = passAddress(token, row.number, kind);
     urlExpiresAt = expiresAt.toISOString();
   }
@@ -578,25 +646,20 @@ export async function restoreTeamCopy(itemId: string, person: Person, ctx: Conte
 export async function deleteTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ deleted: true }> {
   const { item, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
-  const versions = await prisma.libraryItemVersion.findMany({ where: { itemId: item.id }, select: { fileKey: true, media: true } });
-  const keys = versions.flatMap((version) => [version.fileKey, ...mediaOf(version).map((file) => file.key)]);
-  await prisma.libraryItem.delete({ where: { id: item.id } });
-  await removeFiles(ctx, keys);
+  // The files are listed for removal by the database in the same statement that removes the versions (whichever versions exist at
+  // that moment, however a race went), then the bucket is asked; a bucket that is down leaves them listed for the next pass
+  await prisma.libraryItem.deleteMany({ where: { id: item.id } });
+  await retireLibraryFiles(ctx);
   return { deleted: true };
 }
 
 /**
- * Deleting a Universe takes its team copies with it (the rows go with the Universe); this is how their files leave the bucket too.
- * Ask for the keys BEFORE the Universe is deleted, remove the files after. A failure here never stops the deletion: the files that
- * are left are unreachable (nothing names their addresses), and a bucket that would not remove them is logged.
+ * Takes the files of removed team copies out of the bucket. What to remove is listed by the database when a version row goes (a
+ * team copy deleted, or a whole Universe deleted with its copies), so nothing is forgotten, and a failure here never stops the
+ * deletion: the files stay listed and are tried again at the next pass.
  */
-export async function libraryFileKeysOf(universeId: string): Promise<string[]> {
-  const versions = await prisma.libraryItemVersion.findMany({ where: { item: { universeId } }, select: { fileKey: true, media: true } });
-  return versions.flatMap((version) => [version.fileKey, ...mediaOf(version).map((file) => file.key)]);
-}
-
-export async function removeLibraryFiles(keys: string[], ctx: Context = defaultContext()): Promise<void> {
-  if (keys.length > 0) await removeFiles(ctx, keys);
+export async function retireLibraryFiles(ctx: Context = defaultContext()): Promise<void> {
+  await retireFiles(ctx).catch((error) => console.error('Could not remove the files of a deleted team copy:', error instanceof Error ? error.message : 'unknown'));
 }
 
 // ---- Shelves ------------------------------------------------------------------------------------------------------
@@ -616,17 +679,12 @@ async function requireShelf(universeId: string, shelfId: string) {
   return shelf;
 }
 
-async function nextShelfPosition(shelfId: string): Promise<number> {
-  const last = await prisma.libraryShelfItem.aggregate({ where: { shelfId }, _max: { position: true } });
-  return (last._max.position ?? -1) + 1;
-}
-
 /** Every Library has "Start here", made the first time it is asked for. */
 async function ensureStartShelf(universeId: string): Promise<void> {
   const found = await prisma.libraryShelf.findFirst({ where: { universeId, kind: SHELF_START }, select: { id: true } });
   if (found) return;
   try {
-    await prisma.libraryShelf.create({ data: { universeId, kind: SHELF_START, name: START_HERE_NAME, position: 0 } });
+    await prisma.libraryShelf.create({ data: { universeId, kind: SHELF_START, name: START_HERE_NAME, nameKey: nameKeyOf(START_HERE_NAME), position: 0 } });
   } catch (error) {
     // Two first looks at the same moment: the other one made it
     if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) throw error;
@@ -644,6 +702,9 @@ export async function listShelves(universeId: string, person: Person, ctx: Conte
   return { shelves: shelves.map((shelf) => ({ id: shelf.id, kind: shelf.kind, name: shelf.name, position: shelf.position, itemCount: shelf._count.items })), you: rightsOf(access) };
 }
 
+/** What keeps two names apart: the name in lower case, so "Onboarding" and "onboarding" are one name. */
+const nameKeyOf = (name: string) => name.toLowerCase();
+
 function shelfNameOf(value: unknown): string {
   const name = cleanLine(value, MAX_SHELF_NAME_LENGTH);
   if (!name) throw new ArtifactError('shelf_name_required', 422, 'Give the collection a name.');
@@ -651,8 +712,8 @@ function shelfNameOf(value: unknown): string {
   return name;
 }
 
-async function requireFreeShelfName(universeId: string, name: string, exceptId?: string): Promise<void> {
-  const same = await prisma.libraryShelf.findFirst({ where: { universeId, name: { equals: name, mode: 'insensitive' }, ...(exceptId ? { id: { not: exceptId } } : {}) }, select: { id: true } });
+async function requireFreeShelfName(universeId: string, name: string, exceptId?: string, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<void> {
+  const same = await db.libraryShelf.findFirst({ where: { universeId, nameKey: nameKeyOf(name), ...(exceptId ? { id: { not: exceptId } } : {}) }, select: { id: true } });
   if (same) throw new ArtifactError('shelf_name_taken', 409, 'A collection with that name is already there.');
 }
 
@@ -661,12 +722,15 @@ export async function createShelf(input: { universeId: string; person: Person; n
   requireOrganize(access);
   const name = shelfNameOf(input.name);
   await ensureStartShelf(input.universeId);
-  const count = await prisma.libraryShelf.count({ where: { universeId: input.universeId, kind: SHELF_COLLECTION } });
-  if (count >= MAX_SHELVES) throw new ArtifactError('too_many_shelves', 409, `A Library keeps up to ${MAX_SHELVES} collections.`);
-  await requireFreeShelfName(input.universeId, name);
-  const last = await prisma.libraryShelf.aggregate({ where: { universeId: input.universeId }, _max: { position: true } });
   try {
-    const shelf = await prisma.libraryShelf.create({ data: { universeId: input.universeId, kind: SHELF_COLLECTION, name, position: (last._max.position ?? 0) + 1 } });
+    const shelf = await prisma.$transaction(async (tx) => {
+      await lockLibrary(tx, input.universeId);
+      const count = await tx.libraryShelf.count({ where: { universeId: input.universeId, kind: SHELF_COLLECTION } });
+      if (count >= MAX_SHELVES) throw new ArtifactError('too_many_shelves', 409, `A Library keeps up to ${MAX_SHELVES} collections.`);
+      await requireFreeShelfName(input.universeId, name, undefined, tx);
+      const last = await tx.libraryShelf.aggregate({ where: { universeId: input.universeId }, _max: { position: true } });
+      return tx.libraryShelf.create({ data: { universeId: input.universeId, kind: SHELF_COLLECTION, name, nameKey: nameKeyOf(name), position: (last._max.position ?? 0) + 1 } });
+    });
     return { shelf: { id: shelf.id, kind: shelf.kind, name: shelf.name, position: shelf.position, itemCount: 0 } };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ArtifactError('shelf_name_taken', 409, 'A collection with that name is already there.');
@@ -691,7 +755,7 @@ export async function renameShelf(input: { shelfId: string; person: Person; name
   const name = shelfNameOf(input.name);
   await requireFreeShelfName(shelf.universeId, name, shelf.id);
   try {
-    const renamed = await prisma.libraryShelf.update({ where: { id: shelf.id }, data: { name }, include: { _count: { select: { items: { where: { item: { withdrawnAt: null } } } } } } });
+    const renamed = await prisma.libraryShelf.update({ where: { id: shelf.id }, data: { name, nameKey: nameKeyOf(name) }, include: { _count: { select: { items: { where: { item: { withdrawnAt: null } } } } } } });
     return { shelf: { id: renamed.id, kind: renamed.kind, name: renamed.name, position: renamed.position, itemCount: renamed._count.items } };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ArtifactError('shelf_name_taken', 409, 'A collection with that name is already there.');
@@ -713,13 +777,19 @@ export async function placeOnShelf(input: { shelfId: string; itemId: string; per
   const item = await prisma.libraryItem.findUnique({ where: { id: input.itemId }, select: { universeId: true } });
   // An item of another Universe is "not there", whoever asks
   if (!item || item.universeId !== shelf.universeId) throw notFound();
-  const already = await prisma.libraryShelfItem.findUnique({ where: { shelfId_itemId: { shelfId: shelf.id, itemId: input.itemId } }, select: { itemId: true } });
-  if (already) return { placed: true };
-  if ((await prisma.libraryShelfItem.count({ where: { shelfId: shelf.id } })) >= MAX_SHELF_ITEMS) throw new ArtifactError('shelf_full', 409, `A shelf shows up to ${MAX_SHELF_ITEMS} items.`);
   try {
-    await prisma.libraryShelfItem.create({ data: { shelfId: shelf.id, itemId: input.itemId, position: await nextShelfPosition(shelf.id) } });
+    await prisma.$transaction(async (tx) => {
+      await lockLibrary(tx, shelf.universeId);
+      const already = await tx.libraryShelfItem.findUnique({ where: { shelfId_itemId: { shelfId: shelf.id, itemId: input.itemId } }, select: { itemId: true } });
+      if (already) return;
+      const placed = await tx.libraryShelfItem.aggregate({ where: { shelfId: shelf.id }, _count: { _all: true }, _max: { position: true } });
+      if (placed._count._all >= MAX_SHELF_ITEMS) throw new ArtifactError('shelf_full', 409, `A shelf shows up to ${MAX_SHELF_ITEMS} items.`);
+      await tx.libraryShelfItem.create({ data: { shelfId: shelf.id, itemId: input.itemId, position: (placed._max.position ?? -1) + 1 } });
+    });
   } catch (error) {
-    if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) throw error;
+    // The shelf or the item was deleted while this was being placed
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new ArtifactError('shelf_changed', 409, 'The shelf changed; look at it again.');
+    throw error;
   }
   return { placed: true };
 }
@@ -727,23 +797,35 @@ export async function placeOnShelf(input: { shelfId: string; itemId: string; per
 /** Takes a copy off a shelf. Placement only: members can still open it, and it stays in the Library. */
 export async function removeFromShelf(input: { shelfId: string; itemId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ removed: true }> {
   const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
-  await prisma.libraryShelfItem.deleteMany({ where: { shelfId: shelf.id, itemId: input.itemId } });
+  await prisma.$transaction(async (tx) => {
+    await lockLibrary(tx, shelf.universeId);
+    await tx.libraryShelfItem.deleteMany({ where: { shelfId: shelf.id, itemId: input.itemId } });
+  });
   return { removed: true };
 }
 
 /** Puts the copies of a shelf in the order given, which must name exactly the ones on it. */
 export async function reorderShelf(input: { shelfId: string; itemIds: string[]; person: Person }, ctx: Context = defaultContext()): Promise<{ ordered: true }> {
   const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
-  await prisma.$transaction(async (tx) => {
-    const current = await tx.libraryShelfItem.findMany({ where: { shelfId: shelf.id }, select: { itemId: true } });
-    const wanted = new Set(input.itemIds);
-    if (wanted.size !== input.itemIds.length || wanted.size !== current.length || current.some((row) => !wanted.has(row.itemId))) {
+  try {
+    await prisma.$transaction(async (tx) => {
+      await lockLibrary(tx, shelf.universeId);
+      const current = await tx.libraryShelfItem.findMany({ where: { shelfId: shelf.id }, select: { itemId: true } });
+      const wanted = new Set(input.itemIds);
+      if (wanted.size !== input.itemIds.length || wanted.size !== current.length || current.some((row) => !wanted.has(row.itemId))) {
+        throw new ArtifactError('shelf_changed', 409, 'The shelf changed; look at it again and put it in order.');
+      }
+      for (const [position, itemId] of input.itemIds.entries()) {
+        await tx.libraryShelfItem.update({ where: { shelfId_itemId: { shelfId: shelf.id, itemId } }, data: { position } });
+      }
+    });
+  } catch (error) {
+    // Something came off the shelf (or the shelf went) while this was being put in order
+    if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2025' || error.code === 'P2003')) {
       throw new ArtifactError('shelf_changed', 409, 'The shelf changed; look at it again and put it in order.');
     }
-    for (const [position, itemId] of input.itemIds.entries()) {
-      await tx.libraryShelfItem.update({ where: { shelfId_itemId: { shelfId: shelf.id, itemId } }, data: { position } });
-    }
-  });
+    throw error;
+  }
   return { ordered: true };
 }
 

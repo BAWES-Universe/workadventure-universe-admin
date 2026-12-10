@@ -90,6 +90,7 @@ model User {
   artifactAsks     ArtifactVersion[] @relation("ArtifactAsker")
   artifactPasses   ArtifactPass[]    @relation("ArtifactPassHolder")
   libraryItemsAdded    LibraryItem[]        @relation("LibraryItemAdder")
+  libraryItemsWithdrawn LibraryItem[]       @relation("LibraryItemWithdrawer")
   libraryVersionsAdded LibraryItemVersion[] @relation("LibraryVersionAdder")
   libraryPasses        LibraryPass[]        @relation("LibraryPassHolder")
   nearbySharedItems NearbySharedItem[]
@@ -356,6 +357,7 @@ model LibraryItem {
 
   universe   Universe             @relation(fields: [universeId], references: [id], onDelete: Cascade)
   addedBy    User?                @relation("LibraryItemAdder", fields: [addedById], references: [id], onDelete: SetNull)
+  withdrawnBy User?               @relation("LibraryItemWithdrawer", fields: [withdrawnById], references: [id], onDelete: SetNull)
   versions   LibraryItemVersion[]
   shelfItems LibraryShelfItem[]
   passes     LibraryPass[]
@@ -397,13 +399,15 @@ model LibraryShelf {
   universeId String   @map("universe_id")
   kind       String   @default("collection") @db.VarChar(20)
   name       String   @db.VarChar(60)
+  // The name in lower case: the one place two names that differ only in case are kept apart, for any two requests at once
+  nameKey    String   @map("name_key") @db.VarChar(60)
   position   Int      @default(0)
   createdAt  DateTime @default(now()) @map("created_at")
 
   universe Universe           @relation(fields: [universeId], references: [id], onDelete: Cascade)
   items    LibraryShelfItem[]
 
-  @@unique([universeId, name])
+  @@unique([universeId, nameKey])
   @@index([universeId, position])
   @@map("library_shelves")
 }
