@@ -1,0 +1,161 @@
+import { prisma } from '@/lib/db';
+import { cardName, shellQuote } from '@/lib/computer-file-cards';
+
+/**
+ * A chat file on a Brick's computer for ONE job (file reading, step 5 of the plan the person approved on 6 Dec).
+ *
+ * What is decided here, and nowhere else:
+ *  - WHICH file may go: the person's own file (`source` person, their account is the file's owner), sent to THIS Brick in a direct chat, still there, and not over the biggest size.
+ *    Everything about the file (name, size, where it is kept) is read from Orbit's own record of it; what the game says about a file is only which one (its number).
+ *  - WHERE it goes: one folder of the computer that belongs to the job (`Inputs/<job id>`), outside `Outputs/` so it is never handed back as something the job made. Nothing runs from it.
+ *  - HOW it gets there: the computer itself downloads it from a link the bot server made a moment before (a signed link of the file store that runs out, or a link the file always had). No file
+ *    byte passes through Orbit or the bot server, and the link is only ever in the one command that fetches it: never in a log, a record, a model's words or the job's own command list.
+ *  - WHEN it goes away: the copy is removed when the job ends.
+ */
+
+/**
+ * The biggest file that is copied onto a computer: 25 MB, the same as the biggest file the Brick's chat reader downloads today, and the same as the common attachment limit of mail (Gmail and
+ * Outlook both stop at 25 MB). Claude.ai's own uploads stop at 30 MB per file. A bigger file is not offered, so the person is never shown a start that cannot work.
+ */
+export const HANDOFF_MAX_BYTES = 25 * 1024 * 1024;
+
+/** The folder of the computer (from the home folder) a job's copied files are in. The job's own: its id is in the name. */
+export const inputFolder = (jobId: string): string => `Inputs/${jobId}`;
+
+export type FileRefusal = 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm';
+
+/** What Orbit knows of a file the person sent, and may copy. */
+export interface HandoffFile {
+  id: string;
+  number: number;
+  name: string;
+  bytes: number;
+  store: { bucket: string; fileId: string } | { url: string } | null;
+}
+
+export type Checked = { ok: true; file: HandoffFile } | { ok: false; reason: FileRefusal };
+
+/** The short id the game uses for a file: `f12` is number 12. */
+export function numberOfRef(ref: unknown): number | null {
+  if (typeof ref === 'number') return Number.isInteger(ref) && ref >= 1 && ref <= 999_999_999 ? ref : null;
+  if (typeof ref !== 'string') return null;
+  const match = /^f?([1-9]\d{0,8})$/i.exec(ref.trim());
+  return match ? Number(match[1]) : null;
+}
+
+const SELECT = { id: true, number: true, botId: true, ownerId: true, source: true, name: true, sizeBytes: true, bucket: true, fileId: true, url: true, chatKind: true, expiresAt: true } as const;
+
+type Row = { id: string; number: number; botId: string; ownerId: string | null; source: string; name: string; sizeBytes: number | null; bucket: string | null; fileId: string | null; url: string | null; chatKind: string; expiresAt: Date | null };
+
+function judge(row: Row | null, botId: string, personId: string, now: Date): Checked {
+  // Another Brick's file, another person's, a guest's (no owner) and one that was never there all read the same: this file is not yours to send
+  if (!row || row.botId !== botId) return { ok: false, reason: 'file_gone' };
+  if (row.expiresAt && row.expiresAt.getTime() <= now.getTime()) return { ok: false, reason: 'file_gone' };
+  if (row.ownerId === null || row.ownerId !== personId || row.source !== 'person') return { ok: false, reason: 'file_not_yours' };
+  // Only a file sent in the person's own direct chat with this Brick: nothing from a bubble or a group
+  if (row.chatKind !== 'dm') return { ok: false, reason: 'file_not_dm' };
+  if (row.sizeBytes === null || row.sizeBytes <= 0 || row.sizeBytes > HANDOFF_MAX_BYTES) return { ok: false, reason: 'file_too_big' };
+  const store = row.bucket && row.fileId ? { bucket: row.bucket, fileId: row.fileId } : row.url ? { url: row.url } : null;
+  return { ok: true, file: { id: row.id, number: row.number, name: row.name, bytes: row.sizeBytes, store } };
+}
+
+/** At the offer and at the start: the file the person named by its short id, as the rules above allow it. */
+export async function checkFileByNumber(botId: string, personId: string, number: number, now: Date = new Date()): Promise<Checked> {
+  const row = await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: SELECT });
+  return judge(row, botId, personId, now);
+}
+
+/** Again, at the moment of copying: the row the job was made with. A file the person removed since is gone; one that is not theirs any more is not theirs. */
+export async function checkFileById(botId: string, personId: string, botFileId: string, now: Date = new Date()): Promise<Checked> {
+  const row = await prisma.botFile.findUnique({ where: { id: botFileId }, select: SELECT });
+  return judge(row, botId, personId, now);
+}
+
+/**
+ * The name a copy has on the computer: the file's own words, with nothing that is a folder, a control character or a hidden name, and only letters (of any language), numbers and a few plain marks
+ * (it is a name on disk, never a command). Keeps the ending of a long name.
+ */
+export function inputNameOf(name: string): string {
+  const plain = cardName(name)
+    .normalize('NFKC')
+    .replace(/[^\p{L}\p{N}._ ()+,&-]/gu, '_')
+    .replace(/^[.\s]+/, '')
+    .trim();
+  if (!plain) return 'file';
+  if (plain.length <= 120) return plain;
+  const dot = plain.lastIndexOf('.');
+  const ending = dot > 0 && plain.length - dot <= 12 ? plain.slice(dot) : '';
+  return `${plain.slice(0, 120 - ending.length)}${ending}`;
+}
+
+/** A link the computer may fetch: https, no login in it, plain characters only (it is put between quotes in one command), not long. */
+export function linkOk(link: unknown): link is string {
+  if (typeof link !== 'string' || link.length > 2048 || !/^https:\/\/[^\s'"\\`$<>|;]+$/.test(link)) return false;
+  try {
+    const url = new URL(link);
+    return url.protocol === 'https:' && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+/** How a copy that did not work is told apart (at most 20 characters, they are kept on the file's row). */
+export type CopyFailure = 'folder' | 'download' | 'size' | 'machine' | 'gone' | 'not_yours' | 'link';
+
+/** Exit codes of `copyCommand`. */
+const EXIT: Record<number, CopyFailure> = { 3: 'folder', 4: 'download', 5: 'size', 6: 'download' };
+export const failureOfExit = (code: number): CopyFailure => EXIT[code] ?? 'machine';
+
+/**
+ * The command that copies ONE file into the job's own folder. The link and the name are single-quoted (`shellQuote`) and made of plain characters, so they are text and never a command.
+ * It downloads into a part file, checks the size is exactly what Orbit recorded (a file that changed, or was cut, is not used), only then gives it its name (mode 600: nothing runs from it).
+ * Exit 3: no folder. 4: the download failed or was too big. 5: the size is not the one recorded. 6: neither curl nor python3 is there. Nothing it prints holds the link.
+ */
+export function copyCommand(jobId: string, name: string, link: string, bytes: number): string {
+  const folder = inputFolder(jobId);
+  return [
+    'umask 077',
+    'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
+    `d=${shellQuote(folder)}`,
+    'mkdir -p "$d" || exit 3',
+    '[ -d "$d" ] && [ ! -L "$d" ] || exit 3',
+    'p="$d/.part"',
+    'rm -f -- "$p"',
+    `u=${shellQuote(link)}`,
+    `max=${HANDOFF_MAX_BYTES}`,
+    'if command -v curl >/dev/null 2>&1; then',
+    '  curl -fsSL --proto "=https" --proto-redir "=https" --max-redirs 5 --connect-timeout 20 --max-time 200 --max-filesize "$max" -o "$p" -- "$u" >/dev/null 2>&1 || { rm -f -- "$p"; exit 4; }',
+    'elif command -v python3 >/dev/null 2>&1; then',
+    '  P_URL="$u" P_OUT="$p" P_MAX="$max" python3 - <<\'PY\' >/dev/null 2>&1 || { rm -f -- "$p"; exit 4; }',
+    'import os, sys, urllib.request',
+    'url, out, cap = os.environ["P_URL"], os.environ["P_OUT"], int(os.environ["P_MAX"])',
+    'if not url.startswith("https://"): sys.exit(1)',
+    'got = 0',
+    'with urllib.request.urlopen(url, timeout=60) as r, open(out, "wb") as f:',
+    '    while True:',
+    '        b = r.read(65536)',
+    '        if not b: break',
+    '        got += len(b)',
+    '        if got > cap: sys.exit(1)',
+    '        f.write(b)',
+    'PY',
+    'else',
+    '  exit 6',
+    'fi',
+    `[ "$(stat -c %s -- "$p" 2>/dev/null)" = "${Math.trunc(bytes)}" ] || { rm -f -- "$p"; exit 5; }`,
+    `n=${shellQuote(inputNameOf(name))}`,
+    'chmod 600 "$p" && mv -f -- "$p" "$d/$n" || { rm -f -- "$p"; exit 3; }',
+  ].join('\n');
+}
+
+/** The command that removes a job's copied files (and the folder) from the computer. Nothing outside the job's own folder is touched. */
+export const removeCommand = (jobId: string): string =>
+  ['cd "${HOME:-/home/node}" 2>/dev/null || exit 0', `d=${shellQuote(inputFolder(jobId))}`, '[ -d "$d" ] && [ ! -L "$d" ] || exit 0', 'rm -rf -- "$d"'].join('\n');
+
+/** The path of a copied file from the home folder: where the agent is told it is. */
+export const copiedPath = (jobId: string, name: string): string => `${inputFolder(jobId)}/${inputNameOf(name)}`;
+
+/** What the job's file rows say, for the job's own records: the names of the files, the state of each. */
+export async function filesOfJob(jobId: string) {
+  return prisma.computerJobInput.findMany({ where: { jobId }, orderBy: { createdAt: 'asc' }, select: { id: true, botFileId: true, name: true, bytes: true, state: true, failWhy: true } });
+}

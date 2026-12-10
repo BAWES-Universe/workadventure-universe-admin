@@ -40,6 +40,7 @@ import { recordKeptBytes } from '@/lib/computer-disk';
 import { reconcileComputers } from '@/lib/computer-reconcile';
 import { bringBackFromCold, coldStep, dropColdCopiesIfNewer } from '@/lib/computer-cold';
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
+import { removeCommand } from '@/lib/computer-job-files';
 import { parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
 import { computersArePaused } from '@/lib/capability-pause';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
@@ -144,6 +145,8 @@ export interface JobView {
   pausedWhy: PausedWhy | null;
   /** The job was paused before and has its work so far (a job "Do this next" put back in line carries on by itself, next). */
   pausedBefore: boolean;
+  /** The names of the chat files copied onto the computer for this job ("with 1 file"): never a link, a path or a size. Empty for every job that has none. */
+  files: string[];
 }
 
 export interface ComputerView {
@@ -207,6 +210,8 @@ type JobRow = {
   pausedWhy?: string | null;
   pauses?: number;
   effects?: { effectKey: string; kind: string; state: string; evidence: string | null }[];
+  /** The chat file(s) the person said yes to copy onto the computer for this job (file reading, step 5). */
+  inputs?: { name: string }[];
 };
 
 /**
@@ -246,13 +251,14 @@ function jobView(row: JobRow): JobView {
     pausedAt: row.queuedFor === 'paused' ? (row.pausedAt ?? null) : null,
     pausedWhy: row.queuedFor === 'paused' ? ((row.pausedWhy ?? null) as PausedWhy | null) : null,
     pausedBefore: (row.pauses ?? 0) > 0,
+    files: (row.inputs ?? []).map((input) => input.name),
   };
 }
 
 /** A job that has NOT started: in line, not paused, never run (no pause behind it) and no step done. The same test the game tells the person by (`hasStarted` in the bots' computer control tools). */
 export const notStartedYet = (job: { status: string; queuedFor: string | null; pauses: number | null; stepDone: number }): boolean => job.status === 'queued' && job.queuedFor !== 'paused' && (job.pauses ?? 0) === 0 && job.stepDone === 0;
 
-const JOB_INCLUDE = { effects: { select: { effectKey: true, kind: true, state: true, evidence: true } } } as const;
+const JOB_INCLUDE = { effects: { select: { effectKey: true, kind: true, state: true, evidence: true } }, inputs: { select: { name: true }, orderBy: { createdAt: 'asc' } } } as const;
 
 export async function brickOf(botId: string, ownerId: string) {
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
@@ -641,6 +647,8 @@ export type Started =
   | { ok: true; job: JobView; restoredFrom: Date | null; continued?: true }
   /** Not the owner's Brick, or not theirs to ask: only the owner starts computer work on their Brick. */
   | { ok: false; reason: 'not_owner' | 'off' | 'not_open' | 'broken_start' | 'no_run' | 'paused' }
+  /** The chat file the person named for this job cannot go (file reading, step 5): gone (removed, or never there), not theirs, over the biggest size, or not from their direct chat. Nothing is made or spent. */
+  | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }
   /** A connected app would do this for less than the computer: nothing is started, and the Brick is told which app to use. */
   | { ok: false; reason: 'cheaper_route'; app: string }
   /** The meter's controls are not set up yet: a computer does not open before they do. */
@@ -1196,7 +1204,7 @@ export interface JobOrigin {
   ref: string;
 }
 
-type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration };
+type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number }> };
 type Begun = { done: Started } | { created: { id: string } };
 
 export async function startJob(input: StartInput, now: Date = new Date()): Promise<Started> {
@@ -1297,7 +1305,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   if (await computersArePaused()) return { done: { ok: false, reason: 'paused' } };
   let created;
   try {
-    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
+    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(input.files?.length ? { inputs: { create: input.files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
     if (input.acks && input.startKey) {
       // A start that acks: decided under the person's lock in the SAME transaction that makes the job, so two starts at once cannot both pass. An earlier start of this person on this Brick that the game has not confirmed
       // (the oldest is named) makes this one make nothing; a job this very key made (a start of it at the same moment) is the answer instead
@@ -3324,6 +3332,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   // job, so it is counted with the job's; one that cannot be handed over is only named in the message. It never holds up the end of the job for long: it is limited by time.
   // The message about it waits for the ending to be closed below, so it never goes without its cards.
   if (outside && held && status === 'done') seconds += await handOverJobFiles(job, now);
+  // The chat files copied onto the computer for this job go with its ending, whatever the ending (file reading, step 5). Before the list of files after a job is taken, so a copy is never listed as the person's file
+  if (outside && held) await removeJobInputs(job.id, job.botId);
 
   try {
     if (job.reservationKey) {
@@ -3382,6 +3392,24 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
  * the job's ending is closed, and a "done" message is told only after that, so the cards are never missed. Returns the whole seconds it took, already added to
  * the job's time (the machine was held for them). Never throws: a machine that cannot be read only means no cards.
  */
+/**
+ * Takes the chat files copied for a job off its computer, and says so on their rows (file reading, step 5). Best effort and never throws: a machine that cannot be reached leaves the copy for the
+ * next job's start on this Brick, which removes the copies of jobs that are over (`bringJobFiles`). Only the job's own folder is touched.
+ */
+async function removeJobInputs(jobId: string, botId: string): Promise<void> {
+  try {
+    const rows = await prisma.computerJobInput.count({ where: { jobId, state: { in: ['pending', 'copied', 'failed'] } } });
+    if (rows === 0) return;
+    const row = await prisma.brickComputer.findUnique({ where: { botId } });
+    const provider = providerFor(row);
+    if (!row?.providerRef || !provider || row.machine !== 'working') return;
+    const answer = await provider.exec(row.providerRef, removeCommand(jobId), { timeoutMs: 30_000 });
+    if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copied', 'failed'] } }, data: { state: 'removed' } });
+  } catch (error) {
+    console.error('[Computer] Could not remove the copied files of a job:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 async function handOverJobFiles(job: { id: string; botId: string; personId: string; title: string; writes: boolean }, now: Date): Promise<number> {
   // While it waits (and as it takes its turn) the job says so, so the machine is not rested and its ending is not told in a gap between two hand-overs
   const beat = () => prisma.computerJob.updateMany({ where: { id: job.id }, data: { handOverAliveAt: new Date() } }).then(() => undefined, () => undefined);
@@ -5149,6 +5177,8 @@ export interface RunnableJob {
   hasTurn: boolean;
   /** "Try again" (piece 8): the ended job this one carries on from, in the same agent conversation (its first words say so, and where that job kept its files); null for every other job. */
   continuesJobId: string | null;
+  /** The chat files this job was started with (file reading, step 5): the runner brings them onto the computer before its first turn, and tells the agent where they are. Names only; empty for every other job. */
+  files: string[];
 }
 
 /** The most jobs one page of the running list holds. */
@@ -5191,12 +5221,12 @@ export async function runnableJobsPage(limit = 50, cursor?: string | null): Prom
     },
     orderBy: [{ startedAt: 'asc' }, { id: 'asc' }],
     take: size + 1,
-    select: { id: true, botId: true, title: true, brief: true, writes: true, agentResponseId: true, startedAt: true, continuesJobId: true },
+    select: { id: true, botId: true, title: true, brief: true, writes: true, agentResponseId: true, startedAt: true, continuesJobId: true, inputs: { where: { state: { in: ['pending', 'copied'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
   });
   const page = rows.slice(0, size);
   const last = page[page.length - 1];
   return {
-    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId })),
+    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => input.name) })),
     nextCursor: rows.length > size && last?.startedAt ? cursorOf(last.startedAt, last.id) : null,
   };
 }

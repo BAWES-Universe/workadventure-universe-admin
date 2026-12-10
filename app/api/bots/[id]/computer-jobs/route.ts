@@ -10,6 +10,7 @@ import { ownerSpendAllowed } from '@/lib/spend-rules';
 import { carryOnFrom, endedJobs, ENDED_MAX, retryCandidate } from '@/lib/computer-continue';
 import { jobsNow } from '@/lib/computer-jobs-now';
 import { prisma } from '@/lib/db';
+import { checkFileByNumber, numberOfRef } from '@/lib/computer-job-files';
 
 export const runtime = 'nodejs';
 
@@ -50,6 +51,9 @@ const bodySchema = z
     // The conversation the job began in. Only a direct chat can start computer work (a Brick standing in a room never uses its owner's computer for anyone), so
     // anything but `dm` is refused. The result goes back to that conversation and nowhere else.
     origin: z.object({ kind: z.literal('dm'), ref: z.string().min(1).max(255) }).strict().optional(),
+    // The chat file the person said yes to copy onto the computer for this job (file reading, step 5): only which one (its short id, `f12` or 12). Orbit reads everything about the file from its own record of it,
+    // and checks it again here: the person's own file, sent to this Brick in a direct chat, still there, not over the biggest size. At most one in this first version. A job that names a file is a direct-chat job.
+    files: z.array(z.object({ ref: z.union([z.string().min(1).max(12), z.number().int().min(1).max(999_999_999)]) }).strict()).max(1).optional(),
   })
   .strict();
 
@@ -137,6 +141,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
  * With the header `X-Computer-Start-Acks: 1` (and a key) the start says the game confirms it got the answer: the job is made unconfirmed, and until the game confirms it (`POST /api/bots/:id/computer-jobs` { action: 'start-ack', userId, isGuest?, attempt } -> 200 { ok: true, acked }, `acked` = that key has a job of this person on this Brick, now confirmed; idempotent; an unknown key, another person's or another Brick's changes nothing; a keyed look never confirms) a start under ANOTHER key for this person on this Brick makes nothing and answers HTTP 200 `{ ok: false, reason: 'earlier', job: { id, status, state, attempt } }` naming the OLDEST such job and the key it was made under (decided under the person's lock in the transaction that makes the job). `earlier` is not in `START_REFUSALS`: it is the job the game asked for earlier, not a refusal of this ask, and it confirms nothing. A start without the header is confirmed when it is made, as before.
  *
  * Every refusal is HTTP 200 `{ ok: false, reason }` with a reason from `START_REFUSALS` (lib/computer-values): Orbit never answers a start with 429 or another error status for a refusal, so a 429 is an intermediary's and the outcome of the start is not known (look it up by its key).
+ *
+ * `files: [{ ref }]` (file reading, step 5): the one chat file the person said yes to copy onto the computer for this job (`f12` or 12). Orbit reads the file from its own record and checks it again here: the person's own file, sent to this Brick in a
+ * direct chat (`origin` must be `dm`), still there, not over 25 MB. Else HTTP 200 `{ ok: false, reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }` with nothing made or spent (kept on the key like any refusal). The job is made WITH its file, and
+ * `job.files` names it.
  *
  * `POST { action: 'start-retire', userId, isGuest?, attempt }` (round 8): the game gives up on a key of an earlier, DIFFERENT ask that it holds open and Orbit never answered. Under the person's lock a key with no attempt, or
  * whose start came to nothing, is retired: 200 `{ ok: true, retired: true }`, and every later send of it is `{ ok: false, reason: 'retired_by_game' }` (nothing is made). A key Orbit did see: 200
@@ -249,6 +257,16 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const carry = await carryOnFrom(id, person.personId, continues.data);
       if ('fresh' in carry) return refused({ ok: false, reason: 'cannot_continue', why: carry.fresh, ...(carry.job ? { job: carry.job } : {}) });
     }
+    // The chat file named for this job (file reading, step 5): Orbit's own record of it decides, before anything is spent or made. It is the person's own file, in their direct chat with this Brick, still there and not too big
+    // (a refusal is kept on the key like every other, so a retry of the start is answered the same). The job is made WITH its file in one commit (`startJob`), so a job is never seen without it.
+    let files: Array<{ id: string; name: string; bytes: number }> | undefined;
+    if (parsed.data.files?.length) {
+      const number = numberOfRef(parsed.data.files[0].ref);
+      if (number === null || parsed.data.origin?.kind !== 'dm') return refused({ ok: false, reason: number === null ? 'file_gone' : 'file_not_dm' });
+      const checked = await checkFileByNumber(id, person.personId, number, began);
+      if (!checked.ok) return refused({ ok: false, reason: checked.reason });
+      files = [{ id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes }];
+    }
     // A rule the person said in chat ("no more than $1 a month", "only my own accounts") is held before a job exists, so Brick can say so at once
     const ruled = await ownerSpendAllowed(id, person.personId, 'computer', new Date(), parsed.data.runId ?? null, startKey, continues?.success ? continues.data : null);
     if (!ruled.ok) return refused({ ok: false, reason: 'rule', rule: { id: ruled.ruleId, why: ruled.why, leftMicros: ruled.leftMicros, words: ruled.words } });
@@ -265,6 +283,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       plan: parsed.data.plan,
       origin: parsed.data.origin ?? null,
       continuesJobId: continues?.success ? continues.data : null,
+      ...(files ? { files } : {}),
       began,
       ...(registration ? { registration } : {}),
     });

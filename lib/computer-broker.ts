@@ -12,6 +12,7 @@ import { Agent37Error, TurnNotSent } from '@/lib/agent37/client';
 import type { TurnEvent } from '@/lib/agent37/turn-events';
 import { gitLoginCommand, jobGitAccess, NO_GIT_COMMAND, relayBase } from '@/lib/github/git-login';
 import { carriedOnFrom } from '@/lib/computer-continue';
+import { checkFileById, copiedPath, copyCommand, failureOfExit, linkOk, removeCommand, type CopyFailure } from '@/lib/computer-job-files';
 
 /**
  * The broker (build handoff v2, section 5): how the bot server's runner reaches a computer without ever holding Agent37's key.
@@ -775,4 +776,72 @@ export async function reattachJobTurn(jobId: string, signal?: AbortSignal, owner
     console.error('[Computer] Could not reconnect to a turn:', error instanceof Error ? error.message : 'unknown');
     return { ok: false, reason: 'failed' };
   }
+}
+
+// ---------- Chat files onto the computer (file reading, step 5) ----------
+
+export type Brought =
+  /** `ready`: the copies that are on the computer (name, and where from the home folder). `pending`: the files still to copy: the runner makes a link for each from `store` and asks again with the links. */
+  | { ok: true; ready: Array<{ name: string; path: string }>; pending: Array<{ id: string; name: string; bytes: number; store: { bucket: string; fileId: string } | { url: string } | null }> }
+  /** A file could not be put on the computer: the job cannot go on as asked. `file` is its name (for the person's words), `why` says which kind of trouble. Nothing else of the file is told. */
+  | { ok: false; reason: 'file_failed'; file: string; why: CopyFailure }
+  | NotLive;
+
+/** One copy may take the machine this long (the command stops itself earlier: 200 s of download). */
+const COPY_MS = 240_000;
+
+/**
+ * The runner asks, before it readies the machine for the first turn, for the chat files this job was started with:
+ *  - without `links`: which files are still to copy (with where each is kept, so the bot server can make a fresh link), and which copies are already on the machine;
+ *  - with `links` (one per file row, made by the bot server a moment before): Orbit checks each file AGAIN against its own records (still the person's own file, still there, same size rules), has the computer
+ *    download it into the job's own folder, checks the size is the recorded one, and keeps the row's state. A copy that fails stops here: the runner ends the job and names the file.
+ * Only a job Brick holds, for the runner that owns it (the same rule as `prepareJob`). The link is only ever in the one command that fetches it.
+ */
+export async function bringJobFiles(jobId: string, input: { epoch?: number | null; links?: Record<string, string> }, now: Date = new Date()): Promise<Brought> {
+  const live = await liveJob(jobId, { epoch: input.epoch ?? undefined });
+  if (!live.ok) return live;
+  const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { botId: true, personId: true } });
+  if (!job) return { ok: false, reason: 'not_found' };
+  // Copies a job left on this Brick's computer when it ended while the machine could not be reached (it is taken off at the next start on the same computer): only jobs that are over, only their own folders
+  if (input.links === undefined) {
+    const left = await prisma.computerJobInput.findMany({ where: { state: { in: ['pending', 'copied', 'failed'] }, job: { botId: job.botId, status: { in: ['done', 'stopped', 'failed'] }, id: { not: jobId } } }, select: { jobId: true }, distinct: ['jobId'], take: 10 });
+    for (const { jobId: over } of left) {
+      const answer = await live.provider.exec(live.job.ref, removeCommand(over), { timeoutMs: 30_000 }).catch(() => null);
+      if (answer?.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId: over, state: { in: ['pending', 'copied', 'failed'] } }, data: { state: 'removed' } });
+    }
+  }
+  const rows = await prisma.computerJobInput.findMany({ where: { jobId, state: { in: ['pending', 'copied'] } }, orderBy: { createdAt: 'asc' } });
+  const ready: Array<{ name: string; path: string }> = rows.filter((row) => row.state === 'copied').map((row) => ({ name: row.name, path: copiedPath(jobId, row.name) }));
+  const pending: Extract<Brought, { ok: true }>['pending'] = [];
+  for (const row of rows.filter((candidate) => candidate.state === 'pending')) {
+    // The file is looked at again here, from Orbit's own record: removed since, or no longer this person's, it is not copied
+    const checked = await checkFileById(job.botId, job.personId, row.botFileId, now);
+    if (!checked.ok) {
+      const why: CopyFailure = checked.reason === 'file_gone' ? 'gone' : 'not_yours';
+      await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'failed', failWhy: why } });
+      return { ok: false, reason: 'file_failed', file: row.name, why };
+    }
+    const link = input.links?.[row.id];
+    if (input.links === undefined) {
+      pending.push({ id: row.id, name: row.name, bytes: row.bytes, store: checked.file.store });
+      continue;
+    }
+    const fail = async (why: CopyFailure): Promise<Brought> => {
+      await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'failed', failWhy: why } });
+      return { ok: false, reason: 'file_failed', file: row.name, why };
+    };
+    if (!linkOk(link)) return fail('link');
+    let code: number;
+    try {
+      // The recorded size is the one the person's file had when they said yes: a copy of another size is not used
+      const answer = await live.provider.exec(live.job.ref, copyCommand(jobId, row.name, link, row.bytes), { timeoutMs: COPY_MS });
+      code = answer.exitCode;
+    } catch {
+      return fail('machine');
+    }
+    if (code !== 0) return fail(failureOfExit(code));
+    await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'copied', copiedAt: new Date(), failWhy: null } });
+    ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
+  }
+  return { ok: true, ready, pending };
 }
