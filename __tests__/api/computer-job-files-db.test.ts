@@ -510,7 +510,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('removed');
     });
 
-    it('a copy whose answer is lost while the job ends is taken off the machine all the same', async () => {
+    it('a copy whose answer is lost while the job ends is taken off the machine all the same, and stays on the sweep list (the command may still run after the removal)', async () => {
       const { jobId, row } = await brought('lost');
       fake.execAnswer = async (command) => {
         if (command.includes('--max-filesize')) {
@@ -521,10 +521,10 @@ run('a chat file on the computer for one job, in a real database', () => {
         return {};
       };
       fake.commands.length = 0;
-      // the job is over: the answer is that it is not running (never a copy that "failed" for a job nobody carries on), and the removal that worked says the row is removed
+      // the job is over: the answer is that it is not running (never a copy that "failed" for a job nobody carries on), and the row is never `removed` here: the copy command may still run after the removal (nothing cancels it)
       expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: false, reason: 'not_running' });
       expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(true);
-      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('removed');
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
     });
 
     it('a copy left on a machine that could not be reached is taken off at the end of the next job of this Brick, even one that carries no file', async () => {
@@ -662,7 +662,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       };
       expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: false, reason: 'not_running' });
       expect(await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ state: 'copied', claimId: null });
-      // and when the removal works, the row says removed
+      // and when the removal works, the row still stays on the list: the lost copy may land after it (a later sweep takes it, and says removed)
       const second = await brought('lostreply2');
       fake.execAnswer = async (command) => {
         if (command.includes('--max-filesize')) {
@@ -672,6 +672,10 @@ run('a chat file on the computer for one job, in a real database', () => {
         return {};
       };
       expect(await bringJobFiles(second.jobId, { links: { [second.row.id]: LINK } })).toMatchObject({ ok: false, reason: 'not_running' });
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: second.row.id } })).state).toBe('copied');
+      // the sweep of a later job's end takes it, and says removed
+      const bot = await prisma.computerJob.findUniqueOrThrow({ where: { id: second.jobId }, select: { botId: true } });
+      expect(await sweepLeftoverInputs(bot.botId, { exec: async () => ({ exitCode: 0 }) }, 'ref', 'other-job')).toBe(false);
       expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: second.row.id } })).state).toBe('removed');
     });
 

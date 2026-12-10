@@ -898,9 +898,10 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     } catch {
       // The answer was lost: the command may still have run (and put the file there) after the job's own end took its folder off
       if (await overNow().catch(() => false)) {
-        // The job's own end may have marked this row `removed` already: a removal that did not happen puts it back on the list (`copied`), so the next sweep takes the file. Only this request's claim is touched
-        const gone = await takeOff();
-        await prisma.computerJobInput.updateMany({ where: { id: row.id, claimId, state: { in: ['pending', 'copying', 'copied', 'failed', 'removed'] } }, data: { state: gone ? 'removed' : 'copied', copyingAt: null, claimId: null } }).catch(() => null);
+        // The copy command may still run on the machine AFTER this removal (its reply was lost, and nothing cancels it): the row is never `removed` here, whatever the removal said. `copied` keeps it on the sweep's list,
+        // so a later removal (after the copy's own time is over) takes whatever landed. Only this request's claim is touched
+        await takeOff();
+        await prisma.computerJobInput.updateMany({ where: { id: row.id, claimId, state: { in: ['pending', 'copying', 'copied', 'failed', 'removed'] } }, data: { state: 'copied', copyingAt: null, claimId: null } }).catch(() => null);
         return { ok: false, reason: 'not_running' };
       }
       const lost = await settle({ state: 'failed', failWhy: 'machine' }, 'copying');
