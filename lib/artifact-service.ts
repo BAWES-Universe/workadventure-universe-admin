@@ -358,7 +358,11 @@ function requireOpen(artifact: ArtifactRow, who: Who, now: Date): void {
 }
 
 function requireOwner(artifact: ArtifactRow, who: Who): void {
-  if (!isOwner(artifact, who)) throw new ArtifactError('owner_only', 403, 'Only the owner can do this.');
+  if (isOwner(artifact, who)) return;
+  // Someone who may open it only by its link, and is shown nothing yet (never published, unpublished, or Public with nothing published), is told
+  // what they are told for an id that is not there, as when they open it: the id alone must not say that such an artifact exists
+  shownTo(artifact, who);
+  throw new ArtifactError('owner_only', 403, 'Only the owner can do this.');
 }
 
 // ---- The bot server: make, change, read -------------------------------------------------------------------------
@@ -573,6 +577,8 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
   if (!canAskForChange(artifact, who, inThisChat(artifact, input.chat), now)) {
     // Someone who cannot even open it hears the same as for an artifact that is not there
     if (!canOpen(artifact, { ...who, inChat: inThisChat(artifact, input.chat) }, now)) throw cannotOpen(artifact, inThisChat(artifact, input.chat));
+    // One it may open only by its link and is shown nothing of yet is not there for this person either, so it is not "not yours to change"
+    shownTo(artifact, { ...who, inChat: inThisChat(artifact, input.chat) });
     throw new ArtifactError('change_not_allowed', 403, 'The owner has not allowed changes from this person.');
   }
   const { maxBytes, maxVersions, maxMediaBytes, maxMediaFiles } = await limitsOf(ctx);
