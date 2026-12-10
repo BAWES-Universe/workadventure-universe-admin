@@ -158,17 +158,19 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
     // A setting stuck in Validating (a request that died) is taken again after a few minutes
     const stuck = revision.state === 'validating' && revision.validatingSince !== null && Date.now() - revision.validatingSince.getTime() > VALIDATION_LEASE_MS;
     if (revision.state !== 'saved' && !stuck) return fail('not_saved', 409, revision.state === 'validating' ? 'That setting is already being validated.' : 'Only a Saved setting can be validated.');
-    if (!(await store.updateRevision(revision.id, { state: 'validating', validatingSince: new Date() }, stuck ? 'validating' : 'saved'))) return fail('not_saved', 409, 'That setting is already being validated.');
+    // Taking over a stuck setting is compare-and-set on the stamp it was last taken with, so two admins cannot both take it over
+    const startedAt = new Date();
+    if (!(await store.updateRevision(revision.id, { state: 'validating', validatingSince: startedAt }, stuck ? 'validating' : 'saved', stuck ? revision.validatingSince : undefined))) return fail('not_saved', 409, 'That setting is already being validated.');
     try {
-      return await finishValidation(slot, revision, actorId);
+      return await finishValidation(slot, revision, actorId, startedAt);
     } catch (error) {
-      // Whatever went wrong, the setting goes back to Saved so it can be validated again, never left in Validating
-      await store.updateRevision(revision.id, { state: 'saved', validatingSince: null }, 'validating').catch(() => false);
+      // Whatever went wrong, the setting goes back to Saved so it can be validated again, never left in Validating (only if it is still this run's)
+      await store.updateRevision(revision.id, { state: 'saved', validatingSince: null }, 'validating', startedAt).catch(() => false);
       throw error;
     }
   }
 
-  async function finishValidation(slot: DecisionSlotId, revision: RevisionRecord, actorId: string): Promise<RevisionRecord> {
+  async function finishValidation(slot: DecisionSlotId, revision: RevisionRecord, actorId: string, startedAt: Date): Promise<RevisionRecord> {
     const main = await requireProvider(revision.providerId).catch(() => null);
     const second = revision.fallback ? await store.getUniverseAiProvider(revision.fallback.providerId) : null;
     let outcome;
@@ -187,12 +189,12 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
     }
     const result = await store.transaction(async (tx) => {
       if (!outcome.report.passed) {
-        await tx.updateRevision(revision.id, { state: 'saved', validation: outcome.report, capabilities: outcome.capabilities, validatedAt: null, validatingSince: null }, 'validating');
+        if (!(await tx.updateRevision(revision.id, { state: 'saved', validation: outcome.report, capabilities: outcome.capabilities, validatedAt: null, validatingSince: null }, 'validating', startedAt))) return fail('changed', 409, 'That setting was taken over by another validation. Try again.');
         await tx.addEvent({ slot, revisionId: revision.id, action: 'validate_failed', actorId, evidence: outcome.report });
         return { revision: (await tx.getRevision(revision.id)) as RevisionRecord, replacedCandidate: null as string | null };
       }
       const before = await tx.getSlot(slot);
-      await tx.updateRevision(revision.id, { state: 'candidate', validation: outcome.report, capabilities: outcome.capabilities, validatedAt: new Date(), validatingSince: null }, 'validating');
+      if (!(await tx.updateRevision(revision.id, { state: 'candidate', validation: outcome.report, capabilities: outcome.capabilities, validatedAt: new Date(), validatingSince: null }, 'validating', startedAt))) return fail('changed', 409, 'That setting was taken over by another validation. Try again.');
       // A new Candidate replaces the old one on the watch only; the live setting is untouched
       if (!(await tx.setSlot(slot, { candidateRevisionId: revision.id }, { candidateRevisionId: before.candidateRevisionId }))) return fail('changed', 409, 'The settings changed while this was validating. Try again.');
       if (before.candidateRevisionId && before.candidateRevisionId !== revision.id) await tx.updateRevision(before.candidateRevisionId, { state: 'saved' }, 'candidate');

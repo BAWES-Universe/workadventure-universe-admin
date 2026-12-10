@@ -27,7 +27,7 @@ const toRevision = (row: { id: string; slot: string; number: number; state: stri
   };
 };
 
-const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string; fingerprint: string; dedupeKey: string; revisionId: string | null; status: string; attempts: number; verdict: Prisma.JsonValue; runAfter: Date; createdAt: Date; updatedAt: Date }): JobRecord => ({
+const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string; fingerprint: string; dedupeKey: string; revisionId: string | null; status: string; attempts: number; claim: number; verdict: Prisma.JsonValue; runAfter: Date; createdAt: Date; updatedAt: Date }): JobRecord => ({
   id: row.id,
   slot: row.slot as DecisionSlotId,
   mode: row.mode === 'shadow' ? 'shadow' : 'live',
@@ -37,6 +37,7 @@ const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string
   revisionId: row.revisionId,
   status: row.status as JobStatus,
   attempts: row.attempts,
+  claim: row.claim,
   verdict: row.verdict && typeof row.verdict === 'object' ? (row.verdict as unknown as Verdict) : null,
   runAfter: row.runAfter,
   createdAt: row.createdAt,
@@ -92,14 +93,14 @@ function build(db: Db): DecisionStore {
       });
       return toRevision(row);
     },
-    async updateRevision(id, patch, from) {
+    async updateRevision(id, patch, from, validatingSince) {
       const data: Prisma.DecisionRevisionUpdateManyMutationInput = {};
       if (patch.state !== undefined) data.state = patch.state;
       if (patch.capabilities !== undefined) data.capabilities = json(patch.capabilities);
       if (patch.validation !== undefined) data.validation = json(patch.validation);
       if (patch.validatedAt !== undefined) data.validatedAt = patch.validatedAt;
       if (patch.validatingSince !== undefined) data.validatingSince = patch.validatingSince;
-      const result = await db.decisionRevision.updateMany({ where: { id, ...(from ? { state: from } : {}) }, data });
+      const result = await db.decisionRevision.updateMany({ where: { id, ...(from ? { state: from } : {}), ...(validatingSince !== undefined ? { validatingSince } : {}) }, data });
       return result.count === 1;
     },
     async addEvent(event) {
@@ -127,7 +128,7 @@ function build(db: Db): DecisionStore {
     },
     async updateJob(id, patch, from, claim) {
       const result = await db.decisionJob.updateMany({
-        where: { id, status: { in: from }, ...(claim !== undefined ? { attempts: claim } : {}) },
+        where: { id, status: { in: from }, ...(claim !== undefined ? { claim } : {}) },
         data: {
           ...(patch.status ? { status: patch.status } : {}),
           ...(patch.revisionId !== undefined ? { revisionId: patch.revisionId } : {}),
@@ -155,7 +156,7 @@ function build(db: Db): DecisionStore {
       for (const candidate of candidates) {
         const won = await db.decisionJob.updateMany({
           where: { id: candidate.id, status: candidate.status, updatedAt: candidate.updatedAt },
-          data: { status: 'running', attempts: { increment: 1 } },
+          data: { status: 'running', attempts: { increment: 1 }, claim: { increment: 1 } },
         });
         if (won.count === 1) {
           const row = await db.decisionJob.findUnique({ where: { id: candidate.id } });

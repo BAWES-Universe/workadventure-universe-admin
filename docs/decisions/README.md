@@ -1,0 +1,55 @@
+# Universe AI "Decisions": the automatic check engine
+
+What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check and the Picture check). It lives in
+`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. It has no screens and no switch of any kind.
+
+## How a setting changes
+
+A slot (Discover check, Picture check) has settings. A setting is Saved, then Validating, then Candidate, then Live (and Retired once
+replaced). There is nothing that turns the engine off or on.
+
+- Save writes a setting. Validate runs the route tests; a pass makes it the Candidate, which only watches.
+- A Candidate sees real content in watching mode (see "What shadow mode sends" below) and its verdicts are logged, never handed on.
+- Promote needs a validated Candidate and one line of evidence. What was Live is kept for Roll back.
+- Roll back returns to the last validated setting.
+- With no Live setting nothing is approved: versions wait as Checking. That is a state, not a switch.
+- An outage fails safe: the item keeps its state, the check is retried with a growing wait, and a stale answer is dropped.
+
+## The contract with the listing side (SubjectGate)
+
+The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gate.ts`) is the only way content reaches it:
+
+- `load` hands over a version that is On Discover (scope `on-discover`), or refuses.
+- `recheck` is asked right before anything is committed: still On Discover, still the same version (fingerprint), hold status as of now.
+- `commit` hands on a verdict. **Hand-over is at least once.** A commit that fails is tried again later, and a commit whose answer was lost
+  can arrive twice. The listing side must make `commit` idempotent on `(jobId, fingerprint)` and must refuse an older `claim` than
+  one it has already taken for the same job.
+
+In production `denyAllGate` is wired, so the engine reads nothing until the listing work (brief 3) replaces it.
+
+## What the engine will not do
+
+- A finding that a version breaks the guidelines is final: a second model is never asked to clear it, and no model answer releases a hold.
+- A version with pictures needs a passed Picture check; without one it waits.
+- What was not handed to a route was not read: text cut at the bound, media past the bound, audio or video not handed over all count as
+  partly read, and a partly read version is never a pass.
+- The decision log keeps codes only (verdict, reason, provider, model, usage, latency, error code). No content is stored or logged.
+
+## Consent and data record
+
+**Shadow mode sends real content to a route that has not been promoted.** A Candidate in watching mode is asked about real On Discover
+content, the same content a Live route sees, but its answer is only logged. A route is therefore reached with real content before it
+has been promoted. Only Universe AI platform credentials are used (never a Brick's or a person's key); the content is the same kind a
+Live route would see. This entry stays in the consent and data record until a person decides otherwise.
+
+## Merge order
+
+This PR carries a migration (`20261210200000_decisions_check_engine`). Merge it last among the Orbit PRs for the release, or regenerate
+`prisma/migration-manifest.json` and `docs/RELEASE-0.5.0-MIGRATIONS.md` with `node scripts/migration-manifest.mjs --write` after the
+others.
+
+## Tests
+
+`__tests__/lib/decisions/`, `__tests__/api/admin/decisions.test.ts`, and the real-database suite
+`__tests__/api/decisions-store-db.test.ts` (run with `ROLES_DB_TEST=yes`). The labelled sets are in `__tests__/fixtures/decisions/`;
+the pass bars were committed before any run.

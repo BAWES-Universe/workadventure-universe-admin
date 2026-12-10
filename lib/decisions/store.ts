@@ -78,8 +78,11 @@ export interface DecisionStore {
   getRevision(id: string): Promise<RevisionRecord | null>;
   listRevisions(slot: DecisionSlotId): Promise<RevisionRecord[]>;
   createRevision(revision: NewRevision): Promise<RevisionRecord>;
-  /** Only when the revision is still in `from` (when given): the one that validates cannot be validated twice. */
-  updateRevision(id: string, patch: RevisionPatch, from?: RevisionState): Promise<boolean>;
+  /**
+   * Only when the revision is still in `from` (when given): the one that validates cannot be validated twice. `validatingSince` (when given)
+   * must also still be what the caller saw, so two admins taking over the same stuck setting cannot both win.
+   */
+  updateRevision(id: string, patch: RevisionPatch, from?: RevisionState, validatingSince?: Date | null): Promise<boolean>;
   addEvent(event: ChangeEvent): Promise<void>;
   listEvents(slot: DecisionSlotId, limit: number): Promise<Array<ChangeEvent & { id: string; createdAt: Date }>>;
   /** A server provider of Universe AI (no owner, enabled): null for anything else, a Brick's or a person's key included. */
@@ -89,8 +92,8 @@ export interface DecisionStore {
   createJob(job: NewJob): Promise<JobRecord>;
   getJob(id: string): Promise<JobRecord | null>;
   /**
-   * Changes a job only while it is in `from`, and, when `claim` is given, only while it is still the claim that worker took (the attempt
-   * number the claim counted): a worker whose job was put back in line and taken by another can no longer change it. False otherwise.
+   * Changes a job only while it is in `from`, and, when `claim` is given, only while it is still the claim that worker took (the job's claim
+   * counter, which only goes up): a worker whose job was put back in line and taken by another can no longer change it. False otherwise.
    */
   updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number): Promise<boolean>;
   /** Holds the slot's job list for the rest of the transaction, so counting the open jobs and adding one cannot race. */

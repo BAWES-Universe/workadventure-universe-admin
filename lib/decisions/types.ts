@@ -160,6 +160,8 @@ export interface JobRecord {
   revisionId: string | null;
   status: JobStatus;
   attempts: number;
+  /** The claim a worker holds: up by one on every claim, never reset. A worker's changes to its job name it. */
+  claim: number;
   /** The settled verdict, kept when only the hand-over is left to retry. */
   verdict: Verdict | null;
   runAfter: Date;

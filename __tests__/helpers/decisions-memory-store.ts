@@ -60,9 +60,10 @@ export class MemoryDecisionStore implements DecisionStore {
     this.revisions.push(created);
     return { ...created };
   }
-  async updateRevision(id: string, patch: RevisionPatch, from?: RevisionState) {
+  async updateRevision(id: string, patch: RevisionPatch, from?: RevisionState, validatingSince?: Date | null) {
     const found = this.revisions.find((revision) => revision.id === id);
     if (!found || (from && found.state !== from)) return false;
+    if (validatingSince !== undefined && (found.validatingSince?.getTime() ?? null) !== (validatingSince?.getTime() ?? null)) return false;
     Object.assign(found, patch);
     return true;
   }
@@ -81,7 +82,7 @@ export class MemoryDecisionStore implements DecisionStore {
   }
   async createJob(job: NewJob) {
     if (this.jobs.some((existing) => existing.dedupeKey === job.dedupeKey)) throw new Error('unique');
-    const created: JobRecord = { ...job, id: `job-${this.jobs.length + 1}`, attempts: 0, verdict: null, createdAt: this.now(), updatedAt: this.now() };
+    const created: JobRecord = { ...job, id: `job-${this.jobs.length + 1}`, attempts: 0, claim: 0, verdict: null, createdAt: this.now(), updatedAt: this.now() };
     this.jobs.push(created);
     return { ...created };
   }
@@ -91,7 +92,7 @@ export class MemoryDecisionStore implements DecisionStore {
   }
   async updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number) {
     const found = this.jobs.find((job) => job.id === id);
-    if (!found || !from.includes(found.status) || (claim !== undefined && found.attempts !== claim)) return false;
+    if (!found || !from.includes(found.status) || (claim !== undefined && found.claim !== claim)) return false;
     if (patch.verdict !== undefined) found.verdict = patch.verdict;
     if (patch.status) found.status = patch.status;
     if (patch.revisionId !== undefined) found.revisionId = patch.revisionId;
@@ -110,6 +111,7 @@ export class MemoryDecisionStore implements DecisionStore {
     if (!due) return null;
     due.status = 'running';
     due.attempts += 1;
+    due.claim += 1;
     due.updatedAt = this.now();
     return { ...due };
   }

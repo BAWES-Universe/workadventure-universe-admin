@@ -70,7 +70,7 @@ describe('M2: a worker that lost its job can no longer change it', () => {
     const world = await live();
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
     const job = await world.store.claimNext('discover-check', null, world.clock.now, LEASE_MS);
-    expect(job?.attempts).toBe(1);
+    expect(job).toMatchObject({ attempts: 1, claim: 1 });
     expect(await world.store.updateJob('job-1', { status: 'done' }, ['running'], 99)).toBe(false);
     expect(await world.store.updateJob('job-1', { status: 'done' }, ['running'], 1)).toBe(true);
   });
@@ -87,21 +87,26 @@ describe('M2: a worker that lost its job can no longer change it', () => {
     expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'dropped' });
     expect(world.gate.commits).toHaveLength(0);
     expect(world.store.logs).toHaveLength(0);
-    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'running', attempts: 2 });
+    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'running', attempts: 2, claim: 2 });
   });
 
-  it('a promoted-then-rolled-back route does not let the old worker commit', async () => {
+  it('a promoted-then-rolled-back route does not let the old worker commit: the job is taken again by a newer claim on the very same route', async () => {
     const world = await live();
     const next = await world.config.save('discover-check', { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'admin-1');
     await world.config.validate('discover-check', next.id, 'admin-1');
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    const firstRevision = (await world.store.getSlot('discover-check')).liveRevisionId;
+    let reclaimed: number | undefined;
     world.gate.beforeRecheck = async () => {
       world.gate.beforeRecheck = null;
       await world.config.promote('discover-check', 'evidence', 'admin-1');
-      await world.store.claimNext('discover-check', null, world.clock.now, LEASE_MS);
       await world.config.rollback('discover-check', null, 'admin-1');
+      // Back on the first route: the job was put in line again and a second worker took it
+      reclaimed = (await world.store.claimNext('discover-check', null, world.clock.now, LEASE_MS))?.claim;
     };
     expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'dropped' });
+    expect(reclaimed).toBe(2);
+    expect((await world.store.getSlot('discover-check')).liveRevisionId).toBe(firstRevision);
     expect(world.gate.commits).toHaveLength(0);
   });
 });
@@ -193,7 +198,10 @@ describe('L5: what was not handed to a route was not read', () => {
   });
 
   it('audio or video the version has, with none handed over, is not covered either', async () => {
-    const world = await live();
+    const world = makeWorld();
+    // A route that can hear audio, so the only thing missing is the audio itself: nothing was handed over
+    world.routes.set('fake-a', 'model-a', { capabilities: { text: true, audio: true } });
+    await world.goLive('discover-check', 'prov-a', 'model-a');
     world.gate.put(subjectOf('v2', TEXT, { contains: ['text', 'audio'], media: [] }));
     await world.engine.enqueue('discover-check', 'v2', 'fp-v2-1');
     expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
@@ -340,5 +348,174 @@ describe('I5: a reference that is too long is refused, not a database error', ()
     expect(await world.engine.enqueue('discover-check', 'x'.repeat(MAX_REF_CHARS + 1), 'f')).toEqual({ status: 'refused', reason: 'bad_subject' });
     expect(await world.engine.enqueue('discover-check', 'v1', 'f'.repeat(MAX_REF_CHARS + 1))).toEqual({ status: 'refused', reason: 'bad_subject' });
     expect(await world.engine.enqueue('discover-check', '', 'f')).toEqual({ status: 'refused', reason: 'bad_subject' });
+  });
+});
+
+
+describe('N1: a settled verdict never outlives the route that gave it', () => {
+  async function settledUnderFirstRoute() {
+    const world = await live();
+    world.gate.commitError = true;
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'retry' });
+    expect(await world.store.getJob('job-1')).toMatchObject({ verdict: { kind: 'eligible' } });
+    world.gate.commitError = false;
+    later(world, BACKOFF_BASE_MS);
+    return world;
+  }
+
+  it('after a promote the new route is asked, and the old verdict is not carried over', async () => {
+    const world = await settledUnderFirstRoute();
+    const next = await world.config.save('discover-check', { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'a');
+    await world.config.validate('discover-check', next.id, 'a');
+    await world.config.promote('discover-check', 'evidence', 'a');
+    expect((await world.store.getJob('job-1'))?.verdict).toBeNull();
+    const before = world.routes.callsTo('fake-b', 'model-b'); // the route tests already ran against it
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'committed' });
+    expect(world.routes.callsTo('fake-b', 'model-b')).toBe(before + 1);
+  });
+
+  it('after a roll back the same holds', async () => {
+    const world = await settledUnderFirstRoute();
+    await world.goLive('discover-check', 'prov-b', 'model-b', { protocol: 'structured-chat' });
+    await world.config.rollback('discover-check', null, 'a');
+    expect((await world.store.getJob('job-1'))?.verdict).toBeNull();
+    const before = world.routes.callsTo('fake-a', 'model-a');
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'committed' });
+    expect(world.routes.callsTo('fake-a', 'model-a')).toBe(before + 1);
+  });
+
+  it('a route that changed with no repin at all (the process died right after) still drops the verdict when the job is taken', async () => {
+    const world = await settledUnderFirstRoute();
+    const next = await world.config.save('discover-check', { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'a');
+    await world.config.validate('discover-check', next.id, 'a');
+    const slot = await world.store.getSlot('discover-check');
+    await world.store.setSlot('discover-check', { liveRevisionId: next.id, candidateRevisionId: null });
+    await world.store.updateRevision(next.id, { state: 'live' });
+    expect(slot.liveRevisionId).not.toBe(next.id);
+    const before = world.routes.callsTo('fake-b', 'model-b');
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'committed' });
+    expect(world.routes.callsTo('fake-b', 'model-b')).toBe(before + 1);
+    expect(world.gate.commits).toHaveLength(1);
+  });
+});
+
+describe('N2: a paid answer is on the log even when the permission check could not be made', () => {
+  it('logs the answer (with its usage) when the check-in times out, and does not log it twice on the next pass', async () => {
+    const world = await live({ gateTimeoutMs: 30 });
+    const original = world.gate.recheck.bind(world.gate);
+    world.gate.recheck = () => new Promise(() => undefined);
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'retry', verdict: { reasonCode: 'gate_timeout' } });
+    expect(world.store.logs).toHaveLength(1);
+    expect(world.store.logs[0]).toMatchObject({ verdict: 'eligible', provider: 'fake-a' });
+    expect(world.store.logs[0].usage).not.toBeNull();
+    world.gate.recheck = original;
+    later(world, BACKOFF_BASE_MS);
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'committed' });
+    expect(world.store.logs).toHaveLength(1);
+    expect(world.routes.callsTo('fake-a', 'model-a')).toBe(1);
+  });
+});
+
+describe('N3: a claim is never reused, so a revived job cannot be committed by the worker it was taken from', () => {
+  it('the claim keeps counting when the attempts start over', async () => {
+    const world = await live();
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    const first = await world.store.claimNext('discover-check', null, world.clock.now, LEASE_MS);
+    expect(first).toMatchObject({ attempts: 1, claim: 1 });
+    await world.store.updateJob('job-1', { status: 'failed' }, ['running'], 1);
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1'); // revived: attempts start over
+    const second = await world.store.claimNext('discover-check', null, world.clock.now, LEASE_MS);
+    expect(second).toMatchObject({ attempts: 1, claim: 2 });
+    expect(await world.store.updateJob('job-1', { status: 'done' }, ['running'], 1)).toBe(false);
+    expect(await world.store.updateJob('job-1', { status: 'done' }, ['running'], 2)).toBe(true);
+  });
+
+  it('a worker whose job was failed, revived and taken by another worker drops its answer', async () => {
+    const world = await live();
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    world.gate.beforeRecheck = async () => {
+      world.gate.beforeRecheck = null;
+      await world.store.updateJob('job-1', { status: 'failed' }, ['running']);
+      await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+      await world.store.claimNext('discover-check', null, world.clock.now, LEASE_MS);
+    };
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'dropped' });
+    expect(world.gate.commits).toHaveLength(0);
+    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'running', claim: 2 });
+  });
+
+  it('the same for a Candidate that only watches', async () => {
+    const world = await live();
+    const next = await world.config.save('discover-check', { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'a');
+    await world.config.validate('discover-check', next.id, 'a');
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow');
+    world.gate.beforeRecheck = async () => {
+      world.gate.beforeRecheck = null;
+      await world.store.updateJob('job-1', { status: 'failed' }, ['running']);
+      await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow');
+      await world.store.claimNext('discover-check', 'shadow', world.clock.now, LEASE_MS);
+    };
+    expect(await world.engine.runNext('discover-check', 'shadow')).toMatchObject({ kind: 'dropped' });
+    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'running', claim: 2 });
+  });
+});
+
+describe('I-c: two admins cannot both take over a setting stuck in Validating', () => {
+  it('only one takeover wins, and the loser changes nothing', async () => {
+    const world = makeWorld();
+    const revision = await world.config.save('discover-check', { providerId: 'prov-a', protocol: 'decision', model: 'model-a', policyVersion: 'p1' }, 'a');
+    await world.store.updateRevision(revision.id, { state: 'validating', validatingSince: new Date(Date.now() - VALIDATION_LEASE_MS - 1000) });
+    const results = await Promise.allSettled([world.config.validate('discover-check', revision.id, 'a'), world.config.validate('discover-check', revision.id, 'b')]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
+    expect((await world.store.getRevision(revision.id))?.state).toBe('candidate');
+  });
+
+  it('a validation that was taken over meanwhile does not write its result over the newer one', async () => {
+    const world = makeWorld();
+    const revision = await world.config.save('discover-check', { providerId: 'prov-a', protocol: 'decision', model: 'model-a', policyVersion: 'p1' }, 'a');
+    const original = world.store.updateRevision.bind(world.store);
+    let swapped = false;
+    world.store.updateRevision = async (id, patch, from, since) => {
+      // Just before the first run writes its result, someone takes the setting over
+      if (!swapped && patch.state === 'candidate') {
+        swapped = true;
+        await original(id, { validatingSince: new Date(Date.now() + 5000) });
+      }
+      return original(id, patch, from, since);
+    };
+    await expect(world.config.validate('discover-check', revision.id, 'a')).rejects.toMatchObject({ code: 'changed', status: 409 });
+    expect((await world.store.getSlot('discover-check')).candidateRevisionId).toBeNull();
+  });
+});
+
+describe('I-d: a kept verdict is checked against the hold again, in both directions', () => {
+  it('a kept refusal for a hold is made again from scratch when the hold was released', async () => {
+    const world = await live();
+    world.gate.put(subjectOf('v1', TEXT, { held: true }));
+    world.gate.commitError = true;
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    await world.engine.runNext('discover-check');
+    expect(await world.store.getJob('job-1')).toMatchObject({ verdict: { reasonCode: 'held' } });
+    world.gate.commitError = false;
+    world.gate.current.set('v1', { eligible: true, fingerprint: 'fp-v1-1', held: false });
+    world.gate.subjects.set('v1', subjectOf('v1', TEXT));
+    later(world, BACKOFF_BASE_MS);
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'retry', verdict: { reasonCode: 'hold_released' } });
+    expect((await world.store.getJob('job-1'))?.verdict).toBeNull();
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
+  });
+
+  it('a kept eligible verdict becomes a refusal when a hold appeared since', async () => {
+    const world = await live();
+    world.gate.commitError = true;
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    await world.engine.runNext('discover-check');
+    world.gate.commitError = false;
+    world.gate.current.set('v1', { eligible: true, fingerprint: 'fp-v1-1', held: true });
+    later(world, BACKOFF_BASE_MS);
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'committed', verdict: { kind: 'not_listed', reasonCode: 'held' } });
   });
 });

@@ -55,6 +55,7 @@ CREATE TABLE "decision_jobs" (
     "revision_id" TEXT,
     "status" VARCHAR(10) NOT NULL,
     "attempts" INTEGER NOT NULL DEFAULT 0,
+    "claim" INTEGER NOT NULL DEFAULT 0,
     "verdict" JSONB,
     "run_after" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

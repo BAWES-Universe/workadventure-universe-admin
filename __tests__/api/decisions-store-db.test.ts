@@ -119,6 +119,14 @@ run('Universe AI Decisions on the Prisma store', () => {
     expect(states.filter((state) => state === 'candidate')).toHaveLength(1);
   });
 
+  it('two admins taking over the same stuck Validating setting: only one takeover wins', async () => {
+    const z = await config.save('picture-check', { providerId: SERVER_A, protocol: 'decision', model: 'model-vision-z', policyVersion: 'p1' }, 'admin');
+    await store.updateRevision(z.id, { state: 'validating', validatingSince: new Date(Date.now() - 10 * 60_000) });
+    const results = await Promise.allSettled([config.validate('picture-check', z.id, 'a'), config.validate('picture-check', z.id, 'b')]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect((await store.getRevision(z.id))?.state).not.toBe('validating');
+  });
+
   it('many callers enqueueing at once never go past the bound', async () => {
     const bounded = createEngine({ store, gate, timeoutMs: 500, maxOpenJobs: 3, logger: { warn: () => undefined } });
     await prisma.decisionJob.deleteMany({ where: { slot: 'discover-check' } });
@@ -133,7 +141,7 @@ run('Universe AI Decisions on the Prisma store', () => {
     gate.put(subjectOf('claim-1', 'A game.'));
     await engine.enqueue('discover-check', 'claim-1', 'fp-claim-1-1');
     const job = await store.claimNext('discover-check', 'live', new Date(), 300_000);
-    expect(job?.attempts).toBe(1);
+    expect(job).toMatchObject({ attempts: 1, claim: 1 });
     expect(await store.updateJob(job?.id as string, { status: 'done' }, ['running'], 7)).toBe(false);
     expect(await store.updateJob(job?.id as string, { status: 'queued', verdict: { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: 'games', retry: false } }, ['running'], 1)).toBe(true);
     expect(await store.getJob(job?.id as string)).toMatchObject({ status: 'queued', verdict: { kind: 'eligible', shelf: 'games' } });

@@ -139,7 +139,8 @@ export function createEngine(deps: EngineDeps) {
     if (!slotRecord.liveRevisionId) return 0;
     let moved = 0;
     for (const job of await store.listWaiting(slot, 'live')) {
-      if (await store.updateJob(job.id, { status: 'queued', revisionId: slotRecord.liveRevisionId, runAfter: now() }, ['waiting'])) moved += 1;
+      // A verdict settled under another route is never carried to this one: the new route is asked
+      if (await store.updateJob(job.id, { status: 'queued', revisionId: slotRecord.liveRevisionId, runAfter: now(), verdict: null }, ['waiting'])) moved += 1;
     }
     return moved;
   }
@@ -152,7 +153,7 @@ export function createEngine(deps: EngineDeps) {
   async function repinAfterChange(slot: DecisionSlotId, change: { replacedLive?: string | null; replacedCandidate?: string | null }): Promise<void> {
     if (change.replacedLive) {
       for (const job of await store.listPinned(slot, change.replacedLive, ['queued', 'running', 'waiting'])) {
-        if (job.mode === 'live') await store.updateJob(job.id, { status: 'waiting', revisionId: null }, ['queued', 'running', 'waiting']);
+        if (job.mode === 'live') await store.updateJob(job.id, { status: 'waiting', revisionId: null, verdict: null }, ['queued', 'running', 'waiting']);
       }
     }
     await requeueWaiting(slot);
@@ -213,7 +214,7 @@ export function createEngine(deps: EngineDeps) {
 
   /** Runs one claimed job to the end. Content lives only inside this function: it is never logged and never stored. */
   async function process(job: JobRecord): Promise<RunOutcome> {
-    const claim = job.attempts;
+    const claim = job.claim;
     const move = (patch: Parameters<DecisionStore['updateJob']>[1]) => store.updateJob(job.id, patch, ['running'], claim);
     const dropAsStale = async (revisionId: string | null, reasonCode: string, result?: NormalizedResult | null): Promise<RunOutcome> => {
       if (!(await move({ status: 'stale' }))) return { kind: 'dropped', jobId: job.id };
@@ -239,15 +240,27 @@ export function createEngine(deps: EngineDeps) {
       if (!moved) return { kind: 'dropped', jobId: job.id };
       return job.mode === 'live' ? { kind: 'waiting', jobId: job.id, reasonCode: 'no_live_route' } : { kind: 'stale', jobId: job.id, reasonCode: 'no_candidate' };
     }
-    // Pinned to a setting that is no longer the one to use, before anything ran: pin to today's
-    if (job.revisionId !== current && !(await move({ revisionId: current }))) return { kind: 'dropped', jobId: job.id };
+    // Pinned to a setting that is no longer the one to use, before anything ran: pin to today's. A verdict kept from another route is dropped with it
+    const kept: Verdict | null = job.revisionId === current ? job.verdict : null;
+    if (job.revisionId !== current && !(await move({ revisionId: current, verdict: null }))) return { kind: 'dropped', jobId: job.id };
     const revision = await store.getRevision(current);
     if (!revision) return dropAsStale(current, 'revision_missing');
+
+    // A kept refusal for a hold: if the hold was released since, the check is made again from the start (the refusal was about the hold, not about the work)
+    if (kept?.reasonCode === 'held') {
+      let nowHeld = true;
+      try {
+        nowHeld = (await withDeadline(() => gate.recheck(job.subjectRef), gateMs)).held;
+      } catch {
+        // Cannot tell: the refusal stands for now
+      }
+      if (!nowHeld && (await move({ status: 'queued', runAfter: now(), verdict: null }))) return { kind: 'retry', jobId: job.id, verdict: { kind: 'wait', reasonCode: 'hold_released', severity: null, shelf: null, retry: true } };
+    }
 
     let subject: DecisionSubject | null = null;
     let primary: NormalizedResult | null = null;
     let fallback: NormalizedResult | null = null;
-    if (!job.verdict) {
+    if (!kept) {
       let loaded;
       try {
         loaded = await withDeadline(() => gate.load(job.subjectRef, job.mode), gateMs);
@@ -274,8 +287,12 @@ export function createEngine(deps: EngineDeps) {
       asOfNow = await withDeadline(() => gate.recheck(job.subjectRef), gateMs);
     } catch (error) {
       // The answer is not thrown away if a route was already paid for: it is kept on the job and only the check-in is retried
-      const settled = primary ? decideVerdict({ held: subject?.held ?? false, primary, fallback }) : (job.verdict as Verdict);
-      return retryLater(revision.id, error instanceof AdapterError ? error.code : 'gate_unavailable', true, fallback ?? primary, primary ? addUsage(primary.usage, fallback?.usage ?? null) : null, fallback !== null, settled.kind === 'wait' ? undefined : settled);
+      const settled = primary ? decideVerdict({ held: subject?.held ?? false, primary, fallback }) : (kept as Verdict);
+      const code = error instanceof AdapterError ? error.code : 'gate_unavailable';
+      if (settled.kind === 'wait') return retryLater(revision.id, code, true, fallback ?? primary, primary ? addUsage(primary.usage, fallback?.usage ?? null) : null, fallback !== null);
+      // The paid answer is logged now, when the verdict is first settled, so its cost is on record whatever happens to the hand-over
+      if (primary) await record(job, revision.id, { verdict: settled.kind, reasonCode: settled.reasonCode, result: fallback ?? primary, usage: addUsage(primary.usage, fallback?.usage ?? null), usedFallback: fallback !== null });
+      return retryLater(revision.id, code, true, fallback ?? primary, null, false, settled);
     }
     const deciding = fallback ?? primary;
     if (!asOfNow.eligible) return dropAsStale(revision.id, 'no_longer_on_discover', deciding);
@@ -287,7 +304,7 @@ export function createEngine(deps: EngineDeps) {
     if (!stillCurrent) return dropAsStale(revision.id, 'revision_replaced', deciding);
 
     // A settled verdict from an earlier pass (only the hand-over was left) is used as it is, except that a hold that appeared since wins
-    const decided: Verdict = job.verdict ?? decideVerdict({ held, primary: primary as NormalizedResult, fallback });
+    const decided: Verdict = kept ?? decideVerdict({ held, primary: primary as NormalizedResult, fallback });
     const verdict: Verdict = held && decided.kind === 'eligible' ? heldVerdict() : decided;
     const usage = primary ? addUsage(primary.usage, fallback?.usage ?? null) : null;
     const usedFallback = fallback !== null;
@@ -296,12 +313,12 @@ export function createEngine(deps: EngineDeps) {
 
     // Still the worker that holds this job? Then the verdict is logged (once) and handed on, and only then is the job done
     const mine = await store.getJob(job.id);
-    if (!mine || mine.status !== 'running' || mine.attempts !== claim) return { kind: 'dropped', jobId: job.id };
-    if (!job.verdict) await record(job, revision.id, { verdict: verdict.kind, reasonCode: verdict.reasonCode, result: deciding, usage, usedFallback });
+    if (!mine || mine.status !== 'running' || mine.claim !== claim) return { kind: 'dropped', jobId: job.id };
+    if (!kept) await record(job, revision.id, { verdict: verdict.kind, reasonCode: verdict.reasonCode, result: deciding, usage, usedFallback });
     // A Candidate only watches: its verdict is logged and never handed on
     if (job.mode === 'shadow') return (await move({ status: 'done', verdict })) ? { kind: 'shadow', jobId: job.id, verdict } : { kind: 'dropped', jobId: job.id };
     try {
-      await withDeadline(() => Promise.resolve(gate.commit?.({ jobId: job.id, slot: job.slot, subjectRef: job.subjectRef, fingerprint: job.fingerprint, verdict })), gateMs);
+      await withDeadline(() => Promise.resolve(gate.commit?.({ jobId: job.id, claim, slot: job.slot, subjectRef: job.subjectRef, fingerprint: job.fingerprint, verdict })), gateMs);
     } catch {
       // The listing side could not take it. The verdict stays on the job and only the hand-over is tried again, a few times, never the route
       logger.warn('commit_failed', { jobId: job.id, slot: job.slot });
@@ -320,7 +337,7 @@ export function createEngine(deps: EngineDeps) {
       // An unexpected break: the code only, the job goes back in line with a wait, and nothing is committed
       logger.warn('engine_error', { jobId: job.id, slot: job.slot, kind: error instanceof Error ? error.name : 'unknown' });
       const retry = job.attempts < maxAttempts;
-      const moved = await store.updateJob(job.id, retry ? { status: 'queued', runAfter: new Date(now().getTime() + backoffMs(job.attempts)) } : { status: 'failed' }, ['running'], job.attempts);
+      const moved = await store.updateJob(job.id, retry ? { status: 'queued', runAfter: new Date(now().getTime() + backoffMs(job.attempts)) } : { status: 'failed' }, ['running'], job.claim);
       if (!moved) return { kind: 'dropped', jobId: job.id };
       return { kind: retry ? 'retry' : 'failed', jobId: job.id, verdict: { kind: 'wait', reasonCode: 'engine_error', severity: null, shelf: null, retry } };
     }

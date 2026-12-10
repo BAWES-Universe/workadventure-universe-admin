@@ -10,7 +10,10 @@ export type GateRefusal = 'not_on_discover' | 'team_library' | 'private' | 'gone
 
 export type GateLoad = { ok: true; subject: DecisionSubject } | { ok: false; reason: GateRefusal };
 
-/** `shadow` is a Candidate watching: real submissions are loaded for it only where the same data authorization allows. */
+/**
+ * `shadow` is a Candidate watching: real On-Discover content is sent to a route that is not live yet. That must be on the consent and data record
+ * before the gate is wired (docs/decisions/README.md), and the gate loads it only where that authorization allows.
+ */
 export type GatePurpose = 'live' | 'shadow';
 
 export interface GateCurrent {
@@ -23,6 +26,8 @@ export interface GateCurrent {
 
 export interface CommittedVerdict {
   jobId: string;
+  /** The claim the worker handing this over took (it only goes up). */
+  claim: number;
   slot: DecisionSlotId;
   subjectRef: string;
   fingerprint: string;
@@ -32,7 +37,11 @@ export interface CommittedVerdict {
 export interface SubjectGate {
   load(subjectRef: string, purpose: GatePurpose): Promise<GateLoad>;
   recheck(subjectRef: string): Promise<GateCurrent>;
-  /** Hands a live verdict (eligible or not_listed) to whoever lists things. It must be safe to call twice with the same job. */
+  /**
+   * Hands a live verdict (eligible or not_listed) to whoever lists things. The hand-over is AT LEAST ONCE: a worker that dies after this
+   * succeeds, or whose call outlasts its deadline, is followed by another that hands the same job over again. So this must be idempotent on
+   * (jobId, fingerprint), and it should refuse a verdict whose claim is older than the job's current claim.
+   */
   commit?(committed: CommittedVerdict): Promise<void>;
 }
 

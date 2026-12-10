@@ -146,6 +146,8 @@ describe.each([
     expect(verdict.failures).toEqual([]);
     expect(measured.severeMisses).toBe(0);
     // The shelf bar is measured on real choices, not on an empty set
+    // The held-out set has only 5 shelf choices (the dev set has 19), so its shelf score is NOT quoted anywhere: 5 items cannot show shelf accuracy.
+    // The floor is the written minimum sample per cell, so a set that stops giving any shelf choices still fails; it is not a claim about accuracy.
     expect(measured.shelfChosen).toBeGreaterThan(bars.minimumSamplePerCell);
     // A small cell is reported as too small, never passed on a few lucky items
     expect(Array.isArray(verdict.insufficient)).toBe(true);

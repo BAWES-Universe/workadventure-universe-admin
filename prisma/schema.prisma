@@ -4804,7 +4804,10 @@ model DecisionJob {
   revisionId  String?   @map("revision_id")
   // queued, running, waiting (no live route yet), done, stale, failed
   status      String    @db.VarChar(10)
+  // Tries in this life of the job (backoff and the cap); reset when the job is asked for again
   attempts    Int       @default(0)
+  // The claim a worker took: counts up on every claim and is never reset, so a worker that lost its job can never match a later claim
+  claim       Int       @default(0)
   // The verdict once it is settled and waits only to be handed on (a failed hand-over is retried without asking the route again). Codes only, never content
   verdict     Json?
   runAfter    DateTime  @default(now()) @map("run_after")
