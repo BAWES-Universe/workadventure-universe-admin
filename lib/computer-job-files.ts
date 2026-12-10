@@ -24,6 +24,12 @@ export const HANDOFF_MAX_BYTES = 25 * 1024 * 1024;
 /** The folder of the computer (from the home folder) a job's copied files are in. The job's own: its id is in the name. */
 export const inputFolder = (jobId: string): string => `Inputs/${jobId}`;
 
+/**
+ * The mark the job's removal leaves on the computer BEFORE it removes anything: the job is over. A copy command that only starts after the removal (its request was held up on the way) refuses to run, and one that
+ * lands a file after it takes the file off again, so no order of the two leaves a file behind. Marks older than a day are taken off by the next removal.
+ */
+export const endedMark = (jobId: string): string => `Inputs/.ended-${jobId}`;
+
 export type FileRefusal = 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm';
 
 /** What Orbit knows of a file the person sent, and may copy. */
@@ -127,7 +133,7 @@ export const COPY_DEADLINE_SECONDS = 200;
 /**
  * The command that copies ONE file into the job's own folder. The link and the name are single-quoted (`shellQuote`) and made of plain characters, so they are text and never a command.
  * It downloads into a part file, checks the size is exactly what Orbit recorded (a file that changed, or was cut, is not used), only then gives it its name (mode 600: nothing runs from it).
- * Exit 3: no folder. 4: the download failed or was too big. 5: the size is not the one recorded. 6: neither curl nor python3 is there. Nothing it prints holds the link.
+ * Exit 3: no folder. 4: the download failed or was too big. 5: the size is not the one recorded. 6: neither curl nor python3 is there. 7: the job is over (its removal has made its mark). Nothing it prints holds the link.
  */
 export function copyCommand(jobId: string, name: string, link: string, bytes: number): string {
   const folder = inputFolder(jobId);
@@ -138,6 +144,9 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
     // `Inputs` itself must be a real folder (a link from it to somewhere else, such as Outputs, would put the copy where results are handed over), and the job's folder must really be
     // under it: its real place is read back and has to be exactly this one
     '[ ! -L Inputs ] || exit 3',
+    // The job is over already (its removal ran before this command started): nothing is copied, and no folder is made
+    `m=${shellQuote(endedMark(jobId))}`,
+    '[ ! -e "$m" ] || exit 7',
     'mkdir -p "$d" || exit 3',
     '[ -d "$d" ] && [ ! -L "$d" ] || exit 3',
     `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${folder}" ] || exit 3`,
@@ -179,25 +188,31 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
     `[ "$(stat -c %s -- "$p" 2>/dev/null)" = "${Math.trunc(bytes)}" ] || { rm -f -- "$p"; exit 5; }`,
     `n=${shellQuote(inputNameOf(name))}`,
     'chmod 600 "$p" && mv -f -- "$p" "$d/$n" || { rm -f -- "$p"; exit 3; }',
+    // The job's removal may have come while this copy ran: its mark is made BEFORE it removes, so either its removal takes this file, or this look finds the mark and takes the file off
+    '[ ! -e "$m" ] || { rm -f -- "$d/$n"; rmdir "$d" 2>/dev/null; exit 7; }',
   ].join('\n');
 }
 
 /**
- * The command that removes a job's copied files (and the folder) from the computer. Nothing outside the job's own folder is touched. It answers 0 ONLY when the folder is gone: removed now, or
+ * The command that removes a job's copied files (and the folder) from the computer. It first leaves the job's `endedMark` (so a copy command that starts or lands later takes itself off), then removes. Nothing outside the job's own folder is touched, apart from that mark and marks of other jobs older than a day. It answers 0 ONLY when the folder is gone: removed now, or
  * confirmed not there (no `Inputs`, or no folder of this job in it). Anything it cannot look at or cannot remove (the home folder cannot be entered, a link where `Inputs` or the folder should be, a
  * folder somewhere else than its place, a removal that left something) is 3: a caller never takes it for a clean machine, and the copy stays on the list to be taken at the next job's end.
  */
 export const removeCommand = (jobId: string): string =>
   [
+    'umask 077',
     'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
     `d=${shellQuote(inputFolder(jobId))}`,
-    // Nothing of Orbit's there at all: no `Inputs` (and no link in its place), or no folder of this job in it
-    '[ -e Inputs ] || [ -L Inputs ] || exit 0',
-    // Only the job's own real folder: a link in the way (Inputs, or the folder) is never followed, and is not "gone" either
-    '[ ! -L Inputs ] && [ -d Inputs ] || exit 3',
-    // A folder that cannot be searched shows nothing in it, so a missing child there is not proof it is gone
-    '[ -x Inputs ] || exit 3',
+    // `Inputs` must be a real folder that can be searched and written (a link in its place is never followed, and a folder that cannot be searched shows nothing in it, so a missing child there proves nothing)
+    '[ -L Inputs ] && exit 3',
+    '[ -e Inputs ] || mkdir Inputs 2>/dev/null || exit 3',
+    '[ -d Inputs ] && [ -x Inputs ] && [ -w Inputs ] || exit 3',
+    // The job is over, BEFORE anything is removed: a copy command of it that starts later refuses, and one that lands a file later takes it off again (see `endedMark`). Marks of other jobs older than a day go
+    `: > ${shellQuote(endedMark(jobId))} 2>/dev/null || exit 3`,
+    'find Inputs -maxdepth 1 -name \'.ended-*\' -mmin +1440 -exec rm -f -- {} + 2>/dev/null',
+    // No folder of this job in it: nothing to remove
     '[ -e "$d" ] || [ -L "$d" ] || exit 0',
+    // Only the job's own real folder: a link in the way is never followed, and is not "gone" either
     '[ -d "$d" ] && [ ! -L "$d" ] || exit 3',
     `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${inputFolder(jobId)}" ] || exit 3`,
     'rm -rf -- "$d" 2>/dev/null',

@@ -37,7 +37,7 @@ describe('the list of files on a computer', () => {
 
   it('never lists the chat files copied onto the computer for a job (Inputs/<job id>/...), and keeps the person\'s own files under Inputs', () => {
     const job = '0b8f3c1e-5d2a-4c7b-9e11-3a6f2d8c4b70';
-    const list = parseFilesList(`5\t1794679965.9\tInputs/${job}/review-pack.zip\n3\t1794679000.1\tnotes.txt\n7\t1794679001.1\tInputsAndMore/a.txt\n4\t1794679002.1\tInputs/notes.txt\n6\t1794679003.1\tInputs/mine/data.csv\n`, NOW);
+    const list = parseFilesList(`5\t1794679965.9\tInputs/${job}/review-pack.zip\n3\t1794679000.1\tnotes.txt\n7\t1794679001.1\tInputsAndMore/a.txt\n8\t1794679004.1\tInputs/.ended-${job}\n4\t1794679002.1\tInputs/notes.txt\n6\t1794679003.1\tInputs/mine/data.csv\n`, NOW);
     expect(list.items.map((entry) => entry.path)).toEqual(['notes.txt', 'InputsAndMore/a.txt', 'Inputs/notes.txt', 'Inputs/mine/data.csv']);
   });
 });
