@@ -12,7 +12,9 @@ jest.mock('@/lib/meter', () => ({
 }));
 jest.mock('@/lib/db', () => ({
   prisma: {
-    appConnection: { findFirst: jest.fn(async () => ({ id: 'c' })) },
+    appConnection: { findFirst: jest.fn(async () => ({ id: 'c' })), findUnique: jest.fn(async () => null) },
+    // No key for one repository unless a test saves one
+    gitHubRepoKey: { findUnique: jest.fn(async () => null), deleteMany: jest.fn(async () => ({ count: 0 })), count: jest.fn(async () => 0) },
     bot: { findUnique: jest.fn(async () => ({ roomId: null, ownerId: 'o', name: 'Nudge' })) },
     meterEvent: {
       deleteMany: jest.fn(async ({ where }: { where: { eventId: string } }) => ({ count: written.delete(where.eventId) ? 1 : 0 })),
@@ -40,7 +42,14 @@ jest.mock('@/lib/github/judge', () => ({
   })),
 }));
 
+// What a refusal is (lib/github/access.ts, tested on its own): set per test; the rest of the module is the real one
+process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
+jest.mock('@/lib/github/access', () => ({ ...jest.requireActual('@/lib/github/access'), accessCase: jest.fn(async () => ({ kind: 'unknown' })) }));
+
 import { gitHubToken, gitHubTokenRefused } from '@/lib/github/connection';
+import { accessCase } from '@/lib/github/access';
+import { prisma } from '@/lib/db';
+import { encryptApiKey } from '@/lib/encryption';
 import { recordMeterEvent } from '@/lib/meter';
 import { linkGitHub } from '@/lib/github/link';
 
@@ -148,6 +157,28 @@ describe('what the Brick may do with each GitHub action (second guard after the 
     if (outcome.status !== 'done') throw new Error(outcome.status);
     return (JSON.parse(outcome.answer.body).result.tools as { name: string }[]).map((tool) => tool.name);
   };
+
+  it('lists only the tools on one repository while the sign-in needs Reconnect and a key for one repository is saved', async () => {
+    jest.mocked(gitHubToken).mockResolvedValue({ status: 'reconnect', reason: 'refused' });
+    expect(await listed()).toEqual([]);
+    // The sign-in could not be renewed just now and no key is saved: GitHub can't be reached
+    jest.mocked(gitHubToken).mockResolvedValueOnce({ status: 'unavailable' });
+    expect((await list()).status).toBe('unavailable');
+    // With a key saved, the tools on one repository are still listed
+    jest.mocked(prisma.gitHubRepoKey.count).mockResolvedValueOnce(1);
+    jest.mocked(gitHubToken).mockResolvedValueOnce({ status: 'unavailable' });
+    expect(await listed()).toContain('github_read_file');
+    jest.mocked(prisma.gitHubRepoKey.count).mockResolvedValue(1);
+    try {
+      const names = await listed();
+      expect(names).toEqual(expect.arrayContaining(['github_read_file', 'github_create_issue', 'github_write_files']));
+      for (const signInOnly of ['github_whoami', 'github_list_repos', 'github_create_repo', 'github_fork_repo']) expect(names).not.toContain(signInOnly);
+      choices.set('github_create_issue', 'off');
+      expect(await listed()).not.toContain('github_create_issue');
+    } finally {
+      jest.mocked(prisma.gitHubRepoKey.count).mockResolvedValue(0);
+    }
+  });
 
   it('never lists an action that is Off, and lists the rest with Run a workflow among them', async () => {
     expect(await listed()).toEqual(expect.arrayContaining(['github_run_workflow', 'github_merge_pull_request']));
@@ -271,5 +302,100 @@ describe('what the Brick may do with each GitHub action (second guard after the 
       expect(text(await rerun('re-5', github))).toContain('GitHub said no to reading the run');
       expect(github).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)', () => {
+  beforeEach(() => {
+    written.clear();
+    choices.clear();
+    jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_x', login: 'sara' });
+  });
+  const denied = () => jest.fn(async () => new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 })) as unknown as typeof fetch;
+  const resultOf = (outcome: Awaited<ReturnType<typeof call>>) => JSON.parse((outcome as { answer: { body: string } }).answer.body).result;
+
+  it('gives the Brick plain words and the person a card (in the result’s _meta), and nothing is kept so it can be asked again', async () => {
+    const card = { repo: 'acme/tools', account: 'acme', accountType: 'Organization', case: 'not_let_in', yours: false, partly: true };
+    jest.mocked(accessCase).mockResolvedValueOnce({ kind: 'card', card } as never);
+    const result = resultOf(await call('deny-1', denied(), OPEN_ISSUE));
+    expect(result.isError).toBe(true);
+    expect(result._meta).toEqual({ 'universe/github_access': card });
+    expect(result.content[0].text).toContain('GitHub said no to opening the issue (403');
+    expect(result.content[0].text).toContain('Universe is not let into acme/tools yet');
+    expect(written.has('github:b:deny-1')).toBe(false);
+    expect(accessCase).toHaveBeenLastCalledWith(expect.objectContaining({ repo: 'acme/tools', token: 'ghu_x', usedRepoKey: false, status: 403 }), expect.anything());
+  });
+
+  it('says what was asked may not be there when Universe is let in and the person may change it; no card', async () => {
+    jest.mocked(accessCase).mockResolvedValueOnce({ kind: 'reachable' });
+    const result = resultOf(await call('deny-2', denied(), OPEN_ISSUE));
+    expect(result._meta).toBeUndefined();
+    expect(result.content[0].text).toContain('may not exist');
+  });
+
+  it('runs with the key saved for that repository, and a key GitHub no longer takes is forgotten (never the sign-in)', async () => {
+    const cipher = encryptApiKey('github_pat_repo');
+    jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue({ keyCipher: cipher } as never);
+    jest.mocked(prisma.gitHubRepoKey.deleteMany).mockResolvedValueOnce({ count: 1 });
+    const github = jest.fn(async () => new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 })) as unknown as typeof fetch & jest.Mock;
+    const result = resultOf(await call('deny-3', github, OPEN_ISSUE));
+    expect((github.mock.calls[0] as unknown as [string, RequestInit])[1].headers).toMatchObject({ Authorization: 'Bearer github_pat_repo' });
+    expect(result.content[0].text).toContain('Universe forgot it');
+    // Only a call that certainly changed nothing says so; nothing about reconnecting the sign-in, which is fine
+    expect(result.content[0].text).toContain('Nothing was changed.');
+    expect(result.content[0].text).not.toContain('reconnect');
+    expect(gitHubTokenRefused).not.toHaveBeenCalledWith('c', 'github_pat_repo');
+    // Deleted only by the very stored value the refused key was read from
+    expect(prisma.gitHubRepoKey.deleteMany).toHaveBeenLastCalledWith({ where: { connectionId: 'c', repo: 'acme/tools', keyCipher: cipher } });
+    jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
+  });
+
+  it('says the next try uses the newer key when one was saved while GitHub turned the old one away', async () => {
+    const older = encryptApiKey('github_pat_repo');
+    const newer = encryptApiKey('github_pat_newer');
+    // The call reads the older key; by the time GitHub's 401 is handled the newer one is saved
+    jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValueOnce({ keyCipher: older } as never).mockResolvedValue({ keyCipher: newer } as never);
+    const github = jest.fn(async () => new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 })) as unknown as typeof fetch & jest.Mock;
+    try {
+      const result = resultOf(await call('deny-3b', github, OPEN_ISSUE));
+      expect(result.content[0].text).toContain('the next try uses the newer key');
+      expect(result.content[0].text).not.toContain('Universe forgot it');
+      expect(prisma.gitHubRepoKey.deleteMany).not.toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ keyCipher: newer }) }));
+    } finally {
+      jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
+    }
+  });
+
+  it('runs nothing with a saved key Universe can no longer read (never the sign-in in its place), and shows the key card', async () => {
+    jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue({ keyCipher: 'not-a-cipher' } as never);
+    const card = { repo: 'acme/tools', account: 'acme', accountType: 'Organization', case: 'key_refused', yours: false, partly: false };
+    jest.mocked(accessCase).mockResolvedValueOnce({ kind: 'card', card } as never);
+    const github = jest.fn(async () => new Response('{}', { status: 201 })) as unknown as typeof fetch & jest.Mock;
+    try {
+      const result = resultOf(await call('unreadable-1', github, OPEN_ISSUE));
+      expect(github).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      expect(result._meta).toEqual({ 'universe/github_access': card });
+      expect(result.content[0].text).toContain('Universe can no longer read it');
+      // Nothing kept: the same call may be asked again once the key is saved again
+      expect(written.has('github:b:unreadable-1')).toBe(false);
+    } finally {
+      jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
+    }
+  });
+
+  it('never uses a saved key for a tool that takes no repository, even when the call adds one', async () => {
+    jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue({ keyCipher: encryptApiKey('github_pat_repo') } as never);
+    try {
+      for (const [index, name] of ['github_list_repos', 'github_whoami', 'github_create_repo', 'github_fork_repo'].entries()) {
+        const github = jest.fn(async () => new Response(JSON.stringify(name === 'github_whoami' ? { login: 'sara' } : []), { status: 200 })) as unknown as typeof fetch & jest.Mock;
+        await call(`extra-${index}`, github, { name, arguments: { repo: 'acme/tools', name: 'copy' } });
+        for (const [, init] of github.mock.calls as unknown as [string, RequestInit][]) {
+          expect(init.headers).toMatchObject({ Authorization: 'Bearer ghu_x' });
+        }
+      }
+    } finally {
+      jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
+    }
   });
 });

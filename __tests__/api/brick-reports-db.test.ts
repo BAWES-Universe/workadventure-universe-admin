@@ -55,6 +55,8 @@ const envBefore = process.env.BOT_SERVICE_TOKEN;
 const keyBefore = process.env.ENCRYPTION_KEY;
 const problems = new Set<string>();
 const bricks = new Set<string>();
+/** Every note this run kept, by id: a note whose Brick was deleted has no Brick left to find it by. */
+const notes = new Set<string>();
 const keep = (problemId: string | null | undefined) => {
   if (problemId) problems.add(problemId);
 };
@@ -88,6 +90,7 @@ async function send(body: Record<string, unknown>) {
   const response = await sendNote(request('/api/bricks/reports', { method: 'POST', body, token: SERVICE_TOKEN }));
   const json = (await response.json()) as Record<string, unknown>;
   if (json.sent === true) {
+    notes.add(json.id as string);
     const row = await prisma.brickReportNote.findUnique({ where: { id: json.id as string }, select: { problemId: true } });
     keep(row?.problemId);
   }
@@ -114,8 +117,10 @@ run('Brick reports', () => {
     else process.env.BOT_SERVICE_TOKEN = envBefore;
     if (keyBefore === undefined) delete process.env.ENCRYPTION_KEY;
     else process.env.ENCRYPTION_KEY = keyBefore;
-    await prisma.brickReportNote.deleteMany({ where: { OR: [{ problemId: { in: [...problems] } }, { botId: { in: [...bricks] } }] } });
-    await prisma.brickReportProblem.deleteMany({ where: { id: { in: [...problems] } } });
+    // Only this run's own notes, then only the problems no other run's notes still hold (Universe's own GitHub is one shared problem,
+    // app:github, which another run on the same database may be using)
+    await prisma.brickReportNote.deleteMany({ where: { OR: [{ botId: { in: [...bricks] } }, { id: { in: [...notes] } }] } });
+    await prisma.brickReportProblem.deleteMany({ where: { id: { in: [...problems] }, notes: { none: {} } } });
     await prisma.user.deleteMany({ where: { id: { in: [sara, omar, boss] } } });
     await prisma.$disconnect();
   });
@@ -178,6 +183,86 @@ run('Brick reports', () => {
       }
       await prisma.appConnection.deleteMany({ where: { id: { in: [fromCatalog.id, own.id] } } });
     } finally {
+      await prisma.appCatalogEntry.delete({ where: { key } });
+    }
+  });
+
+  it('Universe’s own GitHub is named "GitHub App" (it is no catalog entry), never "an App" (permission card, 7 Dec 2026)', async () => {
+    const [saraBrick] = await freshPair();
+    const github = await prisma.appConnection.create({ data: { ownerId: sara, name: 'GitHub', serverUrl: 'https://api.github.com', source: 'github', catalogKey: '@github' } });
+    try {
+      const first = note(saraBrick, 'x', { area: 'apps', operation: 'app', appConnectionId: github.id, failure: 'not_allowed' });
+      const sent = await send(first);
+      expect(sent.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+      // Sent by the name it is kept under: the same operation and title
+      const byName = await send(note(saraBrick, 'x_by_name', { area: 'apps', operation: 'app:github', failure: 'not_allowed' }));
+      expect(byName.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+      // GitHub disconnected, then the same note sent again: the receipt keeps the first title
+      await prisma.appConnection.delete({ where: { id: github.id } });
+      const again = await send(first);
+      expect(again.json.again).toBe(true);
+      expect(again.json.note).toMatchObject({ operation: 'app:github', title: 'Not allowed: GitHub App' });
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: github.id } });
+    }
+  });
+
+  it('sent again after its App was renamed in the catalog and its connection removed, the receipt keeps the first title (CodeRabbit)', async () => {
+    const [saraBrick] = await freshPair();
+    const key = `ren-${tag}`;
+    await prisma.appCatalogEntry.create({ data: { key, name: 'Report Mail', blurb: 'Test', serverUrl: 'https://example.test/mcp' } });
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/mcp', catalogKey: key } });
+    try {
+      const first = note(saraBrick, 'renamed', { area: 'apps', operation: 'app', appConnectionId: connection.id, failure: 'failed' });
+      expect((await send(first)).json.note).toMatchObject({ operation: `app:${key}`, title: 'Failed: Report Mail App' });
+      await prisma.appConnection.delete({ where: { id: connection.id } });
+      await prisma.appCatalogEntry.update({ where: { key }, data: { name: 'Other Mail' } });
+      const again = await send(first);
+      expect(again.json.again).toBe(true);
+      expect(again.json.note).toMatchObject({ operation: `app:${key}`, title: 'Failed: Report Mail App' });
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: connection.id } });
+      await prisma.appCatalogEntry.delete({ where: { key } });
+    }
+  });
+
+  it('sent again, a receipt keeps its own first title: App renamed while its connection stays, or a later note retitled the problem (CodeRabbit)', async () => {
+    const [saraBrick] = await freshPair();
+    const key = `own-${tag}`;
+    await prisma.appCatalogEntry.create({ data: { key, name: 'First Mail', blurb: 'Test', serverUrl: 'https://example.test/mcp' } });
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/mcp', catalogKey: key } });
+    try {
+      const first = note(saraBrick, 'own_title', { area: 'apps', operation: 'app', appConnectionId: connection.id, failure: 'failed' });
+      expect((await send(first)).json.note).toMatchObject({ title: 'Failed: First Mail App' });
+      expect((await prisma.brickReportNote.findFirstOrThrow({ where: { botId: saraBrick, ref: first.ref as string } })).title).toBe('Failed: First Mail App');
+      // Renamed while the connection stays: the same operation, a new name today, the first receipt unchanged
+      await prisma.appCatalogEntry.update({ where: { key }, data: { name: 'Second Mail' } });
+      expect((await send(first)).json.note).toMatchObject({ title: 'Failed: First Mail App' });
+      // Another note retitles the shared problem, then the connection goes: still the first title, not the problem's newer one
+      expect((await send(note(saraBrick, 'own_title_later', { area: 'apps', operation: `app:${key}`, failure: 'failed' }))).json.note).toMatchObject({ title: 'Failed: Second Mail App' });
+      await prisma.appConnection.delete({ where: { id: connection.id } });
+      const again = await send(first);
+      expect(again.json.again).toBe(true);
+      expect(again.json.note).toMatchObject({ operation: `app:${key}`, title: 'Failed: First Mail App' });
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: connection.id } });
+      await prisma.appCatalogEntry.delete({ where: { key } });
+    }
+  });
+
+  it('a note kept before titles were stored still answers as before: its problem’s title', async () => {
+    const [saraBrick] = await freshPair();
+    const key = `old-${tag}`;
+    await prisma.appCatalogEntry.create({ data: { key, name: 'Old Mail', blurb: 'Test', serverUrl: 'https://example.test/mcp' } });
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: 'https://example.test/mcp', catalogKey: key } });
+    try {
+      const first = note(saraBrick, 'old_title', { area: 'apps', operation: 'app', appConnectionId: connection.id, failure: 'failed' });
+      const sent = await send(first);
+      await prisma.brickReportNote.update({ where: { id: sent.json.id as string }, data: { title: null } });
+      await prisma.appConnection.delete({ where: { id: connection.id } });
+      expect((await send(first)).json.note).toMatchObject({ operation: `app:${key}`, title: 'Failed: Old Mail App' });
+    } finally {
+      await prisma.appConnection.deleteMany({ where: { id: connection.id } });
       await prisma.appCatalogEntry.delete({ where: { key } });
     }
   });

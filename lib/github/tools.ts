@@ -1,4 +1,5 @@
 import { gitHubMessage, gitHubRequest, type FetchLike, type GitHubAnswer } from '@/lib/github/api';
+import { mergeVerdict, newBranchVerdict, WORKFLOW_WORDS, WorkflowReadDenied, WorkflowReadRefused, writeFilesVerdict, type MergeBase, type MergeUnsure, type RepoGet, type WorkflowVerdict } from '@/lib/github/workflow-change';
 
 /**
  * What a Brick can do on GitHub (game #2041), always as its owner with the owner's own sign-in. Served by Orbit as an app link
@@ -57,6 +58,13 @@ export const GITHUB_TOOLS: ToolDefinition[] = [
   look('github_list_ci_runs', 'List workflow runs', 'Recent workflow runs of a repository, with their ids (for running them again).', { repo: REPO, branch: { type: 'string' } }, ['repo']),
   look('github_ci_job_log', 'Read a check log', 'The end of one check’s log (the job id comes from Read checks).', { repo: REPO, job_id: NUMBER }, ['repo', 'job_id']),
   make('github_create_repo', 'Make a repository', 'A new repository in the owner’s account, or in an organization where Universe’s GitHub app works.', { name: { type: 'string' }, owner: { type: 'string', description: 'An organization; the owner’s own account when left out' }, private: { type: 'boolean' }, description: { type: 'string' } }, ['name']),
+  make(
+    'github_fork_repo',
+    'Make my own copy',
+    'A copy (fork) of a repository in the owner’s own account, to change and open a pull request from when they may only read the original. The copy is ready a few seconds later.',
+    { repo: REPO, name: { type: 'string', description: 'A name for the copy; the original’s name when left out' } },
+    ['repo'],
+  ),
   make('github_create_branch', 'Make a branch', 'A new branch, from another branch or commit (the default branch when left out).', { repo: REPO, branch: { type: 'string' }, from: { type: 'string' } }, ['repo', 'branch']),
   make('github_write_files', 'Commit files', 'One commit on a branch that writes (or deletes) files. Makes the branch from the default branch when it does not exist yet.', {
     repo: REPO,
@@ -107,6 +115,24 @@ export const GITHUB_TOOLS: ToolDefinition[] = [
 const NAMES = new Set(GITHUB_TOOLS.map((tool) => tool.name));
 export const isGitHubTool = (name: string) => NAMES.has(name);
 
+/** Tools whose own definition works on one repository (its `repo` argument). Make my own copy is not one: the copy lands in the
+ * account of the token that makes it, so it always runs with the person's own sign-in. */
+const ON_ONE_REPO = new Set(
+  GITHUB_TOOLS.filter((tool) => tool.name !== 'github_fork_repo' && 'repo' in ((tool.inputSchema.properties as Record<string, unknown> | undefined) ?? {})).map((tool) => tool.name),
+);
+
+/**
+ * The repository a call works on, when its tool takes one: only then may a key saved for one repository run it. An extra `repo` on a
+ * tool that takes none (Who am I, List my repositories, Make a repository) is ignored, so no saved key is ever used for a call that is
+ * not about its repository.
+ */
+/** Whether a tool works on one repository (so a key saved for that repository can run it). */
+export const takesOneRepo = (name: string): boolean => ON_ONE_REPO.has(name);
+
+export function repoOfCall(name: string, args: Record<string, unknown>): unknown {
+  return ON_ONE_REPO.has(name) ? args.repo : undefined;
+}
+
 /** The most text a tool hands back: a long file or log is cut, and says so. */
 const MAX_TEXT = 60_000;
 const LOG_TAIL = 30_000;
@@ -122,6 +148,8 @@ export interface ToolResult {
    * happened.
    */
   changedNothing?: boolean;
+  /** GitHub refused the call on the repository (403, or 404 that may be one): Universe looks at why, for the person's card. */
+  denied?: 403 | 404;
 }
 
 class ToolError extends Error {
@@ -129,6 +157,8 @@ class ToolError extends Error {
     message: string,
     /** GitHub refused the token itself, found by a step inside a tool: kept so the person is still asked to sign in again. */
     readonly unauthorized = false,
+    /** GitHub refused a step on the repository (403 or 404): kept so Universe can look at why. */
+    readonly denied?: 403 | 404,
   ) {
     super(message);
   }
@@ -137,7 +167,7 @@ class ToolError extends Error {
 /** Stops the tool with GitHub's refusal, keeping whether it was the sign-in itself that GitHub turned down. */
 function refused(answer: GitHubAnswer, what: string): never {
   const result = refusal(answer, what);
-  throw new ToolError(result.text, result.unauthorized === true);
+  throw new ToolError(result.text, result.unauthorized === true, result.denied);
 }
 
 /** A list of label names: every entry must be text (an empty list is allowed and clears them). Undefined when not given. */
@@ -147,7 +177,8 @@ function labelList(value: unknown): string[] | undefined {
   return value as string[];
 }
 
-const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+/** owner/name; a name of only . or .. would step out of /repos once the address is read (GitHub allows neither). */
+const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 
 function repoPath(value: unknown): string {
   if (typeof value !== 'string' || !REPO_RE.test(value.trim())) throw new ToolError('Give the repository as owner/name.');
@@ -199,16 +230,21 @@ function workflowInputs(value: unknown): Record<string, string> | undefined {
   return inputs;
 }
 
-const filePath = (path: string) =>
-  path
-    .replace(/^\/+/, '')
-    .split('/')
-    .filter(Boolean)
-    .map(encodeURIComponent)
-    .join('/');
+/** A `.` or `..` part would step out of the repository once the address is read (a key saved for one repository goes along). */
+const STEP_OUT = /^\.{1,2}$/;
 
-/** A ref name as it goes in a path (branch names keep their slashes). */
-const refPath = (ref: string) => ref.split('/').map(encodeURIComponent).join('/');
+const filePath = (path: string) => {
+  const parts = path.replace(/^\/+/, '').split('/').filter(Boolean);
+  if (parts.some((part) => STEP_OUT.test(part))) throw new ToolError('A path may not have . or .. in it: give it from the top of the repository.');
+  return parts.map(encodeURIComponent).join('/');
+};
+
+/** A ref name as it goes in a path (branch names keep their slashes; git allows no . or .. part in them either). */
+const refPath = (ref: string) => {
+  const parts = ref.split('/');
+  if (parts.some((part) => STEP_OUT.test(part))) throw new ToolError('A branch name may not have . or .. in it.');
+  return parts.map(encodeURIComponent).join('/');
+};
 
 const cut = (value: string, max = MAX_TEXT) => (value.length > max ? `${value.slice(0, max)}\n… (cut: ${value.length - max} more characters)` : value);
 
@@ -218,10 +254,14 @@ const out = (value: unknown): ToolResult => ({ text: cut(typeof value === 'strin
 function refusal(answer: GitHubAnswer, what: string): ToolResult {
   const message = gitHubMessage(answer);
   if (answer.status === 401) return { text: 'GitHub no longer takes this sign-in. The owner needs to reconnect GitHub in Apps.', isError: true, unauthorized: true };
+  // GitHub's limit on how often it is asked (a 403 can be one): nothing about access, so no card; it works again in a while
+  if (answer.rateLimited) return { text: `GitHub is limiting how often it can be asked just now, so ${what} did not happen. Try again in a few minutes.`, isError: true };
   if (answer.status === 404 || answer.status === 403) {
+    // Universe then looks at why (lib/github/link.ts, lib/github/access.ts) and adds plain words, and the person gets a card when it is a way in
     return {
-      text: `GitHub said no to ${what} (${answer.status}: ${message}). Either it does not exist, the owner cannot do this there, or Universe's GitHub app is not added where it lives (the owner can add it under Apps, GitHub, Where it works).`,
+      text: `GitHub said no to ${what} (${answer.status}: ${message}).`,
       isError: true,
+      denied: answer.status,
     };
   }
   return { text: `GitHub said no to ${what} (${answer.status}: ${message}).`, isError: true };
@@ -242,6 +282,77 @@ export interface RunOptions {
    * the Brick reads. A commit onto a branch that is there runs as usual. Left out, Commit files makes a new branch as it always did.
    */
   newBranchStop?: string;
+  /**
+   * What a workflow check read (checkWorkflows), used as it was read so what was checked is what is changed: Make a branch starts at this
+   * commit, and Merge a pull request merges only this head (GitHub refuses the merge if the head moved since).
+   */
+  pins?: WorkflowPins;
+}
+
+export interface WorkflowPins {
+  /** Make a branch: the commit it starts at. */
+  from?: string;
+  /** Merge a pull request: the head it was read at. */
+  head?: string;
+  /** Merge a pull request: the base it was judged on; the merge reads it once more and does not go if it moved. */
+  base?: MergeBase;
+  /** Make a branch: the default branch and its tip it was compared with; read once more before the branch is made. */
+  defaultTip?: MergeBase;
+}
+
+/** The tools that can change what a branch holds, so a workflow (lib/github/workflow-change.ts). */
+export const WORKFLOW_TOOLS: ReadonlySet<string> = new Set(['github_write_files', 'github_create_branch', 'github_merge_pull_request']);
+
+export type WorkflowCheck = { verdict: WorkflowVerdict; pins: WorkflowPins; why?: MergeUnsure } | { failed: ToolResult };
+
+/**
+ * Whether this call would change the repository's workflows, read before anything is sent (only reads). What it read goes with the call
+ * (`pins`). A call that can't be read (a bad argument, GitHub saying no) is the tool's own answer, so the Brick reads the same as it would
+ * from the tool; a token GitHub turned away is that too.
+ */
+export async function checkWorkflows(token: string, name: string, args: Record<string, unknown>, fetchImpl: FetchLike = fetch): Promise<WorkflowCheck> {
+  const request: Request = <T = unknown>(path: string, init?: { method?: string; body?: unknown; accept?: string }) => gitHubRequest<T>(token, path, init ?? {}, fetchImpl);
+  try {
+    switch (name) {
+      case 'github_write_files':
+        return { verdict: writeFilesVerdict(filesOf(args).map((file) => file.path)), pins: {} };
+      case 'github_create_branch': {
+        const repo = repoPath(args.repo);
+        const branch = await defaultBranch(request, repo);
+        const tip = await headOf(request, repo, branch);
+        const from = await startOf(request, repo, args);
+        if (!tip) return { verdict: 'unsure', pins: { from } };
+        return { verdict: await newBranchVerdict(repoGetOf(request, repo), from, tip), pins: { from, defaultTip: { ref: branch, tip } } };
+      }
+      case 'github_merge_pull_request': {
+        const checked = await mergeVerdict(repoGetOf(request, repoPath(args.repo)), whole(args.number, 'number'));
+        const pins: WorkflowPins = { ...(checked.head ? { head: checked.head } : {}), ...(checked.base ? { base: checked.base } : {}) };
+        return { verdict: checked.verdict, pins, ...(checked.why ? { why: checked.why } : {}) };
+      }
+      default:
+        return { verdict: 'same', pins: {} };
+    }
+  } catch (error) {
+    // Nothing was sent yet: the call can be tried again once the sign-in or key is put right (its call id is not kept as used)
+    if (error instanceof WorkflowReadRefused) return { failed: { ...refusal(error.answer, 'checking the workflows'), changedNothing: true } };
+    // GitHub said no to reading the pull request (a way in, or its rate limit): the same answer the tool itself would give
+    if (error instanceof WorkflowReadDenied) return { failed: { ...refusal(error.answer, 'reading the pull request'), changedNothing: true } };
+    if (error instanceof ToolError) {
+      const failed: ToolResult = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
+      if (error.denied) failed.denied = error.denied;
+      return { failed: { ...failed, changedNothing: true } };
+    }
+    console.error('[GitHub] Workflow check failed:', name, error instanceof Error ? error.message : 'unknown');
+    return { verdict: 'unsure', pins: {} };
+  }
+}
+
+const repoGetOf = (request: Request, repo: string): RepoGet => (path) => request(`${repo}${path}`);
+
+/** Where Make a branch starts: its `from` (a branch or a commit), else the default branch. */
+async function startOf(request: Request, repo: string, args: Record<string, unknown>): Promise<string> {
+  const from = text(args.from, 'from', false) ?? (await defaultBranch(request, repo));
+  return (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
 }
 
 export async function runGitHubTool(token: string, name: string, args: Record<string, unknown>, fetchImpl: FetchLike = fetch, options: RunOptions = {}): Promise<ToolResult> {
@@ -263,7 +374,10 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   try {
     result = await run(request, name, args ?? {}, fetchImpl, options);
   } catch (error) {
-    if (error instanceof ToolError) result = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
+    if (error instanceof ToolError) {
+      result = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
+      if (error.denied) result.denied = error.denied;
+    }
     else {
       console.error('[GitHub] Tool failed:', name, error instanceof Error ? error.message : 'unknown');
       result = {
@@ -366,6 +480,8 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       if (!answer.ok) return refusal(answer, 'reading the pull request');
       const pr = answer.data;
       const files = await request<{ filename: string; status: string; additions: number; deletions: number }[]>(`${repo}/pulls/${number}/files?per_page=100`);
+      // A token GitHub turns away part way is turned away, so a refused key is forgotten now (any other failed part is just "not read")
+      if (files.status === 401) return refusal(files, 'reading the pull request');
       return out({
         number: pr.number,
         title: pr.title,
@@ -406,6 +522,9 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       let comments: { complete: boolean; data: Comment[] } | null = null;
       if (issue.comments) {
         const [before, end] = await Promise.all([last > 1 && issue.comments % 30 !== 0 ? pageOf(last - 1) : null, pageOf(last)]);
+        // A token GitHub turns away part way is turned away (so a refused key is forgotten now); any other failed page is "unavailable"
+        const turnedAway = [before, end].find((page) => page?.status === 401);
+        if (turnedAway) return refusal(turnedAway, 'reading the issue');
         comments = { complete: end.ok && (before === null || before.ok), data: [...(before?.ok ? before.data : []), ...(end.ok ? end.data : [])].slice(-30) };
       }
       return out({
@@ -428,6 +547,9 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         request<{ check_runs?: { id: number; name: string; status: string; conclusion: string | null; html_url: string }[] }>(`${repo}/commits/${ref}/check-runs?per_page=100`),
         request<{ state?: string; statuses?: { context: string; state: string; target_url: string | null }[] }>(`${repo}/commits/${ref}/status`),
       ]);
+      // A token GitHub turned away on either read is turned away (so a refused key is forgotten), before any other failure
+      const turnedAway = [checks, statuses].find((answer) => answer.status === 401);
+      if (turnedAway) return refusal(turnedAway, 'reading CI');
       if (!checks.ok) return refusal(checks, 'reading CI');
       return out({
         checks: (checks.data.check_runs ?? []).map((run) => ({ jobId: run.id, name: run.name, status: run.status, result: run.conclusion, url: run.html_url })),
@@ -465,11 +587,21 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       if (!answer.ok) return refusal(answer, 'making the repository');
       return out({ repo: answer.data.full_name, url: answer.data.html_url, defaultBranch: answer.data.default_branch });
     }
+    case 'github_fork_repo': {
+      const repo = repoPath(args.repo);
+      const name = text(args.name, 'name', false)?.trim();
+      if (name !== undefined && !/^[A-Za-z0-9._-]{1,100}$/.test(name)) throw new ToolError('A name may hold letters, digits, dots, dashes and underscores only.');
+      const answer = await request<{ full_name?: string; html_url?: string }>(`${repo}/forks`, { method: 'POST', body: { default_branch_only: true, ...(name ? { name } : {}) } });
+      return answer.ok ? out({ repo: answer.data.full_name, url: answer.data.html_url, note: 'The copy may take a few seconds before it can be written to.' }) : refusal(answer, 'making a copy');
+    }
     case 'github_create_branch': {
       const repo = repoPath(args.repo);
       const branch = text(args.branch, 'branch') as string;
       const from = text(args.from, 'from', false) ?? (await defaultBranch(request, repo));
-      const sha = (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
+      // Where the workflow check read it, when one was made: the branch starts exactly there
+      const sha = options.pins?.from ?? (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
+      // The default branch it was compared with, read once more right before: if it moved, what was checked is not what this makes
+      if (options.pins?.defaultTip && (await headOf(request, repo, options.pins.defaultTip.ref)) !== options.pins.defaultTip.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
       const answer = await request(`${repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${branch}`, sha } });
       return answer.ok ? out({ branch, from, sha }) : refusal(answer, `making branch ${branch}`);
     }
@@ -496,7 +628,12 @@ async function run(request: Request, name: string, args: Record<string, unknown>
     case 'github_merge_pull_request': {
       const method = text(args.method, 'method', false) ?? 'merge';
       if (!['merge', 'squash', 'rebase'].includes(method)) throw new ToolError('method is merge, squash or rebase.');
-      const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body: { merge_method: method } });
+      // Only the head the workflow check read, when one was made: GitHub refuses the merge (409) if the head moved since
+      const body = { merge_method: method, ...(options.pins?.head ? { sha: options.pins.head } : {}) };
+      // GitHub's merge can't pin the base, so the base it was judged on is read once more right before (mergeVerdict also judges the
+      // pull request's own side; what neither can cover is said there)
+      if (options.pins?.base && (await headOf(request, repoPath(args.repo), options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
+      const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body });
       return answer.ok ? out({ merged: answer.data.merged, sha: answer.data.sha }) : refusal(answer, 'merging');
     }
     case 'github_update_issue': {
@@ -583,13 +720,10 @@ async function modesOf(request: Request, repo: string, treeSha: string, paths: s
   return modes;
 }
 
-/** One commit that writes (or deletes) files on a branch, through GitHub's git data API. The branch is made when it is new. */
-async function writeFiles(request: Request, args: Record<string, unknown>, options: RunOptions): Promise<ToolResult> {
-  const repo = repoPath(args.repo);
-  const branch = text(args.branch, 'branch') as string;
-  const message = text(args.message, 'message') as string;
+/** The files of Commit files, read and checked: each path from the top of the repository, never inside .git. */
+function filesOf(args: Record<string, unknown>): ({ path: string; delete: true } | { path: string; content: string; executable: boolean })[] {
   if (!Array.isArray(args.files) || args.files.length === 0 || args.files.length > 100) throw new ToolError('files is a list of 1 to 100 files.');
-  const files = args.files.map((file, index) => {
+  return args.files.map((file, index) => {
     if (!file || typeof file !== 'object') throw new ToolError(`File ${index + 1} is not a file.`);
     const entry = file as { path?: unknown; content?: unknown; delete?: unknown; executable?: unknown };
     const path = text(entry.path, `files[${index}].path`) as string;
@@ -600,6 +734,14 @@ async function writeFiles(request: Request, args: Record<string, unknown>, optio
     if (typeof entry.content !== 'string') throw new ToolError(`files[${index}] needs content (or delete: true).`);
     return { path: clean, content: entry.content, executable: entry.executable === true };
   });
+}
+
+/** One commit that writes (or deletes) files on a branch, through GitHub's git data API. The branch is made when it is new. */
+async function writeFiles(request: Request, args: Record<string, unknown>, options: RunOptions): Promise<ToolResult> {
+  const repo = repoPath(args.repo);
+  const branch = text(args.branch, 'branch') as string;
+  const message = text(args.message, 'message') as string;
+  const files = filesOf(args);
 
   let parent = await headOf(request, repo, branch);
   let made = false;

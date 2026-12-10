@@ -2,6 +2,8 @@ import { prisma } from '@/lib/db';
 import { orbitBase } from '@/lib/github/app';
 import { GITHUB_SOURCE, readGitHubAuth } from '@/lib/github/connection';
 import { computerStops, gitHubJudgeFor, type ComputerStep } from '@/lib/github/judge';
+import { CHANGE_WORKFLOWS } from '@/lib/github/actions';
+import type { Setting } from '@/lib/mcp-tool-policy';
 
 /**
  * A running job's git login (game #2041, the computer's half). A Brick's computer has real git, and its remote is Orbit's git relay
@@ -30,6 +32,10 @@ export interface GitAccess {
   mayPush: boolean;
   /** Why each step may not run now (its GitHub action is not Right away for this Brick), or null when it may. */
   stops: Record<ComputerStep, string | null>;
+  /** Change workflow files for this Brick (lib/github/actions.ts): a push that changes a workflow runs only when it is Right away. */
+  workflows: Setting;
+  /** The Brick's name, for the words it reads. */
+  brick: string;
   /** Who the commits are by: the owner's GitHub name and their GitHub no-reply address, so their own email is never written into a repo. */
   name: string;
   email: string;
@@ -62,7 +68,16 @@ export async function jobGitAccess(jobId: string): Promise<GitAccess | null> {
   if (!who) return null;
   const judge = await gitHubJudgeFor(job.botId, grant.connection.id);
   if (!judge) return null;
-  return { botId: job.botId, connectionId: grant.connection.id, ownerId: bot.ownerId, mayPush: job.writes, stops: computerStops(judge, bot.name), ...who };
+  return {
+    botId: job.botId,
+    connectionId: grant.connection.id,
+    ownerId: bot.ownerId,
+    mayPush: job.writes,
+    stops: computerStops(judge, bot.name),
+    workflows: judge.judge(CHANGE_WORKFLOWS).setting,
+    brick: bot.name,
+    ...who,
+  };
 }
 
 /** The pieces a shell command may carry unquoted by accident: only plain characters, or nothing is written. */

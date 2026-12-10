@@ -16,12 +16,20 @@ jest.mock('@/lib/github/connection', () => ({
   gitHubTokenRefused: jest.fn(async () => undefined),
   gitHubToken: jest.fn(async () => ({ status: 'ok', token: 'ghu_owner', login: 'sara' })),
 }));
+// No key for one repository here: the owner's sign-in is used, as before (a saved key is tested in github-access.test.ts)
+jest.mock('@/lib/github/access', () => {
+  const connection = jest.requireMock('@/lib/github/connection');
+  return {
+    tokenForRepo: jest.fn((connectionId: string) => connection.gitHubToken(connectionId)),
+    tokenRefused: jest.fn((connectionId: string, _repo: unknown, token: { token: string }) => connection.gitHubTokenRefused(connectionId, token.token)),
+  };
+});
 
 import { gzipSync } from 'zlib';
 import { gitHubTokenRefused } from '@/lib/github/connection';
 import { MAX_PUSH_BYTES, readCapped, readEncoding, readPushCommands, readRelayPath, refusedPush, relayGit } from '@/lib/github/git-relay';
 
-const PASS = { jobId: 'j', generation: 0, botId: 'b', connectionId: 'c', ownerId: 'o', readOnly: false, stops: { read: null, push: null, branch: null, pullRequest: null } };
+const PASS = { jobId: 'j', generation: 0, botId: 'b', connectionId: 'c', ownerId: 'o', readOnly: false, stops: { read: null, push: null, branch: null, pullRequest: null }, workflows: 'rightAway' as 'rightAway' | 'asksFirst' | 'off', brick: 'Builder' };
 
 /** "github.com", played by git http-backend over a bare repository: answers what the relay sends it, and keeps what it was sent. */
 function pretendGitHub(root: string) {
@@ -37,6 +45,31 @@ function pretendGitHub(root: string) {
       const isAncestor = (a: string, b: string) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: dir }).status === 0;
       const status = compare[2] === compare[3] ? 'identical' : isAncestor(compare[2], compare[3]) ? 'ahead' : isAncestor(compare[3], compare[2]) ? 'behind' : 'diverged';
       return new Response(JSON.stringify({ status }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    // GitHub's git data reads (the workflow check), played by git itself over the bare repository
+    const data = /^\/repos\/([^/]+\/[^/]+)(\/git\/(?:ref\/heads\/(.+)|trees\/([0-9a-f]{40})|commits\/([0-9a-f]{40})))?$/.exec(parsed.pathname);
+    if (parsed.host === 'api.github.com' && data) {
+      const dir = path.join(root, `${data[1]}.git`);
+      const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      const read = (...args: string[]) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+      if (!data[2]) return reply(200, { default_branch: 'main' });
+      if (data[3]) {
+        const tip = read('rev-parse', '--verify', '-q', `refs/heads/${data[3]}`);
+        return tip.status === 0 ? reply(200, { object: { sha: tip.stdout.trim() } }) : reply(404, { message: 'Not Found' });
+      }
+      const id = data[4] ?? data[5];
+      const type = read('cat-file', '-t', id);
+      if (data[4]) {
+        if (type.status !== 0 || type.stdout.trim() !== 'tree') return reply(404, { message: 'Not Found' });
+        const tree = read('ls-tree', id).stdout.split('\n').filter(Boolean).map((line) => {
+          const [meta, name] = line.split('\t');
+          const [mode, kind, sha] = meta.split(' ');
+          return { path: name, mode, type: kind, sha };
+        });
+        return reply(200, { sha: id, truncated: false, tree });
+      }
+      if (type.status !== 0 || type.stdout.trim() !== 'commit') return reply(404, { message: 'Not Found' });
+      return reply(200, { sha: id, tree: { sha: read('rev-parse', `${id}^{tree}`).stdout.trim() } });
     }
     const env = {
       ...process.env,
@@ -83,6 +116,8 @@ const hasHttpBackend = (() => {
 })();
 
 (hasHttpBackend ? describe : describe.skip)('the git relay, with real git on both sides', () => {
+  /** What the computer's job key says it may do; a test may change Change workflow files for itself */
+  let pass: typeof PASS = PASS;
   let work: string;
   let server: http.Server;
   let port = 0;
@@ -125,7 +160,7 @@ const hasHttpBackend = (() => {
         res.writeHead(404).end();
         return;
       }
-      const outcome = await relayGit(PASS, target, {
+      const outcome = await relayGit(pass, target, {
         method: req.method ?? 'GET',
         search: url.search,
         contentType: req.headers['content-type'] ?? null,
@@ -356,6 +391,103 @@ const hasHttpBackend = (() => {
     // ...and sent plain it is judged just the same
     expect((await handPush(clone, [{ old: two, id: amended, ref: 'refs/heads/zip' }], one, null)).text).toContain('never overwrite');
   });
+
+  describe('a push that changes a workflow (Change workflow files, consensus 9 Dec 2026)', () => {
+    const access = jest.requireMock('@/lib/github/access') as { tokenForRepo: jest.Mock };
+    afterEach(() => {
+      pass = PASS;
+      access.tokenForRepo.mockImplementation((connectionId: string) => (jest.requireMock('@/lib/github/connection') as { gitHubToken: (id: string) => unknown }).gitHubToken(connectionId));
+    });
+    const bare = () => path.join(work, 'github', 'acme', 'tools.git');
+    /** A clone with one new commit: a workflow file, or plain code. */
+    const cloneWith = async (name: string, file: string) => {
+      const clone = path.join(work, name);
+      expect(await tryGit(work, 'clone', '-q', `http://127.0.0.1:${port}/api/git/acme/tools.git`, clone)).toMatchObject({ ok: true });
+      execFileSync('mkdir', ['-p', path.dirname(path.join(clone, file))]);
+      writeFileSync(path.join(clone, file), `${name}\n`);
+      git(clone, 'add', '.');
+      git(clone, '-c', 'user.name=sara', '-c', 'user.email=1+sara@users.noreply.github.com', 'commit', '-qm', name);
+      return clone;
+    };
+    const branches = () => git(bare(), 'branch', '--list');
+
+    it('turns down a push that adds a workflow while Change workflow files asks first: a computer can’t ask, and nothing reaches GitHub', async () => {
+      pass = { ...PASS, workflows: 'asksFirst' };
+      const clone = await cloneWith('wf-ask', '.github/workflows/deploy.yml');
+      const pushed = await tryGit(clone, 'push', 'origin', 'HEAD:refs/heads/wf-ask');
+      expect(pushed.ok).toBe(false);
+      expect(pushed.out).toContain("A computer can't ask you first, and this push changes a workflow. Nothing was pushed.");
+      expect(branches()).not.toContain('wf-ask');
+    });
+
+    it('lets plain code through while Change workflow files asks first (Universe is sure it changes no workflow)', async () => {
+      pass = { ...PASS, workflows: 'asksFirst' };
+      const clone = await cloneWith('wf-code', 'src/code.ts');
+      expect(await tryGit(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/wf-code')).toMatchObject({ ok: true });
+      expect(branches()).toContain('wf-code');
+    });
+
+    it('says it is off when Change workflow files is Off, and lets it through when it is Right away', async () => {
+      pass = { ...PASS, workflows: 'off' };
+      const clone = await cloneWith('wf-off', '.github/workflows/ci.yml');
+      const pushed = await tryGit(clone, 'push', 'origin', 'HEAD:refs/heads/wf-off');
+      expect(pushed.out).toContain('Changing workflow files is off for Builder in GitHub. Nothing was changed.');
+      expect(branches()).not.toContain('wf-off');
+      pass = { ...PASS, workflows: 'rightAway' };
+      expect(await tryGit(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/wf-off')).toMatchObject({ ok: true });
+    });
+
+    it('never pushes a workflow change with a key for one repository, even when both choices are Right away', async () => {
+      access.tokenForRepo.mockImplementation(async () => ({ status: 'ok', token: 'github_pat_x', login: null, repoKey: true, keyCipher: 'k' }));
+      const clone = await cloneWith('wf-key', '.github/workflows/ci.yml');
+      const pushed = await tryGit(clone, 'push', 'origin', 'HEAD:refs/heads/wf-key');
+      expect(pushed.out).toContain("Your key for acme/tools can't change workflow files. To let Builder do that, let Universe's GitHub App into acme/tools.");
+      expect(branches()).not.toContain('wf-key');
+    });
+
+    it('compares every new branch of a push with one default tip: main moving between two of them never lets a workflow change through', async () => {
+      // B: a commit GitHub has (on another branch) whose workflow differs from main's (A)
+      const main = git(bare(), 'rev-parse', 'refs/heads/main').trim();
+      const side = await cloneWith('wf-side', '.github/workflows/side.yml');
+      git(side, 'push', '-q', bare(), 'HEAD:refs/heads/wf-side');
+      const other = git(side, 'rev-parse', 'HEAD').trim();
+      pass = { ...PASS, workflows: 'asksFirst' };
+      const realImpl = upstream.impl;
+      let mainReads = 0;
+      // main moves from A to B right after the first time its tip is read
+      upstream.impl = (async (url: string, init?: RequestInit) => {
+        const answer = await realImpl(url, init);
+        if (url.includes('/git/ref/heads/main') && (mainReads += 1) === 1) git(bare(), 'update-ref', 'refs/heads/main', other);
+        return answer;
+      }) as typeof fetch;
+      try {
+        // x at A (no change against A) and y at B (a workflow change against A); one tip per branch would have found both "the same"
+        const pushed = await tryGit(side, 'push', 'origin', `${main}:refs/heads/wf-x`, `${other}:refs/heads/wf-y`);
+        expect(pushed.ok).toBe(false);
+        expect(branches()).not.toContain('wf-x');
+        expect(branches()).not.toContain('wf-y');
+      } finally {
+        upstream.impl = realImpl;
+        git(bare(), 'update-ref', 'refs/heads/main', main);
+      }
+    });
+
+    it('is not sure, and turns the push down, when GitHub can’t show what the pack leans on', async () => {
+      pass = { ...PASS, workflows: 'asksFirst' };
+      const clone = await cloneWith('wf-unsure', 'src/unsure.ts');
+      const realImpl = upstream.impl;
+      // GitHub's git data reads fail: nothing about the push can be proved
+      upstream.impl = (async (url: string, init?: RequestInit) =>
+        url.includes('/git/trees/') || url.includes('/git/commits/') ? new Response('{}', { status: 500 }) : realImpl(url, init)) as typeof fetch;
+      try {
+        const pushed = await tryGit(clone, 'push', 'origin', 'HEAD:refs/heads/wf-unsure');
+        expect(pushed.out).toContain("Universe couldn't check whether this changes a workflow, so nothing was changed. Try a smaller change.");
+        expect(branches()).not.toContain('wf-unsure');
+      } finally {
+        upstream.impl = realImpl;
+      }
+    });
+  });
 });
 
 describe('reading a git address and a push', () => {
@@ -364,6 +496,8 @@ describe('reading a git address and a push', () => {
     expect(readRelayPath(['acme', 'tools', 'git-receive-pack'])).toEqual({ repo: 'acme/tools', step: 'git-receive-pack' });
     expect(readRelayPath(['acme', 'tools.git', 'info', 'lfs', 'objects'])).toBeNull();
     expect(readRelayPath(['..', 'x', 'info', 'refs'])).toBeNull();
+    for (const name of ['.', '..', '..git', '...git']) expect(readRelayPath(['acme', name, 'info', 'refs'])).toBeNull();
+    expect(readRelayPath(['acme', '.github.git', 'info', 'refs'])).toEqual({ repo: 'acme/.github', step: 'info/refs' });
     expect(readRelayPath(['acme', 'tools.git', 'HEAD'])).toBeNull();
   });
 
@@ -450,6 +584,55 @@ describe('reading a git address and a push', () => {
     expect(await refs(refused)).toEqual({ status: 'reconnect' });
     expect(gitHubTokenRefused).toHaveBeenCalledWith('c', 'ghu_owner');
   });
+
+  it('says the saved key was refused, not that GitHub needs a new sign-in, when GitHub turns away a key for this repository', async () => {
+    const access = jest.requireMock('@/lib/github/access') as { tokenForRepo: jest.Mock; tokenRefused: jest.Mock };
+    access.tokenForRepo.mockResolvedValueOnce({ status: 'ok', token: 'github_pat_repo', login: null, repoKey: true });
+    jest.mocked(gitHubTokenRefused).mockClear();
+    const refused = (async () => new Response('Bad credentials', { status: 401 })) as unknown as typeof fetch;
+    const outcome = await relayGit(PASS, { repo: 'acme/tools', step: 'info/refs' }, { method: 'GET', search: '?service=git-upload-pack', contentType: null, contentEncoding: null, gitProtocol: null, body: null }, refused);
+    expect(outcome).toMatchObject({ status: 'key_refused' });
+    expect(access.tokenRefused).toHaveBeenLastCalledWith('c', 'acme/tools', expect.objectContaining({ token: 'github_pat_repo', repoKey: true }));
+  });
+
+  it('answers a token GitHub turns away while a push is checked (the compare) as a refused key, never as an overwrite', async () => {
+    const access = jest.requireMock('@/lib/github/access') as { tokenForRepo: jest.Mock; tokenRefused: jest.Mock };
+    access.tokenForRepo.mockResolvedValueOnce({ status: 'ok', token: 'github_pat_repo', login: null, repoKey: true, keyCipher: 'c1' });
+    access.tokenRefused.mockResolvedValueOnce('forgotten');
+    const line = (text: string) => `${(text.length + 4).toString(16).padStart(4, '0')}${text}`;
+    // Moves an existing branch to a commit GitHub already has (an empty pack): only GitHub's compare can tell whether it builds on it
+    const header = Buffer.alloc(12);
+    header.write('PACK', 0, 'ascii');
+    header.writeUInt32BE(2, 4);
+    header.writeUInt32BE(0, 8);
+    const body = Buffer.concat([Buffer.from(`${line(`${'a'.repeat(40)} ${'b'.repeat(40)} refs/heads/main\0report-status\n`)}0000`), header, Buffer.alloc(20)]);
+    const github = jest.fn(async (url: string) =>
+      url.startsWith('https://api.github.com/') ? new Response('{"message":"Bad credentials"}', { status: 401 }) : new Response('', { status: 500 }),
+    ) as unknown as typeof fetch & jest.Mock;
+    const outcome = await relayGit(
+      PASS,
+      { repo: 'acme/tools', step: 'git-receive-pack' },
+      { method: 'POST', search: '', contentType: 'application/x-git-receive-pack-request', contentEncoding: null, gitProtocol: null, body },
+      github,
+    );
+    expect(outcome).toEqual({ status: 'key_refused', cleanup: 'forgotten' });
+    expect(access.tokenRefused).toHaveBeenLastCalledWith('c', 'acme/tools', expect.objectContaining({ token: 'github_pat_repo', keyCipher: 'c1' }));
+    // Nothing was pushed
+    expect(github.mock.calls.every(([url]) => String(url).startsWith('https://api.github.com/'))).toBe(true);
+  });
+
+  it('carries what became of the refused key (a newer one saved meanwhile is the next try), and sends nothing with a key it can’t read', async () => {
+    const access = jest.requireMock('@/lib/github/access') as { tokenForRepo: jest.Mock; tokenRefused: jest.Mock };
+    access.tokenForRepo.mockResolvedValueOnce({ status: 'ok', token: 'github_pat_repo', login: null, repoKey: true });
+    access.tokenRefused.mockResolvedValueOnce('replaced');
+    const refused = (async () => new Response('Bad credentials', { status: 401 })) as unknown as typeof fetch;
+    const get = { method: 'GET', search: '?service=git-upload-pack', contentType: null, contentEncoding: null, gitProtocol: null, body: null };
+    expect(await relayGit(PASS, { repo: 'acme/tools', step: 'info/refs' }, get, refused)).toEqual({ status: 'key_refused', cleanup: 'replaced' });
+    access.tokenForRepo.mockResolvedValueOnce({ status: 'key_unreadable' });
+    const noGitHub = jest.fn() as unknown as typeof fetch & jest.Mock;
+    expect(await relayGit(PASS, { repo: 'acme/tools', step: 'info/refs' }, get, noGitHub)).toEqual({ status: 'key_unreadable' });
+    expect(noGitHub).not.toHaveBeenCalled();
+  });
 });
 
 describe('looking at the sign-in again before a push goes to GitHub', () => {
@@ -499,6 +682,93 @@ describe('looking at the sign-in again before a push goes to GitHub', () => {
       return PASS;
     } }, (async () => new Response('', { status: 200 })) as unknown as typeof fetch);
     expect(reads).toEqual([]);
+  });
+
+  it('reads the job once more when a choice changed in its check made Universe read the push (and GitHub) only then', async () => {
+    const order: string[] = [];
+    const head = Buffer.concat([Buffer.from('PACK'), Buffer.from([0, 0, 0, 2, 0, 0, 0, 0])]);
+    const emptyPack = Buffer.concat([newBranch.subarray(0, newBranch.indexOf('PACK')), head, crypto.createHash('sha1').update(head).digest()]);
+    const github = (async (url: string) => {
+      const last = String(url).split('/').pop();
+      order.push(`github ${last}`);
+      if (last === 'tools') return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+      // The default branch is where the new branch starts: the same workflows, nothing more to read
+      if (last === 'main') return new Response(JSON.stringify({ object: { sha: 'b'.repeat(40) } }), { status: 200 });
+      return new Response('', { status: 200 });
+    }) as unknown as typeof fetch;
+    // Right away when the push came in (nothing read), Asks first by the time the job is read again
+    expect(await push(async () => {
+      order.push('recheck');
+      return { ...PASS, workflows: 'asksFirst' };
+    }, PASS, github, emptyPack)).toMatchObject({ status: 'pass' });
+    expect(order).toEqual(['recheck', 'github tools', 'github main', 'github tools', 'github main', 'recheck', 'github git-receive-pack']);
+  });
+
+  /** A push of a new branch at b… (a commit GitHub has, so the pack is empty), with GitHub played from a small table of answers. */
+  const emptyPackPush = () => {
+    const head = Buffer.concat([Buffer.from('PACK'), Buffer.from([0, 0, 0, 2, 0, 0, 0, 0])]);
+    return Buffer.concat([newBranch.subarray(0, newBranch.indexOf('PACK')), head, crypto.createHash('sha1').update(head).digest()]);
+  };
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const B = 'b'.repeat(40);
+  const A = 'a'.repeat(40);
+  const [rootA, rootB, githubFolder, workflowsFolder] = ['1', '2', '3', '4'].map((digit) => digit.repeat(40));
+  const tableGitHub = (mainRef: () => Response, pushed: string[] = []) =>
+    (async (url: string) => {
+      const at = new URL(String(url));
+      if (at.host === 'github.com') {
+        pushed.push(at.pathname);
+        return new Response('', { status: 200 });
+      }
+      const rest = at.pathname.replace('/repos/acme/tools', '');
+      if (rest === '') return json(200, { default_branch: 'main' });
+      if (rest === '/git/ref/heads/main') return mainRef();
+      if (rest === `/git/commits/${A}`) return json(200, { sha: A, tree: { sha: rootA }, parents: [] });
+      if (rest === `/git/commits/${B}`) return json(200, { sha: B, tree: { sha: rootB }, parents: [] });
+      if (rest === `/git/trees/${rootA}`) return json(200, { sha: rootA, truncated: false, tree: [{ path: 'README.md', mode: '100644', sha: 'c'.repeat(40) }] });
+      // b… adds a workflow next to the readme
+      if (rest === `/git/trees/${rootB}`)
+        return json(200, { sha: rootB, truncated: false, tree: [{ path: '.github', mode: '040000', sha: githubFolder }, { path: 'README.md', mode: '100644', sha: 'c'.repeat(40) }] });
+      if (rest === `/git/trees/${githubFolder}`) return json(200, { sha: githubFolder, truncated: false, tree: [{ path: 'workflows', mode: '040000', sha: workflowsFolder }] });
+      return json(404, { message: 'Not Found' });
+    }) as unknown as typeof fetch;
+
+  it('takes an empty repository (GitHub’s 409 "Git Repository is empty.") as having no default tip yet; any other 409 is not sure', async () => {
+    const pushed: string[] = [];
+    // A first push with no workflow, while Change workflow files asks first: compared with nothing, it changes none, so it goes
+    const empty = () => json(409, { message: 'Git Repository is empty.', documentation_url: 'https://docs.github.com/rest/git/refs#get-a-reference' });
+    const noWorkflow = (async (url: string) => {
+      const rest = new URL(String(url)).pathname.replace('/repos/acme/tools', '');
+      if (rest === `/git/commits/${B}`) return json(200, { sha: B, tree: { sha: rootA }, parents: [] });
+      return tableGitHub(empty, pushed)(url);
+    }) as unknown as typeof fetch;
+    const asksFirst = { ...PASS, workflows: 'asksFirst' as const };
+    expect(await push(async () => asksFirst, asksFirst, noWorkflow, emptyPackPush())).toMatchObject({ status: 'pass' });
+    expect(pushed).toEqual(['/acme/tools.git/git-receive-pack']);
+    // The same first push with a workflow is still a change
+    expect(await push(async () => asksFirst, asksFirst, tableGitHub(empty), emptyPackPush())).toMatchObject({ status: 'refused', message: "A computer can't ask you first, and this push changes a workflow. Nothing was pushed." });
+    // A 409 for anything else (a repository still being made, say) proves nothing: unsure, and nothing goes
+    const other = () => json(409, { message: 'Repository is being created.' });
+    const notSure = await push(async () => asksFirst, asksFirst, (async (url: string) => {
+      const rest = new URL(String(url)).pathname.replace('/repos/acme/tools', '');
+      if (rest === `/git/commits/${B}`) return json(200, { sha: B, tree: { sha: rootA }, parents: [] });
+      return tableGitHub(other)(url);
+    }) as unknown as typeof fetch, emptyPackPush());
+    expect(notSure).toMatchObject({ status: 'refused', message: "Universe couldn't check whether this changes a workflow, so nothing was changed. Try a smaller change." });
+  });
+
+  it('lets the choice for workflows as the job is read last decide: Off turned Right away while the push was read lets it go, on the same reading', async () => {
+    const tipA = () => json(200, { object: { sha: A } });
+    const off = { ...PASS, workflows: 'off' as const };
+    const pushed: string[] = [];
+    expect(await push(async () => ({ ...PASS, workflows: 'rightAway' }), off, tableGitHub(tipA, pushed), emptyPackPush())).toMatchObject({ status: 'pass' });
+    expect(pushed).toEqual(['/acme/tools.git/git-receive-pack']);
+    // Still Off when read last: Off's own words
+    expect(await push(async () => off, off, tableGitHub(tipA), emptyPackPush())).toMatchObject({ status: 'refused', message: 'Changing workflow files is off for Builder in GitHub. Nothing was changed.' });
+    // Off turned Asks first: a computer can't ask
+    expect(await push(async () => ({ ...PASS, workflows: 'asksFirst' }), off, tableGitHub(tipA), emptyPackPush())).toMatchObject({ status: 'refused', message: "A computer can't ask you first, and this push changes a workflow. Nothing was pushed." });
+    // A job that ended meanwhile is still revoked
+    expect(await push(async () => null, off, tableGitHub(tipA), emptyPackPush())).toEqual({ status: 'revoked' });
   });
 
   it('turns down a job that may only read before git sends anything (the advertisement) and for a push sent without it', async () => {

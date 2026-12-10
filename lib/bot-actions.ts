@@ -129,6 +129,8 @@ export interface ActionView {
   argumentsDigest: string;
   /** What "allow more" would remember; null when the card does not offer it. */
   rememberScope: RememberScope | null;
+  /** The card also asked about changing a GitHub Actions workflow (its added line), so its tap is that OK too. */
+  coversWorkflows: boolean;
   reviewExpiresAt: Date;
   approvedAt: Date | null;
   startBy: Date | null;
@@ -157,6 +159,7 @@ function toView(row: RequestRow): ActionView {
     arguments: JSON.parse(decryptApiKey(row.arguments)),
     argumentsDigest: row.argumentsDigest,
     rememberScope: (row.rememberScope as RememberScope | null) ?? null,
+    coversWorkflows: row.coversWorkflows,
     reviewExpiresAt: row.reviewExpiresAt,
     approvedAt: row.approvedAt,
     startBy: row.startBy,
@@ -230,6 +233,8 @@ export const createRequestSchema = z
     policyRevision: z.number().int().min(1),
     arguments: z.record(z.string(), z.unknown()),
     rememberScope: rememberScopeSchema.nullish(),
+    /** The card shows the line about changing a GitHub Actions workflow: its tap is that OK too. Never remembered ("allow more"). */
+    coversWorkflows: z.boolean().optional(),
     reviewMinutes: z.number().int().min(1).max(24 * 60).optional(),
   })
   .strict();
@@ -252,6 +257,10 @@ export async function createRequest(
   input: CreateRequestInput,
   now: Date = new Date(),
 ): Promise<{ action: ActionView; created: boolean }> {
+  // A workflow change is asked about every time: an OK for it is never remembered
+  if (input.rememberScope && input.coversWorkflows) {
+    throw new BotActionError(400, 'remember_not_allowed', 'Remembering is not offered for changing a workflow');
+  }
   if (input.rememberScope && input.heading === 'deletesOrSends') {
     throw new BotActionError(400, 'remember_not_allowed', 'Remembering is not offered for deleting or sending');
   }
@@ -270,7 +279,8 @@ export async function createRequest(
       row.heading === input.heading &&
       row.toolFingerprint === input.toolFingerprint &&
       row.policyRevision === input.policyRevision &&
-      canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null);
+      canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null) &&
+      row.coversWorkflows === (input.coversWorkflows === true);
     if (!same) {
       throw new BotActionError(409, 'proposal_key_reused', 'That key was used for a different action');
     }
@@ -308,7 +318,7 @@ export async function createRequest(
       orderBy: { createdAt: 'desc' },
       take: 10,
     });
-    const joined = waiting.find((row) => canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null));
+    const joined = waiting.find((row) => canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null) && row.coversWorkflows === (input.coversWorkflows === true));
     if (joined) return { action: toView(joined), created: false };
     // Its own wait, set by a super admin: whatever the bot server says about a chat card's wait does not apply here
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
@@ -329,6 +339,7 @@ export async function createRequest(
         arguments: encryptApiKey(encoded),
         argumentsDigest: digest,
         rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
+        coversWorkflows: input.coversWorkflows === true,
         reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
       },
       include: { attempts: true },

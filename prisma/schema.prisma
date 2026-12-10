@@ -1569,6 +1569,7 @@ model AppConnection {
   keyCalls    AppKeyCall[]
   pageJobs    AppPageJob[]
   pageOrders  AppPageOrder[]
+  repoKeys    GitHubRepoKey[]
 
   @@unique([ownerId, catalogKey])
   @@unique([ownerId, providerToolkit])
@@ -1577,6 +1578,25 @@ model AppConnection {
   @@index([ownerId])
   @@index([universeId])
   @@map("app_connections")
+}
+
+// A key for one GitHub repository (Brick permission card, mock approved 7 Dec 2026): a token the person made on GitHub for just this
+// repository, used for it instead of the sign-in. Kept encrypted, never shown again and never given to a Brick or the bot server. It goes
+// with the GitHub connection (Disconnect deletes it) and with Remove on the GitHub page. `repo` is owner/name in lower case.
+model GitHubRepoKey {
+  id           String   @id @default(uuid())
+  connectionId String   @map("connection_id")
+  repo         String   @db.VarChar(140)
+  keyCipher    String   @map("key_cipher") @db.Text
+  // The GitHub account the key belongs to, as GitHub said when it was saved
+  login        String?  @db.VarChar(100)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  connection AppConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  @@unique([connectionId, repo])
+  @@map("github_repo_keys")
 }
 
 // A person's own app lent to a universe (#2001 step 7), like an AI key: with limits, taken back at any time. Lending moves no bot;
@@ -1881,6 +1901,9 @@ model BrickReportNote {
   area         String              @db.VarChar(20)
   operation    String              @db.VarChar(64)
   failure      String              @db.VarChar(20)
+  // The title its receipt showed when it was kept (fixed words only): the same note sent again answers it, whatever was renamed since.
+  // Empty on notes kept before it was stored
+  title        String?             @db.VarChar(80)
   retried      Boolean             @default(false)
   // The person's own words, cleaned, only when they pressed Send on them
   words        String              @default("") @db.VarChar(280)
@@ -3354,6 +3377,8 @@ model BotActionRequest {
   argumentsDigest String    @map("arguments_digest") @db.VarChar(64)
   // What "allow more" would remember if tapped, fixed by the bot server when it makes the card; null = not offered.
   rememberScope   Json?     @map("remember_scope")
+  // The card also said "This changes a GitHub Actions workflow" (Change workflow files, consensus 9 Dec 2026): its tap is that OK too.
+  coversWorkflows Boolean   @default(false) @map("covers_workflows")
   status          String    @default("waiting") @db.VarChar(20)
   closedReason    String?   @map("closed_reason") @db.VarChar(20)
   // Goes up with every change; a tap carries the one it saw.
