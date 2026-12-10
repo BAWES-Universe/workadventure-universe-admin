@@ -309,4 +309,5 @@ the statements it sends keep working against the new columns, which are all null
 219. `20261207060000_computer_job_outward_step_backfill`
 220. `20261208190000_key_refused_replies`
 221. `20261208220000_artifact_publish_states`
+222. `20261210020000_brick_made_by_brick`
 <!-- migrations:end -->
