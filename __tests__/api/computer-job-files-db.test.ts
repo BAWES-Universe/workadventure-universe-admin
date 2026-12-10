@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { chmodSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -1185,6 +1185,20 @@ describe('what the removal says (CodeRabbit round 2 on #1094)', () => {
     expect(remove(randomUUID(), home)).toBe(0);
     expect(existsSync(join(home, 'Inputs', `.ended-${old}`))).toBe(false);
     expect(existsSync(join(home, 'Inputs', `.ended-${fresh}`))).toBe(true);
+  });
+
+  it('the clean-up of old marks never touches what is the person\'s own: a file, a link or a folder named like a mark', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    mkdirSync(join(home, 'Inputs', '.ended-folder'), { recursive: true });
+    writeFileSync(join(home, 'Inputs', '.ended-notes.txt'), 'mine');
+    writeFileSync(join(home, 'Inputs', `.ended-${randomUUID()}.txt`), 'mine too');
+    symlinkSync(join(home, 'Inputs', '.ended-notes.txt'), join(home, 'Inputs', '.ended-link'));
+    const asUuid = `.ended-${randomUUID()}`;
+    mkdirSync(join(home, 'Inputs', asUuid));
+    const names = readdirSync(join(home, 'Inputs'));
+    for (const name of names) spawnSync('touch', ['-h', '-d', '3 days ago', join(home, 'Inputs', name)]);
+    expect(remove(randomUUID(), home)).toBe(0);
+    for (const name of names) expect(existsSync(join(home, 'Inputs', name)) || spawnSync('test', ['-L', join(home, 'Inputs', name)]).status === 0).toBe(true);
   });
 
   it('says it could not tell (3) when the home folder cannot be entered, and removes nothing', () => {

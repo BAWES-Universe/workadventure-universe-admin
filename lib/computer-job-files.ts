@@ -209,7 +209,8 @@ export const removeCommand = (jobId: string): string =>
     '[ -d Inputs ] && [ -x Inputs ] && [ -w Inputs ] || exit 3',
     // The job is over, BEFORE anything is removed: a copy command of it that starts later refuses, and one that lands a file later takes it off again (see `endedMark`). Marks of other jobs older than a day go
     `: > ${shellQuote(endedMark(jobId))} 2>/dev/null || exit 3`,
-    'find Inputs -maxdepth 1 -name \'.ended-*\' -mmin +1440 -exec rm -f -- {} + 2>/dev/null',
+    // Only Orbit's own marks: a real file named `.ended-<uuid>` directly in Inputs, never a link, a folder or a name of the person's own
+    `find Inputs -maxdepth 1 -type f -regextype posix-extended -regex 'Inputs/\\.ended-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -mmin +1440 -exec rm -f -- {} + 2>/dev/null`,
     // No folder of this job in it: nothing to remove
     '[ -e "$d" ] || [ -L "$d" ] || exit 0',
     // Only the job's own real folder: a link in the way is never followed, and is not "gone" either
