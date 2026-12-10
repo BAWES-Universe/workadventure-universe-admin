@@ -7,6 +7,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { chmodSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -895,29 +896,42 @@ describe('the copy command (Opus read of #1094)', () => {
     expect(spawnSync('sh', ['-n', '-c', command]).status).toBe(0);
   });
 
-  it('the python way stops a slow download at its own deadline, however steadily it trickles', () => {
+  it('the python way stops a slow download at its own deadline, even when one read blocks (a real server that sends a byte a second)', async () => {
     const command = copyCommand('job-14', 'a.zip', LINK, 5);
-    expect(command).toContain('time.monotonic()');
-    const script = command.slice(command.indexOf("<<'PY'\n") + "<<'PY'\n".length, command.lastIndexOf('\nPY'));
-    // a download that gives a few bytes every 50 ms and never ends
-    const patch = [
-      'import time, urllib.request',
-      'class R:',
-      '    def read(self, n):',
-      '        time.sleep(0.05)',
-      '        return b"x"',
-      '    def __enter__(self): return self',
-      '    def __exit__(self, *a): return False',
-      'class O:',
-      '    def open(self, url, timeout=None): return R()',
-      'urllib.request.build_opener = lambda *a: O()',
-    ].join('\n');
+    expect(command).toContain('signal.alarm(');
+    const script = command.slice(command.indexOf('import os, signal'), command.lastIndexOf('\nPY'));
+    expect(script.startsWith('import os')).toBe(true);
+    // the https rule is the script's own and is tested elsewhere: the test server speaks plain http on this machine
+    const plain = script.replace('if not url.startswith("https://"): sys.exit(1)', 'pass');
+    expect(plain).not.toBe(script);
+    const server = createServer((_request, response) => {
+      // no length: the answer is sent in chunks, and a chunked read waits for the whole 64 KB asked for
+      response.writeHead(200);
+      const timer = setInterval(() => response.write('x'), 1000);
+      response.on('close', () => clearInterval(timer));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
     const dir = mkdtempSync(join(tmpdir(), 'slow-'));
     const started = Date.now();
-    const done = spawnSync('python3', ['-I', '-c', `${patch}\n${script}`], { env: { ...process.env, P_URL: 'https://files.example.test/x', P_OUT: join(dir, 'out'), P_MAX: '1000000', P_DEADLINE: '0.4' }, timeout: 20_000 });
-    expect(done.status).toBe(1);
-    expect(Date.now() - started).toBeLessThan(10_000);
-  });
+    try {
+      const status = await new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+        const child = spawn('python3', ['-I', '-c', plain], { env: { ...process.env, P_URL: `http://127.0.0.1:${port}/x`, P_OUT: join(dir, 'out'), P_MAX: '1000000', P_DEADLINE: '2' } });
+        const guard = setTimeout(() => child.kill('SIGKILL'), 20_000);
+        child.on('close', (code, signal) => {
+          clearTimeout(guard);
+          resolve({ code, signal });
+        });
+      });
+      // it ended by itself (not by the guard), a few seconds after its time: not after the 64 KB a blocked read waits for
+      expect(status.signal === 'SIGALRM' || (status.code !== null && status.code !== 0)).toBe(true);
+      expect(Date.now() - started).toBeLessThan(8_000);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it('two copies of one file at the same moment each use their own part file, and both must succeed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'two-'));

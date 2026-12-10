@@ -36,6 +36,7 @@ import { Agent37Error, Agent37Unreached, TurnNotSent } from '@/lib/agent37/clien
 import { fenceMachine, finishJob, finishJobUnder, recordFinishIntent, settleTurnHold, underTurnHold, wakeIfStopped, setLeaderStopTimesForTests, giveComputer, handBack, runnableJobs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
 import { verifyJobToken } from '@/lib/computer-token';
 import { cutoffLockKey, lockCutoff, readFaultRows, recordFaults } from '@/lib/computer-faults';
+import { removeCommand } from '@/lib/computer-job-files';
 import { cancelJobTurn, prepareJob, reattachJobTurn, startTurn } from '@/lib/computer-broker';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -109,6 +110,22 @@ run('the broker, the fence and keep-awake, in a real database', () => {
   });
 
   describe('getting the machine ready for a model', () => {
+    it('takes off the chat-file copies an earlier job of this Brick left (one stopped while paused cannot) before this job works on the machine', async () => {
+      const { sara, jobId: old } = await running();
+      // an earlier job of the same Brick that is over, whose copy is still on the list (its machine could not take it off when it ended)
+      const left = await prisma.computerJobInput.create({ data: { jobId: old, botFileId: randomUUID(), name: 'a.zip', bytes: 5, state: 'copied' } });
+      fake.failExec = true;
+      await finishJob(old, 'done');
+      fake.failExec = false;
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: left.id } })).state).toBe('copied');
+      const next = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Next' }, NOW);
+      if (!next.ok) throw new Error('the next job did not start');
+      fake.commands.length = 0;
+      expect(await prepareJob(next.job.id, RELAY, NOW)).toMatchObject({ ok: true });
+      expect(fake.commands.some((entry) => entry.command === removeCommand(old))).toBe(true);
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: left.id } })).state).toBe('removed');
+    });
+
     it('writes a new key and the relay’s address onto the machine, and the key is good', async () => {
       const { sara, jobId } = await running();
       const done = await prepareJob(jobId, RELAY, NOW);

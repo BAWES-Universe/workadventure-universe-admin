@@ -247,6 +247,10 @@ async function prepareClaimed(jobId: string, address: string, now: Date, claim: 
     await endOwnKey(jobId, minted.token, now, claim, ownerEpoch);
     return { ok: false, reason: 'failed' };
   }
+  // Copies of chat files that an earlier job of this Brick left here (one stopped while it was paused, its computer resting, could not take them off) are taken off before this job works on the machine: no job
+  // reads another job's file. Best effort, a short time of its own, never an answer for this prepare
+  const mine = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { botId: true } }).catch(() => null);
+  if (mine) await sweepLeftoverInputs(mine.botId, live.provider, live.job.ref, jobId, 5_000).catch(() => false);
   // The person may have taken over while the key was being written: the key is then of an older control number (it is refused), and the
   // runner is told the job is not its to act on
   const after = await liveJob(jobId, { epoch });

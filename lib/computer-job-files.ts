@@ -147,8 +147,10 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
     '  curl -fsSL --proto "=https" --proto-redir "=https" --max-redirs 5 --connect-timeout 20 --max-time 200 --max-filesize "$max" -o "$p" -- "$u" >/dev/null 2>&1 || { rm -f -- "$p"; exit 4; }',
     'elif command -v python3 >/dev/null 2>&1; then',
     '  P_URL="$u" P_OUT="$p" P_MAX="$max" python3 - <<\'PY\' >/dev/null 2>&1 || { rm -f -- "$p"; exit 4; }',
-    'import os, sys, time, urllib.request',
+    'import os, signal, sys, time, urllib.request',
     'url, out, cap = os.environ["P_URL"], os.environ["P_OUT"], int(os.environ["P_MAX"])',
+    // A read that blocks (a server that sends a byte a second) never reaches the check between reads: the alarm ends the whole download at its time, and the shell removes the part file
+    `signal.alarm(max(1, int(float(os.environ.get("P_DEADLINE", "${COPY_DEADLINE_SECONDS}")) + 0.999)))`,
     // The whole download has a time of its own (curl's --max-time does the same): a slow read that never stalls for 60 s still ends, before Orbit's own wait and the job's cleanup
     `end = time.monotonic() + float(os.environ.get("P_DEADLINE", "${COPY_DEADLINE_SECONDS}"))`,
     'if not url.startswith("https://"): sys.exit(1)',
