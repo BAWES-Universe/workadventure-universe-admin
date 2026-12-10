@@ -109,7 +109,7 @@ async function inLibrary<T>(universeId: string, work: (tx: Prisma.TransactionCli
     if (waitedTooLong(error)) {
       // A write that ran out of time is "try again" for the person, but a transaction used after it closed is a mistake in the code:
       // either way it is reported, so the second never hides behind the first
-      reportBusy(error);
+      reportBusy(error, lockTimedOut(error));
       throw new ArtifactError('busy', 503, 'The Library is busy right now; try again in a moment.');
     }
     throw error;
@@ -128,21 +128,29 @@ export function setLibraryLockWait(ms: number = LIBRARY_LOCK_WAIT_MS): void {
 }
 
 /**
- * One Sentry warning a minute at most (per process), under one fingerprint: a crowd on one Library gives hundreds of identical
- * "busy" answers, and they must not use up the quota that real errors need.
+ * A lock timeout is what a crowd on one Library causes, hundreds of identical answers: one Sentry warning a minute at most (per
+ * process) under one fingerprint, so they do not use up the quota that real errors need. Any other time-out (Prisma's own, which
+ * a crowd does not cause because the lock wait ends first) is reported every time under a fingerprint of its own, so a mistake in
+ * the code can never hide behind the crowd's reports.
  */
-let lastBusyReportAt = 0;
+let lastBusyReportAt = Number.NEGATIVE_INFINITY;
 
-function reportBusy(error: unknown): void {
-  const now = Date.now();
-  if (now - lastBusyReportAt < 60_000) return;
-  lastBusyReportAt = now;
-  Sentry.captureException(error, { tags: { area: 'library', route: 'inLibrary' }, level: 'warning', fingerprint: ['library-busy'] });
+function reportBusy(error: unknown, lockTimeout: boolean): void {
+  if (lockTimeout) {
+    const now = Date.now();
+    if (now - lastBusyReportAt < 60_000) return;
+    lastBusyReportAt = now;
+  }
+  Sentry.captureException(error, {
+    tags: { area: 'library', route: 'inLibrary', kind: lockTimeout ? 'lock-timeout' : 'transaction-timeout' },
+    level: 'warning',
+    fingerprint: [lockTimeout ? 'library-busy' : 'library-transaction-timeout'],
+  });
 }
 
 /** For tests: forget when a busy write was last reported. */
 export function resetLibraryBusyReport(): void {
-  lastBusyReportAt = 0;
+  lastBusyReportAt = Number.NEGATIVE_INFINITY;
 }
 
 /** Postgres's code for "could not obtain the lock in time". */
@@ -154,9 +162,12 @@ const LOCK_NOT_AVAILABLE = '55P03';
  * depend on the database's language.
  */
 function waitedTooLong(error: unknown): boolean {
-  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
-  if (error.code === 'P2028') return true;
-  if (error.code !== 'P2010') return false;
+  return (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028') || lockTimedOut(error);
+}
+
+/** Postgres gave up waiting for the Library's lock (55P03). */
+function lockTimedOut(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2010') return false;
   const meta = (error.meta ?? {}) as { code?: unknown; driverAdapterError?: { cause?: { code?: unknown; originalCode?: unknown }; code?: unknown } };
   const cause = meta.driverAdapterError?.cause;
   return [meta.code, cause?.code, cause?.originalCode, meta.driverAdapterError?.code].includes(LOCK_NOT_AVAILABLE);

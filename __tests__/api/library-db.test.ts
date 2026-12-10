@@ -1139,14 +1139,30 @@ run('the team Library (real database)', () => {
       const slow = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(timedOut as never);
       try {
         await expect(createShelf({ universeId, person: owner, name: 'Reported' }, ctx())).rejects.toMatchObject({ code: 'busy' });
-        expect(sentry).toHaveBeenCalledWith(timedOut, expect.objectContaining({ tags: expect.objectContaining({ area: 'library' }), fingerprint: ['library-busy'] }));
-        // A crowd of busy answers is one report, not hundreds
-        for (let again = 0; again < 5; again++) {
+        expect(sentry).toHaveBeenCalledWith(timedOut, expect.objectContaining({ tags: expect.objectContaining({ area: 'library' }) }));
+        // Prisma's own time-out is reported every time, under its own name: here it is the first report (the counter is fresh), and the next ones too
+        expect(sentry.mock.calls[0][1]).toMatchObject({ fingerprint: ['library-transaction-timeout'] });
+        for (let again = 0; again < 2; again++) {
           const more = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(timedOut as never);
+          await expect(createShelf({ universeId, person: owner, name: `Reported own ${again}` }, ctx())).rejects.toMatchObject({ code: 'busy' });
+          more.mockRestore();
+        }
+        expect(sentry).toHaveBeenCalledTimes(3);
+        sentry.mockClear();
+        // A crowd of lock timeouts is one report a minute, not hundreds: the first after a fresh start is sent, the rest of that minute are not, one a minute later is
+        const lock = new Prisma.PrismaClientKnownRequestError('lock', { code: 'P2010', clientVersion: 'test', meta: { driverAdapterError: { cause: { code: '55P03' } } } });
+        const clock = jest.spyOn(Date, 'now');
+        const start = Date.now();
+        resetLibraryBusyReport();
+        for (const [again, at] of [start, start + 1000, start + 30_000, start + 61_000].entries()) {
+          clock.mockReturnValue(at);
+          const more = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(lock as never);
           await expect(createShelf({ universeId, person: owner, name: `Reported ${again}` }, ctx())).rejects.toMatchObject({ code: 'busy' });
           more.mockRestore();
         }
-        expect(sentry).toHaveBeenCalledTimes(1);
+        clock.mockRestore();
+        expect(sentry).toHaveBeenCalledTimes(2);
+        expect(sentry.mock.calls[0][1]).toMatchObject({ fingerprint: ['library-busy'] });
       } finally {
         slow.mockRestore();
       }
