@@ -6,7 +6,7 @@ export const runtime = 'nodejs';
 
 /**
  * POST /api/library/items/:id/delete
- * Remove a team copy for good, with its versions and files. The personal artifact it was copied from is not touched. Needs Organize.
+ * Remove a team copy for good, with its versions and files. The personal artifact it was copied from is not touched. Needs Manage (the owner or an Administrator).
  *
  * Auth: ADMIN_API_TOKEN. Body: { person }. Response: { deleted: true }.
  */

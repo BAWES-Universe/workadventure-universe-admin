@@ -34,8 +34,10 @@ export interface LibraryAccess {
   owner: boolean;
   /** Add a team copy of something they made, and update their own. Every member. */
   add: boolean;
-  /** Shelves, withdraw and restore, delete. The owner, Admins and Editors. */
+  /** Placement only: shelves, their order, Start here, unshelve. The owner, Admins and Editors (held in every world), and Administrators. */
   organize: boolean;
+  /** Withdraw access, restore it, delete for good. The owner and Administrators only: never edit, publish, export or change ownership. */
+  manage: boolean;
 }
 
 /** What the game may show a person, for the buttons. The last four are separate permissions that are OFF at launch, for everyone. */
@@ -43,6 +45,7 @@ export interface LibraryRights {
   view: boolean;
   add: boolean;
   organize: boolean;
+  manage: boolean;
   copy: false;
   export: false;
   shareToAnotherTeam: false;
@@ -50,15 +53,30 @@ export interface LibraryRights {
 }
 
 export function rightsOf(access: LibraryAccess): LibraryRights {
-  return { view: true, add: access.add, organize: access.organize, copy: false, export: false, shareToAnotherTeam: false, brickTransfer: false };
+  return { view: true, add: access.add, organize: access.organize, manage: access.manage, copy: false, export: false, shareToAnotherTeam: false, brickTransfer: false };
 }
 
+/** A role as the access check reads it: its key and number, and the worlds it works in. */
+export interface HeldRole {
+  key: string;
+  permissions: bigint | number | string;
+  allWorlds: boolean;
+}
+
+const isAdministrator = (role: HeldRole) => has(BigInt(role.permissions), 'ADMINISTRATOR' as PermissionKey);
+
 /**
- * Organize is for editors and admins: the owner, a member with the built-in Admin or Editor role (in any world: the Library is
- * the Universe's, not a world's), or one whose role is Administrator. A custom role gets it only by being Administrator, until
- * the bit exists. Every member may add.
+ * Organize (placement only: shelves, order, Start here, unshelve; agreed V9) is for the owner, a built-in Admin or Editor, and
+ * Administrator. A built-in role counts only when it is held in EVERY world: the Library is the Universe's, so an Editor of one
+ * world is an Editor of that world only. Administrator is always held in every world. A custom role gets it only by being
+ * Administrator, until the bit exists.
  */
-export function mayOrganize(owner: boolean, roles: readonly { key: string; permissions: bigint | number | string }[]): boolean {
+export function mayOrganize(owner: boolean, roles: readonly HeldRole[]): boolean {
   if (owner) return true;
-  return roles.some((role) => role.key === ADMIN_KEY || role.key === EDITOR_KEY || has(BigInt(role.permissions), 'ADMINISTRATOR' as PermissionKey));
+  return roles.some((role) => isAdministrator(role) || (role.allWorlds && (role.key === ADMIN_KEY || role.key === EDITOR_KEY)));
+}
+
+/** Withdraw, restore and delete for good: the owner and Administrator only. Organizing never reaches them. */
+export function mayManage(owner: boolean, roles: readonly HeldRole[]): boolean {
+  return owner || roles.some(isAdministrator);
 }

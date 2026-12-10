@@ -1385,6 +1385,8 @@ export type PassRow = { id: string; cookieHash: string | null; redeemedAt: Date 
  * passes (lib/library-service.ts) are served the same way, from /af/<pass>/..., and differ only in the table they are kept in.
  */
 export interface PassStore {
+  /** What a browser that is not the one the pass is tied to is told. */
+  refusal?: string;
   /** Ties the pass to the first browser: true for the one request that did it, false when the pass was tied before. */
   claim(id: string, now: Date, cookieHash: string): Promise<boolean>;
   /** The pass as it is now. */
@@ -1411,7 +1413,7 @@ const artifactPassStore: PassStore = {
  * buy more of them. After that only the cookie opens the page: an address passed on to someone else opens nothing.
  */
 export async function tieToBrowser(pass: PassRow, request: PrivateFileRequest, tokenHash: string, now: Date, store: PassStore = artifactPassStore): Promise<string | null> {
-  const refused = () => new ArtifactError('opened_elsewhere', 403, 'This private page opens only where its owner opened it.');
+  const refused = () => new ArtifactError('opened_elsewhere', 403, store.refusal ?? 'This private page opens only where its owner opened it.');
   const cookie = passCookieValue(request.token, pass.id);
   const toSet = () => passCookie(request.token, tokenHash, cookie, (pass.expiresAt.getTime() - now.getTime()) / 1000);
   let current: PassRow | null = pass;

@@ -1,20 +1,33 @@
-import { START_HERE_NAME, mayOrganize, rightsOf, type LibraryAccess } from '@/lib/library';
+import { START_HERE_NAME, mayManage, mayOrganize, rightsOf, type LibraryAccess } from '@/lib/library';
 import { libraryAddSchema, libraryListSchema, libraryShelfOrderSchema } from '@/lib/library-http';
 import { libraryFileKey } from '@/lib/library-service';
 import { ADMIN_POSITION, BUILT_IN_ROLES } from '@/lib/roles';
 import { flag } from '@/lib/permissions';
 
 describe('the team Library rules', () => {
-  const access = (extra: Partial<LibraryAccess> = {}): LibraryAccess => ({ universeId: 'u', userId: 'p', owner: false, add: true, organize: false, ...extra });
+  const access = (extra: Partial<LibraryAccess> = {}): LibraryAccess => ({ universeId: 'u', userId: 'p', owner: false, add: true, organize: false, manage: false, ...extra });
 
-  test('Organize is for the owner, the built-in Admin and Editor roles, and Administrator; a Member or a custom role has Add only', () => {
+  const held = (key: string, permissions: bigint | number | string = 0, allWorlds = true) => ({ key, permissions, allWorlds });
+
+  test('Organize is for the owner, an Admin or Editor held in every world, and Administrator; a Member, a custom role or a one-world Editor has Add only', () => {
     expect(mayOrganize(true, [])).toBe(true);
     expect(mayOrganize(false, [])).toBe(false);
-    expect(mayOrganize(false, [{ key: 'admin', permissions: 0 }])).toBe(true);
-    expect(mayOrganize(false, [{ key: 'editor', permissions: '0' }])).toBe(true);
-    expect(mayOrganize(false, [{ key: 'moderators', permissions: flag('ADMINISTRATOR') }])).toBe(true);
-    expect(mayOrganize(false, [{ key: 'moderators', permissions: BigInt(flag('MANAGE_ROOMS')) }])).toBe(false);
-    expect(mayOrganize(false, [{ key: 'moderators', permissions: 0 }, { key: 'helpers', permissions: flag('MANAGE_WORLDS') }])).toBe(false);
+    expect(mayOrganize(false, [held('admin')])).toBe(true);
+    expect(mayOrganize(false, [held('editor', '0')])).toBe(true);
+    expect(mayOrganize(false, [held('editor', 0, false)])).toBe(false);
+    expect(mayOrganize(false, [held('admin', 0, false)])).toBe(false);
+    expect(mayOrganize(false, [held('moderators', flag('ADMINISTRATOR'))])).toBe(true);
+    expect(mayOrganize(false, [held('moderators', BigInt(flag('MANAGE_ROOMS')))])).toBe(false);
+    expect(mayOrganize(false, [held('moderators'), held('helpers', flag('MANAGE_WORLDS'))])).toBe(false);
+    // An Editor of one world and an Editor of the rest are two rows; each is read by itself
+    expect(mayOrganize(false, [held('editor', 0, false), held('editor', 0, true)])).toBe(true);
+  });
+
+  test('Manage (withdraw, restore, delete) is for the owner and Administrators only, never for organizers', () => {
+    expect(mayManage(true, [])).toBe(true);
+    expect(mayManage(false, [held('moderators', flag('ADMINISTRATOR'))])).toBe(true);
+    expect(mayManage(false, [held('admin'), held('editor')])).toBe(false);
+    expect(mayManage(false, [])).toBe(false);
   });
 
   test('the roles that exist are the ones the mapping names', () => {
@@ -23,11 +36,12 @@ describe('the team Library rules', () => {
   });
 
   test('copy, export, sharing to another team and Brick transfer are off for everyone, the owner too', () => {
-    for (const who of [access(), access({ organize: true }), access({ owner: true, organize: true })]) {
+    for (const who of [access(), access({ organize: true }), access({ owner: true, organize: true, manage: true })]) {
       expect(rightsOf(who)).toMatchObject({ view: true, copy: false, export: false, shareToAnotherTeam: false, brickTransfer: false });
     }
-    expect(rightsOf(access({ organize: true }))).toMatchObject({ add: true, organize: true });
-    expect(rightsOf(access())).toMatchObject({ add: true, organize: false });
+    expect(rightsOf(access({ organize: true }))).toMatchObject({ add: true, organize: true, manage: false });
+    expect(rightsOf(access())).toMatchObject({ add: true, organize: false, manage: false });
+    expect(rightsOf(access({ organize: true, manage: true }))).toMatchObject({ organize: true, manage: true });
   });
 
   test('a team copy’s files live under the Library’s own folder, never an artifact’s, and the keys are not guessable', () => {

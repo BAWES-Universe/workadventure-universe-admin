@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 
 import { prisma } from '@/lib/db';
 import { ensureBuiltInRoles } from '@/lib/roles';
+import { flag } from '@/lib/permissions';
 import { joinUniverse, leaveUniverse } from '@/lib/universe-members';
 import { ArtifactError } from '@/lib/artifacts';
 import { servePrivateFile } from '@/lib/artifact-service';
@@ -125,7 +126,7 @@ async function refused(promise: Promise<unknown>): Promise<string> {
 run('the team Library (real database)', () => {
   beforeAll(async () => {
     process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example.test';
-    for (const who of ['owner', 'admin', 'editor', 'maker', 'member', 'second', 'outsider', 'worldonly', 'banned', 'otherowner']) await makeUser(who);
+    for (const who of ['owner', 'admin', 'editor', 'root', 'scopededitor', 'scopedmember', 'maker', 'member', 'second', 'outsider', 'worldonly', 'banned', 'otherowner']) await makeUser(who);
     await makeUser('guest', { isGuest: true });
     await makeUniverse('a', 'owner');
     await makeUniverse('b', 'otherowner');
@@ -133,9 +134,16 @@ run('the team Library (real database)', () => {
     await join('a', 'editor', 'editor');
     for (const who of ['maker', 'member', 'second', 'banned']) await join('a', who);
     await join('b', 'maker');
+    // A custom role with Administrator, held in every world
+    const administrator = await prisma.role.create({ data: { universeId: universes.a, key: 'root', name: 'Root', position: 50, permissions: flag('ADMINISTRATOR') } });
+    await joinUniverse(prisma, { universeId: universes.a, userId: people.root.id, worlds: { allWorlds: true, worldIds: [] }, roles: [{ roleId: administrator.id, scope: { allWorlds: true, worldIds: [] } }] });
     // Someone let into one world without joining the Universe: a world_members row and nothing else
     const world = await prisma.world.create({ data: { universeId: universes.a, slug: `w-${tag}`, name: 'World' } });
     await prisma.worldMember.create({ data: { userId: people.worldonly.id, worldId: world.id, tags: ['member'] } });
+    // Members limited to this one world: one with the Editor role there only, one with no role
+    const editorRole = await prisma.role.findFirstOrThrow({ where: { universeId: universes.a, key: 'editor' } });
+    await joinUniverse(prisma, { universeId: universes.a, userId: people.scopededitor.id, worlds: { allWorlds: false, worldIds: [world.id] }, roles: [{ roleId: editorRole.id, scope: { allWorlds: false, worldIds: [world.id] } }] });
+    await joinUniverse(prisma, { universeId: universes.a, userId: people.scopedmember.id, worlds: { allWorlds: false, worldIds: [world.id] }, roles: [] });
   });
 
   afterAll(async () => {
@@ -149,12 +157,18 @@ run('the team Library (real database)', () => {
   });
 
   describe('who is in a Library', () => {
-    test('the owner and every member, with Organize only for the owner, Admins and Editors', async () => {
+    test('the owner and every member; Organize (shelves) for the owner, Admins and Editors of every world, and Administrators; Manage (withdraw, restore, delete) for the owner and Administrators only', async () => {
       const read = async (who: string) => libraryAccess(universes.a, people[who].id);
-      expect(await read('owner')).toMatchObject({ owner: true, add: true, organize: true });
-      expect(await read('admin')).toMatchObject({ owner: false, add: true, organize: true });
-      expect(await read('editor')).toMatchObject({ owner: false, add: true, organize: true });
-      expect(await read('member')).toMatchObject({ owner: false, add: true, organize: false });
+      expect(await read('owner')).toMatchObject({ owner: true, add: true, organize: true, manage: true });
+      expect(await read('root')).toMatchObject({ owner: false, add: true, organize: true, manage: true });
+      expect(await read('admin')).toMatchObject({ owner: false, add: true, organize: true, manage: false });
+      expect(await read('editor')).toMatchObject({ owner: false, add: true, organize: true, manage: false });
+      expect(await read('member')).toMatchObject({ owner: false, add: true, organize: false, manage: false });
+    });
+
+    test('an Editor of one world only is a member and nothing more: no Organize, no Manage', async () => {
+      expect(await libraryAccess(universes.a, people.scopededitor.id)).toMatchObject({ add: true, organize: false, manage: false });
+      expect(await libraryAccess(universes.a, people.scopedmember.id)).toMatchObject({ add: true, organize: false, manage: false });
     });
 
     test('not a guest, not someone outside, not someone who only joined a world, not another Universe', async () => {
@@ -166,26 +180,29 @@ run('the team Library (real database)', () => {
       expect(await libraryAccess('no-such-universe', people.owner.id)).toBeNull();
     });
 
-    test('a ban from the whole Universe or from everywhere takes it away; a world ban, a lifted ban and an old ban do not', async () => {
+    test('any active ban from this Universe, from any of its worlds, or from everywhere takes it away; a lifted, an old and another Universe’s ban do not', async () => {
       const now = new Date();
       const ban = (data: Record<string, unknown>) => prisma.ban.create({ data: { userId: people.banned.id, isActive: true, ...data } });
-      expect(await libraryAccess(universes.a, people.banned.id)).not.toBeNull();
       const world = await prisma.world.findFirstOrThrow({ where: { universeId: universes.a } });
-      const worldBan = await ban({ worldId: world.id, universeId: universes.a });
-      const lifted = await ban({ universeId: universes.a, isActive: false });
-      const old = await ban({ universeId: universes.a, expiresAt: new Date(now.getTime() - 1000) });
+      expect(await libraryAccess(universes.a, people.banned.id)).not.toBeNull();
+      const lifted = await ban({ worldId: world.id, isActive: false });
+      const old = await ban({ worldId: world.id, expiresAt: new Date(now.getTime() - 1000) });
+      const elsewhere = await ban({ universeId: universes.b });
+      const otherWorld = await prisma.world.create({ data: { universeId: universes.b, slug: `wb-${tag}`, name: 'Other world' } });
+      const elsewhereWorld = await ban({ worldId: otherWorld.id });
       expect(await libraryAccess(universes.a, people.banned.id, now)).not.toBeNull();
+      // The ban Orbit actually makes: from one world, with no Universe named
+      const worldBan = await ban({ worldId: world.id });
+      expect(await libraryAccess(universes.a, people.banned.id, now)).toBeNull();
+      await prisma.ban.delete({ where: { id: worldBan.id } });
       const wholeUniverse = await ban({ universeId: universes.a });
       expect(await libraryAccess(universes.a, people.banned.id, now)).toBeNull();
       await prisma.ban.delete({ where: { id: wholeUniverse.id } });
-      expect(await libraryAccess(universes.a, people.banned.id, now)).not.toBeNull();
       const everywhere = await ban({});
       expect(await libraryAccess(universes.a, people.banned.id, now)).toBeNull();
-      // Banned from another Universe is not banned from this one
       await prisma.ban.delete({ where: { id: everywhere.id } });
-      const elsewhere = await ban({ universeId: universes.b });
       expect(await libraryAccess(universes.a, people.banned.id, now)).not.toBeNull();
-      await prisma.ban.deleteMany({ where: { id: { in: [worldBan.id, lifted.id, old.id, elsewhere.id] } } });
+      await prisma.ban.deleteMany({ where: { id: { in: [lifted.id, old.id, elsewhere.id, elsewhereWorld.id] } } });
     });
   });
 
@@ -457,6 +474,73 @@ run('the team Library (real database)', () => {
     });
   });
 
+  describe('an Editor of one world', () => {
+    test('is a member of the Library and nothing more: no shelves, no withdraw, no delete', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      const who = personOf('scopededitor');
+      expect((await openTeamCopy(item.id, who, null, ctx())).item.id).toBe(item.id);
+      const shelf = (await createShelf({ universeId: universes.a, person: personOf('admin'), name: `Scoped ${tag}` }, ctx())).shelf;
+      expect(await refused(createShelf({ universeId: universes.a, person: who, name: 'Nope' }, ctx()))).toBe('organize_required');
+      expect(await refused(renameShelf({ shelfId: shelf.id, person: who, name: 'x' }, ctx()))).toBe('organize_required');
+      expect(await refused(deleteShelf({ shelfId: shelf.id, person: who }, ctx()))).toBe('organize_required');
+      expect(await refused(placeOnShelf({ shelfId: shelf.id, itemId: item.id, person: who }, ctx()))).toBe('organize_required');
+      expect(await refused(removeFromShelf({ shelfId: shelf.id, itemId: item.id, person: who }, ctx()))).toBe('organize_required');
+      expect(await refused(reorderShelf({ shelfId: shelf.id, itemIds: [], person: who }, ctx()))).toBe('organize_required');
+      expect(await refused(withdrawTeamCopy(item.id, who, ctx()))).toBe('manage_required');
+      expect(await refused(restoreTeamCopy(item.id, who, ctx()))).toBe('manage_required');
+      expect(await refused(deleteTeamCopy(item.id, who, ctx()))).toBe('manage_required');
+      const own = await makeArtifact('scopededitor');
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: who, artifactId: own.id, shelfId: shelf.id }, ctx()))).toBe('organize_required');
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: who, artifactId: own.id }, ctx()))).toBe('allowed');
+    });
+  });
+
+  describe('a member banned from a world', () => {
+    test('loses the Library on every way in at once, and has it back when the ban is lifted or runs out', async () => {
+      const world = await prisma.world.findFirstOrThrow({ where: { universeId: universes.a } });
+      const source = await makeArtifact('maker', { media: true });
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      const who = personOf('scopedmember');
+      // The one world they belong to, as /api/ban and the world safety page make it: a world and nobody's Universe
+      const open = await openTeamCopy(item.id, who, null, ctx());
+      const token = tokenOf(open.version.url as string);
+      const page = await serveLibraryFile(request(token, 1, 'index.html'), ctx());
+      const cookie = /^(af_[^=]+=[^;]+)/.exec(page.headers['Set-Cookie'])?.[1] as string;
+      const ban = await prisma.ban.create({ data: { userId: people.scopedmember.id, worldId: world.id, isActive: true } });
+      expect(await prisma.universeMember.count({ where: { universeId: universes.a, userId: people.scopedmember.id } })).toBe(1);
+
+      expect(await refused(openTeamCopy(item.id, who, null, ctx()))).toBe('not_found');
+      expect(await refused(listTeamLibrary({ universeId: universes.a, person: who }, ctx()))).toBe('not_found');
+      expect(await refused(listTeamLibrary({ universeId: universes.a, person: who, query: 'Report' }, ctx()))).toBe('not_found');
+      expect(await refused(listTeamCopyVersions(item.id, who, ctx()))).toBe('not_found');
+      expect(await refused(readTeamCopyForBrick({ itemId: item.id, person: who }, ctx()))).toBe('not_found');
+      expect(await refused(listShelves(universes.a, who, ctx()))).toBe('not_found');
+      expect(await refused(serveLibraryFile(request(token, 1, 'index.html', { cookies: cookie }), ctx()))).toBe('not_found');
+      expect(await refused(serveLibraryFile(request(token, 1, 'song.mp3'), ctx()))).toBe('not_found');
+      expect(await refused(servePassFile(request(token, 1, 'song.mp3'), ctx()))).toBe('not_found');
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: who, artifactId: (await makeArtifact('scopedmember')).id }, ctx()))).toBe('not_found');
+
+      // Lifted: back, with the very address they held
+      await prisma.ban.update({ where: { id: ban.id }, data: { isActive: false, liftedAt: new Date() } });
+      expect((await serveLibraryFile(request(token, 1, 'index.html', { cookies: cookie }), ctx())).status).toBe(200);
+      expect((await openTeamCopy(item.id, who, null, ctx())).item.id).toBe(item.id);
+      // Banned again for a while, then it runs out
+      await prisma.ban.update({ where: { id: ban.id }, data: { isActive: true, liftedAt: null, expiresAt: new Date(Date.now() + 60_000) } });
+      expect(await refused(openTeamCopy(item.id, who, null, ctx()))).toBe('not_found');
+      const later = { files: fakeFiles, now: new Date(Date.now() + 120_000) };
+      expect((await openTeamCopy(item.id, who, null, later)).item.id).toBe(item.id);
+      await prisma.ban.delete({ where: { id: ban.id } });
+    });
+
+    test('a ban from a world of another Universe does not reach this Library', async () => {
+      const otherWorld = await prisma.world.findFirstOrThrow({ where: { universeId: universes.b } });
+      const ban = await prisma.ban.create({ data: { userId: people.member.id, worldId: otherWorld.id, isActive: true } });
+      expect(await libraryAccess(universes.a, people.member.id)).not.toBeNull();
+      await prisma.ban.delete({ where: { id: ban.id } });
+    });
+  });
+
   describe('when the maker leaves', () => {
     test('the team copy stays with its credit; their personal artifacts stay theirs; nobody else can update it', async () => {
       await makeUser(`maker2${tag}`);
@@ -575,12 +659,13 @@ run('the team Library (real database)', () => {
       expect((await openTeamCopy(item.id, personOf('member'), null, ctx())).item.shelfIds).toEqual([]);
 
       // Withdrawing: its own action, organizers only
-      expect(await refused(withdrawTeamCopy(item.id, personOf('member'), ctx()))).toBe('organize_required');
-      expect(await refused(withdrawTeamCopy(item.id, personOf('maker'), ctx()))).toBe('organize_required');
+      for (const who of ['member', 'maker', 'editor', 'admin', 'scopededitor']) {
+        expect(await refused(withdrawTeamCopy(item.id, personOf(who), ctx()))).toBe('manage_required');
+      }
       const held = tokenOf((await openTeamCopy(item.id, personOf('second'), null, ctx())).version.url as string);
-      expect((await withdrawTeamCopy(item.id, personOf('editor'), ctx())).item.withdrawn).toBe(true);
+      expect((await withdrawTeamCopy(item.id, personOf('owner'), ctx())).item.withdrawn).toBe(true);
       expect(await refused(openTeamCopy(item.id, personOf('member'), null, ctx()))).toBe('not_found');
-      expect(await refused(openTeamCopy(item.id, personOf('editor'), null, ctx()))).toBe('not_found');
+      expect(await refused(openTeamCopy(item.id, personOf('owner'), null, ctx()))).toBe('not_found');
       expect(await refused(readTeamCopyForBrick({ itemId: item.id, person: personOf('member') }, ctx()))).toBe('not_found');
       expect(await refused(listTeamCopyVersions(item.id, personOf('member'), ctx()))).toBe('not_found');
       expect(await refused(serveLibraryFile(request(held, 1, 'index.html'), ctx()))).toBe('not_found');
@@ -589,9 +674,11 @@ run('the team Library (real database)', () => {
       // Out of every list but an organizer's, who can bring it back
       expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member') }, ctx())).items.map((row) => row.id)).not.toContain(item.id);
       expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member'), includeWithdrawn: true }, ctx())).items.map((row) => row.id)).not.toContain(item.id);
-      expect((await listTeamLibrary({ universeId: universes.a, person: personOf('editor'), includeWithdrawn: true }, ctx())).items.find((row) => row.id === item.id)?.withdrawn).toBe(true);
-      expect(await refused(restoreTeamCopy(item.id, personOf('member'), ctx()))).toBe('organize_required');
-      await restoreTeamCopy(item.id, personOf('admin'), ctx());
+      // An organizer (placement only) does not see what was withdrawn; the owner and Administrators do, and can bring it back
+      expect((await listTeamLibrary({ universeId: universes.a, person: personOf('editor'), includeWithdrawn: true }, ctx())).items.map((row) => row.id)).not.toContain(item.id);
+      expect((await listTeamLibrary({ universeId: universes.a, person: personOf('root'), includeWithdrawn: true }, ctx())).items.find((row) => row.id === item.id)?.withdrawn).toBe(true);
+      for (const who of ['member', 'editor', 'admin']) expect(await refused(restoreTeamCopy(item.id, personOf(who), ctx()))).toBe('manage_required');
+      await restoreTeamCopy(item.id, personOf('root'), ctx());
       expect((await openTeamCopy(item.id, personOf('member'), null, ctx())).item.withdrawn).toBe(false);
     });
 
@@ -619,7 +706,7 @@ run('the team Library (real database)', () => {
       expect(await refused(reorderShelf({ shelfId: shelf.id, itemIds: [ids[0], ids[0], ids[1]], person: personOf('admin') }, ctx()))).toBe('shelf_changed');
       expect(await refused(reorderShelf({ shelfId: shelf.id, itemIds: [ids[2], ids[0], ids[1]], person: personOf('member') }, ctx()))).toBe('organize_required');
       expect((await listShelves(universes.a, personOf('member'), ctx())).shelves.find((row) => row.id === shelf.id)?.itemCount).toBe(3);
-      await withdrawTeamCopy(ids[0], personOf('admin'), ctx());
+      await withdrawTeamCopy(ids[0], personOf('root'), ctx());
       expect((await listShelves(universes.a, personOf('member'), ctx())).shelves.find((row) => row.id === shelf.id)?.itemCount).toBe(2);
       expect(await read()).toEqual([ids[2], ids[1]]);
     });
@@ -662,8 +749,9 @@ run('the team Library (real database)', () => {
       const own = await prisma.libraryItemVersion.findMany({ where: { itemId: item.id } });
       const ownKeys = own.flatMap((row) => [row.fileKey, ...(row.media as { key: string }[]).map((file) => file.key)]);
       expect(ownKeys).toHaveLength(2);
-      expect(await refused(deleteTeamCopy(item.id, personOf('member'), ctx()))).toBe('organize_required');
-      await deleteTeamCopy(item.id, personOf('editor'), ctx());
+      for (const who of ['member', 'editor', 'admin', 'scopededitor']) expect(await refused(deleteTeamCopy(item.id, personOf(who), ctx()))).toBe('manage_required');
+      expect(await prisma.libraryItem.count({ where: { id: item.id } })).toBe(1);
+      await deleteTeamCopy(item.id, personOf('root'), ctx());
       for (const key of ownKeys) expect(store.files.has(key)).toBe(false);
       for (const key of (await prisma.artifactVersion.findMany({ where: { artifactId: source.id } })).map((row) => row.fileKey)) expect(store.files.has(key)).toBe(true);
     });

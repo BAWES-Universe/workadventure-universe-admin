@@ -6,7 +6,7 @@ export const runtime = 'nodejs';
 
 /**
  * POST /api/library/items/:id/restore
- * Give members access to a withdrawn team copy again. Needs Organize.
+ * Give members access to a withdrawn team copy again. Needs Manage (the owner or an Administrator).
  *
  * Auth: ADMIN_API_TOKEN. Body: { person }. Response: { item }.
  */

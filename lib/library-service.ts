@@ -50,6 +50,7 @@ import {
   SHELF_COLLECTION,
   SHELF_START,
   START_HERE_NAME,
+  mayManage,
   mayOrganize,
   rightsOf,
   type LibraryAccess,
@@ -92,12 +93,14 @@ export async function libraryAccess(universeId: string, userId: string | null | 
     prisma.user.findUnique({ where: { id: userId }, select: { isGuest: true } }),
   ]);
   if (!universe || !user || user.isGuest) return null;
+  // Fail closed: ANY active ban that has not run out keeps someone out, whether it is from this Universe, from one of its worlds, or
+  // from everywhere. Bans are made per world (/api/ban, world safety) and do not take the membership away, so a world ban is the
+  // ban that actually happens; waiting for a Universe-wide one would let a banned member keep the Library.
   const banned = await prisma.ban.findFirst({
     where: {
       userId,
       isActive: true,
-      worldId: null,
-      OR: [{ universeId }, { universeId: null }],
+      OR: [{ universeId }, { world: { universeId } }, { universeId: null, worldId: null }],
       AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }],
     },
     select: { id: true },
@@ -106,11 +109,11 @@ export async function libraryAccess(universeId: string, userId: string | null | 
   const owner = universe.ownerId === userId;
   const member = await prisma.universeMember.findUnique({
     where: { universeId_userId: { universeId, userId } },
-    select: { roles: { select: { role: { select: { key: true, permissions: true } } } } },
+    select: { roles: { select: { allWorlds: true, role: { select: { key: true, permissions: true } } } } },
   });
   if (!owner && !member) return null;
-  const roles = (member?.roles ?? []).map((row) => row.role);
-  return { universeId, userId, owner, add: true, organize: mayOrganize(owner, roles) };
+  const roles = (member?.roles ?? []).map((row) => ({ ...row.role, allWorlds: row.allWorlds }));
+  return { universeId, userId, owner, add: true, organize: mayOrganize(owner, roles), manage: mayManage(owner, roles) };
 }
 
 interface Who {
@@ -138,6 +141,10 @@ function requireOrganize(access: LibraryAccess): void {
   if (!access.organize) throw new ArtifactError('organize_required', 403, 'Only the owner, Admins and Editors can organize the Library.');
 }
 
+function requireManage(access: LibraryAccess): void {
+  if (!access.manage) throw new ArtifactError('manage_required', 403, 'Only the owner and Administrators can withdraw, restore or delete a team copy.');
+}
+
 type ItemRow = Prisma.LibraryItemGetPayload<{ include: { shelfItems: { select: { shelfId: true } } } }>;
 
 const ITEM_INCLUDE = { shelfItems: { select: { shelfId: true } } } as const;
@@ -163,7 +170,7 @@ export interface LibraryItemView {
   latestVersion: number;
   createdAt: string;
   updatedAt: string;
-  /** Only an organizer is ever shown a withdrawn item. */
+  /** Only the owner and Administrators are ever shown a withdrawn item. */
   withdrawn: boolean;
   shelfIds: string[];
 }
@@ -463,7 +470,7 @@ export interface ListInput {
   /** Only what is on this shelf, in the shelf's order. */
   shelfId?: string | null;
   offset?: number;
-  /** An organizer also sees what was withdrawn, to restore it. */
+  /** Whoever can restore (owner, Administrators) also sees what was withdrawn. */
   includeWithdrawn?: boolean;
 }
 
@@ -482,7 +489,7 @@ export async function listTeamLibrary(input: ListInput, ctx: Context = defaultCo
   const query = cleanLine(input.query, 100);
   // `%` and `_` in what someone types are text, not wildcards
   const like = query ? likeEscape(query) : null;
-  const withdrawn = access.organize && input.includeWithdrawn === true ? {} : { withdrawnAt: null };
+  const withdrawn = access.manage && input.includeWithdrawn === true ? {} : { withdrawnAt: null };
   const where: Prisma.LibraryItemWhereInput = {
     universeId: input.universeId,
     ...withdrawn,
@@ -552,7 +559,7 @@ export async function readTeamCopyForBrick(input: { itemId: string; person: Pers
  */
 export async function withdrawTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView }> {
   const { item, who, access } = await loadForMember(itemId, person, ctx.now);
-  requireOrganize(access);
+  requireManage(access);
   await prisma.$transaction([
     prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { withdrawnAt: ctx.now, withdrawnById: who.id } }),
     prisma.libraryPass.deleteMany({ where: { itemId: item.id } }),
@@ -562,7 +569,7 @@ export async function withdrawTeamCopy(itemId: string, person: Person, ctx: Cont
 
 export async function restoreTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView }> {
   const { item, access } = await loadForMember(itemId, person, ctx.now);
-  requireOrganize(access);
+  requireManage(access);
   await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: { not: null } }, data: { withdrawnAt: null, withdrawnById: null } });
   return { item: viewOf(await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE })) };
 }
@@ -570,7 +577,7 @@ export async function restoreTeamCopy(itemId: string, person: Person, ctx: Conte
 /** Removes a team copy for good, with all its versions and files. The personal artifact it was copied from is not touched. */
 export async function deleteTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ deleted: true }> {
   const { item, access } = await loadForMember(itemId, person, ctx.now);
-  requireOrganize(access);
+  requireManage(access);
   const versions = await prisma.libraryItemVersion.findMany({ where: { itemId: item.id }, select: { fileKey: true, media: true } });
   const keys = versions.flatMap((version) => [version.fileKey, ...mediaOf(version).map((file) => file.key)]);
   await prisma.libraryItem.delete({ where: { id: item.id } });
@@ -745,6 +752,7 @@ export async function reorderShelf(input: { shelfId: string; itemIds: string[]; 
 type LibraryPassRow = { id: string; userId: string; itemId: string; cookieHash: string | null; redeemedAt: Date | null; expiresAt: Date };
 
 const libraryPassStore: PassStore = {
+  refusal: 'This page opens only where you opened it.',
   async claim(id, now, cookieHash) {
     const taken = await prisma.libraryPass.updateMany({ where: { id, redeemedAt: null }, data: { redeemedAt: now, cookieHash } });
     return taken.count === 1;
