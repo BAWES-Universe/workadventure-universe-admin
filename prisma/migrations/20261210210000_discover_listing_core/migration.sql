@@ -1,5 +1,5 @@
 -- Discover listing core (10 Dec 2026): the "On Discover" setting of an item, a listing per published version, shelves and a log.
--- Additive only: no existing table or column changes, so an older Orbit running beside this one never meets any of it.
+-- Additive only: no existing table or column changes (two indexes are added on existing tables), so an older Orbit running beside this one never meets any of it.
 
 CREATE TABLE "discover_shelves" (
     "id" TEXT NOT NULL,
@@ -46,6 +46,25 @@ CREATE TABLE "discover_items" (
       "lock_state" IN ('unlocked', 'shelf', 'none') AND (("lock_state" = 'shelf') = ("lock_shelf_id" IS NOT NULL))
     )
 );
+
+-- Universe's hold, remembered beyond its item (see the model): copies and same-content Bricks are held, and deleting the original frees nothing
+CREATE TABLE "discover_holds" (
+    "kind" VARCHAR(10) NOT NULL,
+    "key" VARCHAR(64) NOT NULL,
+    "source_id" TEXT NOT NULL,
+    "reason" VARCHAR(40) NOT NULL,
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "discover_holds_pkey" PRIMARY KEY ("kind", "key", "source_id"),
+    CONSTRAINT "discover_holds_kind" CHECK ("kind" IN ('artifact', 'content')),
+    CONSTRAINT "discover_holds_reason" CHECK ("reason" IN ('policy', 'does_not_load', 'cover_mismatch', 'details_missing'))
+);
+
+CREATE INDEX "discover_holds_source_id_idx" ON "discover_holds"("source_id");
+
+-- Looking for the copies of a page and the Bricks with the same content (the only indexes on existing tables; building them locks writes for a moment)
+CREATE INDEX "artifacts_copied_from_id_idx" ON "artifacts"("copied_from_id");
+CREATE INDEX "brick_template_versions_content_hash_idx" ON "brick_template_versions"("content_hash");
 
 CREATE UNIQUE INDEX "discover_items_artifact_id_key" ON "discover_items"("artifact_id");
 CREATE UNIQUE INDEX "discover_items_brick_template_id_key" ON "discover_items"("brick_template_id");

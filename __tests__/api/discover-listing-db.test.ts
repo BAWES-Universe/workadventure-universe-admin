@@ -712,6 +712,77 @@ run('Discover listing core, in a real database', () => {
       }
     });
 
+    it('M5: deleting the held original frees nothing: its copies stay held, and Universe lifts it from a copy', async () => {
+      const original = await artifact(sara);
+      await setArtifactDiscover(original, viewer(sara), { on: true }, ctx());
+      await publishAndList(original, sara, 3);
+      await holdListing((await listing(art(original), 3))!.id, 'policy', omar.id, NOW);
+      const copy = await artifact(omar);
+      await prisma.artifact.update({ where: { id: copy }, data: { copiedFromId: original } });
+      await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx());
+      await publishArtifact(copy, viewer(omar), { version: 2 }, ctx(at(1)));
+      expect(await stateOf(art(copy), 2)).toBe('needs_changes');
+      // A copy of the copy, made when the copy is gone too, is still held through the original's id
+      await deleteArtifact(original, viewer(sara), ctx(at(2)));
+      await setArtifactDiscover(copy, viewer(omar), { on: false }, ctx(at(3)));
+      await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx(at(4)));
+      expect(await listing(art(copy), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      expect((await listChecking(100, at(60))).some((one) => one.subjectId === copy)).toBe(false);
+      expect(await inNewFor(art(copy))).toHaveLength(0);
+      // Nobody can release the deleted original, so Universe lifts it from the copy
+      expect(await releaseHold((await listing(art(copy), 2))!.id, omar.id, at(5))).toBe(true);
+      expect(await stateOf(art(copy), 2)).toBe('checking');
+      expect(await answer(art(copy), 2)).toMatchObject({ accepted: true, state: 'on_discover' });
+    });
+
+    it('M6: a chain of copies longer than the limit is held (it fails closed), and a copy that outlived a failed hold is in no list (L15)', async () => {
+      const root = await artifact(sara);
+      let parent = root;
+      for (let depth = 0; depth < 101; depth++) {
+        const made = await prisma.artifact.create({ data: { ownerId: omar.id, makerBotId: `bot-${tag}`, makerName: 'Maker', title: 'Deep copy', kind: 'page', openScope: 'link', latestVersion: 1, copiedFromId: parent } });
+        parent = made.id;
+      }
+      const deep = await artifact(omar);
+      await prisma.artifact.update({ where: { id: deep }, data: { copiedFromId: parent } });
+      await setArtifactDiscover(deep, viewer(omar), { on: true }, ctx());
+      await publishArtifact(deep, viewer(omar), { version: 2 }, ctx(at(1)));
+      expect(await listing(art(deep), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+
+      // L15: a copy that is already listed while its original gets a hold the copy has not heard about yet (the step that tells it failed)
+      const original = await artifact(sara);
+      await setArtifactDiscover(original, viewer(sara), { on: true }, ctx());
+      await publishAndList(original, sara, 2);
+      const copy = await artifact(omar);
+      await prisma.artifact.update({ where: { id: copy }, data: { copiedFromId: original } });
+      await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx());
+      await publishAndList(copy, omar, 2);
+      expect(await inNewFor(art(copy))).toHaveLength(1);
+      await prisma.discoverHold.create({ data: { kind: 'artifact', key: original, sourceId: original, reason: 'policy' } });
+      expect(await stateOf(art(copy), 2)).toBe('on_discover');
+      expect(await inNewFor(art(copy))).toHaveLength(0);
+      await prisma.discoverHold.deleteMany({ where: { sourceId: original } });
+      expect(await inNewFor(art(copy))).toHaveLength(1);
+    });
+
+    it('M4/M5: a Brick with the same content stays held after the held template is purged, and is lifted from the new Brick', async () => {
+      const make = () => createBrick({ ownerId: sara.id, name: 'Purge twin', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
+      const first = await make();
+      const second = await make();
+      try {
+        const one = await share(first.id, sara);
+        await setTemplateDiscover(first.id, sara.id, { on: true });
+        await holdListing((await listing(tpl(one), 1))!.id, 'policy', omar.id, NOW);
+        await prisma.bot.deleteMany({ where: { id: first.id } });
+        const two = await share(second.id, sara);
+        await setTemplateDiscover(second.id, sara.id, { on: true });
+        expect(await listing(tpl(two), 1)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+        expect(await releaseHold((await listing(tpl(two), 1))!.id, omar.id, at(1))).toBe(true);
+        expect(await stateOf(tpl(two), 1)).toBe('checking');
+      } finally {
+        await prisma.bot.deleteMany({ where: { id: { in: [first.id, second.id] } } });
+      }
+    });
+
     it('L10: the sweep leaves alone what it can do nothing for (a Brick that waits deleted), so it never takes the place of what needs it', async () => {
       const brick = await createBrick({ ownerId: sara.id, name: 'Sweep Brick', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
       try {

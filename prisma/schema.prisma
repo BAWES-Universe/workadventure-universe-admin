@@ -262,6 +262,7 @@ model Artifact {
   @@index([ownerId, updatedAt])
   @@index([makerBotId])
   @@index([expiresAt])
+  @@index([copiedFromId])
   @@map("artifacts")
 }
 
@@ -1371,6 +1372,7 @@ model BrickTemplateVersion {
   template BrickTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
 
   @@id([templateId, number])
+  @@index([contentHash])
   @@map("brick_template_versions")
 }
 
@@ -4829,6 +4831,22 @@ model DiscoverListing {
   @@index([state, listedAt])
   @@index([state, checkQueuedAt])
   @@map("discover_listings")
+}
+
+// Universe's hold, remembered beyond the item it was put on, so a copy or a re-share cannot undo it and deleting the original does not free its
+// copies. kind "artifact": key = the held page's id, so every copy of it (copied_from_id, any depth) is held. kind "content": key = the content
+// hash of a held template's version, so a Brick with the same content is held. source_id = the item the hold was put on (no foreign key: it
+// outlives it). Lifted by releaseHold; one whose item is gone can be lifted from a copy.
+model DiscoverHold {
+  kind      String   @db.VarChar(10)
+  key       String   @db.VarChar(64)
+  sourceId  String   @map("source_id")
+  reason    String   @db.VarChar(40)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([kind, key, sourceId])
+  @@index([sourceId])
+  @@map("discover_holds")
 }
 
 // What changed in Discover and who changed it (a listing moved, a shelf moved, a lock set). Ids and codes only: never titles,
