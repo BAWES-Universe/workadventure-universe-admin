@@ -317,3 +317,12 @@ the statements it sends keep working against the new columns, which are all null
 227. `20261210160000_computer_job_inputs`
 228. `20261210170000_computer_job_input_claim`
 <!-- migrations:end -->
+
+### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
+
+An earlier head of that migration (`1befb20d`, only ever on the open PR #1094) also added `copying_at`. The file is back to its first form, and `20261210170000_computer_job_input_claim` adds `copying_at` and `claim_id` with `IF NOT EXISTS`, so every database reaches the same schema. `migrate deploy` (dev, production, CI) never compares file contents. A local database that applied the earlier head is told by `npm run db:migrate` (`migrate dev`) that the file changed, and offers a reset. Do not reset it: keep the data by writing the file's current checksum on its row, then migrate as usual:
+
+```sql
+UPDATE "_prisma_migrations" SET "checksum" = '51e9db0d79f1c607fc3952ed8f74cf4a03791c6b14021b7f77826d9e9ab57438' WHERE "migration_name" = '20261210160000_computer_job_inputs';
+```
+
