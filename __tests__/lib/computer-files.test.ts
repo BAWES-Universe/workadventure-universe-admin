@@ -34,4 +34,9 @@ describe('the list of files on a computer', () => {
     expect(readFilesList({ items: 'no', listedAt: 'x' })).toBeNull();
     expect(readFilesList({ items: [{ path: 'a', bytes: 1, modifiedAt: 'x' }, { path: 5 }], more: true, listedAt: 'y' })).toEqual({ items: [{ path: 'a', bytes: 1, modifiedAt: 'x' }], more: true, listedAt: 'y' });
   });
+
+  it('never lists the chat files copied onto the computer for a job (Inputs/...): they are not the person\'s own files', () => {
+    const list = parseFilesList('5\t1794679965.9\tInputs/job-1/review-pack.zip\n3\t1794679000.1\tnotes.txt\n7\t1794679001.1\tInputsAndMore/a.txt\n', NOW);
+    expect(list.items.map((entry) => entry.path)).toEqual(['notes.txt', 'InputsAndMore/a.txt']);
+  });
 });

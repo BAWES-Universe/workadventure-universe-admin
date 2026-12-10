@@ -224,7 +224,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       const row = (await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } }));
       fake.commands.length = 0;
       const done = await bringJobFiles(jobId, { links: { [row.id]: LINK } });
-      expect(done).toEqual({ ok: true, ready: [{ name: 'review-pack.zip', path: `Inputs/${jobId}/review-pack.zip` }], pending: [] });
+      expect(done).toEqual({ ok: true, ready: [{ name: 'review-pack.zip', path: `Inputs/${jobId}/review-pack.zip` }], pending: [], copying: [] });
       const copies = fake.commands.filter((entry) => entry.command.includes(`Inputs/${jobId}`));
       expect(copies).toHaveLength(1);
       expect(copies[0].command.split(LINK)).toHaveLength(2);
@@ -370,7 +370,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(states.find((row) => row.jobId === bad)?.state).toBe('copied');
       // a clean machine takes the last one at the next start, and says nothing about it
       fake.execAnswer = () => ({});
-      expect(await bringJobFiles(next.job.id, {})).toEqual({ ok: true, ready: [], pending: [] });
+      expect(await bringJobFiles(next.job.id, {})).toEqual({ ok: true, ready: [], pending: [], copying: [] });
     });
   });
 
@@ -414,6 +414,76 @@ run('a chat file on the computer for one job, in a real database', () => {
       await prisma.computerJob.deleteMany({ where: { id: started.job.id } });
       expect(await prisma.computerJobInput.count({ where: { jobId: started.job.id } })).toBe(0);
     });
+
+  describe('review fixes (Opus read of #1094)', () => {
+    async function brought(name: string) {
+      const sara = await owner(name);
+      const file = await fileOf(sara);
+      const started = await post(sara, { files: [{ ref: file.number }] });
+      if (!started.ok) throw new Error('the job did not start');
+      const jobId = started.job.id as string;
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      return { sara, file, jobId, row };
+    }
+
+    it('one copy of a file at a time: a second ask that arrives while it runs is told it is being copied, and starts no second copy', async () => {
+      const { jobId, row } = await brought('once');
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      fake.execAnswer = async (command) => {
+        if (command.includes('--max-filesize')) await gate;
+        return {};
+      };
+      fake.commands.length = 0;
+      const first = bringJobFiles(jobId, { links: { [row.id]: LINK } });
+      // the first has claimed the file (its row says copying) before the second asks
+      for (let i = 0; i < 50 && (await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state !== 'copying'; i++) await new Promise((r) => setTimeout(r, 10));
+      const second = await bringJobFiles(jobId, { links: { [row.id]: LINK } });
+      expect(second).toMatchObject({ ok: true, ready: [], pending: [], copying: ['review-pack.zip'] });
+      // asking without links says the same, and offers no new link to make
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [], pending: [], copying: ['review-pack.zip'] });
+      release();
+      expect(await first).toMatchObject({ ok: true, ready: [{ name: 'review-pack.zip' }], copying: [] });
+      expect(fake.commands.filter((entry) => entry.command.includes('--max-filesize'))).toHaveLength(1);
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
+    });
+
+    it('a copy that was claimed long ago and never finished is asked for again', async () => {
+      const { jobId, row } = await brought('stale');
+      await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'copying', copyingAt: new Date(Date.now() - 10 * 60_000) } });
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, copying: [], pending: [{ name: 'review-pack.zip' }] });
+    });
+
+    it('a copy that is already on the computer is looked at again: a file the person removed since is taken off and the job cannot go on with it', async () => {
+      const { file, jobId, row } = await brought('recheck');
+      await bringJobFiles(jobId, { links: { [row.id]: LINK } });
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
+      // still theirs: the answer is as before
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'review-pack.zip' }] });
+      await prisma.botFile.delete({ where: { id: file.id } });
+      fake.commands.length = 0;
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: false, reason: 'file_failed', file: 'review-pack.zip', why: 'gone' });
+      expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(true);
+      expect(await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ state: 'failed', failWhy: 'gone' });
+    });
+
+    it('a copy left on a machine that could not be reached is taken off at the end of the next job of this Brick, even one that carries no file', async () => {
+      const sara = await owner('sweep');
+      const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Old job' });
+      if (!first.ok) throw new Error('did not start');
+      await prisma.computerJobInput.create({ data: { jobId: first.job.id, botFileId: randomUUID(), name: 'a.zip', bytes: 5, state: 'copied' } });
+      fake.failExec = true;
+      await finishJob(first.job.id, 'done');
+      fake.failExec = false;
+      expect((await prisma.computerJobInput.findFirstOrThrow({ where: { jobId: first.job.id } })).state).toBe('copied');
+      const second = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Another job' });
+      if (!second.ok) throw new Error('did not start');
+      fake.commands.length = 0;
+      await finishJob(second.job.id, 'done');
+      expect(fake.commands.some((entry) => entry.command === removeCommand(first.job.id))).toBe(true);
+      expect((await prisma.computerJobInput.findFirstOrThrow({ where: { jobId: first.job.id } })).state).toBe('removed');
+    });
+  });
   });
 });
 
@@ -559,5 +629,53 @@ describe('small rules', () => {
   it('a link is https, with no login, and only plain characters', () => {
     expect(linkOk(LINK)).toBe(true);
     for (const bad of ['http://a.test/x', 'https://a.test/x y', 'https://u:p@a.test/x', 'https://a.test/x`id`', 'https://a.test/$HOME', '', `https://a.test/${'x'.repeat(2100)}`, 5]) expect(linkOk(bad)).toBe(false);
+  });
+});
+
+describe('the copy command (Opus read of #1094)', () => {
+  it('writes a part file of its own and clears it however it ends, so two copies never share one', () => {
+    const command = copyCommand('job-12', 'a.zip', LINK, 5);
+    expect(command).toContain('p="$d/.part.$$"');
+    expect(command).toContain("trap 'rm -f -- \"$p\"' EXIT HUP INT TERM");
+    expect(command).not.toMatch(/\.part"/);
+  });
+
+  it('the python way refuses a redirect to anything but https', () => {
+    const command = copyCommand('job-13', 'a.zip', LINK, 5);
+    expect(command).toContain('class Https(urllib.request.HTTPRedirectHandler)');
+    expect(command).toContain('if not newurl.startswith("https://"): sys.exit(1)');
+    expect(command).toContain('build_opener(Https)');
+    expect(spawnSync('sh', ['-n', '-c', command]).status).toBe(0);
+  });
+
+  it('two copies of one file at the same moment each use their own part file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'two-'));
+    const home = join(dir, 'home');
+    mkdirSync(home);
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    // a curl that is slow and writes to the part file it is given
+    writeFileSync(join(bin, 'curl'), '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\nsleep 0.3\nhead -c 5 /dev/zero > "$out"\n');
+    chmodSync(join(bin, 'curl'), 0o755);
+    const env = envOf(home, `${bin}:/usr/bin:/bin`);
+    const results = ['a', 'b'].map(() => spawnSync('sh', ['-c', `(${copyCommand('job-14', 'a.zip', LINK, 5)}) & (${copyCommand('job-14', 'a.zip', LINK, 5)}) & wait`], { env, encoding: 'utf8' }));
+    expect(results.every((r) => r.status === 0)).toBe(true);
+    expect(readFileSync(join(home, 'Inputs', 'job-14', 'a.zip')).length).toBe(5);
+    expect(existsSync(join(home, 'Inputs', 'job-14', '.part'))).toBe(false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a copy that fails leaves no part file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fail-'));
+    const home = join(dir, 'home');
+    mkdirSync(home);
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'curl'), '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\nhead -c 3 /dev/zero > "$out"\nexit 22\n');
+    chmodSync(join(bin, 'curl'), 0o755);
+    const result = spawnSync('sh', ['-c', copyCommand('job-15', 'a.zip', LINK, 5)], { env: envOf(home, `${bin}:/usr/bin:/bin`) });
+    expect(result.status).toBe(4);
+    expect(spawnSync('ls', ['-A', join(home, 'Inputs', 'job-15')], { encoding: 'utf8' }).stdout.trim()).toBe('');
+    rmSync(dir, { recursive: true, force: true });
   });
 });

@@ -41,6 +41,7 @@ import { reconcileComputers } from '@/lib/computer-reconcile';
 import { bringBackFromCold, coldStep, dropColdCopiesIfNewer } from '@/lib/computer-cold';
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
 import { removeCommand } from '@/lib/computer-job-files';
+import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
 import { computersArePaused } from '@/lib/capability-pause';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
@@ -3388,28 +3389,32 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
 }
 
 /**
- * The files a finished job made are moved off its machine for the person's chat (lib/computer-file-cards), while it is still awake for the job. It runs before
- * the job's ending is closed, and a "done" message is told only after that, so the cards are never missed. Returns the whole seconds it took, already added to
- * the job's time (the machine was held for them). Never throws: a machine that cannot be read only means no cards.
- */
-/**
  * Takes the chat files copied for a job off its computer, and says so on their rows (file reading, step 5). Best effort and never throws: a machine that cannot be reached leaves the copy for the
- * next job's start on this Brick, which removes the copies of jobs that are over (`bringJobFiles`). Only the job's own folder is touched.
+ * end of the next job on this Brick (or the next ask of a job that brings a file), which takes off the copies of jobs that are over (`sweepLeftoverInputs`). Only the job's own folder is touched.
+ * A copy that is still running when the job ends is also taken: its row is `copying` here, and the copy checks its own row when it is done (see `bringJobFiles`).
  */
 async function removeJobInputs(jobId: string, botId: string): Promise<void> {
   try {
-    const rows = await prisma.computerJobInput.count({ where: { jobId, state: { in: ['pending', 'copied', 'failed'] } } });
-    if (rows === 0) return;
     const row = await prisma.brickComputer.findUnique({ where: { botId } });
     const provider = providerFor(row);
     if (!row?.providerRef || !provider || row.machine !== 'working') return;
-    const answer = await provider.exec(row.providerRef, removeCommand(jobId), { timeoutMs: 30_000 });
-    if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copied', 'failed'] } }, data: { state: 'removed' } });
+    const own = await prisma.computerJobInput.count({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } } });
+    if (own > 0) {
+      const answer = await provider.exec(row.providerRef, removeCommand(jobId), { timeoutMs: 30_000 });
+      if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } }, data: { state: 'removed' } });
+    }
+    // Whatever an earlier job of this Brick left because its machine could not be reached then
+    await sweepLeftoverInputs(botId, provider, row.providerRef, jobId);
   } catch (error) {
     console.error('[Computer] Could not remove the copied files of a job:', error instanceof Error ? error.message : 'unknown');
   }
 }
 
+/**
+ * The files a finished job made are moved off its machine for the person's chat (lib/computer-file-cards), while it is still awake for the job. It runs before
+ * the job's ending is closed, and a "done" message is told only after that, so the cards are never missed. Returns the whole seconds it took, already added to
+ * the job's time (the machine was held for them). Never throws: a machine that cannot be read only means no cards.
+ */
 async function handOverJobFiles(job: { id: string; botId: string; personId: string; title: string; writes: boolean }, now: Date): Promise<number> {
   // While it waits (and as it takes its turn) the job says so, so the machine is not rested and its ending is not told in a gap between two hand-overs
   const beat = () => prisma.computerJob.updateMany({ where: { id: job.id }, data: { handOverAliveAt: new Date() } }).then(() => undefined, () => undefined);

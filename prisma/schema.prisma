@@ -4484,8 +4484,9 @@ model ComputerJobInput {
   // The file's own name and size as Orbit recorded them when the person said yes (a name is only text: it is never put in a command as it is)
   name       String    @db.VarChar(255)
   bytes      Int
-  // pending (not copied yet) | copied | failed (could not be copied: `failWhy`) | removed (the copy was taken off the machine at the end of the job)
+  // pending (not copied yet) | copying (one copy is running now: claimed at `copyingAt`, so a second ask never starts a second copy) | copied | failed (could not be copied: `failWhy`) | removed (the copy was taken off the machine at the end of the job)
   state      String    @default("pending") @db.VarChar(10)
+  copyingAt  DateTime? @map("copying_at")
   failWhy    String?   @map("fail_why") @db.VarChar(20)
   createdAt  DateTime  @default(now()) @map("created_at")
   copiedAt   DateTime? @map("copied_at")

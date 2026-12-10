@@ -33,6 +33,8 @@ export function parseFilesList(stdout: string, now: Date): FilesList {
     const path = parts[2];
     if (!Number.isFinite(bytes) || bytes < 0 || !Number.isFinite(seconds) || seconds <= 0) continue;
     // eslint-disable-next-line no-control-regex
+    // The chat files copied onto the computer for a job (`Inputs/<job>/...`) are not the person's own files: they never show in the list, and are taken off when the job ends
+    if (path.startsWith('Inputs/')) continue;
     if (!path || path.length > PATH_MAX || path.startsWith('/') || path.split('/').includes('..') || /[\u0000-\u001f\u007f]/.test(path)) continue;
     seen++;
     if (items.length < FILES_LIST_MAX) items.push({ path, bytes: Math.trunc(bytes), modifiedAt: new Date(Math.trunc(seconds) * 1000).toISOString() });

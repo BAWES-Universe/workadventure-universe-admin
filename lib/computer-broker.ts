@@ -13,6 +13,7 @@ import type { TurnEvent } from '@/lib/agent37/turn-events';
 import { gitLoginCommand, jobGitAccess, NO_GIT_COMMAND, relayBase } from '@/lib/github/git-login';
 import { carriedOnFrom } from '@/lib/computer-continue';
 import { checkFileById, copiedPath, copyCommand, failureOfExit, linkOk, removeCommand, type CopyFailure } from '@/lib/computer-job-files';
+import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 
 /**
  * The broker (build handoff v2, section 5): how the bot server's runner reaches a computer without ever holding Agent37's key.
@@ -781,23 +782,27 @@ export async function reattachJobTurn(jobId: string, signal?: AbortSignal, owner
 // ---------- Chat files onto the computer (file reading, step 5) ----------
 
 export type Brought =
-  /** `ready`: the copies that are on the computer (name, and where from the home folder). `pending`: the files still to copy: the runner makes a link for each from `store` and asks again with the links. */
-  | { ok: true; ready: Array<{ name: string; path: string }>; pending: Array<{ id: string; name: string; bytes: number; store: { bucket: string; fileId: string } | { url: string } | null }>; cleanup?: 'incomplete' }
+  /**
+   * `ready`: the copies that are on the computer (name, and where from the home folder). `pending`: the files still to copy: the runner makes a link for each from `store` and asks again with the links.
+   * `copying`: the names of files whose copy is running right now (a copy is claimed by one request only: asking again without links tells how it is going, and never starts a second copy).
+   */
+  | { ok: true; ready: Array<{ name: string; path: string }>; pending: Array<{ id: string; name: string; bytes: number; store: { bucket: string; fileId: string } | { url: string } | null }>; copying: string[]; cleanup?: 'incomplete' }
   /** A file could not be put on the computer: the job cannot go on as asked. `file` is its name (for the person's words), `why` says which kind of trouble. Nothing else of the file is told. */
   | { ok: false; reason: 'file_failed'; file: string; why: CopyFailure }
   | NotLive;
 
 /** One copy may take the machine this long (the command stops itself earlier: 200 s of download). */
-const COPY_MS = 240_000;
-/** Cleanup of leftover copies of ended jobs: this many folders in a page, and at most this many pages in one request (more is left for the next start and said so). */
-const CLEANUP_PAGE = 10;
-const CLEANUP_PAGES = 5;
+export const COPY_MS = 240_000;
+/** A copy claimed longer ago than this is taken for lost (its request died): the file is asked for again. */
+const COPY_STALE_MS = COPY_MS + 60_000;
 
 /**
- * The runner asks, before it readies the machine for the first turn, for the chat files this job was started with:
- *  - without `links`: which files are still to copy (with where each is kept, so the bot server can make a fresh link), and which copies are already on the machine;
- *  - with `links` (one per file row, made by the bot server a moment before): Orbit checks each file AGAIN against its own records (still the person's own file, still there, same size rules), has the computer
- *    download it into the job's own folder, checks the size is the recorded one, and keeps the row's state. A copy that fails stops here: the runner ends the job and names the file.
+ * The runner asks, before it readies the machine for the first turn (and again when it takes a job up after a pause), for the chat files this job was started with:
+ *  - without `links`: which files are still to copy (with where each is kept, so the bot server can make a fresh link), which copies are on the machine, and which are being copied now. Every copy that is
+ *    on the machine is looked at AGAIN against Orbit's own record: a file the person removed, or that is no longer theirs, is taken off the machine and answered `file_failed`;
+ *  - with `links` (one per file row, made by the bot server a moment before): Orbit claims each file for ONE copy, checks it again against its own records (still the person's own file, still there, same size rules),
+ *    has the computer download it into the job's own folder, checks the size is the recorded one, and keeps the row's state. A copy that fails stops here: the runner ends the job and names the file.
+ *    A file another request is copying already is not copied twice: it is answered under `copying`.
  * Only a job Brick holds, for the runner that owns it (the same rule as `prepareJob`). The link is only ever in the one command that fetches it.
  */
 export async function bringJobFiles(jobId: string, input: { epoch?: number | null; links?: Record<string, string> }, now: Date = new Date()): Promise<Brought> {
@@ -805,41 +810,35 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   if (!live.ok) return live;
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { botId: true, personId: true } });
   if (!job) return { ok: false, reason: 'not_found' };
-  // Copies a job left on this Brick's computer when it ended while the machine could not be reached (it is taken off at the next start on the same computer): only jobs that are over, only their own folders.
-  // Taken in bounded pages until none is left, so a backlog of more than one page is not reported as clean; a folder that could not be removed keeps its rows (it is tried at the next start) and is not asked
-  // again in this request, so a failing machine never makes this loop
+  // Copies a job left on this Brick's computer when it ended while the machine could not be reached: only jobs that are over, only their own folders (also taken at the end of any job, see `removeJobInputs`)
   let incomplete = false;
-  if (input.links === undefined) {
-    const tried: string[] = [];
-    for (let page = 0; page < CLEANUP_PAGES; page++) {
-      const left = await prisma.computerJobInput.findMany({
-        where: { state: { in: ['pending', 'copied', 'failed'] }, job: { botId: job.botId, status: { in: ['done', 'stopped', 'failed'] }, id: { notIn: [jobId, ...tried] } } },
-        select: { jobId: true },
-        distinct: ['jobId'],
-        take: CLEANUP_PAGE,
-      });
-      if (left.length === 0) break;
-      for (const { jobId: over } of left) {
-        tried.push(over);
-        const answer = await live.provider.exec(live.job.ref, removeCommand(over), { timeoutMs: 30_000 }).catch(() => null);
-        if (answer?.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId: over, state: { in: ['pending', 'copied', 'failed'] } }, data: { state: 'removed' } });
-        else incomplete = true;
-      }
-      if (page === CLEANUP_PAGES - 1) incomplete = true;
-    }
-  }
-  const rows = await prisma.computerJobInput.findMany({ where: { jobId, state: { in: ['pending', 'copied', 'failed'] } }, orderBy: { createdAt: 'asc' } });
+  if (input.links === undefined) incomplete = await sweepLeftoverInputs(job.botId, live.provider, live.job.ref, jobId);
+  // A copy whose request died (it was claimed long ago and never finished) is asked for again
+  await prisma.computerJobInput.updateMany({ where: { jobId, state: 'copying', copyingAt: { lt: new Date(now.getTime() - COPY_STALE_MS) } }, data: { state: 'pending', copyingAt: null } });
+  const rows = await prisma.computerJobInput.findMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } }, orderBy: { createdAt: 'asc' } });
   // A copy that failed before (its answer was lost, or the runner asks again) is answered as it was: the file was never copied, and nothing says it was
   const failedBefore = rows.find((row) => row.state === 'failed');
   if (failedBefore) return { ok: false, reason: 'file_failed', file: failedBefore.name, why: (failedBefore.failWhy as CopyFailure | null) ?? 'machine' };
+  const markFailed = async (id: string, from: string[], why: CopyFailure) => prisma.computerJobInput.updateMany({ where: { id, state: { in: from } }, data: { state: 'failed', failWhy: why, copyingAt: null } });
+  // Every copy already on the machine is still the person's own file, and still there: a file removed (or forgotten) since is taken off the machine and the job cannot go on with it
+  for (const row of rows.filter((candidate) => candidate.state === 'copied')) {
+    const checked = await checkFileById(job.botId, job.personId, row.botFileId, now);
+    if (!checked.ok) {
+      const why: CopyFailure = checked.reason === 'file_gone' ? 'gone' : 'not_yours';
+      await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
+      await markFailed(row.id, ['copied'], why);
+      return { ok: false, reason: 'file_failed', file: row.name, why };
+    }
+  }
   const ready: Array<{ name: string; path: string }> = rows.filter((row) => row.state === 'copied').map((row) => ({ name: row.name, path: copiedPath(jobId, row.name) }));
+  const copying: string[] = rows.filter((row) => row.state === 'copying').map((row) => row.name);
   const pending: Extract<Brought, { ok: true }>['pending'] = [];
   for (const row of rows.filter((candidate) => candidate.state === 'pending')) {
     // The file is looked at again here, from Orbit's own record: removed since, or no longer this person's, it is not copied
     const checked = await checkFileById(job.botId, job.personId, row.botFileId, now);
     if (!checked.ok) {
       const why: CopyFailure = checked.reason === 'file_gone' ? 'gone' : 'not_yours';
-      await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'failed', failWhy: why } });
+      await markFailed(row.id, ['pending'], why);
       return { ok: false, reason: 'file_failed', file: row.name, why };
     }
     const link = input.links?.[row.id];
@@ -848,10 +847,16 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       continue;
     }
     const fail = async (why: CopyFailure): Promise<Brought> => {
-      await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'failed', failWhy: why } });
+      await markFailed(row.id, ['pending', 'copying'], why);
       return { ok: false, reason: 'file_failed', file: row.name, why };
     };
     if (!linkOk(link)) return fail('link');
+    // ONE request copies a file: whoever claims the row (pending -> copying) runs the copy; another that asks while it runs is told it is being copied, and never starts a second one
+    const claimed = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'copying', copyingAt: new Date() } });
+    if (claimed.count === 0) {
+      copying.push(row.name);
+      continue;
+    }
     let code: number;
     try {
       // The recorded size is the one the person's file had when they said yes: a copy of another size is not used
@@ -861,13 +866,14 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       return fail('machine');
     }
     if (code !== 0) return fail(failureOfExit(code));
-    const marked = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'copied', copiedAt: new Date(), failWhy: null } });
-    if (marked.count === 0) {
-      // The job ended (and its copies were marked removed) while this copy ran: the file this command put there is taken off again, and nothing is reported as ready
+    const marked = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'copying' }, data: { state: 'copied', copiedAt: new Date(), copyingAt: null, failWhy: null } });
+    // The job ended (and its copies were marked removed) while this copy ran, or it is no longer Brick's to act on: the file this command put there is taken off again, and nothing is reported as ready
+    const still = marked.count === 0 ? null : await liveJob(jobId, { epoch: input.epoch ?? undefined });
+    if (marked.count === 0 || !still?.ok) {
       await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
       return { ok: false, reason: 'not_running' };
     }
     ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
   }
-  return { ok: true, ready, pending, ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };
+  return { ok: true, ready, pending, copying, ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };
 }
