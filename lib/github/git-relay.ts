@@ -299,6 +299,10 @@ async function packOf(body: Buffer, contentEncoding: 'gzip' | null, packAt: numb
 }
 
 /** The default branch's tip on GitHub, or null when the repository has none (or it can't be read: then unsure follows). */
+/** GitHub's own words for a repository with no commits yet, on a git data read. */
+const emptyRepositoryMessage = (data: unknown): boolean =>
+  typeof data === 'object' && data !== null && (data as { message?: unknown }).message === 'Git Repository is empty.';
+
 async function defaultTipOf(repo: string, token: string, fetchImpl: FetchLike): Promise<string | null> {
   const get = repoGet(repo, token, fetchImpl);
   const about = await get<{ default_branch?: string }>('');
@@ -307,6 +311,9 @@ async function defaultTipOf(repo: string, token: string, fetchImpl: FetchLike): 
   const ref = await get<{ object?: { sha?: string } }>(`/git/ref/heads/${about.data.default_branch.split('/').map(encodeURIComponent).join('/')}`);
   if (ref.status === 401) throw new WorkflowReadRefused(ref);
   if (ref.status === 404) return null;
+  // A repository with no commits yet: GitHub answers its ref read with 409 "Git Repository is empty." (the empty baseline, as a missing
+  // branch is). GitHub gives 409 for other states too (a repository still being made), so only that message counts; any other stays unsure
+  if (ref.status === 409 && emptyRepositoryMessage(ref.data)) return null;
   if (!ref.ok || typeof ref.data.object?.sha !== 'string') throw new Error('no tip');
   return ref.data.object.sha;
 }
@@ -474,13 +481,20 @@ export async function relayGit(
       throw error;
     }
   };
+  // A refusal that comes only from the owner's choice for workflows (Off, or Asks first on a computer) waits for the job's last read when
+  // there is one: a choice changed while the push was read decides this push, on the same reading. Unsure, a revoked job and a repository
+  // key are never held back
+  let choiceStop: string | null = null;
+  const canRecheck = target.step === 'git-receive-pack' && !!input.recheck;
   if (checkedPush) {
     const stop = await workflowStopOf(pass);
     if (stop === 'token_refused') {
       const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
       return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
     }
-    if (stop) return { status: 'refused', message: stop, response: rejectedPush(checkedPush.updates, stop, checkedPush.capabilities) };
+    const byChoice = stop !== null && !token.repoKey && (stop === WORKFLOW_WORDS.computer || stop === WORKFLOW_WORDS.off(pass.brick));
+    if (stop && byChoice && canRecheck) choiceStop = stop;
+    else if (stop) return { status: 'refused', message: stop, response: rejectedPush(checkedPush.updates, stop, checkedPush.capabilities) };
   }
   // A new branch was judged against the default branch's tip, and a git push can't hold another branch still: it is read once more right
   // before the push goes, and a tip that moved means what was checked is not what this pushes
@@ -513,6 +527,9 @@ export async function relayGit(
         return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
       }
       if (workflows) return { status: 'refused', message: workflows, response: rejectedPush(checkedPush.updates, workflows, checkedPush.capabilities) };
+    } else if (checkedPush && choiceStop) {
+      // The choice is as it was: its refusal stands
+      return { status: 'refused', message: choiceStop, response: rejectedPush(checkedPush.updates, choiceStop, checkedPush.capabilities) };
     }
     return null;
   };

@@ -106,7 +106,7 @@ const FILE_MODES: ReadonlySet<string> = new Set(['100644', '100755']);
  * A root `.github` that is a symlink or a submodule points at something this can't read, so nothing can be sure (null). No workflows is
  * the empty line. Null when a tree on the way cannot be read.
  */
-async function workflowsLine(root: TreeEntry[], tree: (id: string) => Promise<TreeEntry[] | null>): Promise<string | null> {
+async function workflowsLine(root: TreeEntry[], workflowsIn: (id: string) => Promise<TreeEntry[] | null>): Promise<string | null> {
   const parts: string[] = [];
   for (const github of root.filter((entry) => entry.name.toLowerCase() === '.github')) {
     if (!isFolder(github)) {
@@ -114,9 +114,10 @@ async function workflowsLine(root: TreeEntry[], tree: (id: string) => Promise<Tr
       parts.push(`${github.name} ${github.mode} ${github.id}`);
       continue;
     }
-    const inside = await tree(github.id);
+    const inside = await workflowsIn(github.id);
     if (!inside) return null;
-    for (const entry of inside) if (entry.name.toLowerCase() === 'workflows') parts.push(`${github.name}/${entry.name} ${entry.mode} ${entry.id}`);
+    // The root folder's own name goes in each line (from this root), so a name that changes only in case is still a change
+    for (const entry of inside) parts.push(`${github.name}/${entry.name} ${entry.mode} ${entry.id}`);
   }
   return parts.sort().join('\n');
 }
@@ -137,6 +138,10 @@ class Reader {
   private lookups = 0;
   private readonly trees = new Map<string, TreeEntry[] | null>();
   private readonly roots = new Map<string, string | null>();
+  /** The `workflows` entries of each `.github` folder read, by the folder's id: many roots share one `.github`, filtered once. */
+  private readonly workflows = new Map<string, TreeEntry[] | null>();
+  /** Set for a merge: GitHub's rate limit on any of its reads gets the tool's own words (WorkflowReadDenied), not "still preparing". */
+  rateLimitIsDenied = false;
 
   constructor(
     private readonly get: RepoGet,
@@ -154,6 +159,7 @@ class Reader {
     if (this.lookups > MAX_LOOKUPS) throw new TooMany();
     const answer = await this.get<T>(path);
     if (answer.status === 401) throw new WorkflowReadRefused(answer);
+    if (this.rateLimitIsDenied && answer.rateLimited) throw new WorkflowReadDenied(answer);
     return answer;
   }
 
@@ -178,7 +184,15 @@ class Reader {
   }
 
   async tree(id: string): Promise<TreeEntry[] | null> {
-    if (this.trees.has(id)) return this.trees.get(id) ?? null;
+    if (this.trees.has(id)) {
+      const cached = this.trees.get(id) ?? null;
+      if (cached) return cached;
+      // A miss kept from earlier (GitHub did not have it) is looked for in the pack once more: a tree the push made as a delta of another
+      // base is put together only when that base is given, which may come after the miss. GitHub is not asked again
+      const rebuilt = this.fromPack(id);
+      if (rebuilt) this.trees.set(id, rebuilt);
+      return rebuilt ?? null;
+    }
     let entries = this.fromPack(id);
     if (entries === undefined) {
       entries = await this.fromGitHub(id);
@@ -215,9 +229,20 @@ class Reader {
     return parents.every((sha): sha is string => typeof sha === 'string' && HEX40.test(sha)) ? { tree: root, parents } : null;
   }
 
+  /** The `workflows` entries (any case) of a `.github` folder, filtered once for each folder id. */
+  private async workflowsIn(id: string): Promise<TreeEntry[] | null> {
+    const kept = this.workflows.get(id);
+    if (kept) return kept;
+    const inside = await this.tree(id);
+    const found = inside ? inside.filter((entry) => entry.name.toLowerCase() === 'workflows') : null;
+    // Only a folder that was read is kept: one that could not be read yet may be put together later (tree() above)
+    if (found) this.workflows.set(id, found);
+    return found;
+  }
+
   async lineOfTree(root: string): Promise<string | null> {
     const entries = await this.tree(root);
-    return entries ? workflowsLine(entries, (id) => this.tree(id)) : null;
+    return entries ? workflowsLine(entries, (id) => this.workflowsIn(id)) : null;
   }
 
   /** Whether two commits hold the same workflows. */
@@ -293,6 +318,8 @@ export async function mergeVerdict(
   wait: (ms: number) => Promise<void> = mergeWait,
 ): Promise<{ verdict: WorkflowVerdict; head: string | null; base?: MergeBase; why?: MergeUnsure }> {
   const reader = new Reader(get);
+  // A rate limit on any read of the merge (the base, the test merge, its trees) is GitHub's limit, said as such: never "still preparing"
+  reader.rateLimitIsDenied = true;
   let head: string | null = null;
   let base: MergeBase | undefined;
   let why: MergeUnsure | undefined;

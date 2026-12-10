@@ -6,7 +6,9 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, renameSync, symlinkSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import { deflateSync } from 'node:zlib';
 import { join, dirname } from 'node:path';
 import type { GitHubAnswer } from '@/lib/github/api';
 import { PackObjects } from '@/lib/github/pack-commits';
@@ -232,6 +234,59 @@ describe('a push, from its own pack', () => {
     await expect(pushVerdict(repo.gitHub([base]), [{ oldId: base, newId: 'e'.repeat(40) }], repo.pack(base, [base]), async () => base)).resolves.toBe('unsure');
   });
 
+  it('puts a tree together after GitHub had no copy of it, when a later base completes the pack’s chain of deltas', async () => {
+    // A hand-made pack: tree X is a delta of tree B, which is itself in the pack as a delta of tree E (GitHub has E). Reading X first asks
+    // GitHub for B too (it has none); E then completes B and X. B, read next, must come from the pack, not from that earlier miss
+    const hash = (type: string, data: Buffer) => createHash('sha1').update(Buffer.concat([Buffer.from(`${type} ${data.length}\0`), data])).digest('hex');
+    const treeOf = (blob: string) => Buffer.concat([Buffer.from('100644 a.txt\0'), Buffer.from(blob.repeat(40), 'hex')]);
+    const [treeE, treeB, treeX] = [treeOf('c'), treeOf('d'), treeOf('e')];
+    const [e, b, x] = [hash('tree', treeE), hash('tree', treeB), hash('tree', treeX)];
+    const commitText = (tree: string, parent: string) => Buffer.from(`tree ${tree}\nparent ${parent}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nm\n`);
+    const onGitHub = 'f'.repeat(40);
+    const first = commitText(x, onGitHub);
+    const firstId = hash('commit', first);
+    const second = commitText(b, firstId);
+    const secondId = hash('commit', second);
+    const varint = (n: number) => {
+      const out: number[] = [];
+      do {
+        let byte = n & 0x7f;
+        n >>>= 7;
+        if (n) byte |= 0x80;
+        out.push(byte);
+      } while (n);
+      return Buffer.from(out);
+    };
+    // A delta that inserts the whole result (valid git, whatever the base holds)
+    const deltaOf = (base: Buffer, result: Buffer) => Buffer.concat([varint(base.length), varint(result.length), Buffer.from([result.length]), result]);
+    const header = (type: number, size: number) => {
+      const out = [(type << 4) | (size & 15) | (size > 15 ? 0x80 : 0)];
+      for (let rest = size >>> 4; rest; rest >>>= 7) out.push((rest & 0x7f) | (rest >>> 7 ? 0x80 : 0));
+      return Buffer.from(out);
+    };
+    const whole = (type: number, data: Buffer) => Buffer.concat([header(type, data.length), deflateSync(data)]);
+    const refDelta = (baseId: string, delta: Buffer) => Buffer.concat([header(7, delta.length), Buffer.from(baseId, 'hex'), deflateSync(delta)]);
+    const body = Buffer.concat([
+      Buffer.from('PACK'),
+      Buffer.from([0, 0, 0, 2, 0, 0, 0, 4]),
+      whole(1, first),
+      whole(1, second),
+      refDelta(b, deltaOf(treeB, treeX)),
+      refDelta(e, deltaOf(treeE, treeB)),
+    ]);
+    const pack = Buffer.concat([body, createHash('sha1').update(body).digest()]);
+    const asked: string[] = [];
+    const github = (async (path: string) => {
+      asked.push(path);
+      if (path === `/git/commits/${onGitHub}`) return answer(200, { sha: onGitHub, tree: { sha: e }, parents: [] });
+      if (path === `/git/trees/${e}`) return answer(200, { sha: e, truncated: false, tree: [{ path: 'a.txt', mode: '100644', sha: 'c'.repeat(40) }] });
+      return answer(404, { message: 'Not Found' });
+    }) as RepoGet;
+    await expect(pushVerdict(github, [{ oldId: onGitHub, newId: secondId }], pack, async () => onGitHub)).resolves.toBe('same');
+    // GitHub was asked for B once (the miss), never again once the pack had it
+    expect(asked.filter((path) => path === `/git/trees/${b}`)).toHaveLength(1);
+  });
+
   it('passes a token GitHub turned away on, never as unsure', async () => {
     repo.write('src/a.ts', 'x\n');
     const tip = repo.commit('code');
@@ -240,6 +295,27 @@ describe('a push, from its own pack', () => {
 });
 
 describe('Make a branch from another commit', () => {
+  it('reads a .github folder shared by several roots once, and still sees its root name change only in case', async () => {
+    const [lower, upper, other, folder, flows] = ['1', '2', '3', '4', '5'].map((digit) => digit.repeat(40));
+    const roots: Record<string, { name: string; extra: string }> = { a: { name: '.github', extra: 'c' }, b: { name: '.GitHub', extra: 'c' }, c: { name: '.github', extra: 'd' } };
+    const rootIds: Record<string, string> = { a: lower, b: upper, c: other };
+    const asked: string[] = [];
+    const get = (async (path: string) => {
+      asked.push(path);
+      const commit = /^\/git\/commits\/([abc])\1{39}$/.exec(path);
+      if (commit) return answer(200, { sha: commit[1].repeat(40), tree: { sha: rootIds[commit[1]] }, parents: [] });
+      for (const [key, id] of Object.entries(rootIds)) {
+        if (path === `/git/trees/${id}`) return answer(200, { sha: id, truncated: false, tree: [{ path: roots[key].name, mode: '040000', sha: folder }, { path: 'README.md', mode: '100644', sha: roots[key].extra.repeat(40) }] });
+      }
+      if (path === `/git/trees/${folder}`) return answer(200, { sha: folder, truncated: false, tree: [{ path: 'workflows', mode: '040000', sha: flows }, { path: 'dependabot.yml', mode: '100644', sha: 'e'.repeat(40) }] });
+      return answer(404, { message: 'Not Found' });
+    }) as RepoGet;
+    // Only the root's name changed case: a change (GitHub reads .github in any case, but the line keeps the root's own name)
+    await expect(newBranchVerdict(get, 'b'.repeat(40), 'a'.repeat(40))).resolves.toBe('changes');
+    // Another file changed, the same .github: the same workflows
+    await expect(newBranchVerdict(get, 'c'.repeat(40), 'a'.repeat(40))).resolves.toBe('same');
+  });
+
   it('compares where it starts with the default branch’s tip', async () => {
     const repo = new Repo();
     try {
@@ -352,6 +428,24 @@ describe('Merge a pull request', () => {
     await expect(mergeVerdict(forbidden, 7)).rejects.toBeInstanceOf(WorkflowReadDenied);
     const limited = (async () => ({ ...answer(403, { message: 'API rate limit exceeded' }), rateLimited: true })) as RepoGet;
     await expect(mergeVerdict(limited, 7)).rejects.toMatchObject({ answer: { rateLimited: true } });
+  });
+
+  it('answers GitHub’s rate limit on any read of the merge (the test merge, the base) with the limit’s own refusal, never "still preparing"', async () => {
+    const [head, merged, onto, root] = ['1', '2', '3', '4'].map((digit) => digit.repeat(40));
+    const limited = { ...answer(403, { message: 'API rate limit exceeded' }), rateLimited: true };
+    const pull = answer(200, { head: { sha: head }, base: { ref: 'main', sha: onto }, merge_commit_sha: merged, mergeable: true });
+    const noWait = async () => undefined;
+    // The base branch's tip can't be read for the limit
+    const tipLimited = (async (path: string) => {
+      if (path === '/pulls/7') return pull;
+      if (path === `/git/commits/${merged}`) return answer(200, { sha: merged, tree: { sha: root }, parents: [{ sha: onto }, { sha: head }] });
+      if (path === '/git/ref/heads/main') return limited;
+      return answer(404, { message: 'Not Found' });
+    }) as RepoGet;
+    await expect(mergeVerdict(tipLimited, 7, noWait)).rejects.toMatchObject({ answer: { rateLimited: true } });
+    // The test merge itself can't be read for the limit
+    const commitLimited = (async (path: string) => (path === '/pulls/7' ? pull : limited)) as RepoGet;
+    await expect(mergeVerdict(commitLimited, 7, noWait)).rejects.toBeInstanceOf(WorkflowReadDenied);
   });
 
   it('sees a workflow put back by a head that merges older base commits in (a merge base alone could hide it)', async () => {

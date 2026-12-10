@@ -704,6 +704,73 @@ describe('looking at the sign-in again before a push goes to GitHub', () => {
     expect(order).toEqual(['recheck', 'github tools', 'github main', 'github tools', 'github main', 'recheck', 'github git-receive-pack']);
   });
 
+  /** A push of a new branch at b… (a commit GitHub has, so the pack is empty), with GitHub played from a small table of answers. */
+  const emptyPackPush = () => {
+    const head = Buffer.concat([Buffer.from('PACK'), Buffer.from([0, 0, 0, 2, 0, 0, 0, 0])]);
+    return Buffer.concat([newBranch.subarray(0, newBranch.indexOf('PACK')), head, crypto.createHash('sha1').update(head).digest()]);
+  };
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const B = 'b'.repeat(40);
+  const A = 'a'.repeat(40);
+  const [rootA, rootB, githubFolder, workflowsFolder] = ['1', '2', '3', '4'].map((digit) => digit.repeat(40));
+  const tableGitHub = (mainRef: () => Response, pushed: string[] = []) =>
+    (async (url: string) => {
+      const at = new URL(String(url));
+      if (at.host === 'github.com') {
+        pushed.push(at.pathname);
+        return new Response('', { status: 200 });
+      }
+      const rest = at.pathname.replace('/repos/acme/tools', '');
+      if (rest === '') return json(200, { default_branch: 'main' });
+      if (rest === '/git/ref/heads/main') return mainRef();
+      if (rest === `/git/commits/${A}`) return json(200, { sha: A, tree: { sha: rootA }, parents: [] });
+      if (rest === `/git/commits/${B}`) return json(200, { sha: B, tree: { sha: rootB }, parents: [] });
+      if (rest === `/git/trees/${rootA}`) return json(200, { sha: rootA, truncated: false, tree: [{ path: 'README.md', mode: '100644', sha: 'c'.repeat(40) }] });
+      // b… adds a workflow next to the readme
+      if (rest === `/git/trees/${rootB}`)
+        return json(200, { sha: rootB, truncated: false, tree: [{ path: '.github', mode: '040000', sha: githubFolder }, { path: 'README.md', mode: '100644', sha: 'c'.repeat(40) }] });
+      if (rest === `/git/trees/${githubFolder}`) return json(200, { sha: githubFolder, truncated: false, tree: [{ path: 'workflows', mode: '040000', sha: workflowsFolder }] });
+      return json(404, { message: 'Not Found' });
+    }) as unknown as typeof fetch;
+
+  it('takes an empty repository (GitHub’s 409 "Git Repository is empty.") as having no default tip yet; any other 409 is not sure', async () => {
+    const pushed: string[] = [];
+    // A first push with no workflow, while Change workflow files asks first: compared with nothing, it changes none, so it goes
+    const empty = () => json(409, { message: 'Git Repository is empty.', documentation_url: 'https://docs.github.com/rest/git/refs#get-a-reference' });
+    const noWorkflow = (async (url: string) => {
+      const rest = new URL(String(url)).pathname.replace('/repos/acme/tools', '');
+      if (rest === `/git/commits/${B}`) return json(200, { sha: B, tree: { sha: rootA }, parents: [] });
+      return tableGitHub(empty, pushed)(url);
+    }) as unknown as typeof fetch;
+    const asksFirst = { ...PASS, workflows: 'asksFirst' as const };
+    expect(await push(async () => asksFirst, asksFirst, noWorkflow, emptyPackPush())).toMatchObject({ status: 'pass' });
+    expect(pushed).toEqual(['/acme/tools.git/git-receive-pack']);
+    // The same first push with a workflow is still a change
+    expect(await push(async () => asksFirst, asksFirst, tableGitHub(empty), emptyPackPush())).toMatchObject({ status: 'refused', message: "A computer can't ask you first, and this push changes a workflow. Nothing was pushed." });
+    // A 409 for anything else (a repository still being made, say) proves nothing: unsure, and nothing goes
+    const other = () => json(409, { message: 'Repository is being created.' });
+    const notSure = await push(async () => asksFirst, asksFirst, (async (url: string) => {
+      const rest = new URL(String(url)).pathname.replace('/repos/acme/tools', '');
+      if (rest === `/git/commits/${B}`) return json(200, { sha: B, tree: { sha: rootA }, parents: [] });
+      return tableGitHub(other)(url);
+    }) as unknown as typeof fetch, emptyPackPush());
+    expect(notSure).toMatchObject({ status: 'refused', message: "Universe couldn't check whether this changes a workflow, so nothing was changed. Try a smaller change." });
+  });
+
+  it('lets the choice for workflows as the job is read last decide: Off turned Right away while the push was read lets it go, on the same reading', async () => {
+    const tipA = () => json(200, { object: { sha: A } });
+    const off = { ...PASS, workflows: 'off' as const };
+    const pushed: string[] = [];
+    expect(await push(async () => ({ ...PASS, workflows: 'rightAway' }), off, tableGitHub(tipA, pushed), emptyPackPush())).toMatchObject({ status: 'pass' });
+    expect(pushed).toEqual(['/acme/tools.git/git-receive-pack']);
+    // Still Off when read last: Off's own words
+    expect(await push(async () => off, off, tableGitHub(tipA), emptyPackPush())).toMatchObject({ status: 'refused', message: 'Changing workflow files is off for Builder in GitHub. Nothing was changed.' });
+    // Off turned Asks first: a computer can't ask
+    expect(await push(async () => ({ ...PASS, workflows: 'asksFirst' }), off, tableGitHub(tipA), emptyPackPush())).toMatchObject({ status: 'refused', message: "A computer can't ask you first, and this push changes a workflow. Nothing was pushed." });
+    // A job that ended meanwhile is still revoked
+    expect(await push(async () => null, off, tableGitHub(tipA), emptyPackPush())).toEqual({ status: 'revoked' });
+  });
+
   it('turns down a job that may only read before git sends anything (the advertisement) and for a push sent without it', async () => {
     const readOnly = { ...PASS, readOnly: true };
     const advert = await relayGit(readOnly, { repo: 'acme/tools', step: 'info/refs' }, { method: 'GET', search: '?service=git-receive-pack', contentType: null, contentEncoding: null, gitProtocol: null, body: null }, noGitHub);
