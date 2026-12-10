@@ -64,7 +64,7 @@ export type BrickRow = {
   createdAt: Date;
   ownerId: string | null;
   /** The Brick that made this one (see BrickCard.madeBy), with what it takes to tell whether it still counts. Absent reads as none. */
-  madeByBrick?: { id: string; name: string; ownerId: string | null; roomId: string | null; deletedAt: Date | null } | null;
+  madeByBrick?: { id: string; name: string; ownerId: string | null; roomId: string | null; deletedAt: Date | null; goneAt: Date | null } | null;
 };
 
 export const CARD_SELECT = {
@@ -79,10 +79,10 @@ export const CARD_SELECT = {
   madeByBrick: MADE_BY_SELECT,
 } as const;
 
-/** The maker, when it is still a live Brick of the same person: never a deleted one, and never somebody else's. */
+/** The maker, when it is still a live Brick of the same person: never a deleted one (or one with a day it goes), and never somebody else's. */
 export function madeByOf(bot: BrickRow): { id: string; name: string } | null {
   const maker = bot.madeByBrick;
-  if (!maker || maker.deletedAt !== null || maker.roomId !== null || !bot.ownerId || maker.ownerId !== bot.ownerId) return null;
+  if (!maker || maker.deletedAt !== null || maker.goneAt !== null || maker.roomId !== null || !bot.ownerId || maker.ownerId !== bot.ownerId) return null;
   return { id: maker.id, name: maker.name };
 }
 

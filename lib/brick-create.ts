@@ -6,7 +6,7 @@ import { grantKeyAppsToNewBrick } from '@/lib/app-direct/grants';
 import type { BrickRow } from '@/lib/brick-default';
 
 /** What a row needs to say who made the Brick: the maker's name, and whether it is still one of this person's Bricks. */
-export const MADE_BY_SELECT = { select: { id: true, name: true, ownerId: true, roomId: true, deletedAt: true } } as const;
+export const MADE_BY_SELECT = { select: { id: true, name: true, ownerId: true, roomId: true, deletedAt: true, goneAt: true } } as const;
 
 /** What a new Brick starts with. Everything else is a bot's usual start. */
 export interface NewBrick {

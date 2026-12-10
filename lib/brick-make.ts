@@ -171,6 +171,10 @@ export async function makeBrickFromChat(viaBrickId: string, input: z.infer<typeo
   const lookOrMake = () =>
     prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-make:${ownerId}:${brick.name.toLowerCase()}`}))`;
+      // The Brick that asks is looked at again here, inside the transaction, and its row is held (FOR SHARE) until this one ends: a delete or a purge
+      // of it between the first look (ownerAskingThrough) and the write below can no longer make the write fail, and one that came first is answered as not found
+      const maker = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM bots WHERE id = ${viaBrickId} AND owner_id = ${ownerId} AND room_id IS NULL AND deleted_at IS NULL FOR SHARE`;
+      if (maker.length === 0) return { gone: true as const };
       if (!evenIfThere) {
         const there = await tx.bot.findFirst({
           where: { ownerId, roomId: null, deletedAt: null, name: { equals: brick.name, mode: 'insensitive' } },
@@ -187,6 +191,7 @@ export async function makeBrickFromChat(viaBrickId: string, input: z.infer<typeo
     // find the one the first of them makes, and never make two
     for (let attempt = 0; ; attempt++) {
       const outcome = await lookOrMake();
+      if ('gone' in outcome) return { ok: false, status: 404, error: 'Brick not found' };
       const bricks = await listBricks(ownerId);
       if (outcome.made) return { ok: true, made: true, brick: outcome.brick, bricks };
       const card = bricks.find((one) => one.id === outcome.id);

@@ -108,6 +108,33 @@ run('Made by, in a real database', () => {
     expect((await listBricks(sara.id)).find((brick) => brick.id === childId)?.madeBy).toBeNull();
   });
 
+  it('answers not found, and makes nothing, when the Brick that asks is deleted or purged before the write, and never a 500', async () => {
+    const maker = await makeBrick(sara.id, { name: 'Maker' });
+    await deleteBrick(maker.id, sara.id);
+    // The first look is what the real call does before the transaction; here the Brick is gone by the time of the write
+    expect(await fromChat(maker.id, sara, 'Too late')).toMatchObject({ ok: false, status: 404 });
+    await prisma.bot.delete({ where: { id: maker.id } });
+    expect(await fromChat(maker.id, sara, 'Too late')).toMatchObject({ ok: false, status: 404 });
+    expect(await prisma.bot.count({ where: { ownerId: sara.id, name: 'Too late' } })).toBe(0);
+  });
+
+  it('holds the Brick that asks while it makes, so a purge that comes meanwhile waits and the make still succeeds', async () => {
+    const maker = await makeBrick(sara.id, { name: 'Maker' });
+    const made = await fromChat(maker.id, sara, 'Child');
+    expect(made).toMatchObject({ ok: true, brick: { madeBy: { id: maker.id } } });
+    const childId = (made as { brick: { id: string } }).brick.id;
+    // Many makes and a purge at once: every make is either made with its maker, or not found: never an error
+    const results = await Promise.allSettled([
+      ...Array.from({ length: 4 }, (_, n) => fromChat(maker.id, sara, `Race ${n}`, { evenIfThere: true })),
+      prisma.bot.delete({ where: { id: maker.id } }),
+    ]);
+    for (const result of results.slice(0, 4)) {
+      expect(result.status).toBe('fulfilled');
+      expect((result as PromiseFulfilledResult<{ ok: boolean; status?: number }>).value.ok === true || (result as PromiseFulfilledResult<{ status?: number }>).value.status === 404).toBe(true);
+    }
+    expect((await prisma.bot.findUniqueOrThrow({ where: { id: childId } })).madeByBrickId).toBeNull();
+  });
+
   it('is none when the maker is not this person’s Brick any more', async () => {
     const maker = await makeBrick(sara.id, { name: 'Maker' });
     const made = await fromChat(maker.id, sara, 'Child');
