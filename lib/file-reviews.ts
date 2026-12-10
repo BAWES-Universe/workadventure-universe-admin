@@ -1,0 +1,267 @@
+import { createHash } from 'node:crypto';
+import { prisma } from '@/lib/db';
+import { checkFileById, checkFileByNumber, numberOfRef, type Checked, type FileRefusal } from '@/lib/computer-job-files';
+
+/**
+ * A long review of one chat file, kept so it can show how far it got and carry on without reading again (file reading, step 8; approved mock of 6 Dec).
+ *
+ * Found, read and reviewed are told apart in the record itself: `found` is how many files the reviewed file holds, `readHere` how many of them the Brick can read, `reviewed` how many it has
+ * really gone through. A review is `finished` only when every file it can read is reviewed (and says which ones it could not read); anything else is `stopped` with a reason, never "done".
+ *
+ * Who may do what: only the person's own file, sent to this Brick in their direct chat (the same test the computer copy uses, `checkFileByNumber`), and only their own reviews.
+ * What is stored: names of the files inside, a state for each, and ONE short note per file (`NOTE_CHARS`). The notes are the person's own material: nothing but the review itself reads them,
+ * they are never sent anywhere else or put in a log, and they go with the file (Forget, removing the file) and with the Brick (cascading foreign keys). The bounds below are technical, not a policy.
+ */
+
+/** The most files one review holds: the reader lists up to 1,000 entries of a zip, a review is of the first 200 of them (a technical bound on what is stored, 200 x 600 characters is about 120 KB at most). */
+export const REVIEW_MAX_ITEMS = 200;
+/** One note per file, about a short paragraph. */
+export const NOTE_CHARS = 600;
+/** The most problems counted for one file. */
+export const FINDINGS_MAX = 99;
+
+export const STOP_REASONS = ['you_stopped', 'allowance', 'connection', 'no_progress', 'unfinished', 'file_changed'] as const;
+export type StopReason = (typeof STOP_REASONS)[number];
+export const UNREADABLE_REASONS = ['locked', 'old_format', 'too_big', 'damaged', 'other'] as const;
+export type UnreadableReason = (typeof UNREADABLE_REASONS)[number];
+
+export type ReviewRefusal = FileRefusal | 'bad_input' | 'too_many' | 'not_found' | 'not_running' | 'unknown_item';
+
+const CONTROLS = new RegExp('[\\u0000-\\u001f\\u007f' + String.fromCharCode(0x2028, 0x2029) + String.fromCharCode(0x202a) + '-' + String.fromCharCode(0x202e) + String.fromCharCode(0x2066) + '-' + String.fromCharCode(0x2069) + ']', 'g');
+
+/** A name inside the reviewed file, as it is kept: its path with plain separators, no control character or direction mark, one line, at most 255 characters. */
+export function itemNameOf(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const name = value.replace(/\\/g, '/').replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim();
+  if (!name || name.length > 255) return null;
+  return name;
+}
+
+/** A note as it is kept: one short paragraph of plain text (line breaks become spaces), cut at a whole character. */
+export function noteOf(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const text = value.replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  return [...text].slice(0, NOTE_CHARS).join('');
+}
+
+/** What says "the same file you sent": its id, name, size and where it is kept. A file that was replaced under the same number reads differently. */
+export function signatureOf(file: { id: string; name: string; bytes: number; store: { bucket: string; fileId: string } | { url: string } | null }): string {
+  const store = file.store ? ('bucket' in file.store ? `b:${file.store.bucket}/${file.store.fileId}` : `u:${file.store.url}`) : '-';
+  return createHash('sha256').update(`${file.id}|${file.name}|${file.bytes}|${store}`).digest('hex');
+}
+
+export interface ReviewItemView {
+  name: string;
+  state: 'pending' | 'reviewed' | 'unreadable';
+  reason: UnreadableReason | null;
+  note: string | null;
+  findings: number;
+}
+
+export interface ReviewView {
+  id: string;
+  title: string;
+  file: { ref: string; name: string; bytes: number };
+  status: 'running' | 'finished' | 'stopped';
+  stopReason: StopReason | null;
+  /** The three numbers, never one for another: how many files, how many it can read, how many it has really gone through. */
+  found: number;
+  readHere: number;
+  reviewed: number;
+  /** The files it can read and has not reviewed yet, in order. */
+  notYet: string[];
+  /** The files it cannot read, and why. */
+  cantRead: Array<{ name: string; reason: UnreadableReason }>;
+  findings: number;
+  items: ReviewItemView[];
+}
+
+type ItemRow = { ordinal: number; name: string; state: string; reason: string | null; note: string | null; findings: number };
+type ReviewRow = { id: string; title: string; fileName: string; fileBytes: number; status: string; stopReason: string | null; items: ItemRow[] };
+
+function viewOf(row: ReviewRow, number: number): ReviewView {
+  const items = [...row.items].sort((a, b) => a.ordinal - b.ordinal);
+  const views: ReviewItemView[] = items.map((item) => ({
+    name: item.name,
+    state: item.state === 'reviewed' ? 'reviewed' : item.state === 'unreadable' ? 'unreadable' : 'pending',
+    reason: item.state === 'unreadable' ? ((UNREADABLE_REASONS as readonly string[]).includes(item.reason ?? '') ? (item.reason as UnreadableReason) : 'other') : null,
+    note: item.note,
+    findings: item.findings,
+  }));
+  return {
+    id: row.id,
+    title: row.title,
+    file: { ref: `f${number}`, name: row.fileName, bytes: row.fileBytes },
+    status: row.status === 'finished' ? 'finished' : row.status === 'stopped' ? 'stopped' : 'running',
+    stopReason: (STOP_REASONS as readonly string[]).includes(row.stopReason ?? '') ? (row.stopReason as StopReason) : null,
+    found: views.length,
+    readHere: views.filter((v) => v.state !== 'unreadable').length,
+    reviewed: views.filter((v) => v.state === 'reviewed').length,
+    notYet: views.filter((v) => v.state === 'pending').map((v) => v.name),
+    cantRead: views.filter((v) => v.state === 'unreadable').map((v) => ({ name: v.name, reason: v.reason ?? 'other' })),
+    findings: views.reduce((sum, v) => sum + v.findings, 0),
+    items: views,
+  };
+}
+
+const INCLUDE = { items: true } as const;
+
+export interface MemberInput {
+  name: string;
+  /** Left out: to review. `unreadable`: the Brick cannot read it here, with why. */
+  state?: 'pending' | 'unreadable';
+  reason?: UnreadableReason;
+}
+
+function membersOf(members: unknown): Array<{ name: string; state: 'pending' | 'unreadable'; reason: UnreadableReason | null }> | 'bad_input' | 'too_many' {
+  if (!Array.isArray(members) || members.length < 1) return 'bad_input';
+  const seen = new Set<string>();
+  const out: Array<{ name: string; state: 'pending' | 'unreadable'; reason: UnreadableReason | null }> = [];
+  for (const raw of members) {
+    if (!raw || typeof raw !== 'object') return 'bad_input';
+    const row = raw as Record<string, unknown>;
+    const name = itemNameOf(row.name);
+    if (!name) return 'bad_input';
+    const state = row.state === undefined || row.state === 'pending' ? 'pending' : row.state === 'unreadable' ? 'unreadable' : null;
+    if (!state) return 'bad_input';
+    const reason = state === 'unreadable' ? ((UNREADABLE_REASONS as readonly string[]).includes(String(row.reason)) ? (row.reason as UnreadableReason) : 'other') : null;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    out.push({ name, state, reason });
+  }
+  return out.length > REVIEW_MAX_ITEMS ? 'too_many' : out;
+}
+
+export type Begun = { ok: true; resumed: boolean; review: ReviewView; skippedAlreadyReviewed: number } | { ok: false; reason: ReviewRefusal };
+
+/**
+ * Begin the review of a file, or carry on the one that was stopped. The file is read from Orbit's own record: only which one (its short id) comes from the game.
+ * A review that was stopped, or still running (the Brick came back), of the SAME file (same signature) is carried on: its notes stay, its reviewed files are not asked again, and new names the
+ * Brick lists are added. A file that was replaced since is another file: the old review and its notes are removed and a new one begins. A finished review is replaced by a new one (the person asked again).
+ */
+export async function beginReview(botId: string, personId: string, ref: unknown, input: { title: unknown; members: unknown }, now: Date = new Date()): Promise<Begun> {
+  const number = numberOfRef(ref);
+  if (number === null) return { ok: false, reason: 'bad_input' };
+  const title = typeof input.title === 'string' ? input.title.replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+  if (!title) return { ok: false, reason: 'bad_input' };
+  const members = membersOf(input.members);
+  if (members === 'bad_input' || members === 'too_many') return { ok: false, reason: members };
+  const checked: Checked = await checkFileByNumber(botId, personId, number, now);
+  if (!checked.ok) return { ok: false, reason: checked.reason };
+  const file = checked.file;
+  const sig = signatureOf(file);
+  return prisma.$transaction(async (tx) => {
+    // One review of one file at a time: whoever holds the file's row decides
+    await tx.$queryRaw`SELECT id FROM bot_files WHERE id = ${file.id} FOR UPDATE`;
+    const before = await tx.fileReview.findFirst({ where: { botId, personId, botFileId: file.id }, orderBy: { createdAt: 'desc' }, include: INCLUDE });
+    if (before && before.fileSig === sig && before.status !== 'finished') {
+      // Carry on: the same file, so its notes stay and nothing reviewed is read again
+      const known = new Set(before.items.map((item) => item.name));
+      const fresh = members.filter((member) => !known.has(member.name)).slice(0, Math.max(0, REVIEW_MAX_ITEMS - before.items.length));
+      if (fresh.length) {
+        await tx.fileReviewItem.createMany({ data: fresh.map((member, index) => ({ reviewId: before.id, ordinal: before.items.length + index, name: member.name, state: member.state, reason: member.reason })) });
+      }
+      const row = await tx.fileReview.update({ where: { id: before.id }, data: { status: 'running', stopReason: null, updatedAt: now }, include: INCLUDE });
+      return { ok: true as const, resumed: true, review: viewOf(row, number), skippedAlreadyReviewed: row.items.filter((item) => item.state === 'reviewed').length };
+    }
+    // Another file under the same number, a finished review, or none: the old record (and its notes) goes
+    if (before) await tx.fileReview.deleteMany({ where: { botId, personId, botFileId: file.id } });
+    const row = await tx.fileReview.create({
+      data: {
+        botId,
+        personId,
+        botFileId: file.id,
+        fileName: file.name,
+        fileBytes: file.bytes,
+        fileSig: sig,
+        title,
+        updatedAt: now,
+        items: { create: members.map((member, index) => ({ ordinal: index, name: member.name, state: member.state, reason: member.reason })) },
+      },
+      include: INCLUDE,
+    });
+    return { ok: true as const, resumed: false, review: viewOf(row, number), skippedAlreadyReviewed: 0 };
+  });
+}
+
+export type Recorded = { ok: true; review: ReviewView } | { ok: false; reason: ReviewRefusal };
+
+/**
+ * One file of the review has been gone through (or turned out not to be readable). Only a running review of this person's on this Brick, and only a name the review listed:
+ * a name the Brick makes up is refused, so "reviewed 6 of 10" is only ever about files that were promised.
+ */
+export async function recordItem(
+  botId: string,
+  personId: string,
+  reviewId: string,
+  input: { name: unknown; state: unknown; reason?: unknown; note?: unknown; findings?: unknown },
+  now: Date = new Date()
+): Promise<Recorded> {
+  const name = itemNameOf(input.name);
+  if (!name || (input.state !== 'reviewed' && input.state !== 'unreadable')) return { ok: false, reason: 'bad_input' };
+  const findings = input.findings === undefined ? 0 : typeof input.findings === 'number' && Number.isInteger(input.findings) && input.findings >= 0 && input.findings <= FINDINGS_MAX ? input.findings : -1;
+  if (findings < 0) return { ok: false, reason: 'bad_input' };
+  const note = input.note === undefined || input.note === null || input.note === '' ? null : noteOf(input.note);
+  if (input.note !== undefined && input.note !== null && input.note !== '' && note === null) return { ok: false, reason: 'bad_input' };
+  const reason = input.state === 'unreadable' ? ((UNREADABLE_REASONS as readonly string[]).includes(String(input.reason)) ? (input.reason as UnreadableReason) : 'other') : null;
+  return prisma.$transaction(async (tx) => {
+    const review = await tx.fileReview.findFirst({ where: { id: reviewId, botId, personId }, select: { id: true, status: true, botFile: { select: { number: true } } } });
+    if (!review) return { ok: false as const, reason: 'not_found' as const };
+    if (review.status !== 'running') return { ok: false as const, reason: 'not_running' as const };
+    const item = await tx.fileReviewItem.findFirst({ where: { reviewId, name }, select: { id: true } });
+    if (!item) return { ok: false as const, reason: 'unknown_item' as const };
+    await tx.fileReviewItem.update({
+      where: { id: item.id },
+      data: { state: input.state as string, reason, note: input.state === 'reviewed' ? note : null, findings: input.state === 'reviewed' ? findings : 0, reviewedAt: input.state === 'reviewed' ? now : null },
+    });
+    await tx.fileReview.update({ where: { id: reviewId }, data: { updatedAt: now } });
+    const row = await tx.fileReview.findUniqueOrThrow({ where: { id: reviewId }, include: INCLUDE });
+    return { ok: true as const, review: viewOf(row, review.botFile.number) };
+  });
+}
+
+/**
+ * The review ends. `finished` only when every file it can read is reviewed; otherwise `stopped`, with the reason given (or `unfinished` when none) and the files not yet reviewed named in the view.
+ * It never says finished with anything left. Ending a review that already ended answers it as it stands.
+ */
+export async function endReview(botId: string, personId: string, reviewId: string, reason?: unknown, now: Date = new Date()): Promise<Recorded> {
+  if (reason !== undefined && reason !== null && !(STOP_REASONS as readonly string[]).includes(String(reason))) return { ok: false, reason: 'bad_input' };
+  return prisma.$transaction(async (tx) => {
+    const review = await tx.fileReview.findFirst({ where: { id: reviewId, botId, personId }, include: { ...INCLUDE, botFile: { select: { number: true } } } });
+    if (!review) return { ok: false as const, reason: 'not_found' as const };
+    if (review.status === 'running') {
+      const left = review.items.some((item) => item.state === 'pending');
+      const row = await tx.fileReview.update({
+        where: { id: reviewId },
+        data: left ? { status: 'stopped', stopReason: (reason as string | null | undefined) ?? 'unfinished', updatedAt: now } : { status: 'finished', stopReason: null, updatedAt: now },
+        include: INCLUDE,
+      });
+      return { ok: true as const, review: viewOf(row, review.botFile.number) };
+    }
+    return { ok: true as const, review: viewOf(review, review.botFile.number) };
+  });
+}
+
+export type Found = { ok: true; review: ReviewView; file: 'same' | 'changed' } | { ok: false; reason: ReviewRefusal };
+
+/**
+ * The review as it stands, and whether its file is still the one that was reviewed. The person's file is checked again against Orbit's own record (own, direct chat, still there): a file that was
+ * removed or is no longer theirs answers as such, and one that was replaced answers `changed` (a review of it is not carried on: `beginReview` starts a new one).
+ */
+export async function findReview(botId: string, personId: string, input: { reviewId?: string; ref?: unknown }, now: Date = new Date()): Promise<Found> {
+  let row;
+  if (input.reviewId) {
+    row = await prisma.fileReview.findFirst({ where: { id: input.reviewId, botId, personId }, include: { ...INCLUDE, botFile: { select: { number: true } } } });
+  } else {
+    const number = numberOfRef(input.ref);
+    if (number === null) return { ok: false, reason: 'bad_input' };
+    const file = await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: { id: true } });
+    if (!file) return { ok: false, reason: 'file_gone' };
+    row = await prisma.fileReview.findFirst({ where: { botId, personId, botFileId: file.id }, orderBy: { createdAt: 'desc' }, include: { ...INCLUDE, botFile: { select: { number: true } } } });
+  }
+  if (!row) return { ok: false, reason: 'not_found' };
+  const checked = await checkFileById(botId, personId, row.botFileId, now);
+  if (!checked.ok) return { ok: false, reason: checked.reason };
+  return { ok: true, review: viewOf(row, row.botFile.number), file: signatureOf(checked.file) === row.fileSig ? 'same' : 'changed' };
+}

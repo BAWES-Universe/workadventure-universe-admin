@@ -1,0 +1,338 @@
+/**
+ * Long reviews of one chat file (file reading, step 8), against a real database: found / read / reviewed told apart, a short note per file, finished only when everything promised was reviewed,
+ * a stopped review carried on without reading again (only for the same file), and every note gone with the file. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database:
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/file-reviews-db.test.ts --runInBand
+ */
+import { randomUUID } from 'node:crypto';
+
+jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
+
+import { NextRequest } from 'next/server';
+import { prisma } from '@/lib/db';
+import { createBrick } from '@/lib/brick-create';
+import { NOTE_CHARS, REVIEW_MAX_ITEMS, beginReview, endReview, findReview, itemNameOf, noteOf, recordItem, signatureOf } from '@/lib/file-reviews';
+import { HANDOFF_MAX_BYTES } from '@/lib/computer-job-files';
+import { POST as BEGIN, GET as LOOK } from '@/app/api/bots/[id]/file-reviews/route';
+import { POST as KEEP, GET as READ } from '@/app/api/bots/[id]/file-reviews/[reviewId]/route';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+
+const tag = randomUUID().slice(0, 8);
+const people: string[] = [];
+let made = 0;
+let numbers = 0;
+const CHAT = `!chat-${tag}:example.test`;
+
+async function owner(name: string) {
+  const unique = `${name}-${tag}-${++made}`;
+  const user = await prisma.user.create({ data: { uuid: unique, email: `${unique}@example.test`, name } });
+  people.push(user.id);
+  const brick = await createBrick({ ownerId: user.id, name: `${name}'s Brick` });
+  return { id: user.id, uuid: unique, brickId: brick.id };
+}
+type Owner = Awaited<ReturnType<typeof owner>>;
+
+async function fileOf(sara: Owner, extra: Record<string, unknown> = {}) {
+  const number = ++numbers;
+  return prisma.botFile.create({
+    data: { botId: sara.brickId, number, ownerId: sara.id, source: 'person', kind: 'document', name: 'review-pack.zip', mimeType: 'application/zip', sizeBytes: 2_400_000, bucket: 'chat-files', fileId: `${randomUUID()}.zip`, chatKind: 'dm', chatRef: CHAT, ...extra },
+  });
+}
+
+const MEMBERS = [
+  { name: 'Supplier-A contract.docx' },
+  { name: 'Supplier-B contract.docx' },
+  { name: 'Prices 2026.xlsx' },
+  { name: 'Salaries.xlsx', state: 'unreadable' as const, reason: 'locked' as const },
+  { name: 'Budget 2019.doc', state: 'unreadable' as const, reason: 'old_format' as const },
+];
+
+const begin = (sara: Owner, file: { number: number }, members: unknown = MEMBERS, title = 'Review review-pack.zip') => beginReview(sara.brickId, sara.id, `f${file.number}`, { title, members });
+
+run('long reviews of one chat file, in a real database', () => {
+  afterEach(async () => {
+    await prisma.fileReview.deleteMany({ where: { personId: { in: people } } });
+    await prisma.botFile.deleteMany({ where: { ownerId: { in: people } } });
+  });
+  afterAll(async () => {
+    await prisma.user.deleteMany({ where: { id: { in: people } } });
+    await prisma.$disconnect();
+  });
+
+  describe('beginning', () => {
+    it('tells found, read here and reviewed apart, and says which files cannot be read and why', async () => {
+      const sara = await owner('begin');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file);
+      expect(begun).toMatchObject({ ok: true, resumed: false });
+      if (!begun.ok) return;
+      expect(begun.review).toMatchObject({ found: 5, readHere: 3, reviewed: 0, status: 'running', file: { ref: `f${file.number}`, name: 'review-pack.zip', bytes: 2_400_000 } });
+      expect(begun.review.notYet).toEqual(['Supplier-A contract.docx', 'Supplier-B contract.docx', 'Prices 2026.xlsx']);
+      expect(begun.review.cantRead).toEqual([
+        { name: 'Salaries.xlsx', reason: 'locked' },
+        { name: 'Budget 2019.doc', reason: 'old_format' },
+      ]);
+    });
+
+    it('refuses a file that is not the person’s own, not from their direct chat, gone, too big, or a guest’s', async () => {
+      const sara = await owner('refuse');
+      const omar = await owner('refuse-other');
+      const theirs = await fileOf(sara, { ownerId: omar.id });
+      expect(await begin(sara, theirs)).toEqual({ ok: false, reason: 'file_not_yours' });
+      const room = await fileOf(sara, { chatKind: 'nearby' });
+      expect(await begin(sara, room)).toEqual({ ok: false, reason: 'file_not_dm' });
+      const big = await fileOf(sara, { sizeBytes: HANDOFF_MAX_BYTES + 1 });
+      expect(await begin(sara, big)).toEqual({ ok: false, reason: 'file_too_big' });
+      const brickFile = await fileOf(sara, { source: 'bot' });
+      expect(await begin(sara, brickFile)).toEqual({ ok: false, reason: 'file_not_yours' });
+      expect(await beginReview(sara.brickId, sara.id, 'f999999', { title: 'x', members: MEMBERS })).toEqual({ ok: false, reason: 'file_gone' });
+      expect(await prisma.fileReview.count({ where: { personId: { in: [sara.id, omar.id] } } })).toBe(0);
+    });
+
+    it('refuses empty or odd input, and more files than a review holds', async () => {
+      const sara = await owner('input');
+      const file = await fileOf(sara);
+      expect(await begin(sara, file, [])).toEqual({ ok: false, reason: 'bad_input' });
+      expect(await begin(sara, file, [{ name: '' }])).toEqual({ ok: false, reason: 'bad_input' });
+      expect(await begin(sara, file, [{ name: 'a', state: 'reviewed' }])).toEqual({ ok: false, reason: 'bad_input' });
+      expect(await begin(sara, file, 'nope')).toEqual({ ok: false, reason: 'bad_input' });
+      expect(await begin(sara, file, MEMBERS, '  ')).toEqual({ ok: false, reason: 'bad_input' });
+      const many = Array.from({ length: REVIEW_MAX_ITEMS + 1 }, (_, i) => ({ name: `f${i}.txt` }));
+      expect(await begin(sara, file, many)).toEqual({ ok: false, reason: 'too_many' });
+      const exact = Array.from({ length: REVIEW_MAX_ITEMS }, (_, i) => ({ name: `f${i}.txt` }));
+      expect((await begin(sara, file, exact)).ok).toBe(true);
+    });
+
+    it('keeps the same name once, and cleans names (one line, no direction marks)', async () => {
+      const sara = await owner('names');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file, [{ name: 'a.txt' }, { name: 'a.txt' }, { name: `b${String.fromCharCode(0x202e)}.txt\n` }, { name: 'dir\\c.txt' }]);
+      expect(begun.ok && begun.review.items.map((i) => i.name)).toEqual(['a.txt', 'b .txt', 'dir/c.txt']);
+      expect(itemNameOf('x'.repeat(256))).toBeNull();
+    });
+
+    it('two beginnings at the same moment are one review', async () => {
+      const sara = await owner('race');
+      const file = await fileOf(sara);
+      const both = await Promise.all([begin(sara, file), begin(sara, file)]);
+      expect(both.every((b) => b.ok)).toBe(true);
+      expect(await prisma.fileReview.count({ where: { personId: sara.id } })).toBe(1);
+    });
+  });
+
+  describe('keeping a note as it goes', () => {
+    it('counts a reviewed file, keeps its short note and its problems, and never counts a file the review did not list', async () => {
+      const sara = await owner('note');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file);
+      if (!begun.ok) throw new Error('no review');
+      const id = begun.review.id;
+      const done = await recordItem(sara.brickId, sara.id, id, { name: 'Supplier-B contract.docx', state: 'reviewed', note: 'No sign-off date on   page 4.\nSecond line', findings: 1 });
+      expect(done).toMatchObject({ ok: true, review: { found: 5, readHere: 3, reviewed: 1, findings: 1 } });
+      expect(done.ok && done.review.items.find((i) => i.name === 'Supplier-B contract.docx')).toMatchObject({ state: 'reviewed', note: 'No sign-off date on page 4. Second line', findings: 1 });
+      expect(done.ok && done.review.notYet).toEqual(['Supplier-A contract.docx', 'Prices 2026.xlsx']);
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'Invented.docx', state: 'reviewed' })).toEqual({ ok: false, reason: 'unknown_item' });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'finished' })).toEqual({ ok: false, reason: 'bad_input' });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed', findings: 100 })).toEqual({ ok: false, reason: 'bad_input' });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed', note: 42 })).toEqual({ ok: false, reason: 'bad_input' });
+    });
+
+    it('cuts a note at the small cap, at a whole character', () => {
+      expect([...noteOf('é'.repeat(NOTE_CHARS + 50))!]).toHaveLength(NOTE_CHARS);
+      expect([...noteOf('𠀀'.repeat(NOTE_CHARS + 5))!]).toHaveLength(NOTE_CHARS);
+      expect(noteOf('   ')).toBeNull();
+    });
+
+    it('lets a file the chat could not read be reviewed once the computer reads it, and a file turn out unreadable', async () => {
+      const sara = await owner('computer');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file);
+      if (!begun.ok) throw new Error('no review');
+      const read = await recordItem(sara.brickId, sara.id, begun.review.id, { name: 'Budget 2019.doc', state: 'reviewed', note: 'Two totals differ.', findings: 1 });
+      expect(read).toMatchObject({ ok: true, review: { readHere: 4, reviewed: 1, cantRead: [{ name: 'Salaries.xlsx', reason: 'locked' }] } });
+      const bad = await recordItem(sara.brickId, sara.id, begun.review.id, { name: 'Prices 2026.xlsx', state: 'unreadable', reason: 'damaged', note: 'ignored' });
+      expect(bad).toMatchObject({ ok: true, review: { readHere: 3 } });
+      expect(bad.ok && bad.review.items.find((i) => i.name === 'Prices 2026.xlsx')).toMatchObject({ state: 'unreadable', reason: 'damaged', note: null });
+    });
+
+    it('is only for the person’s own review of this Brick, and only while it runs', async () => {
+      const sara = await owner('mine');
+      const omar = await owner('theirs');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file);
+      if (!begun.ok) throw new Error('no review');
+      const id = begun.review.id;
+      expect(await recordItem(omar.brickId, omar.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed' })).toEqual({ ok: false, reason: 'not_found' });
+      expect(await recordItem(sara.brickId, omar.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed' })).toEqual({ ok: false, reason: 'not_found' });
+      expect(await recordItem(omar.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed' })).toEqual({ ok: false, reason: 'not_found' });
+      await endReview(sara.brickId, sara.id, id, 'you_stopped');
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed' })).toEqual({ ok: false, reason: 'not_running' });
+    });
+  });
+
+  describe('ending', () => {
+    async function reviewed(sara: Owner, names: string[]) {
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file);
+      if (!begun.ok) throw new Error('no review');
+      for (const name of names) await recordItem(sara.brickId, sara.id, begun.review.id, { name, state: 'reviewed', note: `${name} ok` });
+      return { file, id: begun.review.id };
+    }
+
+    it('is finished only when every file it can read is reviewed, and still names what it could not read', async () => {
+      const sara = await owner('finish');
+      const { id } = await reviewed(sara, ['Supplier-A contract.docx', 'Supplier-B contract.docx', 'Prices 2026.xlsx']);
+      const ended = await endReview(sara.brickId, sara.id, id);
+      expect(ended).toMatchObject({ ok: true, review: { status: 'finished', stopReason: null, found: 5, readHere: 3, reviewed: 3, notYet: [] } });
+      expect(ended.ok && ended.review.cantRead.map((c) => c.name)).toEqual(['Salaries.xlsx', 'Budget 2019.doc']);
+    });
+
+    it('is never called finished with a file left: it is stopped, with the reason (or "unfinished"), and the files not yet reviewed', async () => {
+      const sara = await owner('stop');
+      const { id } = await reviewed(sara, ['Supplier-A contract.docx']);
+      const ended = await endReview(sara.brickId, sara.id, id, 'you_stopped');
+      expect(ended).toMatchObject({ ok: true, review: { status: 'stopped', stopReason: 'you_stopped', reviewed: 1, notYet: ['Supplier-B contract.docx', 'Prices 2026.xlsx'] } });
+      const other = await owner('stop-default');
+      const second = await reviewed(other, []);
+      expect(await endReview(other.brickId, other.id, second.id)).toMatchObject({ ok: true, review: { status: 'stopped', stopReason: 'unfinished' } });
+      expect(await endReview(other.brickId, other.id, second.id, 'made-up')).toEqual({ ok: false, reason: 'bad_input' });
+    });
+
+    it('answers an ended review as it stands, and a review that is not there as not found', async () => {
+      const sara = await owner('again');
+      const { id } = await reviewed(sara, []);
+      await endReview(sara.brickId, sara.id, id, 'allowance');
+      expect(await endReview(sara.brickId, sara.id, id, 'connection')).toMatchObject({ ok: true, review: { status: 'stopped', stopReason: 'allowance' } });
+      expect(await endReview(sara.brickId, sara.id, randomUUID())).toEqual({ ok: false, reason: 'not_found' });
+    });
+  });
+
+  describe('carrying on', () => {
+    it('is the same review for the same file: notes stay, reviewed files are not asked again, new names are added', async () => {
+      const sara = await owner('resume');
+      const file = await fileOf(sara);
+      const first = await begin(sara, file);
+      if (!first.ok) throw new Error('no review');
+      await recordItem(sara.brickId, sara.id, first.review.id, { name: 'Supplier-A contract.docx', state: 'reviewed', note: 'kept note', findings: 2 });
+      await endReview(sara.brickId, sara.id, first.review.id, 'you_stopped');
+      const again = await begin(sara, file, [...MEMBERS, { name: 'Extra.docx' }]);
+      expect(again).toMatchObject({ ok: true, resumed: true, skippedAlreadyReviewed: 1, review: { id: first.review.id, status: 'running', stopReason: null, found: 6, reviewed: 1 } });
+      expect(again.ok && again.review.notYet).toEqual(['Supplier-B contract.docx', 'Prices 2026.xlsx', 'Extra.docx']);
+      expect(again.ok && again.review.items[0]).toMatchObject({ name: 'Supplier-A contract.docx', note: 'kept note', findings: 2 });
+      expect(await prisma.fileReview.count({ where: { personId: sara.id } })).toBe(1);
+    });
+
+    it('is a new review when the file was replaced, and the old notes are gone', async () => {
+      const sara = await owner('changed');
+      const file = await fileOf(sara);
+      const first = await begin(sara, file);
+      if (!first.ok) throw new Error('no review');
+      await recordItem(sara.brickId, sara.id, first.review.id, { name: 'Supplier-A contract.docx', state: 'reviewed', note: 'old note' });
+      await endReview(sara.brickId, sara.id, first.review.id, 'you_stopped');
+      await prisma.botFile.update({ where: { id: file.id }, data: { fileId: `${randomUUID()}.zip`, sizeBytes: 2_500_000 } });
+      expect(await findReview(sara.brickId, sara.id, { reviewId: first.review.id })).toMatchObject({ ok: true, file: 'changed' });
+      const again = await begin(sara, file);
+      expect(again).toMatchObject({ ok: true, resumed: false, review: { reviewed: 0, found: 5 } });
+      expect(again.ok && again.review.id).not.toBe(first.review.id);
+      expect(await prisma.fileReviewItem.count({ where: { reviewId: first.review.id } })).toBe(0);
+      expect(await prisma.fileReview.count({ where: { personId: sara.id } })).toBe(1);
+    });
+
+    it('asked again after a finished review, starts a new one', async () => {
+      const sara = await owner('finished-again');
+      const file = await fileOf(sara);
+      const first = await begin(sara, file, [{ name: 'a.txt' }]);
+      if (!first.ok) throw new Error('no review');
+      await recordItem(sara.brickId, sara.id, first.review.id, { name: 'a.txt', state: 'reviewed', note: 'fine' });
+      await endReview(sara.brickId, sara.id, first.review.id);
+      const again = await begin(sara, file, [{ name: 'a.txt' }]);
+      expect(again).toMatchObject({ ok: true, resumed: false, review: { reviewed: 0 } });
+    });
+  });
+
+  describe('looking again', () => {
+    it('says the file is the same one, and when it is gone or no longer theirs', async () => {
+      const sara = await owner('look');
+      const file = await fileOf(sara);
+      const first = await begin(sara, file);
+      if (!first.ok) throw new Error('no review');
+      expect(await findReview(sara.brickId, sara.id, { ref: `f${file.number}` })).toMatchObject({ ok: true, file: 'same', review: { id: first.review.id } });
+      await prisma.botFile.update({ where: { id: file.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+      expect(await findReview(sara.brickId, sara.id, { reviewId: first.review.id })).toEqual({ ok: false, reason: 'file_gone' });
+      await prisma.botFile.update({ where: { id: file.id }, data: { expiresAt: null, ownerId: null } });
+      expect(await findReview(sara.brickId, sara.id, { reviewId: first.review.id })).toEqual({ ok: false, reason: 'file_not_yours' });
+      expect(await findReview(sara.brickId, sara.id, { ref: 'nope' })).toEqual({ ok: false, reason: 'bad_input' });
+    });
+
+    it('signs a file by its record, so another place or size is another file', () => {
+      const base = { id: 'x', name: 'a.zip', bytes: 5, store: { bucket: 'b', fileId: '1' } };
+      expect(signatureOf(base)).toBe(signatureOf({ ...base }));
+      expect(signatureOf({ ...base, bytes: 6 })).not.toBe(signatureOf(base));
+      expect(signatureOf({ ...base, store: { url: 'https://x.test/a' } })).not.toBe(signatureOf(base));
+      expect(signatureOf(base)).toHaveLength(64);
+    });
+  });
+
+  describe('going away', () => {
+    it('removes the review, its files and every note with the file (Forget removes the person’s files the same way)', async () => {
+      const sara = await owner('forget');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file);
+      if (!begun.ok) throw new Error('no review');
+      await recordItem(sara.brickId, sara.id, begun.review.id, { name: 'Supplier-A contract.docx', state: 'reviewed', note: 'private words' });
+      await prisma.botFile.deleteMany({ where: { id: file.id } });
+      expect(await prisma.fileReview.count({ where: { botId: sara.brickId } })).toBe(0);
+      expect(await prisma.fileReviewItem.count({ where: { reviewId: begun.review.id } })).toBe(0);
+    });
+
+    it('goes with the Brick', async () => {
+      const sara = await owner('brick-gone');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file);
+      if (!begun.ok) throw new Error('no review');
+      await prisma.bot.delete({ where: { id: sara.brickId } });
+      expect(await prisma.fileReviewItem.count({ where: { reviewId: begun.review.id } })).toBe(0);
+    });
+  });
+
+  describe('the routes', () => {
+    const call = (sara: Owner, path: string, method: string, body?: unknown) =>
+      new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/file-reviews${path}`, { method, ...(body ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}) });
+    const paramsOf = (sara: Owner) => ({ params: Promise.resolve({ id: sara.brickId }) });
+    const paramsFor = (sara: Owner, reviewId: string) => ({ params: Promise.resolve({ id: sara.brickId, reviewId }) });
+
+    it('begin, keep a note, read it back, end it', async () => {
+      const sara = await owner('routes');
+      const file = await fileOf(sara);
+      const began = await (await BEGIN(call(sara, '', 'POST', { userId: sara.uuid, file: `f${file.number}`, title: 'Review review-pack.zip', members: MEMBERS }), paramsOf(sara))).json();
+      expect(began).toMatchObject({ ok: true, resumed: false, review: { found: 5, readHere: 3, reviewed: 0 } });
+      const id = began.review.id;
+      const kept = await (await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, action: 'item', name: 'Prices 2026.xlsx', state: 'reviewed', note: 'Tab Q3 is empty', findings: 1 }), paramsFor(sara, id))).json();
+      expect(kept).toMatchObject({ ok: true, review: { reviewed: 1, findings: 1 } });
+      const read = await (await READ(call(sara, `/${id}?userId=${sara.uuid}`, 'GET'), paramsFor(sara, id))).json();
+      expect(read).toMatchObject({ ok: true, file: 'same', review: { id } });
+      const looked = await (await LOOK(call(sara, `?userId=${sara.uuid}&file=f${file.number}`, 'GET'), paramsOf(sara))).json();
+      expect(looked).toMatchObject({ ok: true, review: { id } });
+      const ended = await (await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, action: 'end', reason: 'you_stopped' }), paramsFor(sara, id))).json();
+      expect(ended).toMatchObject({ ok: true, review: { status: 'stopped', stopReason: 'you_stopped', notYet: ['Supplier-A contract.docx', 'Supplier-B contract.docx'] } });
+    });
+
+    it('refuses strangers, guests, odd bodies and someone else’s review, each in its own status', async () => {
+      const sara = await owner('routes-refuse');
+      const omar = await owner('routes-other');
+      const file = await fileOf(sara);
+      const good = { userId: sara.uuid, file: `f${file.number}`, title: 'x', members: MEMBERS };
+      expect((await BEGIN(call(sara, '', 'POST', { ...good, extra: 1 }), paramsOf(sara))).status).toBe(400);
+      expect((await BEGIN(call(sara, '', 'POST', { ...good, userId: 'nobody-here', isGuest: true }), paramsOf(sara))).status).toBe(409);
+      expect((await BEGIN(call(omar, '', 'POST', { ...good, userId: omar.uuid }), paramsOf(omar))).status).toBe(404);
+      const began = await (await BEGIN(call(sara, '', 'POST', good), paramsOf(sara))).json();
+      const id = began.review.id;
+      expect((await KEEP(call(omar, `/${id}`, 'POST', { userId: omar.uuid, action: 'end' }), paramsFor(omar, id))).status).toBe(404);
+      expect((await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, action: 'item', name: 'Invented.docx', state: 'reviewed' }), paramsFor(sara, id))).status).toBe(409);
+      expect((await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, action: 'item', name: 'Prices 2026.xlsx', state: 'reviewed', note: 'x'.repeat(5000) }), paramsFor(sara, id))).status).toBe(400);
+      expect((await READ(call(omar, `/${id}?userId=${omar.uuid}`, 'GET'), paramsFor(omar, id))).status).toBe(404);
+    });
+  });
+});
