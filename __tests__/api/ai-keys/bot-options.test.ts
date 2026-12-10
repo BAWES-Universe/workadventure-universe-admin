@@ -69,7 +69,7 @@ describe('GET /api/me/bot-ai', () => {
       universeAi: { available: true, model: 'deepseek-v4-flash', supportsVision: null, limits: { reply: 32000, steps: 30 } },
       maker: { id: 'mishari', name: 'Mishari' },
       viewerIsMaker: true,
-      keys: [{ id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', logo: 'deepseek', plainIcon: null, group: 'hosted', addressTyped: false, universeName: 'Sandbox Universe', status: 'working', ifDown: 'universe-ai', model: 'deepseek-v4-flash', output: null, supportsVision: false, visionModels: ['deepseek-v4-flash-vision-exp'], models: DEEPSEEK_MODELS, modelsProblem: null, limited: false, limits: { reply: 32000, steps: 30 } }],
+      keys: [{ id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', logo: 'deepseek', plainIcon: null, group: 'hosted', addressTyped: false, universeName: 'Sandbox Universe', status: 'working', refusedReplies: 0, ifDown: 'universe-ai', model: 'deepseek-v4-flash', output: null, supportsVision: false, visionModels: ['deepseek-v4-flash-vision-exp'], models: DEEPSEEK_MODELS, modelsProblem: null, limited: false, limits: { reply: 32000, steps: 30 } }],
       currentKey: null,
       vision: { saved: null, savedKey: null },
       providers: null,
@@ -163,8 +163,28 @@ describe('GET /api/me/bot-ai', () => {
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://api.deepseek.com', settings: { kind: 'deepseek' }, model: 'deepseek-v4-flash', supportsVision: false, lends: [] });
     db.botsAiProvider.findMany.mockResolvedValueOnce([myKey]);
     const body = await (await get('botId=guide')).json();
-    expect(body.currentKey).toEqual({ id: 'key-1', name: 'My DeepSeek', ownerName: 'Mishari', mine: true, status: 'working', ifDown: 'universe-ai', logo: 'deepseek', plainIcon: null, group: 'hosted', addressTyped: false, model: 'deepseek-v4-flash', output: null, supportsVision: false, visionModels: ['deepseek-v4-flash-vision-exp'], limits: { reply: 32000, steps: 30 } });
+    expect(body.currentKey).toEqual({ id: 'key-1', name: 'My DeepSeek', ownerName: 'Mishari', mine: true, status: 'working', refusedReplies: 0, ifDown: 'universe-ai', logo: 'deepseek', plainIcon: null, group: 'hosted', addressTyped: false, model: 'deepseek-v4-flash', output: null, supportsVision: false, visionModels: ['deepseek-v4-flash-vision-exp'], limits: { reply: 32000, steps: 30 } });
     expect(body.viewerIsMaker).toBe(true);
+  });
+
+  it('says a key is refusing for a Brick by that Brick’s own count: another Brick, or one refused once, is not told', async () => {
+    const runs = { guide: 3, once: 1 };
+    const refusedKey = { providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://api.deepseek.com', settings: { kind: 'deepseek' }, model: 'deepseek-v4-flash', supportsVision: false, lends: [], downSince: null, refusedBricks: runs };
+    const asBot = async (id: string) => {
+      db.bot.findUnique.mockResolvedValue({ id, roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
+      db.botsAiProvider.findUnique.mockResolvedValue(refusedKey);
+      db.botsAiProvider.findMany.mockResolvedValueOnce([{ ...myKey, refusedBricks: runs }]);
+      return (await get(`botId=${id}`)).json();
+    };
+    const refused = await asBot('guide');
+    expect(refused.currentKey.refusedReplies).toBe(3);
+    expect(refused.keys[0].refusedReplies).toBe(3);
+    // Refused once: its own count, below the three that say "refusing" (the game shows it from three)
+    expect((await asBot('once')).currentKey.refusedReplies).toBe(1);
+    // Another bot on the same key: not told
+    const other = await asBot('other');
+    expect(other.currentKey.refusedReplies).toBe(0);
+    expect(other.keys[0].refusedReplies).toBe(0);
   });
 
   it('lists the key’s check model among its Vision models for a bot on another model, as the server uses it for images (#575)', async () => {

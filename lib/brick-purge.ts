@@ -5,6 +5,7 @@ import { computerTimeInBooks, providerFor } from '@/lib/computer';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
+import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
 
 /**
  * The final purge of a deleted Brick (audit F08, GPT 6.10; Khalid, 17 Nov: when a Brick is deleted, delete EVERYTHING, keep nothing).
@@ -63,6 +64,9 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       // Alone against every save a bot server makes for this Brick: one that began first is finished before this goes on (and its rows are
       // deleted below), one that comes after waits for the marker written below and then finds it
       await lockPurgeAlone(tx, id);
+      // A key edit takes its key's row and then its Bricks' rows: the keys holding this Brick's run are taken first, before the Brick's row goes below,
+      // in the same order, so a purge and an edit of its key never wait on each other
+      await lockKeysOfRun(id, tx);
       const brick = await tx.bot.findFirst({ where, select: { ownerId: true } });
       if (!brick) return false;
       // What is read here is read before the Brick goes: its machine, and the files people sent it that live at the uploader. The computer row is held
@@ -78,6 +82,8 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       // of it on the sweeps of the next days (lib/brick-delete.ts `recentlyRemovedBricks`), so an id is never lost to a request nobody read
       await tx.brickRemoval.upsert({ where: { botId: id }, create: { botId: id, removedAt: now }, update: { removedAt: now } });
       const botId = { botId: id };
+      // Its owner's keys forget its refusal count
+      await clearBrickRefusals(id, tx);
       await tx.botsConversation.deleteMany({ where: botId });
       await tx.botsMemory.deleteMany({ where: botId });
       await tx.botMemoryForget.deleteMany({ where: botId });

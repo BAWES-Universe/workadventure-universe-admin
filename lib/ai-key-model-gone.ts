@@ -8,6 +8,7 @@ import { addNotice } from '@/lib/notices';
 import { moveBotsOffKey } from '@/lib/ai-key-lend';
 import { allowedModels, forgetKeyModels, keyModels, lendModels, modelFactsOf, servedModel, type KeyForModels } from '@/lib/ai-key-model-list';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { clearBrickRefusals } from '@/lib/ai-key-refusals';
 
 /**
  * A provider stopped offering the model one bot replies with (#575). That says nothing about the key's other models, so the
@@ -59,6 +60,11 @@ type ChatAnswer = ReturnType<typeof probeChat>;
 /** How long answers are shared while bots keep reporting: a run of reports that never ends still asks again after this. */
 const SHARED_ANSWERS_MS = 60_000;
 const answers = new Map<string, { at: number; users: number; asked: Map<string, ChatAnswer> }>();
+
+/** A Brick that was moved off a model leaves its run of refusals behind: the new choice starts clean (a failed cleanup never undoes the move). */
+async function forgetRun(botId: string): Promise<void> {
+  await clearBrickRefusals(botId).catch((error: unknown) => console.error('[AiKeys] Could not clear a moved Brick\'s refusals:', error instanceof Error ? error.message : 'unknown'));
+}
 
 function sharedAnswers(providerId: string) {
   const held = answers.get(providerId);
@@ -132,6 +138,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       // Only while the Brick still has the model the 404 was about: one its owner picked in the meantime is a newer choice, not ours to undo
       const left = await prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: key.providerId, aiModel: bot.aiModel }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null } });
       if (left.count > 0) {
+        await forgetRun(bot.id);
         try {
           await addNotice({
             userId: key.ownerId,
@@ -180,6 +187,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
   const next = found.model;
   const moved = await prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: key.providerId, aiModel: bot.aiModel }, data: { aiModel: next } });
   if (moved.count > 0) {
+    await forgetRun(bot.id);
     try {
       await addNotice({
         userId: key.ownerId,

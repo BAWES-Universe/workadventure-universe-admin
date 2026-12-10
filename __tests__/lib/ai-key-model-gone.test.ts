@@ -9,7 +9,7 @@ import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 /** A provider drops the model one bot uses (#575): that bot moves, the key stays Working. */
 
 jest.mock('@/lib/db', () => ({
-  prisma: { bot: { findUnique: jest.fn(), updateMany: jest.fn() }, aiKeyLend: { findUnique: jest.fn() }, botsAiProvider: { findUnique: jest.fn(), updateMany: jest.fn() } },
+  prisma: { $executeRaw: jest.fn(async () => 1), bot: { findUnique: jest.fn(), updateMany: jest.fn() }, aiKeyLend: { findUnique: jest.fn() }, botsAiProvider: { findUnique: jest.fn(), updateMany: jest.fn() } },
 }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
@@ -17,6 +17,7 @@ jest.mock('@/lib/ai-key-model-list', () => ({ ...jest.requireActual('@/lib/ai-ke
 jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeChat: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn() }));
 
+const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
 const db = prisma as unknown as { bot: Record<'findUnique' | 'updateMany', jest.Mock>; aiKeyLend: Record<'findUnique', jest.Mock>; botsAiProvider: Record<'findUnique' | 'updateMany', jest.Mock> };
 const list = keyModels as jest.Mock;
 const notice = addNotice as jest.Mock;
@@ -370,6 +371,17 @@ describe('moveBotOffGoneModel, for a Brick', () => {
     expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: brick.id, aiProviderRef: 'key-1', aiModel: 'meta-llama/llama-4-maverick' }, data: { aiModel: 'deepseek/deepseek-v4-flash' } });
     expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'maker', kind: 'ai-key-moved', title: 'Brick now replies with deepseek/deepseek-v4-flash', href: '/admin/you/ai-keys' });
     expect(notice.mock.calls[0][0].body).toBe('OpenRouter no longer has meta-llama/llama-4-maverick, so Brick moved to deepseek/deepseek-v4-flash on My OpenRouter.');
+    // The run of refusals it had on the model it left is gone with it
+    expect(raw).toHaveBeenCalledTimes(1);
+    expect(raw.mock.calls[0][0].join('?')).toContain('"refused_bricks" - ?::text');
+    expect(raw.mock.calls[0].slice(1)).toContain(brick.id);
+  });
+
+  it('a failed cleanup of its refusals never undoes the move or the notice', async () => {
+    raw.mockRejectedValueOnce(new Error('db down'));
+    expect(await moveBotOffGoneModel(key, brick.id)).toBe(true);
+    expect(db.bot.updateMany).toHaveBeenCalled();
+    expect(notice).toHaveBeenCalledTimes(1);
   });
 
   it('counts the failure like any other when its model answers once asked again, so one 404 never marks the key Down', async () => {
@@ -396,6 +408,9 @@ describe('moveBotOffGoneModel, for a Brick', () => {
     expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'maker', kind: 'ai-key-moved', title: 'Brick moved to Universe AI', href: '/admin/you/ai-keys' });
     expect(notice.mock.calls[0][0].body).toBe('OpenRouter no longer has a model Brick can reply with on My OpenRouter, so Brick now replies on Universe AI.');
     expect(notice.mock.calls[0][0].dedupeKey).toMatch(new RegExp(`^models-gone:key-1:brick:${brick.id}:`));
+    // It leaves the key, so its run of refusals on the key goes too
+    expect(raw).toHaveBeenCalledTimes(1);
+    expect(raw.mock.calls[0].slice(1)).toContain(brick.id);
   });
 
   it('tells nobody when the Brick had already left the key', async () => {
