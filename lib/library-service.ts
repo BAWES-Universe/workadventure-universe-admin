@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
+import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles } from '@/lib/artifact-storage';
@@ -94,15 +95,23 @@ async function inLibrary<T>(universeId: string, work: (tx: Prisma.TransactionCli
       async (tx) => {
         // The wait for the lock ends in Postgres, not only in the client: Prisma's own timeout leaves the waiting statement (and the
         // connection it holds) running until the lock is let go, and a crowd could use up the pool
+        // (transaction-local: set_config(..., true), so it never outlives this transaction on the connection)
+        const [before] = await tx.$queryRaw<{ value: string }[]>`SELECT current_setting('lock_timeout') AS value`;
         await tx.$executeRaw`SELECT set_config('lock_timeout', ${`${lockWaitMs}ms`}, true)`;
         await lockLibrary(tx, universeId);
-        await tx.$executeRaw`SELECT set_config('lock_timeout', '0', true)`;
+        // What the database or role had set before applies again to the rest of the write
+        await tx.$executeRaw`SELECT set_config('lock_timeout', ${before?.value ?? '0'}, true)`;
         return work(tx);
       },
       { timeout: LIBRARY_TRANSACTION_MS, maxWait: LIBRARY_QUEUE_MS },
     );
   } catch (error) {
-    if (waitedTooLong(error)) throw new ArtifactError('busy', 503, 'The Library is busy right now; try again in a moment.');
+    if (waitedTooLong(error)) {
+      // A write that ran out of time is "try again" for the person, but a transaction used after it closed is a mistake in the code:
+      // either way it is reported, so the second never hides behind the first
+      Sentry.captureException(error, { tags: { area: 'library', route: 'inLibrary' }, level: 'warning' });
+      throw new ArtifactError('busy', 503, 'The Library is busy right now; try again in a moment.');
+    }
     throw error;
   }
 }

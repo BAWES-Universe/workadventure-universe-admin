@@ -6,6 +6,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
+import * as Sentry from '@sentry/nextjs';
 import { Prisma } from '@prisma/client';
 
 import { prisma } from '@/lib/db';
@@ -48,6 +49,8 @@ import { POST as listRoute } from '@/app/api/library/list/route';
 import { POST as createShelfRoute } from '@/app/api/library/shelves/route';
 import { DELETE as deleteUniverseRoute } from '@/app/api/admin/universes/[id]/route';
 import { db as store, fakeFiles } from '../helpers/artifacts-db';
+
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -1103,6 +1106,41 @@ run('the team Library (real database)', () => {
         await holder;
       }
       expect((await createShelf({ universeId, person: owner, name: 'Waiting' }, ctx())).shelf.name).toBe('Waiting');
+      // The lock wait lived inside the transaction only: every connection of the pool still has the database's own setting
+      const settings = await Promise.all(Array.from({ length: 12 }, () => prisma.$queryRaw<{ lock_timeout: string }[]>`SHOW lock_timeout`));
+      expect(new Set(settings.map((rows) => rows[0].lock_timeout))).toEqual(new Set(['0']));
+    });
+
+    test('a write keeps the database’s own lock timeout for the rest of its work, and a timed-out write is reported before it is called busy', async () => {
+      const universeId = await fresh('lockset', 'owner');
+      const owner = personOf('owner');
+      // The database (or role) already has a lock timeout of 7 s: here set on the write's own transaction before the Library takes over
+      let inside = '';
+      const real = prisma.$transaction.bind(prisma) as (fn: (tx: Prisma.TransactionClient) => Promise<unknown>, options?: unknown) => Promise<unknown>;
+      const watch = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((fn: (tx: Prisma.TransactionClient) => Promise<unknown>, options: unknown) =>
+        real(async (tx) => {
+          await tx.$executeRaw`SELECT set_config('lock_timeout', '7s', true)`;
+          const answer = await fn(tx);
+          inside = (await tx.$queryRaw<{ value: string }[]>`SELECT current_setting('lock_timeout') AS value`)[0].value;
+          return answer;
+        }, options)) as never);
+      try {
+        await createShelf({ universeId, person: owner, name: 'Kept' }, ctx());
+      } finally {
+        watch.mockRestore();
+      }
+      // After the lock was taken the setting is what it was before, not zero
+      expect(inside).toBe('7s');
+      const sentry = Sentry.captureException as jest.Mock;
+      sentry.mockClear();
+      const timedOut = new Prisma.PrismaClientKnownRequestError('closed', { code: 'P2028', clientVersion: 'test' });
+      const slow = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(timedOut as never);
+      try {
+        await expect(createShelf({ universeId, person: owner, name: 'Reported' }, ctx())).rejects.toMatchObject({ code: 'busy' });
+        expect(sentry).toHaveBeenCalledWith(timedOut, expect.objectContaining({ tags: expect.objectContaining({ area: 'library' }) }));
+      } finally {
+        slow.mockRestore();
+      }
     });
 
     test('Library writes ask Prisma for room to queue and time to finish: 10 s and 20 s', async () => {
@@ -1139,6 +1177,18 @@ run('the team Library (real database)', () => {
       let tail = await mine(null);
       for (let depth = 0; depth < 12; depth++) tail = await mine(tail);
       expect(await refused(updateTeamCopy({ itemId: await itemFor(tail), person: personOf('maker') }, ctx()))).toBe('no_authority');
+      // A cycle of three is seen as one after about three looks, not after ten hops
+      const a = await mine(null);
+      const b = await mine(a);
+      const c = await mine(b);
+      await prisma.artifact.update({ where: { id: a }, data: { copiedFromId: c } });
+      const looks = jest.spyOn(prisma.artifact, 'findUnique');
+      try {
+        expect(await refused(updateTeamCopy({ itemId: await itemFor(a), person: personOf('maker') }, ctx()))).toBe('no_authority');
+        expect(looks.mock.calls.length).toBeLessThanOrEqual(5);
+      } finally {
+        looks.mockRestore();
+      }
       // And a short, clean chain is fine: the same call gets past the check (it stops later, at "already current")
       const origin = await mine(null);
       const clean = await mine(origin);
