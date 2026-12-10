@@ -446,19 +446,27 @@ describe('N3: a claim is never reused, so a revived job cannot be committed by t
     expect(await world.store.getJob('job-1')).toMatchObject({ status: 'running', claim: 2 });
   });
 
-  it('the same for a Candidate that only watches', async () => {
+  it('a revived Candidate job, taken a second time, is finished by the engine under the new claim (the engine must pass the claim, not the attempts)', async () => {
     const world = await live();
     const next = await world.config.save('discover-check', { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'a');
     await world.config.validate('discover-check', next.id, 'a');
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow');
-    world.gate.beforeRecheck = async () => {
-      world.gate.beforeRecheck = null;
-      await world.store.updateJob('job-1', { status: 'failed' }, ['running']);
-      await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow');
-      await world.store.claimNext('discover-check', 'shadow', world.clock.now, LEASE_MS);
+    // First worker took it (claim 1), it ended without a verdict, and it was asked for again (attempts start over)
+    await world.store.claimNext('discover-check', 'shadow', world.clock.now, LEASE_MS);
+    await world.store.updateJob('job-1', { status: 'failed' }, ['running']);
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow');
+    const updates: Array<number | undefined> = [];
+    const original = world.store.updateJob.bind(world.store);
+    world.store.updateJob = async (id, patch, from, claim) => {
+      updates.push(claim);
+      return original(id, patch, from, claim);
     };
-    expect(await world.engine.runNext('discover-check', 'shadow')).toMatchObject({ kind: 'dropped' });
-    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'running', claim: 2 });
+    // attempts is 1 and claim is 2 now: an engine that passed the attempts would be refused and drop its own answer
+    expect(await world.engine.runNext('discover-check', 'shadow')).toMatchObject({ kind: 'shadow' });
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates.every((claim) => claim === 2)).toBe(true);
+    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'done', attempts: 1, claim: 2 });
+    expect(world.store.logs).toHaveLength(1);
   });
 });
 
@@ -503,8 +511,10 @@ describe('I-d: a kept verdict is checked against the hold again, in both directi
     world.gate.current.set('v1', { eligible: true, fingerprint: 'fp-v1-1', held: false });
     world.gate.subjects.set('v1', subjectOf('v1', TEXT));
     later(world, BACKOFF_BASE_MS);
+    expect((await world.store.getJob('job-1'))?.attempts).toBe(1); // the first pass used one
     expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'retry', verdict: { reasonCode: 'hold_released' } });
-    expect((await world.store.getJob('job-1'))?.verdict).toBeNull();
+    // The fresh check starts with all its tries, not with the ones the hand-over retries already used
+    expect(await world.store.getJob('job-1')).toMatchObject({ verdict: null, attempts: 0 });
     expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
   });
 

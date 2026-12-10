@@ -119,12 +119,29 @@ run('Universe AI Decisions on the Prisma store', () => {
     expect(states.filter((state) => state === 'candidate')).toHaveLength(1);
   });
 
-  it('two admins taking over the same stuck Validating setting: only one takeover wins', async () => {
+  it('two admins taking over the same stuck Validating setting: only one takeover wins, even when both would run side by side', async () => {
     const z = await config.save('picture-check', { providerId: SERVER_A, protocol: 'decision', model: 'model-vision-z', policyVersion: 'p1' }, 'admin');
     await store.updateRevision(z.id, { state: 'validating', validatingSince: new Date(Date.now() - 10 * 60_000) });
-    const results = await Promise.allSettled([config.validate('picture-check', z.id, 'a'), config.validate('picture-check', z.id, 'b')]);
-    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
-    expect((await store.getRevision(z.id))?.state).not.toBe('validating');
+    // A barrier after a takeover has succeeded: whoever got in waits (briefly) for the other, so that if both got in they run side by side
+    const update = store.updateRevision.bind(store);
+    let tookOver = 0;
+    const spy = jest.spyOn(store, 'updateRevision').mockImplementation(async (id, patch, from, since) => {
+      const done = await update(id, patch, from, since);
+      if (done && id === z.id && patch.state === 'validating') {
+        tookOver += 1;
+        const until = Date.now() + 400;
+        while (tookOver < 2 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return done;
+    });
+    try {
+      const results = await Promise.allSettled([config.validate('picture-check', z.id, 'a'), config.validate('picture-check', z.id, 'b')]);
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(results.filter((result) => result.status === 'rejected')).toMatchObject([{ reason: { code: 'not_saved', status: 409 } }]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await store.getRevision(z.id))?.state).toBe('candidate');
   });
 
   it('many callers enqueueing at once never go past the bound', async () => {

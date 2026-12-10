@@ -254,7 +254,7 @@ export function createEngine(deps: EngineDeps) {
       } catch {
         // Cannot tell: the refusal stands for now
       }
-      if (!nowHeld && (await move({ status: 'queued', runAfter: now(), verdict: null }))) return { kind: 'retry', jobId: job.id, verdict: { kind: 'wait', reasonCode: 'hold_released', severity: null, shelf: null, retry: true } };
+      if (!nowHeld && (await move({ status: 'queued', runAfter: now(), verdict: null, resetAttempts: true }))) return { kind: 'retry', jobId: job.id, verdict: { kind: 'wait', reasonCode: 'hold_released', severity: null, shelf: null, retry: true } };
     }
 
     let subject: DecisionSubject | null = null;
