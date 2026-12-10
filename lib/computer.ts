@@ -1266,6 +1266,17 @@ export async function startKeyHasJob(botId: string, personId: string, startKey: 
   return !!(await prisma.computerJob.findUnique({ where: { botId_personId_startKey: { botId, personId, startKey } }, select: { id: true } }));
 }
 
+/**
+ * The chat files a job is made with are still there AT THE MOMENT it is made: their rows are held FOR SHARE until the job's own transaction ends, so a removal of one (it waits for the lock) cannot commit between the look at the file and the job
+ * that names it. True when every one is still there (nothing named is also true).
+ */
+async function filesStillThere(tx: Prisma.TransactionClient, files: Array<{ id: string }> | undefined): Promise<boolean> {
+  if (!files?.length) return true;
+  const ids = [...new Set(files.map((file) => file.id))];
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "bot_files" WHERE "id" IN (${Prisma.join(ids)}) FOR SHARE`;
+  return rows.length === ids.length;
+}
+
 /** Everything a start does before its job exists, and the saving of the job: the part its mark covers. */
 async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   // Finding 1: a key that was answered with another start's job is answered from its row before anything else: never a job of its own, after acknowledgement, ending or the game forgetting its key
@@ -1322,8 +1333,14 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
       }
       // The job another ask of the same continuation made while this look was made is the answer too (one continuation per job, ever)
       if (input.continuesJobId) {
-        const successor = await continuationAnswer(await carryOnFrom(input.botId, input.personId, input.continuesJobId));
+        const after = await carryOnFrom(input.botId, input.personId, input.continuesJobId);
+        const successor = await continuationAnswer(after);
         if (successor) return { done: successor };
+        // The successor exists but the game has not confirmed it yet: that is `earlier` (the answer the person's lock gives), never this start's file refusal kept on its key
+        if (after && 'existing' in after) {
+          const made = await prisma.computerJob.findUnique({ where: { id: after.existing.id }, select: { id: true, status: true, startKey: true } });
+          if (made) return { done: { ok: false, reason: 'earlier', job: { id: made.id, status: made.status, state: startStateOf(made.status), attempt: made.startKey } } };
+        }
       }
       return { done: { ok: false, reason: checked.reason } };
     }
@@ -1401,6 +1418,8 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
             if (!(await answerAttemptIn(tx, ownKey, { jobId: earlier.id })) && (await storedAnswerIn(tx, ownKey))) return { reanswer: true as const };
             return { earlier: { id: earlier.id, status: earlier.status, state: startStateOf(earlier.status), attempt: earlier.startKey } };
           }
+          // The chat file was removed after it was looked at (the look is outside this transaction): nothing is made, and the person is told the file is gone
+          if (!(await filesStillThere(tx, files))) return { fileGone: true as const };
           const made = await tx.computerJob.create({ data: { ...data, startAckedAt: null } });
           // The attempt is made, and every older attempt of this person on this Brick that stopped beating is superseded by this job (a delayed request of it will be answered with it, and can make none of its own)
           if (mine) await tx.computerStartAttempt.updateMany({ where: { id: mine.id }, data: { state: 'made', jobId: made.id } });
@@ -1409,6 +1428,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
         },
         { timeout: 15_000, maxWait: 15_000 },
       );
+      if ('fileGone' in decided) return { done: { ok: false, reason: 'file_gone' } };
       if ('expired' in decided) return { done: { ok: false, reason: 'expired' } };
       if ('retired' in decided) return { done: { ok: false, reason: 'retired' } };
       if ('reanswer' in decided) return { done: (await startAnsweredBefore(input.botId, input.personId, input.startKey, now)) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? { ok: false, reason: 'expired' } };
@@ -1429,10 +1449,13 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
       // The job and the link from its attempt are ONE commit (as the acknowledgement path does): a link that could not be written leaves no job behind that the key's answers cannot find
       const key = input.startKey;
       created = await prisma.$transaction(async (tx) => {
+        if (!(await filesStillThere(tx, files))) return null;
         const made = await tx.computerJob.create({ data: { ...data, startAckedAt: now } });
         if (key) await tx.computerStartAttempt.updateMany({ where: { botId: input.botId, personId: input.personId, startKey: key, state: { in: ['open', 'expired'] }, jobId: null }, data: { state: 'made', jobId: made.id } });
         return made;
       });
+      // The chat file was removed after it was looked at: nothing is made
+      if (!created) return { done: { ok: false, reason: 'file_gone' } };
     }
   } catch (error) {
     // Two asks for the same run, or with the same key, or carrying on the same ended job, at once: the first made the job, the second finds it
