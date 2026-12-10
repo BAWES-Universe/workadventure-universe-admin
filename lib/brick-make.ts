@@ -171,9 +171,9 @@ export async function makeBrickFromChat(viaBrickId: string, input: z.infer<typeo
   const lookOrMake = () =>
     prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-make:${ownerId}:${brick.name.toLowerCase()}`}))`;
-      // The Brick that asks is looked at again here, inside the transaction, and its row is held (FOR SHARE) until this one ends: a delete or a purge
+      // The Brick that asks is looked at again here, inside the transaction, and its row is held (FOR KEY SHARE) until this one ends: a delete or a purge
       // of it between the first look (ownerAskingThrough) and the write below can no longer make the write fail, and one that came first is answered as not found
-      const maker = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM bots WHERE id = ${viaBrickId} AND owner_id = ${ownerId} AND room_id IS NULL AND deleted_at IS NULL FOR SHARE`;
+      const maker = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM bots WHERE id = ${viaBrickId} AND owner_id = ${ownerId} AND room_id IS NULL AND deleted_at IS NULL FOR KEY SHARE`;
       if (maker.length === 0) return { gone: true as const };
       if (!evenIfThere) {
         const there = await tx.bot.findFirst({

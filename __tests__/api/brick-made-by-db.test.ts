@@ -10,7 +10,19 @@ import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+// The real Brick writer, behind a spy: one test uses it to rename the maker from another connection while a make holds it
+jest.mock('@/lib/brick-create', () => {
+  const actual = jest.requireActual('@/lib/brick-create');
+  return { ...actual, createBrick: jest.fn(actual.createBrick) };
+});
+// The real limits, behind a spy: one test uses it to delete the maker between the first look and the transaction
+jest.mock('@/lib/bot-limits', () => {
+  const actual = jest.requireActual('@/lib/bot-limits');
+  return { ...actual, getBrickLimits: jest.fn(actual.getBrickLimits) };
+});
 
+import { getBrickLimits } from '@/lib/bot-limits';
+import { createBrick } from '@/lib/brick-create';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { ensureDefaultBrick, listBricks } from '@/lib/brick-default';
@@ -116,6 +128,37 @@ run('Made by, in a real database', () => {
     await prisma.bot.delete({ where: { id: maker.id } });
     expect(await fromChat(maker.id, sara, 'Too late')).toMatchObject({ ok: false, status: 404 });
     expect(await prisma.bot.count({ where: { ownerId: sara.id, name: 'Too late' } })).toBe(0);
+  });
+
+  it('answers not found, and makes nothing, when the Brick that asks is deleted after the first look and before the write (the check inside the transaction)', async () => {
+    const maker = await makeBrick(sara.id, { name: 'Maker' });
+    // getBrickLimits is read after the first look (ownerAskingThrough) and before the transaction: delete the maker right there
+    const limits = getBrickLimits as jest.Mock;
+    const real = limits.getMockImplementation()!;
+    limits.mockImplementationOnce(async (...args: unknown[]) => {
+      await deleteBrick(maker.id, sara.id);
+      return real(...args);
+    });
+    expect(await fromChat(maker.id, sara, 'Between')).toMatchObject({ ok: false, status: 404 });
+    expect(limits).toHaveBeenCalled();
+    expect(await prisma.bot.count({ where: { ownerId: sara.id, name: 'Between' } })).toBe(0);
+  });
+
+  it('does not hold up an ordinary change of the maker (a rename) while it makes', async () => {
+    const maker = await makeBrick(sara.id, { name: 'Maker' });
+    const writer = createBrick as jest.Mock;
+    const real = writer.getMockImplementation()!;
+    let outcome = '';
+    writer.mockImplementationOnce(async (...args: unknown[]) => {
+      // This runs inside the make's transaction, after the maker is held: another connection renames the maker now
+      outcome = await Promise.race([
+        prisma.bot.update({ where: { id: maker.id }, data: { name: 'Renamed maker' } }).then(() => 'renamed'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('waited'), 1500)),
+      ]);
+      return real(...args);
+    });
+    expect(await fromChat(maker.id, sara, 'Child of a rename')).toMatchObject({ ok: true });
+    expect(outcome).toBe('renamed');
   });
 
   it('holds the Brick that asks while it makes, so a purge that comes meanwhile waits and the make still succeeds', async () => {
