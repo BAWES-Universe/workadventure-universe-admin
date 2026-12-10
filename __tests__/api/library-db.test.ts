@@ -30,6 +30,7 @@ import {
   readTeamCopyForBrick,
   retireLibraryFiles,
   setLibraryLockWait,
+  resetLibraryBusyReport,
   LIBRARY_QUEUE_MS,
   LIBRARY_TRANSACTION_MS,
   removeFromShelf,
@@ -1133,13 +1134,44 @@ run('the team Library (real database)', () => {
       expect(inside).toBe('7s');
       const sentry = Sentry.captureException as jest.Mock;
       sentry.mockClear();
+      resetLibraryBusyReport();
       const timedOut = new Prisma.PrismaClientKnownRequestError('closed', { code: 'P2028', clientVersion: 'test' });
       const slow = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(timedOut as never);
       try {
         await expect(createShelf({ universeId, person: owner, name: 'Reported' }, ctx())).rejects.toMatchObject({ code: 'busy' });
-        expect(sentry).toHaveBeenCalledWith(timedOut, expect.objectContaining({ tags: expect.objectContaining({ area: 'library' }) }));
+        expect(sentry).toHaveBeenCalledWith(timedOut, expect.objectContaining({ tags: expect.objectContaining({ area: 'library' }), fingerprint: ['library-busy'] }));
+        // A crowd of busy answers is one report, not hundreds
+        for (let again = 0; again < 5; again++) {
+          const more = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(timedOut as never);
+          await expect(createShelf({ universeId, person: owner, name: `Reported ${again}` }, ctx())).rejects.toMatchObject({ code: 'busy' });
+          more.mockRestore();
+        }
+        expect(sentry).toHaveBeenCalledTimes(1);
       } finally {
         slow.mockRestore();
+      }
+    });
+
+    test('a lock timeout is known by its Postgres code wherever the driver puts it, not by the words of the message', async () => {
+      const universeId = await fresh('lockcode', 'owner');
+      const owner = personOf('owner');
+      const raw = (meta: Record<string, unknown>, message = 'the database said something in another language') => new Prisma.PrismaClientKnownRequestError(message, { code: 'P2010', clientVersion: 'test', meta });
+      for (const meta of [{ code: '55P03' }, { driverAdapterError: { cause: { code: '55P03' } } }, { driverAdapterError: { cause: { originalCode: '55P03' } } }]) {
+        const down = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(raw(meta) as never);
+        try {
+          await expect(createShelf({ universeId, person: owner, name: 'Code' }, ctx())).rejects.toMatchObject({ code: 'busy', status: 503 });
+        } finally {
+          down.mockRestore();
+        }
+      }
+      // Another raw error, and the words alone, are not "busy"
+      for (const meta of [{ code: '23505' }, { driverAdapterError: { cause: { code: '40001' } } }, {}]) {
+        const down = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(raw(meta, 'canceling statement due to lock timeout') as never);
+        try {
+          await expect(createShelf({ universeId, person: owner, name: 'Code' }, ctx())).rejects.toMatchObject({ code: 'P2010' });
+        } finally {
+          down.mockRestore();
+        }
       }
     });
 

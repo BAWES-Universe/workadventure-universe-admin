@@ -109,7 +109,7 @@ async function inLibrary<T>(universeId: string, work: (tx: Prisma.TransactionCli
     if (waitedTooLong(error)) {
       // A write that ran out of time is "try again" for the person, but a transaction used after it closed is a mistake in the code:
       // either way it is reported, so the second never hides behind the first
-      Sentry.captureException(error, { tags: { area: 'library', route: 'inLibrary' }, level: 'warning' });
+      reportBusy(error);
       throw new ArtifactError('busy', 503, 'The Library is busy right now; try again in a moment.');
     }
     throw error;
@@ -127,12 +127,39 @@ export function setLibraryLockWait(ms: number = LIBRARY_LOCK_WAIT_MS): void {
   lockWaitMs = ms;
 }
 
-/** Prisma's transaction time ran out (P2028), or Postgres gave up waiting for the lock (55P03, as a raw statement error). */
+/**
+ * One Sentry warning a minute at most (per process), under one fingerprint: a crowd on one Library gives hundreds of identical
+ * "busy" answers, and they must not use up the quota that real errors need.
+ */
+let lastBusyReportAt = 0;
+
+function reportBusy(error: unknown): void {
+  const now = Date.now();
+  if (now - lastBusyReportAt < 60_000) return;
+  lastBusyReportAt = now;
+  Sentry.captureException(error, { tags: { area: 'library', route: 'inLibrary' }, level: 'warning', fingerprint: ['library-busy'] });
+}
+
+/** For tests: forget when a busy write was last reported. */
+export function resetLibraryBusyReport(): void {
+  lastBusyReportAt = 0;
+}
+
+/** Postgres's code for "could not obtain the lock in time". */
+const LOCK_NOT_AVAILABLE = '55P03';
+
+/**
+ * Prisma's transaction time ran out (P2028), or Postgres gave up waiting for the lock. The second is recognised by its Postgres
+ * code, wherever the driver puts it (on `meta`, or under the driver adapter's error), never by the words of the message, which
+ * depend on the database's language.
+ */
 function waitedTooLong(error: unknown): boolean {
   if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
   if (error.code === 'P2028') return true;
-  const meta = error.meta as { code?: unknown; message?: unknown } | undefined;
-  return error.code === 'P2010' && (meta?.code === '55P03' || /lock timeout/i.test(String(meta?.message ?? error.message)));
+  if (error.code !== 'P2010') return false;
+  const meta = (error.meta ?? {}) as { code?: unknown; driverAdapterError?: { cause?: { code?: unknown; originalCode?: unknown }; code?: unknown } };
+  const cause = meta.driverAdapterError?.cause;
+  return [meta.code, cause?.code, cause?.originalCode, meta.driverAdapterError?.code].includes(LOCK_NOT_AVAILABLE);
 }
 
 const DEFAULT_LIBRARY_PASS_MINUTES = 60;
