@@ -5,7 +5,7 @@ import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
-import { discoverStatus, reconcileDiscover, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -1034,22 +1034,29 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
  */
 export async function setArtifactDiscover(id: string, viewer: Viewer, input: DiscoverInput, ctx: Context = defaultContext()): Promise<{ discover: DiscoverStatus }> {
   const { now } = ctx;
-  const artifact = await loadArtifact(id, now);
-  const who = await whoIsLooking(artifact, viewer);
-  requireOpen(artifact, who, now);
-  requireOwner(artifact, who);
-  if (!who.userId) throw new ArtifactError('sign_in_required', 403, 'Sign in to put it on Discover.');
-  return { discover: await setOnDiscover({ kind: 'artifact', id: artifact.id }, input, who.userId, now) };
+  const { artifact, userId } = await discoverOwner(id, viewer, now);
+  return { discover: await setOnDiscover({ kind: 'artifact', id: artifact.id }, input, userId, now) };
 }
 
 /** Where an artifact stands on Discover, for its owner. */
 export async function readArtifactDiscover(id: string, viewer: Viewer, ctx: Context = defaultContext()): Promise<{ discover: DiscoverStatus }> {
   const { now } = ctx;
+  const { artifact } = await discoverOwner(id, viewer, now);
+  return { discover: await discoverStatus({ kind: 'artifact', id: artifact.id }, now) };
+}
+
+/**
+ * Who may touch an artifact's Discover setting: its owner, and for anyone else the same answer as publishing gives (not there, until they
+ * may see it), so the Discover routes tell an outsider nothing about a page that is unpublished or withdrawn.
+ */
+async function discoverOwner(id: string, viewer: Viewer, now: Date): Promise<{ artifact: ArtifactRow; userId: string }> {
   const artifact = await loadArtifact(id, now);
   const who = await whoIsLooking(artifact, viewer);
   requireOpen(artifact, who, now);
+  shownTo(artifact, who);
   requireOwner(artifact, who);
-  return { discover: await discoverStatus({ kind: 'artifact', id: artifact.id }, now) };
+  // Only a person owns an artifact, and the owner check above has passed: there is always an id here
+  return { artifact, userId: who.userId as string };
 }
 
 /** How many files are copied at once while an artifact's files move. */
@@ -1279,6 +1286,8 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
     const versions = await tx.artifactVersion.findMany({ where: { artifactId: artifact.id } });
+    // Its Discover listings go with it: the last line of their story is written first, since the rows and their events' links go
+    await retireDiscoverOf(tx, { kind: 'artifact', id: artifact.id }, ctx.now);
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
     return keysOf(versions);
   });

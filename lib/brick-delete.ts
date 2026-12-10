@@ -66,7 +66,11 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
       await clearBrickRefusals(brickId, tx);
       // A Brick that waits deleted is not on Discover: its template's listing is off in the same step (Undo checks it again)
       const template = await tx.brickTemplate.findUnique({ where: { botId: brickId }, select: { id: true } });
-      if (template) await reconcileDiscover(tx, { kind: 'brick_template', id: template.id }, { now });
+      if (template) {
+        // And it is no longer picked: Undo gives the Brick back, not its place among the picks
+        await tx.brickTemplate.update({ where: { id: template.id }, data: { pickedAt: null, pickedById: null } });
+        await reconcileDiscover(tx, { kind: 'brick_template', id: template.id }, { now });
+      }
     }
     return marked.length > 0;
   });

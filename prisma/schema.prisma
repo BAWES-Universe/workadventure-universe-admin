@@ -4752,6 +4752,8 @@ model DiscoverShelf {
   labelAr   String    @map("label_ar") @db.VarChar(80)
   aliases   String[]  @default([])
   order     Int       @default(0)
+  // Games is for playable games, never for templates for making games: a shelf like it holds artifacts only
+  artifactsOnly Boolean @default(false) @map("artifacts_only")
   retiredAt DateTime? @map("retired_at")
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
@@ -4806,7 +4808,13 @@ model DiscoverListing {
   state         String    @db.VarChar(20)
   reasonCode    String?   @map("reason_code") @db.VarChar(40)
   epoch         Int       @default(1)
-  // When it last entered Checking: the queue the check engine reads (lib/discover.ts listChecking)
+  // The title Discover shows for this version, as it was when it was last checked. If the published title changes under the same
+  // version number (publishing it again after the artifact was renamed), it is a new check: what is checked is what is shown.
+  shownTitle    String    @map("shown_title") @db.VarChar(200)
+  // A "needs changes" verdict (from a check, or Universe taking it off) that sticks to this version and title: turning the setting off and
+  // on, unpublishing or narrowing and widening again never asks the check again. Only a new version, a changed title or Universe lifts it.
+  heldReason    String?   @map("held_reason") @db.VarChar(40)
+  // When it may be asked of the check engine: now for a new version, later for a version that keeps coming back (a growing wait)
   checkQueuedAt DateTime? @map("check_queued_at")
   // When it became On Discover: the order of New
   listedAt      DateTime? @map("listed_at")
@@ -4827,7 +4835,7 @@ model DiscoverEvent {
   id        String   @id @default(uuid())
   itemId    String?  @map("item_id")
   listingId String?  @map("listing_id")
-  // listing | shelf | lock | shelf_record
+  // listing | shelf | lock | shelf_record | setting | hold
   kind      String   @db.VarChar(20)
   // The person who did it; null when Orbit did it by itself
   actorId   String?  @map("actor_id")

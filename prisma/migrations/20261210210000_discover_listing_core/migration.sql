@@ -8,6 +8,7 @@ CREATE TABLE "discover_shelves" (
     "label_ar" VARCHAR(80) NOT NULL,
     "aliases" TEXT[] DEFAULT ARRAY[]::TEXT[],
     "order" INTEGER NOT NULL DEFAULT 0,
+    "artifacts_only" BOOLEAN NOT NULL DEFAULT false,
     "retired_at" TIMESTAMP(3),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMP(3) NOT NULL,
@@ -54,13 +55,21 @@ CREATE TABLE "discover_listings" (
     "state" VARCHAR(20) NOT NULL,
     "reason_code" VARCHAR(40),
     "epoch" INTEGER NOT NULL DEFAULT 1,
+    "shown_title" VARCHAR(200) NOT NULL,
+    "held_reason" VARCHAR(40),
     "check_queued_at" TIMESTAMP(3),
     "listed_at" TIMESTAMP(3),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMP(3) NOT NULL,
 
     CONSTRAINT "discover_listings_pkey" PRIMARY KEY ("id"),
-    CONSTRAINT "discover_listings_state" CHECK ("state" IN ('checking', 'on_discover', 'needs_changes', 'cant_verify', 'off'))
+    CONSTRAINT "discover_listings_state" CHECK ("state" IN ('checking', 'on_discover', 'needs_changes', 'cant_verify', 'off')),
+    -- The fixed reasons of lib/discover-reasons.ts and nothing else: no sentence can be written into a status. A new reason is a new migration.
+    CONSTRAINT "discover_listings_reason" CHECK ("reason_code" IS NULL OR "reason_code" IN (
+      'policy', 'does_not_load', 'cover_mismatch', 'details_missing',
+      'check_unavailable', 'coverage_missing', 'too_large',
+      'owner_off', 'unpublished', 'access_narrowed', 'new_version', 'unavailable')),
+    CONSTRAINT "discover_listings_held_reason" CHECK ("held_reason" IS NULL OR "held_reason" IN ('policy', 'does_not_load', 'cover_mismatch', 'details_missing'))
 );
 
 CREATE UNIQUE INDEX "discover_listings_item_id_version_number_key" ON "discover_listings"("item_id", "version_number");
@@ -90,6 +99,6 @@ ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_locked_by_id_fkey" F
 ALTER TABLE "discover_listings" ADD CONSTRAINT "discover_listings_item_id_fkey" FOREIGN KEY ("item_id") REFERENCES "discover_items"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- The two shelves the first catalogue has: Games (playable games only, never templates for making games) and Other
-INSERT INTO "discover_shelves" ("id", "slug", "label_en", "label_ar", "aliases", "order", "updated_at") VALUES
-  (gen_random_uuid()::text, 'games', 'Games', 'ألعاب', ARRAY['game', 'games', 'play', 'العاب', 'لعبة']::TEXT[], 0, CURRENT_TIMESTAMP),
-  (gen_random_uuid()::text, 'other', 'Other', 'أخرى', ARRAY['other', 'misc', 'اخرى']::TEXT[], 1, CURRENT_TIMESTAMP);
+INSERT INTO "discover_shelves" ("id", "slug", "label_en", "label_ar", "aliases", "order", "artifacts_only", "updated_at") VALUES
+  (gen_random_uuid()::text, 'games', 'Games', 'ألعاب', ARRAY['game', 'play', 'العاب', 'لعبة']::TEXT[], 0, true, CURRENT_TIMESTAMP),
+  (gen_random_uuid()::text, 'other', 'Other', 'أخرى', ARRAY['misc', 'اخرى']::TEXT[], 1, false, CURRENT_TIMESTAMP);

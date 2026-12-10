@@ -538,12 +538,12 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
     it('lists picks picked by Universe, only those shared with everyone, and only a super admin can pick', async () => {
       const id = await share();
       as(omar);
-      const refused = await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id));
+      const refused = await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, { version: 1 }), ids(id));
       expect(refused.status).toBe(403);
       expect((await lists()).picks).toEqual([]);
 
       session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
-      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(200);
+      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, { version: 1 }), ids(id))).status).toBe(200);
       as(omar);
       expect((await lists()).picks.map((card: { id: string }) => card.id)).toEqual([id]);
 
@@ -558,7 +558,7 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
       as(sara);
       await share({ audience: 'link' });
       session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
-      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(409);
+      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, { version: 1 }), ids(id))).status).toBe(409);
       expect((await deletePick(call('DELETE', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(200);
       as(omar);
       const shown = await lists();
