@@ -1508,11 +1508,21 @@ describe('what the removal says (CodeRabbit round 2 on #1094)', () => {
     writeFileSync(join(bin, 'curl'), `#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\ntouch '${began}'\nwhile [ ! -e '${go}' ]; do sleep 0.02; done\n# the download lands in a folder made again after the removal took it\nmkdir -p "$(dirname "$out")"\nhead -c 5 /dev/zero > "$out"\n`);
     let child: ReturnType<typeof spawn> | null = null;
     const running = new Promise<number | null>((resolve) => {
-      child = spawn('sh', ['-c', copyCommand(late, 'a.zip', LINK, 5)], { env });
+      // its own process group, so the whole group (the shell and the stub with anything it started) can be ended
+      child = spawn('sh', ['-c', copyCommand(late, 'a.zip', LINK, 5)], { env, detached: true });
       child.on('close', (code) => resolve(code));
     });
     // a failing assertion below must never leave the shell child waiting for the gate: it is let go (and, failing that, killed) in every case
-    const killer = setTimeout(() => (child as ReturnType<typeof spawn> | null)?.kill('SIGKILL'), 20000);
+    const endGroup = () => {
+      const pid = (child as ReturnType<typeof spawn> | null)?.pid;
+      if (!pid) return;
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        // the group is already gone
+      }
+    };
+    const killer = setTimeout(endGroup, 20000);
     let code: number | null = null;
     try {
       for (let i = 0; i < 500 && !existsSync(began); i++) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -1522,6 +1532,8 @@ describe('what the removal says (CodeRabbit round 2 on #1094)', () => {
       writeFileSync(go, '');
       code = await running;
       clearTimeout(killer);
+      // nothing of the group is left behind, whatever the stub did
+      endGroup();
     }
     expect(code).toBe(7);
     expect(existsSync(join(home, 'Inputs', late))).toBe(false);
