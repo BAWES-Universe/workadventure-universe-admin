@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import { prisma } from '@/lib/db';
+import { brickOf } from '@/lib/computer';
 import { checkFileById, checkFileByNumber, numberOfRef, type Checked, type FileRefusal } from '@/lib/computer-job-files';
 
 /**
@@ -9,6 +11,7 @@ import { checkFileById, checkFileByNumber, numberOfRef, type Checked, type FileR
  * really gone through. A review is `finished` only when every file it can read is reviewed (and says which ones it could not read); anything else is `stopped` with a reason, never "done".
  *
  * Who may do what: only the person's own file, sent to this Brick in their direct chat (the same test the computer copy uses, `checkFileByNumber`), and only their own reviews.
+ * Only the Brick's OWNER keeps reviews on it, and only from their direct chat with it (`reviewGate`). Notes live with the file: there is no timer on them (how long a person's files are kept is not decided here).
  * What is stored: names of the files inside, a state for each, and ONE short note per file (`NOTE_CHARS`). The notes are the person's own material: nothing but the review itself reads them,
  * they are never sent anywhere else or put in a log, and they go with the file (Forget, removing the file) and with the Brick (cascading foreign keys). The bounds below are technical, not a policy.
  */
@@ -25,7 +28,19 @@ export type StopReason = (typeof STOP_REASONS)[number];
 export const UNREADABLE_REASONS = ['locked', 'old_format', 'too_big', 'damaged', 'other'] as const;
 export type UnreadableReason = (typeof UNREADABLE_REASONS)[number];
 
-export type ReviewRefusal = FileRefusal | 'bad_input' | 'too_many' | 'not_found' | 'not_running' | 'unknown_item';
+export type ReviewRefusal = FileRefusal | 'not_owner' | 'bad_input' | 'too_many' | 'not_found' | 'not_running' | 'unknown_item';
+
+/** Where a review call says it comes from: the game says `dm` only for the person's own direct chat with this Brick (as a computer job's start does). */
+export const reviewOriginSchema = z.object({ kind: z.literal('dm'), ref: z.string().min(1).max(255) }).strict();
+
+/**
+ * Who may keep or read a review at all, before anything is looked at: only the OWNER of the Brick (a stranger who sends a file to someone else's Brick in a chat never starts a review there, as they never start a
+ * computer job there), and only from the person's direct chat with it (Orbit cannot see the chat, so the game says it, and the notes are never read out where others could hear). Null: allowed.
+ */
+export async function reviewGate(botId: string, personId: string, origin: unknown): Promise<'not_owner' | 'file_not_dm' | null> {
+  if (!(await brickOf(botId, personId))) return 'not_owner';
+  return reviewOriginSchema.safeParse(origin).success ? null : 'file_not_dm';
+}
 
 // Control characters, line separators, zero-width characters, direction marks (LRM/RLM/Arabic letter mark, embeddings and isolates) and the byte-order mark: none of them belongs in a name or note a person reads
 const CONTROLS = new RegExp('[\\u0000-\\u001f\\u007f' + [0x061c, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0xfeff].map((code) => String.fromCharCode(code)).join('') + String.fromCharCode(0x202a) + '-' + String.fromCharCode(0x202e) + String.fromCharCode(0x2066) + '-' + String.fromCharCode(0x2069) + ']', 'g');

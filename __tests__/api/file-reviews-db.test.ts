@@ -341,22 +341,23 @@ run('long reviews of one chat file, in a real database', () => {
   describe('the routes', () => {
     const call = (sara: Owner, path: string, method: string, body?: unknown) =>
       new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/file-reviews${path}`, { method, ...(body ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}) });
+    const ORIGIN = { kind: 'dm', ref: CHAT };
     const paramsOf = (sara: Owner) => ({ params: Promise.resolve({ id: sara.brickId }) });
     const paramsFor = (sara: Owner, reviewId: string) => ({ params: Promise.resolve({ id: sara.brickId, reviewId }) });
 
     it('begin, keep a note, read it back, end it', async () => {
       const sara = await owner('routes');
       const file = await fileOf(sara);
-      const began = await (await BEGIN(call(sara, '', 'POST', { userId: sara.uuid, file: `f${file.number}`, title: 'Review review-pack.zip', members: MEMBERS }), paramsOf(sara))).json();
+      const began = await (await BEGIN(call(sara, '', 'POST', { userId: sara.uuid, origin: ORIGIN, file: `f${file.number}`, title: 'Review review-pack.zip', members: MEMBERS }), paramsOf(sara))).json();
       expect(began).toMatchObject({ ok: true, resumed: false, review: { found: 5, readHere: 3, reviewed: 0 } });
       const id = began.review.id;
-      const kept = await (await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, action: 'item', name: 'Prices 2026.xlsx', state: 'reviewed', note: 'Tab Q3 is empty', findings: 1 }), paramsFor(sara, id))).json();
+      const kept = await (await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, origin: ORIGIN, action: 'item', name: 'Prices 2026.xlsx', state: 'reviewed', note: 'Tab Q3 is empty', findings: 1 }), paramsFor(sara, id))).json();
       expect(kept).toMatchObject({ ok: true, review: { reviewed: 1, findings: 1 } });
-      const read = await (await READ(call(sara, `/${id}?userId=${sara.uuid}`, 'GET'), paramsFor(sara, id))).json();
+      const read = await (await READ(call(sara, `/${id}?userId=${sara.uuid}&origin=dm`, 'GET'), paramsFor(sara, id))).json();
       expect(read).toMatchObject({ ok: true, file: 'same', review: { id } });
-      const looked = await (await LOOK(call(sara, `?userId=${sara.uuid}&file=f${file.number}`, 'GET'), paramsOf(sara))).json();
+      const looked = await (await LOOK(call(sara, `?userId=${sara.uuid}&origin=dm&file=f${file.number}`, 'GET'), paramsOf(sara))).json();
       expect(looked).toMatchObject({ ok: true, review: { id } });
-      const ended = await (await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, action: 'end', reason: 'you_stopped' }), paramsFor(sara, id))).json();
+      const ended = await (await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, origin: ORIGIN, action: 'end', reason: 'you_stopped' }), paramsFor(sara, id))).json();
       expect(ended).toMatchObject({ ok: true, review: { status: 'stopped', stopReason: 'you_stopped', notYet: ['Supplier-A contract.docx', 'Supplier-B contract.docx'] } });
     });
 
@@ -364,16 +365,52 @@ run('long reviews of one chat file, in a real database', () => {
       const sara = await owner('routes-refuse');
       const omar = await owner('routes-other');
       const file = await fileOf(sara);
-      const good = { userId: sara.uuid, file: `f${file.number}`, title: 'x', members: MEMBERS };
+      const good = { userId: sara.uuid, origin: ORIGIN, file: `f${file.number}`, title: 'x', members: MEMBERS };
       expect((await BEGIN(call(sara, '', 'POST', { ...good, extra: 1 }), paramsOf(sara))).status).toBe(400);
       expect((await BEGIN(call(sara, '', 'POST', { ...good, userId: 'nobody-here', isGuest: true }), paramsOf(sara))).status).toBe(409);
       expect((await BEGIN(call(omar, '', 'POST', { ...good, userId: omar.uuid }), paramsOf(omar))).status).toBe(404);
       const began = await (await BEGIN(call(sara, '', 'POST', good), paramsOf(sara))).json();
       const id = began.review.id;
-      expect((await KEEP(call(omar, `/${id}`, 'POST', { userId: omar.uuid, action: 'end' }), paramsFor(omar, id))).status).toBe(404);
-      expect((await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, action: 'item', name: 'Invented.docx', state: 'reviewed' }), paramsFor(sara, id))).status).toBe(409);
-      expect((await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, action: 'item', name: 'Prices 2026.xlsx', state: 'reviewed', note: 'x'.repeat(5000) }), paramsFor(sara, id))).status).toBe(400);
-      expect((await READ(call(omar, `/${id}?userId=${omar.uuid}`, 'GET'), paramsFor(omar, id))).status).toBe(404);
+      expect((await KEEP(call(omar, `/${id}`, 'POST', { userId: omar.uuid, origin: ORIGIN, action: 'end' }), paramsFor(omar, id))).status).toBe(404);
+      expect((await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, origin: ORIGIN, action: 'item', name: 'Invented.docx', state: 'reviewed' }), paramsFor(sara, id))).status).toBe(409);
+      expect((await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, origin: ORIGIN, action: 'item', name: 'Prices 2026.xlsx', state: 'reviewed', note: 'x'.repeat(5000) }), paramsFor(sara, id))).status).toBe(400);
+      expect((await READ(call(omar, `/${id}?userId=${omar.uuid}&origin=dm`, 'GET'), paramsFor(omar, id))).status).toBe(404);
+    });
+    it('is only for the Brick’s owner: a stranger who sent a file to this Brick starts no review, keeps no note and reads nothing', async () => {
+      const sara = await owner('gate-owner');
+      const ben = await owner('gate-stranger');
+      // ben sent his own file to sara's Brick in a direct chat
+      const his = await fileOf(sara, { ownerId: ben.id });
+      const stranger = { userId: ben.uuid, origin: ORIGIN, file: `f${his.number}`, title: 'x', members: MEMBERS };
+      const refused = await BEGIN(call(sara, '', 'POST', stranger), paramsOf(sara));
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual({ ok: false, reason: 'not_owner' });
+      expect(await prisma.fileReview.count({ where: { personId: ben.id } })).toBe(0);
+      // a review that exists (made by the owner) is not kept or read by him either
+      const mine = await fileOf(sara);
+      const began = await (await BEGIN(call(sara, '', 'POST', { userId: sara.uuid, origin: ORIGIN, file: `f${mine.number}`, title: 'x', members: MEMBERS }), paramsOf(sara))).json();
+      const id = began.review.id;
+      expect(await (await KEEP(call(sara, `/${id}`, 'POST', { userId: ben.uuid, origin: ORIGIN, action: 'end' }), paramsFor(sara, id))).json()).toEqual({ ok: false, reason: 'not_owner' });
+      expect(await (await READ(call(sara, `/${id}?userId=${ben.uuid}&origin=dm`, 'GET'), paramsFor(sara, id))).json()).toEqual({ ok: false, reason: 'not_owner' });
+      expect(await (await LOOK(call(sara, `?userId=${ben.uuid}&origin=dm&file=f${his.number}`, 'GET'), paramsOf(sara))).json()).toEqual({ ok: false, reason: 'not_owner' });
+    });
+
+    it('is only from the person’s direct chat: no origin (or another kind) is refused on every call, and nothing is kept', async () => {
+      const sara = await owner('gate-dm');
+      const file = await fileOf(sara);
+      const body = { userId: sara.uuid, file: `f${file.number}`, title: 'x', members: MEMBERS };
+      for (const origin of [undefined, { kind: 'nearby', ref: 'room' }]) {
+        const refused = await BEGIN(call(sara, '', 'POST', { ...body, ...(origin ? { origin } : {}) }), paramsOf(sara));
+        // an origin of another kind is not even a valid body; none is refused as not a direct chat
+        expect([400, 409]).toContain(refused.status);
+      }
+      expect(await (await BEGIN(call(sara, '', 'POST', body), paramsOf(sara))).json()).toEqual({ ok: false, reason: 'file_not_dm' });
+      expect(await prisma.fileReview.count({ where: { personId: sara.id } })).toBe(0);
+      const began = await (await BEGIN(call(sara, '', 'POST', { ...body, origin: ORIGIN }), paramsOf(sara))).json();
+      const id = began.review.id;
+      expect(await (await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, action: 'end' }), paramsFor(sara, id))).json()).toEqual({ ok: false, reason: 'file_not_dm' });
+      expect(await (await READ(call(sara, `/${id}?userId=${sara.uuid}`, 'GET'), paramsFor(sara, id))).json()).toEqual({ ok: false, reason: 'file_not_dm' });
+      expect(await (await LOOK(call(sara, `?userId=${sara.uuid}&file=f${file.number}`, 'GET'), paramsOf(sara))).json()).toEqual({ ok: false, reason: 'file_not_dm' });
     });
   });
 });

@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
-import { REVIEW_MAX_ITEMS, UNREADABLE_REASONS, beginReview, findReview } from '@/lib/file-reviews';
+import { REVIEW_MAX_ITEMS, UNREADABLE_REASONS, beginReview, findReview, reviewGate, reviewOriginSchema } from '@/lib/file-reviews';
 
 export const runtime = 'nodejs';
 
@@ -11,6 +11,8 @@ const bodySchema = z
   .object({
     userId: z.string().min(1).max(255),
     isGuest: z.boolean().optional(),
+    /** Where this comes from: the person's own direct chat with the Brick (anything else is refused). */
+    origin: reviewOriginSchema.optional(),
     /** The chat file to review: its short id (`f12`), read from Orbit's own record. */
     file: z.union([z.string().min(1).max(12), z.number().int().min(1).max(999_999_999)]),
     title: z.string().trim().min(1).max(120),
@@ -26,11 +28,11 @@ const bodySchema = z
 const statusOf = (reason: string) => (reason === 'not_found' || reason === 'file_gone' ? 404 : reason === 'bad_input' || reason === 'too_many' ? 400 : 409);
 
 /**
- * POST /api/bots/:id/file-reviews { userId, isGuest?, file, title, members: [{ name, state?, reason? }] } - begin the review of a chat file, or carry on the one that was stopped (file reading, step 8).
- * Answers `{ ok: true, resumed, skippedAlreadyReviewed, review }`: `review` has found / readHere / reviewed told apart, the files not yet reviewed and the ones it cannot read. A file that is not the person's own,
+ * POST /api/bots/:id/file-reviews { userId, isGuest?, origin: { kind: 'dm', ref }, file, title, members: [{ name, state?, reason? }] } - begin the review of a chat file, or carry on the one that was stopped (file reading, step 8).
+ * Answers `{ ok: true, resumed, skippedAlreadyReviewed, review }`: `review` has found / readHere / reviewed told apart, the files not yet reviewed and the ones it cannot read. Only the Brick's owner, from their direct chat (`origin`): else `not_owner` / `file_not_dm`. A file that is not the person's own,
  * not from their direct chat with this Brick, gone or too big is `{ ok: false, reason }`. Auth: service token only.
  *
- * GET /api/bots/:id/file-reviews?userId=&isGuest=&file=f12 - the latest review of that file, and whether the file is still the one that was reviewed (`file: 'same' | 'changed'`).
+ * GET /api/bots/:id/file-reviews?userId=&isGuest=&origin=dm&file=f12 - the latest review of that file, and whether the file is still the one that was reviewed (`file: 'same' | 'changed'`).
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -46,6 +48,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (who.lookupFailed) return NextResponse.json({ error: 'Could not tell who this was for, ask again', retry: true }, { status: 503 });
     // A guest has no files of their own to review
     if (!who.personId) return NextResponse.json({ ok: false, reason: 'file_not_yours' }, { status: 409 });
+    const gate = await reviewGate(id, who.personId, parsed.data.origin);
+    if (gate) return NextResponse.json({ ok: false, reason: gate }, { status: 409 });
     const begun = await beginReview(id, who.personId, parsed.data.file, { title: parsed.data.title, members: parsed.data.members });
     if (!begun.ok) return NextResponse.json(begun, { status: statusOf(begun.reason) });
     return NextResponse.json(begun, { headers: { 'Cache-Control': 'no-store' } });
@@ -71,6 +75,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const who = await resolveUsagePerson(userId, request.nextUrl.searchParams.get('isGuest') === 'true');
     if (who.lookupFailed) return NextResponse.json({ error: 'Could not tell who this was for, ask again', retry: true }, { status: 503 });
     if (!who.personId) return NextResponse.json({ ok: false, reason: 'not_found' }, { status: 404 });
+    const gate = await reviewGate(id, who.personId, request.nextUrl.searchParams.get('origin') === 'dm' ? { kind: 'dm', ref: 'dm' } : null);
+    if (gate) return NextResponse.json({ ok: false, reason: gate }, { status: 409 });
     const found = await findReview(id, who.personId, { ref: file });
     return NextResponse.json(found, { status: found.ok ? 200 : statusOf(found.reason), headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {

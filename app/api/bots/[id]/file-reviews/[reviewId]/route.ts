@@ -3,11 +3,11 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
-import { FINDINGS_MAX, NOTE_CHARS, STOP_REASONS, UNREADABLE_REASONS, endReview, findReview, recordItem } from '@/lib/file-reviews';
+import { FINDINGS_MAX, NOTE_CHARS, STOP_REASONS, UNREADABLE_REASONS, endReview, findReview, recordItem, reviewGate, reviewOriginSchema } from '@/lib/file-reviews';
 
 export const runtime = 'nodejs';
 
-const who = { userId: z.string().min(1).max(255), isGuest: z.boolean().optional() };
+const who = { userId: z.string().min(1).max(255), isGuest: z.boolean().optional(), /** Where this comes from: the person's own direct chat with the Brick. */ origin: reviewOriginSchema.optional() };
 
 const bodySchema = z.discriminatedUnion('action', [
   // One file of the review has been gone through (or could not be read): a name the review listed, a short note, how many problems
@@ -31,7 +31,7 @@ const statusOf = (reason: string) => (reason === 'not_found' || reason === 'file
 /**
  * POST /api/bots/:id/file-reviews/:reviewId { userId, action: 'item' | 'end', ... } - keep a note of one file as the review goes, or end it (file reading, step 8).
  * Answers `{ ok: true, review }` with the numbers told apart (found / readHere / reviewed), or `{ ok: false, reason }`. Only the person's own running review, and only a file the review listed.
- * GET /api/bots/:id/file-reviews/:reviewId?userId=&isGuest= - the review as it stands, with every note, and whether its file is still the one that was reviewed. Auth: service token only.
+ * GET /api/bots/:id/file-reviews/:reviewId?userId=&isGuest=&origin=dm - the review as it stands, with every note, and whether its file is still the one that was reviewed. Auth: service token only.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string; reviewId: string }> }) {
   try {
@@ -46,6 +46,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const person = await resolveUsagePerson(parsed.data.userId, parsed.data.isGuest);
     if (person.lookupFailed) return NextResponse.json({ error: 'Could not tell who this was for, ask again', retry: true }, { status: 503 });
     if (!person.personId) return NextResponse.json({ ok: false, reason: 'not_found' }, { status: 404 });
+    const gate = await reviewGate(id, person.personId, parsed.data.origin);
+    if (gate) return NextResponse.json({ ok: false, reason: gate }, { status: 409 });
     const done =
       parsed.data.action === 'item'
         ? await recordItem(id, person.personId, reviewId, parsed.data)
@@ -71,6 +73,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const person = await resolveUsagePerson(userId, request.nextUrl.searchParams.get('isGuest') === 'true');
     if (person.lookupFailed) return NextResponse.json({ error: 'Could not tell who this was for, ask again', retry: true }, { status: 503 });
     if (!person.personId) return NextResponse.json({ ok: false, reason: 'not_found' }, { status: 404 });
+    const gate = await reviewGate(id, person.personId, request.nextUrl.searchParams.get('origin') === 'dm' ? { kind: 'dm', ref: 'dm' } : null);
+    if (gate) return NextResponse.json({ ok: false, reason: gate }, { status: 409 });
     const found = await findReview(id, person.personId, { reviewId });
     return NextResponse.json(found, { status: found.ok ? 200 : statusOf(found.reason), headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
