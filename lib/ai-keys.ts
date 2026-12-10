@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
-import { isIfDown, type DownReason } from '@/lib/ai-key-health';
+import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
 import { cleanFacts, lendModels, modelFactsOf, servedModel } from '@/lib/ai-key-model-list';
 import { readReplyLimits, type ReplyLimits } from '@/lib/bot-limit-values';
@@ -48,6 +48,10 @@ export interface AiKeySummary {
   status: 'working' | 'down';
   downSince: string | null;
   downReason: DownReason | null;
+  /** The most replies in a row the provider turned down as a request it will not take for any one Brick on this key; 3 or more is "Refusing requests" (the key is still Working). */
+  refusedReplies: number;
+  /** The owner's own Bricks on this key whose replies the model refused (none unless the key is refusing), with the model each replies with: the only ones its buttons act on. */
+  bricks: { id: string; name: string; model: string | null }[];
   /** What its bots do while it is down. */
   ifDown: 'universe-ai' | 'stop';
   /** The reply limits of bots on this key (#666), the recommended value for any its owner never changed. */
@@ -80,7 +84,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
   const rows = await prisma.botsAiProvider.findMany({
     where: { ownerId },
     orderBy: { createdAt: 'asc' },
-    select: { providerId: true, name: true, model: true, endpoint: true, apiKeyLast4: true, settings: true, createdAt: true, downSince: true, downReason: true, ifDown: true, replyLimits: true },
+    select: { providerId: true, name: true, model: true, endpoint: true, apiKeyLast4: true, settings: true, createdAt: true, downSince: true, downReason: true, refusedBricks: true, ifDown: true, replyLimits: true },
   });
   if (rows.length === 0) return [];
   const usage = await prisma.botsAiUsage.groupBy({
@@ -92,7 +96,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
 
   // Where each key is lent, and which bots run on it there (a bot is on a key when its ref is the key's id)
   const ids = rows.map((row) => row.providerId);
-  const [lends, bots, perBot] = await Promise.all([
+  const [lends, bots, perBot, bricks] = await Promise.all([
     prisma.aiKeyLend.findMany({
       where: { providerId: { in: ids } },
       orderBy: { lentAt: 'asc' },
@@ -108,10 +112,22 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       where: { providerId: { in: ids }, error: false, timestamp: { gte: startOfMonth() } },
       _sum: { apiCalls: true },
     }),
+    // The owner's Bricks have no room, so the lends above never list them
+    prisma.bot.findMany({
+      where: { ownerId, aiProviderRef: { in: ids }, deletedAt: null },
+      orderBy: { name: 'asc' },
+      select: { id: true, name: true, aiProviderRef: true, aiModel: true },
+    }),
   ]);
   const repliesOf = new Map(perBot.map((entry) => [`${entry.providerId}:${entry.botId}`, Number(entry._sum.apiCalls ?? 0)]));
   return rows.map((row) => {
     const settings = (row.settings ?? {}) as { kind?: unknown; modelCount?: unknown };
+    // Each of the owner's Bricks on this key has its own run, shown from its third refusal: one refused once is not shown with another's
+    const runs = row.downSince ? {} : readRefusedBricks(row.refusedBricks);
+    const refused = bricks
+      .filter((brick) => brick.aiProviderRef === row.providerId && (runs[brick.id] ?? 0) >= REFUSED_REPLIES_TO_SHOW)
+      .map((brick) => ({ id: brick.id, name: brick.name, model: brick.aiModel ?? row.model, count: runs[brick.id] }));
+    const refusedBricks = refused.map((brick) => ({ id: brick.id, name: brick.name, model: brick.model }));
     const info = kindInfo(settings.kind);
     const sum = spent.get(row.providerId);
     return {
@@ -145,6 +161,9 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       status: row.downSince ? 'down' : 'working',
       downSince: row.downSince ? row.downSince.toISOString() : null,
       downReason: row.downSince ? asDownReason(row.downReason) : null,
+      // Refusing only while a Brick of the owner's that was refused is still on this key: one moved off it (or deleted) leaves nothing to fix here
+      refusedReplies: refused.length > 0 ? Math.max(...refused.map((brick) => brick.count)) : 0,
+      bricks: refusedBricks,
       ifDown: isIfDown(row.ifDown) ? row.ifDown : 'universe-ai',
       limits: readReplyLimits(row.replyLimits),
       createdAt: row.createdAt.toISOString(),
