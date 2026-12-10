@@ -1011,6 +1011,33 @@ run('a chat file on the computer for one job, in a real database', () => {
       }
     });
 
+    it('a refusal another delivery of the key stored while the successor fallback ran is the key\'s answer, never `earlier`', async () => {
+      const sara = await owner('carryrace');
+      const ended = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it', origin: { kind: 'dm', ref: CHAT } });
+      if (!ended.ok) throw new Error('the job did not start');
+      await prisma.computerJob.update({ where: { id: ended.job.id }, data: { agentSessionId: 'sess-race' } });
+      await finishJob(ended.job.id, 'failed', new Date(), null, 'ours');
+      const other = await startJob({ botId: sara.brickId, personId: sara.id, acks: true, startKey: key(), title: 'Open it again', origin: { kind: 'dm', ref: CHAT }, continuesJobId: ended.job.id });
+      expect(other).toMatchObject({ ok: true });
+      const own = key();
+      const kept = { ok: false, reason: 'file_gone' };
+      const answer = await startJob({
+        botId: sara.brickId,
+        personId: sara.id,
+        acks: true,
+        startKey: own,
+        title: 'Open it again',
+        origin: { kind: 'dm', ref: CHAT },
+        continuesJobId: ended.job.id,
+        fileCheck: async () => {
+          // another delivery of this key decides its refusal while this one is still looking
+          await prisma.computerStartAttempt.updateMany({ where: { botId: sara.brickId, personId: sara.id, startKey: own }, data: { state: 'refused', outcome: kept } });
+          return { ok: false, reason: 'file_gone' };
+        },
+      });
+      expect(answer).toEqual({ ok: false, reason: 'kept', body: kept });
+    });
+
     it('a start that carries on an ended job whose successor the game has not confirmed yet is answered `earlier`, never by its file refusal kept on its key', async () => {
       const sara = await owner('carryunconfirmed');
       const ended = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it', origin: { kind: 'dm', ref: CHAT } });
