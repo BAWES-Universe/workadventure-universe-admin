@@ -30,6 +30,7 @@ import { deleteBrick } from '@/lib/brick-delete';
 import { prepareJob } from '@/lib/computer-broker';
 import { mintJobToken, verifyJobToken } from '@/lib/computer-token';
 import { jobGitAccess } from '@/lib/github/git-login';
+import { WORKFLOW_WORDS } from '@/lib/github/workflow-change';
 import { checkGitKey, recheckGitKey, UPLOAD_GRACE_SECONDS } from '@/lib/github/git-relay';
 import { GET as gitGet, POST as gitPost } from '@/app/api/git/[...path]/route';
 import { POST as openPull } from '@/app/api/computer/github/pull/route';
@@ -57,6 +58,8 @@ let port = 0;
 let server: http.Server;
 /** What "GitHub" was asked: the address and the sign-in it was given. */
 let seen: { url: string; authorization: string | undefined }[] = [];
+/** Called on each API read of a branch's tip, before it is answered (a test may move the branch there). */
+let onTipRead: ((branch: string) => void) | null = null;
 /** The pull requests "GitHub" was asked to open. */
 let pulls: Record<string, unknown>[] = [];
 
@@ -107,6 +110,7 @@ function pretendGitHub(root: string) {
       const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
       const read = (...args: string[]) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
       if (data[2]) {
+        onTipRead?.(data[2]);
         const tip = read('rev-parse', '--verify', '-q', `refs/heads/${data[2]}`);
         return tip.status === 0 ? reply(200, { object: { sha: tip.stdout.trim() } }) : reply(404, { message: 'Not Found' });
       }
@@ -363,9 +367,11 @@ const hasBranch = (name: string) => branches().split('\n').some((line) => line.r
       const clone = join(home, 'tools');
       expect((await git(home, home, 'clone', '-q', 'https://github.com/acme/tools', clone)).status).toBe(0);
       writeFileSync(join(clone, 'code.txt'), 'code\n');
-      await git(clone, home, 'add', '.');
-      await git(clone, home, 'commit', '-qm', 'code only');
+      expect((await git(clone, home, 'add', '.')).status).toBe(0);
+      expect((await git(clone, home, 'commit', '-qm', 'code only')).status).toBe(0);
       expect((await git(clone, home, 'push', '-q', 'origin', 'HEAD:refs/heads/code')).status).toBe(0);
+      // The push really carried the code commit
+      expect(spawnSync('git', ['cat-file', '-e', 'refs/heads/code:code.txt'], { cwd: bare() }).status).toBe(0);
       mkdirSync(join(clone, '.github', 'workflows'), { recursive: true });
       writeFileSync(join(clone, '.github', 'workflows', 'ci.yml'), 'on: push\n');
       await git(clone, home, 'add', '.');
@@ -375,6 +381,41 @@ const hasBranch = (name: string) => branches().split('\n').some((line) => line.r
       expect(pushed.stderr).toContain("A computer can't ask you first, and this push changes a workflow. Nothing was pushed.");
       expect(spawnSync('git', ['rev-parse', '--verify', '-q', 'refs/heads/ci'], { cwd: bare() }).status).not.toBe(0);
     } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('turns down a new branch when the default branch it was compared with moves before the push goes, and git says why', async () => {
+    const sara = await saraWithGitHub();
+    const jobId = await running(sara);
+    const home = mkdtempSync(join(tmpdir(), 'brick-home-'));
+    try {
+      await readyComputer(jobId, home);
+      const clone = join(home, 'tools');
+      expect((await git(home, home, 'clone', '-q', 'https://github.com/acme/tools', clone)).status).toBe(0);
+      writeFileSync(join(clone, 'late.txt'), 'late\n');
+      expect((await git(clone, home, 'add', '.')).status).toBe(0);
+      expect((await git(clone, home, 'commit', '-qm', 'code only')).status).toBe(0);
+      // Someone moves main after the check read it (its second read is the one right before the push goes)
+      let mainReads = 0;
+      onTipRead = (branch) => {
+        if (branch !== 'main') return;
+        mainReads += 1;
+        if (mainReads !== 2) return;
+        const next = execFileSync('git', ['commit-tree', 'main^{tree}', '-p', 'main', '-m', 'someone else'], {
+          cwd: bare(),
+          encoding: 'utf8',
+          env: { ...process.env, GIT_AUTHOR_NAME: 'Someone', GIT_AUTHOR_EMAIL: 'someone@example.com', GIT_COMMITTER_NAME: 'Someone', GIT_COMMITTER_EMAIL: 'someone@example.com' },
+        }).trim();
+        execFileSync('git', ['update-ref', 'refs/heads/main', next], { cwd: bare() });
+      };
+      const pushed = await git(clone, home, 'push', 'origin', 'HEAD:refs/heads/late');
+      expect(mainReads).toBe(2);
+      expect(pushed.status).not.toBe(0);
+      expect(pushed.stderr).toContain(WORKFLOW_WORDS.moved);
+      expect(spawnSync('git', ['rev-parse', '--verify', '-q', 'refs/heads/late'], { cwd: bare() }).status).not.toBe(0);
+    } finally {
+      onTipRead = null;
       rmSync(home, { recursive: true, force: true });
     }
   });

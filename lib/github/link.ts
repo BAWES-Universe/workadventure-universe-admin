@@ -99,14 +99,16 @@ export async function approvedCall(
   callId: string | null,
   tool: string,
   args: Record<string, unknown>,
-  now: Date = new Date(),
+  now: () => Date = () => new Date(),
 ): Promise<{ coversWorkflows: boolean } | null> {
   if (!callId || !serverId) return null;
   const attempt = await prisma.botActionAttempt.findUnique({
     where: { id: callId },
     select: { state: true, leaseExpiresAt: true, request: { select: { botId: true, toolName: true, status: true, connectionRef: true, argumentsDigest: true, coversWorkflows: true } } },
   });
-  if (!attempt || attempt.state !== 'claimed' || attempt.leaseExpiresAt.getTime() <= now.getTime()) return null;
+  // The clock is read after the lookup: a read that began before the lease ran out and came back after it never counts. This is the last
+  // step before the call runs (workflowPlan asks it after its reads), so no approval past its lease starts a write
+  if (!attempt || attempt.state !== 'claimed' || attempt.leaseExpiresAt.getTime() <= now().getTime()) return null;
   const card = attempt.request;
   if (card.botId !== botId || card.connectionRef !== serverId || card.status !== 'running' || card.toolName !== tool) return null;
   if (digestOf(card.toolName, card.connectionRef, args) !== card.argumentsDigest) return null;
@@ -261,12 +263,20 @@ export async function linkGitHub(
           : undefined;
       // A change that may touch a workflow is checked first (only reads): a stop changes nothing, and the pins keep what was checked
       const tool = params.name;
-      const plan = WORKFLOW_TOOLS.has(tool)
-        ? await workflowPlan(
-            { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judge!, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args) },
-            fetchImpl,
-          )
-        : { pins: {}, ask: false };
+      let plan: Awaited<ReturnType<typeof workflowPlan>> | { pins: WorkflowPins; ask: boolean };
+      try {
+        plan = WORKFLOW_TOOLS.has(tool)
+          ? await workflowPlan(
+              { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judge!, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args) },
+              fetchImpl,
+            )
+          : { pins: {}, ask: false };
+      } catch (error) {
+        // The plan only reads (GitHub, the card): nothing was sent, so the call is let go before the error goes on, and the same call
+        // may be asked again once it can work
+        await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
+        throw error;
+      }
       const result =
         'stop' in plan
           ? plan.stop

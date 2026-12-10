@@ -1,5 +1,5 @@
 import { gitHubMessage, gitHubRequest, type FetchLike, type GitHubAnswer } from '@/lib/github/api';
-import { mergeVerdict, newBranchVerdict, WorkflowReadRefused, writeFilesVerdict, type MergeUnsure, type RepoGet, type WorkflowVerdict } from '@/lib/github/workflow-change';
+import { mergeVerdict, newBranchVerdict, WORKFLOW_WORDS, WorkflowReadDenied, WorkflowReadRefused, writeFilesVerdict, type MergeBase, type MergeUnsure, type RepoGet, type WorkflowVerdict } from '@/lib/github/workflow-change';
 
 /**
  * What a Brick can do on GitHub (game #2041), always as its owner with the owner's own sign-in. Served by Orbit as an app link
@@ -294,6 +294,10 @@ export interface WorkflowPins {
   from?: string;
   /** Merge a pull request: the head it was read at. */
   head?: string;
+  /** Merge a pull request: the base it was judged on; the merge reads it once more and does not go if it moved. */
+  base?: MergeBase;
+  /** Make a branch: the default branch and its tip it was compared with; read once more before the branch is made. */
+  defaultTip?: MergeBase;
 }
 
 /** The tools that can change what a branch holds, so a workflow (lib/github/workflow-change.ts). */
@@ -314,14 +318,16 @@ export async function checkWorkflows(token: string, name: string, args: Record<s
         return { verdict: writeFilesVerdict(filesOf(args).map((file) => file.path)), pins: {} };
       case 'github_create_branch': {
         const repo = repoPath(args.repo);
-        const tip = await headOf(request, repo, await defaultBranch(request, repo));
+        const branch = await defaultBranch(request, repo);
+        const tip = await headOf(request, repo, branch);
         const from = await startOf(request, repo, args);
         if (!tip) return { verdict: 'unsure', pins: { from } };
-        return { verdict: await newBranchVerdict(repoGetOf(request, repo), from, tip), pins: { from } };
+        return { verdict: await newBranchVerdict(repoGetOf(request, repo), from, tip), pins: { from, defaultTip: { ref: branch, tip } } };
       }
       case 'github_merge_pull_request': {
         const checked = await mergeVerdict(repoGetOf(request, repoPath(args.repo)), whole(args.number, 'number'));
-        return { verdict: checked.verdict, pins: checked.head ? { head: checked.head } : {}, ...(checked.why ? { why: checked.why } : {}) };
+        const pins: WorkflowPins = { ...(checked.head ? { head: checked.head } : {}), ...(checked.base ? { base: checked.base } : {}) };
+        return { verdict: checked.verdict, pins, ...(checked.why ? { why: checked.why } : {}) };
       }
       default:
         return { verdict: 'same', pins: {} };
@@ -329,6 +335,8 @@ export async function checkWorkflows(token: string, name: string, args: Record<s
   } catch (error) {
     // Nothing was sent yet: the call can be tried again once the sign-in or key is put right (its call id is not kept as used)
     if (error instanceof WorkflowReadRefused) return { failed: { ...refusal(error.answer, 'checking the workflows'), changedNothing: true } };
+    // GitHub said no to reading the pull request (a way in, or its rate limit): the same answer the tool itself would give
+    if (error instanceof WorkflowReadDenied) return { failed: { ...refusal(error.answer, 'reading the pull request'), changedNothing: true } };
     if (error instanceof ToolError) {
       const failed: ToolResult = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
       if (error.denied) failed.denied = error.denied;
@@ -472,6 +480,8 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       if (!answer.ok) return refusal(answer, 'reading the pull request');
       const pr = answer.data;
       const files = await request<{ filename: string; status: string; additions: number; deletions: number }[]>(`${repo}/pulls/${number}/files?per_page=100`);
+      // A token GitHub turns away part way is turned away, so a refused key is forgotten now (any other failed part is just "not read")
+      if (files.status === 401) return refusal(files, 'reading the pull request');
       return out({
         number: pr.number,
         title: pr.title,
@@ -512,6 +522,9 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       let comments: { complete: boolean; data: Comment[] } | null = null;
       if (issue.comments) {
         const [before, end] = await Promise.all([last > 1 && issue.comments % 30 !== 0 ? pageOf(last - 1) : null, pageOf(last)]);
+        // A token GitHub turns away part way is turned away (so a refused key is forgotten now); any other failed page is "unavailable"
+        const turnedAway = [before, end].find((page) => page?.status === 401);
+        if (turnedAway) return refusal(turnedAway, 'reading the issue');
         comments = { complete: end.ok && (before === null || before.ok), data: [...(before?.ok ? before.data : []), ...(end.ok ? end.data : [])].slice(-30) };
       }
       return out({
@@ -535,6 +548,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         request<{ state?: string; statuses?: { context: string; state: string; target_url: string | null }[] }>(`${repo}/commits/${ref}/status`),
       ]);
       if (!checks.ok) return refusal(checks, 'reading CI');
+      if (statuses.status === 401) return refusal(statuses, 'reading CI');
       return out({
         checks: (checks.data.check_runs ?? []).map((run) => ({ jobId: run.id, name: run.name, status: run.status, result: run.conclusion, url: run.html_url })),
         statuses: statuses.ok ? (statuses.data.statuses ?? []).map((status) => ({ name: status.context, state: status.state, url: status.target_url })) : [],
@@ -584,6 +598,8 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const from = text(args.from, 'from', false) ?? (await defaultBranch(request, repo));
       // Where the workflow check read it, when one was made: the branch starts exactly there
       const sha = options.pins?.from ?? (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
+      // The default branch it was compared with, read once more right before: if it moved, what was checked is not what this makes
+      if (options.pins?.defaultTip && (await headOf(request, repo, options.pins.defaultTip.ref)) !== options.pins.defaultTip.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
       const answer = await request(`${repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${branch}`, sha } });
       return answer.ok ? out({ branch, from, sha }) : refusal(answer, `making branch ${branch}`);
     }
@@ -612,6 +628,9 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       if (!['merge', 'squash', 'rebase'].includes(method)) throw new ToolError('method is merge, squash or rebase.');
       // Only the head the workflow check read, when one was made: GitHub refuses the merge (409) if the head moved since
       const body = { merge_method: method, ...(options.pins?.head ? { sha: options.pins.head } : {}) };
+      // GitHub's merge can't pin the base, so the base it was judged on is read once more right before (the verdict itself also holds
+      // for a later base: mergeVerdict judges the pull request's own side too)
+      if (options.pins?.base && (await headOf(request, repoPath(args.repo), options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
       const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body });
       return answer.ok ? out({ merged: answer.data.merged, sha: answer.data.sha }) : refusal(answer, 'merging');
     }

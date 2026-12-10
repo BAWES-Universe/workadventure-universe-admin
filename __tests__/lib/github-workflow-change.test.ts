@@ -1,7 +1,8 @@
 /**
- * Whether a change changes a repository's GitHub Actions workflows (lib/github/workflow-change.ts, consensus 9 Dec 2026): from paths, a pull
- * request's full file list, and a push's own pack. Pushes are made by a real git, thin as `git push` sends them, and "GitHub" answers only
- * for what the repository had before the push, as GitHub would.
+ * Whether a change changes a repository's GitHub Actions workflows (lib/github/workflow-change.ts, consensus 9 Dec 2026): from the paths
+ * Commit files writes, git trees for a new branch, GitHub's test merge (against its first parent) plus the pull request's own side for a
+ * merge, and a push's own pack. Pushes are made by a real git, thin as `git push` sends them, and "GitHub" answers only for what the
+ * repository had before the push, as GitHub would. No list of changed files is read.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, renameSync, symlinkSync } from 'node:fs';
@@ -9,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import type { GitHubAnswer } from '@/lib/github/api';
 import { PackObjects } from '@/lib/github/pack-commits';
-import { MERGE_WAITS_MS, mergeVerdict, newBranchVerdict, pathTouchesWorkflows, pushVerdict, writeFilesVerdict, WorkflowReadRefused, type RepoGet } from '@/lib/github/workflow-change';
+import { MERGE_WAITS_MS, mergeVerdict, newBranchVerdict, pathTouchesWorkflows, pushVerdict, writeFilesVerdict, WorkflowReadDenied, WorkflowReadRefused, type RepoGet } from '@/lib/github/workflow-change';
 
 const answer = <T,>(status: number, data: T): GitHubAnswer<T> => ({ status, ok: status >= 200 && status < 300, data, location: null });
 
@@ -271,6 +272,8 @@ describe('Merge a pull request', () => {
         return answer(200, { head: { sha: head }, base: { ref: 'main', sha: base }, merge_commit_sha: now, mergeable });
       }
       if (path === '/git/ref/heads/main') return answer(200, { object: { sha: tip } });
+      const sides = /^\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})\?per_page=1$/.exec(path);
+      if (sides) return answer(200, { merge_base_commit: { sha: repo.git('merge-base', sides[1], sides[2]) } });
       const commit = /^\/git\/commits\/([0-9a-f]{40})$/.exec(path);
       if (commit && (commit[1] === merged || commit[1] === options.later) && exists(commit[1])) {
         const parents = repo.git('rev-list', '--parents', '-n', '1', commit[1]).split(' ').slice(1);
@@ -289,10 +292,11 @@ describe('Merge a pull request', () => {
     const workflow = repo.commit('adds a workflow');
     repo.git('checkout', '-q', 'main');
     const one = withPull(code, testMerge(code));
-    await expect(mergeVerdict(one.get, 7)).resolves.toEqual({ verdict: 'same', head: code });
-    await expect(mergeVerdict(withPull(workflow, testMerge(workflow)).get, 7)).resolves.toEqual({ verdict: 'changes', head: workflow });
-    // No list of files is read: a list is of the pull request "now", not of the head the merge pins
-    expect(one.asked.some((path) => path.includes('/files') || path.includes('/compare'))).toBe(false);
+    const tip = { ref: 'main', tip: repo.git('rev-parse', 'main') };
+    await expect(mergeVerdict(one.get, 7)).resolves.toEqual({ verdict: 'same', head: code, base: tip });
+    await expect(mergeVerdict(withPull(workflow, testMerge(workflow)).get, 7)).resolves.toEqual({ verdict: 'changes', head: workflow, base: tip });
+    // No list of files is read: a list is of the pull request "now", not of the head the merge pins (compare only for its merge base)
+    expect(one.asked.some((path) => path.includes('/files'))).toBe(false);
   });
 
   it('does not count a workflow the base branch changed since the pull request left it', async () => {
@@ -302,7 +306,31 @@ describe('Merge a pull request', () => {
     repo.git('checkout', '-q', 'main');
     repo.write('.github/workflows/ci.yml', 'on: [push, pull_request]\n');
     repo.commit('main changed its workflow');
-    await expect(mergeVerdict(withPull(head, testMerge(head)).get, 7)).resolves.toEqual({ verdict: 'same', head });
+    await expect(mergeVerdict(withPull(head, testMerge(head)).get, 7)).resolves.toMatchObject({ verdict: 'same', head });
+  });
+
+  it('counts a workflow change the pull request makes even when the base already holds it, so a later revert on the base can’t let it in', async () => {
+    // The head changes the workflow; main took the same change on its own (a cherry-pick), so the test merge changes nothing on main now.
+    // Were main to revert it before the merge (GitHub's merge can't pin the base), merging would bring it back: it is a change
+    repo.git('checkout', '-q', '-b', 'feature');
+    repo.write('.github/workflows/ci.yml', 'on: [push, pull_request]\n');
+    const head = repo.commit('changes the workflow');
+    repo.git('checkout', '-q', 'main');
+    repo.write('README.md', 'main moved on\n');
+    repo.commit('main moves on');
+    repo.git('cherry-pick', head);
+    const merged = testMerge(head);
+    expect(repo.git('rev-parse', `${merged}^{tree}`)).toBe(repo.git('rev-parse', 'main^{tree}'));
+    await expect(mergeVerdict(withPull(head, merged).get, 7)).resolves.toEqual({ verdict: 'changes', head, base: { ref: 'main', tip: repo.git('rev-parse', 'main') } });
+  });
+
+  it('answers a refused read of the pull request as a refusal (a way in, or the rate limit), never as unsure', async () => {
+    const notFound = (async () => answer(404, { message: 'Not Found' })) as RepoGet;
+    await expect(mergeVerdict(notFound, 7)).rejects.toBeInstanceOf(WorkflowReadDenied);
+    const forbidden = (async () => answer(403, { message: 'Resource not accessible by integration' })) as RepoGet;
+    await expect(mergeVerdict(forbidden, 7)).rejects.toBeInstanceOf(WorkflowReadDenied);
+    const limited = (async () => ({ ...answer(403, { message: 'API rate limit exceeded' }), rateLimited: true })) as RepoGet;
+    await expect(mergeVerdict(limited, 7)).rejects.toMatchObject({ answer: { rateLimited: true } });
   });
 
   it('sees a workflow put back by a head that merges older base commits in (a merge base alone could hide it)', async () => {
@@ -353,7 +381,7 @@ describe('Merge a pull request', () => {
     repo.write('.github/workflows/ci.yml', 'on: pull_request\n');
     const head = repo.commit('change');
     repo.git('checkout', '-q', 'main');
-    await expect(mergeVerdict(withPull(head, null, { later: testMerge(head) }).get, 7, async () => undefined)).resolves.toEqual({ verdict: 'changes', head });
+    await expect(mergeVerdict(withPull(head, null, { later: testMerge(head) }).get, 7, async () => undefined)).resolves.toMatchObject({ verdict: 'changes', head });
   });
 
   it('says so when GitHub says the pull request can’t merge, is plainly unsure when a commit can’t be read, and passes a refused token on', async () => {

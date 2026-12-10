@@ -42,6 +42,7 @@ jest.mock('@/lib/github/judge', () => ({
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 
 import { gitHubToken } from '@/lib/github/connection';
+import { prisma } from '@/lib/db';
 import { encryptApiKey } from '@/lib/encryption';
 import { digestOf } from '@/lib/bot-actions';
 import { approvedCall, linkGitHub, WORKFLOW_CHECK_META_KEY } from '@/lib/github/link';
@@ -69,8 +70,12 @@ const gitHub = (pr: 'changes' | 'same' | 'unsure' = 'same') =>
     if (url.endsWith('/git/trees') && method === 'POST') return json(201, { sha: 't2' });
     if (url.endsWith('/git/commits') && method === 'POST') return json(201, { sha: 'c2' });
     if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') return json(200, {});
+    if (url.endsWith('/git/refs') && method === 'POST') return json(201, { ref: 'refs/heads/feature' });
     if (url.endsWith('/pulls/7')) return json(200, { head: { sha: HEAD_SHA }, base: { ref: 'dev', sha: BASE_SHA }, merge_commit_sha: pr === 'unsure' ? null : MERGED, mergeable: pr === 'unsure' ? null : true });
     if (url.endsWith('/git/ref/heads/dev')) return json(200, { object: { sha: BASE_SHA } });
+    // The pull request's own side: its merge base with the base tip (the same root as the head here)
+    if (/\/compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}\?per_page=1$/.test(url)) return json(200, { merge_base_commit: { sha: BASE_SHA } });
+    if (url.endsWith('/repos/acme/tools')) return json(200, { default_branch: 'main' });
     // Where the pull request left the base, and its head: the same root, or roots whose .github folders differ
     const commit = /\/git\/commits\/([0-9a-f]{40})$/.exec(url);
     if (commit) return json(200, { sha: commit[1], tree: { sha: commit[1] === MERGED && pr === 'changes' ? '2'.repeat(40) : '1'.repeat(40) }, parents: commit[1] === MERGED ? [{ sha: BASE_SHA }, { sha: HEAD_SHA }] : [] });
@@ -205,10 +210,58 @@ describe('a merge', () => {
     expect(sent(github).filter(([url]) => String(url).endsWith('/merge'))).toHaveLength(1);
   });
 
+  it('does not merge when the base it was judged on moved before the merge (GitHub can’t pin the base), and lets the call be asked again', async () => {
+    const plain = gitHub('same');
+    let baseReads = 0;
+    const github = jest.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/git/ref/heads/dev')) {
+        baseReads += 1;
+        return json(200, { object: { sha: baseReads === 1 ? BASE_SHA : 'f'.repeat(40) } });
+      }
+      return plain(url, init);
+    }) as unknown as typeof fetch & jest.Mock;
+    const moved = resultOf(await call('merge-moved', github, MERGE));
+    expect(moved.content[0].text).toBe(WORKFLOW_WORDS.moved);
+    expect(sent(github)).toHaveLength(0);
+    const again = gitHub('same');
+    expect(resultOf(await call('merge-moved', again, MERGE)).isError).toBe(false);
+    expect(sent(again).filter(([url]) => String(url).endsWith('/merge'))).toHaveLength(1);
+  });
+
+  it('answers a pull request GitHub won’t show as GitHub’s own no, never as “not sure”', async () => {
+    const plain = gitHub('same');
+    const github = jest.fn(async (url: string, init?: RequestInit) => (String(url).endsWith('/pulls/7') ? json(404, { message: 'Not Found' }) : plain(url, init))) as unknown as typeof fetch & jest.Mock;
+    const text = resultOf(await call('merge-404', github, MERGE)).content[0].text;
+    expect(text).toContain('GitHub said no to reading the pull request (404');
+    expect(text).not.toContain(WORKFLOW_WORDS.unsure);
+    expect(sent(github)).toHaveLength(0);
+  });
+
   it('stops, saying GitHub is still preparing the merge, when it has no test merge of the pull request to judge', async () => {
     const github = gitHub('unsure');
     expect(resultOf(await call('merge-cut', github, MERGE)).content[0].text).toBe(WORKFLOW_WORDS.preparing);
     expect(sent(github)).toHaveLength(0);
+  });
+});
+
+describe('a new branch', () => {
+  const BRANCH = { name: 'github_create_branch', arguments: { repo: 'acme/tools', branch: 'feature' } };
+  it('is not made when the default branch it was compared with moved before it is made', async () => {
+    const plain = gitHub('same');
+    let tipReads = 0;
+    const github = jest.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/git/ref/heads/main')) {
+        tipReads += 1;
+        // The check reads it twice (the default tip, and where the branch starts); the third read is the one right before
+        return json(200, { object: { sha: tipReads <= 2 ? 'p' : 'q' } });
+      }
+      return plain(url, init);
+    }) as unknown as typeof fetch & jest.Mock;
+    expect(resultOf(await call('branch-moved', github, BRANCH)).content[0].text).toBe(WORKFLOW_WORDS.moved);
+    expect(sent(github)).toHaveLength(0);
+    const again = gitHub('same');
+    expect(resultOf(await call('branch-moved', again, BRANCH)).isError).toBe(false);
+    expect(sent(again).filter(([url]) => String(url).endsWith('/git/refs'))).toHaveLength(1);
   });
 });
 
@@ -273,12 +326,33 @@ describe('the card that said yes', () => {
     expect(await approvedCall('b', null, 'no-link', 'github_write_files', args)).toBeNull();
     card('good', WORKFLOW_COMMIT);
     expect(await approvedCall('b', 's', 'good', 'github_write_files', args)).toEqual({ coversWorkflows: true });
+    // The clock is read after the lookup: a lookup that comes back after the lease ran out counts for nothing
+    card('slow', WORKFLOW_COMMIT, { lease: 1_000 });
+    let clock = Date.now();
+    (prisma.botActionAttempt.findUnique as jest.Mock).mockImplementationOnce(async ({ where }: { where: { id: string } }) => {
+      clock += 120_000;
+      return attempts.get(where.id) ?? null;
+    });
+    expect(await approvedCall('b', 's', 'slow', 'github_write_files', args, () => new Date(clock))).toBeNull();
     // And through the link: a changed call with a real card's id is refused, nothing sent
     const github = gitHub();
     const evil = { name: 'github_write_files', arguments: { ...args, files: [{ path: '.github/workflows/evil.yml', content: 'x' }] } };
     card('swap', WORKFLOW_COMMIT);
     expect(resultOf(await call('swap', github, evil)).isError).toBe(true);
     expect(sent(github)).toHaveLength(0);
+  });
+});
+
+describe('a card lookup that fails', () => {
+  it('lets the call go (nothing was sent), so the same call can be asked again once the database is back', async () => {
+    card('db-down', WORKFLOW_COMMIT);
+    (prisma.botActionAttempt.findUnique as jest.Mock).mockImplementationOnce(async () => {
+      throw new Error('database unavailable');
+    });
+    const github = gitHub();
+    await expect(call('db-down', github, WORKFLOW_COMMIT)).rejects.toThrow('database unavailable');
+    expect(sent(github)).toHaveLength(0);
+    expect(resultOf(await call('db-down', github, WORKFLOW_COMMIT)).isError).toBe(false);
   });
 });
 

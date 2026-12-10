@@ -7,9 +7,10 @@ import { PackObjects } from '@/lib/github/pack-commits';
  * tip). A workflow can run with the repository's secrets, so this is its own choice, judged with the action's own (lib/github/actions.ts).
  *
  * Fail closed: the answer is `changes`, `same` or `unsure`, and `unsure` stops the change whenever Universe must be sure (any choice asks,
- * or a key is used). Every new commit is compared with each of its parents and each branch's old tip with its new one, from the commits and
- * trees the change itself carries (a push's pack) and, only for what GitHub already has, from GitHub's git trees. A list of changed files
- * that GitHub may cut short (compare, a commit's files) is never trusted alone; a pull request's own list is trusted only when complete.
+ * or a key is used). Everything is judged on git trees, never on a list of changed files (GitHub may cut those short): a push compares every
+ * new commit with each of its parents and each branch's old tip with its new one, from the commits and trees the push carries (its pack)
+ * and, only for what GitHub already has, from GitHub's git trees. A merge is judged on GitHub's own test merge, compared with its first
+ * parent (the base), and the pull request's own side (its head against its merge base) must not change workflows either (mergeVerdict).
  */
 
 export type WorkflowVerdict = 'changes' | 'same' | 'unsure';
@@ -21,6 +22,8 @@ export const WORKFLOW_WORDS = {
   unsure: "Universe couldn't check whether this changes a workflow, so nothing was changed. Try a smaller change.",
   /** A merge whose test merge GitHub hasn't made (yet) for this head and the base as it is now. */
   preparing: 'GitHub is still preparing this merge, so nothing was changed. Try again in a moment.',
+  /** The branch a change is judged against moved after it was checked (the base of a merge, the default branch for a new branch). */
+  moved: 'The branch this goes onto changed while Universe checked it, so nothing was changed. Try again.',
   /** A pull request GitHub says can't be merged as it is. */
   conflict: "GitHub can't merge this pull request as it is (it has conflicts), so nothing was changed.",
   key: (repo: string, brick: string) => `Your key for ${repo} can't change workflow files. To let ${brick} do that, let Universe's GitHub App into ${repo}.`,
@@ -41,6 +44,16 @@ export function pathTouchesWorkflows(path: string): boolean {
 export class WorkflowReadRefused extends Error {
   constructor(readonly answer: GitHubAnswer) {
     super('GitHub turned the token away');
+  }
+}
+
+/**
+ * GitHub said no to reading the pull request itself (403 or 404, or its rate limit) while Universe looked: answered as the tool's own
+ * refusal (so a way in gets its card, and a rate limit its own words), never as `unsure`.
+ */
+export class WorkflowReadDenied extends Error {
+  constructor(readonly answer: GitHubAnswer) {
+    super('GitHub said no to the read');
   }
 }
 
@@ -251,6 +264,12 @@ export function setMergeWaitForTests(wait: ((ms: number) => Promise<void>) | nul
   mergeWait = wait ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 }
 
+/** The base a merge was judged on: the branch GitHub will move, and its tip as read. Merging checks it again right before (tools.ts). */
+export interface MergeBase {
+  ref: string;
+  tip: string;
+}
+
 /**
  * Merge a pull request: what the merge brings onto the base branch is judged on GitHub's own test merge of the pull request (its
  * `merge_commit_sha`): a commit whose first parent is the base it merged onto and whose second parent is the head. Its workflows are
@@ -260,18 +279,25 @@ export function setMergeWaitForTests(wait: ((ms: number) => Promise<void>) | nul
  * read now. GitHub makes the test merge in the background: while it has none for this head and tip, the pull request is read again after
  * a short wait (MERGE_WAITS_MS), then `preparing`; a pull request GitHub says can't merge is `conflict`. A commit that can't be read is
  * plain unsure.
+ *
+ * GitHub's merge pins the head but not the base, so `same` also needs the pull request's own side not to change workflows: the head against
+ * its merge base with that tip. Then whatever the base becomes before the merge (a revert of a workflow it held when checked, say), merging
+ * brings no workflow change of the pull request's onto it. The base read here goes with the verdict, and merging reads it once more first.
+ * A refused read of the pull request itself is the tool's own refusal (WorkflowReadDenied).
  */
 export async function mergeVerdict(
   get: RepoGet,
   number: number,
   wait: (ms: number) => Promise<void> = mergeWait,
-): Promise<{ verdict: WorkflowVerdict; head: string | null; why?: MergeUnsure }> {
+): Promise<{ verdict: WorkflowVerdict; head: string | null; base?: MergeBase; why?: MergeUnsure }> {
   const reader = new Reader(get);
   let head: string | null = null;
+  let base: MergeBase | undefined;
   let why: MergeUnsure | undefined;
   const verdict = await bounded(async () => {
     for (let attempt = 0; ; attempt += 1) {
       const pr = await reader.read<{ head?: { sha?: string }; base?: { ref?: string }; merge_commit_sha?: string | null; mergeable?: boolean | null }>(`/pulls/${number}`);
+      if (pr.status === 403 || pr.status === 404 || pr.rateLimited) throw new WorkflowReadDenied(pr);
       head = pr.ok && typeof pr.data.head?.sha === 'string' && HEX40.test(pr.data.head.sha) ? pr.data.head.sha : null;
       const baseRef = pr.ok && typeof pr.data.base?.ref === 'string' && pr.data.base.ref ? pr.data.base.ref : null;
       if (!head || !baseRef) return 'unsure';
@@ -285,7 +311,15 @@ export async function mergeVerdict(
       // The base branch as it is now: a test merge made on an older tip is not what merging would do now
       const tip = commit ? await reader.read<{ object?: { sha?: string } }>(`/git/ref/heads/${baseRef.split('/').map(encodeURIComponent).join('/')}`) : null;
       const ready = !!commit && pr.data.mergeable === true && commit.parents.length === 2 && commit.parents[1] === head && !!tip?.ok && tip.data.object?.sha === commit.parents[0];
-      if (ready && merged && commit) return reader.compare(commit.parents[0], merged);
+      if (ready && merged && commit) {
+        base = { ref: baseRef, tip: commit.parents[0] };
+        const onBase = await reader.compare(commit.parents[0], merged);
+        if (onBase !== 'same') return onBase;
+        // The pull request's own side, so the verdict holds whatever the base becomes before the merge
+        const sides = await reader.read<{ merge_base_commit?: { sha?: string } }>(`/compare/${commit.parents[0]}...${head}?per_page=1`);
+        const mergeBase = sides.ok && typeof sides.data.merge_base_commit?.sha === 'string' && HEX40.test(sides.data.merge_base_commit.sha) ? sides.data.merge_base_commit.sha : null;
+        return mergeBase ? reader.compare(mergeBase, head) : 'unsure';
+      }
       if (attempt >= MERGE_WAITS_MS.length) {
         why = 'preparing';
         return 'unsure';
@@ -293,7 +327,7 @@ export async function mergeVerdict(
       await wait(MERGE_WAITS_MS[attempt]);
     }
   });
-  return { verdict, head, ...(verdict === 'unsure' && why ? { why } : {}) };
+  return { verdict, head, ...(base ? { base } : {}), ...(verdict === 'unsure' && why ? { why } : {}) };
 }
 
 export interface PushedRef {

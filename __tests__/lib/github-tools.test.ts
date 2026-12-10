@@ -321,6 +321,53 @@ describe('what a Brick can do on GitHub', () => {
     expect(whole.commentsUnavailable).toBeUndefined();
   });
 
+  it('answers a token GitHub turned away part way through a read (files, comments, statuses) as turned away, so a refused key is forgotten', async () => {
+    const pr = { number: 7, title: 't', state: 'open', head: { ref: 'f', sha: 'a'.repeat(40) }, base: { ref: 'main' }, user: { login: 's' } };
+    const prRead = await runGitHubTool(
+      'ghu_x',
+      'github_get_pull_request',
+      { repo: 'acme/tools', number: 7 },
+      fakeGitHub([
+        ['GET', '/repos/acme/tools/pulls/7', 200, pr],
+        ['GET', '/repos/acme/tools/pulls/7/files?per_page=100', 401, { message: 'Bad credentials' }],
+      ]).impl,
+    );
+    expect(prRead).toMatchObject({ isError: true, unauthorized: true, changedNothing: true });
+    const issue = { number: 7, title: 't', state: 'open', body: 'b', labels: [], user: { login: 's' }, html_url: 'https://github.com/acme/tools/issues/7', comments: 2 };
+    const issueRead = await runGitHubTool(
+      'ghu_x',
+      'github_get_issue',
+      { repo: 'acme/tools', number: 7 },
+      fakeGitHub([
+        ['GET', '/repos/acme/tools/issues/7', 200, issue],
+        ['GET', '/repos/acme/tools/issues/7/comments?per_page=30&page=1', 401, { message: 'Bad credentials' }],
+      ]).impl,
+    );
+    expect(issueRead).toMatchObject({ isError: true, unauthorized: true });
+    const ciRead = await runGitHubTool(
+      'ghu_x',
+      'github_ci_status',
+      { repo: 'acme/tools', ref: 'main' },
+      fakeGitHub([
+        ['GET', '/repos/acme/tools/commits/main/check-runs?per_page=100', 200, { check_runs: [] }],
+        ['GET', '/repos/acme/tools/commits/main/status', 401, { message: 'Bad credentials' }],
+      ]).impl,
+    );
+    expect(ciRead).toMatchObject({ isError: true, unauthorized: true });
+    // Any other failed part is still just "not read"
+    const partly = await runGitHubTool(
+      'ghu_x',
+      'github_get_pull_request',
+      { repo: 'acme/tools', number: 7 },
+      fakeGitHub([
+        ['GET', '/repos/acme/tools/pulls/7', 200, pr],
+        ['GET', '/repos/acme/tools/pulls/7/files?per_page=100', 503, { message: 'down' }],
+      ]).impl,
+    );
+    expect(partly.isError).toBe(false);
+    expect((JSON.parse(partly.text) as { files: unknown }).files).toBe('not read');
+  });
+
   it('says a repository search is unavailable when a later page could not be read, rather than that nothing matches', async () => {
     const repo = (n: number) => ({ full_name: `acme/r${n}`, private: false, default_branch: 'main', description: null, pushed_at: '2026-11-01T00:00:00Z' });
     const { impl } = fakeGitHub([

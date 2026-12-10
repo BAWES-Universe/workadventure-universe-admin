@@ -445,12 +445,14 @@ export async function relayGit(
   }
   // What the push does to workflows, read once and only when needed (also when a choice changed while the push was checked, below)
   let workflowVerdict: Promise<WorkflowVerdict> | null = null;
+  // The default branch's tip a new branch was compared with, when the check read it (read once more right before the push goes)
+  let comparedDefaultTip: string | null | undefined;
   const pushed = checkedPush;
   const verdict = () => {
     if (!pushed || !input.body) return Promise.resolve<WorkflowVerdict>('same');
     workflowVerdict ??= (async () => {
       const pack = await packOf(input.body as Buffer, encoding, pushed.packAt);
-      return pushVerdict(repoGet(target.repo, token.token, fetchImpl), pushed.updates, pack, () => defaultTipOf(target.repo, token.token, fetchImpl));
+      return pushVerdict(repoGet(target.repo, token.token, fetchImpl), pushed.updates, pack, async () => (comparedDefaultTip = await defaultTipOf(target.repo, token.token, fetchImpl)));
     })().catch((error) => {
       if (error instanceof WorkflowReadRefused) throw error;
       // Anything that could not be read is not sure: the push does not go
@@ -487,6 +489,25 @@ export async function relayGit(
         return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
       }
       if (workflows) return { status: 'refused', message: workflows, response: rejectedPush(checkedPush.updates, workflows, checkedPush.capabilities) };
+    }
+  }
+
+  if (checkedPush && workflowVerdict && comparedDefaultTip !== undefined) {
+    // A new branch was judged against the default branch's tip, and a git push can't hold another branch still: it is read once more
+    // right before the push goes, and a tip that moved means what was checked is not what this pushes
+    let now: string | null | 'unreadable';
+    try {
+      now = await defaultTipOf(target.repo, token.token, fetchImpl);
+    } catch (error) {
+      if (error instanceof WorkflowReadRefused) {
+        const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+        return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
+      }
+      now = 'unreadable';
+    }
+    if (now !== comparedDefaultTip) {
+      const stop = now === 'unreadable' ? WORKFLOW_WORDS.unsure : WORKFLOW_WORDS.moved;
+      return { status: 'refused', message: stop, response: rejectedPush(checkedPush.updates, stop, checkedPush.capabilities) };
     }
   }
 
