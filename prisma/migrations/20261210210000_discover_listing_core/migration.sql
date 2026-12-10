@@ -71,7 +71,10 @@ CREATE INDEX IF NOT EXISTS "brick_template_versions_content_hash_idx" ON "brick_
 ALTER TABLE "artifacts" ADD COLUMN IF NOT EXISTS "copy_ancestors" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
 
 -- Backfill, once: copies made before this release get their ancestors too (oldest first, nearest last; at most 101 kept, and 101 means "too deep",
--- which Discover holds). Only copies are touched, and only their new column. A page that was copied from is not changed.
+-- which Discover holds). Only copies are touched, and only their new column, and only while it is still empty: run again by hand it changes
+-- nothing a release or a copy has already filled (so ancestors kept after a middle page was deleted are never lost). Copies whose middle page was
+-- already deleted before this release cannot be linked again. A page that was copied from is not changed. It holds a lock on artifacts for a few
+-- seconds (about 3 s for 60,000 copies).
 -- backfill:start
 WITH RECURSIVE chain("artifact_id", "ancestor_id", "depth") AS (
   SELECT "id", "copied_from_id", 1 FROM "artifacts" WHERE "copied_from_id" IS NOT NULL
@@ -80,7 +83,7 @@ WITH RECURSIVE chain("artifact_id", "ancestor_id", "depth") AS (
 )
 UPDATE "artifacts" t SET "copy_ancestors" = s."list"
 FROM (SELECT "artifact_id", array_agg("ancestor_id" ORDER BY "depth" DESC) AS "list" FROM chain GROUP BY "artifact_id") s
-WHERE t."id" = s."artifact_id";
+WHERE t."id" = s."artifact_id" AND cardinality(t."copy_ancestors") = 0;
 -- backfill:end
 CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING GIN ("copy_ancestors");
 

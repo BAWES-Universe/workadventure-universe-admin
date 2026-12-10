@@ -843,7 +843,13 @@ run('Discover listing core, in a real database', () => {
       expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, b]);
       expect((await prisma.artifact.findUniqueOrThrow({ where: { id: b } })).copyAncestors).toEqual([a]);
       expect((await prisma.artifact.findUniqueOrThrow({ where: { id: a } })).copyAncestors).toEqual([]);
-      // Run again, the same answer
+      // Run again after the middle page is gone: what was filled in stays
+      const gone = await artifact(sara);
+      await prisma.artifact.update({ where: { id: c }, data: { copyAncestors: [a, gone, b] } });
+      await prisma.artifact.delete({ where: { id: gone } });
+      await prisma.$executeRawUnsafe(backfill);
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, gone, b]);
+      await prisma.artifact.update({ where: { id: c }, data: { copyAncestors: [] } });
       await prisma.$executeRawUnsafe(backfill);
       expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, b]);
       // A chain deeper than the limit keeps 101 entries
@@ -862,6 +868,21 @@ run('Discover listing core, in a real database', () => {
       await setArtifactDiscover(c, viewer(omar), { on: true }, ctx());
       await publishArtifact(c, viewer(omar), { version: 2 }, ctx(at(1)));
       expect(await listing(art(c), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+    });
+
+    it('I26: a copy made by the real copy function of a page 100 copies deep is 101 deep, and is held', async () => {
+      const deep = await artifact(omar);
+      await prisma.artifact.update({ where: { id: deep }, data: { copyAncestors: Array.from({ length: 100 }, (_, n) => `gone-${tag}-${n}`) } });
+      const copy = (await copyArtifact(deep, viewer(omar), null, ctx())).artifact.id;
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: copy } })).copyAncestors).toHaveLength(101);
+      await prisma.artifact.update({ where: { id: copy }, data: { openScope: 'link' } });
+      await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx());
+      await publishArtifact(copy, viewer(omar), {}, ctx(at(1)));
+      expect(await listing(art(copy), 1)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      expect(await inNewFor(art(copy))).toHaveLength(0);
+      // A copy of that copy still holds 101 entries (the oldest drop off), and is held too
+      const again = (await copyArtifact(copy, viewer(omar), null, ctx())).artifact.id;
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: again } })).copyAncestors).toHaveLength(101);
     });
 
     it('L10: the sweep leaves alone what it can do nothing for (a Brick that waits deleted), so it never takes the place of what needs it', async () => {
