@@ -5,7 +5,7 @@ import { hasFinishIntent, hasPoolCutoff, lockRelayReach, recordRelayUnreachable 
 import { epochMatches, lockJob, lockJobRow, type EpochSaid } from '@/lib/computer-owner';
 import { mintJobToken, revokeJobTokens, revokeToken } from '@/lib/computer-token';
 import { agentMayAct } from '@/lib/computer-control';
-import { jobTagOf } from '@/lib/computer-values';
+import { isOver, jobTagOf } from '@/lib/computer-values';
 import { withoutTags } from '@/lib/computer-turn-tags';
 import { powerTiming } from '@/lib/computer-power';
 import { Agent37Error, TurnNotSent } from '@/lib/agent37/client';
@@ -857,21 +857,34 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       copying.push(row.name);
       continue;
     }
+    // The job is over: whatever this copy put on the machine is taken off (the end's own removal may have run before the copy made its folder)
+    const overNow = async (): Promise<boolean> => {
+      const row_ = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { status: true } });
+      return !row_ || isOver(row_.status);
+    };
     let code: number;
     try {
       // The recorded size is the one the person's file had when they said yes: a copy of another size is not used
       const answer = await live.provider.exec(live.job.ref, copyCommand(jobId, row.name, link, row.bytes), { timeoutMs: COPY_MS });
       code = answer.exitCode;
     } catch {
+      // The answer was lost: the command may still have run (and put the file there) after the job's own end took its folder off
+      if (await overNow().catch(() => false)) await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
       return fail('machine');
     }
     if (code !== 0) return fail(failureOfExit(code));
     const marked = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'copying' }, data: { state: 'copied', copiedAt: new Date(), copyingAt: null, failWhy: null } });
-    // The job ended (and its copies were marked removed) while this copy ran, or it is no longer Brick's to act on: the file this command put there is taken off again, and nothing is reported as ready
+    // The job ended (and its copies were marked removed) while this copy ran, or it is no longer Brick's to act on
     const still = marked.count === 0 ? null : await liveJob(jobId, { epoch: input.epoch ?? undefined });
     if (marked.count === 0 || !still?.ok) {
-      await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
-      return { ok: false, reason: 'not_running' };
+      // Taken off again ONLY when the job is over (or this row was not this request's any more). A job that is live but changed hands (another worker took it up, the person took the computer, its end is
+      // being completed) keeps its file and its `copied` row: the worker that carries on is told where the file is, and looks again that it is still there. Whatever is removed is marked removed with it
+      if (marked.count === 0 || (await overNow().catch(() => false))) {
+        await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
+        await prisma.computerJobInput.updateMany({ where: { id: row.id, state: { in: ['copied', 'copying'] } }, data: { state: 'removed', copyingAt: null } }).catch(() => null);
+        return { ok: false, reason: 'not_running' };
+      }
+      return still && !still.ok ? still : { ok: false, reason: 'not_running' };
     }
     ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
   }

@@ -467,6 +467,61 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ state: 'failed', failWhy: 'gone' });
     });
 
+    it('a job that changes hands while its copy runs keeps its file and its copied row (the person took the computer): the next worker is told where the file is, and it is not removed', async () => {
+      const { jobId, row } = await brought('hands');
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      fake.execAnswer = async (command) => {
+        if (command.includes('--max-filesize')) await gate;
+        return {};
+      };
+      fake.commands.length = 0;
+      const copy = bringJobFiles(jobId, { links: { [row.id]: LINK } });
+      for (let i = 0; i < 50 && (await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state !== 'copying'; i++) await new Promise((r) => setTimeout(r, 10));
+      // the person takes the computer while it downloads
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'waiting', control: 'person' } });
+      release();
+      expect(await copy).toEqual({ ok: false, reason: 'person_has_it' });
+      expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(false);
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
+      // the job goes on in Brick's hands: it is told the file is there
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'running', control: 'brick' } });
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'review-pack.zip' }], pending: [] });
+    });
+
+    it('a job that ENDS while its copy runs has the copy taken off again, and the row says removed', async () => {
+      const { jobId, row } = await brought('ended');
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      fake.execAnswer = async (command) => {
+        if (command.includes('--max-filesize')) await gate;
+        return {};
+      };
+      fake.commands.length = 0;
+      const copy = bringJobFiles(jobId, { links: { [row.id]: LINK } });
+      for (let i = 0; i < 50 && (await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state !== 'copying'; i++) await new Promise((r) => setTimeout(r, 10));
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done' } });
+      release();
+      expect(await copy).toEqual({ ok: false, reason: 'not_running' });
+      expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(true);
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('removed');
+    });
+
+    it('a copy whose answer is lost while the job ends is taken off the machine all the same', async () => {
+      const { jobId, row } = await brought('lost');
+      fake.execAnswer = async (command) => {
+        if (command.includes('--max-filesize')) {
+          // the job ends, its own removal has already run, then the answer is lost
+          await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done' } });
+          throw new Error('connection lost');
+        }
+        return {};
+      };
+      fake.commands.length = 0;
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: false, reason: 'file_failed', why: 'machine' });
+      expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(true);
+    });
+
     it('a copy left on a machine that could not be reached is taken off at the end of the next job of this Brick, even one that carries no file', async () => {
       const sara = await owner('sweep');
       const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Old job' });
