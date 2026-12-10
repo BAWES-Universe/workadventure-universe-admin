@@ -4798,6 +4798,8 @@ model FileReviewItem {
   id         String   @id @default(uuid())
   reviewId   String   @map("review_id")
   ordinal    Int
+  // Which member it is: the hash of its name as the Brick listed it (two names that read alike once cleaned are two members); `name` is the cleaned one that is shown
+  key        String   @db.VarChar(64)
   name       String   @db.VarChar(255)
   state      String   @default("pending") @db.VarChar(10)
   reason     String?  @db.VarChar(12)
@@ -4809,5 +4811,6 @@ model FileReviewItem {
   review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
 
   @@unique([reviewId, ordinal])
+  @@unique([reviewId, key])
   @@map("file_review_items")
 }

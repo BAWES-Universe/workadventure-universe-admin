@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { brickOf } from '@/lib/computer';
+import { lockPeople, rememberingOf } from '@/lib/bot-memory-person';
 import { checkFileById, checkFileByNumber, numberOfRef, type Checked, type FileRefusal } from '@/lib/computer-job-files';
 
 /**
@@ -28,7 +29,7 @@ export type StopReason = (typeof STOP_REASONS)[number];
 export const UNREADABLE_REASONS = ['locked', 'old_format', 'too_big', 'damaged', 'other'] as const;
 export type UnreadableReason = (typeof UNREADABLE_REASONS)[number];
 
-export type ReviewRefusal = FileRefusal | 'not_owner' | 'bad_input' | 'too_many' | 'not_found' | 'not_running' | 'unknown_item';
+export type ReviewRefusal = FileRefusal | 'not_owner' | 'bad_input' | 'too_many' | 'not_found' | 'not_running' | 'unknown_item' | 'forgetting';
 
 /** Where a review call says it comes from: the game says `dm` only for the person's own direct chat with this Brick (as a computer job's start does). */
 export const reviewOriginSchema = z.object({ kind: z.literal('dm'), ref: z.string().min(1).max(255) }).strict();
@@ -52,6 +53,12 @@ export function itemNameOf(value: unknown): string | null {
   if (!name || name.length > 255) return null;
   return name;
 }
+
+/**
+ * What says "this member of the file", apart from the name that is shown: the hash of the name exactly as the Brick listed it. Two names that read alike once cleaned (`a  b.txt` and `a b.txt`) are two members, so one is never
+ * dropped for the other, and a note for one is never kept on the other. The hash is of the name only (the name itself is kept, cleaned, beside it).
+ */
+export const memberKeyOf = (raw: string): string => createHash('sha256').update(raw, 'utf8').digest('hex');
 
 /** A note as it is kept: one short paragraph of plain text (line breaks become spaces), cut at a whole character. */
 export function noteOf(value: unknown): string | null {
@@ -130,10 +137,12 @@ export interface MemberInput {
   reason?: UnreadableReason;
 }
 
-function membersOf(members: unknown): Array<{ name: string; state: 'pending' | 'unreadable'; reason: UnreadableReason | null }> | 'bad_input' | 'too_many' {
+type Member = { key: string; name: string; state: 'pending' | 'unreadable'; reason: UnreadableReason | null };
+
+function membersOf(members: unknown): Member[] | 'bad_input' | 'too_many' {
   if (!Array.isArray(members) || members.length < 1) return 'bad_input';
   const seen = new Set<string>();
-  const out: Array<{ name: string; state: 'pending' | 'unreadable'; reason: UnreadableReason | null }> = [];
+  const out: Member[] = [];
   for (const raw of members) {
     if (!raw || typeof raw !== 'object') return 'bad_input';
     const row = raw as Record<string, unknown>;
@@ -142,9 +151,11 @@ function membersOf(members: unknown): Array<{ name: string; state: 'pending' | '
     const state = row.state === undefined || row.state === 'pending' ? 'pending' : row.state === 'unreadable' ? 'unreadable' : null;
     if (!state) return 'bad_input';
     const reason = state === 'unreadable' ? ((UNREADABLE_REASONS as readonly string[]).includes(String(row.reason)) ? (row.reason as UnreadableReason) : 'other') : null;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    out.push({ name, state, reason });
+    // The same name listed twice (exactly) is one member; names that only read alike once cleaned are two
+    const key = memberKeyOf(row.name as string);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ key, name, state, reason });
   }
   return out.length > REVIEW_MAX_ITEMS ? 'too_many' : out;
 }
@@ -167,18 +178,29 @@ export async function beginReview(botId: string, personId: string, ref: unknown,
   if (!checked.ok) return { ok: false, reason: checked.reason };
   const file = checked.file;
   const sig = signatureOf(file);
+  const who = await rememberingOf(personId);
   return prisma.$transaction(async (tx) => {
+    // The person's own Forget takes this same lock (by every name the bot server knows them by): a review that is made now is either before it (and the Forget takes it out), or after it
+    await lockPeople(tx, botId, who?.refs ?? []);
+    // A Forget that the bot server has not reported dropping yet is still going on: nothing is begun under it (the Brick has not forgotten the person yet, and what it would keep now is what they asked to be forgotten).
+    // Once it is reported, a review the person asks for again is a new one
+    if (who && (await tx.botMemoryForget.count({ where: { botId, OR: [{ userUuid: null }, { userUuid: { in: who.refs } }] } })) > 0) return { ok: false as const, reason: 'forgetting' as const };
     // One review of one file at a time: whoever holds the file's row decides
     await tx.$queryRaw`SELECT id FROM bot_files WHERE id = ${file.id} FOR UPDATE`;
-    const before = await tx.fileReview.findFirst({ where: { botId, personId, botFileId: file.id }, orderBy: { createdAt: 'desc' }, include: INCLUDE });
+    let before = await tx.fileReview.findFirst({ where: { botId, personId, botFileId: file.id }, orderBy: { createdAt: 'desc' }, include: INCLUDE });
+    // The review's own row too, and its members read AFTER that: an end of it (which takes the row first) cannot count the members and write `finished` while this adds more
+    if (before) {
+      await tx.$queryRaw`SELECT id FROM file_reviews WHERE id = ${before.id} FOR UPDATE`;
+      before = await tx.fileReview.findFirst({ where: { id: before.id }, include: INCLUDE });
+    }
     if (before && before.fileSig === sig && before.status !== 'finished') {
       // Carry on: the same file, so its notes stay and nothing reviewed is read again
-      const known = new Set(before.items.map((item) => item.name));
-      const fresh = members.filter((member) => !known.has(member.name));
+      const known = new Set(before.items.map((item) => item.key));
+      const fresh = members.filter((member) => !known.has(member.key));
       // Never left out without saying so: a list that would pass the cap is refused as a fresh one is (found would otherwise undercount)
       if (before.items.length + fresh.length > REVIEW_MAX_ITEMS) return { ok: false as const, reason: 'too_many' as const };
       if (fresh.length) {
-        await tx.fileReviewItem.createMany({ data: fresh.map((member, index) => ({ reviewId: before.id, ordinal: before.items.length + index, name: member.name, state: member.state, reason: member.reason })) });
+        await tx.fileReviewItem.createMany({ data: fresh.map((member, index) => ({ reviewId: before.id, ordinal: before.items.length + index, key: member.key, name: member.name, state: member.state, reason: member.reason })) });
       }
       const row = await tx.fileReview.update({ where: { id: before.id }, data: { status: 'running', stopReason: null, updatedAt: now }, include: INCLUDE });
       return { ok: true as const, resumed: true, review: viewOf(row, number), skippedAlreadyReviewed: row.items.filter((item) => item.state === 'reviewed').length };
@@ -195,7 +217,7 @@ export async function beginReview(botId: string, personId: string, ref: unknown,
         fileSig: sig,
         title,
         updatedAt: now,
-        items: { create: members.map((member, index) => ({ ordinal: index, name: member.name, state: member.state, reason: member.reason })) },
+        items: { create: members.map((member, index) => ({ ordinal: index, key: member.key, name: member.name, state: member.state, reason: member.reason })) },
       },
       include: INCLUDE,
     });
@@ -217,17 +239,26 @@ export async function recordItem(
   now: Date = new Date()
 ): Promise<Recorded> {
   const name = itemNameOf(input.name);
-  if (!name || (input.state !== 'reviewed' && input.state !== 'unreadable')) return { ok: false, reason: 'bad_input' };
+  if (!name || typeof input.name !== 'string' || (input.state !== 'reviewed' && input.state !== 'unreadable')) return { ok: false, reason: 'bad_input' };
+  const rawName = input.name;
   const findings = input.findings === undefined ? 0 : typeof input.findings === 'number' && Number.isInteger(input.findings) && input.findings >= 0 && input.findings <= FINDINGS_MAX ? input.findings : -1;
   if (findings < 0) return { ok: false, reason: 'bad_input' };
   const note = input.note === undefined || input.note === null || input.note === '' ? null : noteOf(input.note);
   if (input.note !== undefined && input.note !== null && input.note !== '' && note === null) return { ok: false, reason: 'bad_input' };
   const reason = input.state === 'unreadable' ? ((UNREADABLE_REASONS as readonly string[]).includes(String(input.reason)) ? (input.reason as UnreadableReason) : 'other') : null;
   return prisma.$transaction(async (tx) => {
+    // The review's row first (the same lock an end of it and a carrying on take), then everything about it is read
+    const locked = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM file_reviews WHERE id = ${reviewId} AND bot_id = ${botId} AND person_id = ${personId} FOR UPDATE`;
+    if (locked.length === 0) return { ok: false as const, reason: 'not_found' as const };
     const review = await tx.fileReview.findFirst({ where: { id: reviewId, botId, personId }, select: { id: true, status: true, botFile: { select: { number: true } } } });
     if (!review) return { ok: false as const, reason: 'not_found' as const };
     if (review.status !== 'running') return { ok: false as const, reason: 'not_running' as const };
-    const item = await tx.fileReviewItem.findFirst({ where: { reviewId, name }, select: { id: true } });
+    // The member is found by the name exactly as it was listed; a name as it is SHOWN (cleaned) finds it too, when it is the only one that reads so
+    let item = await tx.fileReviewItem.findFirst({ where: { reviewId, key: memberKeyOf(rawName) }, select: { id: true } });
+    if (!item) {
+      const alike = await tx.fileReviewItem.findMany({ where: { reviewId, name }, select: { id: true }, take: 2 });
+      if (alike.length === 1) item = alike[0];
+    }
     if (!item) return { ok: false as const, reason: 'unknown_item' as const };
     await tx.fileReviewItem.update({
       where: { id: item.id },
@@ -246,6 +277,9 @@ export async function recordItem(
 export async function endReview(botId: string, personId: string, reviewId: string, reason?: unknown, now: Date = new Date()): Promise<Recorded> {
   if (reason !== undefined && reason !== null && !(STOP_REASONS as readonly string[]).includes(String(reason))) return { ok: false, reason: 'bad_input' };
   return prisma.$transaction(async (tx) => {
+    // The review's row first: a members' list being added (carrying on) and an item being recorded take turns with this, so the members counted below are the ones it ends with
+    const locked = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM file_reviews WHERE id = ${reviewId} AND bot_id = ${botId} AND person_id = ${personId} FOR UPDATE`;
+    if (locked.length === 0) return { ok: false as const, reason: 'not_found' as const };
     const review = await tx.fileReview.findFirst({ where: { id: reviewId, botId, personId }, include: { ...INCLUDE, botFile: { select: { number: true } } } });
     if (!review) return { ok: false as const, reason: 'not_found' as const };
     if (review.status === 'running') {

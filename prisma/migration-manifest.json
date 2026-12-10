@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261210180000_file_reviews",
-    "count": 229,
+    "lastMigration": "20261210190000_file_review_item_key",
+    "count": 230,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -405,7 +405,8 @@
       "20261210020000_brick_made_by_brick",
       "20261210160000_computer_job_inputs",
       "20261210170000_computer_job_input_claim",
-      "20261210180000_file_reviews"
+      "20261210180000_file_reviews",
+      "20261210190000_file_review_item_key"
     ]
   }
 }

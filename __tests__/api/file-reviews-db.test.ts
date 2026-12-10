@@ -338,6 +338,90 @@ run('long reviews of one chat file, in a real database', () => {
     });
   });
 
+  describe('review fixes (CodeRabbit on #1095)', () => {
+    it('two names that only read alike once cleaned are two members: one is never dropped for the other, and a note goes to the one it was written for', async () => {
+      const sara = await owner('alike');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'a b.txt' }, { name: 'a  b.txt' }]);
+      if (!begun.ok) throw new Error('no review');
+      // the exact same name twice is one member; the two that read alike are two
+      expect(begun.review).toMatchObject({ found: 2 });
+      const id = begun.review.id;
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'a  b.txt', state: 'reviewed', note: 'the one with two spaces' })).toMatchObject({ ok: true, review: { reviewed: 1 } });
+      const rows = await prisma.fileReviewItem.findMany({ where: { reviewId: id }, orderBy: { ordinal: 'asc' } });
+      expect(rows.map((row) => [row.state, row.note])).toEqual([['reviewed', 'the one with two spaces'], ['pending', null]]);
+      // finishing needs both
+      expect(await endReview(sara.brickId, sara.id, id)).toMatchObject({ ok: true, review: { status: 'stopped', notYet: ['a b.txt'] } });
+      // a review that carries on keeps its two, and a name that is the same as one of them adds nothing
+      const again = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'a b.txt' }]);
+      expect(again).toMatchObject({ ok: true, resumed: true, review: { found: 2, reviewed: 1 } });
+      // a third that reads alike is a third member
+      const third = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'a\tb.txt' }]);
+      expect(third).toMatchObject({ ok: true, resumed: true, review: { found: 3 } });
+      // a name as it is shown finds its member when only one reads so
+      const shown = await recordItem(sara.brickId, sara.id, id, { name: 'a b.txt', state: 'reviewed', note: 'plain' });
+      expect(shown).toMatchObject({ ok: true });
+    });
+
+    it('a review is not begun while the person’s own Forget is still going on, and is once the bot server reports it dropped', async () => {
+      const sara = await owner('forgetting');
+      const file = await fileOf(sara);
+      const who = await rememberingOf(sara.id);
+      await forgetMyEverything(sara.brickId, who!);
+      expect(await begin(sara, file)).toEqual({ ok: false, reason: 'forgetting' });
+      expect(await prisma.fileReview.count({ where: { personId: sara.id } })).toBe(0);
+      // the bot server reported it dropped them: a review they ask for now is a new one
+      await prisma.botMemoryForget.deleteMany({ where: { botId: sara.brickId } });
+      expect(await begin(sara, file)).toMatchObject({ ok: true, resumed: false });
+    });
+
+    it('a Forget that comes while a review is being begun waits for it and takes it out; a begin that comes after the Forget is refused', async () => {
+      const sara = await owner('forgetrace');
+      const file = await fileOf(sara);
+      const who = await rememberingOf(sara.id);
+      // the review is begun, and the person's Forget is pressed right after the file was looked at (inside begin's own wait)
+      const original = prisma.botFile.findUnique.bind(prisma.botFile);
+      const spy = jest.spyOn(prisma.botFile, 'findUnique').mockImplementationOnce(((args: never) => original(args).then(async (row) => { await forgetMyEverything(sara.brickId, who!); return row; })) as never);
+      let answer;
+      try {
+        answer = await begin(sara, file);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(answer).toEqual({ ok: false, reason: 'forgetting' });
+      expect(await prisma.fileReview.count({ where: { personId: sara.id } })).toBe(0);
+      // the other order: the review is made, then the Forget takes it
+      const ben = await owner('forgetafter');
+      const benFile = await fileOf(ben);
+      expect(await begin(ben, benFile)).toMatchObject({ ok: true });
+      await forgetMyEverything(ben.brickId, (await rememberingOf(ben.id))!);
+      expect(await prisma.fileReview.count({ where: { personId: ben.id } })).toBe(0);
+    });
+
+    it('ending waits for a members list being added: a review that gained a file is never written as finished', async () => {
+      const sara = await owner('endrace');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file, [{ name: 'a.txt' }]);
+      if (!begun.ok) throw new Error('no review');
+      const id = begun.review.id;
+      await recordItem(sara.brickId, sara.id, id, { name: 'a.txt', state: 'reviewed', note: 'ok' });
+      // a carrying on holds the review's row and adds a member; the end is asked while it holds it
+      let ended: Awaited<ReturnType<typeof endReview>> | null = null;
+      await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM file_reviews WHERE id = ${id} FOR UPDATE`;
+        const asked = endReview(sara.brickId, sara.id, id).then((answer) => (ended = answer));
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        // not answered yet: it waits for the row
+        expect(ended).toBeNull();
+        await tx.fileReviewItem.create({ data: { reviewId: id, ordinal: 1, key: 'k'.repeat(64), name: 'b.txt', state: 'pending' } });
+        void asked;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(ended).toMatchObject({ ok: true, review: { status: 'stopped', notYet: ['b.txt'] } });
+      expect((await prisma.fileReview.findUniqueOrThrow({ where: { id } })).status).toBe('stopped');
+    });
+  });
+
   describe('the routes', () => {
     const call = (sara: Owner, path: string, method: string, body?: unknown) =>
       new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/file-reviews${path}`, { method, ...(body ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}) });
