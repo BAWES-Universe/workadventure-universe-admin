@@ -1245,7 +1245,14 @@ export async function startJob(input: StartInput, now: Date = new Date()): Promi
       // Not on the key: the answer is not final (a retry of the key could be answered otherwise), so it is not given as one (CodeRabbit on #1025, O40)
       if (kept === 'failed') return { ok: false, reason: 'not_kept' };
       // Another request decided the key first: its stored answer is the key's answer
-      if (kept === 'decided') return (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? begun.done;
+      // The complete read-only answer: what the key answers, its own decided attempt, or the job this key made while the refusal was written (never a local refusal over a job that exists). With nothing to read, a retryable answer
+      if (kept === 'decided') {
+        return (
+          (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ??
+          (await ownAnswerOf(input.botId, input.personId, input.startKey)) ??
+          (await madeByKey(input.botId, input.personId, input.startKey)) ?? { ok: false, reason: 'not_kept' }
+        );
+      }
     }
     // No job was made by this start (refused, found one that was made earlier, or told it is `earlier`/`expired`): its attempt is over
     else if (input.startKey && opened && !(begun.done.ok)) await closeAttempt(input.botId, input.personId, input.startKey);
@@ -1288,13 +1295,14 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   // "Try again" of an ended job (piece 8): carried on in its conversation only when Orbit's record says so, once per job. The job that already carries it on is the answer, whatever it came to,
   // as the job a run made is (one that is not confirmed yet is answered `earlier` by the person's lock below, never a second job)
   const carry = input.continuesJobId ? await carryOnFrom(input.botId, input.personId, input.continuesJobId) : null;
-  if (carry && 'existing' in carry) {
-    const unconfirmed = input.acks && input.startKey ? await prisma.computerJob.count({ where: { id: carry.existing.id, startAckedAt: null } }) : 0;
-    if (unconfirmed === 0) {
-      const again = await reuseJob(input.botId, { id: carry.existing.id }, now);
-      if (again) return { done: again };
-    }
-  }
+  // The job that already carries it on, as an answer: the same rule at the first look and again after a refusal that may have lost a race (a second ask of the same continuation made its job in between)
+  const continuationAnswer = async (found: Awaited<ReturnType<typeof carryOnFrom>> | null): Promise<Started | null> => {
+    if (!found || !('existing' in found)) return null;
+    const unconfirmed = input.acks && input.startKey ? await prisma.computerJob.count({ where: { id: found.existing.id, startAckedAt: null } }) : 0;
+    return unconfirmed === 0 ? reuseJob(input.botId, { id: found.existing.id }, now) : null;
+  };
+  const carried = await continuationAnswer(carry);
+  if (carried) return { done: carried };
   // Finding 6: a "try again" that cannot carry on makes nothing at all. It never falls back to a fresh paid job: the person chooses "Start a new job" separately (an ordinary start, under its own key)
   if (carry && 'fresh' in carry) return { done: { ok: false, reason: 'cannot_continue', why: carry.fresh, ...(carry.job ? { job: carry.job } : {}) } };
   const link = carry && 'link' in carry ? carry.link : null;
@@ -1311,6 +1319,11 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
       if (input.startKey) {
         const same = await reuseJob(input.botId, { botId_personId_startKey: { botId: input.botId, personId: input.personId, startKey: input.startKey } }, now);
         if (same) return { done: same };
+      }
+      // The job another ask of the same continuation made while this look was made is the answer too (one continuation per job, ever)
+      if (input.continuesJobId) {
+        const successor = await continuationAnswer(await carryOnFrom(input.botId, input.personId, input.continuesJobId));
+        if (successor) return { done: successor };
       }
       return { done: { ok: false, reason: checked.reason } };
     }
@@ -1537,6 +1550,12 @@ class JobLeftLine extends Error {}
 
 /** The same, when the job is not there at all: another request took it away and kept its own record of the key. */
 class JobGone extends Error {}
+
+/** The job this key made, as it stands (read only), or null when the key made none. */
+async function madeByKey(botId: string, personId: string, startKey: string): Promise<Started | null> {
+  const made = await prisma.computerJob.findUnique({ where: { botId_personId_startKey: { botId, personId, startKey } }, select: { id: true } });
+  return made ? startedOfJob(made.id) : null;
+}
 
 /** A job a start made, as that start answers once it is on the machine or past its first try: its own answer, never a refusal. */
 async function startedOfJob(jobId: string): Promise<Started> {
@@ -5249,7 +5268,8 @@ export async function runnableJobsPage(limit = 50, cursor?: string | null): Prom
     },
     orderBy: [{ startedAt: 'asc' }, { id: 'asc' }],
     take: size + 1,
-    select: { id: true, botId: true, title: true, brief: true, writes: true, agentResponseId: true, startedAt: true, continuesJobId: true, inputs: { where: { state: { in: ['pending', 'copied'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
+    select: { id: true, botId: true, title: true, brief: true, writes: true, agentResponseId: true, startedAt: true, continuesJobId: true, // Every file the job was started with that is not taken off yet (a copy under way and a failed one too): the runner asks to bring them before its first turn, and a failed one is answered by that ask with its reason (never dropped from the list)
+    inputs: { where: { state: { in: ['pending', 'copying', 'copied', 'failed'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
   });
   const page = rows.slice(0, size);
   const last = page[page.length - 1];

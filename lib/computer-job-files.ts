@@ -1,5 +1,7 @@
 import { prisma } from '@/lib/db';
 import { cardName, shellQuote } from '@/lib/computer-file-cards';
+import { getServerLimits } from '@/lib/bot-limits';
+import { hasGone, type FileLimits } from '@/lib/bot-files';
 
 /**
  * A chat file on a Brick's computer for ONE job (file reading, step 5 of the plan the person approved on 6 Dec).
@@ -43,14 +45,15 @@ export function numberOfRef(ref: unknown): number | null {
   return match ? Number(match[1]) : null;
 }
 
-const SELECT = { id: true, number: true, botId: true, ownerId: true, source: true, name: true, sizeBytes: true, bucket: true, fileId: true, url: true, chatKind: true, expiresAt: true } as const;
+const SELECT = { id: true, number: true, botId: true, ownerId: true, source: true, name: true, sizeBytes: true, bucket: true, fileId: true, url: true, chatKind: true, expiresAt: true, createdAt: true } as const;
 
-type Row = { id: string; number: number; botId: string; ownerId: string | null; source: string; name: string; sizeBytes: number | null; bucket: string | null; fileId: string | null; url: string | null; chatKind: string; expiresAt: Date | null };
+type Row = { id: string; number: number; botId: string; ownerId: string | null; source: string; name: string; sizeBytes: number | null; bucket: string | null; fileId: string | null; url: string | null; chatKind: string; expiresAt: Date | null; createdAt: Date };
 
-function judge(row: Row | null, botId: string, personId: string, now: Date): Checked {
+function judge(row: Row | null, botId: string, personId: string, now: Date, limits: FileLimits): Checked {
   // Another Brick's file, another person's, a guest's (no owner) and one that was never there all read the same: this file is not yours to send
   if (!row || row.botId !== botId) return { ok: false, reason: 'file_gone' };
-  if (row.expiresAt && row.expiresAt.getTime() <= now.getTime()) return { ok: false, reason: 'file_gone' };
+  // Gone as the chat's own file lookup reads it: a guest's after the guest days, anyone's past the days the super admin keeps files findable (a row that the daily pruning has not removed yet is still gone)
+  if (hasGone(row, limits, now)) return { ok: false, reason: 'file_gone' };
   if (row.ownerId === null || row.ownerId !== personId || row.source !== 'person') return { ok: false, reason: 'file_not_yours' };
   // Only a file sent in the person's own direct chat with this Brick: nothing from a bubble or a group
   if (row.chatKind !== 'dm') return { ok: false, reason: 'file_not_dm' };
@@ -60,15 +63,15 @@ function judge(row: Row | null, botId: string, personId: string, now: Date): Che
 }
 
 /** At the offer and at the start: the file the person named by its short id, as the rules above allow it. */
-export async function checkFileByNumber(botId: string, personId: string, number: number, now: Date = new Date()): Promise<Checked> {
+export async function checkFileByNumber(botId: string, personId: string, number: number, now: Date = new Date(), limits?: FileLimits): Promise<Checked> {
   const row = await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: SELECT });
-  return judge(row, botId, personId, now);
+  return judge(row, botId, personId, now, limits ?? (await getServerLimits()).files);
 }
 
 /** Again, at the moment of copying: the row the job was made with. A file the person removed since is gone; one that is not theirs any more is not theirs. */
-export async function checkFileById(botId: string, personId: string, botFileId: string, now: Date = new Date()): Promise<Checked> {
+export async function checkFileById(botId: string, personId: string, botFileId: string, now: Date = new Date(), limits?: FileLimits): Promise<Checked> {
   const row = await prisma.botFile.findUnique({ where: { id: botFileId }, select: SELECT });
-  return judge(row, botId, personId, now);
+  return judge(row, botId, personId, now, limits ?? (await getServerLimits()).files);
 }
 
 /** The most bytes a copy's name may take on disk: well under the 255 most filesystems allow. */
@@ -192,6 +195,8 @@ export const removeCommand = (jobId: string): string =>
     '[ -e Inputs ] || [ -L Inputs ] || exit 0',
     // Only the job's own real folder: a link in the way (Inputs, or the folder) is never followed, and is not "gone" either
     '[ ! -L Inputs ] && [ -d Inputs ] || exit 3',
+    // A folder that cannot be searched shows nothing in it, so a missing child there is not proof it is gone
+    '[ -x Inputs ] || exit 3',
     '[ -e "$d" ] || [ -L "$d" ] || exit 0',
     '[ -d "$d" ] && [ ! -L "$d" ] || exit 3',
     `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${inputFolder(jobId)}" ] || exit 3`,
