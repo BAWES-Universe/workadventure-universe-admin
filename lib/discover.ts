@@ -82,7 +82,10 @@ interface Candidate {
  *  - an artifact: owned by a person (a guest's is never listed), open by link or Public, with a published version that still exists, not run out;
  *  - a Brick template: shared with everyone (not by link only, not stopped), its Brick not deleted, its current version.
  */
-/** A ban from everywhere (not from one world or universe) that is on now: the same row the Brick access check reads. */
+/**
+ * A ban from everywhere (not from one world or universe) that is on now: the same row the Brick access check reads. Known behaviour, shared with
+ * that check: deleting a universe sets its bans' universe to null, and such a ban then reads as "from everywhere".
+ */
 async function bannedEverywhere(tx: Db, userId: string, now: Date): Promise<boolean> {
   const ban = await tx.ban.findFirst({
     where: { isActive: true, userId, worldId: null, universeId: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
@@ -119,6 +122,59 @@ export async function candidateOf(tx: Db, ref: ItemRef, now: Date): Promise<Cand
   const version = await tx.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: ref.id, number: template.currentVersion } }, select: { name: true } });
   if (!version) return { exists: true, version: null, whyNone: 'unavailable', title: '' };
   return { exists: true, version: template.currentVersion, whyNone: 'new_version', title: version.name };
+}
+
+/**
+ * A hold that reaches this item from another one: the page is a COPY of a held page (copied from it, or from a copy of it), or the template
+ * has the same content as a held template's version. A copy or a re-share is a new item, so without this Universe's take-down would be one
+ * copy away from undone. Worked out live, so releasing the original frees its copies too. Null when nothing reaches it.
+ */
+async function inheritedHold(tx: Db, ref: ItemRef, version: number | null): Promise<NeedsChangesReason | null> {
+  if (ref.kind === 'artifact') {
+    let id = ref.id;
+    for (let depth = 0; depth < 25; depth++) {
+      const row = await tx.artifact.findUnique({ where: { id }, select: { copiedFromId: true } });
+      if (!row?.copiedFromId) return null;
+      const held = await tx.discoverItem.findUnique({ where: { artifactId: row.copiedFromId }, select: { universeHold: true } });
+      if (held?.universeHold && isNeedsChangesReason(held.universeHold)) return held.universeHold;
+      id = row.copiedFromId;
+    }
+    return null;
+  }
+  if (version === null) return null;
+  const mine = await tx.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: ref.id, number: version } }, select: { contentHash: true } });
+  if (!mine) return null;
+  const held = await tx.discoverItem.findFirst({
+    where: { universeHold: { not: null }, brickTemplateId: { not: ref.id }, brickTemplate: { versions: { some: { contentHash: mine.contentHash } } } },
+    select: { universeHold: true },
+  });
+  return held?.universeHold && isNeedsChangesReason(held.universeHold) ? held.universeHold : null;
+}
+
+/** The items a hold (or its release) reaches: copies of a page, and templates with the same content as one of the item's versions. */
+async function reachedBy(tx: Db, ref: ItemRef): Promise<ItemRef[]> {
+  const found: ItemRef[] = [];
+  if (ref.kind === 'artifact') {
+    let level = [ref.id];
+    const seen = new Set(level);
+    for (let depth = 0; depth < 25 && level.length > 0; depth++) {
+      const copies = await tx.artifact.findMany({ where: { copiedFromId: { in: level }, discover: { isNot: null } }, select: { id: true } });
+      level = copies.map((copy) => copy.id).filter((id) => !seen.has(id));
+      level.forEach((id) => seen.add(id));
+      found.push(...level.map((id): ItemRef => ({ kind: 'artifact', id })));
+      if (found.length > 500) break;
+    }
+    return found;
+  }
+  const hashes = (await tx.brickTemplateVersion.findMany({ where: { templateId: ref.id }, select: { contentHash: true } })).map((row) => row.contentHash);
+  const same = await tx.brickTemplate.findMany({ where: { id: { not: ref.id }, discover: { isNot: null }, versions: { some: { contentHash: { in: hashes } } } }, select: { id: true }, take: 500 });
+  return same.map((one): ItemRef => ({ kind: 'brick_template', id: one.id }));
+}
+
+/** After a hold or a release: each item it reaches is brought in line in a step of its own (never two item locks at once). */
+async function reachOthers(ref: ItemRef, now: Date, adminId: string): Promise<void> {
+  const others = await prisma.$transaction((tx) => reachedBy(tx, ref));
+  for (const other of others) await prisma.$transaction((tx) => reconcileDiscover(tx, other, { now, actorId: adminId }));
 }
 
 // ---- The one place that writes listings -----------------------------------------------------------------------------
@@ -172,10 +228,12 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   if (desired === null) return;
   const current = item.listings.find((listing) => listing.versionNumber === desired);
   let started: DiscoverListing | null = null;
-  if (item.universeHold && isNeedsChangesReason(item.universeHold)) {
-    // Universe took this item off: whatever is published now (a new version, a renamed title, the setting turned off and on) is held, and
-    // nothing is asked of the check engine, until Universe releases it. Only releaseHold lifts it.
-    const reason = item.universeHold;
+  const ownHold = item.universeHold && isNeedsChangesReason(item.universeHold) ? item.universeHold : null;
+  const hold = ownHold ?? (await inheritedHold(tx, ref, desired));
+  if (hold) {
+    // Universe took this item off (or a page it was copied from, or a template with the same content): whatever is published now (a new
+    // version, a renamed title, the setting turned off and on) is held, and nothing is asked of the check engine, until Universe releases it.
+    const reason = hold;
     if (!current) {
       const held = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'needs_changes', reasonCode: reason, epoch: 1, shownTitle: candidate.title } });
       await logListing(tx, item, held, null, 'needs_changes', reason, actorId);
@@ -188,7 +246,15 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     }
     return;
   }
-  if (!current) {
+  if (current && current.state === 'needs_changes' && !current.heldReason) {
+    // Held by Universe's hold (a check's own verdict always carries held_reason) and no hold reaches it now: it is a new question
+    const epoch = current.epoch + 1;
+    started = await tx.discoverListing.update({
+      where: { id: current.id },
+      data: { state: 'checking', reasonCode: null, epoch, shownTitle: candidate.title, checkQueuedAt: new Date(now.getTime() + recheckDelayMs(epoch)), listedAt: null },
+    });
+    await logListing(tx, item, started, 'needs_changes', 'checking', null, actorId);
+  } else if (!current) {
     started = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'checking', epoch: 1, shownTitle: candidate.title, checkQueuedAt: now } });
     await logListing(tx, item, started, null, 'checking', null, actorId);
   } else if (current.state === 'off' && current.heldReason && current.shownTitle === candidate.title && isNeedsChangesReason(current.heldReason)) {
@@ -558,14 +624,16 @@ export async function recheckListing(listingId: string, now: Date = new Date()):
  * Universe takes an item off Discover (an upheld report, something a check let through): the version that is published now becomes "needs
  * changes" with a fixed reason, whatever it was, and a pending check for it can never land. The hold is on the ITEM, so it lasts through a
  * rename, a republish, a new version, and the setting turned off and on, until Universe releases it (releaseHold): the maker cannot undo it
- * and a new check cannot pass it. Logged with who did it. Returns whether the listing it was asked about is held now.
+ * and a new check cannot pass it. It reaches copies of a page and templates with the same content too (inheritedHold). The hold is on the whole
+ * item, not on the version the listing names: Universe's tool should say so. Logged with who did it. Returns whether the listing it was asked
+ * about is held now.
  */
 export async function holdListing(listingId: string, reason: NeedsChangesReason, adminId: string, now: Date = new Date()): Promise<boolean> {
   if (!isNeedsChangesReason(reason)) throw new DiscoverError('invalid_reason', 422, 'That is not a reason Discover knows.');
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
   const ref = refOf(found.item);
-  return prisma.$transaction(async (tx) => {
+  const held = await prisma.$transaction(async (tx) => {
     await lockSubject(tx, ref);
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing) throw new DiscoverError('not_found', 404, 'Not found.');
@@ -576,6 +644,9 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
     const after = await tx.discoverListing.findUnique({ where: { id: listingId } });
     return after?.state === 'needs_changes';
   });
+  // The copies of a page and the templates with the same content are held in steps of their own
+  await reachOthers(ref, now, adminId);
+  return held;
 }
 
 /**
@@ -586,7 +657,7 @@ export async function releaseHold(listingId: string, adminId: string, now: Date 
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
   const ref = refOf(found.item);
-  return prisma.$transaction(async (tx) => {
+  const released = await prisma.$transaction(async (tx) => {
     await lockSubject(tx, ref);
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing) return false;
@@ -611,6 +682,8 @@ export async function releaseHold(listingId: string, adminId: string, now: Date 
     }
     return true;
   });
+  if (released) await reachOthers(ref, now, adminId);
+  return released;
 }
 
 // ---- Lists ---------------------------------------------------------------------------------------------------------

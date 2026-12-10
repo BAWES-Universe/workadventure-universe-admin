@@ -665,6 +665,53 @@ run('Discover listing core, in a real database', () => {
       expect(await answer(art(id), 3)).toMatchObject({ accepted: true, state: 'on_discover' });
     });
 
+    it('M4: a copy of a held page is held too, one made after and one that was already listed, and releasing the page frees its copies', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishAndList(id, sara, 3);
+      // A copy that was already listed before the hold
+      const early = await artifact(omar);
+      await prisma.artifact.update({ where: { id: early }, data: { copiedFromId: id } });
+      await setArtifactDiscover(early, viewer(omar), { on: true }, ctx());
+      await publishAndList(early, omar, 2);
+      expect(await inNewFor(art(early))).toHaveLength(1);
+      await holdListing((await listing(art(id), 3))!.id, 'policy', omar.id, NOW);
+      expect(await listing(art(early), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      expect(await inNewFor(art(early))).toHaveLength(0);
+      // A copy made after the hold, and a copy of a copy
+      const late = await artifact(omar);
+      await prisma.artifact.update({ where: { id: late }, data: { copiedFromId: early } });
+      await setArtifactDiscover(late, viewer(omar), { on: true }, ctx());
+      await publishArtifact(late, viewer(omar), { version: 2 }, ctx(at(1)));
+      expect(await listing(art(late), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      expect((await listChecking(100, at(60))).some((one) => one.subjectId === late || one.subjectId === early)).toBe(false);
+      // Universe releases the page: its copies are new questions again
+      expect(await releaseHold((await listing(art(id), 3))!.id, omar.id, at(2))).toBe(true);
+      expect(await stateOf(art(early), 2)).toBe('checking');
+      expect(await stateOf(art(late), 2)).toBe('checking');
+    });
+
+    it('M4: a Brick with the same content as a held template is held too, and is freed when the template is', async () => {
+      const make = () => createBrick({ ownerId: sara.id, name: 'Twin Brick', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
+      const first = await make();
+      const second = await make();
+      try {
+        const one = await share(first.id, sara);
+        await setTemplateDiscover(first.id, sara.id, { on: true });
+        expect(await answer(tpl(one), 1)).toMatchObject({ accepted: true });
+        await holdListing((await listing(tpl(one), 1))!.id, 'policy', omar.id, NOW);
+        const two = await share(second.id, sara);
+        const hashes = await prisma.brickTemplateVersion.findMany({ where: { templateId: { in: [one, two] } }, select: { contentHash: true } });
+        expect(new Set(hashes.map((row) => row.contentHash)).size).toBe(1);
+        await setTemplateDiscover(second.id, sara.id, { on: true });
+        expect(await listing(tpl(two), 1)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+        expect(await releaseHold((await listing(tpl(one), 1))!.id, omar.id, at(1))).toBe(true);
+        expect(await stateOf(tpl(two), 1)).toBe('checking');
+      } finally {
+        await prisma.bot.deleteMany({ where: { id: { in: [first.id, second.id] } } });
+      }
+    });
+
     it('L10: the sweep leaves alone what it can do nothing for (a Brick that waits deleted), so it never takes the place of what needs it', async () => {
       const brick = await createBrick({ ownerId: sara.id, name: 'Sweep Brick', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
       try {
