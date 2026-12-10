@@ -177,15 +177,24 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
   ].join('\n');
 }
 
-/** The command that removes a job's copied files (and the folder) from the computer. Nothing outside the job's own folder is touched. */
+/**
+ * The command that removes a job's copied files (and the folder) from the computer. Nothing outside the job's own folder is touched. It answers 0 ONLY when the folder is gone: removed now, or
+ * confirmed not there (no `Inputs`, or no folder of this job in it). Anything it cannot look at or cannot remove (the home folder cannot be entered, a link where `Inputs` or the folder should be, a
+ * folder somewhere else than its place, a removal that left something) is 3: a caller never takes it for a clean machine, and the copy stays on the list to be taken at the next job's end.
+ */
 export const removeCommand = (jobId: string): string =>
   [
-    'cd "${HOME:-/home/node}" 2>/dev/null || exit 0',
+    'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
     `d=${shellQuote(inputFolder(jobId))}`,
-    // Only the job's own real folder: a link in the way (Inputs, or the folder) is left alone, never followed
-    '[ ! -L Inputs ] && [ -d "$d" ] && [ ! -L "$d" ] || exit 0',
-    `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${inputFolder(jobId)}" ] || exit 0`,
-    'rm -rf -- "$d"',
+    // Nothing of Orbit's there at all: no `Inputs` (and no link in its place), or no folder of this job in it
+    '[ -e Inputs ] || [ -L Inputs ] || exit 0',
+    // Only the job's own real folder: a link in the way (Inputs, or the folder) is never followed, and is not "gone" either
+    '[ ! -L Inputs ] && [ -d Inputs ] || exit 3',
+    '[ -e "$d" ] || [ -L "$d" ] || exit 0',
+    '[ -d "$d" ] && [ ! -L "$d" ] || exit 3',
+    `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${inputFolder(jobId)}" ] || exit 3`,
+    'rm -rf -- "$d" 2>/dev/null',
+    '[ ! -e "$d" ] && [ ! -L "$d" ] || exit 3',
   ].join('\n');
 
 /** The path of a copied file from the home folder: where the agent is told it is. */
