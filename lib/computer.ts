@@ -1344,9 +1344,9 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
             // Kept on this start's key before it is answered (the way a start that meets an unconfirmed job under the person's lock keeps it): a lost reply is answered the same by the key's own look. The successor is not acknowledged
             if (input.startKey) {
               const ownKey = { botId: input.botId, personId: input.personId, startKey: input.startKey };
-              const decided = await prisma.$transaction(async (tx) => !(await answerAttemptIn(tx, ownKey, { jobId: made.id })) && (await storedAnswerIn(tx, ownKey)));
-              // Another delivery of this key decided it first: its stored answer is the key's answer
-              if (decided) return { done: (await startAnsweredBefore(input.botId, input.personId, input.startKey, now)) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? earlierAnswer };
+              const wrote = await prisma.$transaction(async (tx) => answerAttemptIn(tx, ownKey, { jobId: made.id }));
+              // Nothing written: another delivery of this key decided it first. The key's complete stored answer is the key's answer (its kept refusal, a job it made, a start it was superseded by), whatever it is
+              if (!wrote) return { done: (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? (await madeByKey(input.botId, input.personId, input.startKey)) ?? earlierAnswer };
             }
             return { done: earlierAnswer };
           }
