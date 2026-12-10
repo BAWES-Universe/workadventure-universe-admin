@@ -315,5 +315,6 @@ the statements it sends keep working against the new columns, which are all null
 225. `20261210010000_brick_human_ready_at`
 226. `20261210020000_brick_made_by_brick`
 227. `20261210160000_computer_job_inputs`
-228. `20261210180000_file_reviews`
+228. `20261210170000_computer_job_input_claim`
+229. `20261210180000_file_reviews`
 <!-- migrations:end -->

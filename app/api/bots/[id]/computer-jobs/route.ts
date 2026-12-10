@@ -257,17 +257,20 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const carry = await carryOnFrom(id, person.personId, continues.data);
       if ('fresh' in carry) return refused({ ok: false, reason: 'cannot_continue', why: carry.fresh, ...(carry.job ? { job: carry.job } : {}) });
     }
-    // The chat file named for this job (file reading, step 5): Orbit's own record of it decides, before anything is spent or made. It is the person's own file, in their direct chat with this Brick, still there and not too big
-    // (a refusal is kept on the key like every other, so a retry of the start is answered the same). The job is made WITH its file in one commit (`startJob`), so a job is never seen without it.
-    let files: Array<{ id: string; name: string; bytes: number }> | undefined;
-    // A start whose key already made its job is answered by that job (in `startJob`), whatever became of its file since: the file is looked at only for a start that would MAKE a job
-    if (parsed.data.files?.length && !(startKey && (await startKeyHasJob(id, person.personId, startKey)))) {
-      const number = numberOfRef(parsed.data.files[0].ref);
-      if (number === null || parsed.data.origin?.kind !== 'dm') return refused({ ok: false, reason: number === null ? 'file_gone' : 'file_not_dm' });
-      const checked = await checkFileByNumber(id, person.personId, number, began);
-      if (!checked.ok) return refused({ ok: false, reason: checked.reason });
-      files = [{ id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes }];
-    }
+    // The chat file named for this job (file reading, step 5): Orbit's own record of it decides, before anything is spent or made: the person's own file, in their direct chat with this Brick, still there and not too big.
+    // A refusal is kept on the key like every other. The job is made WITH its file in one commit (`startJob`), so a job is never seen without it.
+    // The look is made by the start itself, only when it would MAKE a job: a start answered by the job its run or key made (or the one it carries on) never meets a file that was removed since
+    const fileRef = parsed.data.files?.length ? parsed.data.files[0].ref : null;
+    const origin = parsed.data.origin;
+    const fileCheck = fileRef
+      ? async () => {
+          const number = numberOfRef(fileRef);
+          if (number === null || origin?.kind !== 'dm') return { ok: false as const, reason: number === null ? ('file_gone' as const) : ('file_not_dm' as const) };
+          const checked = await checkFileByNumber(id, person.personId as string, number, began);
+          if (!checked.ok) return { ok: false as const, reason: checked.reason };
+          return { ok: true as const, files: [{ id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes }] };
+        }
+      : undefined;
     // A rule the person said in chat ("no more than $1 a month", "only my own accounts") is held before a job exists, so Brick can say so at once
     const ruled = await ownerSpendAllowed(id, person.personId, 'computer', new Date(), parsed.data.runId ?? null, startKey, continues?.success ? continues.data : null);
     if (!ruled.ok) return refused({ ok: false, reason: 'rule', rule: { id: ruled.ruleId, why: ruled.why, leftMicros: ruled.leftMicros, words: ruled.words } });
@@ -284,7 +287,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       plan: parsed.data.plan,
       origin: parsed.data.origin ?? null,
       continuesJobId: continues?.success ? continues.data : null,
-      ...(files ? { files } : {}),
+      ...(fileCheck ? { fileCheck } : {}),
       began,
       ...(registration ? { registration } : {}),
     });

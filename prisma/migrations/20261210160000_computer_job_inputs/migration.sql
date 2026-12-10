@@ -9,7 +9,6 @@ CREATE TABLE "computer_job_inputs" (
     "state" VARCHAR(10) NOT NULL DEFAULT 'pending',
     "fail_why" VARCHAR(20),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "copying_at" TIMESTAMP(3),
     "copied_at" TIMESTAMP(3),
 
     CONSTRAINT "computer_job_inputs_pkey" PRIMARY KEY ("id")

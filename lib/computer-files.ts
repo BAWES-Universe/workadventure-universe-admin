@@ -21,6 +21,17 @@ export interface FilesList {
   listedAt: string;
 }
 
+/**
+ * What Orbit asks a computer for its list of files: the image's `universe-files` (size, TAB, seconds, TAB, path; the newest 201), except that the job copies under `Inputs/` are left out BEFORE the 201 are cut,
+ * so a copy never takes the place of a file of the person's own (and `more` stays true when a file was cut). It is the image script's own line with one more path pruned, so no new image is needed.
+ */
+export const FILES_LIST_COMMAND = [
+  'HOME_DIR="$HOME"',
+  '[ -n "$HOME_DIR" ] || HOME_DIR=/home/node',
+  'cd "$HOME_DIR" 2>/dev/null || exit 0',
+  String.raw`find . -maxdepth 5 \( -path './.*' -o -path './Inputs' -o -name node_modules -o -name __pycache__ \) -prune -o -type f -printf '%s\t%T@\t%P\n' 2>/dev/null | sort -t "$(printf '\t')" -k2,2nr | head -n 201`,
+].join('\n');
+
 /** A line that is not size, TAB, seconds, TAB, a clean relative path is dropped: nothing from the machine is trusted as it comes. */
 export function parseFilesList(stdout: string, now: Date): FilesList {
   const items: FileEntry[] = [];

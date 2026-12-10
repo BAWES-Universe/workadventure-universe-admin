@@ -42,7 +42,7 @@ import { bringBackFromCold, coldStep, dropColdCopiesIfNewer } from '@/lib/comput
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
 import { removeCommand } from '@/lib/computer-job-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
-import { parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
+import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
 import { computersArePaused } from '@/lib/capability-pause';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
 import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles } from '@/lib/computer-file-cards';
@@ -1205,7 +1205,7 @@ export interface JobOrigin {
   ref: string;
 }
 
-type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number }> };
+type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number }>; /** The look at that chat file, made only when this start would MAKE a job (after the job its run or key made, or the one it carries on, was found): a start that is answered by an existing job never meets a file that was removed since. */ fileCheck?: () => Promise<{ ok: true; files: Array<{ id: string; name: string; bytes: number }> } | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }> };
 type Begun = { done: Started } | { created: { id: string } };
 
 export async function startJob(input: StartInput, now: Date = new Date()): Promise<Started> {
@@ -1298,6 +1298,24 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   // Finding 6: a "try again" that cannot carry on makes nothing at all. It never falls back to a fresh paid job: the person chooses "Start a new job" separately (an ordinary start, under its own key)
   if (carry && 'fresh' in carry) return { done: { ok: false, reason: 'cannot_continue', why: carry.fresh, ...(carry.job ? { job: carry.job } : {}) } };
   const link = carry && 'link' in carry ? carry.link : null;
+  // The chat file named for this job (file reading, step 5): looked at only now that this start would MAKE a job. A refusal is kept like any other (for a start that acks, in `startJob`). A start of the same run or key that
+  // made its job while this look was made is answered by that job, never by this refusal
+  let files = input.files;
+  if (!files && input.fileCheck) {
+    const checked = await input.fileCheck();
+    if (!checked.ok) {
+      if (input.runId) {
+        const same = await reuseJob(input.botId, { botId_runId: { botId: input.botId, runId: input.runId } }, now);
+        if (same) return { done: same };
+      }
+      if (input.startKey) {
+        const same = await reuseJob(input.botId, { botId_personId_startKey: { botId: input.botId, personId: input.personId, startKey: input.startKey } }, now);
+        if (same) return { done: same };
+      }
+      return { done: { ok: false, reason: checked.reason } };
+    }
+    files = checked.files;
+  }
   // The way: a connected app that would do this for less is used instead, before anything is made, woken or reserved
   const routed = await routeJob({ botId: input.botId, personId: input.personId, plan: input.plan, awakeMicrosPerMinute: providerFor(row)?.microsPerMinute() ?? null, hasMachine: !!row.providerRef }, now);
   if (!routed.ok) return { done: { ok: false, reason: 'cheaper_route', app: routed.app } };
@@ -1306,7 +1324,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   if (await computersArePaused()) return { done: { ok: false, reason: 'paused' } };
   let created;
   try {
-    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(input.files?.length ? { inputs: { create: input.files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
+    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(files?.length ? { inputs: { create: files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
     if (input.acks && input.startKey) {
       // A start that acks: decided under the person's lock in the SAME transaction that makes the job, so two starts at once cannot both pass. An earlier start of this person on this Brick that the game has not confirmed
       // (the oldest is named) makes this one make nothing; a job this very key made (a start of it at the same moment) is the answer instead
@@ -2022,7 +2040,7 @@ async function takeBaseline(jobId: string, botId: string, provider: Provider, /*
   try {
     const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { providerRef: true } });
     if (!row?.providerRef) return;
-    const listed = await provider.exec(row.providerRef, 'universe-files', { timeoutMs: 20_000 });
+    const listed = await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
     if (listed.exitCode !== 0 || listed.truncated) return;
     await prisma.computerJob.updateMany({ where: { id: jobId, ...(reservation ? { reservationKey: reservation } : {}) }, data: { startFiles: parseFilesList(listed.stdout, new Date()) as unknown as Prisma.InputJsonValue } });
   } catch (error) {
@@ -2943,7 +2961,7 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
       return null;
     }
     try {
-      const listed = await provider.exec(row.providerRef, 'universe-files', { timeoutMs: 20_000 });
+      const listed = await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
       if (listed.exitCode === 0 && !listed.truncated) {
         taken = parseFilesList(listed.stdout, new Date());
         await prisma.brickComputer.updateMany({ where: { botId, providerRef: row.providerRef }, data: { filesList: taken as unknown as Prisma.InputJsonValue } });
@@ -3400,10 +3418,15 @@ async function removeJobInputs(jobId: string, botId: string): Promise<void> {
     if (!row?.providerRef || !provider || row.machine !== 'working') return;
     const own = await prisma.computerJobInput.count({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } } });
     if (own > 0) {
-      const answer = await provider.exec(row.providerRef, removeCommand(jobId), { timeoutMs: 30_000 });
-      if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } }, data: { state: 'removed' } });
+      // A removal that fails or cannot be asked leaves this job's rows on the list (the next job's end takes them); it never keeps the older folders from being tried
+      try {
+        const answer = await provider.exec(row.providerRef, removeCommand(jobId), { timeoutMs: 30_000 });
+        if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } }, data: { state: 'removed' } });
+      } catch (error) {
+        console.error('[Computer] Could not remove the copied files of a job:', error instanceof Error ? error.message : 'unknown');
+      }
     }
-    // Whatever an earlier job of this Brick left because its machine could not be reached then
+    // Whatever an earlier job of this Brick left because its machine could not be reached then: a short time of its own, so the end of this job never waits for a backlog (what is left stays for the next end)
     await sweepLeftoverInputs(botId, provider, row.providerRef, jobId);
   } catch (error) {
     console.error('[Computer] Could not remove the copied files of a job:', error instanceof Error ? error.message : 'unknown');
