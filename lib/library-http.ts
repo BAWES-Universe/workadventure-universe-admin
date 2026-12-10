@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { listOffset, personSchema, versionNumber } from '@/lib/artifact-http';
+import { MAX_QUERY_LENGTH } from '@/lib/library';
 
 /**
  * The bodies of the team Library routes (/api/library/...). Like the artifact routes they are called by the game's server
@@ -12,7 +13,7 @@ export const libraryListSchema = z
   .object({
     universeId: id,
     person: personSchema,
-    query: z.string().max(200).nullish(),
+    query: z.string().max(MAX_QUERY_LENGTH).nullish(),
     shelfId: id.nullish(),
     offset: listOffset.optional(),
     includeWithdrawn: z.boolean().optional(),

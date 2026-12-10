@@ -21,6 +21,8 @@ export const MAX_SHELVES = 50;
 export const MAX_SHELF_ITEMS = 200;
 /** A page of the list. */
 export const LIBRARY_PAGE_SIZE = 50;
+/** The longest search the list accepts (lib/library-http.ts asks for the same). */
+export const MAX_QUERY_LENGTH = 200;
 /**
  * Most items one Library keeps (withdrawn ones count: they are still stored). Google's own published limit for one shared drive,
  * the closest thing to a team Library there is: "a maximum of 500,000 items, including files, folders, shortcuts, and items in

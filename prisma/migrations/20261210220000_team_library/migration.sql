@@ -43,7 +43,7 @@ CREATE TABLE "library_shelves" (
     "universe_id" TEXT NOT NULL,
     "kind" VARCHAR(20) NOT NULL DEFAULT 'collection',
     "name" VARCHAR(60) NOT NULL,
-    "name_key" VARCHAR(60) NOT NULL,
+    "name_key" TEXT NOT NULL,
     "position" INTEGER NOT NULL DEFAULT 0,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -66,6 +66,7 @@ CREATE TABLE "library_passes" (
     "token_hash" VARCHAR(64) NOT NULL,
     "item_id" TEXT NOT NULL,
     "user_id" TEXT NOT NULL,
+    "version_number" INTEGER NOT NULL,
     "cookie_hash" VARCHAR(64),
     "redeemed_at" TIMESTAMP(3),
     "expires_at" TIMESTAMP(3) NOT NULL,

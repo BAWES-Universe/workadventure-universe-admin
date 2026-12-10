@@ -45,6 +45,7 @@ import {
 import {
   LIBRARY_PAGE_SIZE,
   MAX_LIBRARY_ITEMS,
+  MAX_QUERY_LENGTH,
   MAX_OPEN_PASSES,
   MAX_SHELVES,
   MAX_SHELF_ITEMS,
@@ -355,6 +356,11 @@ async function ownsWholeChain(source: { id: string; ownerId: string | null; copi
   return false;
 }
 
+/** Does a version row of the Library name this file? Asked when a write's answer was lost, to know whether its files stay (see `storing`). */
+async function namesFile(fileKey: string): Promise<boolean> {
+  return (await prisma.libraryItemVersion.count({ where: { fileKey } })) > 0;
+}
+
 /**
  * Not for content other people asked for. A version someone else asked for (a person in the same chat, when the artifact let its
  * openers ask for changes, or a guest) may hold what they wrote, and giving it to a team is not the maker's to decide alone: the
@@ -480,6 +486,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           include: { ...ITEM_INCLUDE, versions: true },
         });
       }),
+      { committed: () => namesFile(fileKey) },
     );
   } catch (error) {
     // The shelf was deleted while this was being added
@@ -536,7 +543,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
       // after the item was withdrawn
       const moved = await tx.libraryItem.updateMany({ where: { id: item.id, latestVersion: item.latestVersion, withdrawnAt: null }, data: { latestVersion: next, title } });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'The team copy changed at the same moment; look again and update from that.');
-      return tx.libraryItemVersion.create({
+      const version = await tx.libraryItemVersion.create({
         data: {
           itemId: item.id,
           number: next,
@@ -550,10 +557,12 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           media: media.files as unknown as Prisma.InputJsonValue,
         },
       });
+      // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
+      return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
     }),
+    { committed: () => namesFile(fileKey) },
   );
-  const fresh = await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE });
-  return { item: viewOf(fresh), version: versionViewOf(made), you: rightsOf(access) };
+  return { item: viewOf(made.item), version: versionViewOf(made.version), you: rightsOf(access) };
 }
 
 // ---- Open, list, search -------------------------------------------------------------------------------------------
@@ -609,7 +618,11 @@ export async function openTeamCopy(itemId: string, person: Person, version?: num
     const expiresAt = new Date(now.getTime() + libraryPassLifeMs());
     try {
       await prisma.$transaction(async (tx) => {
-        const made = await tx.libraryPass.create({ data: { tokenHash: hashOf(token), itemId: item.id, userId: who.id, expiresAt } });
+        // The item's row is held (shared) while its pass is made, and a withdrawal writes that row before it clears the passes: so a
+        // pass is either made before the withdrawal and cleared by it, or sees the item withdrawn and is not made
+        const [held] = await tx.$queryRaw<{ withdrawn: boolean }[]>`SELECT (withdrawn_at IS NOT NULL) AS withdrawn FROM library_items WHERE id = ${item.id} FOR SHARE`;
+        if (!held || held.withdrawn) throw notFound();
+        const made = await tx.libraryPass.create({ data: { tokenHash: hashOf(token), itemId: item.id, userId: who.id, versionNumber: row.number, expiresAt } });
         // Only the newest few stay (this one always): opening again and again (a retry, a reload on every frame) never piles up open addresses
         const older = await tx.libraryPass.findMany({ where: { itemId: item.id, userId: who.id, id: { not: made.id } }, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], skip: MAX_OPEN_PASSES - 1, select: { id: true } });
         if (older.length > 0) await tx.libraryPass.deleteMany({ where: { id: { in: older.map((row) => row.id) } } });
@@ -657,7 +670,7 @@ const likeEscape = (text: string) => text.replace(/[\\%_]/g, (char) => `\\${char
 export async function listTeamLibrary(input: ListInput, ctx: Context = defaultContext()): Promise<LibraryPage> {
   const { access } = await requireMember(input.universeId, input.person, ctx.now);
   const offset = Math.max(0, Math.floor(input.offset ?? 0));
-  const query = cleanLine(input.query, 100);
+  const query = cleanLine(input.query, MAX_QUERY_LENGTH);
   // `%` and `_` in what someone types are text, not wildcards
   const like = query ? likeEscape(query) : null;
   const withdrawn = access.manage && input.includeWithdrawn === true ? {} : { withdrawnAt: null };
@@ -845,8 +858,10 @@ export async function createShelf(input: { universeId: string; person: Person; n
 async function organizableShelf(shelfId: string, person: Person, now: Date) {
   const shelf = await prisma.libraryShelf.findUnique({ where: { id: shelfId } });
   if (!shelf) throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
-  const { access } = await requireMember(shelf.universeId, person, now).catch(() => {
-    throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
+  const { access } = await requireMember(shelf.universeId, person, now).catch((error: unknown) => {
+    // Only "not in this Library" is "no such shelf"; a database that failed is an error that is reported, not a 404
+    if (error instanceof ArtifactError && error.code === 'not_found') throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
+    throw error;
   });
   requireOrganize(access);
   return shelf;
@@ -862,6 +877,8 @@ export async function renameShelf(input: { shelfId: string; person: Person; name
     return { shelf: { id: renamed.id, kind: renamed.kind, name: renamed.name, position: renamed.position, itemCount: renamed._count.items } };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ArtifactError('shelf_name_taken', 409, 'A collection with that name is already there.');
+    // Deleted while it was being renamed
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
     throw error;
   }
 }
@@ -870,7 +887,8 @@ export async function renameShelf(input: { shelfId: string; person: Person; name
 export async function deleteShelf(input: { shelfId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ deleted: true }> {
   const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
   if (shelf.kind === SHELF_START) throw new ArtifactError('shelf_fixed', 403, '"Start here" stays.');
-  await prisma.libraryShelf.delete({ where: { id: shelf.id } });
+  // Two deletes at the same moment: the second finds it gone, which is what it asked for
+  await prisma.libraryShelf.deleteMany({ where: { id: shelf.id, kind: SHELF_COLLECTION } });
   return { deleted: true };
 }
 
@@ -908,14 +926,21 @@ export async function removeFromShelf(input: { shelfId: string; itemId: string; 
 /** Puts the copies of a shelf in the order given, which must name exactly the ones on it. */
 export async function reorderShelf(input: { shelfId: string; itemIds: string[]; person: Person }, ctx: Context = defaultContext()): Promise<{ ordered: true }> {
   const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { access } = await requireMember(shelf.universeId, input.person, ctx.now);
   try {
     await inLibrary(shelf.universeId, async (tx) => {
-      const current = await tx.libraryShelfItem.findMany({ where: { shelfId: shelf.id }, select: { itemId: true } });
+      const current = await tx.libraryShelfItem.findMany({ where: { shelfId: shelf.id }, orderBy: [{ position: 'asc' }, { addedAt: 'asc' }, { itemId: 'asc' }], select: { itemId: true, item: { select: { withdrawnAt: true } } } });
+      // What the person was shown is what they put in order: an item that was withdrawn is not shown to an organizer (only to the owner and
+      // Administrators, when they ask for it), so it is not asked for and keeps its place after the rest
+      const shown = current.filter((row) => row.item.withdrawnAt === null).map((row) => row.itemId);
+      const all = current.map((row) => row.itemId);
       const wanted = new Set(input.itemIds);
-      if (wanted.size !== input.itemIds.length || wanted.size !== current.length || current.some((row) => !wanted.has(row.itemId))) {
+      const matches = (ids: string[]) => wanted.size === input.itemIds.length && wanted.size === ids.length && ids.every((itemId) => wanted.has(itemId));
+      if (!matches(shown) && !(access.manage && matches(all))) {
         throw new ArtifactError('shelf_changed', 409, 'The shelf changed; look at it again and put it in order.');
       }
-      for (const [position, itemId] of input.itemIds.entries()) {
+      const rest = all.filter((itemId) => !wanted.has(itemId));
+      for (const [position, itemId] of [...input.itemIds, ...rest].entries()) {
         await tx.libraryShelfItem.update({ where: { shelfId_itemId: { shelfId: shelf.id, itemId } }, data: { position } });
       }
     });
@@ -931,10 +956,12 @@ export async function reorderShelf(input: { shelfId: string; itemIds: string[]; 
 
 // ---- Serving the files --------------------------------------------------------------------------------------------
 
-type LibraryPassRow = { id: string; userId: string; itemId: string; cookieHash: string | null; redeemedAt: Date | null; expiresAt: Date };
+type LibraryPassRow = { id: string; userId: string; itemId: string; versionNumber: number; cookieHash: string | null; redeemedAt: Date | null; expiresAt: Date };
 
 const libraryPassStore: PassStore = {
   refusal: 'This page opens only where you opened it.',
+  // A team's page is not given a second time to a browser without the cookie: if the answer that carried it is lost, the person opens it again
+  noRetry: true,
   async claim(id, now, cookieHash) {
     const taken = await prisma.libraryPass.updateMany({ where: { id, redeemedAt: null }, data: { redeemedAt: now, cookieHash } });
     return taken.count === 1;
@@ -956,7 +983,8 @@ export async function serveLibraryFile(request: PrivateFileRequest, ctx: Context
   if (!looksLikeSecret(request.token) || !Number.isInteger(number) || number < 1 || number > 2147483647) throw gone();
   const tokenHash = hashOf(request.token);
   const pass: LibraryPassRow | null = await prisma.libraryPass.findUnique({ where: { tokenHash } });
-  if (!pass || pass.expiresAt.getTime() <= now.getTime()) throw gone();
+  // An address is for the one version it was made for: not for a version added since, nor for the media of another
+  if (!pass || pass.expiresAt.getTime() <= now.getTime() || pass.versionNumber !== number) throw gone();
   const item = await prisma.libraryItem.findUnique({ where: { id: pass.itemId }, select: { id: true, universeId: true, kind: true, withdrawnAt: true } });
   if (!item || item.withdrawnAt) throw gone();
   if (!(await libraryAccess(item.universeId, pass.userId, now))) throw gone();

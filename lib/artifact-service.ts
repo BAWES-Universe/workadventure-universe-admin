@@ -466,8 +466,24 @@ export function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: Me
  * Stores the file and its media, then runs the database write; the files go again only if storing or that write fails.
  * Anything after the write (reading it back, clearing old artifacts) must stay outside, or an error there would delete
  * the files of a version that is already committed.
+ *
+ * `committed` is for a caller whose write can land while its answer is lost (the connection drops as it ends): it asks the
+ * database whether the files are named by a row now. If they are, the write landed and the files stay; if the database cannot
+ * say, they stay too (a file nobody names costs a little room in the bucket, at an address nobody was given). Only when the
+ * database says they are not named, or the files never got as far as the write, are they removed, and a removal the bucket
+ * refuses is then listed (artifact_retired_files) to be tried again, because nothing will ever name them.
  */
-export async function storing<T>(files: ArtifactFiles, fileKey: string, kind: ArtifactKind, content: string, media: PlacedMedia, write: () => Promise<T>): Promise<T> {
+export async function storing<T>(
+  files: ArtifactFiles,
+  fileKey: string,
+  kind: ArtifactKind,
+  content: string,
+  media: PlacedMedia,
+  write: () => Promise<T>,
+  options: { committed?: () => Promise<boolean> } = {},
+): Promise<T> {
+  const keys = [fileKey, ...media.files.map((file) => file.key)];
+  let writing = false;
   try {
     // Every write settles before anything is cleared: one that lands after the clean-up would stay in the bucket for good
     const stored = await Promise.allSettled([
@@ -477,9 +493,25 @@ export async function storing<T>(files: ArtifactFiles, fileKey: string, kind: Ar
     ]);
     const failed = stored.find((result): result is PromiseRejectedResult => result.status === 'rejected');
     if (failed) throw failed.reason;
+    writing = true;
     return await write();
   } catch (error) {
-    await files.remove([fileKey, ...media.files.map((file) => file.key)]).catch(() => undefined);
+    let neverNamed = !writing;
+    if (writing && options.committed) {
+      let landed: boolean | null = null;
+      try {
+        landed = await options.committed();
+      } catch {
+        console.error('Could not tell whether a write landed, so its files are kept:', fileKey);
+      }
+      // The write landed, or nobody can tell: the files stay
+      if (landed !== false) throw error;
+      neverNamed = true;
+    }
+    await files.remove(keys).catch(async () => {
+      if (!neverNamed) return;
+      await prisma.artifactRetiredFile.createMany({ data: keys.map((key) => ({ key })), skipDuplicates: true }).catch(() => undefined);
+    });
     throw error;
   }
 }
@@ -1388,6 +1420,8 @@ export type PassRow = { id: string; cookieHash: string | null; redeemedAt: Date 
 export interface PassStore {
   /** What a browser that is not the one the pass is tied to is told. */
   refusal?: string;
+  /** No second chance for a request without the cookie: once tied, only the browser that holds the cookie opens the page. */
+  noRetry?: boolean;
   /** Ties the pass to the first browser: true for the one request that did it, false when the pass was tied before. */
   claim(id: string, now: Date, cookieHash: string): Promise<boolean>;
   /** The pass as it is now. */
@@ -1426,6 +1460,7 @@ export async function tieToBrowser(pass: PassRow, request: PrivateFileRequest, t
   if (!current || current.redeemedAt === null || current.cookieHash === null) throw refused();
   const sent = readCookie(request.cookies, passCookieName(tokenHash));
   if (sent && sameHash(hashOf(sent), current.cookieHash)) return null;
+  if (store.noRetry) throw refused();
   // How far apart the two moments are, not which came first: the first request may have read its clock a little after
   // this one read its own, or on a server whose clock runs a little ahead
   if (Math.abs(now.getTime() - current.redeemedAt.getTime()) >= passRetryMs()) throw refused();
