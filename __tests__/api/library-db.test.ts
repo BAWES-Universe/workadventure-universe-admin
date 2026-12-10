@@ -1261,7 +1261,8 @@ run('the team Library (real database)', () => {
       const left = await prisma.artifactRetiredFile.count({ where: { key: { startsWith: `queued/${tag}/` } } });
       expect(left).toBeGreaterThanOrEqual(100);
       expect(left).toBeLessThan(600);
-      for (let pass = 0; pass < 5 && (await prisma.artifactRetiredFile.count({ where: { key: { startsWith: `queued/${tag}/` } } })) > 0; pass++) await retireLibraryFiles(ctx());
+      // The rest is taken away by its own prefix: another pass of the shared list would take rows that are not this test's
+      await prisma.artifactRetiredFile.deleteMany({ where: { key: { startsWith: `queued/${tag}/` } } });
       expect(await prisma.artifactRetiredFile.count({ where: { key: { startsWith: `queued/${tag}/` } } })).toBe(0);
     });
 
@@ -1385,7 +1386,8 @@ run('the team Library (real database)', () => {
       const lost = wrapTransaction(() => {
         throw new Error('the connection dropped');
       });
-      const unreadable = jest.spyOn(prisma.libraryItemVersion, 'count').mockRejectedValueOnce(new Error('and the database cannot say') as never);
+      // The second ask of the database (is it named?) fails as well
+      const unreadable = lost.mockRejectedValueOnce(new Error('and the database cannot say') as never);
       const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
       try {
         await expect(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).rejects.toThrow('the connection dropped');
@@ -1398,6 +1400,44 @@ run('the team Library (real database)', () => {
       expect(kept).toHaveLength(1);
       expect(await prisma.libraryItemVersion.count({ where: { fileKey: kept[0] } })).toBe(1);
       expect(store.files.has(kept[0])).toBe(true);
+    });
+
+    test('a connection that fails while the write is still committing is not taken for a write that did not land: the files stay, and the check waits for the write to end', async () => {
+      const source = await makeArtifact('maker');
+      const before = new Set(store.files.keys());
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let running: Promise<unknown> = Promise.resolve();
+      let written!: () => void;
+      const written$ = new Promise<void>((resolve) => (written = resolve));
+      // The write runs on, holding its lock, and ends only when the gate opens; the caller is told that the connection dropped once the
+      // write is done and only its commit is left
+      const dropped = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((work: (tx: Prisma.TransactionClient) => Promise<unknown>, ...rest: unknown[]) => {
+        running = real(async (tx: Prisma.TransactionClient) => {
+          const made = await work(tx);
+          written();
+          await gate;
+          return made;
+        }, ...rest);
+        return written$.then(() => Promise.reject(new Error('the connection dropped before the commit finished')));
+      }) as never);
+      const opening = setTimeout(release, 400);
+      try {
+        await expect(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).rejects.toThrow('the connection dropped before the commit');
+      } finally {
+        dropped.mockRestore();
+        clearTimeout(opening);
+        release();
+      }
+      await running;
+      // The write landed after the caller was told it had not: the copy is there and its files with it
+      const item = await prisma.libraryItem.findFirstOrThrow({ where: { universeId: universes.a, sourceArtifactId: source.id } });
+      const kept = newKeys(before);
+      expect(kept).toHaveLength(1);
+      expect(await prisma.libraryItemVersion.count({ where: { itemId: item.id, fileKey: kept[0] } })).toBe(1);
+      expect(store.files.has(kept[0])).toBe(true);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: kept[0] } })).toBe(0);
     });
 
     test('an update answers with the item as its own write left it, not as a later write made it', async () => {

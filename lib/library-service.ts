@@ -356,9 +356,21 @@ async function ownsWholeChain(source: { id: string; ownerId: string | null; copi
   return false;
 }
 
-/** Does a version row of the Library name this file? Asked when a write's answer was lost, to know whether its files stay (see `storing`). */
-async function namesFile(fileKey: string): Promise<boolean> {
-  return (await prisma.libraryItemVersion.count({ where: { fileKey } })) > 0;
+/**
+ * Does a version row of the Library name this file? Asked when a write's answer was lost, to know whether its files stay (see `storing`).
+ * A write that is still committing may not be visible yet, so this waits for the same per-Library lock every write holds until its
+ * transaction has ended (committed or rolled back) and only then counts. If the wait runs out, or the database cannot be asked, it
+ * throws, and the files stay.
+ */
+async function namesFile(universeId: string, fileKey: string): Promise<boolean> {
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT set_config('lock_timeout', ${`${lockWaitMs}ms`}, true)`;
+      await lockLibrary(tx, universeId);
+      return (await tx.libraryItemVersion.count({ where: { fileKey } })) > 0;
+    },
+    { timeout: LIBRARY_TRANSACTION_MS, maxWait: LIBRARY_QUEUE_MS },
+  );
 }
 
 /**
@@ -486,7 +498,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           include: { ...ITEM_INCLUDE, versions: true },
         });
       }),
-      { committed: () => namesFile(fileKey) },
+      { committed: () => namesFile(input.universeId, fileKey) },
     );
   } catch (error) {
     // The shelf was deleted while this was being added
@@ -560,7 +572,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
       return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
     }),
-    { committed: () => namesFile(fileKey) },
+    { committed: () => namesFile(item.universeId, fileKey) },
   );
   return { item: viewOf(made.item), version: versionViewOf(made.version), you: rightsOf(access) };
 }
