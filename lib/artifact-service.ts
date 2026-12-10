@@ -698,6 +698,8 @@ async function changeInACopy(
           chatKind: input.chat.kind,
           chatRef: input.chat.ref,
           copiedFromId: artifact.id,
+          // Every page it descends from, kept so a hold on any of them still reaches it when a page in between is gone (Discover)
+          copyAncestors: [...artifact.copyAncestors, artifact.id],
           ...(isJustYou(artifact) ? { openScope: 'me' } : {}),
           // Nothing is kept for a guest beyond a day, and anyone in their chat may ask for a change meanwhile
           changeScope: who.userId ? 'owner' : 'openers',
@@ -1324,6 +1326,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
         title: shown.title,
         kind,
         copiedFromId: source.id,
+        copyAncestors: [...source.copyAncestors, source.id],
         // A copy of a "Just you" artifact starts as "Just you": copying never shows it to anyone else
         ...(isJustYou(source) ? { openScope: 'me' } : {}),
         versions: {

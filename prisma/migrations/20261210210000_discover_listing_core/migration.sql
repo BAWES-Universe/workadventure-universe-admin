@@ -1,5 +1,5 @@
 -- Discover listing core (10 Dec 2026): the "On Discover" setting of an item, a listing per published version, shelves and a log.
--- Additive only: no existing table or column changes (two indexes are added on existing tables), so an older Orbit running beside this one never meets any of it.
+-- Additive only: no existing table or column changes (two indexes and one column with a constant default are added to existing tables), so an older Orbit running beside this one never meets any of it.
 
 CREATE TABLE "discover_shelves" (
     "id" TEXT NOT NULL,
@@ -63,8 +63,13 @@ CREATE TABLE "discover_holds" (
 CREATE INDEX "discover_holds_source_id_idx" ON "discover_holds"("source_id");
 
 -- Looking for the copies of a page and the Bricks with the same content (the only indexes on existing tables; building them locks writes for a moment)
-CREATE INDEX "artifacts_copied_from_id_idx" ON "artifacts"("copied_from_id");
-CREATE INDEX "brick_template_versions_content_hash_idx" ON "brick_template_versions"("content_hash");
+-- IF NOT EXISTS: safe to run again by hand if a release is stopped half way. Release note: both builds lock writes to their table while they run.
+CREATE INDEX IF NOT EXISTS "artifacts_copied_from_id_idx" ON "artifacts"("copied_from_id");
+CREATE INDEX IF NOT EXISTS "brick_template_versions_content_hash_idx" ON "brick_template_versions"("content_hash");
+
+-- Every page a copy descends from, so a hold on any of them still reaches it when a page in between is gone. A constant default: no table rewrite.
+ALTER TABLE "artifacts" ADD COLUMN "copy_ancestors" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING GIN ("copy_ancestors");
 
 CREATE UNIQUE INDEX "discover_items_artifact_id_key" ON "discover_items"("artifact_id");
 CREATE UNIQUE INDEX "discover_items_brick_template_id_key" ON "discover_items"("brick_template_id");

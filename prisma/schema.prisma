@@ -249,6 +249,9 @@ model Artifact {
   // sharing any other way turn it off for good, and a page shared by link from now on opens for visitors only once published.
   followsLatest    Boolean   @default(false) @map("follows_latest")
   copiedFromId  String?   @map("copied_from_id")
+  // Every page this one descends from, nearest last (copied_from_id has no foreign key and a page in between may be gone). Empty for an original
+  // and for copies made before this was kept: those are followed through copied_from_id.
+  copyAncestors String[]  @default([]) @map("copy_ancestors")
   expiresAt     DateTime? @map("expires_at")
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
@@ -263,6 +266,7 @@ model Artifact {
   @@index([makerBotId])
   @@index([expiresAt])
   @@index([copiedFromId])
+  @@index([copyAncestors], type: Gin)
   @@map("artifacts")
 }
 

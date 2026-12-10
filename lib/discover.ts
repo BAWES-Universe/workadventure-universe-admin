@@ -142,23 +142,24 @@ interface ReachingHold {
  */
 async function reachingHolds(tx: Db, ref: ItemRef): Promise<{ rows: ReachingHold[]; tooDeep: boolean }> {
   if (ref.kind === 'artifact') {
-    const ids: string[] = [];
+    // Every page it descends from: the list kept when it was made (it survives a page in between being deleted) and, for copies made before
+    // that was kept, the chain followed one page at a time. A chain longer than the limit, or one that comes back to itself, is held.
+    const own = await tx.artifact.findUnique({ where: { id: ref.id }, select: { copiedFromId: true, copyAncestors: true } });
+    const ids = new Set<string>(own?.copyAncestors ?? []);
     const seen = new Set<string>([ref.id]);
-    let id = ref.id;
-    let tooDeep = false;
-    for (let depth = 0; ; depth++) {
-      const row = await tx.artifact.findUnique({ where: { id }, select: { copiedFromId: true } });
+    let tooDeep = ids.size > MAX_COPY_DEPTH;
+    let next = own?.copiedFromId ?? null;
+    for (let depth = 0; next && !tooDeep; depth++) {
       // The original may be gone (copied_from_id has no foreign key): its id is still asked about
-      if (!row?.copiedFromId || seen.has(row.copiedFromId)) break;
-      if (depth >= MAX_COPY_DEPTH) {
+      if (seen.has(next) || depth >= MAX_COPY_DEPTH) {
         tooDeep = true;
         break;
       }
-      ids.push(row.copiedFromId);
-      seen.add(row.copiedFromId);
-      id = row.copiedFromId;
+      seen.add(next);
+      ids.add(next);
+      next = (await tx.artifact.findUnique({ where: { id: next }, select: { copiedFromId: true } }))?.copiedFromId ?? null;
     }
-    const rows = ids.length ? await tx.discoverHold.findMany({ where: { kind: 'artifact', key: { in: ids } } }) : [];
+    const rows = ids.size ? await tx.discoverHold.findMany({ where: { kind: 'artifact', key: { in: [...ids] } } }) : [];
     return { rows, tooDeep };
   }
   const template = await tx.brickTemplate.findUnique({ where: { id: ref.id }, select: { currentVersion: true } });
@@ -187,18 +188,22 @@ async function rememberHold(tx: Db, ref: ItemRef, reason: NeedsChangesReason): P
 /** The items a hold (or its release) reaches: copies of a page at any depth, and templates with the same content as one of the item's versions. */
 async function reachedBy(tx: Db, ref: ItemRef): Promise<ItemRef[]> {
   if (ref.kind === 'artifact') {
-    const found: ItemRef[] = [];
+    // Every page that descends from it: the ones that list it among their ancestors (they survive a page in between being gone), and the
+    // copies made before that was kept, found one level at a time
+    const found = new Map<string, ItemRef>();
+    const heirs = await tx.artifact.findMany({ where: { copyAncestors: { has: ref.id }, discover: { isNot: null } }, select: { id: true }, take: 5000 });
+    heirs.forEach((heir) => found.set(heir.id, { kind: 'artifact', id: heir.id }));
     let level = [ref.id];
     const seen = new Set(level);
-    for (let depth = 0; depth < MAX_COPY_DEPTH + 1 && level.length > 0 && found.length < 5000; depth++) {
-      const copies = await tx.artifact.findMany({ where: { copiedFromId: { in: level }, discover: { isNot: null } }, select: { id: true } });
+    for (let depth = 0; depth < MAX_COPY_DEPTH + 1 && level.length > 0 && found.size < 5000; depth++) {
+      const all = await tx.artifact.findMany({ where: { copiedFromId: { in: level } }, select: { id: true, discover: { select: { id: true } } } });
+      all.filter((copy) => copy.discover && !seen.has(copy.id)).forEach((copy) => found.set(copy.id, { kind: 'artifact', id: copy.id }));
       // A copy without an item of its own may still have copies that do: walk through it too
-      const all = await tx.artifact.findMany({ where: { copiedFromId: { in: level } }, select: { id: true } });
-      found.push(...copies.map((copy): ItemRef => ({ kind: 'artifact', id: copy.id })).filter((one) => !seen.has(one.id)));
       level = all.map((copy) => copy.id).filter((id) => !seen.has(id));
       level.forEach((id) => seen.add(id));
     }
-    return found;
+    found.delete(ref.id);
+    return [...found.values()];
   }
   const hashes = (await tx.brickTemplateVersion.findMany({ where: { templateId: ref.id }, select: { contentHash: true } })).map((row) => row.contentHash);
   const same = await tx.brickTemplate.findMany({ where: { id: { not: ref.id }, discover: { isNot: null }, versions: { some: { contentHash: { in: hashes } } } }, select: { id: true }, take: 5000 });
@@ -329,9 +334,21 @@ export async function retireDiscoverOf(tx: Db, ref: ItemRef, now: Date): Promise
   await lockSubject(tx, ref);
   const item = await tx.discoverItem.findUnique({ where: itemWhere(ref), include: { listings: true } });
   if (!item) return;
-  // A page held by Universe, or held because it is a copy of one, leaves its hold behind: its own copies stay held after it is gone
-  const held = (item.universeHold && isNeedsChangesReason(item.universeHold) ? item.universeHold : null) ?? (ref.kind === 'artifact' ? await inheritedHold(tx, ref) : null);
-  if (held && ref.kind === 'artifact') await rememberHold(tx, ref, held);
+  // A page held by Universe, or held because it is a copy of one, leaves its hold behind: its own copies stay held after it is gone. What reached
+  // it is passed on under the same sources, so releasing the original still frees the copies of this one
+  if (ref.kind === 'artifact') {
+    const own = item.universeHold && isNeedsChangesReason(item.universeHold) ? item.universeHold : null;
+    if (own) await rememberHold(tx, ref, own);
+    const { rows, tooDeep } = await reachingHolds(tx, ref);
+    for (const row of rows) {
+      await tx.discoverHold.upsert({
+        where: { kind_key_sourceId: { kind: 'artifact', key: ref.id, sourceId: row.sourceId } },
+        create: { kind: 'artifact', key: ref.id, sourceId: row.sourceId, reason: row.reason },
+        update: { reason: row.reason },
+      });
+    }
+    if (tooDeep && !own) await rememberHold(tx, ref, 'policy');
+  }
   for (const listing of item.listings) {
     if (listing.state !== 'off') await logListing(tx, item, listing, listing.state, 'off', 'unavailable', null);
   }
@@ -782,11 +799,15 @@ export async function listOnDiscover(options: ListOptions, now: Date = new Date(
             WITH RECURSIVE up("id", "depth") AS (
               SELECT a."copied_from_id", 1 WHERE a."copied_from_id" IS NOT NULL
               UNION ALL
-              SELECT x."copied_from_id", up."depth" + 1 FROM up JOIN "artifacts" x ON x."id" = up."id" WHERE x."copied_from_id" IS NOT NULL AND up."depth" < ${MAX_COPY_DEPTH}
+              SELECT x."copied_from_id", up."depth" + 1 FROM up JOIN "artifacts" x ON x."id" = up."id" WHERE x."copied_from_id" IS NOT NULL AND up."depth" <= ${MAX_COPY_DEPTH}
             )
             SELECT 1 FROM up JOIN "discover_holds" h ON h."kind" = 'artifact' AND h."key" = up."id"
             UNION ALL
-            SELECT 1 FROM up WHERE up."depth" >= ${MAX_COPY_DEPTH})
+            SELECT 1 FROM "discover_holds" h WHERE h."kind" = 'artifact' AND h."key" = ANY(a."copy_ancestors")
+            UNION ALL
+            SELECT 1 FROM up WHERE up."depth" > ${MAX_COPY_DEPTH}
+            UNION ALL
+            SELECT 1 WHERE cardinality(a."copy_ancestors") > ${MAX_COPY_DEPTH})
           AND l."shown_title" = COALESCE(a."published_title", a."title")
           AND (a."expires_at" IS NULL OR a."expires_at" > ${now})
           AND EXISTS (SELECT 1 FROM "artifact_versions" v WHERE v."artifact_id" = a."id" AND v."number" = l."version_number"))

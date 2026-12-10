@@ -19,7 +19,7 @@ import { createBrick } from '@/lib/brick-create';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { lookAtTemplate, setTemplateDiscover, shareTemplate, stopSharing, type ShareChoices } from '@/lib/brick-templates';
 import { ArtifactError } from '@/lib/artifacts';
-import { deleteArtifact, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
+import { copyArtifact, deleteArtifact, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
 import { MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
 import { pickTemplate } from '@/lib/brick-template-use';
@@ -781,6 +781,51 @@ run('Discover listing core, in a real database', () => {
       } finally {
         await prisma.bot.deleteMany({ where: { id: { in: [first.id, second.id] } } });
       }
+    });
+
+    it('M7: deleting a page in the middle of a chain of copies does not break it, whether it goes before or after the hold', async () => {
+      for (const deleteBeforeHold of [true, false]) {
+        const a = await artifact(sara);
+        await setArtifactDiscover(a, viewer(sara), { on: true }, ctx());
+        await publishAndList(a, sara, 2);
+        // The real copy paths record where a copy comes from
+        const b = (await copyArtifact(a, viewer(omar), null, ctx())).artifact.id;
+        const c = (await copyArtifact(b, viewer(omar), null, ctx())).artifact.id;
+        expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, b]);
+        const holdIt = async () => holdListing((await prisma.discoverListing.findFirstOrThrow({ where: { item: { artifactId: a } } })).id, 'policy', omar.id, NOW);
+        if (!deleteBeforeHold) await holdIt();
+        await prisma.artifact.delete({ where: { id: b } });
+        if (deleteBeforeHold) await holdIt();
+        // The last copy is published and turned On
+        await prisma.artifact.update({ where: { id: c }, data: { openScope: 'link' } });
+        await setArtifactDiscover(c, viewer(omar), { on: true }, ctx(at(1)));
+        await publishArtifact(c, viewer(omar), {}, ctx(at(2)));
+        expect(await listing(art(c), 1)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+        expect(await inNewFor(art(c))).toHaveLength(0);
+        // L16: releasing the original frees the copy of the deleted copy too
+        expect(await releaseHold((await prisma.discoverListing.findFirstOrThrow({ where: { item: { artifactId: a } } })).id, omar.id, at(3))).toBe(true);
+        expect(await stateOf(art(c), 1)).toBe('checking');
+      }
+    });
+
+    it('L17/I18: a chain of exactly the limit and a chain that comes back to itself are treated the same way by reconcile and by the list', async () => {
+      const looped = await artifact(omar);
+      await prisma.artifact.update({ where: { id: looped }, data: { copiedFromId: looped } });
+      await setArtifactDiscover(looped, viewer(omar), { on: true }, ctx());
+      await publishArtifact(looped, viewer(omar), { version: 2 }, ctx(at(1)));
+      expect(await listing(art(looped), 2)).toMatchObject({ state: 'needs_changes' });
+      expect(await inNewFor(art(looped))).toHaveLength(0);
+      // Exactly 100 ancestors: held by both
+      const edge = await artifact(omar);
+      await prisma.artifact.update({ where: { id: edge }, data: { copyAncestors: Array.from({ length: 101 }, (_, n) => `gone-${tag}-${n}`) } });
+      await setArtifactDiscover(edge, viewer(omar), { on: true }, ctx());
+      await publishArtifact(edge, viewer(omar), { version: 2 }, ctx(at(1)));
+      expect(await listing(art(edge), 2)).toMatchObject({ state: 'needs_changes' });
+      const fine = await artifact(omar);
+      await prisma.artifact.update({ where: { id: fine }, data: { copyAncestors: Array.from({ length: 100 }, (_, n) => `gone-${tag}-${n}`) } });
+      await setArtifactDiscover(fine, viewer(omar), { on: true }, ctx());
+      await publishAndList(fine, omar, 2);
+      expect(await inNewFor(art(fine))).toHaveLength(1);
     });
 
     it('L10: the sweep leaves alone what it can do nothing for (a Brick that waits deleted), so it never takes the place of what needs it', async () => {
