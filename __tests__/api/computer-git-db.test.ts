@@ -8,7 +8,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -100,6 +100,33 @@ function pretendGitHub(root: string) {
       return new Response(JSON.stringify({ status }), { status: 200 });
     }
     if (parsed.host === 'api.github.com' && parsed.pathname === '/repos/acme/tools' && (init.method ?? 'GET') === 'GET') return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+    // GitHub's git data reads (the push's workflow check), played by git itself over the bare repository
+    const data = /^\/repos\/([^/]+\/[^/]+)\/git\/(?:ref\/heads\/(.+)|trees\/([0-9a-f]{40})|commits\/([0-9a-f]{40}))$/.exec(parsed.pathname);
+    if (parsed.host === 'api.github.com' && data && (init.method ?? 'GET') === 'GET') {
+      const dir = join(root, `${data[1]}.git`);
+      const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      const read = (...args: string[]) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+      if (data[2]) {
+        const tip = read('rev-parse', '--verify', '-q', `refs/heads/${data[2]}`);
+        return tip.status === 0 ? reply(200, { object: { sha: tip.stdout.trim() } }) : reply(404, { message: 'Not Found' });
+      }
+      const id = data[3] ?? data[4];
+      const type = read('cat-file', '-t', id);
+      if (data[3]) {
+        if (type.status !== 0 || type.stdout.trim() !== 'tree') return reply(404, { message: 'Not Found' });
+        const tree = read('ls-tree', id)
+          .stdout.split('\n')
+          .filter(Boolean)
+          .map((line) => {
+            const [meta, name] = line.split('\t');
+            const [mode, kind, sha] = meta.split(' ');
+            return { path: name, mode, type: kind, sha };
+          });
+        return reply(200, { sha: id, truncated: false, tree });
+      }
+      if (type.status !== 0 || type.stdout.trim() !== 'commit') return reply(404, { message: 'Not Found' });
+      return reply(200, { sha: id, tree: { sha: read('rev-parse', `${id}^{tree}`).stdout.trim() } });
+    }
     if (parsed.host === 'api.github.com' && parsed.pathname === '/repos/acme/tools/pulls' && init.method === 'POST') {
       pulls.push(JSON.parse(String(init.body)));
       return new Response(JSON.stringify({ number: 3, html_url: 'https://github.com/acme/tools/pull/3' }), { status: 201 });
@@ -322,6 +349,31 @@ const hasBranch = (name: string) => branches().split('\n').some((line) => line.r
       await git(clone, home, 'tag', 'v1');
       expect((await git(clone, home, 'push', 'origin', 'v1')).stderr).toMatch(/tags is not allowed/);
       expect(execFileSync('git', ['rev-parse', 'work'], { cwd: bare(), encoding: 'utf8' })).toBe(before);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('pushes code as before under the default Change workflow files (Asks first), but turns down a push that changes a workflow: a computer can’t ask', async () => {
+    const sara = await saraWithGitHub();
+    const jobId = await running(sara);
+    const home = mkdtempSync(join(tmpdir(), 'brick-home-'));
+    try {
+      await readyComputer(jobId, home);
+      const clone = join(home, 'tools');
+      expect((await git(home, home, 'clone', '-q', 'https://github.com/acme/tools', clone)).status).toBe(0);
+      writeFileSync(join(clone, 'code.txt'), 'code\n');
+      await git(clone, home, 'add', '.');
+      await git(clone, home, 'commit', '-qm', 'code only');
+      expect((await git(clone, home, 'push', '-q', 'origin', 'HEAD:refs/heads/code')).status).toBe(0);
+      mkdirSync(join(clone, '.github', 'workflows'), { recursive: true });
+      writeFileSync(join(clone, '.github', 'workflows', 'ci.yml'), 'on: push\n');
+      await git(clone, home, 'add', '.');
+      await git(clone, home, 'commit', '-qm', 'adds a workflow');
+      const pushed = await git(clone, home, 'push', 'origin', 'HEAD:refs/heads/ci');
+      expect(pushed.status).not.toBe(0);
+      expect(pushed.stderr).toContain("A computer can't ask you first, and this push changes a workflow. Nothing was pushed.");
+      expect(spawnSync('git', ['rev-parse', '--verify', '-q', 'refs/heads/ci'], { cwd: bare() }).status).not.toBe(0);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

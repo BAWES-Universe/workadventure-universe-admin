@@ -53,8 +53,14 @@ const MERGE = { name: 'github_merge_pull_request', arguments: { repo: 'acme/tool
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
 
-/** GitHub for one repository: a branch to commit on, and pull request 7 with `prFiles`. Records what was sent. */
-const gitHub = (prFiles: { filename: string }[] = [{ filename: 'src/a.ts' }], changed = prFiles.length) =>
+/**
+ * GitHub for one repository: a branch to commit on, and pull request 7. `pr` says what the pull request's head does to workflows, compared
+ * with where it left the base: changes them, keeps them, or GitHub gives no merge base (can't be sure). Records what was sent.
+ */
+const BASE_SHA = 'ba'.repeat(20);
+const HEAD_SHA = 'ab'.repeat(20);
+const MERGE_BASE = 'e'.repeat(40);
+const gitHub = (pr: 'changes' | 'same' | 'unsure' = 'same') =>
   jest.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     if (url.endsWith('/git/ref/heads/main')) return json(200, { object: { sha: 'p' } });
@@ -63,9 +69,17 @@ const gitHub = (prFiles: { filename: string }[] = [{ filename: 'src/a.ts' }], ch
     if (url.endsWith('/git/trees') && method === 'POST') return json(201, { sha: 't2' });
     if (url.endsWith('/git/commits') && method === 'POST') return json(201, { sha: 'c2' });
     if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') return json(200, {});
-    if (url.endsWith('/pulls/7')) return json(200, { changed_files: changed, head: { sha: 'ab'.repeat(20) } });
-    if (url.includes('/pulls/7/files?per_page=100&page=1')) return json(200, prFiles);
-    if (url.includes('/pulls/7/files')) return json(200, []);
+    if (url.endsWith('/pulls/7')) return json(200, { head: { sha: HEAD_SHA }, base: { sha: BASE_SHA } });
+    if (url.includes(`/compare/${BASE_SHA}...${HEAD_SHA}`)) return pr === 'unsure' ? json(404, { message: 'Not Found' }) : json(200, { merge_base_commit: { sha: MERGE_BASE } });
+    // Where the pull request left the base, and its head: the same root, or roots whose .github folders differ
+    const commit = /\/git\/commits\/([0-9a-f]{40})$/.exec(url);
+    if (commit) return json(200, { sha: commit[1], tree: { sha: commit[1] === HEAD_SHA && pr === 'changes' ? '2'.repeat(40) : '1'.repeat(40) } });
+    const tree = /\/git\/trees\/([0-9a-f]{40})$/.exec(url);
+    if (tree) {
+      const github = tree[1] === '1'.repeat(40) ? '3'.repeat(40) : '4'.repeat(40);
+      if (tree[1] === '1'.repeat(40) || tree[1] === '2'.repeat(40)) return json(200, { sha: tree[1], truncated: false, tree: [{ path: '.github', mode: '040000', type: 'tree', sha: github }] });
+      if (tree[1] === '3'.repeat(40) || tree[1] === '4'.repeat(40)) return json(200, { sha: tree[1], truncated: false, tree: [{ path: 'workflows', mode: '040000', type: 'tree', sha: tree[1] === '3'.repeat(40) ? '5'.repeat(40) : '6'.repeat(40) }] });
+    }
     if (url.endsWith('/pulls/7/merge') && method === 'PUT') return json(200, { merged: true, sha: 'm' });
     return json(404, { message: 'Not Found' });
   }) as unknown as typeof fetch & jest.Mock;
@@ -149,27 +163,39 @@ describe('the stricter of the two choices wins', () => {
 
   it('reads nothing extra when both choices are Right away and no key is used', async () => {
     choices.set('github_change_workflows', 'rightAway');
-    const github = gitHub([{ filename: '.github/workflows/ci.yml' }]);
+    const github = gitHub('changes');
     expect(resultOf(await call('merge-ra', github, MERGE)).isError).toBe(false);
-    // Straight to the merge: no list of files, and no head pinned
+    // Straight to the merge: nothing read, and no head pinned
     expect(github.mock.calls.map(([url]) => String(url))).toEqual(['https://api.github.com/repos/acme/tools/pulls/7/merge']);
   });
 });
 
 describe('a merge', () => {
   it('merges a pull request that changes a workflow only with a card that asked about it, and only the head it read', async () => {
-    const github = gitHub([{ filename: '.github/workflows/ci.yml' }]);
+    const github = gitHub('changes');
     expect(resultOf(await call('merge-1', github, MERGE)).content[0].text).toContain('Change workflow files asks first for Builder');
     expect(sent(github)).toHaveLength(0);
     card('attempt-merge', MERGE);
     const merged = resultOf(await call('attempt-merge', github, MERGE));
     expect(merged.isError).toBe(false);
     const merge = sent(github).find(([url]) => String(url).endsWith('/merge'))!;
-    expect(JSON.parse(String((merge[1] as RequestInit).body))).toEqual({ merge_method: 'merge', sha: 'ab'.repeat(20) });
+    expect(JSON.parse(String((merge[1] as RequestInit).body))).toEqual({ merge_method: 'merge', sha: HEAD_SHA });
   });
 
-  it("stops when the pull request's list of files is cut short", async () => {
-    const github = gitHub([{ filename: 'src/a.ts' }], 150);
+  it('lets the same call be tried again when GitHub turned the sign-in away while it was checked (nothing was sent)', async () => {
+    choices.set('github_change_workflows', 'off');
+    const refused = jest.fn(async () => json(401, { message: 'Bad credentials' })) as unknown as typeof fetch & jest.Mock;
+    const first = resultOf(await call('merge-401', refused, MERGE));
+    expect(first.isError).toBe(true);
+    expect(sent(refused)).toHaveLength(0);
+    // Reconnected: the same call id runs, it is not "already asked"
+    const github = gitHub('same');
+    expect(resultOf(await call('merge-401', github, MERGE)).isError).toBe(false);
+    expect(sent(github).some(([url]) => String(url).endsWith('/merge'))).toBe(true);
+  });
+
+  it('stops when GitHub gives no merge base to compare the head with', async () => {
+    const github = gitHub('unsure');
     expect(resultOf(await call('merge-cut', github, MERGE)).content[0].text).toBe(WORKFLOW_WORDS.unsure);
     expect(sent(github)).toHaveLength(0);
   });
@@ -260,7 +286,7 @@ describe('check mode (the gate, before its card)', () => {
     choices.set('github_change_workflows', 'off');
     expect(await metaOf(gitHub(), WORKFLOW_COMMIT)).toEqual({ ask: false, stop: WORKFLOW_WORDS.off('Builder') });
     choices.set('github_change_workflows', 'asksFirst');
-    expect(await metaOf(gitHub([{ filename: 'a' }], 150), MERGE)).toEqual({ ask: false, stop: WORKFLOW_WORDS.unsure });
+    expect(await metaOf(gitHub('unsure'), MERGE)).toEqual({ ask: false, stop: WORKFLOW_WORDS.unsure });
     repoKey = { keyCipher: encryptApiKey('github_pat_x') };
     expect(await metaOf(gitHub(), WORKFLOW_COMMIT)).toEqual({ ask: false, stop: WORKFLOW_WORDS.key('acme/tools', 'Builder') });
   });

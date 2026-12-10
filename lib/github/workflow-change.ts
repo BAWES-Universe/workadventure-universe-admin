@@ -127,6 +127,11 @@ class Reader {
     private readonly packCommits: Map<string, { tree: string; parents: string[] }> = new Map(),
   ) {}
 
+  /** One read of GitHub for this check, counted with the rest (a refused token is thrown on). */
+  read<T>(path: string): Promise<GitHubAnswer<T>> {
+    return this.ask<T>(path);
+  }
+
   private async ask<T>(path: string): Promise<GitHubAnswer<T>> {
     this.lookups += 1;
     if (this.lookups > MAX_LOOKUPS) throw new TooMany();
@@ -223,47 +228,28 @@ export function newBranchVerdict(get: RepoGet, from: string, defaultTip: string)
   return bounded(() => new Reader(get).compare(defaultTip, from));
 }
 
-/** GitHub lists at most this many files of a pull request (REST, "List pull requests files"). */
-const PR_FILES_MAX = 3_000;
-
 /**
- * Merge a pull request: what the merge brings onto the base branch is the pull request's own changes (from where it left the base to its
- * head), so its full list of files says it. A list GitHub may have cut (more files than it lists, or fewer listed than it counts) is unsure.
- * The head it was read at goes with the merge (GitHub refuses the merge if the head moved meanwhile).
+ * Merge a pull request: what the merge brings onto the base branch is the pull request's own changes, from where it left the base (the
+ * merge base) to its head. Both are read as fixed commits, never as "the pull request now": the head read here is the one the merge pins
+ * (GitHub refuses the merge if the head moved), and the merge base is the one of that very head and the base read with it. Their workflows
+ * are compared tree to tree, as a push is, so a head pushed away and back while this reads can't make it see another change than the one
+ * that merges.
  */
 export async function mergeVerdict(get: RepoGet, number: number): Promise<{ verdict: WorkflowVerdict; head: string | null }> {
-  try {
-    let lookups = 0;
-    const ask = async <T>(path: string) => {
-      lookups += 1;
-      if (lookups > PR_FILES_MAX / 100 + 1) throw new TooMany();
-      const answer = await get<T>(path);
-      if (answer.status === 401) throw new WorkflowReadRefused(answer);
-      return answer;
-    };
-    const pr = await ask<{ changed_files?: number; head?: { sha?: string } }>(`/pulls/${number}`);
-    const head = pr.ok && typeof pr.data.head?.sha === 'string' && HEX40.test(pr.data.head.sha) ? pr.data.head.sha : null;
-    const count = pr.ok ? pr.data.changed_files : undefined;
-    if (!head || typeof count !== 'number' || !Number.isInteger(count) || count < 0 || count > PR_FILES_MAX) return { verdict: 'unsure', head };
-    const paths: string[] = [];
-    let listed = 0;
-    for (let page = 1; listed < count; page += 1) {
-      const files = await ask<{ filename?: unknown; previous_filename?: unknown }[]>(`/pulls/${number}/files?per_page=100&page=${page}`);
-      if (!files.ok || !Array.isArray(files.data)) return { verdict: 'unsure', head };
-      if (files.data.length === 0) break;
-      for (const file of files.data) {
-        if (typeof file.filename !== 'string') return { verdict: 'unsure', head };
-        paths.push(file.filename);
-        if (typeof file.previous_filename === 'string') paths.push(file.previous_filename);
-        listed += 1;
-      }
-    }
-    if (listed !== count) return { verdict: 'unsure', head };
-    return { verdict: writeFilesVerdict(paths), head };
-  } catch (error) {
-    if (error instanceof TooMany) return { verdict: 'unsure', head: null };
-    throw error;
-  }
+  const reader = new Reader(get);
+  let head: string | null = null;
+  const verdict = await bounded(async () => {
+    const pr = await reader.read<{ head?: { sha?: string }; base?: { sha?: string } }>(`/pulls/${number}`);
+    head = pr.ok && typeof pr.data.head?.sha === 'string' && HEX40.test(pr.data.head.sha) ? pr.data.head.sha : null;
+    const base = pr.ok && typeof pr.data.base?.sha === 'string' && HEX40.test(pr.data.base.sha) ? pr.data.base.sha : null;
+    if (!head || !base) return 'unsure';
+    // The merge base of these two commits, as GitHub works it out (per_page=1: the commits between are not needed)
+    const compared = await reader.read<{ merge_base_commit?: { sha?: string } }>(`/compare/${base}...${head}?per_page=1`);
+    const from = compared.ok && typeof compared.data.merge_base_commit?.sha === 'string' && HEX40.test(compared.data.merge_base_commit.sha) ? compared.data.merge_base_commit.sha : null;
+    if (!from) return 'unsure';
+    return reader.compare(from, head);
+  });
+  return { verdict, head };
 }
 
 export interface PushedRef {

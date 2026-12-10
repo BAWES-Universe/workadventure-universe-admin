@@ -327,7 +327,8 @@ export async function checkWorkflows(token: string, name: string, args: Record<s
         return { verdict: 'same', pins: {} };
     }
   } catch (error) {
-    if (error instanceof WorkflowReadRefused) return { failed: refusal(error.answer, 'checking the workflows') };
+    // Nothing was sent yet: the call can be tried again once the sign-in or key is put right (its call id is not kept as used)
+    if (error instanceof WorkflowReadRefused) return { failed: { ...refusal(error.answer, 'checking the workflows'), changedNothing: true } };
     if (error instanceof ToolError) {
       const failed: ToolResult = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
       if (error.denied) failed.denied = error.denied;

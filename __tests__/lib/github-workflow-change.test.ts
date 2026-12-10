@@ -238,27 +238,69 @@ describe('Make a branch from another commit', () => {
 });
 
 describe('Merge a pull request', () => {
-  const HEAD = 'c'.repeat(40);
-  const pr = (changed: number, pages: { filename: string; previous_filename?: string }[][]): RepoGet =>
-    (async (path: string) => {
-      if (path === '/pulls/7') return answer(200, { changed_files: changed, head: { sha: HEAD } });
-      const page = /^\/pulls\/7\/files\?per_page=100&page=(\d+)$/.exec(path);
-      if (page) return answer(200, pages[Number(page[1]) - 1] ?? []);
-      return answer(404, {});
+  let repo: Repo;
+  let base: string;
+  beforeEach(() => {
+    repo = new Repo();
+    repo.write('README.md', 'hello\n');
+    repo.write('.github/workflows/ci.yml', 'on: push\n');
+    base = repo.commit('base');
+  });
+  afterEach(() => repo.close());
+
+  /** GitHub with pull request 7 from `head` onto `baseTip`; the merge base is git's own. Records every path asked. */
+  const withPull = (head: string, baseTip: string, have: string[], options: { mergeBase?: string | null } = {}) => {
+    const plain = repo.gitHub(have);
+    const asked: string[] = [];
+    const get = (async (path: string) => {
+      asked.push(path);
+      if (path === '/pulls/7') return answer(200, { head: { sha: head }, base: { sha: baseTip } });
+      if (path === `/compare/${baseTip}...${head}?per_page=1`) {
+        const mergeBase = options.mergeBase === undefined ? repo.git('merge-base', baseTip, head) : options.mergeBase;
+        return mergeBase === null ? answer(404, { message: 'Not Found' }) : answer(200, { merge_base_commit: { sha: mergeBase } });
+      }
+      return plain(path);
     }) as RepoGet;
-  const files = (n: number, from = 0) => Array.from({ length: n }, (_, i) => ({ filename: `src/f${from + i}.ts` }));
+    return { get, asked };
+  };
 
-  it('reads the whole list of files, page by page, and keeps the head it read', async () => {
-    await expect(mergeVerdict(pr(150, [files(100), files(50, 100)]), 7)).resolves.toEqual({ verdict: 'same', head: HEAD });
-    await expect(mergeVerdict(pr(150, [files(100), [...files(49, 100), { filename: '.github/workflows/ci.yml' }]]), 7)).resolves.toEqual({ verdict: 'changes', head: HEAD });
+  it('compares the head it pins with where the pull request left the base, tree to tree, and keeps that head', async () => {
+    repo.git('checkout', '-q', '-b', 'feature');
+    repo.write('src/a.ts', 'a\n');
+    const code = repo.commit('code only');
+    repo.write('.github/workflows/deploy.yml', 'on: push\n');
+    const workflow = repo.commit('adds a workflow');
+    const one = withPull(code, base, [code, workflow]);
+    await expect(mergeVerdict(one.get, 7)).resolves.toEqual({ verdict: 'same', head: code });
+    await expect(mergeVerdict(withPull(workflow, base, [workflow]).get, 7)).resolves.toEqual({ verdict: 'changes', head: workflow });
+    // No list of files is read: a list is of the pull request "now", not of the head the merge pins
+    expect(one.asked.some((path) => path.includes('/files'))).toBe(false);
   });
 
-  it('sees a workflow renamed out of the folder by its old name', async () => {
-    await expect(mergeVerdict(pr(1, [[{ filename: 'docs/ci.yml', previous_filename: '.github/workflows/ci.yml' }]]), 7)).resolves.toMatchObject({ verdict: 'changes' });
+  it('does not count a workflow the base branch changed since the pull request left it', async () => {
+    repo.git('checkout', '-q', '-b', 'feature');
+    repo.write('src/a.ts', 'a\n');
+    const head = repo.commit('code only');
+    repo.git('checkout', '-q', 'main');
+    repo.write('.github/workflows/ci.yml', 'on: [push, pull_request]\n');
+    const moved = repo.commit('main changed its workflow');
+    await expect(mergeVerdict(withPull(head, moved, [head, moved]).get, 7)).resolves.toEqual({ verdict: 'same', head });
   });
 
-  it('is unsure when the list is cut short or GitHub lists too many files to be sure', async () => {
-    await expect(mergeVerdict(pr(150, [files(100)]), 7)).resolves.toMatchObject({ verdict: 'unsure' });
-    await expect(mergeVerdict(pr(3001, []), 7)).resolves.toMatchObject({ verdict: 'unsure' });
+  it('sees a workflow moved out of the folder', async () => {
+    repo.git('checkout', '-q', '-b', 'feature');
+    repo.move('.github/workflows/ci.yml', 'docs/ci.yml');
+    const head = repo.commit('rename out');
+    await expect(mergeVerdict(withPull(head, base, [head]).get, 7)).resolves.toMatchObject({ verdict: 'changes' });
+  });
+
+  it('is unsure when GitHub gives no merge base or a commit can’t be read, and passes a refused token on', async () => {
+    repo.git('checkout', '-q', '-b', 'feature');
+    repo.write('.github/workflows/ci.yml', 'on: pull_request\n');
+    const head = repo.commit('change');
+    await expect(mergeVerdict(withPull(head, base, [head], { mergeBase: null }).get, 7)).resolves.toMatchObject({ verdict: 'unsure', head });
+    await expect(mergeVerdict(withPull(head, base, [head], { mergeBase: 'e'.repeat(40) }).get, 7)).resolves.toMatchObject({ verdict: 'unsure' });
+    const refused = (async () => answer(401, { message: 'Bad credentials' })) as RepoGet;
+    await expect(mergeVerdict(refused, 7)).rejects.toBeInstanceOf(WorkflowReadRefused);
   });
 });
