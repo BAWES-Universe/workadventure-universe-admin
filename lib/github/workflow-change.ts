@@ -281,8 +281,10 @@ export interface MergeBase {
  * plain unsure.
  *
  * GitHub's merge pins the head but not the base, so `same` also needs the pull request's own side not to change workflows: the head against
- * its merge base with that tip. Then whatever the base becomes before the merge (a revert of a workflow it held when checked, say), merging
- * brings no workflow change of the pull request's onto it. The base read here goes with the verdict, and merging reads it once more first.
+ * its merge base with that tip. Then a base that changes before the merge (a revert of a workflow it held when checked, say) gets no
+ * workflow change of the pull request's from it. The base read here goes with the verdict, and merging reads it once more first; a base
+ * that moved stops the merge. Not covered (the REST merge can't pin the base): a base that merges a workflow-changing commit from the
+ * head's own history in the moments between that last read and the merge call.
  * A refused read of the pull request itself is the tool's own refusal (WorkflowReadDenied).
  */
 export async function mergeVerdict(
@@ -315,7 +317,7 @@ export async function mergeVerdict(
         base = { ref: baseRef, tip: commit.parents[0] };
         const onBase = await reader.compare(commit.parents[0], merged);
         if (onBase !== 'same') return onBase;
-        // The pull request's own side, so the verdict holds whatever the base becomes before the merge
+        // The pull request's own side, so a base that changes before the merge gets no workflow change of the pull request's
         const sides = await reader.read<{ merge_base_commit?: { sha?: string } }>(`/compare/${commit.parents[0]}...${head}?per_page=1`);
         const mergeBase = sides.ok && typeof sides.data.merge_base_commit?.sha === 'string' && HEX40.test(sides.data.merge_base_commit.sha) ? sides.data.merge_base_commit.sha : null;
         return mergeBase ? reader.compare(mergeBase, head) : 'unsure';

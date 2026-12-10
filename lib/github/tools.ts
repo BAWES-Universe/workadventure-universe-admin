@@ -628,8 +628,8 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       if (!['merge', 'squash', 'rebase'].includes(method)) throw new ToolError('method is merge, squash or rebase.');
       // Only the head the workflow check read, when one was made: GitHub refuses the merge (409) if the head moved since
       const body = { merge_method: method, ...(options.pins?.head ? { sha: options.pins.head } : {}) };
-      // GitHub's merge can't pin the base, so the base it was judged on is read once more right before (the verdict itself also holds
-      // for a later base: mergeVerdict judges the pull request's own side too)
+      // GitHub's merge can't pin the base, so the base it was judged on is read once more right before (mergeVerdict also judges the
+      // pull request's own side; what neither can cover is said there)
       if (options.pins?.base && (await headOf(request, repoPath(args.repo), options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
       const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body });
       return answer.ok ? out({ merged: answer.data.merged, sha: answer.data.sha }) : refusal(answer, 'merging');
