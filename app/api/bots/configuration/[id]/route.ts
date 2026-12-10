@@ -92,6 +92,19 @@ async function getUserIdFromRequest(request: NextRequest): Promise<{ userId: str
 
 // GET /api/bots/configuration/:botId
 // Get single bot configuration
+/**
+ * A Brick's owner by the id a chat names a person with (their WorkAdventure uuid): the bot server compares it with who is talking.
+ * The configuration never depends on it: a lookup that fails is left out, as the owner of a Brick that has none.
+ */
+async function ownerUuidOf(ownerId: string | null): Promise<string | null> {
+  if (!ownerId) return null;
+  try {
+    return (await prisma.user.findUnique({ where: { id: ownerId }, select: { uuid: true } }))?.uuid ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -163,7 +176,7 @@ export async function GET(
       const mayRead = isAdminToken || ownsBrick(bot, userId);
       const response =
         mayRead && searchParams.get('bricks') === '1'
-          ? NextResponse.json(transformBrickToServerFormat(bot, await isDefaultBrick(bot.id)))
+          ? NextResponse.json(transformBrickToServerFormat(bot, await isDefaultBrick(bot.id), await ownerUuidOf(bot.ownerId)))
           : NextResponse.json({ error: brickHasNoRoomText(bot, { userId, isAdminToken }) }, { status: 404 });
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
         response.headers.set(key, value);

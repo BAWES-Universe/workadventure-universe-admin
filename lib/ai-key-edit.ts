@@ -3,6 +3,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, type ModelFactsById } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
+import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
 
 /**
@@ -166,6 +167,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   // Any Change model reads the key's model again under the lock, even one that types the model the key had when it was
   // opened: another tab may have changed it while this one was checked, and its bots come back with the key.
   const movesBots = typedModel !== null;
+  // The Bricks the move took off the old model, to forget their runs on the other keys too once the save is done
+  let moved: string[] = [];
   const count = await prisma.$transaction(async (tx) => {
     // Another Change model may have saved while this one was checked: bots it moved are on its model, so they move too. The
     // row is locked first, so a save at the same moment waits for this one and then reads the model it saved.
@@ -190,18 +193,25 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
       const lends = await tx.aiKeyLend.findMany({ where: { providerId: id }, select: { universeId: true, models: true } });
       const closed = lends.filter((lend) => !(lendModels(lend.models)?.includes(model) ?? true)).map((lend) => lend.universeId);
       // A Brick (game #1992) stands in no universe, so no lend closes a model to it: it follows its owner's key
-      await tx.bot.updateMany({
-        where: {
-          aiProviderRef: id,
-          aiModel: from,
-          ...(closed.length > 0 ? { OR: [{ roomId: null }, { NOT: { room: { world: { universeId: { in: closed } } } } }] } : {}),
-        },
-        data: { aiModel: model },
-      });
+      const where = {
+        aiProviderRef: id,
+        aiModel: from,
+        ...(closed.length > 0 ? { OR: [{ roomId: null }, { NOT: { room: { world: { universeId: { in: closed } } } } }] } : {}),
+      };
+      // The key is locked, so the bots found are the bots moved. Their run of refusals was on the model they leave: the new one starts clean, in the same step
+      // That is the Bricks on the old model and the Bricks with no model of their own, which follow the key's model and so change with it (CodeRabbit)
+      const moving = await tx.bot.findMany({ where: { aiProviderRef: id, roomId: null, OR: [{ aiModel: from }, { aiModel: null }] }, select: { id: true } });
+      await tx.bot.updateMany({ where, data: { aiModel: model } });
+      moved = moving.map((brick) => brick.id);
+      // This key's own row only, which this transaction already holds: a stale run another key holds for one of them is cleared after, outside it,
+      // so two edits on two of one owner's keys never wait on each other's rows
+      await clearBricksRefusals(moved, tx, { onlyKey: id });
     }
     return saved.count;
   });
   if (count === 0) return { ok: false, status: 409, message: 'This key changed while it was checked. Open Edit again.' };
+  // A refusal report that landed after a Brick switched keys can leave its run on another key: gone too (a failed cleanup never undoes the save)
+  if (moved.length > 0) await clearBricksRefusals(moved, prisma, { exceptKey: id }).catch((error: unknown) => console.error('[AiKeys] Could not clear the moved Bricks\' refusals on other keys:', error instanceof Error ? error.message : 'unknown'));
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
   // It just answered a real chat call, so a key that was Down is Working again

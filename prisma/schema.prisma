@@ -2126,6 +2126,11 @@ model BotsAiProvider {
   downReason        String?  @map("down_reason") @db.VarChar(20)
   failedReplies     Int      @default(0) @map("failed_replies")
   healthCheckedAt   DateTime? @map("health_checked_at")
+  // Replies in a row the provider turned down as a request it will not take (a 400, say), counted for each of the owner's
+  // own Bricks: { "<brick id>": count }, for as many Bricks as the owner has. The key is not Down for it and nothing moves, but the key shows
+  // "Refusing requests" for a Brick from its third. One reply that works for a Brick, or the owner changing its model or key,
+  // takes it out.
+  refusedBricks     Json     @default("{}") @map("refused_bricks")
   ifDown            String   @default("universe-ai") @map("if_down") @db.VarChar(20)
   // A personal key's reply limits (#666), set by its owner: only the ones they changed (lib/bot-limits.ts fills in the
   // rest with the recommended values). A server provider has none: Universe AI's are saved in app_settings.

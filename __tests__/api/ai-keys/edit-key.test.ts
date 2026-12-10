@@ -12,7 +12,7 @@ import { probeChat, probeModels, allowKeyAttempt } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => {
-  const prisma: Record<string, unknown> = { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() }, bot: { updateMany: jest.fn() }, aiKeyLend: { findMany: jest.fn() }, $queryRaw: jest.fn() };
+  const prisma: Record<string, unknown> = { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() }, bot: { updateMany: jest.fn(), findMany: jest.fn() }, $executeRaw: jest.fn(), aiKeyLend: { findMany: jest.fn() }, $queryRaw: jest.fn() };
   prisma.$transaction = jest.fn((run: (tx: unknown) => unknown) => run(prisma));
   return { prisma };
 });
@@ -27,7 +27,7 @@ jest.mock('@/lib/ai-key-models', () => ({
   allowKeyAttempt: jest.fn(() => true),
 }));
 
-const db = prisma as unknown as { botsAiProvider: Record<'findFirst' | 'findUnique' | 'updateMany', jest.Mock>; bot: { updateMany: jest.Mock }; aiKeyLend: { findMany: jest.Mock } };
+const db = prisma as unknown as { botsAiProvider: Record<'findFirst' | 'findUnique' | 'updateMany', jest.Mock>; bot: { updateMany: jest.Mock; findMany: jest.Mock }; aiKeyLend: { findMany: jest.Mock } };
 const alice = { id: 'maker', uuid: 'uuid-a', email: 'a@example.com', name: 'A', tags: [], isSuperAdmin: false };
 
 const lmStudio = {
@@ -48,6 +48,7 @@ beforeEach(() => {
   db.botsAiProvider.findFirst.mockReset().mockResolvedValue(lmStudio);
   db.botsAiProvider.updateMany.mockResolvedValue({ count: 1 });
   db.aiKeyLend.findMany.mockResolvedValue([]);
+  db.bot.findMany.mockResolvedValue([]);
   (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['qwen3-8b', 'llama-3.1-8b'], facts: {} });
   (probeChat as jest.Mock).mockResolvedValue({ ok: true });
 });
@@ -204,6 +205,42 @@ describe('editSavedKey', () => {
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
     expect(db.bot.updateMany).toHaveBeenCalledTimes(1);
     expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-2', aiModel: 'gpt-4o-mini' }, data: { aiModel: 'gpt-4.1' } });
+  });
+
+  it('takes the moved Bricks\' runs of refusals out in the same transaction: the new model starts clean, a room bot never has one', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue(openai);
+    db.bot.findMany.mockResolvedValue([{ id: 'brick-a' }, { id: 'brick-b' }]);
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
+    await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
+    // The Bricks (no room) that were on the old model, or have none of their own and follow the key's, are found first, under the key's lock, then moved
+    expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-2', roomId: null, OR: [{ aiModel: 'gpt-4o-mini' }, { aiModel: null }] }, select: { id: true } });
+    expect(db.bot.findMany.mock.invocationCallOrder[0]).toBeLessThan(db.bot.updateMany.mock.invocationCallOrder[0]);
+    const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
+    // Inside the transaction: this key's own row only (the one already locked), so two edits on two keys never wait on each other
+    expect(raw).toHaveBeenCalledTimes(2);
+    expect(raw.mock.calls[0][0].join('?')).toContain('"refused_bricks" - ?::text[] WHERE "provider_id" = ?');
+    expect(raw.mock.calls[0].slice(1)).toEqual([['brick-a', 'brick-b'], 'key-2', ['brick-a', 'brick-b']]);
+    // After it, outside it: the same Bricks' stale runs on any other key (a failed cleanup there never undoes the save)
+    // ...and never the edited key again: the transaction already cleared its row
+    expect(raw.mock.calls[1][0].join('?')).toContain('WHERE "provider_id" <> ?');
+    expect(raw.mock.calls[1].slice(1)).toEqual([['brick-a', 'brick-b'], 'key-2', ['brick-a', 'brick-b']]);
+    expect(raw.mock.invocationCallOrder[0]).toBeLessThan(raw.mock.invocationCallOrder[1]);
+  });
+
+  it('a failed cleanup on the other keys never undoes the save', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue(openai);
+    db.bot.findMany.mockResolvedValue([{ id: 'brick-a' }]);
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
+    const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
+    raw.mockResolvedValueOnce(1).mockRejectedValueOnce(new Error('db down'));
+    expect(await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' })).toMatchObject({ ok: true, model: 'gpt-4.1' });
+  });
+
+  it('clears nothing when no Brick was on the old model', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue(openai);
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
+    await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
+    expect((prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw).not.toHaveBeenCalled();
   });
 
   it('locks the key’s row before reading its model, so two saves at the same moment run one after the other', async () => {

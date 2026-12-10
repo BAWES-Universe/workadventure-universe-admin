@@ -23,7 +23,8 @@ import { kindInfo } from '@/lib/ai-key-kinds';
 import { PickCard, Radio, Segmented } from '@/components/ui/choice';
 import { AiKeyFailure, aiKeyError, aiKeyFailureText, useAiKeys } from '../../hooks/use-ai-keys';
 import { RenameButton, RenameKey } from './rename-key';
-import { DOWN_PHRASE, StatusPill, names, sinceText } from './key-text';
+import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText } from './key-text';
+import { RefusingActions, refusingText } from './refusing';
 import { VoiceKeyCard } from './voice-key-card';
 import { ChangeSpeechAddress } from './change-speech-address';
 import { repliesInText, type VoiceLent } from './voice-key-text';
@@ -326,7 +327,7 @@ export default function AiKeysPage() {
       ) : (
         <article
           key={key.id}
-          className={`grid gap-4 rounded-2xl border bg-foreground/[.03] p-4 ${key.status === 'down' ? 'border-[rgb(245_196_81/0.55)]' : 'border-foreground/10'}`}
+          className={`grid gap-4 rounded-2xl border bg-foreground/[.03] p-4 ${key.status === 'down' || isRefusing(key) ? 'border-[rgb(245_196_81/0.55)]' : 'border-foreground/10'}`}
           data-testid="ai-key"
         >
           <header className="grid gap-1">
@@ -347,7 +348,7 @@ export default function AiKeysPage() {
                   <ProviderLogo info={key.kind ? kindInfo(key.kind) : undefined} />
                   <h2 className="orbit-display text-lg font-bold [overflow-wrap:anywhere]">{key.name}</h2>
                   <RenameButton name={key.name} onClick={() => setRenaming(key.id)} />
-                  <StatusPill down={key.status === 'down'} />
+                  <StatusPill down={key.status === 'down'} refusing={isRefusing(key)} />
                 </>
               )}
             </div>
@@ -362,6 +363,20 @@ export default function AiKeysPage() {
             <p className="text-[15px] leading-snug text-muted-foreground" data-testid="ai-key-down-text">
               {downText(key)}
             </p>
+          )}
+          {isRefusing(key) && (
+            <div className="grid gap-3" data-testid="ai-key-refusing">
+              <p className="text-[15px] leading-snug text-muted-foreground" data-testid="ai-key-refusing-text">
+                {refusingText(key)}
+              </p>
+              <RefusingActions
+                keyItem={key}
+                onChanged={(message) => {
+                  retry();
+                  addToast({ description: message, variant: 'success', duration: 2500 });
+                }}
+              />
+            </div>
           )}
           <div className="grid gap-1">
             <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">This month</h3>
