@@ -161,7 +161,7 @@ export const makeSchema = z
 
 /** A version number fits the database's 32-bit column, so a bigger one is turned down here instead of failing there. */
 const MAX_VERSION_NUMBER = 2147483647;
-const versionNumber = z.number().int().min(1).max(MAX_VERSION_NUMBER);
+export const versionNumber = z.number().int().min(1).max(MAX_VERSION_NUMBER);
 
 /**
  * The artifacts the person pointed at in their own message (game #1781): the one way a bot reaches another bot's work.

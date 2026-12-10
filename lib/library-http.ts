@@ -1,0 +1,36 @@
+import { z } from 'zod';
+import { listOffset, personSchema, versionNumber } from '@/lib/artifact-http';
+
+/**
+ * The bodies of the team Library routes (/api/library/...). Like the artifact routes they are called by the game's server
+ * (ADMIN_API_TOKEN), never by a browser, and name the person on whose behalf they ask. A person who may not be in a Library
+ * hears the same as for one that does not exist.
+ */
+const id = z.string().trim().min(1).max(255);
+
+export const libraryListSchema = z
+  .object({
+    universeId: id,
+    person: personSchema,
+    query: z.string().max(200).nullish(),
+    shelfId: id.nullish(),
+    offset: listOffset.optional(),
+    includeWithdrawn: z.boolean().optional(),
+  })
+  .strict();
+
+export const libraryAddSchema = z.object({ universeId: id, person: personSchema, artifactId: id, version: versionNumber.nullish(), shelfId: id.nullish() }).strict();
+
+export const libraryItemSchema = z.object({ person: personSchema, version: versionNumber.nullish() }).strict();
+
+export const libraryPersonSchema = z.object({ person: personSchema }).strict();
+
+export const libraryShelvesSchema = z.object({ universeId: id, person: personSchema }).strict();
+
+export const libraryShelfCreateSchema = z.object({ universeId: id, person: personSchema, name: z.string().max(200) }).strict();
+
+export const libraryShelfRenameSchema = z.object({ person: personSchema, name: z.string().max(200) }).strict();
+
+export const libraryShelfItemSchema = z.object({ person: personSchema, itemId: id }).strict();
+
+export const libraryShelfOrderSchema = z.object({ person: personSchema, itemIds: z.array(id).max(200) }).strict();

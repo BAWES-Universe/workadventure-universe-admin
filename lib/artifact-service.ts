@@ -446,13 +446,13 @@ export interface Made {
 }
 
 /** The media of a new version, in its own folder: what it keeps from an older version (copied) and what was sent (written). */
-interface PlacedMedia {
+export interface PlacedMedia {
   files: MediaFile[];
   copies: { from: string; to: string }[];
   uploads: { key: string; body: Uint8Array; contentType: string }[];
 }
 
-function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: MediaUpload[] }): PlacedMedia {
+export function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: MediaUpload[] }): PlacedMedia {
   const copies = merged.keep.map((file) => ({ from: file.key, to: mediaKeyFor(fileKey, file.name) }));
   const uploads = merged.add.map((upload) => ({ key: mediaKeyFor(fileKey, upload.name), body: upload.body, contentType: upload.contentType }));
   const files = [
@@ -467,7 +467,7 @@ function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: MediaUplo
  * Anything after the write (reading it back, clearing old artifacts) must stay outside, or an error there would delete
  * the files of a version that is already committed.
  */
-async function storing<T>(files: ArtifactFiles, fileKey: string, kind: ArtifactKind, content: string, media: PlacedMedia, write: () => Promise<T>): Promise<T> {
+export async function storing<T>(files: ArtifactFiles, fileKey: string, kind: ArtifactKind, content: string, media: PlacedMedia, write: () => Promise<T>): Promise<T> {
   try {
     // Every write settles before anything is cleared: one that lands after the clean-up would stay in the bucket for good
     const stored = await Promise.allSettled([
@@ -1376,9 +1376,28 @@ export interface PrivateFile {
 }
 
 /** What every private file is sent with: kept by nobody but the browser that asked, never listed, never guessed at. */
-const PRIVATE_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow' } as const;
+export const PRIVATE_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow' } as const;
 
-type PassRow = { id: string; cookieHash: string | null; redeemedAt: Date | null; expiresAt: Date };
+export type PassRow = { id: string; cookieHash: string | null; redeemedAt: Date | null; expiresAt: Date };
+
+/**
+ * The two reads of a pass row that tying it to a browser needs. The artifact passes (game #1994) and the team Library's member
+ * passes (lib/library-service.ts) are served the same way, from /af/<pass>/..., and differ only in the table they are kept in.
+ */
+export interface PassStore {
+  /** Ties the pass to the first browser: true for the one request that did it, false when the pass was tied before. */
+  claim(id: string, now: Date, cookieHash: string): Promise<boolean>;
+  /** The pass as it is now. */
+  reload(tokenHash: string): Promise<PassRow | null>;
+}
+
+const artifactPassStore: PassStore = {
+  async claim(id, now, cookieHash) {
+    const taken = await prisma.artifactPass.updateMany({ where: { id, redeemedAt: null }, data: { redeemedAt: now, cookieHash } });
+    return taken.count === 1;
+  },
+  reload: (tokenHash) => prisma.artifactPass.findUnique({ where: { tokenHash } }),
+};
 
 /**
  * Ties a pass to the browser that asks for its page, or checks that this is the browser it is tied to. Answers with the
@@ -1391,16 +1410,15 @@ type PassRow = { id: string; cookieHash: string | null; redeemedAt: Date | null;
  * the one that opens the page. Those seconds count from the first request and are never moved, so asking again does not
  * buy more of them. After that only the cookie opens the page: an address passed on to someone else opens nothing.
  */
-async function tieToBrowser(pass: PassRow, request: PrivateFileRequest, tokenHash: string, now: Date): Promise<string | null> {
+export async function tieToBrowser(pass: PassRow, request: PrivateFileRequest, tokenHash: string, now: Date, store: PassStore = artifactPassStore): Promise<string | null> {
   const refused = () => new ArtifactError('opened_elsewhere', 403, 'This private page opens only where its owner opened it.');
   const cookie = passCookieValue(request.token, pass.id);
   const toSet = () => passCookie(request.token, tokenHash, cookie, (pass.expiresAt.getTime() - now.getTime()) / 1000);
   let current: PassRow | null = pass;
   if (current.redeemedAt === null) {
     // Only for a pass nobody asked for yet, so of two requests at the same moment one ties it and the other reads it again
-    const taken = await prisma.artifactPass.updateMany({ where: { id: pass.id, redeemedAt: null }, data: { redeemedAt: now, cookieHash: hashOf(cookie) } });
-    if (taken.count === 1) return toSet();
-    current = await prisma.artifactPass.findUnique({ where: { tokenHash } });
+    if (await store.claim(pass.id, now, hashOf(cookie))) return toSet();
+    current = await store.reload(tokenHash);
   }
   if (!current || current.redeemedAt === null || current.cookieHash === null) throw refused();
   const sent = readCookie(request.cookies, passCookieName(tokenHash));
@@ -1454,15 +1472,24 @@ export async function servePrivateFile(request: PrivateFileRequest, ctx: Context
   const media = mediaOf(row).find((file) => file.name === request.name);
   // Nothing beside a page is served before the page itself has been
   if (!media || pass.redeemedAt === null) throw gone();
+  return serveMedia(media, request.range, files, 'private, max-age=3600');
+}
+
+/**
+ * One song, picture or video beside a private page, or the part of it a player asks for. The one place that answers `*`
+ * (MEDIA_READ_HEADERS, kept to this function by __tests__/lib/cors.test.ts): the team Library serves its media through it too,
+ * with its own cache rule, so there is still only one.
+ */
+export async function serveMedia(media: MediaFile, rangeHeader: string | null, files: ArtifactFiles, cacheControl: string): Promise<PrivateFile> {
   const headers: Record<string, string> = {
     ...PRIVATE_HEADERS,
-    'Cache-Control': 'private, max-age=3600',
+    'Cache-Control': cacheControl,
     'Content-Type': media.contentType,
     'Content-Security-Policy': MEDIA_POLICY,
     'Accept-Ranges': 'bytes',
     ...MEDIA_READ_HEADERS,
   };
-  const range = parseRange(request.range, media.sizeBytes);
+  const range = parseRange(rangeHeader, media.sizeBytes);
   if (range === 'unsatisfiable') return { status: 416, headers: { ...headers, 'Content-Range': `bytes */${media.sizeBytes}` }, body: null };
   const body = await files.read(media.key, range ?? undefined);
   if (range) {
@@ -1491,7 +1518,7 @@ export function resetPruneClock(): void {
 /** Files whose rows are already gone but that the bucket would not remove; the next pass tries them again. */
 let unremovedKeys: string[] = [];
 
-async function removeFiles(ctx: Context, keys: string[]): Promise<void> {
+export async function removeFiles(ctx: Context, keys: string[]): Promise<void> {
   const all = [...unremovedKeys, ...keys];
   unremovedKeys = [];
   try {

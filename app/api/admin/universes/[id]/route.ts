@@ -3,6 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { clearOffered } from '@/lib/ownership-offer-ends';
+import { libraryFileKeysOf, removeLibraryFiles } from '@/lib/library-service';
 import { z } from 'zod';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { wokaLayersFor } from '@/lib/woka-avatar';
@@ -370,7 +371,13 @@ export async function DELETE(
     
     // A waiting ownership offer goes with the universe; the card that offered it to someone goes too
     const pendingOffer = await prisma.ownershipOffer.findUnique({ where: { universeId: id }, select: { id: true, toUserId: true } });
+    // Its team Library goes with it: the files too (lib/library-service.ts). Never a reason to keep the universe
+    const libraryKeys = await libraryFileKeysOf(id).catch((error) => {
+      console.error('Could not list the Library files of a universe being deleted:', error instanceof Error ? error.message : 'unknown');
+      return [] as string[];
+    });
     await deleteWithHiddenBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: { id } }));
+    await removeLibraryFiles(libraryKeys).catch((error) => console.error('Could not remove the Library files of a deleted universe:', error instanceof Error ? error.message : 'unknown'));
     if (pendingOffer) await clearOffered(pendingOffer.toUserId, pendingOffer.id);
     
     return NextResponse.json({ success: true });
