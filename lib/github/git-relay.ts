@@ -476,25 +476,10 @@ export async function relayGit(
     }
     if (stop) return { status: 'refused', message: stop, response: rejectedPush(checkedPush.updates, stop, checkedPush.capabilities) };
   }
-  if (target.step === 'git-receive-pack' && input.recheck) {
-    const fresh = await input.recheck();
-    if (!fresh) return { status: 'revoked' };
-    // What the Brick may do is read again too: a choice the owner changed while the push was read and checked holds for this push
-    const stop = pushStop(fresh) ?? (checkedPush ? newBranchStop(fresh, checkedPush.updates) : null);
-    if (stop) return { status: 'refused', message: stop, response: refusedPost(stop) };
-    if (checkedPush && fresh.workflows !== pass.workflows) {
-      const workflows = await workflowStopOf(fresh);
-      if (workflows === 'token_refused') {
-        const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
-        return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
-      }
-      if (workflows) return { status: 'refused', message: workflows, response: rejectedPush(checkedPush.updates, workflows, checkedPush.capabilities) };
-    }
-  }
-
-  if (checkedPush && workflowVerdict && comparedDefaultTip !== undefined) {
-    // A new branch was judged against the default branch's tip, and a git push can't hold another branch still: it is read once more
-    // right before the push goes, and a tip that moved means what was checked is not what this pushes
+  // A new branch was judged against the default branch's tip, and a git push can't hold another branch still: it is read once more right
+  // before the push goes, and a tip that moved means what was checked is not what this pushes
+  const defaultTipStop = async (): Promise<RelayOutcome | null> => {
+    if (!checkedPush || !workflowVerdict || comparedDefaultTip === undefined) return null;
     let now: string | null | 'unreadable';
     try {
       now = await defaultTipOf(target.repo, token.token, fetchImpl);
@@ -505,9 +490,40 @@ export async function relayGit(
       }
       now = 'unreadable';
     }
-    if (now !== comparedDefaultTip) {
-      const stop = now === 'unreadable' ? WORKFLOW_WORDS.unsure : WORKFLOW_WORDS.moved;
-      return { status: 'refused', message: stop, response: rejectedPush(checkedPush.updates, stop, checkedPush.capabilities) };
+    if (now === comparedDefaultTip) return null;
+    const stop = now === 'unreadable' ? WORKFLOW_WORDS.unsure : WORKFLOW_WORDS.moved;
+    return { status: 'refused', message: stop, response: rejectedPush(checkedPush.updates, stop, checkedPush.capabilities) };
+  };
+  // The job and what the Brick may do, read again: a choice the owner changed while the push was read and checked holds for this push
+  const recheckStop = async (recheck: () => Promise<GitPass | null>): Promise<RelayOutcome | null> => {
+    const fresh = await recheck();
+    if (!fresh) return { status: 'revoked' };
+    const stop = pushStop(fresh) ?? (checkedPush ? newBranchStop(fresh, checkedPush.updates) : null);
+    if (stop) return { status: 'refused', message: stop, response: refusedPost(stop) };
+    if (checkedPush && fresh.workflows !== pass.workflows) {
+      const workflows = await workflowStopOf(fresh);
+      if (workflows === 'token_refused') {
+        const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+        return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
+      }
+      if (workflows) return { status: 'refused', message: workflows, response: rejectedPush(checkedPush.updates, workflows, checkedPush.capabilities) };
+    }
+    return null;
+  };
+  // Every GitHub read comes before the job's last check, so a take over (or a choice changed) during a read still stops the push
+  const tipFirst = await defaultTipStop();
+  if (tipFirst) return tipFirst;
+  if (target.step === 'git-receive-pack' && input.recheck) {
+    const readBefore = workflowVerdict !== null;
+    const first = await recheckStop(input.recheck);
+    if (first) return first;
+    // A choice changed in that check made Universe read the push only now (GitHub was asked after the job was read): the default tip and
+    // the job are read once more. The push's reading is kept, so this round asks GitHub nothing more but the tip
+    if (!readBefore && workflowVerdict !== null) {
+      const tip = await defaultTipStop();
+      if (tip) return tip;
+      const again = await recheckStop(input.recheck);
+      if (again) return again;
     }
   }
 

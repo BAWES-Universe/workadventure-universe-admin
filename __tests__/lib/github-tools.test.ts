@@ -354,6 +354,17 @@ describe('what a Brick can do on GitHub', () => {
       ]).impl,
     );
     expect(ciRead).toMatchObject({ isError: true, unauthorized: true });
+    // Turned away on the statuses while the checks were refused another way: still turned away
+    const ciBoth = await runGitHubTool(
+      'ghu_x',
+      'github_ci_status',
+      { repo: 'acme/tools', ref: 'main' },
+      fakeGitHub([
+        ['GET', '/repos/acme/tools/commits/main/check-runs?per_page=100', 403, { message: 'Resource not accessible by integration' }],
+        ['GET', '/repos/acme/tools/commits/main/status', 401, { message: 'Bad credentials' }],
+      ]).impl,
+    );
+    expect(ciBoth).toMatchObject({ isError: true, unauthorized: true });
     // Any other failed part is still just "not read"
     const partly = await runGitHubTool(
       'ghu_x',

@@ -547,8 +547,10 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         request<{ check_runs?: { id: number; name: string; status: string; conclusion: string | null; html_url: string }[] }>(`${repo}/commits/${ref}/check-runs?per_page=100`),
         request<{ state?: string; statuses?: { context: string; state: string; target_url: string | null }[] }>(`${repo}/commits/${ref}/status`),
       ]);
+      // A token GitHub turned away on either read is turned away (so a refused key is forgotten), before any other failure
+      const turnedAway = [checks, statuses].find((answer) => answer.status === 401);
+      if (turnedAway) return refusal(turnedAway, 'reading CI');
       if (!checks.ok) return refusal(checks, 'reading CI');
-      if (statuses.status === 401) return refusal(statuses, 'reading CI');
       return out({
         checks: (checks.data.check_runs ?? []).map((run) => ({ jobId: run.id, name: run.name, status: run.status, result: run.conclusion, url: run.html_url })),
         statuses: statuses.ok ? (statuses.data.statuses ?? []).map((status) => ({ name: status.context, state: status.state, url: status.target_url })) : [],

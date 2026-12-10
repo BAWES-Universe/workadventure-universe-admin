@@ -59,7 +59,7 @@ let server: http.Server;
 /** What "GitHub" was asked: the address and the sign-in it was given. */
 let seen: { url: string; authorization: string | undefined }[] = [];
 /** Called on each API read of a branch's tip, before it is answered (a test may move the branch there). */
-let onTipRead: ((branch: string) => void) | null = null;
+let onTipRead: ((branch: string) => void | Promise<unknown>) | null = null;
 /** The pull requests "GitHub" was asked to open. */
 let pulls: Record<string, unknown>[] = [];
 
@@ -110,7 +110,7 @@ function pretendGitHub(root: string) {
       const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
       const read = (...args: string[]) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
       if (data[2]) {
-        onTipRead?.(data[2]);
+        await onTipRead?.(data[2]);
         const tip = read('rev-parse', '--verify', '-q', `refs/heads/${data[2]}`);
         return tip.status === 0 ? reply(200, { object: { sha: tip.stdout.trim() } }) : reply(404, { message: 'Not Found' });
       }
@@ -624,6 +624,29 @@ const hasBranch = (name: string) => branches().split('\n').some((line) => line.r
     expect(seen.length).toBe(asked);
     expect(hasBranch('after')).toBe(false);
     expect(pulls).toHaveLength(1);
+  });
+
+  it('a push stops when the person takes the computer while the default branch is read the last time: the job is read again after GitHub', async () => {
+    const sara = await saraWithGitHub();
+    const jobId = await running(sara);
+    const minted = await mintJobToken(jobId, 'git', NOW);
+    if (!minted.ok) throw new Error('no key');
+    const tip = mainTip();
+    let mainReads = 0;
+    onTipRead = async (branch) => {
+      if (branch !== 'main') return;
+      mainReads += 1;
+      // The second read of main is the one right before the push would go
+      if (mainReads === 2) await takeOver(sara.brickId, sara.id, NOW);
+    };
+    try {
+      const pushed = await receivePost(basic(minted.token), newBranchPush('refs/heads/taken', tip));
+      expect(mainReads).toBe(2);
+      expect(pushed.status).not.toBe(200);
+      expect(hasBranch('taken')).toBe(false);
+    } finally {
+      onTipRead = null;
+    }
   });
 
   it('a key made before a hand-back is dead after it, and the one made for the job after is good: nothing from the earlier control works', async () => {

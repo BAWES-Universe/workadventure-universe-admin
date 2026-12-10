@@ -657,6 +657,26 @@ describe('looking at the sign-in again before a push goes to GitHub', () => {
     expect(reads).toEqual([]);
   });
 
+  it('reads the job once more when a choice changed in its check made Universe read the push (and GitHub) only then', async () => {
+    const order: string[] = [];
+    const head = Buffer.concat([Buffer.from('PACK'), Buffer.from([0, 0, 0, 2, 0, 0, 0, 0])]);
+    const emptyPack = Buffer.concat([newBranch.subarray(0, newBranch.indexOf('PACK')), head, crypto.createHash('sha1').update(head).digest()]);
+    const github = (async (url: string) => {
+      const last = String(url).split('/').pop();
+      order.push(`github ${last}`);
+      if (last === 'tools') return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+      // The default branch is where the new branch starts: the same workflows, nothing more to read
+      if (last === 'main') return new Response(JSON.stringify({ object: { sha: 'b'.repeat(40) } }), { status: 200 });
+      return new Response('', { status: 200 });
+    }) as unknown as typeof fetch;
+    // Right away when the push came in (nothing read), Asks first by the time the job is read again
+    expect(await push(async () => {
+      order.push('recheck');
+      return { ...PASS, workflows: 'asksFirst' };
+    }, PASS, github, emptyPack)).toMatchObject({ status: 'pass' });
+    expect(order).toEqual(['recheck', 'github tools', 'github main', 'github tools', 'github main', 'recheck', 'github git-receive-pack']);
+  });
+
   it('turns down a job that may only read before git sends anything (the advertisement) and for a push sent without it', async () => {
     const readOnly = { ...PASS, readOnly: true };
     const advert = await relayGit(readOnly, { repo: 'acme/tools', step: 'info/refs' }, { method: 'GET', search: '?service=git-receive-pack', contentType: null, contentEncoding: null, gitProtocol: null, body: null }, noGitHub);
