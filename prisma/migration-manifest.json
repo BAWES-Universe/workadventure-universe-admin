@@ -174,7 +174,7 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261210210000_team_library",
+    "lastMigration": "20261210220000_team_library",
     "count": 227,
     "migrations": [
       "20251205145742_init",
@@ -403,7 +403,7 @@
       "20261209220000_bot_action_covers_workflows",
       "20261210010000_brick_human_ready_at",
       "20261210020000_brick_made_by_brick",
-      "20261210210000_team_library"
+      "20261210220000_team_library"
     ]
   }
 }
