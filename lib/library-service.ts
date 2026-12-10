@@ -84,6 +84,25 @@ async function lockLibrary(tx: Prisma.TransactionClient, universeId: string): Pr
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`library:${universeId}`}))`;
 }
 
+/**
+ * Runs `work` in one transaction under the Library's lock. A crowd waits its turn, up to 10 s for a place and 20 s in all (Prisma's
+ * 2 s and 5 s would turn a busy Library into server errors); one that waits longer is told to try again, which is true.
+ */
+async function inLibrary<T>(universeId: string, work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        await lockLibrary(tx, universeId);
+        return work(tx);
+      },
+      { timeout: 20_000, maxWait: 10_000 },
+    );
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028') throw new ArtifactError('busy', 503, 'The Library is busy right now; try again in a moment.');
+    throw error;
+  }
+}
+
 const DEFAULT_LIBRARY_PASS_MINUTES = 60;
 
 /**
@@ -272,16 +291,31 @@ async function ownsWholeChain(source: { id: string; ownerId: string | null; copi
  * team keeps it for good, past anyone's own sharing choices. So it counts only when every version up to the one chosen was asked
  * for by the person adding it. (A version whose asker is unknown counts as someone else's.)
  */
-async function requireAskedByThem(artifactId: string, upToVersion: number, userId: string): Promise<void> {
-  const others = await prisma.artifactVersion.count({
-    where: { artifactId, number: { lte: upToVersion }, OR: [{ askedById: null }, { askedById: { not: userId } }] },
-  });
-  if (others > 0) {
-    throw new ArtifactError(
+async function requireAskedByThem(source: { id: string; copiedFromId: string | null }, upToVersion: number, userId: string): Promise<void> {
+  const refuse = () =>
+    new ArtifactError(
       'no_authority',
       403,
-      'Something someone else asked for is part of this, so it is not yours alone to give to a team. Only what you asked for yourself can be added.',
+      'Something someone else asked for (or someone who is not known any more) is part of this, so it is not yours alone to give to a team. Only what you asked for yourself can be added.',
     );
+  const others = await prisma.artifactVersion.count({
+    where: { artifactId: source.id, number: { lte: upToVersion }, OR: [{ askedById: null }, { askedById: { not: userId } }] },
+  });
+  if (others > 0) throw refuse();
+  // A copy of your own artifact records YOU as the one who asked for its first version, whatever the text was made of, so what it was
+  // copied from counts too, all the way back. A copy does not record which version of its source it took, so every version of every
+  // ancestor must be yours.
+  const seen = new Set<string>([source.id]);
+  let next = source.copiedFromId;
+  for (let hops = 0; next; hops++) {
+    if (hops >= 10 || seen.has(next)) throw refuse();
+    seen.add(next);
+    const ancestor: { id: string; copiedFromId: string | null } | null = await prisma.artifact.findUnique({ where: { id: next }, select: { id: true, copiedFromId: true } });
+    // An origin that is gone cannot be shown to be yours (ownsWholeChain says the same)
+    if (!ancestor) throw refuse();
+    const foreign = await prisma.artifactVersion.count({ where: { artifactId: ancestor.id, OR: [{ askedById: null }, { askedById: { not: userId } }] } });
+    if (foreign > 0) throw refuse();
+    next = ancestor.copiedFromId;
   }
 }
 
@@ -323,7 +357,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const sourceVersion = input.version ?? source.latestVersion;
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
-  await requireAskedByThem(source.id, row.number, who.id);
+  await requireAskedByThem(source, row.number, who.id);
   const existing = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true } });
   if (existing) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', { itemId: existing.id });
 
@@ -336,9 +370,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   let created: ItemRow & { versions: VersionRow[] };
   try {
     created = await storing(files, fileKey, kind, content, media, () =>
-      prisma.$transaction(async (tx) => {
-        // The Library's size and its shelf are looked at and written under one lock, so a crowd adding at once cannot pass the limits
-        await lockLibrary(tx, input.universeId);
+      // The Library's size and its shelf are looked at and written under one lock, so a crowd adding at once cannot pass the limits
+      inLibrary(input.universeId, async (tx) => {
         if ((await tx.libraryItem.count({ where: { universeId: input.universeId } })) >= MAX_LIBRARY_ITEMS) {
           throw new ArtifactError('library_full', 409, `A Library keeps up to ${MAX_LIBRARY_ITEMS.toLocaleString('en-US')} items. Delete some to add more.`);
         }
@@ -416,7 +449,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const sourceVersion = input.version ?? source.latestVersion;
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
-  await requireAskedByThem(source.id, row.number, who.id);
+  await requireAskedByThem(source, row.number, who.id);
   const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } }, select: { sourceVersion: true } });
   if (current?.sourceVersion === row.number) throw new ArtifactError('already_current', 409, 'The team copy is already this version.');
   checkVersionRoom(item.latestVersion, (await getServerLimits()).artifacts.versions);
@@ -659,7 +692,8 @@ export async function deleteTeamCopy(itemId: string, person: Person, ctx: Contex
  * deletion: the files stay listed and are tried again at the next pass.
  */
 export async function retireLibraryFiles(ctx: Context = defaultContext()): Promise<void> {
-  await retireFiles(ctx).catch((error) => console.error('Could not remove the files of a deleted team copy:', error instanceof Error ? error.message : 'unknown'));
+  // One batch only: the queue is shared with other files waiting to go, and the rest is taken at the next pass
+  await retireFiles(ctx, 1).catch((error) => console.error('Could not remove the files of a deleted team copy:', error instanceof Error ? error.message : 'unknown'));
 }
 
 // ---- Shelves ------------------------------------------------------------------------------------------------------
@@ -723,8 +757,7 @@ export async function createShelf(input: { universeId: string; person: Person; n
   const name = shelfNameOf(input.name);
   await ensureStartShelf(input.universeId);
   try {
-    const shelf = await prisma.$transaction(async (tx) => {
-      await lockLibrary(tx, input.universeId);
+    const shelf = await inLibrary(input.universeId, async (tx) => {
       const count = await tx.libraryShelf.count({ where: { universeId: input.universeId, kind: SHELF_COLLECTION } });
       if (count >= MAX_SHELVES) throw new ArtifactError('too_many_shelves', 409, `A Library keeps up to ${MAX_SHELVES} collections.`);
       await requireFreeShelfName(input.universeId, name, undefined, tx);
@@ -778,8 +811,7 @@ export async function placeOnShelf(input: { shelfId: string; itemId: string; per
   // An item of another Universe is "not there", whoever asks
   if (!item || item.universeId !== shelf.universeId) throw notFound();
   try {
-    await prisma.$transaction(async (tx) => {
-      await lockLibrary(tx, shelf.universeId);
+    await inLibrary(shelf.universeId, async (tx) => {
       const already = await tx.libraryShelfItem.findUnique({ where: { shelfId_itemId: { shelfId: shelf.id, itemId: input.itemId } }, select: { itemId: true } });
       if (already) return;
       const placed = await tx.libraryShelfItem.aggregate({ where: { shelfId: shelf.id }, _count: { _all: true }, _max: { position: true } });
@@ -797,8 +829,7 @@ export async function placeOnShelf(input: { shelfId: string; itemId: string; per
 /** Takes a copy off a shelf. Placement only: members can still open it, and it stays in the Library. */
 export async function removeFromShelf(input: { shelfId: string; itemId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ removed: true }> {
   const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
-  await prisma.$transaction(async (tx) => {
-    await lockLibrary(tx, shelf.universeId);
+  await inLibrary(shelf.universeId, async (tx) => {
     await tx.libraryShelfItem.deleteMany({ where: { shelfId: shelf.id, itemId: input.itemId } });
   });
   return { removed: true };
@@ -808,8 +839,7 @@ export async function removeFromShelf(input: { shelfId: string; itemId: string; 
 export async function reorderShelf(input: { shelfId: string; itemIds: string[]; person: Person }, ctx: Context = defaultContext()): Promise<{ ordered: true }> {
   const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
   try {
-    await prisma.$transaction(async (tx) => {
-      await lockLibrary(tx, shelf.universeId);
+    await inLibrary(shelf.universeId, async (tx) => {
       const current = await tx.libraryShelfItem.findMany({ where: { shelfId: shelf.id }, select: { itemId: true } });
       const wanted = new Set(input.itemIds);
       if (wanted.size !== input.itemIds.length || wanted.size !== current.length || current.some((row) => !wanted.has(row.itemId))) {
@@ -882,6 +912,9 @@ export async function serveLibraryFile(request: PrivateFileRequest, ctx: Context
   const media = mediaOf(row).find((file) => file.name === request.name);
   // Nothing beside a page is served before the page itself has been
   if (!media || pass.redeemedAt === null) throw gone();
+  // Pictures, songs and videos load inside the page. An address pasted into a browser tab asks for a document, and is turned away
+  // like the page itself is
+  if (request.fetchDest === 'document') throw new ArtifactError('frame_only', 403, 'This opens only inside Universe.');
   // Never kept by a browser or a proxy: a member removed a moment later must not be able to open it again from a cache
   return serveMedia(media, request.range, files, 'private, no-store');
 }

@@ -1167,8 +1167,8 @@ const RETIRE_MAX_BATCHES = 8;
  * database lists them as the version rows go, library_retire_version_files). They are listed in the
  * database, not in memory, so a restart never forgets one: a file stays listed until the bucket has removed it.
  */
-export async function retireFiles(ctx: Context): Promise<void> {
-  for (let batch = 0; batch < RETIRE_MAX_BATCHES; batch++) {
+export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_BATCHES): Promise<void> {
+  for (let batch = 0; batch < maxBatches; batch++) {
     const rows = await prisma.artifactRetiredFile.findMany({ orderBy: { createdAt: 'asc' }, take: RETIRE_BATCH });
     if (rows.length === 0) return;
     const keys = rows.map((row) => row.key);

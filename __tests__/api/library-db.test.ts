@@ -353,12 +353,16 @@ run('the team Library (real database)', () => {
       expect(page.headers['Set-Cookie']).toContain(`Path=/af/${token}/`);
       // The same address from another browser (no cookie) opens nothing; the same browser does
       expect(await refused(serveLibraryFile(request(token, 1, 'index.html'), ctx()))).toBe('opened_elsewhere');
+      // The words are the Library's own: it is nobody's "owner" there
+      await expect(serveLibraryFile(request(token, 1, 'index.html'), ctx())).rejects.toMatchObject({ message: 'This page opens only where you opened it.' });
       expect((await serveLibraryFile(request(token, 1, 'index.html', { cookies: cookie }), ctx())).status).toBe(200);
       // The media, now, and only as bytes asked for; never kept by a cache
       const song = await serveLibraryFile(request(token, 1, 'song.mp3', { range: 'bytes=2-4' }), ctx());
       expect(song.status).toBe(206);
       expect(song.headers['Cache-Control']).toBe('private, no-store');
       expect(song.headers['Content-Range']).toBe('bytes 2-4/10');
+      // An address pasted into a browser tab asks for a document: not for media either
+      expect(await refused(serveLibraryFile(request(token, 1, 'song.mp3', { fetchDest: 'document' }), ctx()))).toBe('frame_only');
       expect(await refused(serveLibraryFile(request(token, 1, 'other.mp3'), ctx()))).toBe('not_found');
       expect(await refused(serveLibraryFile(request(token, 2, 'index.html'), ctx()))).toBe('not_found');
       expect(await refused(serveLibraryFile(request('x'.repeat(43), 1, 'index.html'), ctx()))).toBe('not_found');
@@ -1024,6 +1028,57 @@ run('the team Library (real database)', () => {
       await retireLibraryFiles(ctx());
       expect(await prisma.libraryItem.count({ where: { id: racing.id } })).toBe(0);
       expect([...store.files.keys()].filter((key) => key.startsWith(`library/${universes.a}/${racing.id}/`))).toEqual([]);
+    });
+
+    test('a copy of your own artifact does not launder what someone else asked for: the whole chain counts, on add and on update', async () => {
+      const original = await makeArtifact('maker', { versions: 2 });
+      await prisma.artifactVersion.updateMany({ where: { artifactId: original.id, number: 1 }, data: { askedById: people.member.id } });
+      // The artifact itself is refused, and so is its copy, which records the copier as the one who asked
+      const copy = await makeArtifact('maker', { copiedFromId: original.id });
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: original.id }, ctx()))).toBe('no_authority');
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: copy.id }, ctx()))).toBe('no_authority');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: { in: [original.id, copy.id] } } })).toBe(0);
+      // A copy of something that was only ever yours goes in; so does one two copies deep
+      const clean = await makeArtifact('maker');
+      const first = await makeArtifact('maker', { copiedFromId: clean.id });
+      const second = await makeArtifact('maker', { copiedFromId: first.id });
+      const added = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: second.id }, ctx());
+      // Someone else's request reaches the origin later: the next update from the copy is refused
+      await prisma.artifactVersion.updateMany({ where: { artifactId: clean.id }, data: { askedById: people.member.id } });
+      await prisma.artifactVersion.create({ data: { artifactId: second.id, number: 2, title: 'v2', fileKey: `artifacts/${second.id}/v2-aaaa/index.html`, sizeBytes: 3, askedById: people.maker.id, askedByName: 'maker' } });
+      await fakeFiles.put(`artifacts/${second.id}/v2-aaaa/index.html`, '<html>v2</html>', 'text/html');
+      await prisma.artifact.update({ where: { id: second.id }, data: { latestVersion: 2 } });
+      expect(await refused(updateTeamCopy({ itemId: added.item.id, person: personOf('maker') }, ctx()))).toBe('no_authority');
+      // A chain whose origin is gone cannot be shown to be yours
+      const orphan = await makeArtifact('maker', { copiedFromId: randomUUID() });
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: orphan.id }, ctx()))).toBe('no_authority');
+    });
+
+    test('a crowd that waits past the transaction time is told the Library is busy, not given a server error', async () => {
+      const source = await makeArtifact('maker');
+      const timedOut = new Prisma.PrismaClientKnownRequestError('Transaction already closed', { code: 'P2028', clientVersion: 'test' });
+      const slow = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(timedOut as never);
+      try {
+        await expect(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).rejects.toMatchObject({ code: 'busy', status: 503 });
+      } finally {
+        slow.mockRestore();
+      }
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+    });
+
+    test('deleting a team copy takes one batch from the shared list of files to remove, never the whole of it', async () => {
+      const old = new Date('2020-01-01T00:00:00Z');
+      const queued = Array.from({ length: 600 }, (_, number) => ({ key: `queued/${tag}/${number}`, createdAt: old }));
+      await prisma.artifactRetiredFile.createMany({ data: queued });
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      await deleteTeamCopy(item.id, personOf('root'), ctx());
+      // One batch of 500 went, the rest waits for the next pass
+      const left = await prisma.artifactRetiredFile.count({ where: { key: { startsWith: `queued/${tag}/` } } });
+      expect(left).toBeGreaterThanOrEqual(100);
+      expect(left).toBeLessThan(600);
+      for (let pass = 0; pass < 5 && (await prisma.artifactRetiredFile.count({ where: { key: { startsWith: `queued/${tag}/` } } })) > 0; pass++) await retireLibraryFiles(ctx());
+      expect(await prisma.artifactRetiredFile.count({ where: { key: { startsWith: `queued/${tag}/` } } })).toBe(0);
     });
 
     test('who withdrew is kept as a link that lets go when their account goes', async () => {
