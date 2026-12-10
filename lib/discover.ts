@@ -125,7 +125,12 @@ export async function candidateOf(tx: Db, ref: ItemRef, now: Date): Promise<Cand
 }
 
 /** How far up a chain of copies is followed. A chain longer than this is held (it fails closed), never checked as if nothing held it. */
-const MAX_COPY_DEPTH = 100;
+export const MAX_COPY_DEPTH = 100;
+
+/** The ancestors a copy of this page records: its own, then the page itself. At most one more than the limit is kept (that many means "too deep"). */
+export function ancestorsOf(page: { id: string; copyAncestors: string[] }): string[] {
+  return [...page.copyAncestors, page.id].slice(-(MAX_COPY_DEPTH + 1));
+}
 
 interface ReachingHold {
   kind: string;

@@ -63,12 +63,25 @@ CREATE TABLE "discover_holds" (
 CREATE INDEX "discover_holds_source_id_idx" ON "discover_holds"("source_id");
 
 -- Looking for the copies of a page and the Bricks with the same content (the only indexes on existing tables; building them locks writes for a moment)
--- IF NOT EXISTS: safe to run again by hand if a release is stopped half way. Release note: both builds lock writes to their table while they run.
+-- IF NOT EXISTS (indexes and column): safe to run again by hand if a release is stopped half way. Release note: both builds lock writes to their table while they run.
 CREATE INDEX IF NOT EXISTS "artifacts_copied_from_id_idx" ON "artifacts"("copied_from_id");
 CREATE INDEX IF NOT EXISTS "brick_template_versions_content_hash_idx" ON "brick_template_versions"("content_hash");
 
 -- Every page a copy descends from, so a hold on any of them still reaches it when a page in between is gone. A constant default: no table rewrite.
-ALTER TABLE "artifacts" ADD COLUMN "copy_ancestors" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+ALTER TABLE "artifacts" ADD COLUMN IF NOT EXISTS "copy_ancestors" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+
+-- Backfill, once: copies made before this release get their ancestors too (oldest first, nearest last; at most 101 kept, and 101 means "too deep",
+-- which Discover holds). Only copies are touched, and only their new column. A page that was copied from is not changed.
+-- backfill:start
+WITH RECURSIVE chain("artifact_id", "ancestor_id", "depth") AS (
+  SELECT "id", "copied_from_id", 1 FROM "artifacts" WHERE "copied_from_id" IS NOT NULL
+  UNION ALL
+  SELECT c."artifact_id", a."copied_from_id", c."depth" + 1 FROM chain c JOIN "artifacts" a ON a."id" = c."ancestor_id" WHERE a."copied_from_id" IS NOT NULL AND c."depth" < 101
+)
+UPDATE "artifacts" t SET "copy_ancestors" = s."list"
+FROM (SELECT "artifact_id", array_agg("ancestor_id" ORDER BY "depth" DESC) AS "list" FROM chain GROUP BY "artifact_id") s
+WHERE t."id" = s."artifact_id";
+-- backfill:end
 CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING GIN ("copy_ancestors");
 
 CREATE UNIQUE INDEX "discover_items_artifact_id_key" ON "discover_items"("artifact_id");

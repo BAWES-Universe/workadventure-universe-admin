@@ -8,6 +8,8 @@
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest --runInBand __tests__/api/discover-listing-db.test.ts
  */
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
@@ -21,7 +23,7 @@ import { lookAtTemplate, setTemplateDiscover, shareTemplate, stopSharing, type S
 import { ArtifactError } from '@/lib/artifacts';
 import { copyArtifact, deleteArtifact, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
-import { MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
+import { ancestorsOf, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
 import { pickTemplate } from '@/lib/brick-template-use';
 import { PUT as putHold, DELETE as deleteHold } from '@/app/api/admin/discover/listings/[id]/hold/route';
 import { DiscoverError, createShelf, listShelves, resolveShelf, retireShelf, updateShelf } from '@/lib/discover-shelves';
@@ -826,6 +828,40 @@ run('Discover listing core, in a real database', () => {
       await setArtifactDiscover(fine, viewer(omar), { on: true }, ctx());
       await publishAndList(fine, omar, 2);
       expect(await inNewFor(art(fine))).toHaveLength(1);
+    });
+
+    it('L18/L19: the migration fills in the ancestors of copies made before it (oldest first, at most 101 kept), so a deleted middle page breaks nothing for them either; new copies keep at most 101', async () => {
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261210210000_discover_listing_core/migration.sql'), 'utf8');
+      const backfill = sql.slice(sql.indexOf('-- backfill:start') + '-- backfill:start'.length, sql.indexOf('-- backfill:end'));
+      const a = await artifact(sara);
+      const b = await artifact(omar);
+      const c = await artifact(omar);
+      // Made before the column existed: only copied_from_id is there. b's original (a) is a page of its own; c was copied from b
+      await prisma.artifact.update({ where: { id: b }, data: { copiedFromId: a } });
+      await prisma.artifact.update({ where: { id: c }, data: { copiedFromId: b } });
+      await prisma.$executeRawUnsafe(backfill);
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, b]);
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: b } })).copyAncestors).toEqual([a]);
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: a } })).copyAncestors).toEqual([]);
+      // Run again, the same answer
+      await prisma.$executeRawUnsafe(backfill);
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, b]);
+      // A chain deeper than the limit keeps 101 entries
+      let parent = c;
+      for (let depth = 0; depth < 103; depth++) {
+        parent = (await prisma.artifact.create({ data: { ownerId: omar.id, makerBotId: `bot-${tag}`, makerName: 'Maker', title: 'Deep', kind: 'page', openScope: 'link', latestVersion: 1, copiedFromId: parent } })).id;
+      }
+      await prisma.$executeRawUnsafe(backfill);
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: parent } })).copyAncestors).toHaveLength(101);
+      expect(ancestorsOf({ id: 'x', copyAncestors: Array.from({ length: 150 }, (_, n) => `p${n}`) })).toHaveLength(101);
+      // Deleting b leaves c held through a, for a copy made before this release
+      await setArtifactDiscover(a, viewer(sara), { on: true }, ctx());
+      await publishAndList(a, sara, 2);
+      await holdListing((await prisma.discoverListing.findFirstOrThrow({ where: { item: { artifactId: a } } })).id, 'policy', omar.id, NOW);
+      await prisma.artifact.delete({ where: { id: b } });
+      await setArtifactDiscover(c, viewer(omar), { on: true }, ctx());
+      await publishArtifact(c, viewer(omar), { version: 2 }, ctx(at(1)));
+      expect(await listing(art(c), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
     });
 
     it('L10: the sweep leaves alone what it can do nothing for (a Brick that waits deleted), so it never takes the place of what needs it', async () => {
