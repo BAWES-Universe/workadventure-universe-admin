@@ -445,6 +445,33 @@ const hasHttpBackend = (() => {
       expect(branches()).not.toContain('wf-key');
     });
 
+    it('compares every new branch of a push with one default tip: main moving between two of them never lets a workflow change through', async () => {
+      // B: a commit GitHub has (on another branch) whose workflow differs from main's (A)
+      const main = git(bare(), 'rev-parse', 'refs/heads/main').trim();
+      const side = await cloneWith('wf-side', '.github/workflows/side.yml');
+      git(side, 'push', '-q', bare(), 'HEAD:refs/heads/wf-side');
+      const other = git(side, 'rev-parse', 'HEAD').trim();
+      pass = { ...PASS, workflows: 'asksFirst' };
+      const realImpl = upstream.impl;
+      let mainReads = 0;
+      // main moves from A to B right after the first time its tip is read
+      upstream.impl = (async (url: string, init?: RequestInit) => {
+        const answer = await realImpl(url, init);
+        if (url.includes('/git/ref/heads/main') && (mainReads += 1) === 1) git(bare(), 'update-ref', 'refs/heads/main', other);
+        return answer;
+      }) as typeof fetch;
+      try {
+        // x at A (no change against A) and y at B (a workflow change against A); one tip per branch would have found both "the same"
+        const pushed = await tryGit(side, 'push', 'origin', `${main}:refs/heads/wf-x`, `${other}:refs/heads/wf-y`);
+        expect(pushed.ok).toBe(false);
+        expect(branches()).not.toContain('wf-x');
+        expect(branches()).not.toContain('wf-y');
+      } finally {
+        upstream.impl = realImpl;
+        git(bare(), 'update-ref', 'refs/heads/main', main);
+      }
+    });
+
     it('is not sure, and turns the push down, when GitHub can’t show what the pack leans on', async () => {
       pass = { ...PASS, workflows: 'asksFirst' };
       const clone = await cloneWith('wf-unsure', 'src/unsure.ts');

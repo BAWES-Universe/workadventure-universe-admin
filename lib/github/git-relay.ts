@@ -445,14 +445,20 @@ export async function relayGit(
   }
   // What the push does to workflows, read once and only when needed (also when a choice changed while the push was checked, below)
   let workflowVerdict: Promise<WorkflowVerdict> | null = null;
-  // The default branch's tip a new branch was compared with, when the check read it (read once more right before the push goes)
+  // The default branch's tip every new branch was compared with, when the check read it: read once for the whole push (one baseline, never
+  // one tip per branch), and read once more right before the push goes
   let comparedDefaultTip: string | null | undefined;
+  let defaultTipRead: Promise<string | null> | undefined;
   const pushed = checkedPush;
   const verdict = () => {
     if (!pushed || !input.body) return Promise.resolve<WorkflowVerdict>('same');
     workflowVerdict ??= (async () => {
       const pack = await packOf(input.body as Buffer, encoding, pushed.packAt);
-      return pushVerdict(repoGet(target.repo, token.token, fetchImpl), pushed.updates, pack, async () => (comparedDefaultTip = await defaultTipOf(target.repo, token.token, fetchImpl)));
+      return pushVerdict(repoGet(target.repo, token.token, fetchImpl), pushed.updates, pack, async () => {
+        defaultTipRead ??= defaultTipOf(target.repo, token.token, fetchImpl);
+        comparedDefaultTip = await defaultTipRead;
+        return comparedDefaultTip;
+      });
     })().catch((error) => {
       if (error instanceof WorkflowReadRefused) throw error;
       // Anything that could not be read is not sure: the push does not go

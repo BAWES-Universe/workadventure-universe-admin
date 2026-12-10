@@ -342,9 +342,13 @@ const ZERO = /^0{40}$/;
 /**
  * A push (the relay): every new commit the pack carries, reached from a new tip, against each of its parents, and each branch's old tip
  * (a new branch: the default branch's tip) against its new tip. `pack` is the pack's bytes, null when it could not be had (too big): unsure.
+ * The default branch's tip is read once for the whole push: every new branch is compared with the same tip (the one the relay checks
+ * again right before the push goes), never one tip for one branch and a later tip for the next.
  */
 export async function pushVerdict(get: RepoGet, updates: readonly PushedRef[], pack: Buffer | null, defaultTip: () => Promise<string | null>): Promise<WorkflowVerdict> {
   if (!pack) return 'unsure';
+  let tipRead: Promise<string | null> | undefined;
+  const baseline = () => (tipRead ??= defaultTip());
   const objects = PackObjects.read(pack);
   if (!objects) return 'unsure';
   const commits = objects.commits();
@@ -378,7 +382,7 @@ export async function pushVerdict(get: RepoGet, updates: readonly PushedRef[], p
       // A deleted branch: the git relay refuses every delete before this is read (git-relay.ts refusedPush), so none reaches here. Were one
       // to, it is not judged as a change of workflow files: it is simply not sure, and nothing goes
       if (!HEX40.test(update.newId) || ZERO.test(update.newId)) return 'unsure';
-      const from = ZERO.test(update.oldId) ? await defaultTip() : update.oldId;
+      const from = ZERO.test(update.oldId) ? await baseline() : update.oldId;
       // A new branch in a repository with no default branch yet: compared with nothing, so any workflow is a change
       if (from === null) {
         const root = await reader.rootOf(update.newId);

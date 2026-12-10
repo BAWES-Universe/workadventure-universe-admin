@@ -176,6 +176,27 @@ describe('a push, from its own pack', () => {
     await expect(pushVerdict(repo.gitHub([newer]), [{ oldId: ZERO, newId: newer }], repo.pack(newer, [newer]), async () => newer)).resolves.toBe('same');
   });
 
+  it('compares every new branch of one push with the same default tip, read once, even when main moves between them', async () => {
+    repo.write('.github/workflows/ci.yml', 'on: pull_request\n');
+    const newer = repo.commit('newer workflow on main');
+    // x at A (base) and y at B (newer); main moves from A to B between the two comparisons
+    const tips = [base, newer];
+    const defaultTip = jest.fn(async () => tips.shift() ?? newer);
+    const updates = [
+      { oldId: ZERO, newId: base },
+      { oldId: ZERO, newId: newer },
+    ];
+    // Both against A: y's workflow differs from A's (one tip per branch would have said "same" for both)
+    await expect(pushVerdict(repo.gitHub([newer]), updates, repo.pack(newer, [newer]), defaultTip)).resolves.toBe('changes');
+    expect(defaultTip).toHaveBeenCalledTimes(1);
+    // Two new branches at the same, stable tip still go
+    const stable = jest.fn(async () => newer);
+    await expect(
+      pushVerdict(repo.gitHub([newer]), [{ oldId: ZERO, newId: newer }, { oldId: ZERO, newId: newer }], repo.pack(newer, [newer]), stable)
+    ).resolves.toBe('same');
+    expect(stable).toHaveBeenCalledTimes(1);
+  });
+
   it('is unsure when a delta’s base can’t be read, the pack is cut or bent, or the push was too big to read', async () => {
     repo.write('src/a.ts', 'export const a = 3;\n');
     const tip = repo.commit('code');
