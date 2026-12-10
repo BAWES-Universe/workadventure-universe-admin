@@ -82,11 +82,27 @@ interface Candidate {
  *  - an artifact: owned by a person (a guest's is never listed), open by link or Public, with a published version that still exists, not run out;
  *  - a Brick template: shared with everyone (not by link only, not stopped), its Brick not deleted, its current version.
  */
+/** A ban from everywhere (not from one world or universe) that is on now: the same row the Brick access check reads. */
+async function bannedEverywhere(tx: Db, userId: string, now: Date): Promise<boolean> {
+  const ban = await tx.ban.findFirst({
+    where: { isActive: true, userId, worldId: null, universeId: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+    select: { id: true },
+  });
+  return ban !== null;
+}
+
+/** The same rule as `bannedEverywhere`, for the SQL that lists and sweeps: true for a maker who is banned from everywhere now. */
+function bannedSql(userId: Prisma.Sql, now: Date): Prisma.Sql {
+  return Prisma.sql`EXISTS (SELECT 1 FROM "bans" bn WHERE bn."user_id" = ${userId} AND bn."is_active" AND bn."world_id" IS NULL AND bn."universe_id" IS NULL AND (bn."expires_at" IS NULL OR bn."expires_at" > ${now}))`;
+}
+
 export async function candidateOf(tx: Db, ref: ItemRef, now: Date): Promise<Candidate> {
   if (ref.kind === 'artifact') {
     const artifact = await tx.artifact.findUnique({ where: { id: ref.id }, select: { ownerId: true, openScope: true, publishedVersion: true, publishedTitle: true, title: true, expiresAt: true } });
     if (!artifact) return { exists: false, version: null, whyNone: 'unavailable', title: '' };
     if (artifact.ownerId === null || (artifact.expiresAt && artifact.expiresAt <= now)) return { exists: true, version: null, whyNone: 'unavailable', title: '' };
+    // A maker who is banned from everywhere has nothing listed (the item and its setting stay; a lifted ban brings it back as it was)
+    if (await bannedEverywhere(tx, artifact.ownerId, now)) return { exists: true, version: null, whyNone: 'unavailable', title: '' };
     if (!SCOPES_OPEN_BY_LINK.includes(artifact.openScope)) return { exists: true, version: null, whyNone: 'access_narrowed', title: '' };
     if (artifact.publishedVersion === null) return { exists: true, version: null, whyNone: 'unpublished', title: '' };
     const there = await tx.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: ref.id, number: artifact.publishedVersion } }, select: { id: true } });
@@ -94,9 +110,9 @@ export async function candidateOf(tx: Db, ref: ItemRef, now: Date): Promise<Cand
     // What visitors by link are shown is the title the artifact had when it was published, so that is what is checked
     return { exists: true, version: artifact.publishedVersion, whyNone: 'new_version', title: artifact.publishedTitle ?? artifact.title };
   }
-  const template = await tx.brickTemplate.findUnique({ where: { id: ref.id }, select: { audience: true, stoppedAt: true, currentVersion: true, bot: { select: { deletedAt: true } } } });
+  const template = await tx.brickTemplate.findUnique({ where: { id: ref.id }, select: { makerId: true, audience: true, stoppedAt: true, currentVersion: true, bot: { select: { deletedAt: true } } } });
   if (!template) return { exists: false, version: null, whyNone: 'unavailable', title: '' };
-  if (template.bot.deletedAt) return { exists: true, version: null, whyNone: 'unavailable', title: '' };
+  if (template.bot.deletedAt || (await bannedEverywhere(tx, template.makerId, now))) return { exists: true, version: null, whyNone: 'unavailable', title: '' };
   if (template.stoppedAt) return { exists: true, version: null, whyNone: 'unpublished', title: '' };
   if (template.audience !== 'everyone') return { exists: true, version: null, whyNone: 'access_narrowed', title: '' };
   // A shared version never changes, so its name is what is shown and what is checked
@@ -134,6 +150,8 @@ export function recheckDelayMs(epoch: number): number {
  *        Universe lifts it);
  *      · the title Discover shows changed under the same version number (it was published again after a rename): a new check of what is
  *        shown now, whatever state the listing was in;
+ *      · Universe's hold on the item (holdListing): the published version is held as "needs changes" whatever changed, and is never asked
+ *        of the check engine, until releaseHold;
  *      · otherwise (checking, on Discover, needs changes, cannot be verified) it is left as it is.
  *  - A listing entering Checking clears the automatic shelf (it is worked out again); the maker's and Universe's choices stay.
  */
@@ -154,6 +172,22 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   if (desired === null) return;
   const current = item.listings.find((listing) => listing.versionNumber === desired);
   let started: DiscoverListing | null = null;
+  if (item.universeHold && isNeedsChangesReason(item.universeHold)) {
+    // Universe took this item off: whatever is published now (a new version, a renamed title, the setting turned off and on) is held, and
+    // nothing is asked of the check engine, until Universe releases it. Only releaseHold lifts it.
+    const reason = item.universeHold;
+    if (!current) {
+      const held = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'needs_changes', reasonCode: reason, epoch: 1, shownTitle: candidate.title } });
+      await logListing(tx, item, held, null, 'needs_changes', reason, actorId);
+    } else if (current.state !== 'needs_changes' || current.reasonCode !== reason || current.shownTitle !== candidate.title) {
+      const held = await tx.discoverListing.update({
+        where: { id: current.id },
+        data: { state: 'needs_changes', reasonCode: reason, epoch: current.epoch + 1, shownTitle: candidate.title, checkQueuedAt: null, listedAt: null },
+      });
+      await logListing(tx, item, held, current.state, 'needs_changes', reason, actorId);
+    }
+    return;
+  }
   if (!current) {
     started = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'checking', epoch: 1, shownTitle: candidate.title, checkQueuedAt: now } });
     await logListing(tx, item, started, null, 'checking', null, actorId);
@@ -175,6 +209,8 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
 /**
  * Called in the step that deletes an item: its listings are deleted with it (the database cascades), so first each one that was not off gets its
  * last line in the log ("off, unavailable"), and the setting's own end. The log is ids and codes only, and is kept: it has no link to the rows.
+ * Any path that deletes an artifact or a template for good must call this first. Orbit has no such path for an account today (deleting a person
+ * would cascade their items away without it), so whoever adds one calls it for each item the person made.
  */
 export async function retireDiscoverOf(tx: Db, ref: ItemRef, now: Date): Promise<void> {
   await lockSubject(tx, ref);
@@ -327,6 +363,10 @@ export interface DiscoverStatus {
   };
 }
 
+/**
+ * The status read. Note for the routes: it may WRITE. When the setting is on and the published version has no live listing (a write path of an
+ * older Orbit running beside this one skipped the step) it runs the same reconcile every write runs. It never skips a wait or a hold.
+ */
 export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Promise<DiscoverStatus> {
   const load = () => prisma.discoverItem.findUnique({ where: itemWhere(ref), include: { listings: true } });
   let item = await load();
@@ -386,17 +426,26 @@ export interface CheckRequest {
  * Returns how many it looked at.
  */
 export async function reconcileMissing(limit = 100, now: Date = new Date()): Promise<number> {
+  // Exactly what candidateOf would accept, so every row this finds is one reconcile will really change (never one it can do nothing for, which
+  // would take the place of items that need it), oldest setting first
   const rows = await prisma.$queryRaw<Array<{ artifact_id: string | null; brick_template_id: string | null }>>(Prisma.sql`
     SELECT i."artifact_id", i."brick_template_id"
     FROM "discover_items" i
     LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
     LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
+    LEFT JOIN "bots" b ON b."id" = t."bot_id"
     WHERE i."on_discover" AND (
       (a."id" IS NOT NULL AND a."owner_id" IS NOT NULL AND a."open_scope" IN ('link', 'public') AND a."published_version" IS NOT NULL
+        AND (a."expires_at" IS NULL OR a."expires_at" > ${now})
+        AND EXISTS (SELECT 1 FROM "artifact_versions" v WHERE v."artifact_id" = a."id" AND v."number" = a."published_version")
+        AND NOT ${bannedSql(Prisma.sql`a."owner_id"`, now)}
         AND NOT EXISTS (SELECT 1 FROM "discover_listings" l WHERE l."item_id" = i."id" AND l."version_number" = a."published_version" AND l."state" <> 'off'))
-      OR (t."id" IS NOT NULL AND t."stopped_at" IS NULL AND t."audience" = 'everyone'
+      OR (t."id" IS NOT NULL AND t."stopped_at" IS NULL AND t."audience" = 'everyone' AND b."deleted_at" IS NULL
+        AND EXISTS (SELECT 1 FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = t."current_version")
+        AND NOT ${bannedSql(Prisma.sql`t."maker_id"`, now)}
         AND NOT EXISTS (SELECT 1 FROM "discover_listings" l WHERE l."item_id" = i."id" AND l."version_number" = t."current_version" AND l."state" <> 'off'))
     )
+    ORDER BY i."updated_at" ASC, i."id" ASC
     LIMIT ${Math.max(1, Math.min(limit, 500))}`);
   for (const row of rows) {
     const ref: ItemRef = row.artifact_id ? { kind: 'artifact', id: row.artifact_id } : { kind: 'brick_template', id: row.brick_template_id as string };
@@ -506,9 +555,10 @@ export async function recheckListing(listingId: string, now: Date = new Date()):
 // ---- Universe takes a version off -------------------------------------------------------------------------------------
 
 /**
- * Universe takes one listed version off Discover (an upheld report, something a check let through): the listing becomes "needs changes" with a
- * fixed reason, whatever it was, a pending check for it can never land, and the hold sticks to this version and title (turning the setting off
- * and on, or unpublishing and publishing again, brings it back held). A new version is a new question. Logged with who did it.
+ * Universe takes an item off Discover (an upheld report, something a check let through): the version that is published now becomes "needs
+ * changes" with a fixed reason, whatever it was, and a pending check for it can never land. The hold is on the ITEM, so it lasts through a
+ * rename, a republish, a new version, and the setting turned off and on, until Universe releases it (releaseHold): the maker cannot undo it
+ * and a new check cannot pass it. Logged with who did it. Returns whether the listing it was asked about is held now.
  */
 export async function holdListing(listingId: string, reason: NeedsChangesReason, adminId: string, now: Date = new Date()): Promise<boolean> {
   if (!isNeedsChangesReason(reason)) throw new DiscoverError('invalid_reason', 422, 'That is not a reason Discover knows.');
@@ -516,47 +566,49 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
   const ref = refOf(found.item);
   return prisma.$transaction(async (tx) => {
-    await reconcileDiscover(tx, ref, { now, actorId: adminId });
+    await lockSubject(tx, ref);
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing) throw new DiscoverError('not_found', 404, 'Not found.');
-    const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
-    if (listing.state === 'off') {
-      // Not listed now, but it must not come back listed: only the hold is remembered
-      await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: reason } });
-      await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, reason, while: 'off' } } });
-      return false;
-    }
-    const held = await tx.discoverListing.update({
-      where: { id: listing.id },
-      data: { state: 'needs_changes', reasonCode: reason, heldReason: reason, epoch: { increment: 1 }, checkQueuedAt: null, listedAt: null },
-    });
-    await logListing(tx, item, held, listing.state, 'needs_changes', reason, adminId);
-    return true;
+    const item = await tx.discoverItem.update({ where: { id: listing.itemId }, data: { universeHold: reason } });
+    await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, reason } } });
+    // The published version (if any) is held now, in this step
+    await reconcileDiscover(tx, ref, { now, actorId: adminId });
+    const after = await tx.discoverListing.findUnique({ where: { id: listingId } });
+    return after?.state === 'needs_changes';
   });
 }
 
-/** Universe lifts a hold: the version is checked again (a new epoch), as if it had just been published. */
+/**
+ * Universe lifts its hold on the item (and the verdict on the listing it names): the published version is checked again (a new epoch), as if
+ * it had just been published. A verdict a check gave to another version or title stays as it is.
+ */
 export async function releaseHold(listingId: string, adminId: string, now: Date = new Date()): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
   const ref = refOf(found.item);
   return prisma.$transaction(async (tx) => {
-    await reconcileDiscover(tx, ref, { now, actorId: adminId });
+    await lockSubject(tx, ref);
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
-    if (!listing || !listing.heldReason) return false;
-    const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
-    if (listing.state !== 'needs_changes') {
-      await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: null } });
-      await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, released: true } } });
-      return true;
+    if (!listing) return false;
+    const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId }, include: { listings: true } });
+    const itemHold = item.universeHold !== null;
+    if (!itemHold && !listing.heldReason) return false;
+    if (itemHold) await tx.discoverItem.update({ where: { id: item.id }, data: { universeHold: null } });
+    if (listing.heldReason) await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: null } });
+    await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, released: true } } });
+    const candidate = await candidateOf(tx, ref, now);
+    const desired = item.onDiscover ? candidate.version : null;
+    const target = item.listings.find((one) => one.versionNumber === desired && one.state === 'needs_changes');
+    // What Universe held comes back as a new question; a verdict the check gave on its own stays
+    if (target && (target.id === listing.id || (itemHold && !target.heldReason))) {
+      const epoch = target.epoch + 1;
+      const next = await tx.discoverListing.update({
+        where: { id: target.id },
+        data: { state: 'checking', reasonCode: null, heldReason: null, epoch, shownTitle: candidate.title, checkQueuedAt: new Date(now.getTime() + recheckDelayMs(epoch)), listedAt: null },
+      });
+      await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
+      await logListing(tx, item, next, 'needs_changes', 'checking', null, adminId);
     }
-    const epoch = listing.epoch + 1;
-    const next = await tx.discoverListing.update({
-      where: { id: listing.id },
-      data: { state: 'checking', reasonCode: null, heldReason: null, epoch, checkQueuedAt: new Date(now.getTime() + recheckDelayMs(epoch)), listedAt: null },
-    });
-    await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
-    await logListing(tx, item, next, 'needs_changes', 'checking', null, adminId);
     return true;
   });
 }
@@ -602,10 +654,12 @@ export async function listOnDiscover(options: ListOptions, now: Date = new Date(
     WHERE l."state" = 'on_discover' AND l."listed_at" IS NOT NULL
       AND (
         (a."id" IS NOT NULL AND a."owner_id" IS NOT NULL AND a."open_scope" IN ('link', 'public') AND a."published_version" = l."version_number"
+          AND NOT ${bannedSql(Prisma.sql`a."owner_id"`, now)}
           AND l."shown_title" = COALESCE(a."published_title", a."title")
           AND (a."expires_at" IS NULL OR a."expires_at" > ${now})
           AND EXISTS (SELECT 1 FROM "artifact_versions" v WHERE v."artifact_id" = a."id" AND v."number" = l."version_number"))
         OR (t."id" IS NOT NULL AND t."stopped_at" IS NULL AND t."audience" = 'everyone' AND t."current_version" = l."version_number" AND b."deleted_at" IS NULL
+          AND NOT ${bannedSql(Prisma.sql`t."maker_id"`, now)}
           AND l."shown_title" = (SELECT tv."name" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = t."current_version"))
       )
       ${onShelf}

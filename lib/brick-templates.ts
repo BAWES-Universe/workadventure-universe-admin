@@ -389,6 +389,8 @@ export async function stopSharing(botId: string, ownerId: string): Promise<Maker
   if (!template) return null;
   if (!template.stoppedAt) {
     await prisma.$transaction(async (tx) => {
+      // The lock a Pick and a new share take: a Pick being made lands before this stop (which clears it) or finds the template stopped
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${botId}`}))`;
       await tx.brickTemplate.update({ where: { id: template.id }, data: { stoppedAt: new Date(), pickedAt: null, pickedById: null } });
       // Stopping beats every pending Discover check: its listing is off in the same step
       await reconcileDiscover(tx, { kind: 'brick_template', id: template.id });

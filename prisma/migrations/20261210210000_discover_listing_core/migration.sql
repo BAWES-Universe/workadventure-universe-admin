@@ -26,6 +26,7 @@ CREATE TABLE "discover_items" (
     "shelf_auto_id" TEXT,
     "maker_shelf_state" VARCHAR(12) NOT NULL DEFAULT 'unanswered',
     "maker_shelf_id" TEXT,
+    "universe_hold" VARCHAR(40),
     "lock_state" VARCHAR(12) NOT NULL DEFAULT 'unlocked',
     "lock_shelf_id" TEXT,
     "locked_by_id" TEXT,
@@ -40,6 +41,7 @@ CREATE TABLE "discover_items" (
     CONSTRAINT "discover_items_maker_choice" CHECK (
       "maker_shelf_state" IN ('unanswered', 'shelf', 'none') AND (("maker_shelf_state" = 'shelf') = ("maker_shelf_id" IS NOT NULL))
     ),
+    CONSTRAINT "discover_items_universe_hold" CHECK ("universe_hold" IS NULL OR "universe_hold" IN ('policy', 'does_not_load', 'cover_mismatch', 'details_missing')),
     CONSTRAINT "discover_items_lock_choice" CHECK (
       "lock_state" IN ('unlocked', 'shelf', 'none') AND (("lock_state" = 'shelf') = ("lock_shelf_id" IS NOT NULL))
     )

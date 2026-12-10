@@ -47,6 +47,9 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
   const deletedNow = await prisma.$transaction(async (tx) => {
     // The keys holding this Brick's run are taken before its row, the order a key edit and a Brick save take them in
     await lockKeysOfRun(brickId, tx);
+    // The lock a Pick and a new share of its template take: a Pick that is being made lands before this delete (which then clears it) or finds the
+    // Brick deleted, and never survives it
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${brickId}`}))`;
     // One statement: the switch as it was is kept and turned off together with the mark, so a tap on the switch at the
     // same moment can't leave a deleted Brick on, or have Undo bring back the wrong state
     const marked = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
@@ -88,6 +91,7 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
  */
 export async function undoBrickDelete(brickId: string, ownerId: string, now: Date = new Date()): Promise<BrickCard | null> {
   await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${brickId}`}))`;
     const back = await tx.$executeRaw(Prisma.sql`
       UPDATE "bots"
       SET "enabled" = COALESCE("enabled_before_delete", true), "deleted_at" = NULL, "gone_at" = NULL, "enabled_before_delete" = NULL,

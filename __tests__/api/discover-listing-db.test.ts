@@ -21,7 +21,7 @@ import { lookAtTemplate, setTemplateDiscover, shareTemplate, stopSharing, type S
 import { ArtifactError } from '@/lib/artifacts';
 import { deleteArtifact, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
-import { MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
+import { MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
 import { pickTemplate } from '@/lib/brick-template-use';
 import { PUT as putHold, DELETE as deleteHold } from '@/app/api/admin/discover/listings/[id]/hold/route';
 import { DiscoverError, createShelf, listShelves, resolveShelf, retireShelf, updateShelf } from '@/lib/discover-shelves';
@@ -616,7 +616,7 @@ run('Discover listing core, in a real database', () => {
       await publishAndList(id, sara, 2);
       const listed = await listing(art(id), 2);
       expect(await holdListing(listed!.id, 'policy', omar.id, NOW)).toBe(true);
-      expect(await listing(art(id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy', heldReason: 'policy', listedAt: null });
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy', listedAt: null });
       expect(await inNewFor(art(id))).toHaveLength(0);
       expect(await acceptCheckResult({ listingId: listed!.id, epoch: listed!.epoch, outcome: passes() }, NOW)).toEqual({ accepted: false, why: 'stale' });
       await setArtifactDiscover(id, viewer(sara), { on: false }, ctx());
@@ -633,6 +633,111 @@ run('Discover listing core, in a real database', () => {
       expect(await holdListing(listed!.id, 'cover_mismatch', omar.id, NOW)).toBe(false);
       await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
       expect(await listing(art(id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'cover_mismatch' });
+    });
+
+    it('M3: Universe’s hold is on the item: a rename and republish, a new version, and Off and On never lift it, and no check is asked; only Universe lifts it', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishAndList(id, sara, 2);
+      const listed = await listing(art(id), 2);
+      await holdListing(listed!.id, 'policy', omar.id, NOW);
+      // The maker renames in a draft and publishes the same version again
+      await prisma.artifact.update({ where: { id }, data: { title: 'Quest board, new name' } });
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx(at(1)));
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy', shownTitle: 'Quest board, new name' });
+      expect((await listChecking(100, at(60))).some((one) => one.listingId === listed!.id)).toBe(false);
+      // A new version
+      await publishArtifact(id, viewer(sara), { version: 3 }, ctx(at(2)));
+      expect(await listing(art(id), 3)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'off' });
+      expect((await listChecking(100, at(60))).some((one) => one.subjectId === id)).toBe(false);
+      const three = await listing(art(id), 3);
+      expect(await acceptCheckResult({ listingId: three!.id, epoch: three!.epoch, outcome: passes() }, at(3))).toEqual({ accepted: false, why: 'stale' });
+      // Off and On
+      await setArtifactDiscover(id, viewer(sara), { on: false }, ctx(at(3)));
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx(at(4)));
+      expect(await listing(art(id), 3)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      expect(await inNewFor(art(id))).toHaveLength(0);
+      // Universe lifts it: a new check of what is published now, which can then pass
+      expect(await releaseHold(listed!.id, omar.id, at(5))).toBe(true);
+      expect(await listing(art(id), 3)).toMatchObject({ state: 'checking' });
+      expect((await prisma.discoverItem.findFirstOrThrow({ where: { artifactId: id } })).universeHold).toBeNull();
+      expect(await answer(art(id), 3)).toMatchObject({ accepted: true, state: 'on_discover' });
+    });
+
+    it('L10: the sweep leaves alone what it can do nothing for (a Brick that waits deleted), so it never takes the place of what needs it', async () => {
+      const brick = await createBrick({ ownerId: sara.id, name: 'Sweep Brick', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
+      try {
+        const template = await share(brick.id, sara);
+        await setTemplateDiscover(brick.id, sara.id, { on: true });
+        await deleteBrick(brick.id, sara.id, NOW);
+        // A version published by something that skipped the step: the sweep brings it in line
+        const id = await artifact(sara);
+        await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+        await prisma.artifact.update({ where: { id }, data: { publishedVersion: 2, publishedTitle: 'Quest board' } });
+        expect(await listings(art(id))).toHaveLength(0);
+        expect(await reconcileMissing(500, NOW)).toBeGreaterThanOrEqual(1);
+        expect(await stateOf(art(id), 2)).toBe('checking');
+        // Everything it can fix is fixed; the deleted Brick's item is not looked at again
+        expect(await reconcileMissing(500, NOW)).toBe(0);
+        expect(await listings(tpl(template))).toHaveLength(1);
+        expect(await stateOf(tpl(template), 1)).toBe('off');
+      } finally {
+        await prisma.bot.deleteMany({ where: { id: brick.id } });
+      }
+    });
+
+    it('L11: stopping a template and deleting its Brick wait for a Pick that is being made, and clear it', async () => {
+      const brick = await createBrick({ ownerId: sara.id, name: 'Lock Brick', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
+      try {
+        const template = await share(brick.id, sara);
+        const holdingLock = async (action: () => Promise<unknown>) => {
+          let release!: () => void;
+          const held = new Promise<void>((resolve) => (release = resolve));
+          const holder = prisma.$transaction(
+            async (tx) => {
+              await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${brick.id}`}))`;
+              await held;
+            },
+            { timeout: 20_000 },
+          );
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          let done = false;
+          const acting = action().then(() => (done = true));
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          const waitedWhileHeld = !done;
+          release();
+          await holder;
+          await acting;
+          return waitedWhileHeld;
+        };
+        expect(await holdingLock(() => stopSharing(brick.id, sara.id))).toBe(true);
+        await share(brick.id, sara);
+        expect(await holdingLock(() => deleteBrick(brick.id, sara.id, NOW))).toBe(true);
+        expect((await prisma.brickTemplate.findUniqueOrThrow({ where: { id: template } })).pickedAt).toBeNull();
+      } finally {
+        await prisma.bot.deleteMany({ where: { id: brick.id } });
+      }
+    });
+
+    it('L13: a maker who is banned from everywhere is in no list; a ban from one world does nothing; lifting it brings the listing back as it was', async () => {
+      const id = await artifact(omar);
+      await setArtifactDiscover(id, viewer(omar), { on: true }, ctx());
+      await publishAndList(id, omar, 2);
+      expect(await inNewFor(art(id))).toHaveLength(1);
+      const world = await prisma.ban.create({ data: { userId: omar.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+      try {
+        expect(await inNewFor(art(id))).toHaveLength(0);
+        expect((await discoverStatus(art(id), NOW)).state).toBe('not_listed');
+        await prisma.ban.update({ where: { id: world.id }, data: { isActive: false } });
+        expect(await inNewFor(art(id))).toHaveLength(1);
+        // A ban that ran out
+        await prisma.ban.update({ where: { id: world.id }, data: { isActive: true, expiresAt: new Date(NOW.getTime() - 1000) } });
+        expect(await inNewFor(art(id))).toHaveLength(1);
+      } finally {
+        await prisma.ban.delete({ where: { id: world.id } });
+      }
+      expect(await inNewFor(art(id))).toHaveLength(1);
     });
 
     it('L7: only a super admin holds or releases, through the routes', async () => {

@@ -4779,6 +4779,8 @@ model DiscoverItem {
   // unanswered | shelf | none
   makerShelfState String    @default("unanswered") @map("maker_shelf_state") @db.VarChar(12)
   makerShelfId    String?   @map("maker_shelf_id")
+  // Universe took the item off Discover (a needs-changes reason): it stays held through new versions and renames until Universe releases it
+  universeHold    String?   @map("universe_hold") @db.VarChar(40)
   // unlocked | shelf | none
   lockState       String    @default("unlocked") @map("lock_state") @db.VarChar(12)
   lockShelfId     String?   @map("lock_shelf_id")
