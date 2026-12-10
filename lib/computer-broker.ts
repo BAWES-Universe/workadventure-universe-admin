@@ -782,13 +782,16 @@ export async function reattachJobTurn(jobId: string, signal?: AbortSignal, owner
 
 export type Brought =
   /** `ready`: the copies that are on the computer (name, and where from the home folder). `pending`: the files still to copy: the runner makes a link for each from `store` and asks again with the links. */
-  | { ok: true; ready: Array<{ name: string; path: string }>; pending: Array<{ id: string; name: string; bytes: number; store: { bucket: string; fileId: string } | { url: string } | null }> }
+  | { ok: true; ready: Array<{ name: string; path: string }>; pending: Array<{ id: string; name: string; bytes: number; store: { bucket: string; fileId: string } | { url: string } | null }>; cleanup?: 'incomplete' }
   /** A file could not be put on the computer: the job cannot go on as asked. `file` is its name (for the person's words), `why` says which kind of trouble. Nothing else of the file is told. */
   | { ok: false; reason: 'file_failed'; file: string; why: CopyFailure }
   | NotLive;
 
 /** One copy may take the machine this long (the command stops itself earlier: 200 s of download). */
 const COPY_MS = 240_000;
+/** Cleanup of leftover copies of ended jobs: this many folders in a page, and at most this many pages in one request (more is left for the next start and said so). */
+const CLEANUP_PAGE = 10;
+const CLEANUP_PAGES = 5;
 
 /**
  * The runner asks, before it readies the machine for the first turn, for the chat files this job was started with:
@@ -802,15 +805,33 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   if (!live.ok) return live;
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { botId: true, personId: true } });
   if (!job) return { ok: false, reason: 'not_found' };
-  // Copies a job left on this Brick's computer when it ended while the machine could not be reached (it is taken off at the next start on the same computer): only jobs that are over, only their own folders
+  // Copies a job left on this Brick's computer when it ended while the machine could not be reached (it is taken off at the next start on the same computer): only jobs that are over, only their own folders.
+  // Taken in bounded pages until none is left, so a backlog of more than one page is not reported as clean; a folder that could not be removed keeps its rows (it is tried at the next start) and is not asked
+  // again in this request, so a failing machine never makes this loop
+  let incomplete = false;
   if (input.links === undefined) {
-    const left = await prisma.computerJobInput.findMany({ where: { state: { in: ['pending', 'copied', 'failed'] }, job: { botId: job.botId, status: { in: ['done', 'stopped', 'failed'] }, id: { not: jobId } } }, select: { jobId: true }, distinct: ['jobId'], take: 10 });
-    for (const { jobId: over } of left) {
-      const answer = await live.provider.exec(live.job.ref, removeCommand(over), { timeoutMs: 30_000 }).catch(() => null);
-      if (answer?.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId: over, state: { in: ['pending', 'copied', 'failed'] } }, data: { state: 'removed' } });
+    const tried: string[] = [];
+    for (let page = 0; page < CLEANUP_PAGES; page++) {
+      const left = await prisma.computerJobInput.findMany({
+        where: { state: { in: ['pending', 'copied', 'failed'] }, job: { botId: job.botId, status: { in: ['done', 'stopped', 'failed'] }, id: { notIn: [jobId, ...tried] } } },
+        select: { jobId: true },
+        distinct: ['jobId'],
+        take: CLEANUP_PAGE,
+      });
+      if (left.length === 0) break;
+      for (const { jobId: over } of left) {
+        tried.push(over);
+        const answer = await live.provider.exec(live.job.ref, removeCommand(over), { timeoutMs: 30_000 }).catch(() => null);
+        if (answer?.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId: over, state: { in: ['pending', 'copied', 'failed'] } }, data: { state: 'removed' } });
+        else incomplete = true;
+      }
+      if (page === CLEANUP_PAGES - 1) incomplete = true;
     }
   }
-  const rows = await prisma.computerJobInput.findMany({ where: { jobId, state: { in: ['pending', 'copied'] } }, orderBy: { createdAt: 'asc' } });
+  const rows = await prisma.computerJobInput.findMany({ where: { jobId, state: { in: ['pending', 'copied', 'failed'] } }, orderBy: { createdAt: 'asc' } });
+  // A copy that failed before (its answer was lost, or the runner asks again) is answered as it was: the file was never copied, and nothing says it was
+  const failedBefore = rows.find((row) => row.state === 'failed');
+  if (failedBefore) return { ok: false, reason: 'file_failed', file: failedBefore.name, why: (failedBefore.failWhy as CopyFailure | null) ?? 'machine' };
   const ready: Array<{ name: string; path: string }> = rows.filter((row) => row.state === 'copied').map((row) => ({ name: row.name, path: copiedPath(jobId, row.name) }));
   const pending: Extract<Brought, { ok: true }>['pending'] = [];
   for (const row of rows.filter((candidate) => candidate.state === 'pending')) {
@@ -840,8 +861,13 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       return fail('machine');
     }
     if (code !== 0) return fail(failureOfExit(code));
-    await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'copied', copiedAt: new Date(), failWhy: null } });
+    const marked = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'copied', copiedAt: new Date(), failWhy: null } });
+    if (marked.count === 0) {
+      // The job ended (and its copies were marked removed) while this copy ran: the file this command put there is taken off again, and nothing is reported as ready
+      await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
+      return { ok: false, reason: 'not_running' };
+    }
     ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
   }
-  return { ok: true, ready, pending };
+  return { ok: true, ready, pending, ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };
 }

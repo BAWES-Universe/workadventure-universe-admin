@@ -260,7 +260,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // The chat file named for this job (file reading, step 5): Orbit's own record of it decides, before anything is spent or made. It is the person's own file, in their direct chat with this Brick, still there and not too big
     // (a refusal is kept on the key like every other, so a retry of the start is answered the same). The job is made WITH its file in one commit (`startJob`), so a job is never seen without it.
     let files: Array<{ id: string; name: string; bytes: number }> | undefined;
-    if (parsed.data.files?.length) {
+    // A start whose key already made its job is answered by that job (in `startJob`), whatever became of its file since: the file is looked at only for a start that would MAKE a job
+    if (parsed.data.files?.length && !(startKey && (await startKeyHasJob(id, person.personId, startKey)))) {
       const number = numberOfRef(parsed.data.files[0].ref);
       if (number === null || parsed.data.origin?.kind !== 'dm') return refused({ ok: false, reason: number === null ? 'file_gone' : 'file_not_dm' });
       const checked = await checkFileByNumber(id, person.personId, number, began);

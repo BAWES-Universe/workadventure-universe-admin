@@ -71,6 +71,9 @@ export async function checkFileById(botId: string, personId: string, botFileId: 
   return judge(row, botId, personId, now);
 }
 
+/** The most bytes a copy's name may take on disk: well under the 255 most filesystems allow. */
+const NAME_BYTES = 200;
+
 /**
  * The name a copy has on the computer: the file's own words, with nothing that is a folder, a control character or a hidden name, and only letters (of any language), numbers and a few plain marks
  * (it is a name on disk, never a command). Keeps the ending of a long name.
@@ -82,10 +85,19 @@ export function inputNameOf(name: string): string {
     .replace(/^[.\s]+/, '')
     .trim();
   if (!plain) return 'file';
-  if (plain.length <= 120) return plain;
+  if (Buffer.byteLength(plain, 'utf8') <= NAME_BYTES) return plain;
+  // A file name on disk is limited in BYTES (255 on common filesystems), not characters: cut by encoded length at a whole character, keeping a short ending (the extension)
   const dot = plain.lastIndexOf('.');
   const ending = dot > 0 && plain.length - dot <= 12 ? plain.slice(dot) : '';
-  return `${plain.slice(0, 120 - ending.length)}${ending}`;
+  let room = NAME_BYTES - Buffer.byteLength(ending, 'utf8');
+  let kept = '';
+  for (const char of plain.slice(0, ending ? dot : undefined)) {
+    const size = Buffer.byteLength(char, 'utf8');
+    if (size > room) break;
+    kept += char;
+    room -= size;
+  }
+  return `${kept}${ending}` || 'file';
 }
 
 /** A link the computer may fetch: https, no login in it, plain characters only (it is put between quotes in one command), not long. */
@@ -117,8 +129,12 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
     'umask 077',
     'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
     `d=${shellQuote(folder)}`,
+    // `Inputs` itself must be a real folder (a link from it to somewhere else, such as Outputs, would put the copy where results are handed over), and the job's folder must really be
+    // under it: its real place is read back and has to be exactly this one
+    '[ ! -L Inputs ] || exit 3',
     'mkdir -p "$d" || exit 3',
     '[ -d "$d" ] && [ ! -L "$d" ] || exit 3',
+    `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${folder}" ] || exit 3`,
     'p="$d/.part"',
     'rm -f -- "$p"',
     `u=${shellQuote(link)}`,
@@ -150,7 +166,14 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
 
 /** The command that removes a job's copied files (and the folder) from the computer. Nothing outside the job's own folder is touched. */
 export const removeCommand = (jobId: string): string =>
-  ['cd "${HOME:-/home/node}" 2>/dev/null || exit 0', `d=${shellQuote(inputFolder(jobId))}`, '[ -d "$d" ] && [ ! -L "$d" ] || exit 0', 'rm -rf -- "$d"'].join('\n');
+  [
+    'cd "${HOME:-/home/node}" 2>/dev/null || exit 0',
+    `d=${shellQuote(inputFolder(jobId))}`,
+    // Only the job's own real folder: a link in the way (Inputs, or the folder) is left alone, never followed
+    '[ ! -L Inputs ] && [ -d "$d" ] && [ ! -L "$d" ] || exit 0',
+    `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${inputFolder(jobId)}" ] || exit 0`,
+    'rm -rf -- "$d"',
+  ].join('\n');
 
 /** The path of a copied file from the home folder: where the agent is told it is. */
 export const copiedPath = (jobId: string, name: string): string => `${inputFolder(jobId)}/${inputNameOf(name)}`;

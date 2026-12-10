@@ -25,6 +25,9 @@ import { HANDOFF_MAX_BYTES, copyCommand, copiedPath, inputNameOf, linkOk, number
 import { POST } from '@/app/api/bots/[id]/computer-jobs/route';
 import { POST as BRING } from '@/app/api/computer/jobs/[jobId]/bring/route';
 
+/** A throwaway home and a short PATH for a real shell run. */
+const envOf = (home: string, path = '/usr/bin:/bin'): NodeJS.ProcessEnv => ({ ...process.env, PATH: path, HOME: home });
+
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
 const tag = randomUUID().slice(0, 8);
@@ -297,6 +300,80 @@ run('a chat file on the computer for one job, in a real database', () => {
     });
   });
 
+  describe('review fixes (CodeRabbit on #1094)', () => {
+    it('a start sent again with its key after the file was removed is answered by the job it made, never refused for its file', async () => {
+      const sara = await owner('replaygone');
+      const file = await fileOf(sara);
+      const startKey = key();
+      const first = await post(sara, { files: [{ ref: file.number }] }, startKey);
+      expect(first.ok).toBe(true);
+      await prisma.botFile.delete({ where: { id: file.id } });
+      const again = await post(sara, { files: [{ ref: file.number }] }, startKey);
+      expect(again).toMatchObject({ ok: true, job: { id: first.job.id } });
+      // a NEW start (another person, nothing earlier waiting) with a missing file is still refused
+      const tom = await owner('replaygone2');
+      expect(await post(tom, { files: [{ ref: 'f9999' }] })).toMatchObject({ ok: false, reason: 'file_gone' });
+    });
+
+    it('a copy that failed is answered the same when the runner asks again (its answer was lost): the file is never said to be ready', async () => {
+      const sara = await owner('failedretry');
+      const file = await fileOf(sara);
+      const started = await post(sara, { files: [{ ref: file.number }] });
+      const jobId = started.job.id as string;
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      fake.execAnswer = () => ({ exitCode: 4 });
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: false, reason: 'file_failed', why: 'download' });
+      fake.execAnswer = () => ({});
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: false, reason: 'file_failed', file: 'review-pack.zip', why: 'download' });
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: false, reason: 'file_failed' });
+    });
+
+    it('a job that ends while its file is being copied is never told the file is ready, and the copy that landed is taken off again', async () => {
+      const sara = await owner('endsduring');
+      const file = await fileOf(sara);
+      const started = await post(sara, { files: [{ ref: file.number }] });
+      const jobId = started.job.id as string;
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      fake.execAnswer = async (command) => {
+        // the person stops the job while the download runs: the job's end removes its copies and marks the rows
+        if (command.includes('--max-filesize')) await finishJob(jobId, 'failed');
+        return {};
+      };
+      fake.commands.length = 0;
+      const answer = await bringJobFiles(jobId, { links: { [row.id]: LINK } });
+      expect(answer).toMatchObject({ ok: false, reason: 'not_running' });
+      // removed once at the job's end, and once more because the copy landed after it
+      expect(fake.commands.filter((entry) => entry.command === removeCommand(jobId)).length).toBeGreaterThanOrEqual(2);
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('removed');
+    });
+
+    it('more than one page of leftover copies is drained in one request, and a folder that cannot be removed keeps its rows and says the cleanup is incomplete', async () => {
+      const sara = await owner('backlog');
+      const ids: string[] = [];
+      for (let i = 0; i < 12; i++) {
+        const made = await startJob({ botId: sara.brickId, personId: sara.id, title: `Old job ${i}` });
+        if (!made.ok) throw new Error('did not start');
+        await prisma.computerJobInput.create({ data: { jobId: made.job.id, botFileId: randomUUID(), name: 'a.zip', bytes: 5, state: 'copied' } });
+        fake.failExec = true;
+        await finishJob(made.job.id, 'done');
+        fake.failExec = false;
+        ids.push(made.job.id);
+      }
+      const next = await startJob({ botId: sara.brickId, personId: sara.id, title: 'The next job' });
+      if (!next.ok) throw new Error('the next job did not start');
+      const bad = ids[3];
+      fake.execAnswer = (command) => (command === removeCommand(bad) ? { exitCode: 1 } : {});
+      const answer = await bringJobFiles(next.job.id, {});
+      expect(answer).toMatchObject({ ok: true, cleanup: 'incomplete' });
+      const states = await prisma.computerJobInput.findMany({ where: { jobId: { in: ids } }, select: { jobId: true, state: true } });
+      expect(states.filter((row) => row.state === 'removed')).toHaveLength(11);
+      expect(states.find((row) => row.jobId === bad)?.state).toBe('copied');
+      // a clean machine takes the last one at the next start, and says nothing about it
+      fake.execAnswer = () => ({});
+      expect(await bringJobFiles(next.job.id, {})).toEqual({ ok: true, ready: [], pending: [] });
+    });
+  });
+
   describe('the copy goes with the job', () => {
     it('when the job ends the job’s folder is removed from the computer, and the rows say removed', async () => {
       const sara = await owner('ends');
@@ -351,7 +428,7 @@ describe('the command that copies a file (a real shell, a pretend curl)', () => 
     const stub = join(bin, 'curl');
     writeFileSync(stub, `#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\n${curl.exit ? `exit ${curl.exit}` : `head -c ${curl.bytes ?? 0} /dev/zero > "$out"`}\n`);
     chmodSync(stub, 0o755);
-    const result = spawnSync('sh', ['-c', command], { env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home }, encoding: 'utf8' });
+    const result = spawnSync('sh', ['-c', command], { env: envOf(home, `${bin}:/usr/bin:/bin`), encoding: 'utf8' });
     return { home, result };
   }
 
@@ -392,7 +469,7 @@ describe('the command that copies a file (a real shell, a pretend curl)', () => 
     mkdirSync(join(home, 'Inputs', 'job-7'), { recursive: true });
     writeFileSync(join(home, 'Inputs', 'job-6', 'a.zip'), 'x');
     writeFileSync(join(home, 'Inputs', 'job-7', 'b.zip'), 'x');
-    const result = spawnSync('sh', ['-c', removeCommand('job-6')], { env: { PATH: '/usr/bin:/bin', HOME: home }, encoding: 'utf8' });
+    const result = spawnSync('sh', ['-c', removeCommand('job-6')], { env: envOf(home), encoding: 'utf8' });
     expect(result.status).toBe(0);
     expect(existsSync(join(home, 'Inputs', 'job-6'))).toBe(false);
     expect(readFileSync(join(home, 'Inputs', 'job-7', 'b.zip'), 'utf8')).toBe('x');
@@ -400,8 +477,47 @@ describe('the command that copies a file (a real shell, a pretend curl)', () => 
     const outside = mkdtempSync(join(dir, 'outside-'));
     writeFileSync(join(outside, 'keep.txt'), 'keep');
     spawnSync('ln', ['-s', outside, join(home, 'Inputs', 'job-8')]);
-    spawnSync('sh', ['-c', removeCommand('job-8')], { env: { PATH: '/usr/bin:/bin', HOME: home } });
+    spawnSync('sh', ['-c', removeCommand('job-8')], { env: envOf(home) });
     expect(readFileSync(join(outside, 'keep.txt'), 'utf8')).toBe('keep');
+  });
+});
+
+describe('a link where the copy goes (CodeRabbit on #1094)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'link-'));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  const withCurl = (home: string) => {
+    const bin = mkdtempSync(join(dir, 'bin-'));
+    writeFileSync(join(bin, 'curl'), '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\nhead -c 5 /dev/zero > "$out"\n');
+    chmodSync(join(bin, 'curl'), 0o755);
+    return envOf(home, `${bin}:/usr/bin:/bin`);
+  };
+
+  it('an `Inputs` folder that is a link to Outputs is refused: nothing is copied where results are handed over', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    mkdirSync(join(home, 'Outputs'), { recursive: true });
+    spawnSync('ln', ['-s', join(home, 'Outputs'), join(home, 'Inputs')]);
+    const result = spawnSync('sh', ['-c', copyCommand('job-9', 'a.zip', LINK, 5)], { env: withCurl(home), encoding: 'utf8' });
+    expect(result.status).toBe(3);
+    expect(existsSync(join(home, 'Outputs', 'job-9'))).toBe(false);
+  });
+
+  it('a link in the job’s own folder place, or removing through a linked `Inputs`, touches nothing outside', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const outside = mkdtempSync(join(dir, 'outside-'));
+    mkdirSync(join(outside, 'job-10'));
+    writeFileSync(join(outside, 'job-10', 'keep.txt'), 'keep');
+    spawnSync('ln', ['-s', outside, join(home, 'Inputs')]);
+    expect(spawnSync('sh', ['-c', copyCommand('job-10', 'a.zip', LINK, 5)], { env: withCurl(home) }).status).toBe(3);
+    spawnSync('sh', ['-c', removeCommand('job-10')], { env: envOf(home) });
+    expect(readFileSync(join(outside, 'job-10', 'keep.txt'), 'utf8')).toBe('keep');
+  });
+
+  it('a normal real `Inputs` folder still works', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    mkdirSync(join(home, 'Inputs'));
+    const result = spawnSync('sh', ['-c', copyCommand('job-11', 'a.zip', LINK, 5)], { env: withCurl(home), encoding: 'utf8' });
+    expect(result.status).toBe(0);
+    expect(statSync(join(home, 'Inputs', 'job-11', 'a.zip')).size).toBe(5);
   });
 });
 
@@ -415,9 +531,22 @@ describe('small rules', () => {
     expect(inputNameOf('report\u202Efdp.exe')).toBe('report fdp.exe');
     expect(inputNameOf('')).toBe('file');
     const long = `${'x'.repeat(300)}.xlsx`;
-    expect(inputNameOf(long)).toHaveLength(120);
+    expect(Buffer.byteLength(inputNameOf(long), 'utf8')).toBeLessThanOrEqual(200);
     expect(inputNameOf(long).endsWith('.xlsx')).toBe(true);
     expect(copiedPath('job-1', 'a/b.zip')).toBe('Inputs/job-1/b.zip');
+  });
+
+  it('a name is limited in bytes, not characters: 86 Chinese letters (258 bytes) would not fit a disk name (CodeRabbit on #1094)', () => {
+    const wide = `${'中'.repeat(120)}.docx`;
+    const name = inputNameOf(wide);
+    expect(Buffer.byteLength(name, 'utf8')).toBeLessThanOrEqual(200);
+    expect(name.endsWith('.docx')).toBe(true);
+    // never a half character
+    expect(name).not.toContain('\uFFFD');
+    expect(name.startsWith('中')).toBe(true);
+    // four-byte letters too, and a long ending with no dot at all
+    expect(Buffer.byteLength(inputNameOf('𠀀'.repeat(100)), 'utf8')).toBeLessThanOrEqual(200);
+    expect(Buffer.byteLength(inputNameOf('é'.repeat(300)), 'utf8')).toBeLessThanOrEqual(200);
   });
 
   it('a file’s short id reads as a number only when it is one', () => {
