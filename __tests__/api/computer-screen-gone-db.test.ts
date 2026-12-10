@@ -17,6 +17,7 @@ import { waitForLockWait } from '../helpers/wait-for-lock';
 import { giveComputer, handBack, handBackWhenScreenGone, recoverControl, remindWaitingJobs, requestHandover, screenIsGone, startJob, takeOver } from '@/lib/computer';
 import { authorizeHumanInput, beginTransition, CONTROL_TIMING, readControl } from '@/lib/computer-control';
 import { keepReportTold, reportsToTell } from '@/lib/computer-report';
+import { tellingsToTell } from '@/lib/computer-tellings';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -323,6 +324,36 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       const [needs] = await mine(jobId);
       expect(needs).toMatchObject({ kind: 'needs', waitingFor: 'signin' });
       expect(needs.screenYours).toBeUndefined();
+    });
+  });
+
+  describe('waits held back never take the places of the batch', () => {
+    it('a wait in a take over check does not keep a newer wait out of a batch of one', async () => {
+      const a = await running('checking');
+      await requestHandover(a.jobId, 'signin', NOW);
+      await takeOver(a.sara.brickId, a.sara.id, NOW);
+      await prisma.brickComputer.update({ where: { botId: a.sara.brickId }, data: { controlState: 'fencing', controlLeaseUntil: new Date(Date.now() + 60_000), takeOverCheck: null } });
+      await prisma.computerJob.update({ where: { id: a.jobId }, data: { stretchStarted: new Date(NOW.getTime() - 60 * 60_000) } });
+      const b = await running('free');
+      await requestHandover(b.jobId, 'signin', NOW);
+      await prisma.computerJob.update({ where: { id: b.jobId }, data: { stretchStarted: new Date(NOW.getTime() - 5 * 60_000) } });
+      const batch = (await reportsToTell(1, new Date(), { accepts: ACCEPTS })).filter((one) => one.jobId === a.jobId || one.jobId === b.jobId);
+      expect(batch.map((one) => one.jobId)).toEqual([b.jobId]);
+    });
+
+    it('a screen_back held back while its computer returns does not keep a newer telling out of a batch of one', async () => {
+      const old = await held(5, 'returning');
+      const row = await readControl(old.sara.brickId);
+      expect(await beginTransition(old.sara.brickId, 'human_ready', row?.epoch ?? 0, 'returning')).not.toBeNull();
+      await prisma.computerJobTelling.create({ data: { jobId: old.jobId, seq: 1, kind: 'screen_back', createdAt: new Date(NOW.getTime() - 60 * 60_000) } });
+      const young = await running('reminded');
+      await requestHandover(young.jobId, 'signin', NOW);
+      await prisma.computerJob.update({ where: { id: young.jobId }, data: { handoverUntold: false, stretchStarted: new Date(NOW.getTime() - 7 * 60_000) } });
+      expect(await remindWaitingJobs(NOW, 10)).toBe(1);
+      const told = await tellingsToTell(1, new Date(), ['screen_back', 'reminder']);
+      expect(told.map((one) => `${one.jobId}:${one.kind}`)).toEqual([`${young.jobId}:reminder`]);
+      // the held one stays pending, not stale
+      expect((await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId: old.jobId } })).staleAt).toBeNull();
     });
   });
 

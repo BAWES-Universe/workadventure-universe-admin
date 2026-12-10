@@ -571,7 +571,10 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
   const waitingRead = await prisma.computerJob.findMany({
     // Told whoever holds the screen (8 Dec) to a reader that says it knows `screen_yours`: a person who took over before they heard of the wait is still told once, and so is one whose screen was already theirs
     // (the phone notice is what brings them back). An older reader would say "Tap Take over" to a person who has the screen, so it is told a wait only while it is Brick's, as before
-    where: { status: 'waiting', ...(options.accepts?.includes('screen_yours') ? {} : { control: 'brick' as const }), waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null } },
+    where: { status: 'waiting', ...(options.accepts?.includes('screen_yours') ? {} : { control: 'brick' as const }), waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null },
+      // A take over whose check is still running is left out BEFORE the batch is filled (see `checking` below): older waits in a check must not keep a newer wait that can be told out of it
+      NOT: { control: 'person', bot: { computer: { is: { controlState: 'fencing', controlLeaseUntil: { not: null, gt: new Date() }, OR: [{ takeOverCheck: null }, { takeOverCheck: { not: 'blocked' } }] } } } },
+    },
     orderBy: [{ stretchStarted: 'asc' }, { id: 'asc' }],
     take: size,
     // The computer's state comes with the wait: "the screen is yours" is only true once the take over's fence was proved (`human_ready`); a take over that is blocked (`fencing`) refuses input
