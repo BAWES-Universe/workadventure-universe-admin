@@ -118,6 +118,9 @@ export type CopyFailure = 'folder' | 'download' | 'size' | 'machine' | 'gone' | 
 const EXIT: Record<number, CopyFailure> = { 3: 'folder', 4: 'download', 5: 'size', 6: 'download' };
 export const failureOfExit = (code: number): CopyFailure => EXIT[code] ?? 'machine';
 
+/** How long one download may take on the computer, in seconds (the curl way and the python way): under the 240 s Orbit waits for the copy, so a download never lands after the job's cleanup. */
+export const COPY_DEADLINE_SECONDS = 200;
+
 /**
  * The command that copies ONE file into the job's own folder. The link and the name are single-quoted (`shellQuote`) and made of plain characters, so they are text and never a command.
  * It downloads into a part file, checks the size is exactly what Orbit recorded (a file that changed, or was cut, is not used), only then gives it its name (mode 600: nothing runs from it).
@@ -144,8 +147,10 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
     '  curl -fsSL --proto "=https" --proto-redir "=https" --max-redirs 5 --connect-timeout 20 --max-time 200 --max-filesize "$max" -o "$p" -- "$u" >/dev/null 2>&1 || { rm -f -- "$p"; exit 4; }',
     'elif command -v python3 >/dev/null 2>&1; then',
     '  P_URL="$u" P_OUT="$p" P_MAX="$max" python3 - <<\'PY\' >/dev/null 2>&1 || { rm -f -- "$p"; exit 4; }',
-    'import os, sys, urllib.request',
+    'import os, sys, time, urllib.request',
     'url, out, cap = os.environ["P_URL"], os.environ["P_OUT"], int(os.environ["P_MAX"])',
+    // The whole download has a time of its own (curl's --max-time does the same): a slow read that never stalls for 60 s still ends, before Orbit's own wait and the job's cleanup
+    `end = time.monotonic() + float(os.environ.get("P_DEADLINE", "${COPY_DEADLINE_SECONDS}"))`,
     'if not url.startswith("https://"): sys.exit(1)',
     // The same rule as curl\'s (https only, a few redirects): a redirect to another scheme is refused, never followed
     'class Https(urllib.request.HTTPRedirectHandler):',
@@ -156,6 +161,7 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
     'got = 0',
     'with urllib.request.build_opener(Https).open(url, timeout=60) as r, open(out, "wb") as f:',
     '    while True:',
+    '        if time.monotonic() > end: sys.exit(1)',
     '        b = r.read(65536)',
     '        if not b: break',
     '        got += len(b)',
