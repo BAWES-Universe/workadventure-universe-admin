@@ -93,7 +93,9 @@ CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING G
 -- removes copies in the same statement, is never in its way), and the pages deleted by the same statement are read from the statement's own
 -- rows, so two copies in a row that go together lose nothing. A copy that already has a list is left alone. At most 101 entries are kept, nearest
 -- last (101 means "too deep").
-CREATE OR REPLACE FUNCTION "artifacts_keep_copy_ancestors"() RETURNS trigger AS $$
+-- enable_seqscan is off inside the function: every statement of it has an index path (primary key or copied_from_id), and a plan cached while the
+-- table was empty (after a bulk load in the same session) would otherwise stay a sequential scan for every copy (Opus L25)
+CREATE OR REPLACE FUNCTION "artifacts_keep_copy_ancestors"() RETURNS trigger SET enable_seqscan = off AS $$
 DECLARE
   deleted_ids TEXT[];
   deleted JSONB;
