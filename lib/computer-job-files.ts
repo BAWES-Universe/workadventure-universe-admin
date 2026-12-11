@@ -214,8 +214,8 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
  */
 const eraseFolderLines = (): string[] => [
   `find "$d" -mindepth 1 -maxdepth 1 ! -name ${JOB_FOLDER_MARK} -exec rm -rf -- {} + 2>/dev/null`,
-  'rest=$(ls -A "$d" 2>/dev/null)',
-  `if [ -z "$rest" ] || [ "$rest" = ${JOB_FOLDER_MARK} ]; then rm -f -- "$d/${JOB_FOLDER_MARK}"; rmdir "$d" 2>/dev/null; fi`,
+  // The folder is looked into AND answers: a look that fails (a folder that can be written and searched but not read) shows nothing, and nothing shown is not "empty", so the mark stays
+  `if rest=$(ls -A "$d" 2>/dev/null) && { [ -z "$rest" ] || [ "$rest" = ${JOB_FOLDER_MARK} ]; }; then rm -f -- "$d/${JOB_FOLDER_MARK}"; rmdir "$d" 2>/dev/null; fi`,
 ];
 
 /**

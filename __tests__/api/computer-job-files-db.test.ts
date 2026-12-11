@@ -1879,6 +1879,18 @@ describe('the copy folders no job owns any more (CodeRabbit round 6 on #1094: a 
     expect(existsSync(join(home, 'Inputs', stuck))).toBe(false);
   });
 
+  (asRoot ? it.skip : it)('a folder that cannot be read keeps its mark (a failed look is not an empty folder), so the next sweep still finds it', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const hidden = randomUUID();
+    folder(home, hidden);
+    // writable and searchable, but not readable: nothing can be listed in it
+    chmodSync(join(home, 'Inputs', hidden), 0o300);
+    expect(take([hidden], home)).toBe(3);
+    chmodSync(join(home, 'Inputs', hidden), 0o700);
+    expect(existsSync(join(home, 'Inputs', hidden, JOB_FOLDER_MARK))).toBe(true);
+    expect(listed(home)).toEqual({ status: 0, names: [hidden] });
+  });
+
   it('the mark goes last in the job\'s own removal too, and a repeat of it keeps and renews its own end mark while it clears the old marks of others', () => {
     const home = mkdtempSync(join(dir, 'home-'));
     const jobId = randomUUID();
