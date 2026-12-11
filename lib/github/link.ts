@@ -90,6 +90,12 @@ export interface WorkflowCheckAnswer {
   ask: boolean;
   /** Nothing may run: the words the Brick reads (Off, a key, or Universe couldn't be sure). */
   stop?: string;
+  /**
+   * Universe could not finish the check (the sign-in is due or needs Reconnect, or GitHub could not be read just now). Present only as `true`, never as
+   * `false`, and only together with `ask: false`: a bot server that does not know this field reads the answer exactly as before, and one that
+   * finds it missing reads the check as done. The card may say the check could not finish; the call itself checks again and asks if it must.
+   */
+  unchecked?: true;
 }
 
 /**
@@ -168,13 +174,13 @@ async function checkCall(
   const repo = repoOfCall(input.name, args);
   // Only looking: a sign-in that is due for renewal is never renewed here (GitHub turns the old one off, and nothing was approved yet)
   const token = await tokenForRepo(input.connectionId, repo, fetchImpl, { renew: false });
-  // No token now (or none without a renewal): the call itself says why (and shows its card) and classifies the change again, so nothing is added here
-  if (token.status !== 'ok') return answer({ ask: false });
+  // No token now (or none without a renewal): the call itself says why (and shows its card) and classifies the change again, so the card gets no extra line, but it can say the check did not finish
+  if (token.status !== 'ok') return answer({ ask: false, unchecked: true });
   const plan = await workflowPlan({ token: token.token, usesKey: token.repoKey === true, name: input.name, args, judge: input.judge, brick: input.botName, repo, approved: async () => null }, fetchImpl);
   if ('stop' in plan) {
     // Asks first with no card yet: that is the card's to ask. A read that failed is the call's own answer, said when it runs
     if (plan.why === 'ask') return answer({ ask: true });
-    if (plan.why === 'failed') return answer({ ask: false });
+    if (plan.why === 'failed') return answer({ ask: false, unchecked: true });
     return answer({ ask: false, stop: plan.stop.text });
   }
   return answer({ ask: plan.ask });

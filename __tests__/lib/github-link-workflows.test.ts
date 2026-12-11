@@ -423,4 +423,21 @@ describe('check mode (the gate, before its card)', () => {
     choices.set('github_change_workflows', 'rightAway');
     expect(await metaOf(gitHub(), WORKFLOW_COMMIT)).toEqual({ ask: false });
   });
+
+  it('says the check could not finish (unchecked) when the sign-in is due or needs Reconnect, and never when it did finish', async () => {
+    expect(await metaOf(gitHub(), WORKFLOW_COMMIT)).not.toHaveProperty('unchecked');
+    expect(await metaOf(gitHub(), CODE_COMMIT)).not.toHaveProperty('unchecked');
+    for (const outcome of [{ status: 'unavailable' }, { status: 'reconnect', reason: 'GitHub asked for a new sign-in' }]) {
+      (gitHubToken as jest.Mock).mockResolvedValueOnce(outcome);
+      const github = gitHub();
+      // ask stays false (an old bot server reads it as before) and nothing is sent
+      expect(await metaOf(github, WORKFLOW_COMMIT)).toEqual({ ask: false, unchecked: true });
+      expect(sent(github)).toHaveLength(0);
+    }
+  });
+
+  it('says unchecked when GitHub could not be read for the check', async () => {
+    const down = jest.fn(async () => new Response('{}', { status: 401 })) as unknown as typeof fetch & jest.Mock;
+    expect(await metaOf(down, MERGE)).toEqual({ ask: false, unchecked: true });
+  });
 });
