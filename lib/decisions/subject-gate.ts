@@ -44,10 +44,11 @@ export interface SubjectGate {
    * versions to check, because a job would otherwise end as done with nothing delivered.
    *
    * The hand-over is AT LEAST ONCE: a worker that dies after this succeeds, or whose call outlasts its deadline, is followed by another
-   * that hands the same job over again. So this must be idempotent on (jobId, fingerprint).
+   * that hands the same job over again. So this must be idempotent on (jobId, claim); and a job decided again under a newer route is handed over
+   * again with a HIGHER claim, which replaces the older verdict for that job (the job record ends with the same one).
    *
    * It must also be FENCED at the point of writing: inside the same transaction that writes the verdict, call `engine.verifyHandOver(committed,
-   * tx)` and write nothing (throw) when it says no. That check requires the route to still be the slot's live one and takes a share lock on the job row and the slot row, so a promote, a roll
+   * decisionStoreFor(tx))` and write nothing (throw) when it says no. That check requires the route to still be the slot's live one and takes a share lock on the job row and the slot row, so a promote, a roll
    * back or a re-claim cannot slip in between the check and the write. A check made earlier, or by the engine alone, cannot close that window.
    */
   commit(committed: CommittedVerdict): Promise<void>;

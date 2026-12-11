@@ -277,6 +277,56 @@ describe('CR: a hand-over is fenced against a route that was replaced', () => {
   });
 });
 
+describe('Opus: a promote right after a delivered hand-over (which verdict wins)', () => {
+  it('the job is decided again under the new route; the later claim is the verdict that counts, and it is the one the job ends with', async () => {
+    const world = await live();
+    const next = await second(world);
+    await world.config.validate('discover-check', next.id, 'a');
+    // The listing side's rule: per job, the verdict with the highest claim wins
+    const applied = new Map<string, { claim: number; kind: string; revisionId: string }>();
+    const original = world.gate.commit.bind(world.gate);
+    let promoted = false;
+    world.gate.commit = async (committed) => {
+      await original(committed);
+      const held = applied.get(committed.jobId);
+      if (!held || committed.claim > held.claim) applied.set(committed.jobId, { claim: committed.claim, kind: committed.verdict.kind, revisionId: committed.revisionId });
+      if (!promoted) {
+        promoted = true;
+        await world.config.promote('discover-check', 'evidence', 'a'); // lands after the hand-over was delivered, before the job was marked done
+      }
+    };
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'dropped' });
+    expect((await world.engine.runDue('discover-check')).map((outcome) => outcome.kind)).toEqual(['committed']);
+    expect(world.gate.commits).toHaveLength(2);
+    expect(world.gate.commits[1].claim).toBeGreaterThan(world.gate.commits[0].claim);
+    expect(world.gate.commits[1].revisionId).toBe(next.id);
+    // What the listing side holds is what the engine's own record holds: the later claim, under the new route
+    const job = await world.store.getJob('job-1');
+    expect(applied.get('job-1')).toMatchObject({ claim: world.gate.commits[1].claim, revisionId: next.id });
+    expect(job?.verdict?.kind).toBe(applied.get('job-1')?.kind);
+    expect(job?.claim).toBe(world.gate.commits[1].claim);
+  });
+});
+
+describe('Opus: a replaced route\'s finding stays on the log', () => {
+  it('the log row for a job sent back keeps the kind and severity the replaced route found', async () => {
+    const world = makeWorld();
+    world.gate.put(subjectOf('v1', SEVERE));
+    await world.goLive('discover-check', 'prov-a', 'model-a');
+    const next = await second(world);
+    await world.config.validate('discover-check', next.id, 'a');
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    world.engine.repinAfterChange = async () => undefined; // the repin has not run yet when the worker gets here
+    world.gate.beforeRecheck = async () => {
+      world.gate.beforeRecheck = null;
+      await world.config.promote('discover-check', 'evidence', 'a');
+    };
+    await world.engine.runNext('discover-check');
+    expect(world.store.logs.at(-1)).toMatchObject({ verdict: 'stale', reasonCode: 'revision_replaced.not_listed.severe' });
+  });
+});
+
 describe('CR: a gate must be able to take a verdict', () => {
   it('the deny-all gate has a hand-over that refuses, and reads nothing', async () => {
     await expect(denyAllGate.commit({ jobId: 'j', claim: 1, revisionId: 'r', slot: 'discover-check', subjectRef: 's', fingerprint: 'f', verdict: { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: null, retry: false } })).rejects.toThrow('deny_all_gate');

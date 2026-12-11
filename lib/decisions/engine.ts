@@ -318,7 +318,10 @@ export function createEngine(deps: EngineDeps) {
       // may have run before this worker got here and so skipped it). A watching job just ends.
       if (job.mode === 'live') {
         if (!(await move({ status: 'waiting', revisionId: null, verdict: null }))) return { kind: 'dropped', jobId: job.id };
-        await record(job, revision.id, { verdict: 'stale', reasonCode: 'revision_replaced', result: deciding });
+        // The replaced route's own finding stays on the log (its kind and severity as a code), so an audit can see what it found
+        const found: Verdict | null = kept ?? (primary ? decideVerdict({ held, primary, fallback }) : null);
+        const foundCode = found ? `revision_replaced.${found.kind}${found.severity ? `.${found.severity}` : ''}` : 'revision_replaced';
+        await record(job, revision.id, { verdict: 'stale', reasonCode: foundCode, result: deciding });
         return { kind: 'stale', jobId: job.id, reasonCode: 'revision_replaced' };
       }
       return dropAsStale(revision.id, 'revision_replaced', deciding);
@@ -381,11 +384,12 @@ export function createEngine(deps: EngineDeps) {
 
   /**
    * For the listing side's `commit`: is this hand-over still from the worker that holds the job, on the route the job is pinned to? Call it
-   * INSIDE the transaction that writes the verdict, passing that transaction's store (the job tables are in the same database): the check
+   * INSIDE the transaction that writes the verdict, passing that transaction's store (`decisionStoreFor(tx)`; required, because a check made outside
+   * a transaction takes its locks and gives them back at once): the check
    * also requires the job's route to still be the slot's live one, and takes a share lock on the job row and the slot row, so a repin, a re-claim,
    * a promote or a roll back cannot commit until the verdict is written or refused.
    */
-  async function verifyHandOver(committed: Pick<CommittedVerdict, 'jobId' | 'claim' | 'revisionId'>, within: Pick<DecisionStore, 'confirmOwner'> = store): Promise<boolean> {
+  async function verifyHandOver(committed: Pick<CommittedVerdict, 'jobId' | 'claim' | 'revisionId'>, within: Pick<DecisionStore, 'confirmOwner'>): Promise<boolean> {
     return within.confirmOwner(committed.jobId, committed.claim, committed.revisionId);
   }
 

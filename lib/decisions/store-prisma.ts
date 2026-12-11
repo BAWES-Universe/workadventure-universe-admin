@@ -207,3 +207,10 @@ function build(db: Db): DecisionStore {
 
 /** The Prisma-backed store. A transaction here runs the work on one connection, so a promote or a roll back moves its pointers and states together. */
 export const prismaDecisionStore: DecisionStore = build(prisma);
+
+/**
+ * The store working inside a Prisma transaction the CALLER owns. The listing side writes its verdict in its own transaction (`prisma.$transaction(async (tx) => ...)`);
+ * `engine.verifyHandOver(committed, decisionStoreFor(tx))` inside that same transaction takes the share locks that keep a promote, a roll back,
+ * a repin or a re-claim from committing until the verdict is written. Only for the fence: see docs/decisions/README.md for what not to do in that transaction.
+ */
+export const decisionStoreFor = (tx: Prisma.TransactionClient): DecisionStore => build(tx);

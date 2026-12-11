@@ -22,12 +22,19 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 - `load` hands over a version that is On Discover (scope `on-discover`), or refuses.
 - `recheck` is asked right before anything is committed: still On Discover, still the same version (fingerprint), hold status as of now.
 - `commit` (required) hands on a verdict. **Hand-over is at least once.** A commit that fails is tried again later, and a commit whose
-  answer was lost can arrive twice. The listing side must make `commit` idempotent on `(jobId, fingerprint)`.
-- **Fence at the write.** `commit` must call `engine.verifyHandOver(committed, tx)` inside the same transaction that writes the verdict,
-  and write nothing when it returns false. The check requires the job's route to still be the slot's live one (so it is false the moment a
-  promote or roll back commits, before any repin) and takes a share lock on the job and the slot row, so a promote, a roll back or a
-  re-claim cannot commit between the check and the write. The engine's own checks before calling `commit` cannot close that window; this one does.
+  answer was lost can arrive twice. The listing side must make `commit` idempotent on `(jobId, claim)`.
+- **Which verdict wins.** A job can be decided more than once: a promote or roll back right after a delivered hand-over sends the job back
+  in line, and the new route decides it again under a higher claim. The verdict with the HIGHER claim for the same job replaces the older
+  one, and the job record ends with that same verdict, so the listing side and the engine's record agree. A lower or equal claim changes nothing.
+- **Fence at the write.** `commit` must call `engine.verifyHandOver(committed, decisionStoreFor(tx))` inside the SAME Prisma transaction
+  (`prisma.$transaction(async (tx) => ...)`) that writes the verdict, and write nothing when it returns false. The store argument is required
+  on purpose: a check made outside a transaction takes its locks and gives them back at once. The check requires the job's route to still be the
+  slot's live one (so it is false the moment a promote or roll back commits, before any repin) and takes a share lock on the job row and the
+  slot row, so a promote, a roll back, a repin or a re-claim cannot commit between the check and the write.
   The payload carries `claim` and `revisionId` for this. The claim counts up on every claim and whenever anyone but the worker moves the job.
+- **Inside that transaction, do not:** update `decision_jobs` or `decision_slots`, call `engine.enqueue`, or take locks on listing rows that a
+  promote, a repin or another listing writer could need while waiting on this one. Two share-lock holders that both try to write the same row
+  would deadlock; keep the transaction to the verify and the listing write, and keep it short.
 
 In production `denyAllGate` is wired, so the engine reads nothing (and its hand-over refuses) until the listing work (brief 3) replaces it.
 

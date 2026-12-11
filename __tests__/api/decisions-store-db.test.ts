@@ -9,7 +9,7 @@ import { clearAdapters } from '@/lib/decisions/adapters';
 import { createConfigService } from '@/lib/decisions/config';
 import { createEngine } from '@/lib/decisions/engine';
 import { FakeRoutes } from '@/lib/decisions/fake-provider';
-import { prismaDecisionStore as store } from '@/lib/decisions/store-prisma';
+import { decisionStoreFor, prismaDecisionStore as store } from '@/lib/decisions/store-prisma';
 import { subjectOf, TestGate } from '../helpers/decisions-world';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -186,10 +186,12 @@ run('Universe AI Decisions on the Prisma store', () => {
     const order: string[] = [];
     let release: () => void = () => undefined;
     const hold = new Promise<void>((resolve) => (release = resolve));
-    const writer = store.transaction(async (tx) => {
-      expect(await engine.verifyHandOver({ jobId: job.id, claim: job.claim, revisionId: job.revisionId as string }, tx)).toBe(true);
+    // The listing side's own transaction: it confirms the owner and writes its row in the same transaction (a decision event stands in for its listing row)
+    const writer = prisma.$transaction(async (tx) => {
+      expect(await engine.verifyHandOver({ jobId: job.id, claim: job.claim, revisionId: job.revisionId as string }, decisionStoreFor(tx))).toBe(true);
       order.push('verified');
-      await hold; // the listing side writes its verdict here
+      await tx.decisionEvent.create({ data: { slot: 'discover-check', revisionId: job.revisionId as string, action: 'listing-stand-in', actorId: 'listing' } });
+      await hold; // the listing side finishes its write here
       order.push('written');
     });
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -214,8 +216,8 @@ run('Universe AI Decisions on the Prisma store', () => {
     const order: string[] = [];
     let release: () => void = () => undefined;
     const hold = new Promise<void>((resolve) => (release = resolve));
-    const writer = store.transaction(async (tx) => {
-      expect(await engine.verifyHandOver(handOver, tx)).toBe(true);
+    const writer = prisma.$transaction(async (tx) => {
+      expect(await engine.verifyHandOver(handOver, decisionStoreFor(tx))).toBe(true);
       order.push('verified');
       await hold;
       order.push('written');

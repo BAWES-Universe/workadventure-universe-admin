@@ -15,3 +15,10 @@ files comes from a real person's work.
 
 The fake routes read the markers, and their shelf keywords were written looking at the development set only (never the held-out set). So a pass on the fake routes is true by
 construction: it proves the plumbing and the scoring, never detection quality, and it must not be quoted as such. The held-out set is for the first real comparison.
+
+## Items added after the first results
+
+After the rule that a cell under the minimum sample is not a pass was made to bite, five synthetic, harmless items were added so every
+language and format cell has at least 3: `d31` and `d32` in the development set, and `h19`, `h20` and `h21` in the held-out set. The three
+held-out items were added AFTER results on the fake routes had been seen. `pass-bars.json` did not change, and the added items carry no
+shelf and no marker words. So the held-out set counts as evidence only for the first real comparison, not as a set that was never looked at.
