@@ -379,6 +379,12 @@ describe('restoring a copy on a computer', () => {
       expect((await runCold(emptyTarget('target-way-reset'), 'restore', { url: url(), token, sha256: sha(archive) }, { UNIVERSE_COLD_WAIT: '1' })).stdout).toBe('restored=0 reason=unreadable phase=peek\n');
     });
 
+    it('ignores a wait setting that is not a number (the default five minutes is used) and never goes below half a second or above five minutes', async () => {
+      goodArchive();
+      const done = await runCold(emptyTarget('target-way-badwait'), 'restore', { url: url(), token, sha256: sha(archive) }, { UNIVERSE_COLD_WAIT: 'soon' });
+      expect(done.stdout).toMatch(/restored=1 /);
+    });
+
     it.each([[404], [429], [500], [503]] as const)('says http_%i for that status', async (status) => {
       goodArchive();
       refusal = { from: 1, status };

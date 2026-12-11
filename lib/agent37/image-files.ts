@@ -1787,7 +1787,12 @@ def prefix_for(names):
 def restore():
     cfg = json.load(sys.stdin)
     # How long a request or a read may wait for the other side: five minutes (the tests that run it in a folder of their own shorten it)
-    WAIT = float(os.environ.get("UNIVERSE_COLD_WAIT", "300")) if os.environ.get("UNIVERSE_COLD_HOME") else 300
+    WAIT = 300.0
+    if os.environ.get("UNIVERSE_COLD_HOME"):
+        try:
+            WAIT = min(300.0, max(0.5, float(os.environ.get("UNIVERSE_COLD_WAIT", "300"))))
+        except ValueError:
+            WAIT = 300.0
     # Straight to Orbit: the computer has the open internet and no proxy, so whatever proxy settings the environment carries are not used
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     # Its own name on all three downloads: the stock Python client name (Python-urllib) is refused at Cloudflare's edge in front of Orbit (error 1010) before Orbit sees the request

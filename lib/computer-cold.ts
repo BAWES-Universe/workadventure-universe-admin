@@ -647,11 +647,13 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
   }, 'restoring');
 }
 
-/** After a return that went well and a newer plain copy exists, the cold copies are not needed any more. Never throws. */
+/** After a return that went well, on the newest copy, and a newer plain copy exists, the cold copies are not needed any more. Never throws. */
 export async function dropColdCopiesIfNewer(botId: string): Promise<void> {
   try {
-    const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { packedAt: true, returnedAt: true, machine: true } });
+    const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { packedAt: true, returnedAt: true, machine: true, olderCopyUsed: true } });
     if (!row || !row.returnedAt || row.machine === 'cold' || row.machine === 'packing' || row.machine === 'restoring') return;
+    // The computer came back on an OLDER copy (the newest one failed, perhaps only by a network break): the newest copy has files this one does not, so a plain save made from it must not delete it
+    if (row.olderCopyUsed) return;
     await pruneArchives(botId, null, new Date(), 0);
   } catch (error) {
     console.error('[Computer] Could not drop old cold copies:', words(error));

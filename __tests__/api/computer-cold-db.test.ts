@@ -1251,6 +1251,29 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(bucket.objects.size).toBe(0);
     });
 
+    it('a return on the OLDER copy keeps every cold copy through a plain save: the newest copy has files the computer does not, and a network break must not end with it deleted', async () => {
+      const brick = await idleBrick();
+      const older = await storeArchive(brick.botId, new Response('older').body as ReadableStream<Uint8Array>);
+      await markVerified(older.id, 5);
+      const newer = await storeArchive(brick.botId, new Response('newer').body as ReadableStream<Uint8Array>);
+      await markVerified(newer.id, 5);
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'cold', providerRef: null } });
+      // The newest copy breaks off while it is read (a copy problem, not the way), so the older one is used
+      provider.restoreResults = [{ ok: false, reason: 'download', phase: 'unpack', ms: 1 }];
+      const started = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW);
+      expect(started.ok).toBe(true);
+      expect(await row(brick.botId)).toMatchObject({ machine: 'working', olderCopyUsed: true });
+      if (started.ok) {
+        const { finishJob } = await import('@/lib/computer');
+        await finishJob(started.job.id, 'done', NOW);
+      }
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { updatedAt: new Date(NOW.getTime() - 10 * 60_000) } });
+      await sweepComputers(new Date(NOW.getTime() + 10 * 60_000));
+      // A plain copy was saved from the computer, and both cold copies are still there
+      expect(provider.calls.some((call) => call.name === 'saveFiles')).toBe(true);
+      expect(await prisma.computerArchive.count({ where: { botId: brick.botId, state: 'verified' } })).toBe(2);
+    });
+
     it('says it is alive while a copy is being restored for a return, so a slow return is not taken for a stopped server', async () => {
       const brick = await idleBrick();
       await packAway(brick.botId, provider, NOW);
