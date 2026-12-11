@@ -13,6 +13,7 @@ import { readOutsideManifest, type OutsideManifest } from '@/lib/computer-outsid
 import {
   archiveById,
   archiveBytes,
+  coldHoldKey,
   deleteAllArchives,
   removeStrayCopies,
   STORAGE_DELETION_ALERT_MS,
@@ -611,11 +612,15 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
       if (result.ok) {
         const ms = Date.now() - started;
         // Only while this run still holds the claim: one that was taken over (its computer removed meanwhile) must not mark the Brick awake on a computer that is gone
+        // Held before the Brick is marked back: a hold that could not be written ends the return (it is tried again), never a computer on the older copy with its newest copy left to a plain save
+        if (at > 0) await prisma.appSetting.upsert({ where: { key: coldHoldKey(botId) }, create: { key: coldHoldKey(botId), value: { at: new Date().toISOString(), newest: archives[0].id, used: archive.id } }, update: { value: { at: new Date().toISOString(), newest: archives[0].id, used: archive.id } } });
         const done = await prisma.brickComputer.updateMany({
           where: { botId, machine: 'restoring', packStage: 'returning', packClaimId: claimId },
           data: { machine: 'waking', packStage: null, packClaimedAt: null, olderCopyUsed: at > 0, restoredFrom: at > 0 ? archive.createdAt : null, returnedAt: new Date(), returnMs: ms },
         });
         if (done.count !== 1) throw new ColdError('The return was taken over', 'busy');
+        // The newest copy is on the computer again: nothing is held any more
+        if (at === 0) await prisma.appSetting.deleteMany({ where: { key: coldHoldKey(botId) } }).catch((error) => console.error('[Computer] Could not end the hold on a Brick\'s cold copies:', words(error)));
         if (at > 0) {
           Sentry.captureMessage('A computer came back from the older copy', { level: 'warning', tags: { area: 'computer', step: 'cold_return' }, extra: { botId, newest: archives[0].id, used: archive.id, reason: lastReason } });
         }
@@ -650,10 +655,11 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
 /** After a return that went well, on the newest copy, and a newer plain copy exists, the cold copies are not needed any more. Never throws. */
 export async function dropColdCopiesIfNewer(botId: string): Promise<void> {
   try {
-    const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { packedAt: true, returnedAt: true, machine: true, olderCopyUsed: true } });
+    const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { packedAt: true, returnedAt: true, machine: true } });
     if (!row || !row.returnedAt || row.machine === 'cold' || row.machine === 'packing' || row.machine === 'restoring') return;
-    // The computer came back on an OLDER copy (the newest one failed, perhaps only by a network break): the newest copy has files this one does not, so a plain save made from it must not delete it
-    if (row.olderCopyUsed) return;
+    // A return had to use an OLDER copy (the newest one failed, perhaps only by a network break): the newest copy has files this computer lacks, so no plain save deletes it. The hold is on the copies, in
+    // a row of its own, not on the warning the person is shown (that is rewritten at every start); it ends when a later return on the newest copy works or the copies are deleted
+    if (await prisma.appSetting.findUnique({ where: { key: coldHoldKey(botId) }, select: { key: true } })) return;
     await pruneArchives(botId, null, new Date(), 0);
   } catch (error) {
     console.error('[Computer] Could not drop old cold copies:', words(error));

@@ -31,7 +31,7 @@ import { saveServerLimits } from '@/lib/bot-limits';
 import * as meter from '@/lib/meter';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { bringBackFromCold, coldReturnProven, coldStatus, coldStep, heartbeat, isWayFailure, packAway, restoreDrill, STUCK_MS } from '@/lib/computer-cold';
+import { bringBackFromCold, coldReturnProven, deleteColdCopies, coldStatus, coldStep, heartbeat, isWayFailure, packAway, restoreDrill, STUCK_MS } from '@/lib/computer-cold';
 import { readOutsideManifest } from '@/lib/computer-outside';
 import { computerView, giveComputer, startJob, sweepComputers } from '@/lib/computer';
 import { finishOutside, purgeBrick } from '@/lib/brick-purge';
@@ -39,7 +39,7 @@ import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { listDeletedBricks } from '@/lib/brick-default';
 import { computerReadiness } from '@/lib/computer-readiness';
 import { CopyOutcomeUnknown } from '@/lib/agent37/saved-copies';
-import { archiveById, deleteAllArchives, markVerified, removeBrickObjects, mintDownloadToken, pruneArchives, removeStrayCopies, setArchiveStoreForTests, setStrayPassForTests, setWriteLimitForTests, storageDeletionsWaiting, storeArchive, STORAGE_DELETION_ALERT_MS, STRAY_CURSOR_KEY, verifiedArchives } from '@/lib/computer-archives';
+import { archiveById, coldHoldKey, deleteAllArchives, markVerified, removeBrickObjects, mintDownloadToken, pruneArchives, removeStrayCopies, setArchiveStoreForTests, setStrayPassForTests, setWriteLimitForTests, storageDeletionsWaiting, storeArchive, STORAGE_DELETION_ALERT_MS, STRAY_CURSOR_KEY, verifiedArchives } from '@/lib/computer-archives';
 import { GET as download } from '@/app/api/computer/archives/[id]/download/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -1251,7 +1251,7 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(bucket.objects.size).toBe(0);
     });
 
-    it('a return on the OLDER copy keeps every cold copy through a plain save: the newest copy has files the computer does not, and a network break must not end with it deleted', async () => {
+    it('a return on the OLDER copy holds every cold copy through plain saves: the newest copy has files the computer does not, and a network break must not end with it deleted, even after the warning is cleared', async () => {
       const brick = await idleBrick();
       const older = await storeArchive(brick.botId, new Response('older').body as ReadableStream<Uint8Array>);
       await markVerified(older.id, 5);
@@ -1272,6 +1272,43 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       // A plain copy was saved from the computer, and both cold copies are still there
       expect(provider.calls.some((call) => call.name === 'saveFiles')).toBe(true);
       expect(await prisma.computerArchive.count({ where: { botId: brick.botId, state: 'verified' } })).toBe(2);
+      // The hold is on the copies, not on the warning the person sees: when a later start has cleared that warning, the next save still leaves them
+      expect(await prisma.appSetting.findUnique({ where: { key: coldHoldKey(brick.botId) } })).not.toBeNull();
+      // (a later start finds the files saved after the return and clears it)
+      const later = new Date(NOW.getTime() + 20 * 60_000);
+      const saves = provider.calls.filter((call) => call.name === 'saveFiles').length;
+      const again = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Work again' }, later);
+      expect(again.ok).toBe(true);
+      expect(await row(brick.botId)).toMatchObject({ olderCopyUsed: false });
+      if (again.ok) {
+        const { finishJob } = await import('@/lib/computer');
+        await finishJob(again.job.id, 'done', later);
+      }
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { updatedAt: new Date(later.getTime() - 10 * 60_000) } });
+      await sweepComputers(new Date(later.getTime() + 10 * 60_000));
+      expect(provider.calls.filter((call) => call.name === 'saveFiles').length).toBeGreaterThan(saves);
+      expect(await prisma.computerArchive.count({ where: { botId: brick.botId, state: 'verified' } })).toBe(2);
+    });
+
+    it('the hold ends when a later return on the newest copy works (the plain save then drops the cold copies as usual), and when the Brick\'s copies are deleted', async () => {
+      const brick = await idleBrick();
+      await packAway(brick.botId, provider, NOW);
+      await prisma.appSetting.create({ data: { key: coldHoldKey(brick.botId), value: { at: NOW.toISOString() } } });
+      const started = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW);
+      expect(started.ok).toBe(true);
+      expect(await row(brick.botId)).toMatchObject({ olderCopyUsed: false });
+      expect(await prisma.appSetting.findUnique({ where: { key: coldHoldKey(brick.botId) } })).toBeNull();
+      if (started.ok) {
+        const { finishJob } = await import('@/lib/computer');
+        await finishJob(started.job.id, 'done', NOW);
+      }
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { updatedAt: new Date(NOW.getTime() - 10 * 60_000) } });
+      await sweepComputers(new Date(NOW.getTime() + 10 * 60_000));
+      expect(await prisma.computerArchive.count({ where: { botId: brick.botId } })).toBe(0);
+      // And deleting the copies takes the hold with them
+      await prisma.appSetting.create({ data: { key: coldHoldKey(brick.botId), value: { at: NOW.toISOString() } } });
+      await deleteColdCopies(brick.botId);
+      expect(await prisma.appSetting.findUnique({ where: { key: coldHoldKey(brick.botId) } })).toBeNull();
     });
 
     it('says it is alive while a copy is being restored for a return, so a slow return is not taken for a stopped server', async () => {

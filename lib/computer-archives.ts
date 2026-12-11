@@ -272,6 +272,12 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
  * writer is still out. The writer settles it itself (the purge marker, written first, makes it give up and say so in its row, and take its objects out),
  * or it goes stale and the next try takes it with its objects, so a purge that finds a row left is not done and an object that lands late is never missed.
  */
+/**
+ * The hold on a Brick's cold copies: written when a return had to use the OLDER copy (the newest one is not on the computer, so it holds files the computer lacks), and kept in its own row of the settings table
+ * (no schema of its own) until a later return on the newest copy works or the Brick's copies are deleted. While it stands, a plain save never deletes the cold copies (`dropColdCopiesIfNewer`).
+ */
+export const coldHoldKey = (botId: string): string => `cold-hold:${botId}`;
+
 export async function deleteAllArchives(botId: string, now: Date = new Date()): Promise<void> {
   const rows = (await prisma.computerArchive.findMany({ where: { botId } })).filter((row) => {
     const age = now.getTime() - row.createdAt.getTime();
@@ -280,7 +286,10 @@ export async function deleteAllArchives(botId: string, now: Date = new Date()): 
     if (row.state === 'failed' && row.failure === UNKNOWN_COPY_FAILURE && age <= UNKNOWN_COPY_HOLD_MS) return false;
     return true;
   });
-  if (rows.length === 0) return;
+  if (rows.length === 0) {
+    await prisma.appSetting.deleteMany({ where: { key: coldHoldKey(botId) } });
+    return;
+  }
   try {
     await store.remove(rows.flatMap((row) => [row.objectKey, `${row.objectKey}.new`]));
   } catch (error) {
@@ -295,6 +304,8 @@ export async function deleteAllArchives(botId: string, now: Date = new Date()): 
     const page = rows.slice(at, at + 200);
     await prisma.computerArchive.deleteMany({ where: { OR: page.map((row) => ({ id: row.id, state: row.state })) } });
   }
+  // Nothing is held any more once every copy is gone
+  if (!(await prisma.computerArchive.count({ where: { botId } }))) await prisma.appSetting.deleteMany({ where: { key: coldHoldKey(botId) } });
 }
 
 let strayPassMax = 20_000;
