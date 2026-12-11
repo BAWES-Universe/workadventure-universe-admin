@@ -259,6 +259,8 @@ export async function openSealedStream(key: string): Promise<{ stream: Readable;
   } catch (error) {
     // Only an answer that says the object is not there is about the copy; any other failure (the bucket is down, a key is wrong) says nothing about it and is thrown as it is
     const name = (error as { name?: string }).name;
+    // R2 answers 404 for a missing bucket too: that is the bucket's trouble (every copy is out of reach), not a copy that is missing, and an older copy would not be there either
+    if (name === 'NoSuchBucket') throw error;
     if (name === 'NoSuchKey' || name === 'NotFound' || (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404) throw new SavedCopyMissing();
     throw error;
   }
