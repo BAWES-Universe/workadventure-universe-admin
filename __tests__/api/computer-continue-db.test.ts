@@ -205,8 +205,11 @@ run('"try again" carries on in the same conversation (piece 8), in a real databa
 
     it('a successor that is gone when the answer is kept on the new key is no answer to write: nothing is written for it, and the person may ask again (CodeRabbit round 13)', async () => {
       const { sara, jobId: old } = await failedAsOurs('c-gone');
-      const first = await tryAgain(sara, old, minutes(6), { startKey: key() });
+      const k0 = key();
+      const first = await tryAgain(sara, old, minutes(6), { startKey: k0, acks: true });
       if (!first.ok) throw new Error('no continuation');
+      // the game confirmed it: the successor is an answer for the next ask
+      expect(await ackStart(sara.brickId, sara.id, k0)).toBe(true);
       const real = prisma.$transaction.bind(prisma) as (fn: (tx: unknown) => Promise<unknown>, options?: unknown) => Promise<unknown>;
       const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) =>
         typeof fn === 'function'
@@ -231,14 +234,14 @@ run('"try again" carries on in the same conversation (piece 8), in a real databa
       const k = key();
       let gone: Awaited<ReturnType<typeof tryAgain>>;
       try {
-        gone = await tryAgain(sara, old, minutes(7), { startKey: k });
+        gone = await tryAgain(sara, old, minutes(7), { startKey: k, acks: true });
       } finally {
         spy.mockRestore();
       }
       expect(gone).toMatchObject({ ok: false, reason: 'not_kept' });
       expect(await prisma.computerStartAttempt.count({ where: { botId: sara.brickId, personId: sara.id, startKey: k, jobId: first.job.id } })).toBe(0);
       // asked again, the job the first made is the answer
-      expect(await tryAgain(sara, old, minutes(8), { startKey: k })).toMatchObject({ ok: true, job: { id: first.job.id } });
+      expect(await tryAgain(sara, old, minutes(8), { startKey: k, acks: true })).toMatchObject({ ok: true, job: { id: first.job.id } });
     });
 
     it('two "try again" asks at the same moment make ONE job between them (the unique index), and both are answered with it', async () => {

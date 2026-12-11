@@ -1177,7 +1177,8 @@ async function seenStartAnswer(botId: string, personId: string, startKey: string
 }
 
 /** The answers of a start that are a REFUSAL of this ask, kept on its attempt (round 8, A1): not `earlier` (another start's job), not the key's own end (`expired`, `retired`, `stale_consent`), not one given before (`kept`). */
-const keptAsRefusal = (started: Started): boolean => !started.ok && !['earlier', 'expired', 'retired', 'stale_consent', 'kept'].includes(started.reason);
+// `not_kept` is retryable by its own words: it is never stored as the key's final answer (a retry of the key would be answered `not_kept` for good), so its attempt is closed and the next ask of the key starts again
+const keptAsRefusal = (started: Started): boolean => !started.ok && !['earlier', 'expired', 'retired', 'stale_consent', 'kept', 'not_kept'].includes(started.reason);
 
 /** How long a start that ended with no job is kept while other starts' answers wait on it (they answer `expired` all that time): about a week, far past any retry of the game. */
 export const DEAD_ANSWER_MS = 7 * 24 * 60 * 60_000;
@@ -1384,7 +1385,9 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
               // The successor's row is held FOR SHARE while the answer is written: its acknowledgement (an update of that row) waits for this transaction, so it either committed first (and is seen here: the successor is the answer) or comes after the answer was kept
               const wrote = await prisma.$transaction(async (tx) => {
                 const held = await tx.$queryRaw<Array<{ acked: Date | null }>>`SELECT "start_acked_at" AS acked FROM "computer_jobs" WHERE "id" = ${made.id} FOR SHARE`;
-                if (held[0]?.acked) return 'confirmed' as const;
+                // The successor was taken away meanwhile (its own first start removed it): no answer naming it is written (its foreign key would refuse it)
+                if (held.length === 0) return 'gone' as const;
+                if (held[0].acked) return 'confirmed' as const;
                 return (await answerAttemptIn(tx, ownKey, { jobId: made.id })) ? ('written' as const) : ('taken' as const);
               });
               if (wrote === 'confirmed') {
@@ -1392,7 +1395,11 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
                 if (reused) return { done: reused };
               }
               // Nothing written: another delivery of this key decided it first. The key's complete stored answer is the key's answer (its kept refusal, a job it made, a start it was superseded by), whatever it is
-              if (wrote === 'taken') return { done: (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? (await madeByKey(input.botId, input.personId, input.startKey)) ?? earlierAnswer };
+              if (wrote === 'taken' || wrote === 'gone') {
+                const stored = (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? (await madeByKey(input.botId, input.personId, input.startKey));
+                // A successor that is gone with nothing stored for the key: nothing is kept, and the caller may ask again
+                return { done: stored ?? (wrote === 'gone' ? ({ ok: false, reason: 'not_kept' } as const) : earlierAnswer) };
+              }
             }
             return { done: earlierAnswer };
           }

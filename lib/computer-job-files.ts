@@ -76,6 +76,31 @@ function judge(row: Row | null, botId: string, personId: string, now: Date, limi
   return { ok: true, file: { id: row.id, number: row.number, name: row.name, bytes: row.sizeBytes, store } };
 }
 
+/** A chat file as a statement that gates a path reads it (raw column names, null when the row is not there): judged by the same rules as every other look at a file. */
+export type SnapshotFile = {
+  fid: string | null;
+  fnumber: number | null;
+  fbot: string | null;
+  fowner: string | null;
+  fsource: string | null;
+  fname: string | null;
+  fbytes: number | null;
+  fbucket: string | null;
+  ffileid: string | null;
+  furl: string | null;
+  fchat: string | null;
+  fexpires: Date | null;
+  fcreated: Date | null;
+};
+
+export function judgeSnapshotFile(file: SnapshotFile, botId: string, personId: string, now: Date, limits: FileLimits): Checked {
+  const row: Row | null =
+    file.fid === null
+      ? null
+      : { id: file.fid, number: file.fnumber ?? 0, botId: file.fbot ?? '', ownerId: file.fowner, source: file.fsource ?? '', name: file.fname ?? '', sizeBytes: file.fbytes, bucket: file.fbucket, fileId: file.ffileid, url: file.furl, chatKind: file.fchat ?? '', expiresAt: file.fexpires, createdAt: file.fcreated ?? new Date(0) };
+  return judge(row, botId, personId, now, limits);
+}
+
 /** At the offer and at the start: the file the person named by its short id, as the rules above allow it. */
 export async function checkFileByNumber(botId: string, personId: string, number: number, now: Date = new Date(), limits?: FileLimits): Promise<Checked> {
   const row = await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: SELECT });

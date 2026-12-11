@@ -13,7 +13,8 @@ import { Agent37Error, TurnNotSent } from '@/lib/agent37/client';
 import type { TurnEvent } from '@/lib/agent37/turn-events';
 import { gitLoginCommand, jobGitAccess, NO_GIT_COMMAND, relayBase } from '@/lib/github/git-login';
 import { carriedOnFrom } from '@/lib/computer-continue';
-import { checkFileById, copiedPath, copyCommand, failureOfExit, linkOk, removeCommand, type CopyFailure } from '@/lib/computer-job-files';
+import { getServerLimits } from '@/lib/bot-limits';
+import { checkFileById, copiedPath, copyCommand, failureOfExit, judgeSnapshotFile, linkOk, removeCommand, type CopyFailure, type SnapshotFile } from '@/lib/computer-job-files';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 
 /**
@@ -799,6 +800,9 @@ export type Brought =
   | { ok: false; reason: 'file_failed'; file: string; why: CopyFailure }
   | NotLive;
 
+/** The chat file's row, read in the same statement as the copy and its job (see `judgeSnapshotFile`): a file removed, or no longer the person's, after the file's own look is seen by the statement that gates the path. */
+const SNAPSHOT_FILE = Prisma.sql`bf."id" AS "fid", bf."number" AS "fnumber", bf."bot_id" AS "fbot", bf."owner_id" AS "fowner", bf."source" AS "fsource", bf."name" AS "fname", bf."size_bytes" AS "fbytes", bf."bucket" AS "fbucket", bf."file_id" AS "ffileid", bf."url" AS "furl", bf."chat_kind" AS "fchat", bf."expires_at" AS "fexpires", bf."created_at" AS "fcreated"`;
+
 /** One copy may take the machine this long (the command stops itself earlier: 200 s of download). */
 export const COPY_MS = 240_000;
 /** A copy claimed longer ago than this is taken for lost (its request died): the file is asked for again. */
@@ -842,22 +846,34 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   }
   // Decided in ONE statement, as for a fresh copy: every copy named is still on the list of a job that is Brick's, running, under the control number this ask began with and the owner it was looked at under. A take-over and a hand
   // back while the files were looked at (same owner, another control number) is no "same hands": the copies stay on the machine, and a fresh ask gives their paths
-  const copiesStillGood = async (ids: string[]): Promise<NotLive | null> => {
+  const copiesStillGood = async (ids: string[]): Promise<Extract<Brought, { ok: false }> | null> => {
     const again = await liveJob(jobId, { epoch: input.epoch ?? undefined });
     if (!again.ok) return again;
-    // The finish intent and the computer's own control are read in the same statement: a finish the runner committed to, or a take-over that began (the computer's row moves before the job's), after the look above is no job to give a path for
-    const [held] = await prisma.$queryRaw<Array<{ copied: number; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>(Prisma.sql`
-      SELECT COUNT(i."id")::int AS "copied", MIN(j."status") AS "status", MIN(j."control") AS "control", MIN(j."control_generation") AS "generation", MIN(j."owner_epoch") AS "epoch",
-        COALESCE(BOOL_OR(f."job_id" IS NOT NULL), false) AS "finishing", COALESCE(MIN(c."control_state"), 'agent') AS "machine"
+    const limits = (await getServerLimits()).files;
+    // The finish intent, the computer's own control and the chat file are read in the same statement as the copies and their job: a finish the runner committed to, a take-over that began (the computer's row moves before the job's) or a file removed after the look above is no job (or file) to give a path for
+    const held = await prisma.$queryRaw<Array<SnapshotFile & { inputId: string; inputName: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>(Prisma.sql`
+      SELECT i."id" AS "inputId", i."name" AS "inputName", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
+        (f."job_id" IS NOT NULL) AS "finishing", COALESCE(c."control_state", 'agent') AS "machine", ${SNAPSHOT_FILE}
       FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id"
       LEFT JOIN "computer_finish_intents" f ON f."job_id" = j."id"
       LEFT JOIN "brick_computers" c ON c."bot_id" = j."bot_id"
+      LEFT JOIN "bot_files" bf ON bf."id" = i."bot_file_id"
       WHERE i."job_id" = ${jobId} AND i."state" = 'copied' AND i."id" IN (${Prisma.join(ids)})`);
-    if (!held || held.copied !== ids.length) return { ok: false, reason: 'not_running' };
-    if (held.epoch !== again.job.ownerEpoch) return { ok: false, reason: 'superseded' };
-    if (held.status !== 'running' || held.control !== 'brick' || held.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
-    if (held.finishing) return { ok: false, reason: 'finish_pending' };
-    if (held.machine !== 'agent') return { ok: false, reason: 'person_has_it' };
+    if (held.length !== ids.length) return { ok: false, reason: 'not_running' };
+    if (held[0].epoch !== again.job.ownerEpoch) return { ok: false, reason: 'superseded' };
+    if (held[0].status !== 'running' || held[0].control !== 'brick' || held[0].generation !== live.job.generation) return { ok: false, reason: 'not_running' };
+    if (held[0].finishing) return { ok: false, reason: 'finish_pending' };
+    if (held[0].machine !== 'agent') return { ok: false, reason: 'person_has_it' };
+    for (const row of held) {
+      const file = judgeSnapshotFile(row, job.botId, job.personId, new Date(), limits);
+      if (!file.ok) {
+        const why: CopyFailure = file.reason === 'file_gone' ? 'gone' : 'not_yours';
+        // Marked failed BEFORE the folder is taken off (as for a copy found removed at the start): a removal that did not happen leaves the `failed` row for the sweep
+        await prisma.computerJobInput.updateMany({ where: { id: row.inputId, state: 'copied' }, data: { state: 'failed', failWhy: why, copyingAt: null, claimId: null } });
+        await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
+        return { ok: false, reason: 'file_failed', file: row.inputName, why };
+      }
+    }
     return null;
   };
   // The job and its copies are looked at again AFTER the checks of the files (they wait on the chat's records): a job that ended meanwhile (its end took its folder off) never answers with a path that is gone
@@ -1031,19 +1047,28 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     }
     // The row is still this copy's (the job's end marks it removed together with taking its folder off, and a copy found gone is marked failed BEFORE its folder is taken off), AND the job is still the one looked at above (Brick's, running, under the same
     // control number and owner), decided in ONE statement (one snapshot of the row and its job: no hand-over or removal can fall between the two reads): a path is given only for a copy that is still on the list of a job that has not changed hands
-    // The finish intent and the computer's own control are part of the same snapshot (a finish committed to, or a take-over that began, after the look above gives no path)
-    const [current] = await prisma.$queryRaw<Array<{ state: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>`
+    // The finish intent, the computer's own control and the chat file are part of the same snapshot (a finish committed to, a take-over that began or a file removed after the looks above gives no path)
+    const finalLimits = (await getServerLimits()).files;
+    const [current] = await prisma.$queryRaw<Array<SnapshotFile & { state: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>`
       SELECT i."state" AS "state", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
-        (f."job_id" IS NOT NULL) AS "finishing", COALESCE(c."control_state", 'agent') AS "machine"
+        (f."job_id" IS NOT NULL) AS "finishing", COALESCE(c."control_state", 'agent') AS "machine", ${SNAPSHOT_FILE}
       FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id"
       LEFT JOIN "computer_finish_intents" f ON f."job_id" = j."id"
       LEFT JOIN "brick_computers" c ON c."bot_id" = j."bot_id"
+      LEFT JOIN "bot_files" bf ON bf."id" = i."bot_file_id"
       WHERE i."id" = ${row.id}`;
     if (!current || current.state !== 'copied') return { ok: false, reason: 'not_running' };
     if (current.epoch !== still.job.ownerEpoch) return { ok: false, reason: 'superseded' };
     if (current.status !== 'running' || current.control !== 'brick' || current.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
     if (current.finishing) return { ok: false, reason: 'finish_pending' };
     if (current.machine !== 'agent') return { ok: false, reason: 'person_has_it' };
+    const lastLook = judgeSnapshotFile(current, job.botId, job.personId, new Date(), finalLimits);
+    if (!lastLook.ok) {
+      const why: CopyFailure = lastLook.reason === 'file_gone' ? 'gone' : 'not_yours';
+      await markFailed(row.id, ['copied'], why);
+      await takeOff();
+      return { ok: false, reason: 'file_failed', file: row.name, why };
+    }
     ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
   }
   return { ok: true, ready, pending, copying, ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };
