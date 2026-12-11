@@ -956,6 +956,7 @@ model Bot {
   accessRules BotAccessRule[]
   replyLimitHits BotReplyLimitHit[]
   files          BotFile[]
+  fileReviews    FileReview[]
   fileCounter    BotFileCounter?
   actionRequests BotActionRequest[]
   actionGrants   BotActionGrant[]
@@ -3043,6 +3044,8 @@ model BotFile {
   bot   Bot           @relation(fields: [botId], references: [id], onDelete: Cascade)
   owner User?         @relation("BotFileOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   parts BotFilePart[]
+  /// The reviews of this file (file reading, step 8): gone with the file, so Forget and removing the file also remove their notes
+  reviews FileReview[]
 
   @@unique([botId, number])
   @@index([botId, ownerId, createdAt])
@@ -4760,4 +4763,56 @@ model AppSetupAudit {
 
   @@index([appKey, createdAt])
   @@map("app_setup_audits")
+}
+
+/// A long review of one chat file (file reading, step 8), kept so it can show how far it got and carry on without reading again. `found` / `read` / `reviewed` are always told apart:
+/// found = the files in it, read = the ones the Brick can read, reviewed = the ones it has really gone through. Only the person's own file, sent in their direct chat with this Brick.
+/// The notes are short and are the person's own material: they belong to this review and nothing else reads them, and they go with the file (Forget, removing the file, deleting the Brick).
+/// status: running | finished (every promised file reviewed) | stopped (not finished: `stopReason` says why).
+model FileReview {
+  id          String   @id @default(uuid())
+  botId       String   @map("bot_id")
+  personId    String   @map("person_id")
+  botFileId   String   @map("bot_file_id")
+  // The file as Orbit recorded it when the review began: a name, a size and a signature of where it is kept, so "the same one you sent" can be checked later
+  fileName    String   @map("file_name") @db.VarChar(255)
+  fileBytes   Int      @map("file_bytes")
+  fileSig     String   @map("file_sig") @db.VarChar(64)
+  title       String   @db.VarChar(120)
+  status      String   @default("running") @db.VarChar(10)
+  stopReason  String?  @map("stop_reason") @db.VarChar(20)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at")
+
+  bot   Bot             @relation(fields: [botId], references: [id], onDelete: Cascade)
+  botFile BotFile       @relation(fields: [botFileId], references: [id], onDelete: Cascade)
+  items FileReviewItem[]
+
+  @@index([botId, personId, status])
+  @@index([botFileId])
+  @@map("file_reviews")
+}
+
+/// One file inside a reviewed file. state: pending (to review) | reviewed | unreadable (`reason` says why: locked, old_format, too_big, damaged, other).
+model FileReviewItem {
+  id         String   @id @default(uuid())
+  reviewId   String   @map("review_id")
+  ordinal    Int
+  // Which member it is: the hash of its name as the Brick listed it (two names that read alike once cleaned are two members); `name` is the cleaned one that is shown
+  key        String   @db.VarChar(64)
+  // True for a row made before `key` was the hash of the listed name: its key is the hash of its cleaned name (see the migration), so a name listed again is matched to it by that
+  legacyKey  Boolean  @default(false) @map("legacy_key")
+  name       String   @db.VarChar(255)
+  state      String   @default("pending") @db.VarChar(10)
+  reason     String?  @db.VarChar(12)
+  // What the Brick found in it, in a few lines (capped in code), and how many problems
+  note       String?  @db.VarChar(600)
+  findings   Int      @default(0)
+  reviewedAt DateTime? @map("reviewed_at")
+
+  review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  @@unique([reviewId, ordinal])
+  @@unique([reviewId, key])
+  @@map("file_review_items")
 }
