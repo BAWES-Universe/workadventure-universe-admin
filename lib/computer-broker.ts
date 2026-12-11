@@ -990,8 +990,8 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       }
       return still;
     }
-    // The row is still this copy's (the job's end marks it removed together with taking its folder off), AND the job is still the one looked at above (Brick's, running, under the same control number and owner), decided from ONE read: a path
-    // is given only for a copy that is still on the list of a job that has not changed hands since the look above (a separate look at the row alone could pass over a hand-over that happened between the two)
+    // The row is still this copy's (the job's end marks it removed together with taking its folder off), AND the job is still the one looked at above (Brick's, running, under the same control number and owner), decided in ONE statement of code (Prisma sends two
+    // selects for it, the row and then its job, in that order: a hand-over between them is seen, because the job is read last): a path is given only for a copy that is still on the list of a job that has not changed hands since the look above (a look at the row alone could pass over a hand-over)
     const current = await prisma.computerJobInput.findUnique({ where: { id: row.id }, select: { state: true, job: { select: { status: true, control: true, controlGeneration: true, ownerEpoch: true } } } });
     if (!current || current.state !== 'copied') return { ok: false, reason: 'not_running' };
     if (current.job.ownerEpoch !== still.job.ownerEpoch) return { ok: false, reason: 'superseded' };
