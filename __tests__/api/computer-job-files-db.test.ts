@@ -1024,6 +1024,20 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('removed');
     });
 
+    it('an empty page that came back after the time was up is no clean answer (CodeRabbit round 12)', async () => {
+      const sara = await owner('latepage');
+      let now = 0;
+      const original = prisma.computerJobInput.findMany.bind(prisma.computerJobInput);
+      const read = jest.spyOn(prisma.computerJobInput, 'findMany').mockImplementationOnce(((args: never) => original(args).then((rows) => { now += 20_000; return rows; })) as never);
+      try {
+        expect(await sweepLeftoverInputs(sara.brickId, { exec: async () => ({ exitCode: 0 }) }, 'ref', 'none', 10_000, () => now)).toBe(true);
+      } finally {
+        read.mockRestore();
+      }
+      // in time, nothing left is clean
+      expect(await sweepLeftoverInputs(sara.brickId, { exec: async () => ({ exitCode: 0 }) }, 'ref', 'none', 10_000)).toBe(false);
+    });
+
     it('a job that was paused and is still in line has its copy taken off when the person stops it (CodeRabbit round 12)', async () => {
       const sara = await owner('pausedstop');
       const made = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Paused job' });

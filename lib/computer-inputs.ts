@@ -49,7 +49,8 @@ export async function sweepLeftoverInputs(
     const read = await within(prisma.computerJobInput.findMany({ where: waiting(), select: { jobId: true }, distinct: ['jobId'], take: CLEANUP_PAGE }), endsAt - clock());
     if (!read.ok) return true;
     const left = read.value;
-    if (left.length === 0) return incomplete;
+    // Nothing left: clean only when this was learned in time (a page that came back after the time was up is no answer)
+    if (left.length === 0) return incomplete || endsAt - clock() < 0;
     for (const { jobId: over } of left) {
       const remaining = endsAt - clock();
       // The time is up: what is not tried stays for the next job's end
