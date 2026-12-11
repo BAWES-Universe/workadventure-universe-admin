@@ -140,7 +140,17 @@ async function refused(promise: Promise<unknown>): Promise<string> {
 }
 
 run('the team Library (real database)', () => {
+  let retireScope: jest.SpyInstance | null = null;
+
   beforeAll(async () => {
+    // The list of files to remove is shared with everything else in the database: every pass of it made by this suite (a delete runs
+    // one) looks only at the files of its own fixtures, so no one else's listing is taken off the list by a bucket that is only in memory
+    const realList = prisma.artifactRetiredFile.findMany.bind(prisma.artifactRetiredFile) as (args: Prisma.ArtifactRetiredFileFindManyArgs) => Promise<unknown>;
+    retireScope = jest.spyOn(prisma.artifactRetiredFile, 'findMany').mockImplementation(((args: Prisma.ArtifactRetiredFileFindManyArgs = {}) =>
+      realList({
+        ...args,
+        where: { AND: [args.where ?? {}, { OR: [...Object.values(universes).map((id) => ({ key: { startsWith: `library/${id}/` } })), { key: { startsWith: `queued/${tag}/` } }] }] },
+      })) as never);
     process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example.test';
     for (const who of ['owner', 'admin', 'editor', 'root', 'scopededitor', 'scopedmember', 'maker', 'member', 'second', 'outsider', 'worldonly', 'banned', 'otherowner']) await makeUser(who);
     await makeUser('guest', { isGuest: true });
@@ -163,6 +173,7 @@ run('the team Library (real database)', () => {
   });
 
   afterAll(async () => {
+    retireScope?.mockRestore();
     if (orbit === undefined) delete process.env.NEXT_PUBLIC_API_URL;
     else process.env.NEXT_PUBLIC_API_URL = orbit;
     if (retry === undefined) delete process.env.ARTIFACT_PASS_RETRY_SECONDS;
