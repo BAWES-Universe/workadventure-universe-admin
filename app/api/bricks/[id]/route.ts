@@ -127,9 +127,14 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         const withoutVision = await dropOthersVisionKey(behaviorConfig ?? storedConfig, owner.userId, tx);
         if (withoutVision) behaviorConfig = withoutVision;
       }
+      // What it runs on, as held now (the Brick's row is held, so no other save changes it meanwhile): this is what the save is compared with, not what was read before
+      // the hold. A save that moves it, or sends a model, starts its run of refused replies clean IN this save: one that cannot be cleared is not saved at all, so a
+      // retry still sees the old choice and clears it again, and the new choice is never shown with the old one's run. Its choice's number goes up too
+      const assignmentChanged = newRef !== heldRef || (change.aiModel !== undefined && change.aiModel !== held[0].ai_model);
       await tx.bot.update({
         where: { id },
         data: {
+          ...(assignmentChanged ? { aiAssignmentRev: { increment: 1 } } : {}),
           ...(change.name !== undefined ? { name: change.name } : {}),
           ...(change.description !== undefined ? { description: change.description?.trim() || null } : {}),
           ...(change.chatInstructions !== undefined ? { chatInstructions: change.chatInstructions?.trim() || null } : {}),
@@ -144,10 +149,6 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           updatedById: owner.userId,
         },
       });
-      // What it runs on, as held now (the Brick's row is held, so no other save changes it meanwhile): this is what the save is compared with, not what was read before
-      // the hold. A save that moves it, or sends a model, starts its run of refused replies clean IN this save: one that cannot be cleared is not saved at all, so a
-      // retry still sees the old choice and clears it again, and the new choice is never shown with the old one's run
-      const assignmentChanged = newRef !== heldRef || (change.aiModel !== undefined && change.aiModel !== held[0].ai_model);
       if (assignmentChanged) await clearBrickRefusals(id, tx);
       return { assignmentChanged };
     });

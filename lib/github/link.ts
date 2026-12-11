@@ -60,15 +60,21 @@ async function firstTime(input: { botId: string; ownerId: string; connectionId: 
  * card for the person (lib/github/access.ts). Never throws: when it cannot tell, the Brick is told so.
  */
 async function explainRefusal(
-  input: { connectionId: string; repo: unknown; token: string | null; usedRepoKey: boolean; status: 403 | 404; changedNothing: boolean; unreadableKey?: boolean },
+  input: { connectionId: string; repo: unknown; token: string | null; usedRepoKey: boolean; status: 403 | 404; changedNothing: boolean; unreadableKey?: boolean; forFork?: boolean },
   fetchImpl: FetchLike,
 ): Promise<{ words: string; card?: GitHubAccessCard }> {
   try {
     const repo = cleanRepo(input.repo);
     if (!repo) return { words: UNKNOWN_WORDS };
+    // A saved key that can't be read: the card to save a new one or remove it needs nothing from GitHub, only the repository's name, so
+    // it is there even when GitHub can't be asked
+    if (input.unreadableKey) {
+      const card: GitHubAccessCard = { repo, account: repo.split('/')[0], accountType: 'Organization', case: 'key_refused', yours: false, partly: false };
+      return { words: accessWords(card, { changedNothing: input.changedNothing, unreadableKey: true }), card };
+    }
     const kind = await connectionKind(input.connectionId);
     const found = await accessCase({ repo, token: input.token, login: input.usedRepoKey ? null : kind.login, ownKey: kind.ownKey && !input.usedRepoKey, usedRepoKey: input.usedRepoKey, status: input.status }, fetchImpl);
-    if (found.kind === 'card') return { words: accessWords(found.card, { changedNothing: input.changedNothing, unreadableKey: input.unreadableKey }), card: found.card };
+    if (found.kind === 'card') return { words: accessWords(found.card, { changedNothing: input.changedNothing, forFork: input.forFork }), card: found.card };
     return { words: found.kind === 'reachable' ? REACHABLE_WORDS : UNKNOWN_WORDS };
   } catch (error) {
     console.error('[GitHub] Could not look at a refusal:', error instanceof Error ? error.message : 'unknown');
@@ -160,8 +166,9 @@ async function checkCall(
   if (verdict.setting === 'off') return answer({ ask: false, stop: offWords([verdict], input.botName, 'GitHub') });
   if (!WORKFLOW_TOOLS.has(input.name)) return answer({ ask: false });
   const repo = repoOfCall(input.name, args);
-  const token = await tokenForRepo(input.connectionId, repo, fetchImpl);
-  // No token now: the call itself says why (and shows its card), so nothing is added here
+  // Only looking: a sign-in that is due for renewal is never renewed here (GitHub turns the old one off, and nothing was approved yet)
+  const token = await tokenForRepo(input.connectionId, repo, fetchImpl, { renew: false });
+  // No token now (or none without a renewal): the call itself says why (and shows its card) and classifies the change again, so nothing is added here
   if (token.status !== 'ok') return answer({ ask: false });
   const plan = await workflowPlan({ token: token.token, usesKey: token.repoKey === true, name: input.name, args, judge: input.judge, brick: input.botName, repo, approved: async () => null }, fetchImpl);
   if ('stop' in plan) {
@@ -280,7 +287,13 @@ export async function linkGitHub(
       const result =
         'stop' in plan
           ? plan.stop
-          : await runGitHubTool(token.token, params.name, args, fetchImpl, { ...(handStartedRerun ? { handStartedRerun } : {}), ...(newBranchStop ? { newBranchStop } : {}), pins: plan.pins });
+          : await runGitHubTool(token.token, params.name, args, fetchImpl, {
+              ...(handStartedRerun ? { handStartedRerun } : {}),
+              ...(newBranchStop ? { newBranchStop } : {}),
+              pins: plan.pins,
+              // A workflow change was let through by a card: its approval is looked at once more right before the branch moves
+              ...(plan.ask ? { stillApproved: async () => !!(await approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args))?.coversWorkflows } : {}),
+            });
       // Certain that nothing changed on GitHub (only looked, answered or not, or GitHub turned the change down): the call is let
       // go, so the same call may be asked again. A change GitHub made or may have made stays asked, so it is never made twice.
       if (result.changedNothing) await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
@@ -303,7 +316,7 @@ export async function linkGitHub(
       const about = repo ?? (params.name === 'github_fork_repo' ? args.repo : undefined);
       if (result.isError && result.denied && cleanRepo(about)) {
         const why = await explainRefusal(
-          { connectionId: input.connectionId, repo: about, token: token.token, usedRepoKey: token.repoKey === true, status: result.denied, changedNothing: result.changedNothing === true },
+          { connectionId: input.connectionId, repo: about, token: token.token, usedRepoKey: token.repoKey === true, status: result.denied, changedNothing: result.changedNothing === true, forFork: params.name === 'github_fork_repo' },
           fetchImpl,
         );
         return {

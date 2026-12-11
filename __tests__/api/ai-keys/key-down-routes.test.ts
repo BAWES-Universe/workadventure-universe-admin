@@ -136,7 +136,7 @@ describe('POST /api/bots/:id/ai-health', () => {
   it('counts a failed reply against the key the bot runs on, with the bot\'s id so a missing model moves only that bot (#575)', async () => {
     const response = await post({ ok: false });
     expect(response.status).toBe(204);
-    expect(recordReply).toHaveBeenCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined);
+    expect(recordReply).toHaveBeenCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined, undefined);
   });
 
   it('drops a report for a key the bot has since left: it counts for nothing, and never for the key it is on now', async () => {
@@ -159,10 +159,30 @@ describe('POST /api/bots/:id/ai-health', () => {
     expect((recordReply as jest.Mock).mock.calls.map((call) => call[3])).toEqual(['m-1', 'm-2']);
   });
 
+  it('a model with no key named places nothing: it counts for the key\'s health only, never as the model of the key the Brick is on now', async () => {
+    await post({ ok: false, model: 'm-1', assignment: 4 });
+    expect(recordReply).toHaveBeenCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined, undefined);
+  });
+
+  it('passes the number of the Brick\'s choice the reply went out on, only with the key and model it names', async () => {
+    await post({ ok: false, providerId: 'key-1', model: 'm-1', assignment: 4 });
+    expect(recordReply).toHaveBeenLastCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', 'm-1', 4);
+    // A number alone (no model to place) is not passed
+    await post({ ok: true, providerId: 'key-1', assignment: 5 });
+    expect(recordReply).toHaveBeenLastCalledWith('key-1', { ok: true }, 'b1', undefined, undefined);
+  });
+
+  it('refuses a number that is not a whole number', async () => {
+    for (const assignment of ['4', -1, 1.5, 3_000_000_000, null, {}]) {
+      expect((await post({ ok: false, providerId: 'key-1', model: 'm-1', assignment })).status).toBe(400);
+    }
+    expect(recordReply).not.toHaveBeenCalled();
+  });
+
   it('passes a rejection and a good reply through', async () => {
     await post({ ok: false, rejected: true });
     await post({ ok: true });
-    expect((recordReply as jest.Mock).mock.calls).toEqual([['key-1', { ok: false, rejected: true, status: undefined }, 'b1', undefined], ['key-1', { ok: true }, 'b1', undefined]]);
+    expect((recordReply as jest.Mock).mock.calls).toEqual([['key-1', { ok: false, rejected: true, status: undefined }, 'b1', undefined, undefined], ['key-1', { ok: true }, 'b1', undefined, undefined]]);
   });
 
   it('passes the provider’s HTTP status along when it is a real one, and drops anything else', async () => {

@@ -4418,6 +4418,9 @@ const hasStragglers = async (botId: string): Promise<boolean> =>
 
 /** The job the person is looking at after a take over, or the reason there is none. */
 async function afterTakeOver(botId: string): Promise<Control> {
+  // The screen is the person's again: an automatic "I took it back" that was never said is not true of this stretch any more, and their own hand back
+  // later must not bring it back to life (it would be said of a screen they just handed back themselves)
+  await prisma.computerJobTelling.updateMany({ where: { kind: 'screen_back', toldAt: null, undeliverableAt: null, staleAt: null, job: { botId } }, data: { staleAt: new Date() } });
   const job = await prisma.computerJob.findFirst({ where: { botId, status: 'waiting', control: 'person' }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], include: JOB_INCLUDE });
   return job ? { ok: true, job: jobView(job) } : { ok: false, reason: 'nothing_waiting' };
 }
@@ -4781,15 +4784,29 @@ export async function remindWaitingJobs(now: Date, computerWaitMinutes: number, 
   const end = new Date(now.getTime() - computerWaitMinutes * 60 * 1000);
   // Waits that already had their reminder are passed over BEFORE the batch is full: otherwise the oldest `batch` of them would take every sweep's places until they expired, and later waits would get none
   const due: Array<{ id: string }> = [];
-  for (let skip = 0; due.length < batch; skip += batch) {
-    const page = await prisma.computerJob.findMany({
-      where: { status: 'waiting', control: 'brick', waitingFor: { not: null }, handoverUntold: false, finishIntent: { is: null }, bot: { deletedAt: null }, stretchStarted: { lte: half, gt: end } },
+  // Paged by the last (stretchStarted, id) read, never by an offset: each page is a fresh query, and a wait answered (or ended) between two of them would move the
+  // next due wait into the places an offset skips, leaving it without its reminder
+  let after: { stretchStarted: Date; id: string } | null = null;
+  while (due.length < batch) {
+    const page: Array<{ id: string; stretchStarted: Date | null }> = await prisma.computerJob.findMany({
+      where: {
+        status: 'waiting',
+        control: 'brick',
+        waitingFor: { not: null },
+        handoverUntold: false,
+        finishIntent: { is: null },
+        bot: { deletedAt: null },
+        stretchStarted: { lte: half, gt: end },
+        ...(after ? { OR: [{ stretchStarted: { gt: after.stretchStarted } }, { stretchStarted: after.stretchStarted, id: { gt: after.id } }] } : {}),
+      },
       select: { id: true, stretchStarted: true },
       orderBy: [{ stretchStarted: 'asc' }, { id: 'asc' }],
-      skip,
       take: batch,
     });
     if (page.length === 0) break;
+    const last = page[page.length - 1];
+    // stretchStarted is never null here (the query asks for a range on it)
+    after = { stretchStarted: last.stretchStarted as Date, id: last.id };
     const said = await prisma.computerJobTelling.findMany({ where: { jobId: { in: page.map((one) => one.id) }, kind: 'reminder' }, select: { jobId: true, createdAt: true } });
     for (const one of page) {
       if (!one.stretchStarted || said.some((told) => told.jobId === one.id && told.createdAt >= one.stretchStarted!)) continue;
@@ -4801,8 +4818,9 @@ export async function remindWaitingJobs(now: Date, computerWaitMinutes: number, 
   for (const { id } of due) {
     const done = await prisma.$transaction(async (tx) => {
       if (!(await lockJobRow(tx, id))) return false;
-      const job = await tx.computerJob.findUnique({ where: { id }, select: { status: true, control: true, waitingFor: true, handoverUntold: true, stretchStarted: true } });
-      if (!job || job.status !== 'waiting' || job.control !== 'brick' || !job.waitingFor || job.handoverUntold || !job.stretchStarted || job.stretchStarted > half || job.stretchStarted <= end) return false;
+      const job = await tx.computerJob.findUnique({ where: { id }, select: { status: true, control: true, waitingFor: true, handoverUntold: true, stretchStarted: true, finishIntent: { select: { jobId: true } } } });
+      // A finish the runner committed since the candidate query ends the wait: it is not reminded (the finish is told instead)
+      if (!job || job.status !== 'waiting' || job.control !== 'brick' || !job.waitingFor || job.handoverUntold || job.finishIntent || !job.stretchStarted || job.stretchStarted > half || job.stretchStarted <= end) return false;
       // Once per wait: none since this stretch began
       if ((await tx.computerJobTelling.count({ where: { jobId: id, kind: 'reminder', createdAt: { gte: job.stretchStarted } } })) > 0) return false;
       await tellIn(tx, id, 'reminder', null, now);

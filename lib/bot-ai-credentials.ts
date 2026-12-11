@@ -51,6 +51,8 @@ type ServedProvider = ReturnType<typeof providerPayload> & {
   forOthers?: boolean;
   vision?: VisionPlan;
   limits?: ServedLimits;
+  /** Own key only: the number of the bot's choice of key and model this answer is for (`bots.ai_assignment_rev`); a report of the reply names it back. */
+  assignment?: number;
 } & Partial<OwnKeyFacts>;
 
 export type BotAiCredentials =
@@ -102,6 +104,7 @@ const loadBot = (botId: string) =>
       name: true,
       aiProviderRef: true,
       aiModel: true,
+      aiAssignmentRev: true,
       behaviorConfig: true,
       createdById: true,
       roomId: true,
@@ -275,6 +278,8 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
           settings: model && model !== key.model ? settingsForModel(key, model) : key.settings,
         }),
         source: 'own-key',
+        // The number of the bot's choice of key and model this answer is for: a report of how the reply went names it back (POST /api/bots/:id/ai-health)
+        assignment: bot.aiAssignmentRev,
         keyOwnerId: provider.ownerId,
         keyKind: info?.kind ?? null,
         keyGroup: info?.group ?? null,
@@ -318,7 +323,7 @@ async function moveToUniverseAi(
   reason: keyof typeof MOVED_BECAUSE,
   keyOwner: string | null = null,
 ): Promise<BotAiCredentials> {
-  const moved = await prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: ref }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null } });
+  const moved = await prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: ref }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } });
   // Who is told, and where the notice leads: the universe's owner and its page, or a Brick's owner and their AI keys
   const universe = bot.room?.world.universe ?? null;
   const tell = universe ? { userId: universe.ownerId, href: `/admin/universes/${universe.id}` } : bot.ownerId ? { userId: bot.ownerId, href: '/admin/you/ai-keys' } : null;

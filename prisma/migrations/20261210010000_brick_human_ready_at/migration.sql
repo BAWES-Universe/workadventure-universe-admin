@@ -3,7 +3,8 @@
 ALTER TABLE "brick_computers" ADD COLUMN "human_ready_at" TIMESTAMP(3);
 
 -- A computer the person already holds when this is deployed has no such time: it starts now, so the person gets the short wait to open their screen again instead of being handed back at the first sweep
-UPDATE "brick_computers" SET "human_ready_at" = NOW() WHERE "control_state" = 'human_ready';
+-- (in UTC, as Orbit writes every TIMESTAMP(3): a plain NOW() takes the time zone of whoever runs the migration and would shorten that wait)
+UPDATE "brick_computers" SET "human_ready_at" = NOW() AT TIME ZONE 'UTC' WHERE "control_state" = 'human_ready';
 
 -- Two more things Brick says about a job, once each (computer_job_tellings): `screen_back` (the person's screen was gone, so Orbit handed the computer back) and `reminder` (halfway through a wait nobody answered)
 ALTER TABLE "computer_job_tellings" DROP CONSTRAINT "computer_job_tellings_check";

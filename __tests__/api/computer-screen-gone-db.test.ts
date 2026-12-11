@@ -281,6 +281,18 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect((await mine(jobId)).map((one) => one.kind)).toEqual(['screen_back']);
     });
 
+    it('a screen_back never said is made stale when the person takes the screen again, so their own Hand back later never brings it back to life', async () => {
+      const { sara, jobId } = await held(5);
+      expect(await recoverControl(NOW)).toBeGreaterThanOrEqual(1);
+      const said = await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId, kind: 'screen_back' } });
+      expect(said.staleAt).toBeNull();
+      // The person takes the screen again before the line was said, then hands it back themselves
+      expect((await takeOver(sara.brickId, sara.id, NOW)).ok).toBe(true);
+      expect((await prisma.computerJobTelling.findUniqueOrThrow({ where: { id: said.id } })).staleAt).not.toBeNull();
+      expect((await handBack(sara.brickId, sara.id)).ok).toBe(true);
+      expect((await mine(jobId)).filter((one) => one.kind === 'screen_back')).toEqual([]);
+    });
+
     it('the person’s own Hand back is never told back to them, and writes no line', async () => {
       const { sara, jobId } = await held(5);
       expect((await handBack(sara.brickId, sara.id)).ok).toBe(true);
@@ -313,6 +325,18 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect(await mine(jobId)).toEqual([]);
       expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).handoverUntold).toBe(true);
       await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready', controlLeaseUntil: null } });
+      expect((await mine(jobId))[0]).toMatchObject({ kind: 'needs', screenYours: true });
+    });
+
+    it('a wait the person holds while the computer is going back to Brick is not told: that return ends it, and "Tap Take over" would be about a wait that is ending', async () => {
+      const { sara, jobId } = await running();
+      await requestHandover(jobId, 'signin', NOW);
+      await takeOver(sara.brickId, sara.id, NOW);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'returning' } });
+      expect(await mine(jobId)).toEqual([]);
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).handoverUntold).toBe(true);
+      // Not going back any more: told as before
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready' } });
       expect((await mine(jobId))[0]).toMatchObject({ kind: 'needs', screenYours: true });
     });
 
@@ -354,6 +378,28 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect(told.map((one) => `${one.jobId}:${one.kind}`)).toEqual([`${young.jobId}:reminder`]);
       // the held one stays pending, not stale
       expect((await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId: old.jobId } })).staleAt).toBeNull();
+    });
+  });
+
+  describe('what a newer telling replaces', () => {
+    it('a reminder written while a carried_on waited unsaid does not make it stale: the job is still on the machine, and both are said', async () => {
+      const { jobId } = await running('carry');
+      await prisma.computerJobTelling.create({ data: { jobId, seq: 1, kind: 'carried_on', createdAt: new Date(NOW.getTime() - 3 * 60_000) } });
+      await prisma.computerJobTelling.create({ data: { jobId, seq: 2, kind: 'reminder', createdAt: new Date(NOW.getTime() - 2 * 60_000) } });
+      // The reminder itself is only true of a wait this stretch: give the job one
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'waiting', control: 'brick', waitingFor: 'signin', stretchStarted: new Date(NOW.getTime() - 10 * 60_000) } });
+      const told = await tellingsToTell(10, new Date(), ['carried_on', 'reminder']);
+      expect(told.filter((one) => one.jobId === jobId).map((one) => one.kind)).toEqual(['carried_on', 'reminder']);
+      expect((await prisma.computerJobTelling.findMany({ where: { jobId } })).every((one) => one.staleAt === null)).toBe(true);
+    });
+
+    it('a newer telling of the same kind, or of a kind that says the job\'s state as it was, still replaces the older one', async () => {
+      const { jobId } = await running('replaced');
+      await prisma.computerJobTelling.create({ data: { jobId, seq: 1, kind: 'carried_on', createdAt: new Date(NOW.getTime() - 3 * 60_000) } });
+      await prisma.computerJobTelling.create({ data: { jobId, seq: 2, kind: 'carried_on', createdAt: new Date(NOW.getTime() - 2 * 60_000) } });
+      const told = await tellingsToTell(10, new Date(), ['carried_on']);
+      expect(told.filter((one) => one.jobId === jobId).map((one) => one.seq)).toEqual([2]);
+      expect((await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId, seq: 1 } })).staleAt).not.toBeNull();
     });
   });
 
@@ -429,6 +475,44 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect(await remindWaitingJobs(NOW, 10, 1)).toBe(1);
       expect((await tellings(newer.jobId)).map((one) => one.kind)).toEqual(['reminder']);
       expect(await remindWaitingJobs(NOW, 10, 1)).toBe(0);
+    });
+
+    it('pages by the last wait read, never by an offset: a wait answered between two pages never makes the next due wait lose its reminder', async () => {
+      const first = await waiting(9, 'first');
+      const second = await waiting(8, 'second');
+      // The first wait already had its reminder, so the first page holds nothing due and the second page is read
+      await prisma.computerJobTelling.create({ data: { jobId: first.jobId, seq: 1, kind: 'reminder', createdAt: new Date(NOW.getTime() - 4 * 60_000) } });
+      const original = prisma.computerJob.findMany.bind(prisma.computerJob) as (args: unknown) => Promise<unknown>;
+      let pages = 0;
+      const spy = jest.spyOn(prisma.computerJob, 'findMany').mockImplementation((async (args: unknown) => {
+        const page = await original(args);
+        pages += 1;
+        // After the first page is read, the first wait is answered: with an offset of one, the second wait would slide into the place that is skipped
+        if (pages === 1) await prisma.computerJob.update({ where: { id: first.jobId }, data: { status: 'running', waitingFor: null } });
+        return page;
+      }) as never);
+      try {
+        expect(await remindWaitingJobs(NOW, 10, 1)).toBe(1);
+      } finally {
+        spy.mockRestore();
+      }
+      expect((await tellings(second.jobId)).map((one) => one.kind)).toEqual(['reminder']);
+    });
+
+    it('a finish the runner committed after the candidates were read ends the wait: it is not reminded, the finish is told instead', async () => {
+      const { jobId } = await waiting(7);
+      const original = prisma.computerJob.findMany.bind(prisma.computerJob) as (args: unknown) => Promise<unknown>;
+      const spy = jest.spyOn(prisma.computerJob, 'findMany').mockImplementation((async (args: unknown) => {
+        const page = await original(args);
+        await prisma.computerFinishIntent.create({ data: { jobId, outcome: 'done' } });
+        return page;
+      }) as never);
+      try {
+        expect(await remindWaitingJobs(NOW, 10)).toBe(0);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await tellings(jobId)).toEqual([]);
     });
 
     it('a later wait of the same job gets its own reminder', async () => {

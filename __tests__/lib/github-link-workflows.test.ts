@@ -167,6 +167,17 @@ describe('the stricter of the two choices wins', () => {
     expect(resultOf(await call('code', github, CODE_COMMIT)).isError).toBe(false);
   });
 
+  it('only looking (the check before a card) never renews a sign-in that is due, and a call made after the approval may', async () => {
+    (gitHubToken as jest.Mock).mockClear();
+    await check(gitHub(), WORKFLOW_COMMIT);
+    expect(gitHubToken).toHaveBeenCalledWith('c', expect.anything(), { renew: false });
+    (gitHubToken as jest.Mock).mockClear();
+    card('renews', WORKFLOW_COMMIT);
+    await call('renews', gitHub(), WORKFLOW_COMMIT);
+    // The call itself asks as before (no option given, so a due sign-in is renewed)
+    expect(gitHubToken).toHaveBeenCalledWith('c', expect.anything(), {});
+  });
+
   it('reads nothing extra when both choices are Right away and no key is used', async () => {
     choices.set('github_change_workflows', 'rightAway');
     const github = gitHub('changes');
@@ -296,6 +307,38 @@ describe('the card that said yes', () => {
     expect(resultOf(await call('a-1', github, WORKFLOW_COMMIT)).isError).toBe(false);
     // The same call again (a replay) is the same call id: it never runs twice
     expect(await call('a-1', github, WORKFLOW_COMMIT)).toEqual({ status: 'already_asked' });
+  });
+
+  it('looks at the card once more right before the branch moves: an approval that ran out while the files were made moves nothing, and says the commit was only prepared', async () => {
+    const plain = gitHub();
+    card('late-commit', WORKFLOW_COMMIT);
+    const github = jest.fn(async (url: string, init?: RequestInit) => {
+      const answer = await plain(url, init);
+      // The card's lease ends while the commit is being made, just before the branch would move
+      if (String(url).endsWith('/git/commits') && init?.method === 'POST') attempts.delete('late-commit');
+      return answer;
+    }) as unknown as typeof fetch & jest.Mock;
+    const result = resultOf(await call('late-commit', github, WORKFLOW_COMMIT));
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ran out before it could be made');
+    expect(result.content[0].text).toContain('no branch was moved to it');
+    // No branch was written: neither the ref update nor a new ref
+    expect(sent(github).some(([url]) => /\/git\/refs(\/|$)/.test(String(url)))).toBe(false);
+  });
+
+  it('merges nothing when the card ran out after the pull request was read the second time', async () => {
+    const plain = gitHub('changes');
+    card('late-merge', MERGE);
+    let reads = 0;
+    const github = jest.fn(async (url: string, init?: RequestInit) => {
+      const answer = await plain(url, init);
+      if (String(url).endsWith('/pulls/7') && (init?.method ?? 'GET') === 'GET' && (reads += 1) >= 2) attempts.delete('late-merge');
+      return answer;
+    }) as unknown as typeof fetch & jest.Mock;
+    const result = resultOf(await call('late-merge', github, MERGE));
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ran out before it could be made');
+    expect(sent(github)).toHaveLength(0);
   });
 
   it('does not count a card that did not ask about the workflow', async () => {
