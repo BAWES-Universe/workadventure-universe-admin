@@ -803,6 +803,68 @@ describe('artifact Publish', () => {
   });
 
   describe('Version history remembers when each version was published', () => {
+    describe('tells a visitor the owner took the page back (Publish round 2 mock, "viewer off")', () => {
+      const asked = (who: Who, id: string, inChat: boolean) => openAs(who, id, inChat);
+      const unpublishAs = (who: Who, id: string, inChat: boolean) => call(unpublish, { viewer: viewer(who, inChat) }, { id });
+      async function published() {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        await publishAs(person('owner'), id, true);
+        return id;
+      }
+
+      it('says `unpublished`, still a 404, to anyone who opens the page by its link', async () => {
+        const id = await published();
+        expect((await asked(person('stranger'), id, false)).status).toBe(200);
+        expect((await unpublishAs(person('owner'), id, true)).status).toBe(200);
+        for (const who of [person('stranger'), guest]) {
+          expect(await asked(who, id, false)).toMatchObject({ status: 404, body: { error: 'unpublished' } });
+        }
+      });
+
+      it('leaves the owner and the people in its chat as they were, and opens again once it is published again', async () => {
+        const id = await published();
+        await unpublishAs(person('owner'), id, true);
+        expect((await asked(person('owner'), id, true)).status).toBe(200);
+        expect((await asked(person('friend'), id, true)).status).toBe(200);
+        await publishAs(person('owner'), id, true);
+        expect((await asked(person('stranger'), id, false)).status).toBe(200);
+      });
+
+      it('says the plain not-found for a link page that was never published, as before', async () => {
+        const id = await makePage();
+        await shareAs(id, 'link');
+        expect(await asked(person('stranger'), id, false)).toMatchObject({ status: 404, body: { error: 'not_found' } });
+        // An older page that was unpublished without ever having been published through Publish is the same: nothing was taken back
+        const older = await makePage();
+        await shareAs(older, 'link');
+        legacyLink(older);
+        await unpublishAs(person('owner'), older, true);
+        expect(await asked(person('stranger'), older, false)).toMatchObject({ status: 404, body: { error: 'not_found' } });
+      });
+
+      it('reveals nothing about a page that is private, or shared only with its chat, even if it was once published', async () => {
+        for (const next of ['me', 'chat']) {
+          const id = await published();
+          await unpublishAs(person('owner'), id, true);
+          // ("Just you" is set on the row: moving its files needs Orbit's own address, which this suite does not have)
+          db.artifacts.find((row) => row.id === id)!.openScope = next;
+          const res = await asked(person('stranger'), id, false);
+          expect(res).toMatchObject({ status: 404, body: { error: 'not_found' } });
+          // The same answer as for a page that is not there at all
+          const missing = await asked(person('stranger'), 'no-such-page', false);
+          expect(res.body).toEqual(missing.body);
+        }
+      });
+
+      it('leaves a public page as it was', async () => {
+        const id = await published();
+        await shareAs(id, 'public');
+        await unpublishAs(person('owner'), id, true);
+        expect(await asked(person('stranger'), id, false)).toMatchObject({ status: 404, body: { error: 'not_found' } });
+      });
+    });
+
     it('says when a version last went live, and keeps it after another is published or the page is unpublished', async () => {
       const id = await makePage();
       await shareAs(id, 'link');

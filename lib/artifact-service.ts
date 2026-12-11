@@ -819,6 +819,7 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   const artifact = await loadArtifact(id, now);
   const who = await whoIsLooking(artifact, viewer);
   requireOpen(artifact, who, now);
+  await requireNotTakenBack(artifact, who);
   const shown = shownTo(artifact, who, version);
   const row = await findShown(artifact, shown);
   // Only its owner gets this far with a private one: the address is theirs, for this opening
@@ -827,6 +828,19 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   // Its owner is told whether the published version is still there, so Share can offer to publish again if it is not
   if (view.published && isOwner(artifact, who)) view.published.available = !!(await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: view.published.version } }, select: { id: true } }));
   return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now) };
+}
+
+/**
+ * A visitor of a page shared by link whose owner published it once and then took it back (Unpublish) hears `unpublished`, so the game can say
+ * the owner took it back (Publish round 2 mock, "viewer off"). It is still a 404, and only for someone who is already allowed to open this page
+ * by its address: anyone with the link may. A page that was never published, a private one, and one only shared with its chat are all the same
+ * plain not-found as before, so this tells nobody that a page is there. (Public pages are left as they were.)
+ */
+async function requireNotTakenBack(artifact: ArtifactRow, who: Asker): Promise<void> {
+  if (artifact.openScope !== 'link' || artifact.publishedVersion !== null || linkFollowsLatest(artifact)) return;
+  if (!seesPublishedOnly(artifact, who)) return;
+  const once = await prisma.artifactVersion.findMany({ where: { artifactId: artifact.id, publishedAt: { not: null } }, select: { id: true }, take: 1 });
+  if (once.length > 0) throw new ArtifactError('unpublished', 404, 'Its owner took this back.');
 }
 
 /**
