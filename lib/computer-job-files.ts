@@ -245,6 +245,8 @@ export const removeCommand = (jobId: string): string =>
     // `Inputs` must be a real folder that can be searched and written when it is there (a link in its place is never followed, and a folder that cannot be searched shows nothing in it, so a missing child there proves nothing)
     '[ -L Inputs ] && exit 3',
     '[ -e Inputs ] || exit 0',
+    // A regular file the person named `Inputs` holds no job folder (a copy cannot be made there): the folder of this job is not there, and the file is left untouched. The sweeps say the same, so a job is not kept on the cleanup list for ever by it
+    '[ -f Inputs ] && exit 0',
     '[ -d Inputs ] && [ -x Inputs ] && [ -w Inputs ] || exit 3',
     // No folder of this job in it: nothing to remove
     '[ -e "$d" ] || [ -L "$d" ] || exit 0',

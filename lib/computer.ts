@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
-import { getBrickLimits, getServerLimits } from '@/lib/bot-limits';
+import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { drawComputerCredit } from '@/lib/computer-credit';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
@@ -1278,7 +1278,8 @@ async function filesStillThere(tx: Prisma.TransactionClient, files: Array<{ id: 
   const ids = [...new Set(files.map((file) => file.id))];
   const rows = await tx.$queryRaw<{ id: string; expires_at: Date | null; created_at: Date }[]>`SELECT "id", "expires_at", "created_at" FROM "bot_files" WHERE "id" IN (${Prisma.join(ids)}) FOR SHARE`;
   if (rows.length !== ids.length) return false;
-  const limits = (await getServerLimits(tx)).files;
+  // Read on the transaction WITHOUT the fallback to the recommended values: with them a settings read that fails would count as "no days limit" and pass a file the configured limit has just taken away. A failed read aborts the start
+  const limits = (await getServerLimitsOrThrow(tx)).files;
   const now = new Date();
   return rows.every((row) => !hasGone({ expiresAt: row.expires_at, createdAt: row.created_at }, limits, now));
 }
@@ -1362,7 +1363,11 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
           const made = await prisma.computerJob.findUnique({ where: { id: after.existing.id }, select: { id: true, status: true, startKey: true, startAckedAt: true } });
           if (made) {
             // One look at the successor decides: confirmed by now (the game acknowledged it between the first look and this one) it is the answer, as any confirmed successor is; only a successor that is still unconfirmed is `earlier`
-            const reuseConfirmed = async () => reuseJob(input.botId, { id: made.id }, now);
+            // (kept on this start's key too, as the first look's successor is: if the reply is lost, the key's own look finds it)
+            const reuseConfirmed = async () => {
+              const confirmed = await reuseJob(input.botId, { id: made.id }, now);
+              return confirmed ? keptOnKey(confirmed) : null;
+            };
             if (made.startAckedAt !== null) {
               const reused = await reuseConfirmed();
               if (reused) return { done: reused };
@@ -3457,7 +3462,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   // The message about it waits for the ending to be closed below, so it never goes without its cards.
   if (outside && held && status === 'done') seconds += await handOverJobFiles(job, now);
   // The chat files copied onto the computer for this job go with its ending, whatever the ending (file reading, step 5). Before the list of files after a job is taken, so a copy is never listed as the person's file
-  if (outside && held) await removeJobInputs(job.id, job.botId);
+  // A job that was paused and is still in line (not held) keeps its copy while it waits for its turn; ended there (the person stopped it), the copy goes too. `removeJobInputs` leaves a computer that is not working alone, so no sleeping machine is woken for it
+  if (outside && (held || job.pauses > 0)) await removeJobInputs(job.id, job.botId);
 
   try {
     if (job.reservationKey) {

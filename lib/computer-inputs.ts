@@ -9,7 +9,26 @@ const REMOVE_MS = 30_000;
 /** The whole sweep stops at this time (only what is not tried yet is left, for the next job's end): the end of a job and a bring never wait for a backlog on a machine that does not answer. */
 export const SWEEP_BUDGET_MS = 15_000;
 
+/** A removal that was confirmed has its state written with at least this long, even when the removal took the rest of the budget: the write is small, and a row left behind only costs a second removal. */
+const WRITE_GRACE_MS = 1_000;
+
 const LEFT = ['pending', 'copying', 'copied', 'failed'];
+
+/** A database step held to the time that is left: its answer if it comes in time, else nothing (a step that fails or does not answer in time is "not done", never an answer). The step itself is not cancelled, so only reads and idempotent writes go through it. */
+async function within<T>(work: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const result = await Promise.race([
+    work.then(
+      (value) => ({ ok: true as const, value }),
+      () => ({ ok: false as const })
+    ),
+    new Promise<{ ok: false }>((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false }), Math.max(0, ms));
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+  return result;
+}
 
 /**
  * Takes the copies of jobs that are over off the computer: only jobs that are over, only their own folders. Taken in bounded pages until none is left or the time is up, so a backlog is not reported as
@@ -29,7 +48,10 @@ export async function sweepLeftoverInputs(
   const tried: string[] = [];
   const waiting = () => ({ state: { in: LEFT }, job: { botId, status: { in: ['done', 'stopped', 'failed'] }, id: { notIn: [exceptJobId, ...tried] } } });
   for (let page = 0; page < CLEANUP_PAGES; page++) {
-    const left = await prisma.computerJobInput.findMany({ where: waiting(), select: { jobId: true }, distinct: ['jobId'], take: CLEANUP_PAGE });
+    // Every database step has only the time that is left: a page that is read late, a state that is written late or a last look that is late is a sweep that did not finish (the rows stay, and a removal is idempotent, so it is tried again)
+    const read = await within(prisma.computerJobInput.findMany({ where: waiting(), select: { jobId: true }, distinct: ['jobId'], take: CLEANUP_PAGE }), endsAt - clock());
+    if (!read.ok) return true;
+    const left = read.value;
     if (left.length === 0) return incomplete;
     for (const { jobId: over } of left) {
       const remaining = endsAt - clock();
@@ -37,12 +59,18 @@ export async function sweepLeftoverInputs(
       if (remaining <= 0) return true;
       tried.push(over);
       const answer = await provider.exec(ref, removeCommand(over), { timeoutMs: Math.max(1_000, Math.min(REMOVE_MS, remaining)) }).catch(() => null);
-      if (answer?.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId: over, state: { in: LEFT } }, data: { state: 'removed' } });
-      else incomplete = true;
+      if (answer?.exitCode === 0) {
+        // The folder is gone; its rows say so only when the write is confirmed in time, else they stay on the list and the next removal (which finds nothing to remove) says it
+        const wrote = await within(prisma.computerJobInput.updateMany({ where: { jobId: over, state: { in: LEFT } }, data: { state: 'removed' } }), Math.max(WRITE_GRACE_MS, endsAt - clock()));
+        if (!wrote.ok) incomplete = true;
+      } else incomplete = true;
     }
   }
   // The last page was taken: only a job that is still waiting makes it "not clean" (a backlog of exactly the pages' size is clean)
-  if (!incomplete && (await prisma.computerJobInput.findFirst({ where: waiting(), select: { id: true } }))) incomplete = true;
+  if (!incomplete) {
+    const last = await within(prisma.computerJobInput.findFirst({ where: waiting(), select: { id: true } }), endsAt - clock());
+    if (!last.ok || last.value) incomplete = true;
+  }
   return incomplete;
 }
 
@@ -71,16 +99,11 @@ export async function sweepStrayInputs(
   const names = [...new Set((listed.stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(line)))];
   // An empty answer that came back after the time was up is no answer in time either
   if (names.length === 0) return left() >= 0;
-  // The jobs still going are read AFTER the list, and only for as long as the budget lasts: a database that does not answer in time is no answer
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const lookup = prisma.computerJob.findMany({ where: { id: { in: names }, status: { notIn: ['done', 'stopped', 'failed'] } }, select: { id: true } }).catch(() => null);
-  const going = await Promise.race([
-    lookup,
-    new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), Math.max(0, left()));
-    }),
-  ]).finally(() => timer && clearTimeout(timer));
-  if (!going || left() <= 0) return false;
+  // The jobs still going are read AFTER the list, and only for as long as the budget lasts: a database that does not answer in time is no answer. A listing that came back after the time was up starts no look at all
+  if (left() <= 0) return false;
+  const looked = await within(prisma.computerJob.findMany({ where: { id: { in: names }, status: { notIn: ['done', 'stopped', 'failed'] } }, select: { id: true } }), left());
+  if (!looked.ok || left() <= 0) return false;
+  const going = looked.value;
   const keep = new Set(going.map((job) => job.id));
   const doomed = names.filter((name) => !keep.has(name));
   for (let at = 0; at < doomed.length; at += STRAY_CHUNK) {
