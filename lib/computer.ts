@@ -4580,17 +4580,21 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
   }
   // From here the person has the computer: a page opened from now until it goes back is theirs, never Brick's (the record of where it browsed)
   await noteHands(botId, 'person');
-  // Whoever ran the fence (a take over, or the sweep finishing one whose leader stopped): an unsaid "I took it back" is not true of this stretch
-  await retireScreenBack(botId);
   // Said before the person can type: a screen with a program still running on it is never shown as one without. The check and the screen are ONE write (a crash between two left
   // `fencing` with `running`, which the next try read as no choice and asked again)
   if (epoch === null) {
     await setTakeOverCheck(botId, accepted ? 'running' : null);
+    await retireScreenBack(botId);
     return 'ready';
   }
   const reached = await finishTransition(botId, 'fencing', epoch, 'human_ready', accepted ? 'running' : null);
   // A status that changed while the fence held Home's writes off (a job that ended or began to wait) was not written: it is, now that the person has the computer
-  if (reached) showAfterHandsChanged(botId);
+  if (reached) {
+    showAfterHandsChanged(botId);
+    // Whoever ran the fence (a take over, or the sweep finishing one whose leader stopped): an unsaid "I took it back" is not true of this stretch.
+    // Only a fence that still held its number when the screen was given (finishTransition checks it): a leader whose lease ran out and was taken over never retires a newer line
+    await retireScreenBack(botId);
+  }
   return reached ? 'ready' : 'lost';
 }
 

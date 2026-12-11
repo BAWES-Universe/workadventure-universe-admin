@@ -310,6 +310,37 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect((await mine(jobId)).filter((one) => one.kind === 'screen_back')).toEqual([]);
     });
 
+    it('a leader whose number was taken over while its fence ran retires nothing: a newer screen_back is kept', async () => {
+      const { sara, jobId } = await held(5);
+      expect(await recoverControl(NOW)).toBeGreaterThanOrEqual(1);
+      const row = await readControl(sara.brickId);
+      expect(await beginTransition(sara.brickId, 'agent', row?.epoch ?? 0, 'fencing')).not.toBeNull();
+      await prisma.brickComputer.updateMany({ where: { botId: sara.brickId }, data: { controlLeaseUntil: new Date(Date.now() - 1000) } });
+      // While this leader's fence runs, another one takes the number over and a newer line is written
+      const original = prisma.computerJob.count.bind(prisma.computerJob) as (args: never) => Promise<number>;
+      let done = false;
+      const spy = jest.spyOn(prisma.computerJob, 'count').mockImplementation(((args: never) => {
+        // The look at the end of the fence's rounds (any job still running?): the last thing before the person gets the screen
+        const where = (args as { where?: { status?: string; OR?: unknown } }).where;
+        if (!done && where?.status === 'running' && !where.OR) {
+          done = true;
+          return (async () => {
+            await prisma.brickComputer.updateMany({ where: { botId: sara.brickId }, data: { controlEpoch: { increment: 1 } } });
+            await prisma.computerJobTelling.create({ data: { jobId, seq: 99, kind: 'screen_back', createdAt: NOW } });
+            return original(args);
+          })();
+        }
+        return original(args);
+      }) as never);
+      try {
+        await recoverControl(NOW);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(done).toBe(true);
+      expect((await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId, seq: 99 } })).staleAt).toBeNull();
+    });
+
     it('the person’s own Hand back is never told back to them, and writes no line', async () => {
       const { sara, jobId } = await held(5);
       expect((await handBack(sara.brickId, sara.id)).ok).toBe(true);
