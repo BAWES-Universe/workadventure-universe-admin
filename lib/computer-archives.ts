@@ -226,6 +226,8 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
   const verified = rows.filter((row) => row.state === 'verified');
   const keep = new Set(verified.slice(0, keepVerified).map((row) => row.id));
   if (keepId) keep.add(keepId);
+  // A copy held after a return on an older one has files the computer lacks: no clean-up takes it, on top of the newest ones kept
+  for (const id of await heldArchiveIds(botId)) keep.add(id);
   // A pack-away that is still saying it is alive owns the copy it is writing or proving, however long that takes (another server's sweep comes here too)
   const packing = await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true, packStage: true, packClaimedAt: true } });
   // A return that is still saying it is alive is reading one of these copies right now: none is deleted under it, whoever asks (a save on a machine
@@ -272,6 +274,37 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
  * writer is still out. The writer settles it itself (the purge marker, written first, makes it give up and say so in its row, and take its objects out),
  * or it goes stale and the next try takes it with its objects, so a purge that finds a row left is not done and an object that lands late is never missed.
  */
+/**
+ * The hold on a Brick's cold copies. A return that had to use an OLDER copy leaves the newer ones it skipped holding files the computer lacks: they are HELD, in a row of the settings table of their
+ * own (no schema of its own), as a list of copy ids. A held copy is never deleted by a clean-up (`pruneArchives`, so neither a plain save nor a second pack-away takes it). It is let go when a return
+ * restores that very copy, when it is no longer a stored copy, or when the Brick's copies are deleted.
+ */
+export const coldHoldKey = (botId: string): string => `cold-hold:${botId}`;
+
+/** The ids of the copies held for this Brick. */
+export async function heldArchiveIds(botId: string): Promise<string[]> {
+  const found = await prisma.appSetting.findUnique({ where: { key: coldHoldKey(botId) }, select: { value: true } });
+  const ids = (found?.value as { ids?: unknown } | null)?.ids;
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+}
+
+/** Holds these copies as well as the ones already held. Throws when it cannot be written: the caller does not mark the computer back until it is. */
+export async function holdArchives(botId: string, ids: string[]): Promise<void> {
+  const next = Array.from(new Set([...(await heldArchiveIds(botId)), ...ids]));
+  const value = { ids: next, at: new Date().toISOString() };
+  await prisma.appSetting.upsert({ where: { key: coldHoldKey(botId) }, create: { key: coldHoldKey(botId), value }, update: { value } });
+}
+
+/** A return restored this copy (its files are on the computer now): it is let go, and so is any held copy that is no longer a stored copy. The row goes when nothing is held. */
+export async function releaseHeld(botId: string, restoredId: string): Promise<void> {
+  const held = await heldArchiveIds(botId);
+  if (held.length === 0) return;
+  const stored = new Set((await prisma.computerArchive.findMany({ where: { botId, id: { in: held }, state: 'verified' }, select: { id: true } })).map((row) => row.id));
+  const left = held.filter((id) => id !== restoredId && stored.has(id));
+  if (left.length === 0) await prisma.appSetting.deleteMany({ where: { key: coldHoldKey(botId) } });
+  else if (left.length !== held.length) await prisma.appSetting.update({ where: { key: coldHoldKey(botId) }, data: { value: { ids: left, at: new Date().toISOString() } } });
+}
+
 export async function deleteAllArchives(botId: string, now: Date = new Date()): Promise<void> {
   const rows = (await prisma.computerArchive.findMany({ where: { botId } })).filter((row) => {
     const age = now.getTime() - row.createdAt.getTime();
@@ -280,7 +313,10 @@ export async function deleteAllArchives(botId: string, now: Date = new Date()): 
     if (row.state === 'failed' && row.failure === UNKNOWN_COPY_FAILURE && age <= UNKNOWN_COPY_HOLD_MS) return false;
     return true;
   });
-  if (rows.length === 0) return;
+  if (rows.length === 0) {
+    await prisma.appSetting.deleteMany({ where: { key: coldHoldKey(botId) } });
+    return;
+  }
   try {
     await store.remove(rows.flatMap((row) => [row.objectKey, `${row.objectKey}.new`]));
   } catch (error) {
@@ -295,6 +331,8 @@ export async function deleteAllArchives(botId: string, now: Date = new Date()): 
     const page = rows.slice(at, at + 200);
     await prisma.computerArchive.deleteMany({ where: { OR: page.map((row) => ({ id: row.id, state: row.state })) } });
   }
+  // Nothing is held any more once every copy is gone
+  if (!(await prisma.computerArchive.count({ where: { botId } }))) await prisma.appSetting.deleteMany({ where: { key: coldHoldKey(botId) } });
 }
 
 let strayPassMax = 20_000;
