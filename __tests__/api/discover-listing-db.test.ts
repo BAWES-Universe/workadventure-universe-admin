@@ -1270,6 +1270,34 @@ run('Discover listing core, in a real database', () => {
       }
     });
 
+    it('L21: a delete of many pages with many copies that have no list stays fast (the pages deleted together are not searched one by one)', async () => {
+      const chains = 4000;
+      const page = (id: string, parent: string | null) => ({ id, ownerId: omar.id, makerBotId: `bot-${tag}`, makerName: 'Maker', title: 'Bulk', kind: 'page', openScope: 'link', latestVersion: 1, copiedFromId: parent, copyAncestors: [] as string[] });
+      const rows: ReturnType<typeof page>[] = [];
+      const deleted: string[] = [];
+      const heirs: Array<{ id: string; chain: string[] }> = [];
+      for (let n = 0; n < chains; n++) {
+        const ids = Array.from({ length: 4 }, () => randomUUID());
+        ids.forEach((id, depth) => {
+          rows.push(page(id, depth === 0 ? null : ids[depth - 1]));
+          deleted.push(id);
+        });
+        const heir = randomUUID();
+        rows.push(page(heir, ids[3]));
+        heirs.push({ id: heir, chain: ids });
+      }
+      await prisma.artifact.createMany({ data: rows });
+      const started = Date.now();
+      await prisma.artifact.deleteMany({ where: { id: { in: deleted } } });
+      const took = Date.now() - started;
+      const sample = heirs.filter((_, n) => n % 500 === 0);
+      for (const heir of sample) expect((await prisma.artifact.findUniqueOrThrow({ where: { id: heir.id } })).copyAncestors).toEqual(heir.chain);
+      expect(await prisma.artifact.count({ where: { id: { in: heirs.map((heir) => heir.id) }, NOT: { copyAncestors: { isEmpty: false } } } })).toBe(0);
+      // 16,000 pages deleted at once with 4,000 copies to repair: about a second or less on a laptop; the old shape (a scan of the deleted rows per step) needs many times that
+      expect(took).toBeLessThan(3000);
+      await prisma.artifact.deleteMany({ where: { id: { in: heirs.map((heir) => heir.id) } } });
+    }, 120_000);
+
     it('a title changed by something that skipped the step is never listed, never asked for, and is brought in line by the status and by the sweep', async () => {
       for (const way of ['status', 'sweep'] as const) {
         const id = await artifact(sara);

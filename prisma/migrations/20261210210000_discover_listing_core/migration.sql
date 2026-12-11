@@ -94,42 +94,37 @@ CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING G
 -- rows, so two copies in a row that go together lose nothing. A copy that already has a list is left alone. At most 101 entries are kept, nearest
 -- last (101 means "too deep").
 CREATE OR REPLACE FUNCTION "artifacts_keep_copy_ancestors"() RETURNS trigger AS $$
-DECLARE
-  heir RECORD;
-  chain TEXT[];
-  cur TEXT;
-  page RECORD;
-  steps INT;
 BEGIN
-  FOR heir IN
+  IF NOT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" IN (SELECT o."id" FROM old_rows o) AND cardinality(c."copy_ancestors") = 0) THEN
+    RETURN NULL;
+  END IF;
+  -- One walk for all the copies at once (a set, so the planner hashes the deleted rows and uses the primary key for the rest): each copy follows
+  -- copied_from_id through the pages that exist and the ones this statement deleted (the first one is kept even if it is gone), nearest last, and
+  -- stops at the first page that has a list of its own (that list already holds everything above it), at a page that is gone, at a page that
+  -- copies nothing, or after 101 pages
+  WITH RECURSIVE heirs AS (
     SELECT c."id", c."copied_from_id" FROM "artifacts" c
     WHERE c."copied_from_id" IN (SELECT o."id" FROM old_rows o) AND cardinality(c."copy_ancestors") = 0
-  LOOP
-    -- Made by an older Orbit: follow copied_from_id through the pages that exist and the ones this statement deleted (the first one is kept even
-    -- if it is gone), and stop at the first page that has a list of its own: that list already holds everything above it
-    chain := ARRAY[]::TEXT[];
-    cur := heir."copied_from_id";
-    steps := 0;
-    WHILE cur IS NOT NULL AND steps < 101 LOOP
-      steps := steps + 1;
-      chain := ARRAY[cur] || chain;
-      SELECT p."copied_from_id", p."copy_ancestors" INTO page FROM (
-        SELECT a."id", a."copied_from_id", a."copy_ancestors" FROM "artifacts" a WHERE a."id" = cur
-        UNION ALL
-        SELECT o."id", o."copied_from_id", o."copy_ancestors" FROM old_rows o WHERE o."id" = cur
-      ) p LIMIT 1;
-      IF NOT FOUND THEN EXIT; END IF;
-      IF cardinality(page."copy_ancestors") > 0 THEN
-        chain := page."copy_ancestors" || chain;
-        EXIT;
-      END IF;
-      cur := page."copied_from_id";
-    END LOOP;
-    IF cardinality(chain) > 101 THEN
-      chain := chain[cardinality(chain) - 100 : cardinality(chain)];
-    END IF;
-    UPDATE "artifacts" c SET "copy_ancestors" = chain WHERE c."id" = heir."id" AND cardinality(c."copy_ancestors") = 0;
-  END LOOP;
+  ), walk("heir_id", "cur", "depth", "chain", "finished") AS (
+    SELECT h."id", h."copied_from_id", 1, ARRAY[h."copied_from_id"], false FROM heirs h
+    UNION ALL
+    SELECT w."heir_id",
+      CASE WHEN g."go" THEN p."next" ELSE w."cur" END,
+      CASE WHEN g."go" THEN w."depth" + 1 ELSE w."depth" END,
+      CASE WHEN p."id" IS NOT NULL AND cardinality(p."anc") > 0 THEN p."anc" || w."chain"
+           WHEN g."go" THEN ARRAY[p."next"] || w."chain"
+           ELSE w."chain" END,
+      NOT g."go"
+    FROM walk w
+    LEFT JOIN old_rows o ON o."id" = w."cur"
+    LEFT JOIN "artifacts" a ON a."id" = w."cur"
+    CROSS JOIN LATERAL (SELECT COALESCE(o."id", a."id") AS "id", COALESCE(o."copied_from_id", a."copied_from_id") AS "next", COALESCE(o."copy_ancestors", a."copy_ancestors") AS "anc") p
+    CROSS JOIN LATERAL (SELECT (p."id" IS NOT NULL AND cardinality(p."anc") = 0 AND p."next" IS NOT NULL AND w."depth" < 101) AS "go") g
+    WHERE NOT w."finished"
+  )
+  UPDATE "artifacts" c SET "copy_ancestors" = CASE WHEN cardinality(r."chain") > 101 THEN r."chain"[cardinality(r."chain") - 100 : cardinality(r."chain")] ELSE r."chain" END
+  FROM (SELECT "heir_id", "chain" FROM walk WHERE "finished") r
+  WHERE c."id" = r."heir_id" AND cardinality(c."copy_ancestors") = 0;
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
