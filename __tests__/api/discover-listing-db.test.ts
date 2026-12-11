@@ -1166,6 +1166,37 @@ run('Discover listing core, in a real database', () => {
       expect(await listing(art(legacy), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
     });
 
+    it('rolling deploy: copies made and deleted by an older Orbit (no ancestors kept) still reach a hold on the first page, even when the pages in between are deleted by it', async () => {
+      const a = await artifact(sara);
+      await setArtifactDiscover(a, viewer(sara), { on: true }, ctx());
+      await publishAndList(a, sara, 2);
+      // An older Orbit made a copy of a, a copy of that, and a copy of that: only copied_from_id is written
+      const b = await artifact(omar);
+      const c = await artifact(omar);
+      const d = await artifact(omar);
+      await prisma.artifact.update({ where: { id: b }, data: { copiedFromId: a, copyAncestors: [] } });
+      await prisma.artifact.update({ where: { id: c }, data: { copiedFromId: b, copyAncestors: [] } });
+      await prisma.artifact.update({ where: { id: d }, data: { copiedFromId: c, copyAncestors: [] } });
+      // ...and deleted the pages in between with a plain delete (nothing of this release runs there): the database keeps what the copies need
+      await dropPage({ where: { id: b } });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, b]);
+      await dropPage({ where: { id: c } });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: d } })).copyAncestors).toEqual([a, b, c]);
+      // A hold on the first page, after all of that, reaches the last copy
+      await holdListing((await listing(art(a), 2))!.id, 'policy', omar.id, NOW);
+      await setArtifactDiscover(d, viewer(omar), { on: true }, ctx(at(1)));
+      await publishArtifact(d, viewer(omar), { version: 2 }, ctx(at(2)));
+      expect(await listing(art(d), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      expect(await inNewFor(art(d))).toHaveLength(0);
+      // A copy that already has its list keeps it
+      const e = await artifact(omar);
+      const f = await artifact(omar);
+      await prisma.artifact.update({ where: { id: e }, data: { copiedFromId: a, copyAncestors: [a] } });
+      await prisma.artifact.update({ where: { id: f }, data: { copiedFromId: e, copyAncestors: ['kept'] } });
+      await dropPage({ where: { id: e } });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: f } })).copyAncestors).toEqual(['kept']);
+    });
+
     it('a title changed by something that skipped the step is never listed, never asked for, and is brought in line by the status and by the sweep', async () => {
       for (const way of ['status', 'sweep'] as const) {
         const id = await artifact(sara);

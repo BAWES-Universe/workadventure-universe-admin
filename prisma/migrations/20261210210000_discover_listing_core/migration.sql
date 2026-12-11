@@ -1,5 +1,5 @@
 -- Discover listing core (10 Dec 2026): the "On Discover" setting of an item, a listing per published version, shelves and a log.
--- Additive only: no existing table or column changes (two indexes and one column with a constant default are added to existing tables), so an older Orbit running beside this one never meets any of it.
+-- Additive only: no existing column changes (two indexes, one column with a constant default and one delete trigger that only fills that new column are added to `artifacts`), so an older Orbit running beside this one never meets any of it.
 
 CREATE TABLE "discover_shelves" (
     "id" TEXT NOT NULL,
@@ -86,6 +86,43 @@ FROM (SELECT "artifact_id", array_agg("ancestor_id" ORDER BY "depth" DESC) AS "l
 WHERE t."id" = s."artifact_id" AND cardinality(t."copy_ancestors") = 0;
 -- backfill:end
 CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING GIN ("copy_ancestors");
+
+-- Rolling deploy: an older Orbit that is still running copies and deletes pages without knowing about the column. When a page is deleted (by any
+-- writer, any path), the copies made from it that have no list yet take its whole chain plus the page itself first, so a hold on an earlier page
+-- still reaches them (AFTER the delete, so a delete that cascades from a person or a Brick, which removes copies in the same statement, is never in its way). A copy that already has a list is left alone. At most 101 entries are kept, nearest last (101 means "too deep").
+CREATE OR REPLACE FUNCTION "artifacts_keep_copy_ancestors"() RETURNS trigger AS $$
+DECLARE
+  chain TEXT[];
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" = OLD."id" AND cardinality(c."copy_ancestors") = 0) THEN
+    RETURN OLD;
+  END IF;
+  IF cardinality(OLD."copy_ancestors") > 0 THEN
+    chain := OLD."copy_ancestors";
+  ELSIF OLD."copied_from_id" IS NULL THEN
+    chain := ARRAY[]::TEXT[];
+  ELSE
+    -- Made by an older Orbit: follow copied_from_id as far as the pages still exist (the first one is kept even if it is gone)
+    WITH RECURSIVE up("id", "next", "depth") AS (
+      SELECT OLD."copied_from_id", (SELECT a."copied_from_id" FROM "artifacts" a WHERE a."id" = OLD."copied_from_id"), 1
+      UNION ALL
+      SELECT up."next", (SELECT a."copied_from_id" FROM "artifacts" a WHERE a."id" = up."next"), up."depth" + 1 FROM up WHERE up."next" IS NOT NULL AND up."depth" < 101
+    )
+    SELECT array_agg(up."id" ORDER BY up."depth" DESC) INTO chain FROM up;
+  END IF;
+  chain := chain || OLD."id";
+  IF cardinality(chain) > 101 THEN
+    chain := chain[cardinality(chain) - 100 : cardinality(chain)];
+  END IF;
+  UPDATE "artifacts" c SET "copy_ancestors" = chain WHERE c."copied_from_id" = OLD."id" AND cardinality(c."copy_ancestors") = 0;
+  RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS "artifacts_keep_copy_ancestors_trigger" ON "artifacts";
+CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"
+AFTER DELETE ON "artifacts"
+FOR EACH ROW EXECUTE FUNCTION "artifacts_keep_copy_ancestors"();
 
 CREATE UNIQUE INDEX "discover_items_artifact_id_key" ON "discover_items"("artifact_id");
 CREATE UNIQUE INDEX "discover_items_brick_template_id_key" ON "discover_items"("brick_template_id");
