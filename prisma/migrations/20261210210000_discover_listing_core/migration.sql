@@ -87,29 +87,37 @@ WHERE t."id" = s."artifact_id" AND cardinality(t."copy_ancestors") = 0;
 -- backfill:end
 CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING GIN ("copy_ancestors");
 
--- Rolling deploy: an older Orbit that is still running copies and deletes pages without knowing about the column. When a page is deleted (by any
--- writer, any path), the copies made from it that have no list yet take its whole chain plus the page itself first, so a hold on an earlier page
--- still reaches them (AFTER the delete, so a delete that cascades from a person or a Brick, which removes copies in the same statement, is never in its way). A copy that already has a list is left alone. At most 101 entries are kept, nearest last (101 means "too deep").
+-- Rolling deploy: an older Orbit that is still running copies and deletes pages without knowing about the column. When pages are deleted (by any
+-- writer, any path), the copies made from them that have no list yet take the whole chain of the deleted page plus the page first, so a hold on an
+-- earlier page still reaches them. One statement for all the rows of a delete (AFTER it, so a delete that cascades from a person or a Brick, which
+-- removes copies in the same statement, is never in its way), and the pages deleted by the same statement are read from the statement's own
+-- rows, so two copies in a row that go together lose nothing. A copy that already has a list is left alone. At most 101 entries are kept, nearest
+-- last (101 means "too deep").
 CREATE OR REPLACE FUNCTION "artifacts_keep_copy_ancestors"() RETURNS trigger AS $$
 DECLARE
-  chain TEXT[] := ARRAY[]::TEXT[];
+  heir RECORD;
+  chain TEXT[];
   cur TEXT;
   page RECORD;
-  steps INT := 0;
+  steps INT;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" = OLD."id" AND cardinality(c."copy_ancestors") = 0) THEN
-    RETURN OLD;
-  END IF;
-  IF cardinality(OLD."copy_ancestors") > 0 THEN
-    chain := OLD."copy_ancestors";
-  ELSE
-    -- Made by an older Orbit: follow copied_from_id as far as the pages exist (the first one is kept even if it is gone), and stop at the first
-    -- page that still has a list of its own: that list already holds everything above it
-    cur := OLD."copied_from_id";
+  FOR heir IN
+    SELECT c."id", c."copied_from_id" FROM "artifacts" c
+    WHERE c."copied_from_id" IN (SELECT o."id" FROM old_rows o) AND cardinality(c."copy_ancestors") = 0
+  LOOP
+    -- Made by an older Orbit: follow copied_from_id through the pages that exist and the ones this statement deleted (the first one is kept even
+    -- if it is gone), and stop at the first page that has a list of its own: that list already holds everything above it
+    chain := ARRAY[]::TEXT[];
+    cur := heir."copied_from_id";
+    steps := 0;
     WHILE cur IS NOT NULL AND steps < 101 LOOP
       steps := steps + 1;
       chain := ARRAY[cur] || chain;
-      SELECT a."copied_from_id", a."copy_ancestors" INTO page FROM "artifacts" a WHERE a."id" = cur;
+      SELECT p."copied_from_id", p."copy_ancestors" INTO page FROM (
+        SELECT a."id", a."copied_from_id", a."copy_ancestors" FROM "artifacts" a WHERE a."id" = cur
+        UNION ALL
+        SELECT o."id", o."copied_from_id", o."copy_ancestors" FROM old_rows o WHERE o."id" = cur
+      ) p LIMIT 1;
       IF NOT FOUND THEN EXIT; END IF;
       IF cardinality(page."copy_ancestors") > 0 THEN
         chain := page."copy_ancestors" || chain;
@@ -117,20 +125,20 @@ BEGIN
       END IF;
       cur := page."copied_from_id";
     END LOOP;
-  END IF;
-  chain := chain || OLD."id";
-  IF cardinality(chain) > 101 THEN
-    chain := chain[cardinality(chain) - 100 : cardinality(chain)];
-  END IF;
-  UPDATE "artifacts" c SET "copy_ancestors" = chain WHERE c."copied_from_id" = OLD."id" AND cardinality(c."copy_ancestors") = 0;
-  RETURN OLD;
+    IF cardinality(chain) > 101 THEN
+      chain := chain[cardinality(chain) - 100 : cardinality(chain)];
+    END IF;
+    UPDATE "artifacts" c SET "copy_ancestors" = chain WHERE c."id" = heir."id" AND cardinality(c."copy_ancestors") = 0;
+  END LOOP;
+  RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS "artifacts_keep_copy_ancestors_trigger" ON "artifacts";
 CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"
 AFTER DELETE ON "artifacts"
-FOR EACH ROW EXECUTE FUNCTION "artifacts_keep_copy_ancestors"();
+REFERENCING OLD TABLE AS old_rows
+FOR EACH STATEMENT EXECUTE FUNCTION "artifacts_keep_copy_ancestors"();
 
 CREATE UNIQUE INDEX "discover_items_artifact_id_key" ON "discover_items"("artifact_id");
 CREATE UNIQUE INDEX "discover_items_brick_template_id_key" ON "discover_items"("brick_template_id");

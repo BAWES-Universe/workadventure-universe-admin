@@ -1225,6 +1225,17 @@ run('Discover listing core, in a real database', () => {
       // And the real hold brings it in line, through the copy that has a list
       await holdOnA2();
       expect(await listing(art(f2), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      // I29: one statement deletes two copies in a row that both have no list (an older Orbit deleting a person's pages): nothing above them is lost
+      const p1 = await artifact(sara);
+      const p2 = await artifact(omar);
+      const p3 = await artifact(omar);
+      const p4 = await artifact(omar);
+      await prisma.artifact.update({ where: { id: p2 }, data: { copiedFromId: p1, copyAncestors: [] } });
+      await prisma.artifact.update({ where: { id: p3 }, data: { copiedFromId: p2, copyAncestors: [] } });
+      await prisma.artifact.update({ where: { id: p4 }, data: { copiedFromId: p3, copyAncestors: [] } });
+      await remember();
+      await prisma.artifact.deleteMany({ where: { id: { in: [p2, p3] } } });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: p4 } })).copyAncestors).toEqual([p1, p2, p3]);
       // A copy that already has its list keeps it
       const e = await artifact(omar);
       const f = await artifact(omar);
