@@ -1986,7 +1986,7 @@ describe('the copy folders no job owns any more (CodeRabbit round 6 on #1094: a 
   });
 
   it('says in its own words that a folder is only taken out of an Inputs that can be written (the mark and the folder go together)', () => {
-    expect(strayRemoveCommand([randomUUID()])).toContain('[ -w Inputs ]');
+    expect(strayRemoveCommand([randomUUID()])).toContain('[ -w Inputs ] || { bad=1; continue; }');
     expect(removeCommand(randomUUID())).toContain('[ -w Inputs ]');
   });
 
@@ -2002,6 +2002,21 @@ describe('the copy folders no job owns any more (CodeRabbit round 6 on #1094: a 
       spawnSync('sh', ['-c', removeCommand(id)], { env: envOf(home), encoding: 'utf8' });
       // the folder cannot be taken out of Inputs, so its mark stays: the next sweep finds it again
       expect(existsSync(join(home, 'Inputs', id, JOB_FOLDER_MARK))).toBe(true);
+    } finally {
+      chmodSync(join(home, 'Inputs'), 0o700);
+    }
+  });
+
+  (asRoot ? it.skip : it)('a listed folder that is already gone is gone (exit 0) even when Inputs cannot be written, while one that is there is not (exit 3)', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const here = randomUUID();
+    const gone = randomUUID();
+    folder(home, here);
+    chmodSync(join(home, 'Inputs'), 0o500);
+    try {
+      expect(take([gone], home)).toBe(0);
+      expect(take([gone, here], home)).toBe(3);
+      expect(existsSync(join(home, 'Inputs', here, JOB_FOLDER_MARK))).toBe(true);
     } finally {
       chmodSync(join(home, 'Inputs'), 0o700);
     }
