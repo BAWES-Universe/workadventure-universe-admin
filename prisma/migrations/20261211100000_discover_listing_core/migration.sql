@@ -1,6 +1,12 @@
 -- Discover listing core (10 Dec 2026): the "On Discover" setting of an item, a listing per published version, shelves and a log.
 -- Additive only: no existing column changes (two indexes, one column with a constant default and one delete trigger that only fills that new column are added to `artifacts`), so an older Orbit running beside this one never meets any of it.
 
+-- Every statement that needs a lock on `artifacts` or another table that is in use (the foreign keys, the indexes, the column, the trigger) gives up
+-- after 5 seconds instead of queueing behind a long transaction of an older Orbit that is still serving (and everything after it behind us): the
+-- migration fails cleanly, `prisma migrate resolve --rolled-back 20261211100000_discover_listing_core` and deploy again (docs/PRISMA-DEPLOYMENT.md).
+-- The statements are safe to run again (IF NOT EXISTS, DROP IF EXISTS). The backfill is outside it: a wait on a row it updates is not a reason to fail.
+SET lock_timeout = '5s';
+
 CREATE TABLE "discover_shelves" (
     "id" TEXT NOT NULL,
     "slug" VARCHAR(60) NOT NULL,
@@ -70,6 +76,8 @@ CREATE INDEX IF NOT EXISTS "brick_template_versions_content_hash_idx" ON "brick_
 -- Every page a copy descends from, so a hold on any of them still reaches it when a page in between is gone. A constant default: no table rewrite.
 ALTER TABLE "artifacts" ADD COLUMN IF NOT EXISTS "copy_ancestors" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
 
+RESET lock_timeout;
+
 -- Backfill, once: copies made before this release get their ancestors too (oldest first, nearest last; at most 101 kept, and 101 means "too deep",
 -- which Discover holds). Only copies are touched, and only their new column, and only while it is still empty: run again by hand it changes
 -- nothing a release or a copy has already filled (so ancestors kept after a middle page was deleted are never lost). Copies whose middle page was
@@ -85,6 +93,7 @@ UPDATE "artifacts" t SET "copy_ancestors" = s."list"
 FROM (SELECT "artifact_id", array_agg("ancestor_id" ORDER BY "depth" DESC) AS "list" FROM chain GROUP BY "artifact_id") s
 WHERE t."id" = s."artifact_id" AND cardinality(t."copy_ancestors") = 0;
 -- backfill:end
+SET lock_timeout = '5s';
 CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING GIN ("copy_ancestors");
 
 -- Rolling deploy: an older Orbit that is still running copies and deletes pages without knowing about the column. When pages are deleted (by any
@@ -224,6 +233,7 @@ CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"
 AFTER DELETE ON "artifacts"
 REFERENCING OLD TABLE AS old_rows
 FOR EACH STATEMENT EXECUTE FUNCTION "artifacts_keep_copy_ancestors"();
+RESET lock_timeout;
 
 CREATE UNIQUE INDEX "discover_items_artifact_id_key" ON "discover_items"("artifact_id");
 CREATE UNIQUE INDEX "discover_items_brick_template_id_key" ON "discover_items"("brick_template_id");

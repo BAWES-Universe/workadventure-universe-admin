@@ -30,7 +30,7 @@ export const REASON_TEXT: Record<ReasonCode, ReasonText> = {
   does_not_load: { en: 'It did not open when we tried. Fix it and publish a new version.', ar: 'لم يُفتح عندما جرّبناه. أصلحه ثم انشر نسخة جديدة.' },
   cover_mismatch: { en: 'Its picture does not match what it is. Change it and publish a new version.', ar: 'صورته لا تطابق محتواه. غيّرها ثم انشر نسخة جديدة.' },
   details_missing: { en: 'It needs a clearer title or description. Add them and publish a new version.', ar: 'يحتاج إلى عنوان أو وصف أوضح. أضفهما ثم انشر نسخة جديدة.' },
-  check_unavailable: { en: 'We could not check it yet. It will be checked again.', ar: 'لم نتمكن من فحصه بعد. سيُفحص مرة أخرى.' },
+  check_unavailable: { en: 'We could not finish checking it.', ar: 'لم نتمكن من إنهاء فحصه.' },
   coverage_missing: { en: 'We cannot check everything in it yet, so it stays off Discover for now.', ar: 'لا يمكننا فحص كل ما فيه بعد، لذلك يبقى خارج Discover حاليًا.' },
   too_large: { en: 'It is too large for us to check.', ar: 'حجمه كبير جدًا لفحصه.' },
   owner_off: { en: 'You turned Discover off for it.', ar: 'أوقفتَ Discover لهذا العنصر.' },
