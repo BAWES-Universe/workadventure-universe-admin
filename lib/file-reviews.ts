@@ -197,12 +197,14 @@ export async function beginReview(botId: string, personId: string, ref: unknown,
       // Carry on: the same file, so its notes stay and nothing reviewed is read again
       // A member is the row whose key is the hash of the name as it was listed. A row made before that (`legacyKey`) holds the hash of its CLEANED name, and is reconciled on its own below: never by the exact-name pass,
       // which would hand its note to whichever spelling happens to be hashed the same
-      const exact = new Set(before.items.filter((item) => !item.legacyKey).map((item) => item.key));
+      // A row marked `legacyKey` whose key is NOT the hash of its own stored (cleaned) name was made between the two key rules (its key is the hash of the name as listed): it is matched by the exact name like any new row, never reconciled as an old one
+      const cleanKeyed = (item: { legacyKey: boolean; key: string; name: string }) => item.legacyKey && item.key === memberKeyOf(item.name);
+      const exact = new Set(before.items.filter((item) => !cleanKeyed(item)).map((item) => item.key));
       const unmatched = members.filter((member) => !exact.has(member.key));
       const binds: Array<{ id: string; key: string }> = [];
       const dropped: string[] = [];
       const taken = new Set<string>();
-      for (const legacy of before.items.filter((item) => item.legacyKey)) {
+      for (const legacy of before.items.filter(cleanKeyed)) {
         // The listed names that read as this row's name once cleaned (its own spelling is not kept)
         const alike = unmatched.filter((member) => memberKeyOf(member.name) === legacy.key);
         if (alike.length === 1) {
@@ -274,7 +276,8 @@ export async function recordItem(
     const review = await tx.fileReview.findFirst({ where: { id: reviewId, botId, personId }, select: { id: true, status: true, botFile: { select: { number: true } } } });
     if (!review) return { ok: false as const, reason: 'not_found' as const };
     if (review.status !== 'running') return { ok: false as const, reason: 'not_running' as const };
-    // The member is found by the name exactly as it was listed; a name as it is SHOWN (cleaned) finds it too, when it is the only one that reads so
+    // The member is found by the name exactly as it was listed; a name as it is SHOWN (cleaned) finds it too, when it is the only one that reads so.
+    // This first look reads no `legacyKey` mark: a name that is already clean has the same hash either way, so it finds an old row too, and that is that member (it is inside this person's own review: no other person's row is ever read)
     let item = await tx.fileReviewItem.findFirst({ where: { reviewId, key: memberKeyOf(rawName) }, select: { id: true } });
     // A row made before the key was the listed name's hash holds the hash of the cleaned name: it is that member only when no other row reads the same once cleaned (two members that read alike are never told apart by a shown name)
     if (!item) {

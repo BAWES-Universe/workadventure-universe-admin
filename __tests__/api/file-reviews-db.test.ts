@@ -403,6 +403,24 @@ run('long reviews of one chat file, in a real database', () => {
       expect(await prisma.fileReviewItem.findFirstOrThrow({ where: { reviewId: id, key: hash('a b.txt') } })).toMatchObject({ state: 'pending', note: null });
     });
 
+    it('a row made between the two key rules (marked legacy, but keyed by the name as listed) is matched by its exact name and resumes (CodeRabbit round 13)', async () => {
+      const sara = await owner('rawkeyed');
+      const file = await fileOf(sara);
+      const hash = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+      const begun = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'z.txt' }]);
+      if (!begun.ok) throw new Error('no review');
+      const id = begun.review.id;
+      // What the migration did to every row that existed: marked them, and left their keys (the hash of the listed name) as they were
+      await prisma.fileReviewItem.updateMany({ where: { reviewId: id }, data: { legacyKey: true } });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'a  b.txt', state: 'reviewed', note: 'two spaces' })).toMatchObject({ ok: true });
+      await endReview(sara.brickId, sara.id, id);
+      const again = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'z.txt' }]);
+      expect(again).toMatchObject({ ok: true, resumed: true, skippedAlreadyReviewed: 1, review: { found: 2, reviewed: 1 } });
+      const rows = await prisma.fileReviewItem.findMany({ where: { reviewId: id } });
+      expect(rows).toHaveLength(2);
+      expect(rows.find((row) => row.key === hash('a  b.txt'))).toMatchObject({ state: 'reviewed', note: 'two spaces' });
+    });
+
     it('a legacy row that two listed spellings could be is no member’s note: both are to be reviewed (CodeRabbit round 12)', async () => {
       const sara = await owner('legacyambiguous');
       const file = await fileOf(sara);
