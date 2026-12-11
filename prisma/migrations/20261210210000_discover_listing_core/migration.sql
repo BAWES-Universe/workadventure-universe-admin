@@ -63,7 +63,7 @@ CREATE TABLE "discover_holds" (
 CREATE INDEX "discover_holds_source_id_idx" ON "discover_holds"("source_id");
 
 -- Looking for the copies of a page and the Bricks with the same content (the only indexes on existing tables; building them locks writes for a moment)
--- IF NOT EXISTS (indexes and column): safe to run again by hand if a release is stopped half way. Release note: both builds lock writes to their table while they run.
+-- IF NOT EXISTS (indexes and column): safe to run again by hand if a release is stopped half way. Release note: the file runs as one transaction, so the column, the backfill and the index builds hold a lock on `artifacts` for a few seconds (about 1 to 6 s) during which reads of it wait too, not only writes: release in a quiet window.
 CREATE INDEX IF NOT EXISTS "artifacts_copied_from_id_idx" ON "artifacts"("copied_from_id");
 CREATE INDEX IF NOT EXISTS "brick_template_versions_content_hash_idx" ON "brick_template_versions"("content_hash");
 
@@ -74,7 +74,7 @@ ALTER TABLE "artifacts" ADD COLUMN IF NOT EXISTS "copy_ancestors" TEXT[] NOT NUL
 -- which Discover holds). Only copies are touched, and only their new column, and only while it is still empty: run again by hand it changes
 -- nothing a release or a copy has already filled (so ancestors kept after a middle page was deleted are never lost). Copies whose middle page was
 -- already deleted before this release cannot be linked again. A page that was copied from is not changed. It holds a lock on artifacts for a few
--- seconds (about 3 s for 60,000 copies).
+-- seconds (about 3 s for 60,000 copies); reads of `artifacts` wait for it too. Copies made by an older Orbit during a rolling deploy keep an empty list and are followed through copied_from_id.
 -- backfill:start
 WITH RECURSIVE chain("artifact_id", "ancestor_id", "depth") AS (
   SELECT "id", "copied_from_id", 1 FROM "artifacts" WHERE "copied_from_id" IS NOT NULL
