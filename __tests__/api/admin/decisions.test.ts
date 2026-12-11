@@ -40,6 +40,13 @@ describe('/api/admin/decisions', () => {
     expect((await response.json()).slots).toHaveLength(2);
   });
 
+  it('reading while the settings keep moving is a plain 409 with its code, not a server error', async () => {
+    config.views.mockRejectedValue(new DecisionConfigError('view_unsteady', 409, 'The settings were changing while they were read.'));
+    const response = await GET(new NextRequest('http://localhost:3333/api/admin/decisions'));
+    expect(response.status).toBe(409);
+    expect((await response.json()).code).toBe('view_unsteady');
+  });
+
   it('refuses a slot it does not know, and a body it cannot read', async () => {
     expect((await post('chat-default', { action: 'rollback' })).status).toBe(404);
     expect((await post('discover-check', 'not json')).status).toBe(400);

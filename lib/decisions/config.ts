@@ -106,19 +106,22 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
     }
   }
 
+  const VIEW_READ_TRIES = 3;
   const POINTERS = ['liveRevisionId', 'candidateRevisionId', 'previousLiveRevisionId'] as const;
 
   async function view(slot: DecisionSlotId): Promise<SlotView> {
-    // The pointers and the states of the settings are read as one picture: the pointers are read again after the states, and if a promote or a
-    // roll back moved them in between, the whole read is made again (a few times), so a response never mixes before and after
+    // The pointers and the states of the settings are read as one picture: the pointers are read before and after the states, and if a promote or a
+    // roll back moved them in between, the whole read is made again. After a few tries it says so rather than show a mix of before and after.
     let record = await store.getSlot(slot);
-    let revisions = await store.listRevisions(slot);
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const again = await store.getSlot(slot);
-      if (POINTERS.every((key) => again[key] === record[key])) break;
-      record = again;
+    let revisions: RevisionRecord[] = [];
+    let steady = false;
+    for (let attempt = 0; attempt < VIEW_READ_TRIES && !steady; attempt += 1) {
+      if (attempt > 0) record = await store.getSlot(slot);
       revisions = await store.listRevisions(slot);
+      const after = await store.getSlot(slot);
+      steady = POINTERS.every((key) => after[key] === record[key]);
     }
+    if (!steady) return fail('view_unsteady', 409, 'The settings were changing while they were read. Look again (a change you just made is saved).');
     const byId = new Map(revisions.map((revision) => [revision.id, revision]));
     const pick = (revisionId: string | null) => (revisionId && byId.get(revisionId) ? toView(byId.get(revisionId) as RevisionRecord) : null);
     const events = await store.listEvents(slot, 20);

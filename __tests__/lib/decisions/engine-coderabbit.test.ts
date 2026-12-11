@@ -40,6 +40,23 @@ describe('CR: the settings view is one picture', () => {
   });
 });
 
+describe('CR: the settings view gives up rather than mix two pictures', () => {
+  it('when the settings keep moving during every read, it says so (a 409) instead of returning a mix', async () => {
+    const world = await live();
+    const original = world.store.listRevisions.bind(world.store);
+    let flip = 0;
+    world.store.listRevisions = async (slot) => {
+      const rows = await original(slot);
+      // Each read of the states is followed by a move of the pointers
+      flip += 1;
+      await world.store.setSlot(slot, { candidateRevisionId: flip % 2 ? 'moving-a' : 'moving-b' });
+      return rows;
+    };
+    await expect(world.config.view('discover-check')).rejects.toMatchObject({ code: 'view_unsteady', status: 409 });
+    expect(flip).toBe(3);
+  });
+});
+
 describe('CR: a live job is not lost across the repin gap', () => {
   it('a worker that finds its route replaced puts the job back in line, and it is checked under the new route', async () => {
     const world = await live();

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { decisionConfig } from '@/lib/decisions';
+import { DecisionConfigError } from '@/lib/decisions/config';
 
 export const runtime = 'nodejs';
 
@@ -16,6 +17,7 @@ export async function GET(request: NextRequest) {
   try {
     return NextResponse.json({ slots: await decisionConfig.views() });
   } catch (error) {
+    if (error instanceof DecisionConfigError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     console.error('[Decisions] Could not list the slots:', error instanceof Error ? error.name : 'unknown');
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
