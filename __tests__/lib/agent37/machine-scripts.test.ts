@@ -376,10 +376,10 @@ describe('restoring a copy on a computer', () => {
       expect((await runCold(emptyTarget('target-way-cut'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek\n');
       refusal = { from: 1, status: 403, server: 'cloudflare', stallBody: true };
       const started = Date.now();
-      const out = (await runCold(emptyTarget('target-way-stall'), 'restore', { url: url(), token, sha256: sha(archive) }, { UNIVERSE_COLD_WAIT: '4' })).stdout;
+      const out = (await runCold(emptyTarget('target-way-stall'), 'restore', { url: url(), token, sha256: sha(archive) }, { UNIVERSE_COLD_WAIT: '12' })).stdout;
       expect(out).toBe('restored=0 reason=http_403 phase=peek\n');
-      // Two seconds for the note, not the four the socket would wait
-      expect(Date.now() - started).toBeLessThan(3_500);
+      // Two seconds for the note, not the twelve the socket would wait
+      expect(Date.now() - started).toBeLessThan(6_000);
     });
 
     it.each([[1, 'peek'], [2, 'unpack'], [3, 'compare']] as const)('says timeout, as a way failure, when request number %i gets no answer at all within the time (%s)', async (from, phase) => {

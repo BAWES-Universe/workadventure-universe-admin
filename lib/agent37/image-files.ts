@@ -1819,10 +1819,7 @@ def restore():
             reader.start()
             reader.join(min(2.0, WAIT))
             if reader.is_alive() or "body" not in box:
-                try:
-                    error.close()
-                except Exception:
-                    pass
+                # Not closed here: closing waits for the reader that holds the socket, which is the five minutes this wait is meant to skip. The process ends right after the report
                 return ""
             body = box["body"]
             if len(body) > 64:
