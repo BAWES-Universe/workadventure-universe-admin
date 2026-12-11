@@ -1247,6 +1247,37 @@ run('a chat file on the computer for one job, in a real database', () => {
     };
     const stateOf = async (id: string) => (await prisma.computerJobInput.findUniqueOrThrow({ where: { id } })).state;
 
+    it('the last looks that gate a path read the chat file too: a file removed after the file\'s own look is not handed out, for a copy that was there and for one just made (CodeRabbit round 14)', async () => {
+      for (const [name, standing] of [
+        ['snapstanding', true],
+        ['snapfresh', false],
+      ] as const) {
+        const { jobId, row, file } = await brought(name);
+        if (standing) {
+          await bringJobFiles(jobId, { links: { [row.id]: LINK } });
+          expect(await stateOf(row.id)).toBe('copied');
+        }
+        // the file is removed right before the statement that reads the copy next to its file
+        const original = prisma.$queryRaw.bind(prisma);
+        let removed = false;
+        const raw = jest.spyOn(prisma, '$queryRaw').mockImplementation(((...args: unknown[]) => {
+          const text = String((args[0] as { sql?: string })?.sql ?? (args[0] as { join?: (s: string) => string })?.join?.('') ?? '');
+          if (!removed && text.includes('"bot_files" bf')) {
+            removed = true;
+            return prisma.botFile.delete({ where: { id: file.id } }).then(() => (original as (...a: unknown[]) => unknown)(...args));
+          }
+          return (original as (...a: unknown[]) => unknown)(...args);
+        }) as never);
+        try {
+          expect(await bringJobFiles(jobId, standing ? {} : { links: { [row.id]: LINK } })).toMatchObject({ ok: false, reason: 'file_failed', file: row.name, why: 'gone' });
+        } finally {
+          raw.mockRestore();
+        }
+        expect(removed).toBe(true);
+        expect(await stateOf(row.id)).toBe('failed');
+      }
+    });
+
     it('a copy the take-over fence ended is no failure of the file: the row goes back to pending, and the same job copies it when Brick holds the keyboard again', async () => {
       const { jobId, row } = await brought('fenced');
       let release: () => void = () => undefined;
@@ -1446,6 +1477,56 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await prisma.computerStartAttempt.findUnique({ where: { botId_personId_startKey: { botId: sara.brickId, personId: sara.id, startKey: own } } })).toMatchObject({ state: 'answered', jobId: (other as unknown as { job: { id: string } }).job.id });
     });
 
+    it('a successor the game has not confirmed that is taken away before its row is held is no answer to write: the ask is `not_kept` (the person may ask again), never a server error (CodeRabbit round 14)', async () => {
+      const sara = await owner('carrygone');
+      const ended = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it', origin: { kind: 'dm', ref: CHAT } });
+      if (!ended.ok) throw new Error('the job did not start');
+      await prisma.computerJob.update({ where: { id: ended.job.id }, data: { agentSessionId: 'sess-gone' } });
+      await finishJob(ended.job.id, 'failed', new Date(), null, 'ours');
+      const other = await startJob({ botId: sara.brickId, personId: sara.id, acks: true, startKey: key(), title: 'Open it again', origin: { kind: 'dm', ref: CHAT }, continuesJobId: ended.job.id });
+      expect(other).toMatchObject({ ok: true });
+      const own = key();
+      const real = prisma.$transaction.bind(prisma) as (fn: (tx: unknown) => Promise<unknown>, options?: unknown) => Promise<unknown>;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) =>
+        typeof fn === 'function'
+          ? real(
+              (tx) =>
+                (fn as (tx: unknown) => Promise<unknown>)(
+                  new Proxy(tx as object, {
+                    get: (target, prop) => {
+                      const value = (target as Record<string | symbol, unknown>)[prop];
+                      if (prop === '$queryRaw') {
+                        // the lock on the successor's row finds no row (it was taken away meanwhile)
+                        return (strings: unknown, ...rest: unknown[]) =>
+                          String((strings as { join?: (s: string) => string })?.join?.('') ?? '').includes('FOR SHARE') ? Promise.resolve([]) : (value as (...a: unknown[]) => unknown).call(target, strings, ...rest);
+                      }
+                      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+                    },
+                  })
+                ),
+              options
+            )
+          : real(fn as never, options)) as never);
+      let answer: Awaited<ReturnType<typeof startJob>>;
+      try {
+        answer = await startJob({
+          botId: sara.brickId,
+          personId: sara.id,
+          acks: true,
+          startKey: own,
+          title: 'Open it again',
+          origin: { kind: 'dm', ref: CHAT },
+          continuesJobId: ended.job.id,
+          fileCheck: async () => ({ ok: false, reason: 'file_gone' }),
+        });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(answer).toMatchObject({ ok: false, reason: 'not_kept' });
+      // nothing is kept on the key: not an answer naming the missing job, not the file refusal
+      expect(await prisma.computerStartAttempt.count({ where: { startKey: own, jobId: { not: null } } })).toBe(0);
+    });
+
     // --- CodeRabbit round 6 on #1094 (4e0e0a2f) ---
 
     it('a look at the job that cannot be made sends nothing to the computer: the ask fails (the runner asks again) and the row is pending again', async () => {
@@ -1618,7 +1699,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       const original = prisma.$queryRaw.bind(prisma);
       let done = false;
       return jest.spyOn(prisma, '$queryRaw').mockImplementation(((strings: TemplateStringsArray, ...values: unknown[]) => {
-        if (!done && Array.isArray(strings) && strings.join('?').includes('JOIN "computer_jobs"') && values[0] === rowId) {
+        if (!done && Array.isArray(strings) && strings.join('?').includes('JOIN "computer_jobs"') && values.includes(rowId)) {
           done = true;
           return change().then(() => (original as unknown as (...args: unknown[]) => unknown)(strings, ...values));
         }
