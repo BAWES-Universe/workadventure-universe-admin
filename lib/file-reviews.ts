@@ -195,20 +195,33 @@ export async function beginReview(botId: string, personId: string, ref: unknown,
     }
     if (before && before.fileSig === sig && before.status !== 'finished') {
       // Carry on: the same file, so its notes stay and nothing reviewed is read again
-      const known = new Set(before.items.map((item) => item.key));
-      // A row made before a member was told apart by the name as listed holds the hash of its CLEANED name: the member that reads so is that row (each row once, and only when no member matched a row by its exact name)
-      const legacyLeft = new Set(before.items.filter((item) => item.legacyKey).map((item) => item.key));
-      for (const member of members) if (known.has(member.key)) legacyLeft.delete(member.key);
-      const fresh = members.filter((member) => {
-        if (known.has(member.key)) return false;
-        const cleaned = memberKeyOf(member.name);
-        if (legacyLeft.delete(cleaned)) return false;
-        return true;
-      });
+      // A member is the row whose key is the hash of the name as it was listed. A row made before that (`legacyKey`) holds the hash of its CLEANED name, and is reconciled on its own below: never by the exact-name pass,
+      // which would hand its note to whichever spelling happens to be hashed the same
+      const exact = new Set(before.items.filter((item) => !item.legacyKey).map((item) => item.key));
+      const unmatched = members.filter((member) => !exact.has(member.key));
+      const binds: Array<{ id: string; key: string }> = [];
+      const dropped: string[] = [];
+      const taken = new Set<string>();
+      for (const legacy of before.items.filter((item) => item.legacyKey)) {
+        // The listed names that read as this row's name once cleaned (its own spelling is not kept)
+        const alike = unmatched.filter((member) => memberKeyOf(member.name) === legacy.key);
+        if (alike.length === 1) {
+          // Only one spelling can be the row: it is that member from now on (its exact-name key is saved, so a later list with another spelling cannot move the note)
+          binds.push({ id: legacy.id, key: alike[0].key });
+          taken.add(alike[0].key);
+        } else if (alike.length > 1) {
+          // More than one spelling reads so and the row's own is not known: its note is no member's. The row is taken out and each of those members is to be reviewed
+          dropped.push(legacy.id);
+        }
+      }
+      const fresh = unmatched.filter((member) => !taken.has(member.key));
       // Never left out without saying so: a list that would pass the cap is refused as a fresh one is (found would otherwise undercount)
-      if (before.items.length + fresh.length > REVIEW_MAX_ITEMS) return { ok: false as const, reason: 'too_many' as const };
+      if (before.items.length - dropped.length + fresh.length > REVIEW_MAX_ITEMS) return { ok: false as const, reason: 'too_many' as const };
+      for (const bind of binds) await tx.fileReviewItem.update({ where: { id: bind.id }, data: { key: bind.key, legacyKey: false } });
+      if (dropped.length) await tx.fileReviewItem.deleteMany({ where: { id: { in: dropped } } });
       if (fresh.length) {
-        await tx.fileReviewItem.createMany({ data: fresh.map((member, index) => ({ reviewId: before.id, ordinal: before.items.length + index, key: member.key, name: member.name, state: member.state, reason: member.reason })) });
+        const next = before.items.reduce((most, item) => Math.max(most, item.ordinal), -1) + 1;
+        await tx.fileReviewItem.createMany({ data: fresh.map((member, index) => ({ reviewId: before.id, ordinal: next + index, key: member.key, name: member.name, state: member.state, reason: member.reason })) });
       }
       const row = await tx.fileReview.update({ where: { id: before.id }, data: { status: 'running', stopReason: null, updatedAt: now }, include: INCLUDE });
       return { ok: true as const, resumed: true, review: viewOf(row, number), skippedAlreadyReviewed: row.items.filter((item) => item.state === 'reviewed').length };
@@ -263,8 +276,11 @@ export async function recordItem(
     if (review.status !== 'running') return { ok: false as const, reason: 'not_running' as const };
     // The member is found by the name exactly as it was listed; a name as it is SHOWN (cleaned) finds it too, when it is the only one that reads so
     let item = await tx.fileReviewItem.findFirst({ where: { reviewId, key: memberKeyOf(rawName) }, select: { id: true } });
-    // A row made before the key was the listed name's hash holds the hash of the cleaned name
-    if (!item) item = await tx.fileReviewItem.findFirst({ where: { reviewId, legacyKey: true, key: memberKeyOf(name) }, select: { id: true } });
+    // A row made before the key was the listed name's hash holds the hash of the cleaned name: it is that member only when no other row reads the same once cleaned (two members that read alike are never told apart by a shown name)
+    if (!item) {
+      const legacy = await tx.fileReviewItem.findFirst({ where: { reviewId, legacyKey: true, key: memberKeyOf(name) }, select: { id: true, name: true } });
+      if (legacy && (await tx.fileReviewItem.count({ where: { reviewId, name: legacy.name } })) === 1) item = { id: legacy.id };
+    }
     if (!item) {
       const alike = await tx.fileReviewItem.findMany({ where: { reviewId, name }, select: { id: true }, take: 2 });
       if (alike.length === 1) item = alike[0];

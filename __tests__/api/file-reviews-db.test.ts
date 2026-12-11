@@ -384,6 +384,62 @@ run('long reviews of one chat file, in a real database', () => {
       expect(more).toMatchObject({ ok: true, resumed: true, review: { found: 3 } });
     });
 
+    it('a legacy member that resumes keeps its note on its own spelling when another spelling is listed later (CodeRabbit round 12)', async () => {
+      const sara = await owner('legacybind');
+      const file = await fileOf(sara);
+      const hash = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+      const begun = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'z.txt' }]);
+      if (!begun.ok) throw new Error('no review');
+      const id = begun.review.id;
+      await prisma.fileReviewItem.updateMany({ where: { reviewId: id, name: 'a b.txt' }, data: { key: hash('a b.txt'), legacyKey: true } });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'a  b.txt', state: 'reviewed', note: 'two spaces' })).toMatchObject({ ok: true });
+      await endReview(sara.brickId, sara.id, id);
+      // it resumes under its own spelling: its exact-name key is saved
+      expect(await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'z.txt' }])).toMatchObject({ ok: true, resumed: true, review: { found: 2, reviewed: 1 } });
+      expect(await prisma.fileReviewItem.findFirstOrThrow({ where: { reviewId: id, name: 'a b.txt' } })).toMatchObject({ key: hash('a  b.txt'), legacyKey: false, note: 'two spaces' });
+      // another spelling is listed later: it is a new member, and the note stays where it was
+      expect(await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'a b.txt' }, { name: 'z.txt' }])).toMatchObject({ ok: true, resumed: true, review: { found: 3, reviewed: 1 } });
+      expect(await prisma.fileReviewItem.findFirstOrThrow({ where: { reviewId: id, key: hash('a  b.txt') } })).toMatchObject({ state: 'reviewed', note: 'two spaces' });
+      expect(await prisma.fileReviewItem.findFirstOrThrow({ where: { reviewId: id, key: hash('a b.txt') } })).toMatchObject({ state: 'pending', note: null });
+    });
+
+    it('a legacy row that two listed spellings could be is no member’s note: both are to be reviewed (CodeRabbit round 12)', async () => {
+      const sara = await owner('legacyambiguous');
+      const file = await fileOf(sara);
+      const hash = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+      const begun = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'c.txt' }, { name: 'z.txt' }]);
+      if (!begun.ok) throw new Error('no review');
+      const id = begun.review.id;
+      await prisma.fileReviewItem.updateMany({ where: { reviewId: id, name: 'a b.txt' }, data: { key: hash('a b.txt'), legacyKey: true } });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'a  b.txt', state: 'reviewed', note: 'two spaces' })).toMatchObject({ ok: true });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'c.txt', state: 'reviewed', note: 'plain' })).toMatchObject({ ok: true });
+      await endReview(sara.brickId, sara.id, id);
+      const again = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'a b.txt' }, { name: 'c.txt' }, { name: 'z.txt' }]);
+      expect(again).toMatchObject({ ok: true, resumed: true, skippedAlreadyReviewed: 1, review: { found: 4, reviewed: 1 } });
+      const rows = await prisma.fileReviewItem.findMany({ where: { reviewId: id }, orderBy: { ordinal: 'asc' } });
+      expect(rows.filter((row) => row.name === 'a b.txt').map((row) => [row.state, row.note, row.legacyKey])).toEqual([
+        ['pending', null, false],
+        ['pending', null, false],
+      ]);
+      expect(rows.find((row) => row.name === 'c.txt')).toMatchObject({ state: 'reviewed', note: 'plain' });
+    });
+
+    it('an unlisted spelling never writes into a legacy row that another row reads like (CodeRabbit round 12); with one such row it still finds it', async () => {
+      const sara = await owner('legacyalike');
+      const file = await fileOf(sara);
+      const hash = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+      const begun = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'a b.txt' }]);
+      if (!begun.ok) throw new Error('no review');
+      const id = begun.review.id;
+      // the row of `a b.txt` as it was made before (the hash of the cleaned name, marked)
+      await prisma.fileReviewItem.updateMany({ where: { reviewId: id, key: hash('a b.txt') }, data: { legacyKey: true } });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'a\tb.txt', state: 'reviewed', note: 'tab' })).toEqual({ ok: false, reason: 'unknown_item' });
+      expect(await prisma.fileReviewItem.count({ where: { reviewId: id, note: { not: null } } })).toBe(0);
+      // one row that reads so is that member
+      await prisma.fileReviewItem.deleteMany({ where: { reviewId: id, key: hash('a  b.txt') } });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'a\tb.txt', state: 'reviewed', note: 'tab' })).toMatchObject({ ok: true });
+    });
+
     it('a review is not begun while the person’s own Forget is still going on, and is once the bot server reports it dropped', async () => {
       const sara = await owner('forgetting');
       const file = await fileOf(sara);
