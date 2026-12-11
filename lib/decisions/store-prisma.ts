@@ -166,8 +166,14 @@ function build(db: Db): DecisionStore {
       return null;
     },
     async confirmOwner(jobId, claim, revisionId) {
-      // FOR SHARE: inside a transaction this keeps the row from being moved or re-claimed until that transaction ends
-      const rows = await db.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "decision_jobs" WHERE "id" = ${jobId} AND "claim" = ${claim} AND "revision_id" = ${revisionId} AND "status" = 'running' FOR SHARE`;
+      // The job is still running under this claim, pinned to this route, AND that route is still the slot's live one (a Candidate's for a watching job):
+      // a promote or a roll back that already committed makes this false before any repin ran. FOR SHARE on the job row and the slot row: inside a
+      // transaction a repin, a re-claim, a promote or a roll back cannot commit until that transaction ends.
+      const rows = await db.$queryRaw<Array<{ id: string }>>`
+        SELECT j."id" FROM "decision_jobs" j JOIN "decision_slots" s ON s."slot" = j."slot"
+        WHERE j."id" = ${jobId} AND j."claim" = ${claim} AND j."revision_id" = ${revisionId} AND j."status" = 'running'
+          AND CASE j."mode" WHEN 'live' THEN s."live_revision_id" ELSE s."candidate_revision_id" END = j."revision_id"
+        FOR SHARE OF j, s`;
       return rows.length === 1;
     },
     async listWaiting(slot, mode) {

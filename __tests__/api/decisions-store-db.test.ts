@@ -202,6 +202,48 @@ run('Universe AI Decisions on the Prisma store', () => {
     expect(await engine.verifyHandOver({ jobId: job.id, claim: job.claim, revisionId: job.revisionId as string }, store)).toBe(false);
   });
 
+  it('a promotion is fenced too: it waits for the transaction that confirmed the owner, and one that already committed (repin not run yet) makes the confirmation false', async () => {
+    await prisma.decisionJob.deleteMany({ where: { slot: 'discover-check' } });
+    gate.put(subjectOf('claim-4', 'A game.'));
+    await engine.enqueue('discover-check', 'claim-4', 'fp-claim-4-1');
+    const job = (await store.claimNext('discover-check', 'live', new Date(), 300_000)) as NonNullable<Awaited<ReturnType<typeof store.claimNext>>>;
+    const next = await config.save('discover-check', { providerId: SERVER_B, protocol: 'structured-chat', model: 'model-b', policyVersion: 'p9' }, 'admin');
+    await config.validate('discover-check', next.id, 'admin');
+    const handOver = { jobId: job.id, claim: job.claim, revisionId: job.revisionId as string };
+    // 1. a listing transaction has confirmed the owner: the promotion cannot commit until that transaction ends
+    const order: string[] = [];
+    let release: () => void = () => undefined;
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    const writer = store.transaction(async (tx) => {
+      expect(await engine.verifyHandOver(handOver, tx)).toBe(true);
+      order.push('verified');
+      await hold;
+      order.push('written');
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const promotion = config.promote('discover-check', 'evidence', 'admin').then(() => order.push('promoted'));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(order).toEqual(['verified']);
+    release();
+    await Promise.all([writer, promotion]);
+    expect(order).toEqual(['verified', 'written', 'promoted']);
+    // 2. a roll back that committed before any repin ran: the job is still running and pinned to the old route, and the confirmation is false anyway
+    await prisma.decisionJob.deleteMany({ where: { slot: 'discover-check' } });
+    gate.put(subjectOf('claim-5', 'A game.'));
+    await engine.enqueue('discover-check', 'claim-5', 'fp-claim-5-1');
+    const second = (await store.claimNext('discover-check', 'live', new Date(), 300_000)) as NonNullable<Awaited<ReturnType<typeof store.claimNext>>>;
+    const secondHandOver = { jobId: second.id, claim: second.claim, revisionId: second.revisionId as string };
+    expect(await engine.verifyHandOver(secondHandOver, store)).toBe(true);
+    const repin = jest.spyOn(engine, 'repinAfterChange').mockImplementation(async () => undefined);
+    try {
+      await config.rollback('discover-check', null, 'admin');
+    } finally {
+      repin.mockRestore();
+    }
+    expect(await store.getJob(second.id)).toMatchObject({ status: 'running', revisionId: second.revisionId });
+    expect(await engine.verifyHandOver(secondHandOver, store)).toBe(false);
+  });
+
   it('a transaction that fails moves nothing', async () => {
     const before = await store.getSlot('picture-check');
     await expect(

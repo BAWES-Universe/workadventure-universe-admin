@@ -47,8 +47,8 @@ export interface SubjectGate {
    * that hands the same job over again. So this must be idempotent on (jobId, fingerprint).
    *
    * It must also be FENCED at the point of writing: inside the same transaction that writes the verdict, call `engine.verifyHandOver(committed,
-   * tx)` and write nothing (throw) when it says no. That check takes a share lock on the job row, so a promote, a roll back or a re-claim
-   * cannot slip in between the check and the write. A check made earlier, or by the engine alone, cannot close that window.
+   * tx)` and write nothing (throw) when it says no. That check requires the route to still be the slot's live one and takes a share lock on the job row and the slot row, so a promote, a roll
+   * back or a re-claim cannot slip in between the check and the write. A check made earlier, or by the engine alone, cannot close that window.
    */
   commit(committed: CommittedVerdict): Promise<void>;
 }

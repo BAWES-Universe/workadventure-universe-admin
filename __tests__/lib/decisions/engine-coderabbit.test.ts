@@ -214,6 +214,27 @@ describe('CR: a verdict is settled on the job before it is handed over', () => {
   });
 });
 
+describe('CR: what is handed over is what the job holds, also when a hold changed it', () => {
+  it('a kept eligible verdict that a hold turns into a refusal is written to the job before it is handed over', async () => {
+    const world = await live();
+    world.gate.commitError = true;
+    await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
+    await world.engine.runNext('discover-check');
+    expect(await world.store.getJob('job-1')).toMatchObject({ verdict: { kind: 'eligible' } });
+    world.gate.commitError = false;
+    world.gate.current.set('v1', { eligible: true, fingerprint: 'fp-v1-1', held: true }); // a hold appeared
+    // The hand-over works but the job cannot be marked done afterwards
+    const original = world.store.updateJob.bind(world.store);
+    world.store.updateJob = async (id, patch, from, claim) => (patch.status === 'done' ? false : original(id, patch, from, claim));
+    later(world, BACKOFF_BASE_MS);
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'dropped' });
+    expect(world.gate.commits).toHaveLength(1);
+    expect(world.gate.commits[0].verdict).toMatchObject({ kind: 'not_listed', reasonCode: 'held' });
+    // The job holds what was handed over, not the eligible verdict it held before
+    expect(await world.store.getJob('job-1')).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'held' } });
+  });
+});
+
 describe('CR: a hand-over is fenced against a route that was replaced', () => {
   it('the claim counts up when anyone but the worker moves the job', async () => {
     const world = await live();

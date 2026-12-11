@@ -339,7 +339,8 @@ export function createEngine(deps: EngineDeps) {
     // A Candidate only watches: its verdict is logged and never handed on
     if (job.mode === 'shadow') return (await move({ status: 'done', verdict })) ? { kind: 'shadow', jobId: job.id, verdict } : { kind: 'dropped', jobId: job.id };
     // Settled before it is handed on: if anything fails from here, the same verdict is handed on again and the route is never asked a second time
-    if (!kept && !(await move({ verdict }))) return { kind: 'dropped', jobId: job.id };
+    // (also when a hold turned a kept eligible verdict into a refusal: what is handed over is what the job holds)
+    if (verdict !== kept && !(await move({ verdict }))) return { kind: 'dropped', jobId: job.id };
     try {
       await withDeadline(() => Promise.resolve(gate.commit({ jobId: job.id, claim, revisionId: revision.id, slot: job.slot, subjectRef: job.subjectRef, fingerprint: job.fingerprint, verdict })), gateMs);
     } catch {
@@ -381,7 +382,8 @@ export function createEngine(deps: EngineDeps) {
   /**
    * For the listing side's `commit`: is this hand-over still from the worker that holds the job, on the route the job is pinned to? Call it
    * INSIDE the transaction that writes the verdict, passing that transaction's store (the job tables are in the same database): the check
-   * takes a share lock on the job row, so a repin or a re-claim cannot commit until the verdict is written or refused.
+   * also requires the job's route to still be the slot's live one, and takes a share lock on the job row and the slot row, so a repin, a re-claim,
+   * a promote or a roll back cannot commit until the verdict is written or refused.
    */
   async function verifyHandOver(committed: Pick<CommittedVerdict, 'jobId' | 'claim' | 'revisionId'>, within: Pick<DecisionStore, 'confirmOwner'> = store): Promise<boolean> {
     return within.confirmOwner(committed.jobId, committed.claim, committed.revisionId);

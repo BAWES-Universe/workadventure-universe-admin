@@ -101,9 +101,10 @@ export interface DecisionStore {
   /** Holds the slot's job list for the rest of the transaction, so counting the open jobs and adding one cannot race. */
   lockSlotJobs(slot: DecisionSlotId): Promise<void>;
   /**
-   * True when the job is still running under this claim and pinned to this route. In a transaction (the Prisma store) it also takes a share
-   * lock on the job row, so a repin or a re-claim cannot commit until that transaction ends: a listing side that calls this inside the
-   * transaction that writes the verdict cannot take in a verdict from a worker that lost the job.
+   * True when the job is still running under this claim, pinned to this route, and that route is still the slot's live one (a Candidate's, for a
+   * watching job). In a transaction (the Prisma store) it also takes a share lock on the job row and the slot row, so a repin, a re-claim, a
+   * promote or a roll back cannot commit until that transaction ends: a listing side that calls this inside the transaction that writes the
+   * verdict cannot take in a verdict from a worker that lost the job or from a route that was replaced.
    */
   confirmOwner(jobId: string, claim: number, revisionId: string): Promise<boolean>;
   /** Jobs that hold room in the queue: queued, running or waiting. */

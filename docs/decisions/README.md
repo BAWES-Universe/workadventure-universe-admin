@@ -24,8 +24,9 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 - `commit` (required) hands on a verdict. **Hand-over is at least once.** A commit that fails is tried again later, and a commit whose
   answer was lost can arrive twice. The listing side must make `commit` idempotent on `(jobId, fingerprint)`.
 - **Fence at the write.** `commit` must call `engine.verifyHandOver(committed, tx)` inside the same transaction that writes the verdict,
-  and write nothing when it returns false. The check takes a share lock on the job row, so a promote, a roll back or a re-claim cannot
-  commit between the check and the write. The engine's own checks before calling `commit` cannot close that window; this one does.
+  and write nothing when it returns false. The check requires the job's route to still be the slot's live one (so it is false the moment a
+  promote or roll back commits, before any repin) and takes a share lock on the job and the slot row, so a promote, a roll back or a
+  re-claim cannot commit between the check and the write. The engine's own checks before calling `commit` cannot close that window; this one does.
   The payload carries `claim` and `revisionId` for this. The claim counts up on every claim and whenever anyone but the worker moves the job.
 
 In production `denyAllGate` is wired, so the engine reads nothing (and its hand-over refuses) until the listing work (brief 3) replaces it.

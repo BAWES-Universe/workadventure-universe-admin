@@ -104,7 +104,9 @@ export class MemoryDecisionStore implements DecisionStore {
   }
   async confirmOwner(jobId: string, claim: number, revisionId: string) {
     const found = this.jobs.find((job) => job.id === jobId);
-    return !!found && found.status === 'running' && found.claim === claim && found.revisionId === revisionId;
+    if (!found || found.status !== 'running' || found.claim !== claim || found.revisionId !== revisionId) return false;
+    const slot = await this.getSlot(found.slot);
+    return (found.mode === 'live' ? slot.liveRevisionId : slot.candidateRevisionId) === revisionId;
   }
   async countOpenJobs(slot: DecisionSlotId) {
     return this.jobs.filter((job) => job.slot === slot && ['queued', 'running', 'waiting'].includes(job.status)).length;
