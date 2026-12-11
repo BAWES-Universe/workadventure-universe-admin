@@ -96,11 +96,11 @@ export async function sweepStrayInputs(
   const listed = await provider.exec(ref, strayListCommand(), { timeoutMs: Math.max(1, left()) }).catch(() => null);
   // A listing that was cut short shows only some of the folders: what is not shown is not known to be gone
   if (listed?.exitCode !== 0 || listed.truncated) return false;
-  const names = [...new Set((listed.stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(line)))];
-  // An empty answer that came back after the time was up is no answer in time either
-  if (names.length === 0) return left() >= 0;
-  // The jobs still going are read AFTER the list, and only for as long as the budget lasts: a database that does not answer in time is no answer. A listing that came back after the time was up starts no look at all
+  // A listing that came back after the time was up is no answer in time: it is not even read
   if (left() <= 0) return false;
+  const names = [...new Set((listed.stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(line)))];
+  if (names.length === 0) return true;
+  // The jobs still going are read AFTER the list, and only for as long as the budget lasts: a database that does not answer in time is no answer
   const looked = await within(prisma.computerJob.findMany({ where: { id: { in: names }, status: { notIn: ['done', 'stopped', 'failed'] } }, select: { id: true } }), left());
   if (!looked.ok || left() <= 0) return false;
   const going = looked.value;
