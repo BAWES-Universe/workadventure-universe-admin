@@ -1,0 +1,16 @@
+import { artifactRoute } from '@/lib/artifact-http';
+import { libraryItemSchema } from '@/lib/library-http';
+import { updateTeamCopy } from '@/lib/library-service';
+
+export const runtime = 'nodejs';
+
+/**
+ * POST /api/library/items/:id/update
+ * Update team copy: a new version of it from a version of the original that the person who added it picks (its latest when left
+ * out). Never automatic, and nobody else does it.
+ *
+ * Auth: ADMIN_API_TOKEN. Body: { person, version? }. Response: { item, version, you }.
+ */
+export const POST = artifactRoute('POST /api/library/items/:id/update', 'game', libraryItemSchema, (body, params) =>
+  updateTeamCopy({ itemId: params.id, person: body.person, version: body.version }),
+);

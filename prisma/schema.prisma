@@ -89,6 +89,10 @@ model User {
   computerResults  ComputerJobFile[] @relation("ComputerResultOwner")
   artifactAsks     ArtifactVersion[] @relation("ArtifactAsker")
   artifactPasses   ArtifactPass[]    @relation("ArtifactPassHolder")
+  libraryItemsAdded    LibraryItem[]        @relation("LibraryItemAdder")
+  libraryItemsWithdrawn LibraryItem[]       @relation("LibraryItemWithdrawer")
+  libraryVersionsAdded LibraryItemVersion[] @relation("LibraryVersionAdder")
+  libraryPasses        LibraryPass[]        @relation("LibraryPassHolder")
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
@@ -320,11 +324,132 @@ model ArtifactPass {
 // A file in the artifacts bucket whose address was handed out before its artifact became "Just you" (game #1994). It is
 // removed from the bucket at once; it stays listed here until the bucket has confirmed, so a restart never forgets one.
 model ArtifactRetiredFile {
-  key       String   @id @db.VarChar(255)
-  createdAt DateTime @default(now()) @map("created_at")
+  key       String    @id @db.VarChar(255)
+  createdAt DateTime  @default(now()) @map("created_at")
+  /// Not to be removed before this time (a team copy's files whose write may or may not have landed); null = due now.
+  notBefore DateTime? @map("not_before")
 
   @@index([createdAt])
   @@map("artifact_retired_files")
+}
+
+// The team Library of a Universe: copies of one exact version of an artifact that its members share with each other. A team
+// copy belongs to the Universe, not to the person who added it: it stays when they leave, and it is a copy of its own, so
+// the personal artifact it came from can change, be shared another way or be deleted without touching it. Nothing in these
+// tables is sent to an outside model or counted in a public ranking. lib/library-service.ts keeps every rule.
+model LibraryItem {
+  id               String    @id @default(uuid())
+  universeId       String    @map("universe_id")
+  // The title and kind of the newest team version, kept here so a list needs no second read
+  title            String    @db.VarChar(120)
+  kind             String    @db.VarChar(20)
+  // Credit stays with the work: the Brick that made it and the person who added it, by the names they had then
+  makerBotId       String    @map("maker_bot_id") @db.VarChar(255)
+  makerName        String    @map("maker_name") @db.VarChar(100)
+  addedById        String?   @map("added_by_id")
+  addedByName      String    @map("added_by_name") @db.VarChar(100)
+  // The personal artifact the copy was made from, by id only (no link: it may be deleted). One team copy of it per Universe.
+  sourceArtifactId String?   @map("source_artifact_id")
+  latestVersion    Int       @default(1) @map("latest_version")
+  // Access withdrawn (its own action, apart from taking it off a shelf): nobody opens it until it is restored
+  withdrawnAt      DateTime? @map("withdrawn_at")
+  withdrawnById    String?   @map("withdrawn_by_id")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  universe   Universe             @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  addedBy    User?                @relation("LibraryItemAdder", fields: [addedById], references: [id], onDelete: SetNull)
+  withdrawnBy User?               @relation("LibraryItemWithdrawer", fields: [withdrawnById], references: [id], onDelete: SetNull)
+  versions   LibraryItemVersion[]
+  shelfItems LibraryShelfItem[]
+  passes     LibraryPass[]
+
+  @@unique([universeId, sourceArtifactId])
+  @@index([universeId, createdAt])
+  @@map("library_items")
+}
+
+// One version of a team copy: its own files in the bucket, at addresses that are never handed out (Orbit serves them for a
+// member, lib/library-service.ts), so a member who is removed cannot keep opening an old link.
+model LibraryItemVersion {
+  id            String   @id @default(uuid())
+  itemId        String   @map("item_id")
+  number        Int
+  title         String   @db.VarChar(120)
+  summary       String?  @db.VarChar(300)
+  // Which version of the personal artifact this was copied from
+  sourceVersion Int?     @map("source_version")
+  addedById     String?  @map("added_by_id")
+  addedByName   String   @map("added_by_name") @db.VarChar(100)
+  fileKey       String   @map("file_key") @db.VarChar(255)
+  sizeBytes     Int      @map("size_bytes")
+  media         Json     @default("[]")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  item    LibraryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  addedBy User?       @relation("LibraryVersionAdder", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@unique([itemId, number])
+  @@index([addedById])
+  @@map("library_item_versions")
+}
+
+// "Start here" (kind start_here, one per Universe) and the named collections. A shelf only says where a copy is shown: taking a
+// copy off a shelf never changes who may open it.
+model LibraryShelf {
+  id         String   @id @default(uuid())
+  universeId String   @map("universe_id")
+  kind       String   @default("collection") @db.VarChar(20)
+  name       String   @db.VarChar(60)
+  // The name in lower case: the one place two names that differ only in case are kept apart, for any two requests at once
+  nameKey    String   @map("name_key")
+  position   Int      @default(0)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  universe Universe           @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  items    LibraryShelfItem[]
+
+  @@unique([universeId, nameKey])
+  @@index([universeId, position])
+  @@map("library_shelves")
+}
+
+model LibraryShelfItem {
+  shelfId  String   @map("shelf_id")
+  itemId   String   @map("item_id")
+  position Int      @default(0)
+  addedAt  DateTime @default(now()) @map("added_at")
+
+  shelf LibraryShelf @relation(fields: [shelfId], references: [id], onDelete: Cascade)
+  item  LibraryItem  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@id([shelfId, itemId])
+  @@index([itemId])
+  @@map("library_shelf_items")
+}
+
+// One opening of a team copy by a member: the address its files are served at, by Orbit itself (/af/<pass>/..., like a
+// "Just you" artifact). Unlike ArtifactPass it is checked against the Universe's members on every request, not against an owner.
+model LibraryPass {
+  id         String    @id @default(uuid())
+  // SHA-256 of the random part of the address. The address itself is never stored, so this table opens nothing.
+  tokenHash  String    @unique @map("token_hash") @db.VarChar(64)
+  itemId     String    @map("item_id")
+  userId     String    @map("user_id")
+  // The one version this address was made for: it serves that version's page and media and no other
+  versionNumber Int    @map("version_number")
+  cookieHash String?   @map("cookie_hash") @db.VarChar(64)
+  redeemedAt DateTime? @map("redeemed_at")
+  expiresAt  DateTime  @map("expires_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  item LibraryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  user User        @relation("LibraryPassHolder", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([itemId])
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("library_passes")
 }
 
 // Universes
@@ -365,6 +490,8 @@ model Universe {
   appConnections AppConnection[]
   appLends AppLend[]
   voiceKeyLends VoiceKeyLend[]
+  libraryItems  LibraryItem[]
+  libraryShelves LibraryShelf[]
   ownershipOffer OwnershipOffer?
 
   @@map("universes")

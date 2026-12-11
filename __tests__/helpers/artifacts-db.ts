@@ -103,6 +103,8 @@ function matches(row: Row, where: Row): boolean {
     }
     // A moment is the same moment, as in the real database, whichever object holds it
     if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
+    // A column the row does not carry is null, as in the database
+    if (expected === null) return row[key] === null || row[key] === undefined;
     return row[key] === expected;
   });
 }
@@ -223,6 +225,8 @@ const client: Row = {
       return { count: rows.length };
     },
   },
+  // The team Library's passes (lib/library-service.ts): the artifact tests make none, so an address that is no artifact pass is looked for here and not found
+  libraryPass: { findUnique: async () => null },
   artifactPass: {
     create: async ({ data }: Row) => {
       if (db.passes.some((pass) => pass.tokenHash === data.tokenHash)) throw new Error('unique violation');

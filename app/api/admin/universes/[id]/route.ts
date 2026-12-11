@@ -3,6 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { clearOffered } from '@/lib/ownership-offer-ends';
+import { retireLibraryFiles } from '@/lib/library-service';
 import { z } from 'zod';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { wokaLayersFor } from '@/lib/woka-avatar';
@@ -371,6 +372,9 @@ export async function DELETE(
     // A waiting ownership offer goes with the universe; the card that offered it to someone goes too
     const pendingOffer = await prisma.ownershipOffer.findUnique({ where: { universeId: id }, select: { id: true, toUserId: true } });
     await deleteWithHiddenBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: { id } }));
+    // Its team Library went with it, and the database listed the files of every team copy for removal as the rows went: take them out
+    // of the bucket now (never a reason to fail the deletion; whatever the bucket does not remove stays listed for the next pass)
+    await retireLibraryFiles();
     if (pendingOffer) await clearOffered(pendingOffer.toUserId, pendingOffer.id);
     
     return NextResponse.json({ success: true });

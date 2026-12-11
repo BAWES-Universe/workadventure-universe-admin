@@ -446,13 +446,13 @@ export interface Made {
 }
 
 /** The media of a new version, in its own folder: what it keeps from an older version (copied) and what was sent (written). */
-interface PlacedMedia {
+export interface PlacedMedia {
   files: MediaFile[];
   copies: { from: string; to: string }[];
   uploads: { key: string; body: Uint8Array; contentType: string }[];
 }
 
-function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: MediaUpload[] }): PlacedMedia {
+export function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: MediaUpload[] }): PlacedMedia {
   const copies = merged.keep.map((file) => ({ from: file.key, to: mediaKeyFor(fileKey, file.name) }));
   const uploads = merged.add.map((upload) => ({ key: mediaKeyFor(fileKey, upload.name), body: upload.body, contentType: upload.contentType }));
   const files = [
@@ -466,8 +466,24 @@ function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: MediaUplo
  * Stores the file and its media, then runs the database write; the files go again only if storing or that write fails.
  * Anything after the write (reading it back, clearing old artifacts) must stay outside, or an error there would delete
  * the files of a version that is already committed.
+ *
+ * `committed` is for a caller whose write can land while its answer is lost (the connection drops as it ends): it asks the
+ * database whether the files are named by a row now. If they are, the write landed and the files stay; if the database cannot
+ * say, they stay too (a file nobody names costs a little room in the bucket, at an address nobody was given). Only when the
+ * database says they are not named, or the files never got as far as the write, are they removed, and a removal the bucket
+ * refuses is then listed (artifact_retired_files) to be tried again, because nothing will ever name them.
  */
-async function storing<T>(files: ArtifactFiles, fileKey: string, kind: ArtifactKind, content: string, media: PlacedMedia, write: () => Promise<T>): Promise<T> {
+export async function storing<T>(
+  files: ArtifactFiles,
+  fileKey: string,
+  kind: ArtifactKind,
+  content: string,
+  media: PlacedMedia,
+  write: () => Promise<T>,
+  options: { committed?: (error: unknown) => Promise<boolean> } = {},
+): Promise<T> {
+  const keys = [fileKey, ...media.files.map((file) => file.key)];
+  let writing = false;
   try {
     // Every write settles before anything is cleared: one that lands after the clean-up would stay in the bucket for good
     const stored = await Promise.allSettled([
@@ -477,9 +493,38 @@ async function storing<T>(files: ArtifactFiles, fileKey: string, kind: ArtifactK
     ]);
     const failed = stored.find((result): result is PromiseRejectedResult => result.status === 'rejected');
     if (failed) throw failed.reason;
+    writing = true;
     return await write();
   } catch (error) {
-    await files.remove([fileKey, ...media.files.map((file) => file.key)]).catch(() => undefined);
+    let neverNamed = !writing;
+    if (writing && options.committed) {
+      let landed: boolean | null = null;
+      let asked = false;
+      try {
+        landed = await options.committed(error);
+        asked = true;
+      } catch {
+        console.error('Could not tell whether a write landed, so its files are kept for now:', fileKey);
+      }
+      if (!asked) {
+        // Nobody can tell yet. The files stay, and are listed to be looked at again after UNKNOWN_OUTCOME_WAIT_MS: by then a write
+        // that was going to land has landed, and the pass that removes them leaves alone any that a row names (see retireFiles), so
+        // a copy that did land never loses its files and one that did not stops costing room in the bucket
+        const after = new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS);
+        await prisma.artifactRetiredFile
+          .createMany({ data: keys.map((key) => ({ key, notBefore: after })), skipDuplicates: true })
+          .catch((listing: unknown) => console.error('Could not list files whose write may or may not have landed:', fileKey, listing instanceof Error ? listing.message : 'unknown'));
+      }
+      // The write landed, or nobody can tell: the files stay
+      if (landed !== false) throw error;
+      neverNamed = true;
+    }
+    await files.remove(keys).catch(async () => {
+      if (!neverNamed) return;
+      await prisma.artifactRetiredFile
+        .createMany({ data: keys.map((key) => ({ key })), skipDuplicates: true })
+        .catch((listing: unknown) => console.error('Could not list files that no write names:', fileKey, listing instanceof Error ? listing.message : 'unknown'));
+    });
     throw error;
   }
 }
@@ -1160,24 +1205,42 @@ async function closeOldAddresses(artifactId: string, ctx: Context): Promise<void
 
 /** How many old files one pass removes at once, and how many batches it runs. */
 const RETIRE_BATCH = 500;
+/** How long files whose write may or may not have landed are left before the list looks at them (an hour: far past any commit still in flight). */
+export const UNKNOWN_OUTCOME_WAIT_MS = 60 * 60_000;
 const RETIRE_MAX_BATCHES = 8;
 
+/** Which of these keys a team copy's version names, as its page or as one of its media. */
+async function namedByTeamCopies(keys: string[]): Promise<Set<string>> {
+  const library = keys.filter((key) => key.startsWith('library/'));
+  if (library.length === 0) return new Set();
+  const rows = await prisma.$queryRaw<{ key: string }[]>`
+    SELECT file_key AS key FROM library_item_versions WHERE file_key = ANY(${library})
+    UNION
+    SELECT file->>'key' AS key FROM library_item_versions, jsonb_array_elements(media) AS file WHERE file->>'key' = ANY(${library})`;
+  return new Set(rows.map((row) => row.key));
+}
+
 /**
- * Removes the files whose addresses were handed out before their artifact became "Just you". They are listed in the
+ * Removes the files whose addresses were handed out before their artifact became "Just you", and those of deleted team copies (the
+ * database lists them as the version rows go, library_retire_version_files). They are listed in the
  * database, not in memory, so a restart never forgets one: a file stays listed until the bucket has removed it.
  */
-async function retireFiles(ctx: Context): Promise<void> {
-  for (let batch = 0; batch < RETIRE_MAX_BATCHES; batch++) {
-    const rows = await prisma.artifactRetiredFile.findMany({ orderBy: { createdAt: 'asc' }, take: RETIRE_BATCH });
+export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_BATCHES): Promise<void> {
+  for (let batch = 0; batch < maxBatches; batch++) {
+    // Only what is due: a file listed for later (a write whose outcome was unknown) waits for its time
+    const rows = await prisma.artifactRetiredFile.findMany({ where: { OR: [{ notBefore: null }, { notBefore: { lte: ctx.now } }] }, orderBy: { createdAt: 'asc' }, take: RETIRE_BATCH });
     if (rows.length === 0) return;
-    const keys = rows.map((row) => row.key);
+    const listed = rows.map((row) => row.key);
+    // A file that a team copy's version names is not removed, whatever listed it: its write did land after all
+    const named = await namedByTeamCopies(listed);
+    const keys = listed.filter((key) => !named.has(key));
     try {
-      await ctx.files.remove(keys);
+      if (keys.length > 0) await ctx.files.remove(keys);
     } catch (error) {
       console.error('Could not remove the old files of a private artifact, will try again:', error instanceof Error ? error.message : 'unknown');
       return;
     }
-    await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: keys } } });
+    await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: listed } } });
     if (rows.length < RETIRE_BATCH) return;
   }
 }
@@ -1376,9 +1439,32 @@ export interface PrivateFile {
 }
 
 /** What every private file is sent with: kept by nobody but the browser that asked, never listed, never guessed at. */
-const PRIVATE_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow' } as const;
+export const PRIVATE_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow' } as const;
 
-type PassRow = { id: string; cookieHash: string | null; redeemedAt: Date | null; expiresAt: Date };
+export type PassRow = { id: string; cookieHash: string | null; redeemedAt: Date | null; expiresAt: Date };
+
+/**
+ * The two reads of a pass row that tying it to a browser needs. The artifact passes (game #1994) and the team Library's member
+ * passes (lib/library-service.ts) are served the same way, from /af/<pass>/..., and differ only in the table they are kept in.
+ */
+export interface PassStore {
+  /** What a browser that is not the one the pass is tied to is told. */
+  refusal?: string;
+  /** No second chance for a request without the cookie: once tied, only the browser that holds the cookie opens the page. */
+  noRetry?: boolean;
+  /** Ties the pass to the first browser: true for the one request that did it, false when the pass was tied before. */
+  claim(id: string, now: Date, cookieHash: string): Promise<boolean>;
+  /** The pass as it is now. */
+  reload(tokenHash: string): Promise<PassRow | null>;
+}
+
+const artifactPassStore: PassStore = {
+  async claim(id, now, cookieHash) {
+    const taken = await prisma.artifactPass.updateMany({ where: { id, redeemedAt: null }, data: { redeemedAt: now, cookieHash } });
+    return taken.count === 1;
+  },
+  reload: (tokenHash) => prisma.artifactPass.findUnique({ where: { tokenHash } }),
+};
 
 /**
  * Ties a pass to the browser that asks for its page, or checks that this is the browser it is tied to. Answers with the
@@ -1391,20 +1477,20 @@ type PassRow = { id: string; cookieHash: string | null; redeemedAt: Date | null;
  * the one that opens the page. Those seconds count from the first request and are never moved, so asking again does not
  * buy more of them. After that only the cookie opens the page: an address passed on to someone else opens nothing.
  */
-async function tieToBrowser(pass: PassRow, request: PrivateFileRequest, tokenHash: string, now: Date): Promise<string | null> {
-  const refused = () => new ArtifactError('opened_elsewhere', 403, 'This private page opens only where its owner opened it.');
+export async function tieToBrowser(pass: PassRow, request: PrivateFileRequest, tokenHash: string, now: Date, store: PassStore = artifactPassStore): Promise<string | null> {
+  const refused = () => new ArtifactError('opened_elsewhere', 403, store.refusal ?? 'This private page opens only where its owner opened it.');
   const cookie = passCookieValue(request.token, pass.id);
   const toSet = () => passCookie(request.token, tokenHash, cookie, (pass.expiresAt.getTime() - now.getTime()) / 1000);
   let current: PassRow | null = pass;
   if (current.redeemedAt === null) {
     // Only for a pass nobody asked for yet, so of two requests at the same moment one ties it and the other reads it again
-    const taken = await prisma.artifactPass.updateMany({ where: { id: pass.id, redeemedAt: null }, data: { redeemedAt: now, cookieHash: hashOf(cookie) } });
-    if (taken.count === 1) return toSet();
-    current = await prisma.artifactPass.findUnique({ where: { tokenHash } });
+    if (await store.claim(pass.id, now, hashOf(cookie))) return toSet();
+    current = await store.reload(tokenHash);
   }
   if (!current || current.redeemedAt === null || current.cookieHash === null) throw refused();
   const sent = readCookie(request.cookies, passCookieName(tokenHash));
   if (sent && sameHash(hashOf(sent), current.cookieHash)) return null;
+  if (store.noRetry) throw refused();
   // How far apart the two moments are, not which came first: the first request may have read its clock a little after
   // this one read its own, or on a server whose clock runs a little ahead
   if (Math.abs(now.getTime() - current.redeemedAt.getTime()) >= passRetryMs()) throw refused();
@@ -1454,15 +1540,24 @@ export async function servePrivateFile(request: PrivateFileRequest, ctx: Context
   const media = mediaOf(row).find((file) => file.name === request.name);
   // Nothing beside a page is served before the page itself has been
   if (!media || pass.redeemedAt === null) throw gone();
+  return serveMedia(media, request.range, files, 'private, max-age=3600');
+}
+
+/**
+ * One song, picture or video beside a private page, or the part of it a player asks for. The one place that answers `*`
+ * (MEDIA_READ_HEADERS, kept to this function by __tests__/lib/cors.test.ts): the team Library serves its media through it too,
+ * with its own cache rule, so there is still only one.
+ */
+export async function serveMedia(media: MediaFile, rangeHeader: string | null, files: ArtifactFiles, cacheControl: string): Promise<PrivateFile> {
   const headers: Record<string, string> = {
     ...PRIVATE_HEADERS,
-    'Cache-Control': 'private, max-age=3600',
+    'Cache-Control': cacheControl,
     'Content-Type': media.contentType,
     'Content-Security-Policy': MEDIA_POLICY,
     'Accept-Ranges': 'bytes',
     ...MEDIA_READ_HEADERS,
   };
-  const range = parseRange(request.range, media.sizeBytes);
+  const range = parseRange(rangeHeader, media.sizeBytes);
   if (range === 'unsatisfiable') return { status: 416, headers: { ...headers, 'Content-Range': `bytes */${media.sizeBytes}` }, body: null };
   const body = await files.read(media.key, range ?? undefined);
   if (range) {
@@ -1491,7 +1586,7 @@ export function resetPruneClock(): void {
 /** Files whose rows are already gone but that the bucket would not remove; the next pass tries them again. */
 let unremovedKeys: string[] = [];
 
-async function removeFiles(ctx: Context, keys: string[]): Promise<void> {
+export async function removeFiles(ctx: Context, keys: string[]): Promise<void> {
   const all = [...unremovedKeys, ...keys];
   unremovedKeys = [];
   try {
