@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { cardName, shellQuote } from '@/lib/computer-file-cards';
-import { getServerLimits } from '@/lib/bot-limits';
+import { getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { hasGone, type FileLimits } from '@/lib/bot-files';
 
 /**
@@ -104,13 +104,13 @@ export function judgeSnapshotFile(file: SnapshotFile, botId: string, personId: s
 /** At the offer and at the start: the file the person named by its short id, as the rules above allow it. */
 export async function checkFileByNumber(botId: string, personId: string, number: number, now: Date = new Date(), limits?: FileLimits): Promise<Checked> {
   const row = await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: SELECT });
-  return judge(row, botId, personId, now, limits ?? (await getServerLimits()).files);
+  return judge(row, botId, personId, now, limits ?? (await getServerLimitsOrThrow()).files);
 }
 
 /** Again, at the moment of copying: the row the job was made with. A file the person removed since is gone; one that is not theirs any more is not theirs. */
 export async function checkFileById(botId: string, personId: string, botFileId: string, now: Date = new Date(), limits?: FileLimits): Promise<Checked> {
   const row = await prisma.botFile.findUnique({ where: { id: botFileId }, select: SELECT });
-  return judge(row, botId, personId, now, limits ?? (await getServerLimits()).files);
+  return judge(row, botId, personId, now, limits ?? (await getServerLimitsOrThrow()).files);
 }
 
 /** The most bytes a copy's name may take on disk: well under the 255 most filesystems allow. */
