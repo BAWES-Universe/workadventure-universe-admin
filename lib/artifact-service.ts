@@ -463,6 +463,13 @@ export function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: Me
 }
 
 /**
+ * What the log may say about a file: a team copy's file key is the address its file is served from, so a log line (read by anyone with
+ * access to the logs) never carries it, nor the text of an error that may repeat it. A short hash tells two lines about one file apart.
+ */
+const fileTag = (key: string): string => `file#${hashOf(key).slice(0, 12)}`;
+const failureCode = (error: unknown): string => (typeof (error as { code?: unknown } | null)?.code === 'string' ? (error as { code: string }).code : 'unknown');
+
+/**
  * Stores the file and its media, then runs the database write; the files go again only if storing or that write fails.
  * Anything after the write (reading it back, clearing old artifacts) must stay outside, or an error there would delete
  * the files of a version that is already committed.
@@ -504,7 +511,7 @@ export async function storing<T>(
         landed = await options.committed(error);
         asked = true;
       } catch {
-        console.error('Could not tell whether a write landed, so its files are kept for now:', fileKey);
+        console.error('Could not tell whether a write landed, so its files are kept for now:', fileTag(fileKey));
       }
       if (!asked) {
         // Nobody can tell yet. The files stay, and are listed to be looked at again after UNKNOWN_OUTCOME_WAIT_MS: by then a write
@@ -513,7 +520,7 @@ export async function storing<T>(
         const after = new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS);
         await prisma.artifactRetiredFile
           .createMany({ data: keys.map((key) => ({ key, notBefore: after })), skipDuplicates: true })
-          .catch((listing: unknown) => console.error('Could not list files whose write may or may not have landed:', fileKey, listing instanceof Error ? listing.message : 'unknown'));
+          .catch((listing: unknown) => console.error('Could not list files whose write may or may not have landed:', fileTag(fileKey), failureCode(listing)));
       }
       // The write landed, or nobody can tell: the files stay
       if (landed !== false) throw error;
@@ -523,7 +530,7 @@ export async function storing<T>(
       if (!neverNamed) return;
       await prisma.artifactRetiredFile
         .createMany({ data: keys.map((key) => ({ key })), skipDuplicates: true })
-        .catch((listing: unknown) => console.error('Could not list files that no write names:', fileKey, listing instanceof Error ? listing.message : 'unknown'));
+        .catch((listing: unknown) => console.error('Could not list files that no write names:', fileTag(fileKey), failureCode(listing)));
     });
     throw error;
   }

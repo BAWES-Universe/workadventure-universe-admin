@@ -1437,22 +1437,53 @@ run('the team Library (real database)', () => {
       expect(await prisma.artifactRetiredFile.count({ where: { key: row.fileKey } })).toBe(0);
     });
 
-    test('a listing that cannot be made is logged, not passed over in silence', async () => {
+    test('a listing that cannot be made is logged, not passed over in silence, and the log never carries a file key or an error text', async () => {
       const source = await makeArtifact('maker');
-      const failing = jest.spyOn(prisma.artifactRetiredFile, 'createMany').mockRejectedValueOnce(new Error('the list is not writable') as never);
+      const before = new Set(store.files.keys());
+      const failing = jest.spyOn(prisma.artifactRetiredFile, 'createMany').mockRejectedValueOnce(Object.assign(new Error('the list is not writable: library/secret-key'), { code: 'P2010' }) as never);
       const lost = wrapTransaction(() => {
         throw new Error('the connection dropped');
       });
       lost.mockRejectedValueOnce(new Error('and the database cannot say') as never);
       const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      let lines: string[] = [];
       try {
         await expect(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).rejects.toThrow('the connection dropped');
-        expect(logged.mock.calls.some((call) => String(call[0]).includes('Could not list'))).toBe(true);
+        lines = logged.mock.calls.map((call) => call.map(String).join(' '));
       } finally {
         failing.mockRestore();
         lost.mockRestore();
         logged.mockRestore();
       }
+      expect(lines.some((line) => line.includes('Could not list files whose write may or may not have landed') && line.includes('P2010'))).toBe(true);
+      // The key is the address the file is served from: no line holds it, nor the text of the error
+      for (const key of newKeys(before)) for (const line of lines) expect(line).not.toContain(key);
+      for (const line of lines) expect(line).not.toContain('secret-key');
+      expect(lines.every((line) => !line.includes('library/'))).toBe(true);
+    });
+
+    test('the same when the write is known not to have landed and the files cannot be listed either', async () => {
+      const source = await makeArtifact('maker');
+      const before = new Set(store.files.keys());
+      store.failRemove = true;
+      const failing = jest.spyOn(prisma.artifactRetiredFile, 'createMany').mockRejectedValueOnce(Object.assign(new Error('the list is not writable: library/secret-key'), { code: 'P2010' }) as never);
+      const down = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('the database refused it') as never);
+      const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      let lines: string[] = [];
+      try {
+        await expect(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).rejects.toThrow('the database refused it');
+        lines = logged.mock.calls.map((call) => call.map(String).join(' '));
+      } finally {
+        store.failRemove = false;
+        failing.mockRestore();
+        down.mockRestore();
+        logged.mockRestore();
+      }
+      expect(lines.some((line) => line.includes('Could not list files that no write names') && line.includes('P2010') && line.includes('file#'))).toBe(true);
+      for (const key of newKeys(before)) for (const line of lines) expect(line).not.toContain(key);
+      for (const line of lines) expect(line).not.toContain('secret-key');
+      // Nothing could be listed, so the leftover files are what a later sweep of the bucket would find; clean them for the next test
+      await fakeFiles.remove(newKeys(before));
     });
 
     test('files of a write nobody can tell about, when it did not land, are removed once their time comes', async () => {
