@@ -271,6 +271,8 @@ export function strayListCommand(): string {
     'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
     '[ -L Inputs ] && exit 3',
     '[ -e Inputs ] || exit 0',
+    // A regular file the person named `Inputs` holds no job folder (and a job copy cannot be made there): nothing to list, and it must not stop every prepare of the computer
+    '[ -f Inputs ] && exit 0',
     '[ -d Inputs ] && [ -r Inputs ] && [ -x Inputs ] || exit 3',
     'bad=0',
     'for d in Inputs/*/; do',
@@ -299,6 +301,7 @@ export function strayRemoveCommand(ids: string[]): string {
     'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
     '[ -L Inputs ] && exit 3',
     '[ -e Inputs ] || exit 0',
+    '[ -f Inputs ] && exit 0',
     '[ -d Inputs ] && [ -x Inputs ] || exit 3',
     'bad=0',
     `for n in ${names.join(' ')}; do`,
@@ -307,7 +310,8 @@ export function strayRemoveCommand(ids: string[]): string {
     // A folder that is there cannot be taken out of an `Inputs` that cannot be written: nothing is erased then (the contents and the mark would go and the folder stay, unmarked and never found again). A folder that is already gone is gone, whatever `Inputs` allows
     '  [ -w Inputs ] || { bad=1; continue; }',
     // A link, or a folder without Orbit's mark, is not Orbit's to remove: left alone, and it is not "gone" either when it is a folder that was listed
-    `  [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/${JOB_FOLDER_MARK}" ] && [ ! -L "$d/${JOB_FOLDER_MARK}" ] || { bad=1; continue; }`,
+    // (A folder the job's own cleanup removed between the listing and this look is gone: that is confirmed by looking again, and nothing else is taken as gone)
+    `  [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/${JOB_FOLDER_MARK}" ] && [ ! -L "$d/${JOB_FOLDER_MARK}" ] || { [ ! -e "$d" ] && [ ! -L "$d" ] || bad=1; continue; }`,
     ...eraseFolderLines().map((line) => `  ${line}`),
     '  [ ! -e "$d" ] && [ ! -L "$d" ] || bad=1',
     'done',
