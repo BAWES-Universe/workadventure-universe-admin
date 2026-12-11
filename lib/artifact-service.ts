@@ -5,7 +5,7 @@ import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
-import { ancestorsFor, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -693,7 +693,9 @@ async function changeInACopy(
         });
         if (same !== 1) throw new ArtifactError('stale_version', 409, 'The owner changed how it is shared at the same moment; read it again.');
       }
-      const ancestors = await ancestorsFor(tx, artifact);
+      // Read in this very transaction, with the page's row held: a delete of the page it came from (which repairs this page's own list) is seen whole
+      const ancestors = await ancestorsOfLocked(tx, artifact.id);
+      if (!ancestors) throw new ArtifactError('not_found', 404, 'No such artifact.');
       return tx.artifact.create({
         data: {
           id,
@@ -1341,11 +1343,14 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
   checkContent(content, maxBytes);
 
   const copyId = randomUUID();
-  const ancestors = await ancestorsFor(prisma, source);
   const fileKey = newFileKey(copyId, 1, kind);
   const media = placeMedia(fileKey, mergeMedia(mediaOf(row), [], [], kind, maxMediaBytes));
   const created = await storing(files, fileKey, kind, content, media, () =>
-    prisma.artifact.create({
+    prisma.$transaction(async (tx) => {
+      // The ancestors are read in the transaction that saves the copy, with the source's row held (see ancestorsOfLocked)
+      const ancestors = await ancestorsOfLocked(tx, source.id);
+      if (!ancestors) throw new ArtifactError('not_found', 404, 'No such artifact.');
+      return tx.artifact.create({
       data: {
         id: copyId,
         ownerId: who.userId,
@@ -1371,6 +1376,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
         },
       },
       include: { ...ARTIFACT_INCLUDE, versions: true },
+      });
     }),
   );
   return { artifact: viewOf(created), version: versionView(created.versions[0], addressOf(created, created.versions[0], files)), you: rightsOf(created, who, now) };
