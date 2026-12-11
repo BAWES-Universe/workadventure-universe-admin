@@ -408,11 +408,16 @@ describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)
         for (const [, init] of github.mock.calls as unknown as [string, RequestInit][]) {
           expect(init.headers).toMatchObject({ Authorization: 'Bearer ghu_x' });
         }
-        if (name === 'github_fork_repo') {
-          const [url, init] = github.mock.calls[0] as unknown as [string, RequestInit];
-          expect(url).toBe('https://api.github.com/repos/acme/tools/forks');
-          expect(init.method).toBe('POST');
-        }
+        // Each tool goes to its own endpoint, never to the repository the call added (the first request is the tool's own)
+        const expected: Record<string, [string, string]> = {
+          github_list_repos: ['https://api.github.com/user/repos?per_page=100&sort=pushed', 'GET'],
+          github_whoami: ['https://api.github.com/user', 'GET'],
+          github_create_repo: ['https://api.github.com/user/repos', 'POST'],
+          github_fork_repo: ['https://api.github.com/repos/acme/tools/forks', 'POST'],
+        };
+        const [url, init] = github.mock.calls[0] as unknown as [string, RequestInit];
+        expect(url).toBe(expected[name][0]);
+        expect(init.method ?? 'GET').toBe(expected[name][1]);
       }
     } finally {
       jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
