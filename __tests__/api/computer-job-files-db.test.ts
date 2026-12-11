@@ -924,6 +924,25 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
     });
 
+    it('a copy another request made is no path for an ask that began before a take-over and a hand back, even when its own link is bad (CodeRabbit round 12)', async () => {
+      const { jobId, row } = await brought('standinghands');
+      // while this ask looks at the file, another request copies it, and the person takes the computer and gives it back
+      const original = prisma.botFile.findUnique.bind(prisma.botFile);
+      const spy = jest.spyOn(prisma.botFile, 'findUnique').mockImplementationOnce(((args: never) =>
+        prisma.computerJobInput
+          .update({ where: { id: row.id }, data: { state: 'copied', copiedAt: new Date() } })
+          .then(() => prisma.computerJob.update({ where: { id: jobId }, data: { controlGeneration: { increment: 1 } } }))
+          .then(() => original(args))) as never);
+      try {
+        expect(await bringJobFiles(jobId, { links: { [row.id]: 'not a link' } })).toEqual({ ok: false, reason: 'not_running' });
+      } finally {
+        spy.mockRestore();
+      }
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
+      // a fresh ask is given the path
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: row.name }] });
+    });
+
     it('a failed cleanup of the job that ends never keeps the older leftovers from being taken', async () => {
       const sara = await owner('throws');
       const old = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Old job' });

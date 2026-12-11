@@ -840,19 +840,24 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       return { ok: false, reason: 'file_failed', file: row.name, why };
     }
   }
-  // The job and its copies are looked at again AFTER the checks of the files (they wait on the chat's records): a job that ended meanwhile (its end took its folder off) never answers with a path that is gone
-  if (copiedRows.length > 0) {
+  // Decided in ONE statement, as for a fresh copy: every copy named is still on the list of a job that is Brick's, running, under the control number this ask began with and the owner it was looked at under. A take-over and a hand
+  // back while the files were looked at (same owner, another control number) is no "same hands": the copies stay on the machine, and a fresh ask gives their paths
+  const copiesStillGood = async (ids: string[]): Promise<NotLive | null> => {
     const again = await liveJob(jobId, { epoch: input.epoch ?? undefined });
     if (!again.ok) return again;
-    // Decided in ONE statement, as for a fresh copy: every copy still on the list of a job that is Brick's, running, under the control number this ask began with and the owner it was looked at under. A take-over and a hand
-    // back while the files were looked at (same owner, another control number) is no "same hands": the copies stay on the machine, and a fresh ask gives their paths
     const [held] = await prisma.$queryRaw<Array<{ copied: number; status: string; control: string; generation: number; epoch: number }>>(Prisma.sql`
       SELECT COUNT(i."id")::int AS "copied", MIN(j."status") AS "status", MIN(j."control") AS "control", MIN(j."control_generation") AS "generation", MIN(j."owner_epoch") AS "epoch"
       FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id"
-      WHERE i."job_id" = ${jobId} AND i."state" = 'copied' AND i."id" IN (${Prisma.join(copiedRows.map((row) => row.id))})`);
-    if (!held || held.copied !== copiedRows.length) return { ok: false, reason: 'not_running' };
+      WHERE i."job_id" = ${jobId} AND i."state" = 'copied' AND i."id" IN (${Prisma.join(ids)})`);
+    if (!held || held.copied !== ids.length) return { ok: false, reason: 'not_running' };
     if (held.epoch !== again.job.ownerEpoch) return { ok: false, reason: 'superseded' };
     if (held.status !== 'running' || held.control !== 'brick' || held.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
+    return null;
+  };
+  // The job and its copies are looked at again AFTER the checks of the files (they wait on the chat's records): a job that ended meanwhile (its end took its folder off) never answers with a path that is gone
+  if (copiedRows.length > 0) {
+    const changed = await copiesStillGood(copiedRows.map((row) => row.id));
+    if (changed) return changed;
   }
   const ready: Array<{ name: string; path: string }> = copiedRows.map((row) => ({ name: row.name, path: copiedPath(jobId, row.name) }));
   const copying: string[] = rows.filter((row) => row.state === 'copying').map((row) => row.name);
@@ -886,8 +891,12 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     // Where the row stands now, for a request that does not own it: copied is ready, failed is the failure, anything else is a copy under way (told as such; the next ask finds it done)
     const standing = async (): Promise<Brought | null> => {
       const now_ = await prisma.computerJobInput.findUnique({ where: { id: row.id }, select: { state: true, failWhy: true } });
-      if (now_?.state === 'copied') ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
-      else if (now_?.state === 'failed') return { ok: false, reason: 'file_failed', file: row.name, why: (now_.failWhy as CopyFailure | null) ?? 'machine' };
+      if (now_?.state === 'copied') {
+        // Another request's copy is given as a path only for a job that is still in the same hands as when this ask began (the copy stays for a fresh ask)
+        const changed = await copiesStillGood([row.id]);
+        if (changed) return changed;
+        ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
+      } else if (now_?.state === 'failed') return { ok: false, reason: 'file_failed', file: row.name, why: (now_.failWhy as CopyFailure | null) ?? 'machine' };
       else copying.push(row.name);
       return null;
     };
