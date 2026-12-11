@@ -480,7 +480,7 @@ export async function storing<T>(
   content: string,
   media: PlacedMedia,
   write: () => Promise<T>,
-  options: { committed?: () => Promise<boolean> } = {},
+  options: { committed?: (error: unknown) => Promise<boolean> } = {},
 ): Promise<T> {
   const keys = [fileKey, ...media.files.map((file) => file.key)];
   let writing = false;
@@ -499,10 +499,19 @@ export async function storing<T>(
     let neverNamed = !writing;
     if (writing && options.committed) {
       let landed: boolean | null = null;
+      let asked = false;
       try {
-        landed = await options.committed();
+        landed = await options.committed(error);
+        asked = true;
       } catch {
-        console.error('Could not tell whether a write landed, so its files are kept:', fileKey);
+        console.error('Could not tell whether a write landed, so its files are kept for now:', fileKey);
+      }
+      if (!asked) {
+        // Nobody can tell yet. The files stay, and are listed to be looked at again after UNKNOWN_OUTCOME_WAIT_MS: by then a write
+        // that was going to land has landed, and the pass that removes them leaves alone any that a row names (see retireFiles), so
+        // a copy that did land never loses its files and one that did not stops costing room in the bucket
+        const after = new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS);
+        await prisma.artifactRetiredFile.createMany({ data: keys.map((key) => ({ key, notBefore: after })), skipDuplicates: true }).catch(() => undefined);
       }
       // The write landed, or nobody can tell: the files stay
       if (landed !== false) throw error;
@@ -1192,7 +1201,20 @@ async function closeOldAddresses(artifactId: string, ctx: Context): Promise<void
 
 /** How many old files one pass removes at once, and how many batches it runs. */
 const RETIRE_BATCH = 500;
+/** How long files whose write may or may not have landed are left before the list looks at them (an hour: far past any commit still in flight). */
+export const UNKNOWN_OUTCOME_WAIT_MS = 60 * 60_000;
 const RETIRE_MAX_BATCHES = 8;
+
+/** Which of these keys a team copy's version names, as its page or as one of its media. */
+async function namedByTeamCopies(keys: string[]): Promise<Set<string>> {
+  const library = keys.filter((key) => key.startsWith('library/'));
+  if (library.length === 0) return new Set();
+  const rows = await prisma.$queryRaw<{ key: string }[]>`
+    SELECT file_key AS key FROM library_item_versions WHERE file_key = ANY(${library})
+    UNION
+    SELECT file->>'key' AS key FROM library_item_versions, jsonb_array_elements(media) AS file WHERE file->>'key' = ANY(${library})`;
+  return new Set(rows.map((row) => row.key));
+}
 
 /**
  * Removes the files whose addresses were handed out before their artifact became "Just you", and those of deleted team copies (the
@@ -1201,16 +1223,20 @@ const RETIRE_MAX_BATCHES = 8;
  */
 export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_BATCHES): Promise<void> {
   for (let batch = 0; batch < maxBatches; batch++) {
-    const rows = await prisma.artifactRetiredFile.findMany({ orderBy: { createdAt: 'asc' }, take: RETIRE_BATCH });
+    // Only what is due: a file listed for later (a write whose outcome was unknown) waits for its time
+    const rows = await prisma.artifactRetiredFile.findMany({ where: { OR: [{ notBefore: null }, { notBefore: { lte: ctx.now } }] }, orderBy: { createdAt: 'asc' }, take: RETIRE_BATCH });
     if (rows.length === 0) return;
-    const keys = rows.map((row) => row.key);
+    const listed = rows.map((row) => row.key);
+    // A file that a team copy's version names is not removed, whatever listed it: its write did land after all
+    const named = await namedByTeamCopies(listed);
+    const keys = listed.filter((key) => !named.has(key));
     try {
-      await ctx.files.remove(keys);
+      if (keys.length > 0) await ctx.files.remove(keys);
     } catch (error) {
       console.error('Could not remove the old files of a private artifact, will try again:', error instanceof Error ? error.message : 'unknown');
       return;
     }
-    await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: keys } } });
+    await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: listed } } });
     if (rows.length < RETIRE_BATCH) return;
   }
 }

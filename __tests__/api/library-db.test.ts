@@ -14,7 +14,7 @@ import { ensureBuiltInRoles } from '@/lib/roles';
 import { flag } from '@/lib/permissions';
 import { joinUniverse, leaveUniverse } from '@/lib/universe-members';
 import { ArtifactError } from '@/lib/artifacts';
-import { servePrivateFile } from '@/lib/artifact-service';
+import { servePrivateFile, UNKNOWN_OUTCOME_WAIT_MS } from '@/lib/artifact-service';
 import { artifactFiles } from '@/lib/artifact-storage';
 import {
   addTeamCopy,
@@ -1400,6 +1400,132 @@ run('the team Library (real database)', () => {
       expect(kept).toHaveLength(1);
       expect(await prisma.libraryItemVersion.count({ where: { fileKey: kept[0] } })).toBe(1);
       expect(store.files.has(kept[0])).toBe(true);
+      // Listed for later, not for now: a pass of the list at this moment leaves it alone
+      const listed = await prisma.artifactRetiredFile.findUniqueOrThrow({ where: { key: kept[0] } });
+      expect((listed.notBefore as Date).getTime()).toBeGreaterThan(Date.now() + 30 * 60_000);
+      await retireLibraryFiles(ctx());
+      expect(store.files.has(kept[0])).toBe(true);
+      // When its time comes the write is seen to have landed (a row names the file): the listing goes, the file stays
+      await retireLibraryFiles({ files: fakeFiles, now: new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS + 60_000) });
+      expect(await prisma.artifactRetiredFile.count({ where: { key: kept[0] } })).toBe(0);
+      expect(store.files.has(kept[0])).toBe(true);
+    });
+
+    test('files of a write nobody can tell about, when it did not land, are removed once their time comes', async () => {
+      const source = await makeArtifact('maker', { media: true });
+      const before = new Set(store.files.keys());
+      const down = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('the database is down') as never).mockRejectedValueOnce(new Error('still down') as never);
+      const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await expect(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).rejects.toThrow('the database is down');
+      } finally {
+        down.mockRestore();
+        logged.mockRestore();
+      }
+      const orphans = newKeys(before);
+      expect(orphans).toHaveLength(2);
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      await retireLibraryFiles(ctx());
+      for (const key of orphans) expect(store.files.has(key)).toBe(true);
+      await retireLibraryFiles({ files: fakeFiles, now: new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS + 60_000) });
+      for (const key of orphans) expect(store.files.has(key)).toBe(false);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: { in: orphans } } })).toBe(0);
+    });
+
+    test('the same drop before the commit ends, on an update: the update holds the Library lock too, so the check waits for it', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx())).item;
+      const before = new Set(store.files.keys());
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let written!: () => void;
+      const written$ = new Promise<void>((resolve) => (written = resolve));
+      let running: Promise<unknown> = Promise.resolve();
+      const dropped = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((work: (tx: Prisma.TransactionClient) => Promise<unknown>, ...rest: unknown[]) => {
+        running = real(async (tx: Prisma.TransactionClient) => {
+          const made = await work(tx);
+          written();
+          await gate;
+          return made;
+        }, ...rest);
+        return written$.then(() => Promise.reject(new Error('the connection dropped before the commit finished')));
+      }) as never);
+      const opening = setTimeout(release, 400);
+      try {
+        await expect(updateTeamCopy({ itemId: item.id, person: personOf('maker') }, ctx())).rejects.toThrow('the connection dropped before the commit');
+      } finally {
+        dropped.mockRestore();
+        clearTimeout(opening);
+        release();
+      }
+      await running;
+      const kept = newKeys(before);
+      expect(kept).toHaveLength(1);
+      expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).latestVersion).toBe(2);
+      expect(await prisma.libraryItemVersion.count({ where: { itemId: item.id, fileKey: kept[0] } })).toBe(1);
+      expect(store.files.has(kept[0])).toBe(true);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: kept[0] } })).toBe(0);
+    });
+
+    test('an update waits for the Library lock like every other write, and is told the Library is busy when the wait runs out', async () => {
+      const universeId = await makeUniverse('updatelock', 'owner');
+      await joinUniverse(prisma, { universeId, userId: people.maker.id, worlds: { allWorlds: true, worldIds: [] }, roles: [] });
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = (await addTeamCopy({ universeId, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx())).item;
+      let release: () => void = () => undefined;
+      const hold = new Promise<void>((resolve) => (release = resolve));
+      let held: () => void = () => undefined;
+      const holding = new Promise<void>((resolve) => (held = resolve));
+      const holder = prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`library:${universeId}`}))`;
+          held();
+          await hold;
+        },
+        { timeout: 30_000 },
+      );
+      await holding;
+      setLibraryLockWait(300);
+      const before = new Set(store.files.keys());
+      try {
+        await expect(updateTeamCopy({ itemId: item.id, person: personOf('maker') }, ctx())).rejects.toMatchObject({ code: 'busy', status: 503 });
+      } finally {
+        setLibraryLockWait();
+        release();
+        await holder;
+      }
+      // The write never started, and the files it staged are gone
+      expect(newKeys(before)).toEqual([]);
+      expect((await updateTeamCopy({ itemId: item.id, person: personOf('maker') }, ctx())).version.number).toBe(2);
+    });
+
+    test('the first lock timeout after a process starts is reported, not held back as if one had just been', async () => {
+      let freshService!: typeof import('@/lib/library-service');
+      let freshDb!: typeof import('@/lib/db');
+      let freshSentry!: typeof import('@sentry/nextjs');
+      let freshPrisma!: typeof import('@prisma/client');
+      /* eslint-disable @typescript-eslint/no-require-imports -- a second copy of the modules is the point of the test */
+      jest.isolateModules(() => {
+        freshPrisma = require('@prisma/client');
+        freshDb = require('@/lib/db');
+        freshSentry = require('@sentry/nextjs');
+        freshService = require('@/lib/library-service');
+      });
+      /* eslint-enable @typescript-eslint/no-require-imports */
+      // Made by the same copy of the client the fresh module uses, or its checks would not know it
+      const lock = new freshPrisma.Prisma.PrismaClientKnownRequestError('lock', { code: 'P2010', clientVersion: 'test', meta: { driverAdapterError: { cause: { code: '55P03' } } } });
+      const sentry = freshSentry.captureException as jest.Mock;
+      sentry.mockClear();
+      const down = jest.spyOn(freshDb.prisma, '$transaction').mockRejectedValueOnce(lock as never);
+      try {
+        await expect(freshService.createShelf({ universeId: universes.a, person: personOf('owner'), name: `First ${tag}` }, ctx())).rejects.toMatchObject({ code: 'busy' });
+      } finally {
+        down.mockRestore();
+        if (freshDb.prisma !== prisma) await freshDb.prisma.$disconnect();
+      }
+      expect(sentry).toHaveBeenCalledTimes(1);
+      expect(sentry.mock.calls[0][1]).toMatchObject({ fingerprint: ['library-busy'] });
     });
 
     test('a connection that fails while the write is still committing is not taken for a write that did not land: the files stay, and the check waits for the write to end', async () => {

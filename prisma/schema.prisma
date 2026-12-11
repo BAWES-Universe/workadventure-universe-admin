@@ -324,8 +324,10 @@ model ArtifactPass {
 // A file in the artifacts bucket whose address was handed out before its artifact became "Just you" (game #1994). It is
 // removed from the bucket at once; it stays listed here until the bucket has confirmed, so a restart never forgets one.
 model ArtifactRetiredFile {
-  key       String   @id @db.VarChar(255)
-  createdAt DateTime @default(now()) @map("created_at")
+  key       String    @id @db.VarChar(255)
+  createdAt DateTime  @default(now()) @map("created_at")
+  /// Not to be removed before this time (a team copy's files whose write may or may not have landed); null = due now.
+  notBefore DateTime? @map("not_before")
 
   @@index([createdAt])
   @@map("artifact_retired_files")

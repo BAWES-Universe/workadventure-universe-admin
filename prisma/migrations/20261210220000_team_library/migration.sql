@@ -141,12 +141,16 @@ ALTER TABLE "library_passes" ADD CONSTRAINT "library_passes_user_id_fkey" FOREIG
 -- A team copy's files leave the bucket through the same list the "Just you" files use (artifact_retired_files), which a restart
 -- never forgets: whatever removes a version row, a delete, a cascade from the item or from the whole Universe, lists its page and
 -- its media here in the same statement, so no file is left behind by a race or by a bucket that was down.
+-- Files whose write may or may not have landed (the connection dropped as it ended) are listed too, but not to be removed before
+-- not_before, and never if a team copy's version names them by then. A file that is listed because its version row went has none.
+ALTER TABLE "artifact_retired_files" ADD COLUMN "not_before" TIMESTAMP(3);
+
 CREATE FUNCTION "library_retire_version_files"() RETURNS trigger AS $$
 BEGIN
-  INSERT INTO "artifact_retired_files" ("key") VALUES (OLD."file_key") ON CONFLICT DO NOTHING;
+  INSERT INTO "artifact_retired_files" ("key") VALUES (OLD."file_key") ON CONFLICT ("key") DO UPDATE SET "not_before" = NULL;
   INSERT INTO "artifact_retired_files" ("key")
     SELECT DISTINCT entry ->> 'key' FROM jsonb_array_elements(OLD."media") AS entry WHERE entry ->> 'key' IS NOT NULL
-    ON CONFLICT DO NOTHING;
+    ON CONFLICT ("key") DO UPDATE SET "not_before" = NULL;
   RETURN OLD;
 END;
 $$ LANGUAGE plpgsql;

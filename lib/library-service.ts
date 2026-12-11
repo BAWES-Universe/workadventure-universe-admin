@@ -90,6 +90,9 @@ async function lockLibrary(tx: Prisma.TransactionClient, universeId: string): Pr
  * Runs `work` in one transaction under the Library's lock. A crowd waits its turn, up to 10 s for a place and 20 s in all (Prisma's
  * 2 s and 5 s would turn a busy Library into server errors); one that waits longer is told to try again, which is true.
  */
+/** Errors that say the write never started (the lock was not got in time). */
+const neverWritten = new WeakSet<object>();
+
 async function inLibrary<T>(universeId: string, work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
   try {
     return await prisma.$transaction(
@@ -111,7 +114,10 @@ async function inLibrary<T>(universeId: string, work: (tx: Prisma.TransactionCli
       // A write that ran out of time is "try again" for the person, but a transaction used after it closed is a mistake in the code:
       // either way it is reported, so the second never hides behind the first
       reportBusy(error, lockTimedOut(error));
-      throw new ArtifactError('busy', 503, 'The Library is busy right now; try again in a moment.');
+      const busy = new ArtifactError('busy', 503, 'The Library is busy right now; try again in a moment.');
+      // Waiting for the lock came first and ended: nothing was written, which "did it land?" needs no answer from the database for
+      if (lockTimedOut(error)) neverWritten.add(busy);
+      throw busy;
     }
     throw error;
   }
@@ -498,7 +504,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           include: { ...ITEM_INCLUDE, versions: true },
         });
       }),
-      { committed: () => namesFile(input.universeId, fileKey) },
+      { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(input.universeId, fileKey)) },
     );
   } catch (error) {
     // The shelf was deleted while this was being added
@@ -550,7 +556,8 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const fileKey = libraryFileKey(item.universeId, item.id, next, kind);
   const media = placeMedia(fileKey, { keep: mediaOf(row), add: [] });
   const made = await storing(files, fileKey, kind, content, media, () =>
-    prisma.$transaction(async (tx) => {
+    // Under the Library's lock like every other write, so that "did it land?" (namesFile) can wait for this transaction to end
+    inLibrary(item.universeId, async (tx) => {
       // The one who gets here first moves it on; a second update from the same version fails here, and so does one that lands
       // after the item was withdrawn
       const moved = await tx.libraryItem.updateMany({ where: { id: item.id, latestVersion: item.latestVersion, withdrawnAt: null }, data: { latestVersion: next, title } });
@@ -572,7 +579,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
       return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
     }),
-    { committed: () => namesFile(item.universeId, fileKey) },
+    { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(item.universeId, fileKey)) },
   );
   return { item: viewOf(made.item), version: versionViewOf(made.version), you: rightsOf(access) };
 }
@@ -876,11 +883,11 @@ async function organizableShelf(shelfId: string, person: Person, now: Date) {
     throw error;
   });
   requireOrganize(access);
-  return shelf;
+  return { shelf, access };
 }
 
 export async function renameShelf(input: { shelfId: string; person: Person; name: string }, ctx: Context = defaultContext()): Promise<{ shelf: ShelfView }> {
-  const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
   if (shelf.kind === SHELF_START) throw new ArtifactError('shelf_fixed', 403, '"Start here" keeps its name.');
   const name = shelfNameOf(input.name);
   await requireFreeShelfName(shelf.universeId, name, shelf.id);
@@ -897,7 +904,7 @@ export async function renameShelf(input: { shelfId: string; person: Person; name
 
 /** Removes a collection. What was on it stays in the Library, and stays open to every member: a shelf is only where it is shown. */
 export async function deleteShelf(input: { shelfId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ deleted: true }> {
-  const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
   if (shelf.kind === SHELF_START) throw new ArtifactError('shelf_fixed', 403, '"Start here" stays.');
   // Two deletes at the same moment: the second finds it gone, which is what it asked for
   await prisma.libraryShelf.deleteMany({ where: { id: shelf.id, kind: SHELF_COLLECTION } });
@@ -906,7 +913,7 @@ export async function deleteShelf(input: { shelfId: string; person: Person }, ct
 
 /** Shows a copy on a shelf (last place). Only where it is shown: who may open it does not change. */
 export async function placeOnShelf(input: { shelfId: string; itemId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ placed: true }> {
-  const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
   const item = await prisma.libraryItem.findUnique({ where: { id: input.itemId }, select: { universeId: true } });
   // An item of another Universe is "not there", whoever asks
   if (!item || item.universeId !== shelf.universeId) throw notFound();
@@ -928,7 +935,7 @@ export async function placeOnShelf(input: { shelfId: string; itemId: string; per
 
 /** Takes a copy off a shelf. Placement only: members can still open it, and it stays in the Library. */
 export async function removeFromShelf(input: { shelfId: string; itemId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ removed: true }> {
-  const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
   await inLibrary(shelf.universeId, async (tx) => {
     await tx.libraryShelfItem.deleteMany({ where: { shelfId: shelf.id, itemId: input.itemId } });
   });
@@ -937,8 +944,7 @@ export async function removeFromShelf(input: { shelfId: string; itemId: string; 
 
 /** Puts the copies of a shelf in the order given, which must name exactly the ones on it. */
 export async function reorderShelf(input: { shelfId: string; itemIds: string[]; person: Person }, ctx: Context = defaultContext()): Promise<{ ordered: true }> {
-  const shelf = await organizableShelf(input.shelfId, input.person, ctx.now);
-  const { access } = await requireMember(shelf.universeId, input.person, ctx.now);
+  const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   try {
     await inLibrary(shelf.universeId, async (tx) => {
       const current = await tx.libraryShelfItem.findMany({ where: { shelfId: shelf.id }, orderBy: [{ position: 'asc' }, { addedAt: 'asc' }, { itemId: 'asc' }], select: { itemId: true, item: { select: { withdrawnAt: true } } } });

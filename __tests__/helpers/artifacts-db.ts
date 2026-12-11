@@ -103,6 +103,8 @@ function matches(row: Row, where: Row): boolean {
     }
     // A moment is the same moment, as in the real database, whichever object holds it
     if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
+    // A column the row does not carry is null, as in the database
+    if (expected === null) return row[key] === null || row[key] === undefined;
     return row[key] === expected;
   });
 }
