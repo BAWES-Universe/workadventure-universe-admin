@@ -299,12 +299,13 @@ export function strayRemoveCommand(ids: string[]): string {
     'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
     '[ -L Inputs ] && exit 3',
     '[ -e Inputs ] || exit 0',
-    // A folder cannot be taken out of an `Inputs` that cannot be written: nothing is erased then (the contents and the mark would go and the folder stay, unmarked and never found again)
-    '[ -d Inputs ] && [ -x Inputs ] && [ -w Inputs ] || exit 3',
+    '[ -d Inputs ] && [ -x Inputs ] || exit 3',
     'bad=0',
     `for n in ${names.join(' ')}; do`,
     '  d="Inputs/$n"',
     '  [ -e "$d" ] || [ -L "$d" ] || continue',
+    // A folder that is there cannot be taken out of an `Inputs` that cannot be written: nothing is erased then (the contents and the mark would go and the folder stay, unmarked and never found again). A folder that is already gone is gone, whatever `Inputs` allows
+    '  [ -w Inputs ] || { bad=1; continue; }',
     // A link, or a folder without Orbit's mark, is not Orbit's to remove: left alone, and it is not "gone" either when it is a folder that was listed
     `  [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/${JOB_FOLDER_MARK}" ] && [ ! -L "$d/${JOB_FOLDER_MARK}" ] || { bad=1; continue; }`,
     ...eraseFolderLines().map((line) => `  ${line}`),
