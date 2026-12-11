@@ -327,10 +327,19 @@ async function alive<T>(botId: string, claimId: string, stage: string, work: () 
 /** Takes an idle computer for packing and returns the id of the claim. Null when it is not idle any more (a job, a wake, another sweep took it first). */
 async function claim(row: PackRow, now: Date): Promise<string | null> {
   const claimId = randomUUID();
-  const claimed = await prisma.brickComputer.updateMany({
-    where: { botId: row.botId, machine: row.machine, providerRef: row.providerRef, packStage: null, updatedAt: row.updatedAt },
-    data: { machine: 'packing', packStage: 'claimed', packPrevious: row.machine, packClaimedAt: now, packClaimId: claimId },
-  });
+  const claimRow = (db: Pick<typeof prisma, 'brickComputer'>) =>
+    db.brickComputer.updateMany({
+      where: { botId: row.botId, machine: row.machine, providerRef: row.providerRef, packStage: null, updatedAt: row.updatedAt },
+      data: { machine: 'packing', packStage: 'claimed', packPrevious: row.machine, packClaimedAt: now, packClaimId: claimId },
+    });
+  // Until a return from cold storage has worked, at most ONE computer is being packed or cold, whatever the servers or the sweeps: the count and the claim are made under one lock
+  const claimed = (await coldReturnProven())
+    ? await claimRow(prisma)
+    : await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${FIRST_PROOF_LOCK}, 0))`;
+        if ((await tx.brickComputer.count({ where: { machine: { in: ['packing', 'cold'] } } })) > 0) return { count: 0 };
+        return claimRow(tx);
+      });
   if (claimed.count !== 1) return null;
   // A job that started in the same moment keeps the computer
   if ((await activeJobs(row.botId)) > 0) {
@@ -688,10 +697,29 @@ async function candidates(now: Date, days: number, take: number, idleOpen: boole
   return [...first, ...(await idleCandidates(now, days, take - first.length, first))];
 }
 
-/** Whether any computer has come back from cold storage on the newest copy (a return writes `returned_at`; one that had to use an older copy does not count). */
+/** Where the first proof is kept: written once by the system, by no person, the first time a computer comes back from cold storage on its newest copy and is made ready. */
+const FIRST_PROOF_KEY = 'cold-first-proof';
+
+/**
+ * Whether a computer has ever come back from cold storage on its newest copy AND been made ready (the proof is written by `markColdReturnProven` when a start that did the return has marked the
+ * computer working). It is kept in a row of its own and never taken back, so a Brick that is purged or packed away again later cannot close it: a proof that went with the Brick that gave it would
+ * leave one cold computer blocking every other for good.
+ */
 export async function coldReturnProven(): Promise<boolean> {
-  return (await prisma.brickComputer.count({ where: { returnedAt: { not: null }, olderCopyUsed: false } })) > 0;
+  return (await prisma.appSetting.findUnique({ where: { key: FIRST_PROOF_KEY }, select: { key: true } })) !== null;
 }
+
+/** Writes the first proof, once. Never throws: a write that failed is tried again by the next return, and the cap holds meanwhile. */
+export async function markColdReturnProven(botId: string): Promise<void> {
+  try {
+    await prisma.appSetting.createMany({ data: [{ key: FIRST_PROOF_KEY, value: { at: new Date().toISOString(), botId } }], skipDuplicates: true });
+  } catch (error) {
+    console.error('[Computer] Could not write that a computer came back from cold storage:', words(error));
+  }
+}
+
+/** The lock that makes the first-proof cap (one computer cold or being packed until a return has worked) hold across servers: whoever counts and claims does it under this. */
+const FIRST_PROOF_LOCK = 'cold-first-proof';
 
 /** The computers idle for more days than the Limit says, oldest first, that are not in backoff after a failed try. */
 async function idleCandidates(now: Date, days: number, take: number, skip: string[]): Promise<string[]> {

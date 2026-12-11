@@ -1786,11 +1786,13 @@ def prefix_for(names):
 
 def restore():
     cfg = json.load(sys.stdin)
+    # How long a request or a read may wait for the other side: five minutes (the tests that run it in a folder of their own shorten it)
+    WAIT = float(os.environ.get("UNIVERSE_COLD_WAIT", "300")) if os.environ.get("UNIVERSE_COLD_HOME") else 300
     # Straight to Orbit: the computer has the open internet and no proxy, so whatever proxy settings the environment carries are not used
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     # Its own name on all three downloads: the stock Python client name (Python-urllib) is refused at Cloudflare's edge in front of Orbit (error 1010) before Orbit sees the request
     def fetch():
-        return opener.open(urllib.request.Request(cfg["url"], headers={"Authorization": "Bearer " + cfg["token"], "User-Agent": "UniverseCold/1"}), timeout=300)
+        return opener.open(urllib.request.Request(cfg["url"], headers={"Authorization": "Bearer " + cfg["token"], "User-Agent": "UniverseCold/1"}), timeout=WAIT)
     # Which download was being asked for when it failed, so a refusal says where it happened (peek, unpack, compare)
     state = {"phase": "peek"}
     def edge_code(error):
@@ -1800,7 +1802,11 @@ def restore():
                 return ""
             if "cloudflare" not in str(error.headers.get("Server", "")).lower():
                 return ""
-            found = re.fullmatch(r"error code: (\d{4})\s*", error.read(64).decode("ascii", "ignore"))
+            # One byte more than the longest answer that counts, so an answer with more after it is seen as longer; decoded strictly, so a byte that is not text is not a code
+            body = error.read(65)
+            if len(body) > 64:
+                return ""
+            found = re.fullmatch(r"error code: (\d{4})\s*", body.decode("ascii"))
             return " note=cf_" + found.group(1) if found else ""
         except Exception:
             return ""
@@ -1824,10 +1830,21 @@ def restore():
         else:
             print("restored=0 reason=" + reason + " phase=" + state["phase"])
         return 1
+    def request():
+        # Asking for the copy is the way to it: a request that fails (refused, no route, no answer within the time, a broken answer line) says so as a way failure, whichever download it is.
+        # Only the reading of the answer after it started (below) is about the copy
+        try:
+            return fetch(), 0
+        except (socket.timeout, TimeoutError) as error:
+            return None, fail("timeout", error)
+        except Exception as error:
+            return None, fail("unreachable", error)
     # Where the copy's names start (the home folder itself, or inside it): read from its first entries
     base = HOME
+    resp, bad = request()
+    if bad:
+        return bad
     try:
-        resp = fetch()
         names = []
         with tarfile.open(fileobj=resp, mode="r|gz") as archive:
             for member in archive:
@@ -1837,14 +1854,15 @@ def restore():
         resp.close()
         if names:
             base = prefix_for(names)
-    except OSError as error:
-        return fail("unreachable", error)
     except Exception:
+        # An answer that began and then broke off or does not read as a copy: about the copy, not the way to it
         return fail("unreadable")
     # 1. Unpack while hashing: the bytes must be the ones that were stored
     state["phase"] = "unpack"
+    resp, bad = request()
+    if bad:
+        return bad
     try:
-        resp = fetch()
         length = resp.headers.get("Content-Length")
         digest = hashlib.sha256()
         total = 0
@@ -1860,8 +1878,8 @@ def restore():
             tar.stdin.write(chunk)
         tar.stdin.close()
         code = tar.wait()
-    except Exception as error:
-        return fail("download", error)
+    except Exception:
+        return fail("download")
     if length is not None and int(length) != total:
         return fail("cut_short")
     if digest.hexdigest() != cfg["sha256"]:
@@ -1870,8 +1888,10 @@ def restore():
         return fail("unpack")
     # 2. Compare every file on this computer with the copy (the copy is read again, so nothing is trusted from the first pass)
     state["phase"] = "compare"
+    resp, bad = request()
+    if bad:
+        return bad
     try:
-        resp = fetch()
         compare = subprocess.Popen(
             ["tar", "-dzf", "-", "-C", base, "--wildcards", "--exclude=*.universe/logs*", "--exclude=*.universe/up.lock*", "--exclude=*.universe/relay*", "--exclude=*.universe/restart.pending", "--exclude=*.cache/*", "--exclude=*.hermes/logs*", "--exclude=*gateway.heartbeat*", "--exclude=*.config/universe-chromium*"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -1895,8 +1915,8 @@ def restore():
         differing = sum(1 for _ in compare.stdout)
         pourer.join()
         code = compare.wait()
-    except Exception as error:
-        return fail("compare", error)
+    except Exception:
+        return fail("compare")
     # Only a comparison that was given the whole copy and ended by itself counts: tar ends with 0 (all alike) or 1 (some differ); a signal (negative) or
     # 2 and above means it did not finish, and a restore is never called good on a comparison that did not
     if not fed["whole"] or code < 0 or code > 1:

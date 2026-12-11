@@ -26,7 +26,9 @@ let liveCounter = 0;
 let altered: { from: number; body: Buffer } | null = null;
 // Every request the test server saw (not the health check): its User-Agent, and what it was answered with when `refusal` is set. From the request numbered `from` on (1 is the first), a request gets `status`.
 let agents: string[] = [];
-let refusal: { from: number; status: number; body?: string; server?: string } | null = null;
+let refusal: { from: number; status: number; body?: string | Buffer; server?: string } | null = null;
+// From the request numbered `from` on: `headers` never answers at all, `body` sends the headers and a part of the copy and then says nothing, `reset` sends a part and drops the connection
+let stall: { from: number; mode: 'headers' | 'body' | 'reset' } | null = null;
 
 function writeTree(root: string) {
   const put = (name: string, content: string | Buffer) => {
@@ -89,6 +91,13 @@ beforeAll(async () => {
     if (agent.startsWith('Python-urllib')) {
       res.writeHead(403, { server: 'cloudflare', 'content-type': 'text/plain; charset=UTF-8' });
       return res.end('error code: 1010\n');
+    }
+    if (stall && agents.length >= stall.from) {
+      if (stall.mode === 'headers') return;
+      res.writeHead(200, { 'content-length': archive.length + 1000, 'content-type': 'application/gzip' });
+      res.write(archive.subarray(0, Math.min(archive.length, 64)));
+      if (stall.mode === 'reset') setTimeout(() => res.socket?.destroy(), 150);
+      return;
     }
     if (refusal && agents.length >= refusal.from) {
       res.writeHead(refusal.status, { ...(refusal.server ? { server: refusal.server } : {}), 'content-type': 'text/plain; charset=UTF-8' });
@@ -311,6 +320,7 @@ describe('restoring a copy on a computer', () => {
     });
     afterEach(() => {
       refusal = null;
+      stall = null;
     });
 
     it('asks under its own name every time: the stock Python name is refused at the edge, ours is not, so a good copy restores on all three downloads', async () => {
@@ -340,6 +350,33 @@ describe('restoring a copy on a computer', () => {
       expect((await runCold(emptyTarget('target-way-more'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek\n');
       refusal = { from: 1, status: 403, server: 'nginx', body: 'error code: 1010\n' };
       expect((await runCold(emptyTarget('target-way-nginx'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek\n');
+    });
+
+    it('reads Cloudflare\'s code only from the whole of a short answer: more after it (even after padding to 64 bytes), or a byte that is not text, gives the status only', async () => {
+      goodArchive();
+      const padded = Buffer.concat([Buffer.from('error code: 1010'), Buffer.alloc(64 - 16, 0x20), Buffer.from('more words')]);
+      refusal = { from: 1, status: 403, server: 'cloudflare', body: padded };
+      expect((await runCold(emptyTarget('target-way-padded'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek\n');
+      refusal = { from: 1, status: 403, server: 'cloudflare', body: Buffer.concat([Buffer.from('error code: 1010'), Buffer.from([0xff])]) };
+      expect((await runCold(emptyTarget('target-way-binary'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek\n');
+      // The short answer with its trailing line and blanks, still read
+      refusal = { from: 1, status: 403, server: 'cloudflare', body: Buffer.concat([Buffer.from('error code: 1010'), Buffer.alloc(64 - 16, 0x20)]) };
+      expect((await runCold(emptyTarget('target-way-exact'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek note=cf_1010\n');
+    });
+
+    it.each([[1, 'peek'], [2, 'unpack'], [3, 'compare']] as const)('says timeout, as a way failure, when request number %i gets no answer at all within the time (%s)', async (from, phase) => {
+      goodArchive();
+      stall = { from, mode: 'headers' };
+      const out = (await runCold(emptyTarget(`target-way-wait-${phase}`), 'restore', { url: url(), token, sha256: sha(archive) }, { UNIVERSE_COLD_WAIT: '1' })).stdout;
+      expect(out).toBe(`restored=0 reason=timeout phase=${phase}\n`);
+    });
+
+    it('an answer that began and then went quiet or was dropped is about the copy, not the way: download (unpack) or unreadable (first names), so the older copy is still tried', async () => {
+      goodArchive();
+      stall = { from: 2, mode: 'body' };
+      expect((await runCold(emptyTarget('target-way-quiet'), 'restore', { url: url(), token, sha256: sha(archive) }, { UNIVERSE_COLD_WAIT: '1' })).stdout).toBe('restored=0 reason=download phase=unpack\n');
+      stall = { from: 1, mode: 'reset' };
+      expect((await runCold(emptyTarget('target-way-reset'), 'restore', { url: url(), token, sha256: sha(archive) }, { UNIVERSE_COLD_WAIT: '1' })).stdout).toBe('restored=0 reason=unreadable phase=peek\n');
     });
 
     it.each([[404], [429], [500], [503]] as const)('says http_%i for that status', async (status) => {

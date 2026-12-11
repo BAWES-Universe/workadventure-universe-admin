@@ -16,6 +16,7 @@ let purged = false;
 const writes = new Map<string, { botId: string; expiresAt: Date }>();
 let failDeletes = false;
 let copyTimesOut = false;
+let failGet = false;
 jest.mock('@/lib/db', () => ({
   prisma: {
     brickPurge: { count: async () => (purged ? 1 : 0) },
@@ -50,6 +51,7 @@ jest.mock('@/lib/artifact-storage', () => ({
           const page = keys.slice(0, 2);
           return { Contents: page.map((Key) => ({ Key, LastModified: new Date('2026-11-14T12:00:00Z') })), IsTruncated: keys.length > 2, NextContinuationToken: page[page.length - 1] };
         }
+        if (kind === 'GetObjectCommand' && failGet) throw Object.assign(new Error('Service Unavailable'), { name: 'ServiceUnavailable', $metadata: { httpStatusCode: 503 } });
         if (kind === 'GetObjectCommand' && openBodies.has(command.input.Key)) {
           return { Body: openBodies.get(command.input.Key), ContentLength: 1000 };
         }
@@ -86,7 +88,7 @@ jest.mock('@aws-sdk/lib-storage', () => ({
   },
 }));
 
-import { COPY_OVERHEAD, CopyOutcomeUnknown, deleteSavedCopy, listSealed, openSavedCopy, openSealedStream, savedCopyKey, savedCopyOf, storeSavedCopy } from '@/lib/agent37/saved-copies';
+import { COPY_OVERHEAD, CopyOutcomeUnknown, SavedCopyMissing, deleteSavedCopy, listSealed, openSavedCopy, openSealedStream, savedCopyKey, savedCopyOf, storeSavedCopy } from '@/lib/agent37/saved-copies';
 
 const webStream = (...parts: Buffer[]) => Readable.toWeb(Readable.from(parts)) as unknown as ReadableStream<Uint8Array>;
 
@@ -104,6 +106,17 @@ beforeEach(() => {
   writes.clear();
   failDeletes = false;
   copyTimesOut = false;
+  failGet = false;
+});
+
+describe('opening a stored copy', () => {
+  it('says the copy is missing only when the bucket says the object is not there; any other failure is thrown as it is', async () => {
+    await expect(openSealedStream('computer-cold/bot-1/none')).rejects.toBeInstanceOf(SavedCopyMissing);
+    failGet = true;
+    const error = await openSealedStream('computer-cold/bot-1/none').catch((caught) => caught);
+    expect(error).not.toBeInstanceOf(SavedCopyMissing);
+    expect(error).toMatchObject({ name: 'ServiceUnavailable' });
+  });
 });
 
 describe('the saved copy of a Brick computer’s files', () => {
