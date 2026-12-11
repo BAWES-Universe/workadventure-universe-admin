@@ -1409,6 +1409,38 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(await prisma.appSetting.findUnique({ where: { key: coldProofPendingKey(brick.botId) } })).toBeNull();
     });
 
+    it('CodeRabbit on #1104: a computer made ready whose "it works" write is refused (the proof is in it) is put to sleep, not left awake behind a failed start, and the pending proof stays so a later start tries again', async () => {
+      const brick = await idleBrick();
+      await packAway(brick.botId, provider, NOW);
+      expect(await row(brick.botId)).toMatchObject({ machine: 'cold' });
+      await prisma.appSetting.deleteMany({ where: { key: 'cold-first-proof' } });
+      const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      // A write of the first proof that the database refuses (a trigger that only this test has): the whole working-state write rolls back with it
+      await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION refuse_cold_proof() RETURNS trigger AS $$ BEGIN IF NEW.key = 'cold-first-proof' THEN RAISE EXCEPTION 'the database is busy'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`);
+      await prisma.$executeRawUnsafe('CREATE TRIGGER refuse_cold_proof BEFORE INSERT OR UPDATE ON app_settings FOR EACH ROW EXECUTE FUNCTION refuse_cold_proof()');
+      try {
+        const stopsBefore = names().filter((call) => call.startsWith('stop:')).length;
+        const first = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW).catch(() => null);
+        expect(first === null || !first.ok).toBe(true);
+        // The restored computer was told to stop, and the row does not say it works
+        expect(names().filter((call) => call.startsWith('stop:')).length).toBeGreaterThan(stopsBefore);
+        expect((await row(brick.botId)).machine).not.toBe('working');
+        expect(await coldReturnProven()).toBe(false);
+        // The pending mark stays
+        expect(await prisma.appSetting.findUnique({ where: { key: coldProofPendingKey(brick.botId) } })).not.toBeNull();
+      } finally {
+        await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS refuse_cold_proof ON app_settings');
+        await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS refuse_cold_proof()');
+        errors.mockRestore();
+      }
+      // The write is possible again: a later start makes the same computer ready and writes the proof
+      const second = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Try again' }, new Date(NOW.getTime() + 60_000));
+      expect(second.ok).toBe(true);
+      expect(await row(brick.botId)).toMatchObject({ machine: 'working' });
+      expect(await coldReturnProven()).toBe(true);
+      expect(await prisma.appSetting.findUnique({ where: { key: coldProofPendingKey(brick.botId) } })).toBeNull();
+    });
+
     it('a return that had to use the older copy leaves no pending proof (and takes one away that an earlier return left)', async () => {
       await prisma.appSetting.deleteMany({ where: { key: 'cold-first-proof' } });
       const brick = await idleBrick();
