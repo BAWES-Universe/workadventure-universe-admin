@@ -864,6 +864,22 @@ describe('artifact Publish', () => {
         expect(res).toMatchObject({ status: 404, body: { error: 'unpublished' } });
       });
 
+      it('does not say it when the owner publishes again between reading the page and reading its history (CodeRabbit on #1101)', async () => {
+        const id = await published();
+        await unpublishAs(person('owner'), id, true);
+        const real = fakePrisma.artifactVersion.findMany;
+        const spy = jest.spyOn(fakePrisma.artifactVersion, 'findMany').mockImplementation(async (args: unknown) => {
+          const rows = await real(args);
+          // The owner publishes again right after this read of the history
+          db.artifacts.find((row) => row.id === id)!.publishedVersion = 1;
+          return rows;
+        });
+        const res = await asked(person('stranger'), id, false);
+        spy.mockRestore();
+        expect(res.status).toBe(404);
+        expect(res.body.error).not.toBe('unpublished');
+      });
+
       it('says nothing of it for a copy of the page, which was never published itself', async () => {
         const id = await published();
         const copied = await call(copy, { viewer: viewer(person('stranger'), false) }, { id });

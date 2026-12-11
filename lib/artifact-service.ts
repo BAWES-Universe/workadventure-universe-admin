@@ -840,7 +840,13 @@ async function requireNotTakenBack(artifact: ArtifactRow, who: Asker): Promise<v
   if (artifact.openScope !== 'link' || artifact.publishedVersion !== null || linkFollowsLatest(artifact)) return;
   if (!seesPublishedOnly(artifact, who)) return;
   const once = await prisma.artifactVersion.findMany({ where: { artifactId: artifact.id, publishedAt: { not: null } }, select: { id: true }, take: 1 });
-  if (once.length > 0) throw new ArtifactError('unpublished', 404, 'Its owner took this back.');
+  if (once.length === 0) return;
+  // The page was read before the history was, and a Publish may have landed between the two reads. History only grows (Unpublish keeps it), so
+  // the state is read again AFTER it: if it still is "nothing published", the page is taken back right now; if not, the owner has published
+  // again and no withdrawal is told (the open goes on to the plain answer it always gave for a page read before that Publish)
+  const now = await prisma.artifact.findUnique({ where: { id: artifact.id }, select: { openScope: true, publishedVersion: true, followsLatest: true } });
+  if (!now || now.openScope !== 'link' || now.publishedVersion !== null || linkFollowsLatest(now)) return;
+  throw new ArtifactError('unpublished', 404, 'Its owner took this back.');
 }
 
 /**
