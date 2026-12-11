@@ -2165,6 +2165,22 @@ run('the sweep of stray copy folders asks the computer first, then the database,
     expect(fake.commands.map((entry) => entry.command)).toEqual([strayListCommand()]);
   });
 
+  it('an empty list that comes back after the time was up is no answer of 0 either', async () => {
+    const sara = await owner('straylateempty');
+    let now = 0;
+    const provider = {
+      exec: async () => {
+        now += 10_000;
+        return { stdout: '', exitCode: 0 };
+      },
+    };
+    expect(await sweepStrayInputs(sara.brickId, provider, 'ref-1', 5_000, () => now)).toBe(false);
+    // in time, the same empty answer is nothing left
+    now = 0;
+    const quick = { exec: async () => ({ stdout: '', exitCode: 0 }) };
+    expect(await sweepStrayInputs(sara.brickId, quick, 'ref-1', 5_000, () => now)).toBe(true);
+  });
+
   it('a removal that comes back after the time was up is no answer of 0, and each removal is given only the time that is left', async () => {
     const sara = await owner('strayslowremoval');
     const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Another', origin: { kind: 'dm', ref: CHAT } });
