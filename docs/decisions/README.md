@@ -25,7 +25,9 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
   answer was lost can arrive twice. The listing side must make `commit` idempotent on `(jobId, claim)`.
 - **Which verdict wins.** A job can be decided more than once: a promote or roll back right after a delivered hand-over sends the job back
   in line, and the new route decides it again under a higher claim. The verdict with the HIGHER claim for the same job replaces the older
-  one, and the job record ends with that same verdict, so the listing side and the engine's record agree. A lower or equal claim changes nothing.
+  one. A lower or equal claim changes nothing. This is only enforced once the listing side implements `commit` (see the acceptance tests below).
+  The job record ends with the same verdict as the listing only when the new decision actually commits. If the version left Discover in the
+  meantime, or the new route keeps failing, the listing keeps the earlier (correct) verdict while the job ends stale or failed with no verdict.
 - **Fence at the write.** `commit` must call `engine.verifyHandOver(committed, decisionStoreFor(tx))` inside the SAME Prisma transaction
   (`prisma.$transaction(async (tx) => ...)`) that writes the verdict, and write nothing when it returns false. The store argument is required
   on purpose: a check made outside a transaction takes its locks and gives them back at once. The check requires the job's route to still be the
@@ -35,6 +37,15 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 - **Inside that transaction, do not:** update `decision_jobs` or `decision_slots`, call `engine.enqueue`, or take locks on listing rows that a
   promote, a repin or another listing writer could need while waiting on this one. Two share-lock holders that both try to write the same row
   would deadlock; keep the transaction to the verify and the listing write, and keep it short.
+
+### Acceptance tests brief 3 must carry (listing side of `commit`)
+
+1. Same `(jobId, claim)` delivered twice: one listing write, no error on the second.
+2. A lower or equal claim arriving after a higher one changes nothing; a higher claim replaces the older verdict (including eligible then not_listed and back).
+3. Promote or roll back right after a delivered hand-over: the job is decided again under the new route, and the listing ends with the higher-claim verdict.
+4. The version leaves Discover (or is replaced by a new version) while the job is being decided again: the listing keeps the earlier correct verdict and the job ends stale, not handed over.
+5. The new route keeps failing after a delivered hand-over: the listing keeps the earlier verdict; the job ends failed with no verdict.
+6. A listing write in the same transaction as `engine.verifyHandOver(committed, decisionStoreFor(tx))` blocks a concurrent promote until it ends, and a false check writes nothing.
 
 In production `denyAllGate` is wired, so the engine reads nothing (and its hand-over refuses) until the listing work (brief 3) replaces it.
 

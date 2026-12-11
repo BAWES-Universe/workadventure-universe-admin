@@ -45,7 +45,8 @@ export interface SubjectGate {
    *
    * The hand-over is AT LEAST ONCE: a worker that dies after this succeeds, or whose call outlasts its deadline, is followed by another
    * that hands the same job over again. So this must be idempotent on (jobId, claim); and a job decided again under a newer route is handed over
-   * again with a HIGHER claim, which replaces the older verdict for that job (the job record ends with the same one).
+   * again with a HIGHER claim, which replaces the older verdict for that job. (The job record ends with the same verdict only when the new decision
+   * commits; if the version left Discover or the new route keeps failing, the listing keeps the earlier verdict and the job ends stale or failed.)
    *
    * It must also be FENCED at the point of writing: inside the same transaction that writes the verdict, call `engine.verifyHandOver(committed,
    * decisionStoreFor(tx))` and write nothing (throw) when it says no. That check requires the route to still be the slot's live one and takes a share lock on the job row and the slot row, so a promote, a roll
