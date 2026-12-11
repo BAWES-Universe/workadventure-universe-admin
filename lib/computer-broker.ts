@@ -13,7 +13,7 @@ import { Agent37Error, TurnNotSent } from '@/lib/agent37/client';
 import type { TurnEvent } from '@/lib/agent37/turn-events';
 import { gitLoginCommand, jobGitAccess, NO_GIT_COMMAND, relayBase } from '@/lib/github/git-login';
 import { carriedOnFrom } from '@/lib/computer-continue';
-import { getServerLimits } from '@/lib/bot-limits';
+import { getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { checkFileById, copiedPath, copyCommand, failureOfExit, judgeSnapshotFile, linkOk, removeCommand, type CopyFailure, type SnapshotFile } from '@/lib/computer-job-files';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 
@@ -849,7 +849,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   const copiesStillGood = async (ids: string[]): Promise<Extract<Brought, { ok: false }> | null> => {
     const again = await liveJob(jobId, { epoch: input.epoch ?? undefined });
     if (!again.ok) return again;
-    const limits = (await getServerLimits()).files;
+    const limits = (await getServerLimitsOrThrow()).files;
     // The finish intent, the computer's own control and the chat file are read in the same statement as the copies and their job: a finish the runner committed to, a take-over that began (the computer's row moves before the job's) or a file removed after the look above is no job (or file) to give a path for
     const held = await prisma.$queryRaw<Array<SnapshotFile & { inputId: string; inputName: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>(Prisma.sql`
       SELECT i."id" AS "inputId", i."name" AS "inputName", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
@@ -1048,7 +1048,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     // The row is still this copy's (the job's end marks it removed together with taking its folder off, and a copy found gone is marked failed BEFORE its folder is taken off), AND the job is still the one looked at above (Brick's, running, under the same
     // control number and owner), decided in ONE statement (one snapshot of the row and its job: no hand-over or removal can fall between the two reads): a path is given only for a copy that is still on the list of a job that has not changed hands
     // The finish intent, the computer's own control and the chat file are part of the same snapshot (a finish committed to, a take-over that began or a file removed after the looks above gives no path)
-    const finalLimits = (await getServerLimits()).files;
+    const finalLimits = (await getServerLimitsOrThrow()).files;
     const [current] = await prisma.$queryRaw<Array<SnapshotFile & { state: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>`
       SELECT i."state" AS "state", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
         (f."job_id" IS NOT NULL) AS "finishing", COALESCE(c."control_state", 'agent') AS "machine", ${SNAPSHOT_FILE}

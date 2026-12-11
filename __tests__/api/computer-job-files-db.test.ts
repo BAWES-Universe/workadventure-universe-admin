@@ -1247,6 +1247,30 @@ run('a chat file on the computer for one job, in a real database', () => {
     };
     const stateOf = async (id: string) => (await prisma.computerJobInput.findUniqueOrThrow({ where: { id } })).state;
 
+    it('limits that cannot be read decide nothing about a chat file: no path is given, nothing is removed, the copy stays and a later ask works (Opus delta on round 14)', async () => {
+      for (const [name, standing] of [
+        ['limitsstanding', true],
+        ['limitsfresh', false],
+      ] as const) {
+        const { jobId, row } = await brought(name);
+        if (standing) {
+          await bringJobFiles(jobId, { links: { [row.id]: LINK } });
+          expect(await stateOf(row.id)).toBe('copied');
+        }
+        fake.commands.length = 0;
+        const reads = jest.spyOn(prisma.appSetting, 'findUnique').mockRejectedValue(new Error('the settings did not answer'));
+        try {
+          await expect(bringJobFiles(jobId, standing ? {} : { links: { [row.id]: LINK } })).rejects.toThrow('the settings did not answer');
+        } finally {
+          reads.mockRestore();
+        }
+        // nothing ran on the computer (no copy, no removal), and the row is not marked failed
+        expect(fake.commands).toEqual([]);
+        expect(await stateOf(row.id)).not.toBe('failed');
+        expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true, ready: [{ name: row.name }] });
+      }
+    });
+
     it('the last looks that gate a path read the chat file too: a file removed after the file\'s own look is not handed out, for a copy that was there and for one just made (CodeRabbit round 14)', async () => {
       for (const [name, standing] of [
         ['snapstanding', true],
