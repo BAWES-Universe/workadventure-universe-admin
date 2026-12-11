@@ -291,7 +291,13 @@ const RENEW_BEFORE_SECONDS = 5 * 60;
 
 const renewing = new Map<string, Promise<TokenOutcome>>();
 
-export type TokenOutcome = { status: 'ok'; token: string; login: string | null } | { status: 'reconnect'; reason: string } | { status: 'unavailable' };
+/**
+ * `githubId` and `ownKey` come from the same stored sign-in the token was read from (after a renewal, from the renewed one), so a caller
+ * never pairs a token with the identity of a sign-in that was replaced meanwhile.
+ */
+export type TokenOutcome = { status: 'ok'; token: string; login: string | null; githubId?: number; ownKey?: boolean } | { status: 'reconnect'; reason: string } | { status: 'unavailable' };
+
+const okOf = (auth: GitHubAuth): TokenOutcome => ({ status: 'ok', token: auth.accessToken as string, login: auth.login ?? null, ...(auth.githubId !== undefined ? { githubId: auth.githubId } : {}), ...(auth.ownKey ? { ownKey: true } : {}) });
 
 /**
  * The sign-in is put back to "sign in again", but only while it still holds the token GitHub turned down: a newer sign-in (or key)
@@ -314,14 +320,15 @@ async function markReconnect(connectionId: string, rejectedToken: string, reason
  * across every Orbit server (the connection's refresh lease): GitHub replaces the refresh token on each renewal, so two renewals
  * with the same one would sign the person out.
  */
-export async function gitHubToken(connectionId: string, fetchImpl: FetchLike = fetch): Promise<TokenOutcome> {
+export async function gitHubToken(connectionId: string, fetchImpl: FetchLike = fetch, options: { renew?: boolean } = {}): Promise<TokenOutcome> {
   const connection = await prisma.appConnection.findUnique({ where: { id: connectionId } });
   if (!connection || !isGitHubConnection(connection)) return { status: 'unavailable' };
   const auth = readGitHubAuth(connection);
   if (!auth?.accessToken) return { status: 'reconnect', reason: auth?.reconnectRequired?.reason ?? 'Not signed in to GitHub yet' };
-  if (auth.ownKey || !auth.expiresAt || auth.expiresAt - RENEW_BEFORE_SECONDS > Math.floor(Date.now() / 1000)) {
-    return { status: 'ok', token: auth.accessToken, login: auth.login ?? null };
-  }
+  if (auth.ownKey || !auth.expiresAt || auth.expiresAt - RENEW_BEFORE_SECONDS > Math.floor(Date.now() / 1000)) return okOf(auth);
+  // Only looking (an advisory check before a card): a token close to running out is used while it still lasts and is never renewed, since
+  // GitHub turns the old credentials off on a renewal and no call was approved yet. Past its end, nothing is given
+  if (options.renew === false) return auth.expiresAt > Math.floor(Date.now() / 1000) ? okOf(auth) : { status: 'unavailable' };
   const running = renewing.get(connectionId);
   if (running) return running;
   const renewal = renewUnderLease(connectionId, fetchImpl).finally(() => renewing.delete(connectionId));
@@ -330,8 +337,7 @@ export async function gitHubToken(connectionId: string, fetchImpl: FetchLike = f
 }
 
 async function renewUnderLease(connectionId: string, fetchImpl: FetchLike): Promise<TokenOutcome> {
-  const stillGood = (auth: GitHubAuth): TokenOutcome =>
-    auth.accessToken && auth.expiresAt && auth.expiresAt > Math.floor(Date.now() / 1000) ? { status: 'ok', token: auth.accessToken, login: auth.login ?? null } : { status: 'unavailable' };
+  const stillGood = (auth: GitHubAuth): TokenOutcome => (auth.accessToken && auth.expiresAt && auth.expiresAt > Math.floor(Date.now() / 1000) ? okOf(auth) : { status: 'unavailable' });
   // GitHub turns the old refresh token off on every renewal, so this never runs without the lease: when it cannot be had, the token
   // still in hand is used while it lasts, and nothing is renewed
   const letGo = await takeRefreshLease(connectionId);
@@ -347,7 +353,7 @@ async function renewUnderLease(connectionId: string, fetchImpl: FetchLike): Prom
     if (!connection || !auth) return { status: 'unavailable' };
     if (!auth.accessToken) return { status: 'reconnect', reason: auth.reconnectRequired?.reason ?? 'Not signed in to GitHub yet' };
     const now = Math.floor(Date.now() / 1000);
-    if (auth.ownKey || !auth.expiresAt || auth.expiresAt - RENEW_BEFORE_SECONDS > now) return { status: 'ok', token: auth.accessToken, login: auth.login ?? null };
+    if (auth.ownKey || !auth.expiresAt || auth.expiresAt - RENEW_BEFORE_SECONDS > now) return okOf(auth);
     if (!auth.refreshToken || (auth.refreshTokenExpiresAt && auth.refreshTokenExpiresAt <= now)) {
       await markReconnect(connectionId, auth.accessToken, 'The GitHub sign-in ran out');
       return { status: 'reconnect', reason: 'The GitHub sign-in ran out' };
@@ -381,7 +387,7 @@ async function renewUnderLease(connectionId: string, fetchImpl: FetchLike): Prom
         await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
       }
     }
-    return { status: 'ok', token: renewed.accessToken as string, login: renewed.login ?? null };
+    return okOf(renewed);
   } finally {
     await letGo();
   }
@@ -455,6 +461,8 @@ export interface GitHubWhere {
   ownKeyPage: string;
   /** False when GitHub could not be asked right now: the lists are then empty, not known to be. */
   known: boolean;
+  /** Repositories with a key of their own (the permission card): never the keys. */
+  repoKeys: { repo: string; login: string | null; savedAt: string }[];
 }
 
 interface InstallationRow {
@@ -480,6 +488,7 @@ export async function whereItWorks(connection: AppConnection, fetchImpl: FetchLi
     installUrl: installUrl(app),
     ownKeyPage: OWN_KEY_PAGE,
     known: false,
+    repoKeys: await listRepoKeys(connection.id),
   };
   // A pasted key works wherever the person can work: there are no places to list
   if (!auth?.accessToken || auth.ownKey) return { ...where, known: !!auth?.ownKey };
@@ -507,25 +516,54 @@ export async function whereItWorks(connection: AppConnection, fetchImpl: FetchLi
   return where;
 }
 
-/** The person's own requests that wait for an owner's OK (the app's pending installation requests, read as the app). */
-async function waitingRequests(app: GitHubApp, githubId: number | undefined, places: GitHubPlace[], fetchImpl: FetchLike): Promise<GitHubWhere['waiting']> {
-  if (!githubId) return [];
+/** The repositories this connection has a key for, for the GitHub page (never the keys). */
+export async function listRepoKeys(connectionId: string): Promise<{ repo: string; login: string | null; savedAt: string }[]> {
+  const rows = await prisma.gitHubRepoKey.findMany({ where: { connectionId }, orderBy: { createdAt: 'asc' }, select: { repo: true, login: true, updatedAt: true }, take: 100 });
+  return rows.map((row) => ({ repo: row.repo, login: row.login, savedAt: row.updatedAt.toISOString() }));
+}
+
+/** The most pages of the app's pending requests one look reads (100 each): past them the answer is "not known", never "none waiting". */
+const REQUEST_PAGES = 10;
+
+/**
+ * The person's own requests that wait for an owner's OK (the app's pending installation requests, read as the app), page by page.
+ * `settled` is false when a page could not be read (or the page budget ran out) before the answer was known: what was read is still
+ * given, but it is not "none waiting". With `until` (an account), reading stops as soon as that account's request is found.
+ */
+export async function readWaitingRequests(
+  app: GitHubApp,
+  githubId: number | undefined,
+  places: GitHubPlace[],
+  fetchImpl: FetchLike,
+  until?: string,
+): Promise<{ waiting: GitHubWhere['waiting']; settled: boolean }> {
+  const waiting: GitHubWhere['waiting'] = [];
+  if (!githubId) return { waiting, settled: true };
+  const installed = new Set(places.map((place) => place.account.toLowerCase()));
+  const seen = new Set<string>();
   try {
-    const answer = await gitHubRequest<{ account?: { login?: string; type?: string }; requester?: { id?: number } }[]>(appJwt(app), '/app/installation-requests?per_page=100', {}, fetchImpl);
-    if (!answer.ok || !Array.isArray(answer.data)) return [];
-    const installed = new Set(places.map((place) => place.account.toLowerCase()));
-    const seen = new Set<string>();
-    const waiting: GitHubWhere['waiting'] = [];
-    for (const request of answer.data) {
-      const login = request.account?.login;
-      if (!login || request.requester?.id !== githubId || installed.has(login.toLowerCase()) || seen.has(login.toLowerCase())) continue;
-      seen.add(login.toLowerCase());
-      waiting.push({ account: login, type: request.account?.type === 'User' ? 'User' : 'Organization' });
+    for (let page = 1; page <= REQUEST_PAGES; page += 1) {
+      const answer = await gitHubRequest<{ account?: { login?: string; type?: string }; requester?: { id?: number } }[]>(appJwt(app), `/app/installation-requests?per_page=100&page=${page}`, {}, fetchImpl);
+      if (!answer.ok || !Array.isArray(answer.data)) return { waiting, settled: false };
+      for (const request of answer.data) {
+        const login = request.account?.login;
+        if (!login || request.requester?.id !== githubId || installed.has(login.toLowerCase()) || seen.has(login.toLowerCase())) continue;
+        seen.add(login.toLowerCase());
+        waiting.push({ account: login, type: request.account?.type === 'User' ? 'User' : 'Organization' });
+      }
+      if (until && seen.has(until.toLowerCase())) return { waiting, settled: true };
+      if (answer.data.length < 100) return { waiting, settled: true };
     }
-    return waiting;
+    // A full last page and the budget is spent: more may be waiting
+    return { waiting, settled: false };
   } catch {
-    return [];
+    return { waiting, settled: false };
   }
+}
+
+/** The person's own requests that wait for an owner's OK, as far as they could be read (for the GitHub page's list). */
+export async function waitingRequests(app: GitHubApp, githubId: number | undefined, places: GitHubPlace[], fetchImpl: FetchLike): Promise<GitHubWhere['waiting']> {
+  return (await readWaitingRequests(app, githubId, places, fetchImpl)).waiting;
 }
 
 /* ---------------------------------- disconnect ---------------------------------- */

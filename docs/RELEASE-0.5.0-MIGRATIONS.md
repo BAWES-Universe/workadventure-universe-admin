@@ -1,11 +1,11 @@
-# Orbit 0.5.0: the migrations this release ships
+# Orbit 0.5.x: the migrations the current release line ships
 
-`prisma/migration-manifest.json` is the exact list of migration directories that deploy with 0.5.0. This page explains it. The list below is written from
+`prisma/migration-manifest.json` is the exact list of migration directories that deploy with the current release line: 0.5.0 and every migration added for the releases after it (the file keeps its 0.5.0 name; the newest migrations, for 0.5.7, are at the end of the list). This page explains it. The list below is written from
 the directory by `node scripts/migration-manifest.mjs --write`, and `__tests__/migrations/release-manifest.test.ts` fails when the directory, the manifest
 or this list drift apart, so what a reviewer reads is what `prisma migrate deploy` runs.
 
 - **Production today (v0.3.44):** 77 migrations (`baseline` in the manifest).
-- **0.5.0 ships:** the baseline plus every migration after it, in the list at the end of this page. Prisma applies the ones a database has not run, in name order.
+- **The current release line (0.5.0 through 0.5.7) ships:** the baseline plus every migration after it, in the list at the end of this page (the list is the inventory for whichever release is being cut; production's own list is its recorded migrations). Prisma applies the ones a database has not run, in name order.
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
@@ -307,5 +307,26 @@ the statements it sends keep working against the new columns, which are all null
 217. `20261206130000_brick_input_sockets`
 218. `20261206150000_brick_check_records`
 219. `20261207060000_computer_job_outward_step_backfill`
-220. `20261208220000_artifact_publish_states`
+220. `20261208190000_key_refused_replies`
+221. `20261208220000_artifact_publish_states`
+222. `20261209110000_github_repo_keys`
+223. `20261209193000_brick_report_note_title`
+224. `20261209220000_bot_action_covers_workflows`
+225. `20261210010000_brick_human_ready_at`
+226. `20261210020000_brick_made_by_brick`
+227. `20261210160000_computer_job_inputs`
+228. `20261210170000_computer_job_input_claim`
+229. `20261210180000_file_reviews`
+230. `20261210190000_file_review_item_key`
+231. `20261211020000_file_review_item_legacy_key`
+232. `20261211080000_bot_ai_assignment_rev`
 <!-- migrations:end -->
+
+### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
+
+An earlier head of that migration (`1befb20d`, only ever on the open PR #1094) also added `copying_at`. The file is back to its first form, and `20261210170000_computer_job_input_claim` adds `copying_at` and `claim_id` with `IF NOT EXISTS`, so every database reaches the same schema. `migrate deploy` (dev, production, CI) checks no schema drift and never resets; at most it warns that an applied migration file was modified, which is a checksum warning and not drift. A local database that applied the earlier head meets the same change in `npm run db:migrate` (`migrate dev`), which treats a modified applied migration as a reason to offer a reset. Do not reset it: keep the data by writing the file's current checksum on its row, then migrate as usual:
+
+```sql
+UPDATE "_prisma_migrations" SET "checksum" = '51e9db0d79f1c607fc3952ed8f74cf4a03791c6b14021b7f77826d9e9ab57438' WHERE "migration_name" = '20261210160000_computer_job_inputs';
+```
+

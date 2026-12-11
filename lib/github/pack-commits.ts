@@ -83,13 +83,12 @@ export function applyDelta(base: Buffer, delta: Buffer, charge?: (resultSize: nu
   return written === resultSize ? out : null;
 }
 
-/** The commits of a pack: each commit's id and the ids of its parents. Null when the pack cannot be read to its end. */
-export function readPackCommits(pack: Buffer): Map<string, string[]> | null {
+/** The entries of a pack as they are stored (deltas not yet applied). Null when the pack cannot be read to its end. */
+function readEntries(pack: Buffer): Entry[] | null {
   if (pack.length < 12 || pack.toString('ascii', 0, 4) !== 'PACK' || pack.readUInt32BE(4) !== 2) return null;
   const count = pack.readUInt32BE(8);
   if (count > MAX_OBJECTS) return null;
   const entries: Entry[] = [];
-  const byOffset = new Map<number, Entry>();
   let at = 12;
   let total = 0;
   try {
@@ -133,77 +132,151 @@ export function readPackCommits(pack: Buffer): Map<string, string[]> | null {
       at += inflated.engine.bytesWritten;
       entry.data = inflated.buffer;
       entries.push(entry);
-      byOffset.set(offset, entry);
     }
   } catch {
     return null;
   }
+  return entries;
+}
 
-  // Deltas are put together from their bases, which may themselves be deltas. Each delta waits on its base (by offset or by id) and is put together
-  // once, when that base is done: one pass over the entries however the chains run, never a pass over everything for each one settled
-  const waitingOnOffset = new Map<number, Entry[]>();
-  const waitingOnId = new Map<string, Entry[]>();
-  const queue: Entry[] = [];
-  const settle = (entry: Entry, object: { type: number; data: Buffer }) => {
-    entry.done = object;
-    entry.id = idOf(object.type, object.data);
-    queue.push(entry);
-  };
-  // One list for each base, made once and added to: a copy of the list for every delta waiting on the same base is quadratic
-  const wait = <K,>(map: Map<K, Entry[]>, key: K, entry: Entry) => {
+export interface PackObject {
+  type: 'commit' | 'tree' | 'blob' | 'tag';
+  data: Buffer;
+}
+
+/**
+ * The objects of a pack, put together from their deltas. A thin pack (what `git push` sends) leaves out objects the receiver already has
+ * and stores some of its own as deltas of them: those stay unread until their base is given (`giveBase`, an object read from GitHub and
+ * proved to be that id). Nothing is guessed: what cannot be put together is not there.
+ */
+export class PackObjects {
+  private readonly waitingOnOffset = new Map<number, Entry[]>();
+  private readonly waitingOnId = new Map<string, Entry[]>();
+  private readonly byId = new Map<string, Entry>();
+  private rebuilt = 0;
+  /** Set when the pack asked for more than may be rebuilt: everything read is then refused. */
+  over = false;
+
+  private constructor(private readonly entries: Entry[]) {}
+
+  static read(pack: Buffer): PackObjects | null {
+    const entries = readEntries(pack);
+    if (!entries) return null;
+    const objects = new PackObjects(entries);
+    // Deltas are put together from their bases, which may themselves be deltas. Each delta waits on its base (by offset or by id) and is put
+    // together once, when that base is done: one pass over the entries however the chains run, never a pass over everything for each one
+    // settled. One list for each base, made once and added to: a copy of the list for every delta waiting on the same base is quadratic
+    for (const entry of entries) {
+      if (entry.type <= 4) continue;
+      if (entry.baseOffset !== undefined) objects.wait(objects.waitingOnOffset, entry.baseOffset, entry);
+      else if (entry.baseId !== undefined) objects.wait(objects.waitingOnId, entry.baseId, entry);
+    }
+    const queue: Entry[] = [];
+    for (const entry of entries) if (entry.type <= 4) objects.settle(entry, { type: entry.type, data: entry.data }, queue);
+    objects.drain(queue);
+    return objects.over ? null : objects;
+  }
+
+  private wait<K>(map: Map<K, Entry[]>, key: K, entry: Entry) {
     const list = map.get(key);
     if (list) list.push(entry);
     else map.set(key, [entry]);
-  };
-  for (const entry of entries) {
-    if (entry.type <= 4) continue;
-    if (entry.baseOffset !== undefined) wait(waitingOnOffset, entry.baseOffset, entry);
-    else if (entry.baseId !== undefined) wait(waitingOnId, entry.baseId, entry);
   }
-  for (const entry of entries) if (entry.type <= 4) settle(entry, { type: entry.type, data: entry.data });
+
+  private settle(entry: Entry, object: { type: number; data: Buffer }, queue: Entry[]) {
+    entry.done = object;
+    entry.id = idOf(object.type, object.data);
+    if (!this.byId.has(entry.id)) this.byId.set(entry.id, entry);
+    queue.push(entry);
+  }
+
   // What every delta says it will rebuild is charged before it is built, whether it then applies or not
-  let rebuilt = 0;
-  let over = false;
-  const charge = (resultSize: number) => {
-    rebuilt += resultSize;
-    if (rebuilt > MAX_TOTAL_BYTES) over = true;
-    return !over;
+  private readonly charge = (resultSize: number) => {
+    this.rebuilt += resultSize;
+    if (this.rebuilt > MAX_TOTAL_BYTES) this.over = true;
+    return !this.over;
   };
-  while (queue.length > 0) {
-    const base = queue.pop() as Entry;
-    const object = base.done as { type: number; data: Buffer };
-    const dependents = [...(waitingOnOffset.get(base.offset) ?? []), ...(waitingOnId.get(base.id as string) ?? [])];
-    waitingOnOffset.delete(base.offset);
-    waitingOnId.delete(base.id as string);
+
+  private apply(base: { type: number; data: Buffer }, dependents: Entry[], queue: Entry[]) {
     for (const entry of dependents) {
       if (entry.done) continue;
-      const data = applyDelta(object.data, entry.data, charge);
-      if (over) return null;
-      // A delta that does not apply stays unread, as before
+      const data = applyDelta(base.data, entry.data, this.charge);
+      if (this.over) return;
+      // A delta that does not apply stays unread
       if (!data) continue;
-      settle(entry, { type: object.type, data });
+      this.settle(entry, { type: base.type, data }, queue);
     }
   }
+
+  private drain(queue: Entry[]) {
+    while (queue.length > 0 && !this.over) {
+      const base = queue.pop() as Entry;
+      const object = base.done as { type: number; data: Buffer };
+      const dependents = [...(this.waitingOnOffset.get(base.offset) ?? []), ...(this.waitingOnId.get(base.id as string) ?? [])];
+      this.waitingOnOffset.delete(base.offset);
+      this.waitingOnId.delete(base.id as string);
+      this.apply(object, dependents, queue);
+    }
+  }
+
+  /** The object with this id, when the pack holds it whole (or put together). */
+  get(id: string): PackObject | null {
+    const entry = this.byId.get(id);
+    if (!entry?.done) return null;
+    return { type: TYPE_NAMES[entry.done.type] as PackObject['type'], data: entry.done.data };
+  }
+
+  /** Ids of objects outside the pack that some of its deltas still wait on. */
+  missingBases(): string[] {
+    return [...this.waitingOnId.keys()].filter((id) => !this.byId.has(id));
+  }
+
+  /**
+   * Gives a base from outside the pack, read elsewhere: taken only when it is exactly that id (its bytes hash to it), then every delta that
+   * waited on it is put together. False when it is not that object.
+   */
+  giveBase(id: string, object: PackObject): boolean {
+    if (this.over) return false;
+    const type = Number(Object.keys(TYPE_NAMES).find((key) => TYPE_NAMES[Number(key)] === object.type));
+    if (!type || idOf(type, object.data) !== id) return false;
+    const dependents = this.waitingOnId.get(id) ?? [];
+    this.waitingOnId.delete(id);
+    const queue: Entry[] = [];
+    this.apply({ type, data: object.data }, dependents, queue);
+    this.drain(queue);
+    return !this.over;
+  }
+
+  /** Every commit the pack holds whole: its id, its tree and its parents, read as git reads a commit. */
+  commits(): Map<string, { tree: string; parents: string[] }> {
+    const commits = new Map<string, { tree: string; parents: string[] }>();
+    for (const entry of this.entries) {
+      const object = entry.done;
+      if (!object || object.type !== 1) continue;
+      // `tree` first, then the `parent` lines directly after it. A "parent" line further down (after author or committer, or in the message)
+      // is not a parent, so it can neither hide the real history nor make the push look like it builds on the branch
+      const lines = object.data.toString('utf8').split('\n\n', 1)[0].split('\n');
+      const tree = /^tree ([0-9a-f]{40})$/.exec(lines[0] ?? '');
+      if (!tree) continue;
+      const parents: string[] = [];
+      for (let i = 1; i < lines.length; i++) {
+        const parent = /^parent ([0-9a-f]{40})$/.exec(lines[i]);
+        if (!parent) break;
+        parents.push(parent[1]);
+      }
+      commits.set(entry.id as string, { tree: tree[1], parents });
+    }
+    return commits;
+  }
+}
+
+/** The commits of a pack: each commit's id and the ids of its parents. Null when the pack cannot be read to its end. */
+export function readPackCommits(pack: Buffer): Map<string, string[]> | null {
+  const objects = PackObjects.read(pack);
+  if (!objects) return null;
   // What is still a delta of something outside the pack (a thin pack leans on what the branch already has) cannot be read, and is left
   // out: if it was a commit the line of history through it is not seen, and `buildsOn` then does not prove the push. Nothing is guessed.
-
-  const commits = new Map<string, string[]>();
-  for (const entry of entries) {
-    const object = entry.done;
-    if (!object || object.type !== 1) continue;
-    // Read as git reads a commit: `tree` first, then the `parent` lines directly after it. A "parent" line further down (after author or committer,
-    // or in the message) is not a parent, so it can neither hide the real history nor make the push look like it builds on the branch
-    const lines = object.data.toString('utf8').split('\n\n', 1)[0].split('\n');
-    if (!/^tree [0-9a-f]{40}$/.test(lines[0] ?? '')) continue;
-    const parents: string[] = [];
-    for (let i = 1; i < lines.length; i++) {
-      const parent = /^parent ([0-9a-f]{40})$/.exec(lines[i]);
-      if (!parent) break;
-      parents.push(parent[1]);
-    }
-    commits.set(entry.id as string, parents);
-  }
-  return commits;
+  return new Map([...objects.commits()].map(([id, commit]) => [id, commit.parents]));
 }
 
 /**

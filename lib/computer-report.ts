@@ -31,8 +31,9 @@ export type ReportKind = 'done' | 'failed' | 'needs' | 'unanswered' | 'month' | 
  * Kinds a reader must say it understands before it is sent one (a reader that does not, an older game, is never sent them). `paused`, `carried_on` and `can_carry_on` are about a job the person's month or a limit
  * paused (lib/computer-tellings): each said once, under its own number (`seq`), confirmed by that number.
  */
-export type OptInKind = 'late' | TellingKind;
-export const OPT_IN_KINDS: readonly OptInKind[] = ['late', ...TELLING_KINDS];
+export type OptInKind = 'late' | 'screen_yours' | TellingKind;
+/** `screen_yours` is no kind of report: a reader that says it understands it is also told a wait whose screen is already the person's (`screenYours`), and says what to do on that screen. An older reader keeps today's behaviour: it is told a wait only while Brick holds the screen. */
+export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', ...TELLING_KINDS];
 
 export interface ReportEffect {
   kind: string;
@@ -92,6 +93,8 @@ export interface Report {
   holdReleased?: true;
   /** `paused` only: what paused it, the person's month of computer time (`allowance`) or a spending limit they set (`rule`). Never a number or a price. */
   pausedWhy?: 'allowance' | 'rule';
+  /** Only on `needs`, and only when it is so: the person already holds the screen (they took over before they were told, or it was theirs when the wait began), so there is nothing to take over: Brick says what to do on the screen they have. */
+  screenYours?: true;
   /** Only on `paused`, and only when it is so: the month or the limit was reached while the person held the screen, so it was taken back (Brick says the held-screen line, and asks before it carries on). */
   heldScreen?: true;
 }
@@ -565,13 +568,31 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
     take: size,
     include: { effects: EFFECTS },
   });
-  const waiting = await prisma.computerJob.findMany({
-    // Only while it is Brick's to say: a person who already took over does not need to be told to
-    where: { status: 'waiting', control: 'brick', waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null } },
+  const waitingRead = await prisma.computerJob.findMany({
+    // Told whoever holds the screen (8 Dec) to a reader that says it knows `screen_yours`: a person who took over before they heard of the wait is still told once, and so is one whose screen was already theirs
+    // (the phone notice is what brings them back). An older reader would say "Tap Take over" to a person who has the screen, so it is told a wait only while it is Brick's, as before
+    where: { status: 'waiting', ...(options.accepts?.includes('screen_yours') ? {} : { control: 'brick' as const }), waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null },
+      // A take over whose check is still running is left out BEFORE the batch is filled (see `checking` below): older waits in a check must not keep a newer wait that can be told out of it
+      // ...and so is a person-held wait whose computer is on its way back to Brick (`returning`): it is cleared by that return, and told now it would say "Tap Take over" about a wait that is ending
+      NOT: [
+        { control: 'person', bot: { computer: { is: { controlState: 'fencing', controlLeaseUntil: { not: null, gt: new Date() }, OR: [{ takeOverCheck: null }, { takeOverCheck: { not: 'blocked' } }] } } } },
+        { control: 'person', bot: { computer: { is: { controlState: 'returning' } } } },
+      ],
+    },
     orderBy: [{ stretchStarted: 'asc' }, { id: 'asc' }],
     take: size,
-    include: { effects: EFFECTS },
+    // The computer's state comes with the wait: "the screen is yours" is only true once the take over's fence was proved (`human_ready`); a take over that is blocked (`fencing`) refuses input
+    include: { effects: EFFECTS, bot: { select: { computer: { select: { controlState: true, controlLeaseUntil: true, takeOverCheck: true } } } } },
   });
+  // A take over whose check is still running (the job is already the person's, the computer is `fencing` under a live lease and the check has not said `blocked`) is held back for a moment: told now, it
+  // would go out without "the screen is yours" and say "Tap Take over" to someone who has just tapped it, and a wait is told only once. It is offered once the check is over (`human_ready`), or
+  // blocked (the person is to be asked), or the lease lapsed
+  const checking = (job: (typeof waitingRead)[number]): boolean => {
+    const computer = job.bot?.computer;
+    return job.control === 'person' && computer?.controlState === 'fencing' && !!computer.controlLeaseUntil && computer.controlLeaseUntil.getTime() > Date.now() && computer.takeOverCheck !== 'blocked';
+  };
+  const waiting = waitingRead.filter((job) => !checking(job));
+  const screenIsPersons = new Set(waiting.filter((job) => job.control === 'person' && job.bot?.computer?.controlState === 'human_ready').map((job) => job.id));
   const jobs = [...ended, ...waiting];
   // The follow-up for an App that went out after all is offered only to a reader that said it understands it (an older game never sees the kind)
   const late = [...(options.accepts?.includes('late') ? await lateReportsSafely(size, now) : []), ...(await tellingReportsSafely(size, now, options.accepts ?? []))];
@@ -643,6 +664,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       files: [],
       handed: [],
       givenBack: false,
+      ...(screenIsPersons.has(job.id) ? { screenYours: true as const } : {}),
     });
   }
   return [...reports, ...late];

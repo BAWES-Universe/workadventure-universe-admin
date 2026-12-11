@@ -175,10 +175,17 @@ async function checkedOperation(operation: string, appConnectionId?: string | nu
     const connection = await prisma.appConnection.findUnique({ where: { id: appConnectionId }, select: { catalogKey: true } });
     key = connection?.catalogKey ?? null;
   }
+  // Universe's own GitHub (its connection's key is '@github') is no entry of the list, but everyone knows it by name: a note about it
+  // says "GitHub App" (permission card, 7 Dec 2026), kept under the same name the Apps page shows its row by
+  // `app:github` (what such a note is kept under) is the same App, sent by its kept name
+  if (key === '@github' || key === 'github') return { operation: 'app:github', appNames: new Map(GITHUB_NAMES) };
   if (!key) return { operation: operation.startsWith('app:') ? 'app' : operation, appNames: new Map() };
   const entry = await prisma.appCatalogEntry.findUnique({ where: { key }, select: { key: true, name: true } });
   return entry ? { operation: `app:${entry.key}`, appNames: new Map([[entry.key, entry.name.slice(0, 40)]]) } : { operation: 'app', appNames: new Map() };
 }
+
+/** Universe's own GitHub, by the name everyone knows it by: fixed, so a note kept about it keeps its title whatever changes since. */
+const GITHUB_NAMES: ReadonlyMap<string, string> = new Map([['github', 'GitHub']]);
 
 // ---------------------------------------------------------------- intake
 
@@ -242,7 +249,20 @@ function receiptOf(row: KeptRow, title: string, wordsPreview: string): NoteOutco
   };
 }
 
-const KEPT_SELECT = { id: true, kind: true, area: true, operation: true, failure: true, retried: true, effect: true, takeBackSealed: true, takenBackAt: true } as const;
+const KEPT_SELECT = {
+  id: true,
+  kind: true,
+  area: true,
+  operation: true,
+  failure: true,
+  retried: true,
+  effect: true,
+  takeBackSealed: true,
+  takenBackAt: true,
+  // The title its receipt showed (notes kept since it is stored), else the title its problem was kept under
+  title: true,
+  problem: { select: { title: true } },
+} as const;
 
 /**
  * Keeps one note and counts it into its problem (the same kind, area, tool and failure), or starts one. A note on a problem marked fixed
@@ -273,7 +293,19 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
     // keep one reference twice, and two alike notes never start two problems
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-bot:${bot.id}`}, 0))`;
     const kept = await tx.brickReportNote.findUnique({ where: { botId_ref: { botId: bot.id, ref: input.ref } }, select: KEPT_SELECT });
-    if (kept) return receiptOf(kept, note.title, wordsPreview);
+    // The same title as the first time, from the operation kept then (GitHub disconnected since must not turn it into "an App")
+    if (kept) {
+      // Read in this transaction only (no other connection is taken while it holds one). The title it was kept with, so an App renamed,
+      // removed or taken by another since never renames the receipt. A note kept before titles were stored: today's title for the same
+      // operation, else its problem's title, else Universe's GitHub by its fixed name, else no App name at all
+      const title =
+        kept.title ??
+        (kept.operation === note.operation
+          ? note.title
+          : (kept.problem?.title ??
+            reportTitle({ area: kept.area as ReportArea, operation: kept.operation, failure: kept.failure as ReportFailure }, kept.operation === 'app:github' ? GITHUB_NAMES : new Map())));
+      return receiptOf(kept, title, wordsPreview);
+    }
     const today = await tx.brickReportNote.count({ where: { botId: bot.id, day } });
     if (today >= NOTES_PER_BRICK_PER_DAY) return { sent: false as const, reason: 'limit' as const };
     const problemKey = { kind: note.kind, area: note.area, operation: note.operation, failure: note.failure };
@@ -302,6 +334,7 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
         area: note.area,
         operation: note.operation,
         failure: note.failure,
+        title: note.title.slice(0, 80),
         retried: note.retried,
         effect: note.effect,
         context,

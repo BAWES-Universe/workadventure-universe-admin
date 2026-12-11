@@ -13,6 +13,8 @@ jest.mock('@/lib/db', () => ({
     botsAiUsage: { groupBy: jest.fn() },
     aiKeyLend: { findMany: jest.fn(async () => []) },
     bot: { findMany: jest.fn(async () => []) },
+    // The keys and the owner's Bricks are read in one snapshot: the queries are already started, so the array resolves as it is
+    $transaction: jest.fn(async (queries: Promise<unknown>[]) => Promise.all(queries)),
   },
 }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn(async () => ({ count: 0, universes: [] })) }));
@@ -25,7 +27,7 @@ const botRows = (prisma as unknown as { bot: { findMany: jest.Mock } }).bot;
 const alice = { id: 'user-a', uuid: 'uuid-a', email: 'a@example.com', name: 'A', tags: [], isSuperAdmin: false };
 
 const row = {
-  providerId: 'key-1', name: 'My DeepSeek', model: 'deepseek-v4-flash', endpoint: 'https://api.deepseek.com',
+  providerId: 'key-1', name: 'My DeepSeek', model: 'deepseek-v4-flash', endpoint: 'https://api.deepseek.com', refusedBricks: {} as Record<string, number>,
   apiKeyLast4: '4f2a', settings: { kind: 'deepseek' }, createdAt: new Date('2026-10-19T00:00:00Z'),
   // Fields a leak would come from: the list must never copy them out.
   apiKeyEncrypted: 'iv:tag:secret',
@@ -55,6 +57,17 @@ describe('GET /api/me/ai-keys', () => {
     expect(body.keys.map((key: { caps: unknown }) => key.caps)).toEqual([{ tools: false, context: 64000 }, {}]);
   });
 
+  it('reads the keys and the owner\'s Bricks in ONE repeatable-read snapshot, so a model saved between two reads never shows the new model with the count the save just cleared', async () => {
+    provider.findMany.mockResolvedValue([{ ...row, refusedBricks: { 'brick-1': 3 } }]);
+    botRows.findMany.mockResolvedValue([{ id: 'brick-1', name: 'Sam', aiProviderRef: 'key-1', aiModel: null }]);
+    usage.groupBy.mockResolvedValue([]);
+    await list();
+    const transaction = (prisma as unknown as { $transaction: jest.Mock }).$transaction;
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(transaction.mock.calls[0][0]).toHaveLength(2);
+    expect(transaction.mock.calls[0][1]).toEqual({ isolationLevel: 'RepeatableRead' });
+  });
+
   it('says how many models a key has when the provider last listed them, and nothing for a key not counted yet (#575)', async () => {
     provider.findMany.mockResolvedValue([
       { ...row, settings: { kind: 'deepseek', modelCount: 3 } },
@@ -77,7 +90,7 @@ describe('GET /api/me/ai-keys', () => {
     expect(body.keys).toEqual([{
       id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', model: 'deepseek-v4-flash', modelCount: null, caps: {}, address: null,
       last4: '4f2a', month: { replies: 12, tokens: 3400 }, lentTo: [], createdAt: '2026-10-19T00:00:00.000Z',
-      status: 'working', downSince: null, downReason: null, ifDown: 'universe-ai',
+      status: 'working', downSince: null, downReason: null, refusedReplies: 0, bricks: [], ifDown: 'universe-ai',
       limits: { reply: 32000, steps: 30, continue: 2, memory: 20, read: 50000, wait: 60, recentFiles: 5, results: 10, part: 8000, room: 80000 },
     }]);
     expect(JSON.stringify(body)).not.toContain('secret');
@@ -105,10 +118,44 @@ describe('GET /api/me/ai-keys', () => {
     ]);
     // Only this key's lends and bots are read
     expect(lendRows.findMany.mock.calls[0][0].where).toEqual({ providerId: { in: ['key-1'] } });
-    expect(botRows.findMany.mock.calls[0][0].where).toEqual({ aiProviderRef: { in: ['key-1'] } });
+    expect(botRows.findMany.mock.calls.map((call) => call[0].where).find((where) => !where.ownerId)).toEqual({ aiProviderRef: { in: ['key-1'] } });
     lendRows.findMany.mockResolvedValue([]);
     botRows.findMany.mockResolvedValue([]);
     usage.groupBy.mockReset();
+  });
+
+  it('says refusing for the Brick each run belongs to: its own count, from its third, never another Brick’s (nor a deleted or moved one)', async () => {
+    provider.findMany.mockResolvedValue([
+      { ...row, refusedBricks: { 'brick-1': 3, 'brick-2': 1 } },
+      { ...row, providerId: 'key-2', refusedBricks: { 'brick-1': 5 }, downSince: new Date('2026-12-08T10:00:00Z'), downReason: 'rejected' },
+      // A run of a bot the owner no longer has on the key: nothing is left to fix, so it does not say "Refusing"
+      { ...row, providerId: 'key-3', refusedBricks: { 'gone-bot': 4 } },
+      { ...row, providerId: 'key-4', refusedBricks: { 'brick-3': 7, 'brick-4': 3 } },
+    ]);
+    usage.groupBy.mockResolvedValue([]);
+    botRows.findMany.mockImplementation(async ({ where }: { where: { ownerId?: string } }) =>
+      where.ownerId
+        ? [
+            { id: 'brick-1', name: 'Mishari’s Brick', aiProviderRef: 'key-1', aiModel: 'gpt-6.2-sol' },
+            { id: 'brick-2', name: 'Plain', aiProviderRef: 'key-1', aiModel: null },
+            { id: 'brick-1', name: 'Mishari’s Brick', aiProviderRef: 'key-2', aiModel: null },
+            { id: 'brick-3', name: 'Third', aiProviderRef: 'key-4', aiModel: null },
+            { id: 'brick-4', name: 'Fourth', aiProviderRef: 'key-4', aiModel: null },
+          ]
+        : []);
+    const body = await (await list()).json();
+    // The count is the Brick's own: 3 here, not the sum of its neighbours' runs
+    expect(body.keys.map((key: { refusedReplies: number }) => key.refusedReplies)).toEqual([3, 0, 0, 7]);
+    // Brick 2 was refused once: the buttons are not offered for it
+    expect(body.keys[0].bricks).toEqual([{ id: 'brick-1', name: 'Mishari’s Brick', model: 'gpt-6.2-sol' }]);
+    expect(body.keys[1].bricks).toEqual([]);
+    expect(body.keys[2].bricks).toEqual([]);
+    expect(body.keys[3].bricks.map((brick: { id: string }) => brick.id)).toEqual(['brick-3', 'brick-4']);
+    // Only this person's own live Bricks are asked for, in the same snapshot as the keys (so the filter to their keys is made on what was read)
+    const asked = botRows.findMany.mock.calls.map((call) => call[0].where).find((where) => where.ownerId);
+    expect(asked).toEqual({ ownerId: 'user-a', aiProviderRef: { not: null }, deletedAt: null });
+    botRows.findMany.mockReset();
+    botRows.findMany.mockResolvedValue([]);
   });
 
   it('shows only the host of an own-computer key, never its path or query', async () => {

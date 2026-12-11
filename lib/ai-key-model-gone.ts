@@ -8,6 +8,7 @@ import { addNotice } from '@/lib/notices';
 import { moveBotsOffKey } from '@/lib/ai-key-lend';
 import { allowedModels, forgetKeyModels, keyModels, lendModels, modelFactsOf, servedModel, type KeyForModels } from '@/lib/ai-key-model-list';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { clearBrickRefusals, lockKeysOfRun, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
 
 /**
  * A provider stopped offering the model one bot replies with (#575). That says nothing about the key's other models, so the
@@ -59,6 +60,26 @@ type ChatAnswer = ReturnType<typeof probeChat>;
 /** How long answers are shared while bots keep reporting: a run of reports that never ends still asks again after this. */
 const SHARED_ANSWERS_MS = 60_000;
 const answers = new Map<string, { at: number; users: number; asked: Map<string, ChatAnswer> }>();
+
+/**
+ * Moves a Brick to a new choice (another model on its key, or Universe AI) only while it still has the model the 404 was about, and takes its
+ * run of refused replies out IN THE SAME transaction: the new choice never sits for a moment with the old one's count, a clean-up that fails
+ * leaves the old choice standing (the next report decides again), and no clean-up that comes after the move can take out a refusal the new
+ * choice recorded first. The keys that hold the Brick's run, and its own key even with no run on it yet, are taken before its row, the order a
+ * key edit and a Brick save take them in. Its choice's number goes up, so a reply that began before it moved is not the new choice's.
+ */
+async function moveBrick(key: { providerId: string; ownerId: string }, bot: { id: string; aiModel: string | null }, to: { aiProviderRef?: string; aiModel: string | null }): Promise<boolean> {
+  const moved = await prisma.$transaction(async (tx) => {
+    await lockKeysOfRun(bot.id, tx, key.providerId, key.ownerId);
+    const done = await tx.bot.updateMany({
+      where: { id: bot.id, aiProviderRef: key.providerId, aiModel: bot.aiModel },
+      data: { ...to, aiAssignmentRev: { increment: 1 } },
+    });
+    if (done.count > 0) await clearBrickRefusals(bot.id, tx);
+    return done.count > 0;
+  });
+  return moved;
+}
 
 function sharedAnswers(providerId: string) {
   const held = answers.get(providerId);
@@ -130,8 +151,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     // A Brick is the only bot where it lives: it alone leaves the key, and its owner, whose key it is, is told
     if (!universe) {
       // Only while the Brick still has the model the 404 was about: one its owner picked in the meantime is a newer choice, not ours to undo
-      const left = await prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: key.providerId, aiModel: bot.aiModel }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null } });
-      if (left.count > 0) {
+      if (await moveBrick({ providerId: key.providerId, ownerId: key.ownerId }, bot, { aiProviderRef: UNIVERSE_AI_REF, aiModel: null })) {
         try {
           await addNotice({
             userId: key.ownerId,
@@ -178,8 +198,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     return found.why === 'busy' || found.why === 'unreachable';
   }
   const next = found.model;
-  const moved = await prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: key.providerId, aiModel: bot.aiModel }, data: { aiModel: next } });
-  if (moved.count > 0) {
+  if (await moveBrick({ providerId: key.providerId, ownerId: key.ownerId }, bot, { aiModel: next })) {
     try {
       await addNotice({
         userId: key.ownerId,
@@ -246,17 +265,15 @@ function answeringPicker(key: KeyForModels, info: AiKeyKindInfo | null, facts: M
 }
 
 /** The key's check model is gone: it moves to `model`, one the provider still lists. */
-async function replaceCheckModel(key: KeyForModels, model: string): Promise<void> {
+async function replaceCheckModel(key: KeyForModels & { ownerId: string | null }, model: string): Promise<void> {
   const caps = modelFactsOf(key, model);
   // Finding an answering model took a while: settings saved meanwhile are kept
   const saved = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
   const settings = { ...(((saved ? saved.settings : key.settings) as Record<string, unknown> | null) ?? {}) };
   if (Object.keys(caps).length > 0) settings.caps = caps;
   else delete settings.caps;
-  const { count } = await prisma.botsAiProvider.updateMany({
-    where: { providerId: key.providerId, ownerId: { not: null }, model: key.model },
-    data: { model, settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null },
-  });
+  // The key's row and the Bricks that follow its check model change together: their runs on the old model are taken out in the same step
+  const count = await replaceCheckModelOfKey(key, model, { settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null });
   // Someone changed the model meanwhile: theirs stands
   if (count === 0) return;
   forgetKeyModels(key.providerId);

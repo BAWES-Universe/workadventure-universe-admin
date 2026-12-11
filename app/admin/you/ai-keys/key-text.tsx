@@ -5,8 +5,16 @@ export function names(list: string[]): string {
   return list.length <= 1 ? (list[0] ?? '') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
 }
 
-/** Working or Down, as a small pill (green dot, or amber for Down). */
-export function StatusPill({ down }: { down: boolean }) {
+/** Working, Down or Refusing requests, as a small pill (green dot, or amber for the other two). */
+export function StatusPill({ down, refusing = false }: { down: boolean; refusing?: boolean }) {
+  if (refusing && !down) {
+    return (
+      <span className="inline-flex h-[22px] items-center gap-1.5 whitespace-nowrap rounded-full border border-[rgb(245_196_81/0.55)] px-2.5 text-[11px] font-semibold text-[#F5C451]" data-testid="ai-key-status">
+        <i aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#F5C451]" />
+        Refusing requests
+      </span>
+    );
+  }
   return down ? (
     <span className="inline-flex h-[22px] items-center gap-1.5 whitespace-nowrap rounded-full border border-[rgb(245_196_81/0.55)] px-2.5 text-[11px] font-semibold text-[#F5C451]" data-testid="ai-key-status">
       <i aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#F5C451]" />
@@ -34,3 +42,6 @@ export function sinceText(iso: string, now = new Date()): string {
   const time = at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   return at.toDateString() === now.toDateString() ? time : `${at.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
 }
+
+/** A key whose provider keeps turning replies down (3 or more in a row) but is not Down: it shows "Refusing requests" and offers two ways out. */
+export const isRefusing = (key: { status: string; refusedReplies?: number }): boolean => key.status !== 'down' && (key.refusedReplies ?? 0) >= 3;

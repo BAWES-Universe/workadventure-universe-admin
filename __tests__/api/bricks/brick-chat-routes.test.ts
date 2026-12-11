@@ -23,7 +23,7 @@ const released = releaseOffer as jest.Mock;
 
 const SERVICE_TOKEN = 'bot-server-secret';
 const BRICK_ID = '7b0f3c1e-52a4-4d0b-9a3e-6f1d2c3b4a5e';
-const card = { id: BRICK_ID, name: 'Brick', description: 'Your everyday helper', characterTextureId: 'brick-orange', enabled: true, isDefault: true, hello: null, createdAt: '2026-11-11T00:00:00.000Z' };
+const card = { id: BRICK_ID, name: 'Brick', description: 'Your everyday helper', characterTextureId: 'brick-orange', enabled: true, isDefault: true, hello: null, madeBy: null, createdAt: '2026-11-11T00:00:00.000Z' };
 const madeCard = { ...card, id: 'made-1', name: 'Recipe Brick', characterTextureId: 'brick-red', isDefault: false };
 const NOT_THERE = { ok: false, status: 404, error: 'Brick not found' };
 
@@ -102,6 +102,7 @@ describe('POST /api/bots/:id/bricks: "make me a bot that keeps my mum’s recipe
     ['an owner', { userId: 'uuid-sara', name: 'Mine', ownerId: 'u-omar' }],
     ['a room', { userId: 'uuid-sara', name: 'Mine', roomId: 'room-1' }],
     ['a key', { userId: 'uuid-sara', name: 'Mine', aiProviderRef: 'key-1' }],
+    ['a maker', { userId: 'uuid-sara', name: 'Mine', madeByBrickId: 'brick-of-omar' }],
   ])('refuses a body with %s, and makes nothing', async (_what, body) => {
     expect((await makeFromChat(request(`/api/bots/${BRICK_ID}/bricks`, { method: 'POST', body }), params)).status).toBe(400);
     expect((await makeFromChat(request(`/api/bots/${BRICK_ID}/bricks`, { method: 'POST', rawBody: 'not json' }), params)).status).toBe(400);

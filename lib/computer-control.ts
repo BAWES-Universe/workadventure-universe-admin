@@ -46,6 +46,11 @@ export const CONTROL_TIMING = {
   drainPollMs: 60,
   /** After a socket says it is closed, the hand back still waits this long: the proof is that what it sent reached the machine's web server, and this covers the last hop to the screen program */
   settleMs: 150,
+  /**
+   * How long the person's screen may be gone (no open input socket, none that asked within this) before Orbit hands the computer back by itself. The screen retries a dropped
+   * connection at once and then 1, 2, 4, 8, 16 and 32 s later (about 63 s in all), and a reload opens it again: a screen that comes back inside this is never taken. Not a setting.
+   */
+  screenGoneMs: 90_000,
 };
 
 export interface Control {
@@ -121,7 +126,7 @@ export async function renewTransition(botId: string, state: Transition, epoch: n
 export async function finishTransition(botId: string, state: Transition, epoch: number, to: 'agent' | 'human_ready', check?: string | null): Promise<boolean> {
   const { count } = await prisma.brickComputer.updateMany({
     where: { botId, controlState: state, controlEpoch: epoch },
-    data: { controlState: to, controlLeaseUntil: null, ...(check === undefined ? {} : { takeOverCheck: check }) },
+    data: { controlState: to, controlLeaseUntil: null, ...(to === 'human_ready' ? { humanReadyAt: new Date() } : {}), ...(check === undefined ? {} : { takeOverCheck: check }) },
   });
   return count === 1;
 }
@@ -188,7 +193,7 @@ export async function closeInputSocket(botId: string, socketId: string, epoch: n
 }
 
 /** When the person's input, as far as it was granted, is over: the later of the shared lease and every named socket's. 0 when nothing was granted. */
-async function inputGrantedUntilMs(botId: string, db: Pick<Prisma.TransactionClient, 'brickComputer' | 'brickInputSocket'> = prisma): Promise<number> {
+export async function inputGrantedUntilMs(botId: string, db: Pick<Prisma.TransactionClient, 'brickComputer' | 'brickInputSocket'> = prisma): Promise<number> {
   const [row, sockets] = await Promise.all([
     db.brickComputer.findUnique({ where: { botId }, select: { humanInputUntil: true } }),
     db.brickInputSocket.aggregate({ where: { botId }, _max: { until: true } }),

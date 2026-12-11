@@ -50,6 +50,20 @@ export function judgeFailedReply(status: number | undefined, rejected = false): 
   return { counts: true };
 }
 
+/** Replies in a row the provider must turn down before the key says "Refusing requests" (its owner is told once, in the chat, by the bot server). */
+export const REFUSED_REPLIES_TO_SHOW = 3;
+
+/**
+ * Did the provider turn this one request down as something it will not take (a 400, a 422...)? That says nothing about the
+ * key, so it never counts toward Down (`judgeFailedReply`), but a run of them is what "the model refused" means. Left out: the
+ * statuses that already have a meaning of their own (401/403 rejected, 402 credit, 404 model gone, 408 and 429 busy) and 413,
+ * which is one conversation too long for the model, not a model that cannot run a Brick.
+ */
+export function isModelRefusal(status: number | undefined): boolean {
+  if (status === undefined || status < 400 || status >= 500) return false;
+  return ![401, 402, 403, 404, 408, 413, 429].includes(status);
+}
+
 /** The one line visitors see from a bot that is resting because its key is down and its owner chose Stop replying. */
 export const RESTING_LINE = 'I’m resting right now. Try me again later.';
 
@@ -117,9 +131,64 @@ export async function markDown(key: KeyRow, reason: DownReason, now = new Date()
   return true;
 }
 
-/** Dismisses the "is down" notice of a key that is being removed, so it doesn't point at a key that no longer exists. */
+/** Dismisses the "is down" and "refusing" notices of a key that is being removed, so they don't point at a key that no longer exists. */
 export async function clearDownNotice(ownerId: string, providerId: string): Promise<void> {
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
+}
+
+import { clearBricksRefusals, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
+export { clearBrickRefusals, clearBricksRefusals } from '@/lib/ai-key-refusals';
+
+/** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
+export function readRefusedBricks(value: unknown): Record<string, number> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const counts: Record<string, number> = {};
+  for (const [id, count] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof count === 'number' && Number.isFinite(count) && count > 0) counts[id] = Math.floor(count);
+  }
+  return counts;
+}
+
+/**
+ * One more reply the provider turned down as a request it will not take. Only the key owner's own Bricks count (a room bot in a
+ * universe the key is lent to, or any other bot on it, would make the key card's buttons point at a Brick that never failed), and
+ * each Brick has its own count: one refused once is never shown with another's run. From a Brick's third the key shows "Refusing
+ * requests" for it. The owner is told once in the chat the Brick answers in (by the bot server, which sends the card), so nothing
+ * is written here besides the count, in ONE statement so replies landing together cannot lose each other. A key being revoked
+ * meanwhile leaves nothing to count. There is no fixed limit on Bricks: only the owner's own live Bricks can be in the list, and a
+ * Brick that is deleted takes its entry out (`clearBrickRefusals`), so it never holds more than the owner has.
+ */
+async function noteRefusal(key: KeyRow, botId?: string, model?: string, assignment?: number): Promise<void> {
+  // A report that does not say which model the reply went out on cannot be placed on the Brick's current choice, so it never changes the run
+  if (!botId || !key.ownerId || model === undefined) return;
+  const ownerId = key.ownerId;
+  await prisma.$transaction(async (tx) => {
+    if (!(await stillOnThisChoice(tx, key.providerId, ownerId, botId, model, assignment))) return;
+    // Only while the key is still Working, decided in this statement (the key's row is held): a key marked Down between the read that began this
+    // report and now hides its runs until it recovers, so nothing is written to them meanwhile
+    await tx.$executeRaw`
+      UPDATE "bots_ai_providers"
+      SET "refused_bricks" = jsonb_set("refused_bricks", ARRAY[${botId}]::text[], to_jsonb(COALESCE(("refused_bricks" ->> ${botId})::int, 0) + 1))
+      WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL AND "down_since" IS NULL`;
+  });
+}
+
+/**
+ * True when the Brick is, at this moment, its owner's live Brick on this key and on the model the reply went out on.
+ * The key's row is taken first, the order a key edit and a Brick save take it in, and the Brick is read AFTER that, held FOR SHARE: a move or a model
+ * change saving meanwhile holds this row until it is committed (and has already cleared the old run), and a delete in progress is waited for, so a
+ * report is either counted before such a change and cleared by it, or reads what it saved and finds a report that belongs to the old choice (dropped).
+ * What counts or clears for the old choice never lands on the new one. The caller holds the key's row until its transaction ends.
+ */
+async function stillOnThisChoice(tx: Pick<typeof prisma, '$queryRaw'>, providerId: string, ownerId: string, botId: string, model: string, assignment?: number): Promise<boolean> {
+  const key = await tx.$queryRaw<{ model: string | null }[]>`SELECT "model" FROM "bots_ai_providers" WHERE "provider_id" = ${providerId} AND "owner_id" IS NOT NULL FOR UPDATE`;
+  if (key.length === 0) return false;
+  const brick = await tx.$queryRaw<{ ai_provider_ref: string | null; ai_model: string | null; ai_assignment_rev: number }[]>`SELECT "ai_provider_ref", "ai_model", "ai_assignment_rev" FROM "bots" WHERE "id" = ${botId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "deleted_at" IS NULL FOR SHARE`;
+  if (brick.length === 0 || brick[0].ai_provider_ref !== providerId) return false;
+  // A report that names the number of the choice it went out on counts only for that choice: a reply that began before the Brick moved away and
+  // back (same key, same model, a newer choice) is not this one's. One that names none (an older bot server) is placed by the model alone
+  if (assignment !== undefined && brick[0].ai_assignment_rev !== assignment) return false;
+  return (brick[0].ai_model ?? key[0].model) === model;
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */
@@ -241,10 +310,9 @@ async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Pr
   const settings: Record<string, unknown> = { ...(((saved ? saved.settings : key.settings) as Record<string, unknown> | null) ?? {}) };
   if (Object.keys(caps).length > 0) settings.caps = caps;
   else delete settings.caps;
-  const { count } = await prisma.botsAiProvider.updateMany({
-    where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null },
-    data: { model, settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null },
-  });
+  // The key's row and the Bricks that follow its check model change together (lib/ai-key-refusals.ts): the refusals they had on the old model are not the
+  // new one's, and are taken out in the same step. Bricks on a model of their own keep theirs, and so does a check that leaves the model as it was
+  const count = await replaceCheckModelOfKey(key, model, { settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null });
   // Someone changed the model meanwhile: theirs stands
   if (count === 0) return;
   forgetKeyModels(key.providerId);
@@ -260,6 +328,14 @@ export async function recordReply(
   providerId: string,
   outcome: { ok: true } | { ok: false; rejected?: boolean; status?: number },
   botId?: string,
+  /**
+   * The model the reply was sent on, as the bot server was told it: the Brick's run of refused replies is changed (counted or cleared) only while the
+   * Brick is still on it. A report without one (a reply served to someone else on a model a lend narrowed, or from a bot server that does not send it
+   * yet) still counts for the key's health, as before, and leaves every run alone.
+   */
+  model?: string,
+  /** The number of the Brick's choice of key and model the reply went out on (`ai_assignment_rev`, served with its credentials), when the bot server sends it. */
+  assignment?: number,
 ): Promise<void> {
   const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true } });
   if (!key) return;
@@ -267,10 +343,25 @@ export async function recordReply(
   if (key.downSince) return;
   if (outcome.ok) {
     if (key.failedReplies > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0 } });
+    // One reply that works is the proof the model takes that Brick's requests: it leaves the run, the others stay. A reply of a Brick that was
+    // never refused changes nothing (the statement finds no entry). A passing check does not do this (the tiny request it sends is the one that passed all along).
+    // ...and only that reply: a late one that went out on a model the Brick has left says nothing about the one it is on now (this key's row only,
+    // which is the one this holds: a stale run on another key is cleared by the change that moved the Brick). Whether the Brick has a run is
+    // decided under the key's row, never from the read above: a refusal that is not committed yet is not in it, and would be left standing
+    if (botId && key.ownerId && model !== undefined) {
+      const ownerId = key.ownerId;
+      await prisma.$transaction(async (tx) => {
+        if (await stillOnThisChoice(tx, providerId, ownerId, botId, model, assignment)) await clearBricksRefusals([botId], tx, { onlyKey: providerId });
+      });
+    }
     return;
   }
   const verdict = judgeFailedReply(outcome.status, outcome.rejected === true);
-  if (!verdict.counts) return;
+  if (!verdict.counts) {
+    // Counted for nothing toward Down (the key is not the problem), but a run of them is what the owner is told about
+    if (!outcome.rejected && isModelRefusal(outcome.status)) await noteRefusal(key, botId, model, assignment);
+    return;
+  }
   if (verdict.down) {
     const decided = verdict.down === 'model' && botId ? await moveBotOffGoneModel(key, botId) : false;
     if (decided === true) return;

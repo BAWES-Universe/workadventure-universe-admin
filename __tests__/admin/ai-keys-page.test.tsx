@@ -743,3 +743,92 @@ describe('Models that cannot use bot tools', () => {
     expect(screen.queryByTestId('ai-key-no-tools')).toBeNull();
   });
 });
+
+describe('A key whose model refuses requests (8 Dec)', () => {
+  const refusing = { ...deepseek, refusedReplies: 3, bricks: [{ id: 'brick-1', name: 'Mishari’s Brick', model: 'gpt-6.2-sol' }] };
+
+  /** Answers the list, the key's model list and the Brick change, and remembers what was sent to the Brick. */
+  function answerWith(keys: unknown[]) {
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/bricks/')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+      if (url.endsWith('/models')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, models: ['gpt-6.2-sol', 'gpt-5-mini', 'no-tools-one'], facts: { 'no-tools-one': { tools: false } } }) });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ keys }) });
+    });
+  }
+  const sent = () => fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/bricks/'));
+
+  it('shows "Refusing requests" in amber instead of Working, with the plain sentence and both buttons', async () => {
+    answerWith([refusing]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-status')).textContent).toBe('Refusing requests');
+    expect(screen.getByTestId('ai-key').className).toContain('border-[rgb(245_196_81/0.55)]');
+    expect(screen.getByTestId('ai-key-refusing-text').textContent).toBe('The model refused the last 3 replies. Pick another model, or let this Brick use Universe AI. Nothing moves unless you press.');
+    expect(screen.getByText('Pick another model')).toBeTruthy();
+    expect(screen.getByText('Use Universe AI for this Brick')).toBeTruthy();
+  });
+
+  it('is still Working with fewer than three refusals, and says nothing extra', async () => {
+    answerWith([{ ...refusing, refusedReplies: 2 }]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-status')).textContent).toBe('Working');
+    expect(screen.queryByTestId('ai-key-refusing')).toBeNull();
+  });
+
+  it('a Down key says Down, never Refusing', async () => {
+    answerWith([{ ...refusing, status: 'down', downSince: '2026-12-08T10:00:00.000Z', downReason: 'rejected', refusedReplies: 0 }]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-status')).textContent).toBe('Down');
+    expect(screen.queryByTestId('ai-key-refusing')).toBeNull();
+  });
+
+  it('moves the Brick to Universe AI only after the owner presses the button and confirms', async () => {
+    answerWith([refusing]);
+    render(<AiKeysPage />);
+    fireEvent.click(await screen.findByTestId('ai-key-use-universe-ai'));
+    // Pressing the first button changes nothing: the confirm says what moves and what it costs
+    expect(sent()).toHaveLength(0);
+    expect(await screen.findByText(/Universe AI’s limits and budget, not your key/)).toBeTruthy();
+    // The move also clears the Brick's own model pick, and the sheet says so
+    expect(await screen.findByText(/pick its model again there/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId('ai-key-use-universe-ai-confirm'));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0][0]).toBe('/api/bricks/brick-1');
+    expect(sent()[0][1]).toMatchObject({ method: 'PATCH', body: JSON.stringify({ aiProviderRef: 'universe-ai', aiModel: null }) });
+    await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith(expect.objectContaining({ description: 'Mishari’s Brick now replies on Universe AI' })));
+  });
+
+  it('picks another model from the key’s own list, without the refusing one or one that calls no tools', async () => {
+    answerWith([refusing]);
+    render(<AiKeysPage />);
+    fireEvent.click(await screen.findByTestId('ai-key-pick-model'));
+    expect(await screen.findByText('gpt-5-mini')).toBeTruthy();
+    expect(screen.queryByText('gpt-6.2-sol')).toBeNull();
+    expect(screen.queryByText('no-tools-one')).toBeNull();
+    expect((screen.getByTestId('ai-key-pick-model-confirm') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByText('gpt-5-mini'));
+    fireEvent.click(screen.getByTestId('ai-key-pick-model-confirm'));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0][1]).toMatchObject({ method: 'PATCH', body: JSON.stringify({ aiModel: 'gpt-5-mini' }) });
+  });
+
+  it('says why when the Brick could not be moved, and keeps the sheet open', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.startsWith('/api/bricks/')) return Promise.resolve({ ok: false, status: 400, json: () => Promise.resolve({ error: 'Universe AI has no enabled provider.' }) });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ keys: [refusing] }) });
+    });
+    render(<AiKeysPage />);
+    fireEvent.click(await screen.findByTestId('ai-key-use-universe-ai'));
+    fireEvent.click(await screen.findByTestId('ai-key-use-universe-ai-confirm'));
+    expect(await screen.findByText('Universe AI has no enabled provider.')).toBeTruthy();
+  });
+
+  it('names each Brick when several run on the key', async () => {
+    answerWith([{ ...refusing, bricks: [...refusing.bricks, { id: 'brick-2', name: 'Second', model: null }] }]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-refusing-text')).textContent).toBe('Replies for Mishari’s Brick and Second keep being refused. Pick another model for each, or let any of them use Universe AI. Nothing moves unless you press.');
+    // Each Brick has its own run and may be on its own model: no one count is told for them
+    expect(screen.getByTestId('ai-key-refusing-text').textContent).not.toMatch(/\d/);
+    expect(screen.getByText('Use Universe AI for Mishari’s Brick')).toBeTruthy();
+    expect(screen.getByText('Use Universe AI for Second')).toBeTruthy();
+  });
+});

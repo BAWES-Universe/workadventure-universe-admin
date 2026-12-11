@@ -3,6 +3,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, type ModelFactsById } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
+import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
 
 /**
@@ -190,14 +191,22 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
       const lends = await tx.aiKeyLend.findMany({ where: { providerId: id }, select: { universeId: true, models: true } });
       const closed = lends.filter((lend) => !(lendModels(lend.models)?.includes(model) ?? true)).map((lend) => lend.universeId);
       // A Brick (game #1992) stands in no universe, so no lend closes a model to it: it follows its owner's key
-      await tx.bot.updateMany({
-        where: {
-          aiProviderRef: id,
-          aiModel: from,
-          ...(closed.length > 0 ? { OR: [{ roomId: null }, { NOT: { room: { world: { universeId: { in: closed } } } } }] } : {}),
-        },
-        data: { aiModel: model },
-      });
+      const where = {
+        aiProviderRef: id,
+        aiModel: from,
+        ...(closed.length > 0 ? { OR: [{ roomId: null }, { NOT: { room: { world: { universeId: { in: closed } } } } }] } : {}),
+      };
+      // The key is locked, so the bots found are the bots moved. Their run of refusals was on the model they leave: the new one starts clean, in the same step
+      // That is the Bricks on the old model and the Bricks with no model of their own, which follow the key's model and so change with it (CodeRabbit)
+      const moving = await tx.bot.findMany({ where: { aiProviderRef: id, roomId: null, OR: [{ aiModel: from }, { aiModel: null }] }, select: { id: true } });
+      await tx.bot.updateMany({ where, data: { aiModel: model } });
+      const moved = moving.map((brick) => brick.id);
+      // Their choice has a new number: a report of a reply sent before this save is not the new choice's (including those that follow the key's model)
+      await tx.bot.updateMany({ where: { id: { in: moved } }, data: { aiAssignmentRev: { increment: 1 } } });
+      // This key's own row only, which this transaction already holds. A Brick's run is only ever on the key it runs on (a report names its key, and
+      // a move to another key clears every key's run in its own save), so nothing is swept on other keys afterwards: such a sweep could take out a
+      // refusal the Brick's NEW key recorded between the two steps
+      await clearBricksRefusals(moved, tx, { onlyKey: id });
     }
     return saved.count;
   });

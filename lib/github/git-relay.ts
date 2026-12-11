@@ -1,10 +1,12 @@
 import { createGunzip } from 'zlib';
-import { gitHubToken, gitHubTokenRefused } from '@/lib/github/connection';
+import { tokenForRepo, tokenRefused, type KeyCleanup } from '@/lib/github/access';
 import type { FetchLike } from '@/lib/github/api';
 import { jobGitAccess } from '@/lib/github/git-login';
 import type { ComputerStep } from '@/lib/github/judge';
 import { verifyJobToken } from '@/lib/computer-token';
 import { buildsOn, readPackCommits, VERIFY_MAX_BYTES } from '@/lib/github/pack-commits';
+import { pushVerdict, repoGet, WORKFLOW_WORDS, WorkflowReadRefused, type WorkflowVerdict } from '@/lib/github/workflow-change';
+import type { Setting } from '@/lib/mcp-tool-policy';
 
 /**
  * The git relay (game #2041): a Brick's computer has full git, but never the owner's GitHub key. Its remote is Orbit
@@ -44,6 +46,10 @@ export interface GitPass {
   readOnly: boolean;
   /** Why each step may not run (its GitHub action is not Right away for this Brick), or null when it may (lib/github/judge.ts). */
   stops: Record<ComputerStep, string | null>;
+  /** Change workflow files for this Brick: a push that changes a workflow goes only when it is Right away (a computer can't ask). */
+  workflows: Setting;
+  /** The Brick's name, for the words it reads. */
+  brick: string;
 }
 
 /**
@@ -63,7 +69,17 @@ export async function checkGitKey(authorization: string | null, graceSeconds = 0
   if (!verified.ok) return null;
   const access = await jobGitAccess(verified.jobId);
   if (!access || access.botId !== verified.botId) return null;
-  return { jobId: verified.jobId, generation: verified.generation, botId: access.botId, connectionId: access.connectionId, ownerId: access.ownerId, readOnly: !access.mayPush, stops: access.stops };
+  return {
+    jobId: verified.jobId,
+    generation: verified.generation,
+    botId: access.botId,
+    connectionId: access.connectionId,
+    ownerId: access.ownerId,
+    readOnly: !access.mayPush,
+    stops: access.stops,
+    workflows: access.workflows,
+    brick: access.brick,
+  };
 }
 
 /**
@@ -78,7 +94,7 @@ export async function recheckGitKey(authorization: string | null, before: GitPas
   return same ? now : null;
 }
 
-const REPO_RE = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?$/;
+const REPO_RE = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/(?!\.{1,2}(?:\.git)?$)([A-Za-z0-9._-]{1,100}?)(?:\.git)?$/;
 const SERVICES = new Set(['git-upload-pack', 'git-receive-pack']);
 
 export interface RelayTarget {
@@ -214,7 +230,7 @@ export function refusedPush(updates: RefUpdate[]): string | null {
  * A push that moves an existing branch (it had a commit before) must build on it: its new tip has to come from the old one through
  * commits the push carries. That is how a forced overwrite is told from an addition, since both look alike in the ref update.
  * Nothing is guessed: a push that cannot be read, is too big to check, or moves a branch back or sideways is turned down, and the
- * Brick is told to push a new branch instead. The reason, or null when it may go.
+ * Brick is told to push a new branch instead (or, for a push too big to check, to split it). The reason, or null when it may go.
  */
 export async function refusedOverwrite(
   updates: RefUpdate[],
@@ -226,10 +242,10 @@ export async function refusedOverwrite(
 ): Promise<string | null> {
   const existing = updates.filter((update) => !ZERO_ID.test(update.oldId) && update.oldId !== update.newId);
   if (existing.length === 0) return null;
-  const why = (ref: string, what: string) => `${what} (${ref}). Bricks add to a branch, they never overwrite one: push to a new branch instead.`;
+  const why = (ref: string, what: string, advice = 'push to a new branch instead') => `${what} (${ref}). Bricks add to a branch, they never overwrite one: ${advice}.`;
   // The commands were read from the start of the body; the pack comes after them, in the same body unzipped
   const whole = contentEncoding === 'gzip' ? await unzipStart(body, VERIFY_MAX_BYTES + 1) : body;
-  if (!whole || whole.length > VERIFY_MAX_BYTES) return why(existing[0].ref, 'This push is too big to check against the branch');
+  if (!whole || whole.length > VERIFY_MAX_BYTES) return why(existing[0].ref, 'This push is too big to check against the branch', 'push it in smaller pieces, each adding fewer commits to the branch');
   const commits = readPackCommits(whole.subarray(packAt));
   if (!commits) return why(existing[0].ref, 'The history of this push could not be read');
   for (const update of existing) {
@@ -250,7 +266,13 @@ export async function refusedOverwrite(
   return null;
 }
 
-/** Whether GitHub says `newId` comes after `oldId` (ahead of it, or the same): GitHub's compare. Anything else, or no answer, is no. */
+/** GitHub turned the token itself away (401) while a push was checked: told apart from "does not build on it". */
+class TokenTurnedAway extends Error {}
+
+/**
+ * Whether GitHub says `newId` comes after `oldId` (ahead of it, or the same): GitHub's compare. Anything else, or no answer, is no;
+ * a 401 is the token turned away, thrown as TokenTurnedAway so the push is answered like any other refused token.
+ */
 async function commitFollows(repo: string, oldId: string, newId: string, token: string, fetchImpl: FetchLike): Promise<boolean> {
   if (!/^[0-9a-f]{40}$/.test(oldId) || !/^[0-9a-f]{40}$/.test(newId)) return false;
   try {
@@ -259,18 +281,64 @@ async function commitFollows(repo: string, oldId: string, newId: string, token: 
       redirect: 'manual',
       signal: AbortSignal.timeout(20_000),
     });
+    if (answer.status === 401) throw new TokenTurnedAway();
     if (!answer.ok) return false;
     const body = (await answer.json()) as { status?: unknown };
     return body.status === 'ahead' || body.status === 'identical';
-  } catch {
+  } catch (error) {
+    if (error instanceof TokenTurnedAway) throw error;
     return false;
   }
+}
+
+/** The pack a push carries (after its ref updates), unzipped; null when it is too big to read whole. */
+async function packOf(body: Buffer, contentEncoding: 'gzip' | null, packAt: number): Promise<Buffer | null> {
+  const whole = contentEncoding === 'gzip' ? await unzipStart(body, VERIFY_MAX_BYTES + 1) : body;
+  if (!whole || whole.length > VERIFY_MAX_BYTES) return null;
+  return whole.subarray(packAt);
+}
+
+/** The default branch's tip on GitHub, or null when the repository has none (or it can't be read: then unsure follows). */
+/** GitHub's own words for a repository with no commits yet, on a git data read. */
+const emptyRepositoryMessage = (data: unknown): boolean =>
+  typeof data === 'object' && data !== null && (data as { message?: unknown }).message === 'Git Repository is empty.';
+
+async function defaultTipOf(repo: string, token: string, fetchImpl: FetchLike): Promise<string | null> {
+  const get = repoGet(repo, token, fetchImpl);
+  const about = await get<{ default_branch?: string }>('');
+  if (about.status === 401) throw new WorkflowReadRefused(about);
+  if (!about.ok || typeof about.data.default_branch !== 'string') throw new Error('no default branch');
+  const ref = await get<{ object?: { sha?: string } }>(`/git/ref/heads/${about.data.default_branch.split('/').map(encodeURIComponent).join('/')}`);
+  if (ref.status === 401) throw new WorkflowReadRefused(ref);
+  if (ref.status === 404) return null;
+  // A repository with no commits yet: GitHub answers its ref read with 409 "Git Repository is empty." (the empty baseline, as a missing
+  // branch is). GitHub gives 409 for other states too (a repository still being made), so only that message counts; any other stays unsure
+  if (ref.status === 409 && emptyRepositoryMessage(ref.data)) return null;
+  if (!ref.ok || typeof ref.data.object?.sha !== 'string') throw new Error('no tip');
+  return ref.data.object.sha;
+}
+
+/**
+ * Why a push may not go because of what it does to workflows (consensus 9 Dec 2026), or null. A computer can't show a card, so a push that
+ * changes a workflow goes only when Change workflow files is Right away and no key for one repository is used; Universe must be sure
+ * whenever either holds back. `verdict` is read only when needed (and once).
+ */
+async function workflowStop(pass: GitPass, usesKey: boolean, repo: string, verdict: () => Promise<WorkflowVerdict>): Promise<string | null> {
+  if (!usesKey && pass.workflows === 'rightAway') return null;
+  const found = await verdict();
+  if (found === 'unsure') return WORKFLOW_WORDS.unsure;
+  if (found === 'same') return null;
+  if (pass.workflows === 'off') return WORKFLOW_WORDS.off(pass.brick);
+  // The relay's repository is already owner/name (readRelayPath)
+  if (usesKey) return WORKFLOW_WORDS.key(repo, pass.brick);
+  return pass.workflows === 'rightAway' ? null : WORKFLOW_WORDS.computer;
 }
 
 export type RelayOutcome =
   | { status: 'pass'; response: Response }
   | { status: 'refused'; message: string; response: Response }
-  | { status: 'reconnect' | 'unavailable' | 'too_big' | 'bad_request' | 'revoked' };
+  | { status: 'key_refused'; cleanup: KeyCleanup | null }
+  | { status: 'reconnect' | 'key_unreadable' | 'unavailable' | 'too_big' | 'bad_request' | 'revoked' };
 
 /** What a computer that may only read is told when it tries to push. */
 export const READ_ONLY_MESSAGE = 'This computer may only read from GitHub for this job (the job is only to look), so pushing is not allowed.';
@@ -361,22 +429,125 @@ export async function relayGit(
       checkedPush = read;
     }
   }
-  const token = await gitHubToken(pass.connectionId, fetchImpl);
+  // A key the owner saved for just this repository is used for it (the permission card); otherwise their sign-in
+  const token = await tokenForRepo(pass.connectionId, target.repo, fetchImpl);
   if (token.status === 'reconnect') return { status: 'reconnect' };
+  // A key saved for this repository that Universe can't read: nothing goes to GitHub, not even with the sign-in in its place
+  if (token.status === 'key_unreadable') return { status: 'key_unreadable' };
   if (token.status !== 'ok') return { status: 'unavailable' };
   if (checkedPush && input.body) {
     // Needs the owner's token (it may ask GitHub), so it comes after the token; nothing was sent to GitHub before it passes
-    const overwrite = await refusedOverwrite(checkedPush.updates, input.body, encoding, checkedPush.packAt, (oldId, newId) =>
-      commitFollows(target.repo, oldId, newId, token.token, fetchImpl),
-    );
+    let overwrite: string | null;
+    try {
+      overwrite = await refusedOverwrite(checkedPush.updates, input.body, encoding, checkedPush.packAt, (oldId, newId) =>
+        commitFollows(target.repo, oldId, newId, token.token, fetchImpl),
+      );
+    } catch (error) {
+      if (!(error instanceof TokenTurnedAway)) throw error;
+      // The same as a 401 on the push itself: a saved key is forgotten (or kept when a newer one replaced it), a sign-in is marked
+      const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+      return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
+    }
     if (overwrite) return { status: 'refused', message: overwrite, response: rejectedPush(checkedPush.updates, overwrite, checkedPush.capabilities) };
   }
-  if (target.step === 'git-receive-pack' && input.recheck) {
-    const fresh = await input.recheck();
+  // What the push does to workflows, read once and only when needed (also when a choice changed while the push was checked, below)
+  let workflowVerdict: Promise<WorkflowVerdict> | null = null;
+  // The default branch's tip every new branch was compared with, when the check read it: read once for the whole push (one baseline, never
+  // one tip per branch), and read once more right before the push goes
+  let comparedDefaultTip: string | null | undefined;
+  let defaultTipRead: Promise<string | null> | undefined;
+  const pushed = checkedPush;
+  const verdict = () => {
+    if (!pushed || !input.body) return Promise.resolve<WorkflowVerdict>('same');
+    workflowVerdict ??= (async () => {
+      const pack = await packOf(input.body as Buffer, encoding, pushed.packAt);
+      return pushVerdict(repoGet(target.repo, token.token, fetchImpl), pushed.updates, pack, async () => {
+        defaultTipRead ??= defaultTipOf(target.repo, token.token, fetchImpl);
+        comparedDefaultTip = await defaultTipRead;
+        return comparedDefaultTip;
+      });
+    })().catch((error) => {
+      if (error instanceof WorkflowReadRefused) throw error;
+      // Anything that could not be read is not sure: the push does not go
+      return 'unsure' as const;
+    });
+    return workflowVerdict;
+  };
+  const workflowStopOf = async (current: GitPass): Promise<string | null | 'token_refused'> => {
+    try {
+      return await workflowStop(current, token.repoKey === true, target.repo, verdict);
+    } catch (error) {
+      if (error instanceof WorkflowReadRefused) return 'token_refused';
+      throw error;
+    }
+  };
+  // A refusal that comes only from the owner's choice for workflows (Off, or Asks first on a computer) waits for the job's last read when
+  // there is one: a choice changed while the push was read decides this push, on the same reading. Unsure, a revoked job and a repository
+  // key are never held back
+  let choiceStop: string | null = null;
+  const canRecheck = target.step === 'git-receive-pack' && !!input.recheck;
+  if (checkedPush) {
+    const stop = await workflowStopOf(pass);
+    if (stop === 'token_refused') {
+      const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+      return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
+    }
+    const byChoice = stop !== null && !token.repoKey && (stop === WORKFLOW_WORDS.computer || stop === WORKFLOW_WORDS.off(pass.brick));
+    if (stop && byChoice && canRecheck) choiceStop = stop;
+    else if (stop) return { status: 'refused', message: stop, response: rejectedPush(checkedPush.updates, stop, checkedPush.capabilities) };
+  }
+  // A new branch was judged against the default branch's tip, and a git push can't hold another branch still: it is read once more right
+  // before the push goes, and a tip that moved means what was checked is not what this pushes
+  const defaultTipStop = async (): Promise<RelayOutcome | null> => {
+    if (!checkedPush || !workflowVerdict || comparedDefaultTip === undefined) return null;
+    let now: string | null | 'unreadable';
+    try {
+      now = await defaultTipOf(target.repo, token.token, fetchImpl);
+    } catch (error) {
+      if (error instanceof WorkflowReadRefused) {
+        const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+        return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
+      }
+      now = 'unreadable';
+    }
+    if (now === comparedDefaultTip) return null;
+    const stop = now === 'unreadable' ? WORKFLOW_WORDS.unsure : WORKFLOW_WORDS.moved;
+    return { status: 'refused', message: stop, response: rejectedPush(checkedPush.updates, stop, checkedPush.capabilities) };
+  };
+  // The job and what the Brick may do, read again: a choice the owner changed while the push was read and checked holds for this push
+  const recheckStop = async (recheck: () => Promise<GitPass | null>): Promise<RelayOutcome | null> => {
+    const fresh = await recheck();
     if (!fresh) return { status: 'revoked' };
-    // What the Brick may do is read again too: a choice the owner changed while the push was read and checked holds for this push
     const stop = pushStop(fresh) ?? (checkedPush ? newBranchStop(fresh, checkedPush.updates) : null);
     if (stop) return { status: 'refused', message: stop, response: refusedPost(stop) };
+    if (checkedPush && fresh.workflows !== pass.workflows) {
+      const workflows = await workflowStopOf(fresh);
+      if (workflows === 'token_refused') {
+        const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+        return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
+      }
+      if (workflows) return { status: 'refused', message: workflows, response: rejectedPush(checkedPush.updates, workflows, checkedPush.capabilities) };
+    } else if (checkedPush && choiceStop) {
+      // The choice is as it was: its refusal stands
+      return { status: 'refused', message: choiceStop, response: rejectedPush(checkedPush.updates, choiceStop, checkedPush.capabilities) };
+    }
+    return null;
+  };
+  // Every GitHub read comes before the job's last check, so a take over (or a choice changed) during a read still stops the push
+  const tipFirst = await defaultTipStop();
+  if (tipFirst) return tipFirst;
+  if (target.step === 'git-receive-pack' && input.recheck) {
+    const readBefore = workflowVerdict !== null;
+    const first = await recheckStop(input.recheck);
+    if (first) return first;
+    // A choice changed in that check made Universe read the push only now (GitHub was asked after the job was read): the default tip and
+    // the job are read once more. The push's reading is kept, so this round asks GitHub nothing more but the tip
+    if (!readBefore && workflowVerdict !== null) {
+      const tip = await defaultTipStop();
+      if (tip) return tip;
+      const again = await recheckStop(input.recheck);
+      if (again) return again;
+    }
   }
 
   const query = target.step === 'info/refs' ? `?service=${new URLSearchParams(input.search).get('service')}` : '';
@@ -408,9 +579,10 @@ export async function relayGit(
     clearTimeout(timer);
   }
   if (upstream.status === 401) {
-    // GitHub refused the token itself: the owner sees Reconnect in Apps
-    await gitHubTokenRefused(pass.connectionId, token.token);
-    return { status: 'reconnect' };
+    // GitHub refused the token itself. A key saved for just this repository is forgotten (the sign-in is fine, and the next try uses
+    // it); a refused sign-in shows Reconnect in Apps
+    const cleanup = await tokenRefused(pass.connectionId, target.repo, token);
+    return token.repoKey ? { status: 'key_refused', cleanup } : { status: 'reconnect' };
   }
   const out = new Headers();
   for (const name of ['content-type', 'cache-control', 'expires', 'pragma']) {
