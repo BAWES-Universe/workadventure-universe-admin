@@ -844,8 +844,15 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   if (copiedRows.length > 0) {
     const again = await liveJob(jobId, { epoch: input.epoch ?? undefined });
     if (!again.ok) return again;
-    const stillCopied = await prisma.computerJobInput.count({ where: { id: { in: copiedRows.map((row) => row.id) }, state: 'copied' } });
-    if (stillCopied !== copiedRows.length) return { ok: false, reason: 'not_running' };
+    // Decided in ONE statement, as for a fresh copy: every copy still on the list of a job that is Brick's, running, under the control number this ask began with and the owner it was looked at under. A take-over and a hand
+    // back while the files were looked at (same owner, another control number) is no "same hands": the copies stay on the machine, and a fresh ask gives their paths
+    const [held] = await prisma.$queryRaw<Array<{ copied: number; status: string; control: string; generation: number; epoch: number }>>(Prisma.sql`
+      SELECT COUNT(i."id")::int AS "copied", MIN(j."status") AS "status", MIN(j."control") AS "control", MIN(j."control_generation") AS "generation", MIN(j."owner_epoch") AS "epoch"
+      FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id"
+      WHERE i."job_id" = ${jobId} AND i."state" = 'copied' AND i."id" IN (${Prisma.join(copiedRows.map((row) => row.id))})`);
+    if (!held || held.copied !== copiedRows.length) return { ok: false, reason: 'not_running' };
+    if (held.epoch !== again.job.ownerEpoch) return { ok: false, reason: 'superseded' };
+    if (held.status !== 'running' || held.control !== 'brick' || held.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
   }
   const ready: Array<{ name: string; path: string }> = copiedRows.map((row) => ({ name: row.name, path: copiedPath(jobId, row.name) }));
   const copying: string[] = rows.filter((row) => row.state === 'copying').map((row) => row.name);
