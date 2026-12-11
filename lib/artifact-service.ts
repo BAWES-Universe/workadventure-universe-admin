@@ -511,7 +511,9 @@ export async function storing<T>(
         // that was going to land has landed, and the pass that removes them leaves alone any that a row names (see retireFiles), so
         // a copy that did land never loses its files and one that did not stops costing room in the bucket
         const after = new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS);
-        await prisma.artifactRetiredFile.createMany({ data: keys.map((key) => ({ key, notBefore: after })), skipDuplicates: true }).catch(() => undefined);
+        await prisma.artifactRetiredFile
+          .createMany({ data: keys.map((key) => ({ key, notBefore: after })), skipDuplicates: true })
+          .catch((listing: unknown) => console.error('Could not list files whose write may or may not have landed:', fileKey, listing instanceof Error ? listing.message : 'unknown'));
       }
       // The write landed, or nobody can tell: the files stay
       if (landed !== false) throw error;
@@ -519,7 +521,9 @@ export async function storing<T>(
     }
     await files.remove(keys).catch(async () => {
       if (!neverNamed) return;
-      await prisma.artifactRetiredFile.createMany({ data: keys.map((key) => ({ key })), skipDuplicates: true }).catch(() => undefined);
+      await prisma.artifactRetiredFile
+        .createMany({ data: keys.map((key) => ({ key })), skipDuplicates: true })
+        .catch((listing: unknown) => console.error('Could not list files that no write names:', fileKey, listing instanceof Error ? listing.message : 'unknown'));
     });
     throw error;
   }

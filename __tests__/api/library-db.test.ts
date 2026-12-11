@@ -1391,8 +1391,8 @@ run('the team Library (real database)', () => {
       expect(await prisma.libraryItemVersion.count({ where: { fileKey: newKeys(mid)[0] } })).toBe(1);
     });
 
-    test('a write whose outcome cannot be read keeps its files too: a file nobody names costs room, a file somebody names and cannot be read is a lost copy', async () => {
-      const source = await makeArtifact('maker');
+    test('a write whose outcome cannot be read keeps its files too, its media with its page: the list looks at them later and takes none that a version names', async () => {
+      const source = await makeArtifact('maker', { media: true });
       const before = new Set(store.files.keys());
       const lost = wrapTransaction(() => {
         throw new Error('the connection dropped');
@@ -1408,18 +1408,51 @@ run('the team Library (real database)', () => {
         logged.mockRestore();
       }
       const kept = newKeys(before);
-      expect(kept).toHaveLength(1);
-      expect(await prisma.libraryItemVersion.count({ where: { fileKey: kept[0] } })).toBe(1);
-      expect(store.files.has(kept[0])).toBe(true);
-      // Listed for later, not for now: a pass of the list at this moment leaves it alone
-      const listed = await prisma.artifactRetiredFile.findUniqueOrThrow({ where: { key: kept[0] } });
-      expect((listed.notBefore as Date).getTime()).toBeGreaterThan(Date.now() + 30 * 60_000);
+      const page = kept.find((key) => key.endsWith('index.html')) as string;
+      const song = kept.find((key) => key.endsWith('song.mp3')) as string;
+      expect(kept).toHaveLength(2);
+      expect(await prisma.libraryItemVersion.count({ where: { fileKey: page } })).toBe(1);
+      for (const key of kept) expect(store.files.has(key)).toBe(true);
+      // Both are listed for later, not for now: a pass of the list at this moment leaves them alone
+      for (const key of kept) expect(((await prisma.artifactRetiredFile.findUniqueOrThrow({ where: { key } })).notBefore as Date).getTime()).toBeGreaterThan(Date.now() + 30 * 60_000);
       await retireLibraryFiles(ctx());
-      expect(store.files.has(kept[0])).toBe(true);
-      // When its time comes the write is seen to have landed (a row names the file): the listing goes, the file stays
+      for (const key of kept) expect(store.files.has(key)).toBe(true);
+      // When their time comes the write is seen to have landed (a version names the page and lists the song): the listing goes, both files stay
       await retireLibraryFiles({ files: fakeFiles, now: new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS + 60_000) });
-      expect(await prisma.artifactRetiredFile.count({ where: { key: kept[0] } })).toBe(0);
-      expect(store.files.has(kept[0])).toBe(true);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: { in: kept } } })).toBe(0);
+      expect(store.files.has(page)).toBe(true);
+      expect(store.files.has(song)).toBe(true);
+    });
+
+    test('a file listed for later is due at once when its version is deleted: the delete clears the wait', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      const row = await prisma.libraryItemVersion.findFirstOrThrow({ where: { itemId: item.id } });
+      await prisma.artifactRetiredFile.create({ data: { key: row.fileKey, notBefore: new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS) } });
+      // The copy is deleted by hand-written SQL, as a cascade would: the trigger lists the file again, now due
+      await prisma.libraryItem.delete({ where: { id: item.id } });
+      expect((await prisma.artifactRetiredFile.findUniqueOrThrow({ where: { key: row.fileKey } })).notBefore).toBeNull();
+      await retireLibraryFiles(ctx());
+      expect(store.files.has(row.fileKey)).toBe(false);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: row.fileKey } })).toBe(0);
+    });
+
+    test('a listing that cannot be made is logged, not passed over in silence', async () => {
+      const source = await makeArtifact('maker');
+      const failing = jest.spyOn(prisma.artifactRetiredFile, 'createMany').mockRejectedValueOnce(new Error('the list is not writable') as never);
+      const lost = wrapTransaction(() => {
+        throw new Error('the connection dropped');
+      });
+      lost.mockRejectedValueOnce(new Error('and the database cannot say') as never);
+      const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await expect(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).rejects.toThrow('the connection dropped');
+        expect(logged.mock.calls.some((call) => String(call[0]).includes('Could not list'))).toBe(true);
+      } finally {
+        failing.mockRestore();
+        lost.mockRestore();
+        logged.mockRestore();
+      }
     });
 
     test('files of a write nobody can tell about, when it did not land, are removed once their time comes', async () => {
