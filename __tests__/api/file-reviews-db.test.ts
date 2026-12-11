@@ -4,6 +4,7 @@
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/file-reviews-db.test.ts --runInBand
  */
+import { createHash } from 'crypto';
 import { randomUUID } from 'node:crypto';
 
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
@@ -363,6 +364,26 @@ run('long reviews of one chat file, in a real database', () => {
       expect(shown).toMatchObject({ ok: true });
     });
 
+    it('a review made before the key was the listed name’s hash carries on without a second member for the same name', async () => {
+      const sara = await owner('legacy');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'c.txt' }]);
+      if (!begun.ok) throw new Error('no review');
+      const id = begun.review.id;
+      // as the rows were before: the key is the hash of the stored (cleaned) name, and they are marked so
+      const hash = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+      await prisma.fileReviewItem.updateMany({ where: { reviewId: id, name: 'a b.txt' }, data: { key: hash('a b.txt'), legacyKey: true } });
+      await prisma.fileReviewItem.updateMany({ where: { reviewId: id, name: 'c.txt' }, data: { key: hash('c.txt'), legacyKey: true } });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'a  b.txt', state: 'reviewed', note: 'two spaces' })).toMatchObject({ ok: true, review: { reviewed: 1 } });
+      await endReview(sara.brickId, sara.id, id);
+      // listed again as the Brick lists it now: both are the members it already holds
+      const again = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'c.txt' }]);
+      expect(again).toMatchObject({ ok: true, resumed: true, skippedAlreadyReviewed: 1, review: { found: 2, reviewed: 1 } });
+      // a second name that reads alike is still a new member (one row is matched once only)
+      const more = await begin(sara, file, [{ name: 'a  b.txt' }, { name: 'a b.txt' }, { name: 'c.txt' }]);
+      expect(more).toMatchObject({ ok: true, resumed: true, review: { found: 3 } });
+    });
+
     it('a review is not begun while the person’s own Forget is still going on, and is once the bot server reports it dropped', async () => {
       const sara = await owner('forgetting');
       const file = await fileOf(sara);
@@ -407,16 +428,17 @@ run('long reviews of one chat file, in a real database', () => {
       await recordItem(sara.brickId, sara.id, id, { name: 'a.txt', state: 'reviewed', note: 'ok' });
       // a carrying on holds the review's row and adds a member; the end is asked while it holds it
       let ended: Awaited<ReturnType<typeof endReview>> | null = null;
+      let asked: Promise<unknown> = Promise.resolve();
       await prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM file_reviews WHERE id = ${id} FOR UPDATE`;
-        const asked = endReview(sara.brickId, sara.id, id).then((answer) => (ended = answer));
+        asked = endReview(sara.brickId, sara.id, id).then((answer) => (ended = answer));
         await new Promise((resolve) => setTimeout(resolve, 300));
         // not answered yet: it waits for the row
         expect(ended).toBeNull();
         await tx.fileReviewItem.create({ data: { reviewId: id, ordinal: 1, key: 'k'.repeat(64), name: 'b.txt', state: 'pending' } });
-        void asked;
       });
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      // after the commit (never while the lock is held) the end is awaited itself
+      await asked;
       expect(ended).toMatchObject({ ok: true, review: { status: 'stopped', notYet: ['b.txt'] } });
       expect((await prisma.fileReview.findUniqueOrThrow({ where: { id } })).status).toBe('stopped');
     });

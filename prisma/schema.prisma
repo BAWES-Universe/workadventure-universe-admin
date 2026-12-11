@@ -4800,6 +4800,8 @@ model FileReviewItem {
   ordinal    Int
   // Which member it is: the hash of its name as the Brick listed it (two names that read alike once cleaned are two members); `name` is the cleaned one that is shown
   key        String   @db.VarChar(64)
+  // True for a row made before `key` was the hash of the listed name: its key is the hash of its cleaned name (see the migration), so a name listed again is matched to it by that
+  legacyKey  Boolean  @default(false) @map("legacy_key")
   name       String   @db.VarChar(255)
   state      String   @default("pending") @db.VarChar(10)
   reason     String?  @db.VarChar(12)

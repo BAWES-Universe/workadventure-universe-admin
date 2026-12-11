@@ -196,7 +196,15 @@ export async function beginReview(botId: string, personId: string, ref: unknown,
     if (before && before.fileSig === sig && before.status !== 'finished') {
       // Carry on: the same file, so its notes stay and nothing reviewed is read again
       const known = new Set(before.items.map((item) => item.key));
-      const fresh = members.filter((member) => !known.has(member.key));
+      // A row made before a member was told apart by the name as listed holds the hash of its CLEANED name: the member that reads so is that row (each row once, and only when no member matched a row by its exact name)
+      const legacyLeft = new Set(before.items.filter((item) => item.legacyKey).map((item) => item.key));
+      for (const member of members) if (known.has(member.key)) legacyLeft.delete(member.key);
+      const fresh = members.filter((member) => {
+        if (known.has(member.key)) return false;
+        const cleaned = memberKeyOf(member.name);
+        if (legacyLeft.delete(cleaned)) return false;
+        return true;
+      });
       // Never left out without saying so: a list that would pass the cap is refused as a fresh one is (found would otherwise undercount)
       if (before.items.length + fresh.length > REVIEW_MAX_ITEMS) return { ok: false as const, reason: 'too_many' as const };
       if (fresh.length) {
@@ -255,6 +263,8 @@ export async function recordItem(
     if (review.status !== 'running') return { ok: false as const, reason: 'not_running' as const };
     // The member is found by the name exactly as it was listed; a name as it is SHOWN (cleaned) finds it too, when it is the only one that reads so
     let item = await tx.fileReviewItem.findFirst({ where: { reviewId, key: memberKeyOf(rawName) }, select: { id: true } });
+    // A row made before the key was the listed name's hash holds the hash of the cleaned name
+    if (!item) item = await tx.fileReviewItem.findFirst({ where: { reviewId, legacyKey: true, key: memberKeyOf(name) }, select: { id: true } });
     if (!item) {
       const alike = await tx.fileReviewItem.findMany({ where: { reviewId, name }, select: { id: true }, take: 2 });
       if (alike.length === 1) item = alike[0];
