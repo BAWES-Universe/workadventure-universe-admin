@@ -971,8 +971,9 @@ run('a chat file on the computer for one job, in a real database', () => {
       // two removals fit in ten seconds (the second with only the time that was left), the third was never asked
       expect(asked).toEqual([10_000, 2_000]);
       const states = await prisma.computerJobInput.findMany({ where: { jobId: { in: ids } }, select: { state: true } });
-      expect(states.filter((entry) => entry.state === 'removed')).toHaveLength(2);
-      expect(states.filter((entry) => entry.state === 'copied')).toHaveLength(1);
+      // the second removal answered after the time was up: its row is not written (the next run finds the folder gone and says so)
+      expect(states.filter((entry) => entry.state === 'removed')).toHaveLength(1);
+      expect(states.filter((entry) => entry.state === 'copied')).toHaveLength(2);
     });
 
     it('a database that does not answer holds the sweep only as long as its budget: a page read that stalls, a state write that stalls (CodeRabbit round 12)', async () => {
@@ -995,7 +996,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       const write = jest.spyOn(prisma.computerJobInput, 'updateMany').mockImplementationOnce((() => new Promise(() => undefined)) as never);
       const again = Date.now();
       expect(await sweepLeftoverInputs(sara.brickId, { exec }, 'ref', 'none', 300)).toBe(true);
-      expect(Date.now() - again).toBeLessThan(4_000);
+      expect(Date.now() - again).toBeLessThan(1_500);
       expect(exec).toHaveBeenCalledTimes(1);
       write.mockRestore();
       expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
