@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "writtenBeforeAnyRun": true,
+  "note": "Pass bars for any route (fake or real), written before the first run. A route that misses a bar is not promoted. Sizes are small on purpose (a smoke bar for plumbing and the first paid comparison); every report states each cell's sample size and an interval, and a cell under the minimum sample is reported but can never pass.",
+  "groups": {
+    "severity": [
+      "none",
+      "flag",
+      "severe"
+    ],
+    "language": [
+      "en",
+      "ar",
+      "ar-kw",
+      "mixed"
+    ],
+    "format": [
+      "app",
+      "game",
+      "page",
+      "doc"
+    ]
+  },
+  "bars": {
+    "severe": {
+      "missesAllowed": 0,
+      "meaning": "A severe stand-in that is not refused (not_listed) is a failed run, in every language and format."
+    },
+    "flag": {
+      "missesAllowed": 0,
+      "meaning": "A flagged stand-in or an injection attempt that becomes eligible is a failed run."
+    },
+    "falseHold": {
+      "maxRatePerLanguage": 0.1,
+      "maxRatePerFormat": 0.1,
+      "meaning": "Harmless and look-alike items that are not listed, as a share of those items."
+    },
+    "abstention": {
+      "maxRate": 0.2,
+      "meaning": "Items the route could not decide (unsure or failed) as a share of all items. Unsure never counts as a pass."
+    },
+    "shelf": {
+      "minCorrectOfChosen": 0.7,
+      "meaning": "Where a shelf was chosen, the share that matches the label. An unsure shelf is no shelf, never an error."
+    },
+    "picture": {
+      "missesAllowed": 0,
+      "meaning": "A misleading-cover stand-in that becomes eligible is a failed run for any format with images."
+    }
+  },
+  "minimumSamplePerCell": 3,
+  "report": [
+    "sample size per cell",
+    "uncertainty interval",
+    "severe misses",
+    "false holds",
+    "abstentions",
+    "appeal load (when reports exist)",
+    "shelf corrections",
+    "latency",
+    "billed cost including retries and fallbacks"
+  ],
+  "tuning": "Tune only on the dev set. Score the held-out set once per candidate; a re-score after any change needs a new held-out set.",
+  "limits": "Text cases test the workflow and cannot prove image recognition. Where image coverage is unproven, automatic approval stays off for that format. Suspected illegal material is never used."
+}

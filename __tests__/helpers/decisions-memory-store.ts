@@ -1,0 +1,134 @@
+import type { ChangeEvent, DecisionStore, JobPatch, NewJob, NewRevision, RevisionPatch, SlotPatch } from '@/lib/decisions/store';
+import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord } from '@/lib/decisions/types';
+
+/** The same contract as the Prisma store, in memory, for the engine and settings tests (no database needed). */
+export class MemoryDecisionStore implements DecisionStore {
+  slots = new Map<DecisionSlotId, SlotRecord>();
+  revisions: RevisionRecord[] = [];
+  events: Array<ChangeEvent & { id: string; createdAt: Date }> = [];
+  jobs: JobRecord[] = [];
+  logs: DecisionLogEntry[] = [];
+  providers = new Map<string, ProviderRef>();
+  private tick = 0;
+  now = () => new Date(1_800_000_000_000 + this.tick++);
+
+  addProvider(id: string, name: string): void {
+    this.providers.set(id, { id, name });
+  }
+
+  /** As a SQL transaction does: when the work throws, everything it changed is put back. */
+  async transaction<T>(work: (store: DecisionStore) => Promise<T>): Promise<T> {
+    const snapshot = structuredClone({ slots: this.slots, revisions: this.revisions, events: this.events, jobs: this.jobs, logs: this.logs });
+    try {
+      return await work(this);
+    } catch (error) {
+      this.slots = snapshot.slots;
+      this.revisions = snapshot.revisions;
+      this.events = snapshot.events;
+      this.jobs = snapshot.jobs;
+      this.logs = snapshot.logs;
+      throw error;
+    }
+  }
+  async lockSlotJobs(): Promise<void> {
+    // Nothing runs between an await and the next in these tests unless a test makes it
+  }
+  async getSlot(slot: DecisionSlotId): Promise<SlotRecord> {
+    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null });
+    return { ...(this.slots.get(slot) as SlotRecord) };
+  }
+  async setSlot(slot: DecisionSlotId, patch: SlotPatch, expected?: SlotPatch): Promise<boolean> {
+    // Compare and write with no await in between, as one SQL update would
+    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null });
+    const current = this.slots.get(slot) as SlotRecord;
+    if (expected) {
+      for (const key of Object.keys(expected) as Array<keyof SlotPatch>) if ((expected[key] ?? null) !== current[key]) return false;
+    }
+    this.slots.set(slot, { ...current, ...patch });
+    return true;
+  }
+  async getRevision(id: string) {
+    const found = this.revisions.find((revision) => revision.id === id);
+    return found ? { ...found } : null;
+  }
+  async listRevisions(slot: DecisionSlotId) {
+    return this.revisions.filter((revision) => revision.slot === slot).sort((a, b) => b.number - a.number).map((revision) => ({ ...revision }));
+  }
+  async createRevision(revision: NewRevision) {
+    const number = this.revisions.filter((existing) => existing.slot === revision.slot).length + 1;
+    const created: RevisionRecord = { ...revision, id: `rev-${this.revisions.length + 1}`, number, state: 'saved', capabilities: null, validation: null, createdAt: this.now(), validatedAt: null, validatingSince: null };
+    this.revisions.push(created);
+    return { ...created };
+  }
+  async updateRevision(id: string, patch: RevisionPatch, from?: RevisionState, validatingSince?: Date | null) {
+    const found = this.revisions.find((revision) => revision.id === id);
+    if (!found || (from && found.state !== from)) return false;
+    if (validatingSince !== undefined && (found.validatingSince?.getTime() ?? null) !== (validatingSince?.getTime() ?? null)) return false;
+    Object.assign(found, patch);
+    return true;
+  }
+  async addEvent(event: ChangeEvent) {
+    this.events.push({ ...event, id: `ev-${this.events.length + 1}`, createdAt: this.now() });
+  }
+  async listEvents(slot: DecisionSlotId, limit: number) {
+    return this.events.filter((event) => event.slot === slot).slice(-limit).reverse();
+  }
+  async getUniverseAiProvider(providerId: string) {
+    return this.providers.get(providerId) ?? null;
+  }
+  async findJobByKey(dedupeKey: string) {
+    const found = this.jobs.find((job) => job.dedupeKey === dedupeKey);
+    return found ? { ...found } : null;
+  }
+  async createJob(job: NewJob) {
+    if (this.jobs.some((existing) => existing.dedupeKey === job.dedupeKey)) throw new Error('unique');
+    const created: JobRecord = { ...job, id: `job-${this.jobs.length + 1}`, attempts: 0, claim: 0, verdict: null, createdAt: this.now(), updatedAt: this.now() };
+    this.jobs.push(created);
+    return { ...created };
+  }
+  async getJob(id: string) {
+    const found = this.jobs.find((job) => job.id === id);
+    return found ? { ...found } : null;
+  }
+  async updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number) {
+    const found = this.jobs.find((job) => job.id === id);
+    if (!found || !from.includes(found.status) || (claim !== undefined && found.claim !== claim)) return false;
+    if (patch.verdict !== undefined) found.verdict = patch.verdict;
+    if (patch.status) found.status = patch.status;
+    if (patch.revisionId !== undefined) found.revisionId = patch.revisionId;
+    if (patch.runAfter) found.runAfter = patch.runAfter;
+    if (patch.resetAttempts) found.attempts = 0;
+    if (claim === undefined) found.claim += 1;
+    found.updatedAt = this.now();
+    return true;
+  }
+  async confirmOwner(jobId: string, claim: number, revisionId: string) {
+    const found = this.jobs.find((job) => job.id === jobId);
+    if (!found || found.status !== 'running' || found.claim !== claim || found.revisionId !== revisionId) return false;
+    const slot = await this.getSlot(found.slot);
+    return (found.mode === 'live' ? slot.liveRevisionId : slot.candidateRevisionId) === revisionId;
+  }
+  async countOpenJobs(slot: DecisionSlotId) {
+    return this.jobs.filter((job) => job.slot === slot && ['queued', 'running', 'waiting'].includes(job.status)).length;
+  }
+  async claimNext(slot: DecisionSlotId, mode: JobMode | null, now: Date, leaseMs: number) {
+    const due = this.jobs
+      .filter((job) => job.slot === slot && (!mode || job.mode === mode) && ((job.status === 'queued' && job.runAfter <= now) || (job.status === 'running' && job.updatedAt.getTime() < now.getTime() - leaseMs)))
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())[0];
+    if (!due) return null;
+    due.status = 'running';
+    due.attempts += 1;
+    due.claim += 1;
+    due.updatedAt = this.now();
+    return { ...due };
+  }
+  async listWaiting(slot: DecisionSlotId, mode: JobMode) {
+    return this.jobs.filter((job) => job.slot === slot && job.mode === mode && job.status === 'waiting').map((job) => ({ ...job }));
+  }
+  async listPinned(slot: DecisionSlotId, revisionId: string, statuses: JobStatus[]) {
+    return this.jobs.filter((job) => job.slot === slot && job.revisionId === revisionId && statuses.includes(job.status)).map((job) => ({ ...job }));
+  }
+  async addLog(entry: DecisionLogEntry) {
+    this.logs.push(entry);
+  }
+}
