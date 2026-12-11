@@ -94,44 +94,59 @@ CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING G
 -- rows, so two copies in a row that go together lose nothing. A copy that already has a list is left alone. At most 101 entries are kept, nearest
 -- last (101 means "too deep").
 CREATE OR REPLACE FUNCTION "artifacts_keep_copy_ancestors"() RETURNS trigger AS $$
+DECLARE
+  deleted_ids TEXT[];
+  deleted JSONB;
+  heir RECORD;
+  live RECORD;
+  hit JSONB;
+  chain TEXT[];
+  anc TEXT[];
+  cur TEXT;
+  nxt TEXT;
+  steps INT;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" IN (SELECT o."id" FROM old_rows o) AND cardinality(c."copy_ancestors") = 0) THEN
+  -- The deleted rows of this statement as an array of ids (one index probe each, whatever the planner thinks of the statement's own rows)
+  SELECT array_agg(o."id") INTO deleted_ids FROM old_rows o;
+  IF NOT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" = ANY(deleted_ids) AND cardinality(c."copy_ancestors") = 0) THEN
     RETURN NULL;
   END IF;
-  -- The deleted rows are copied once into a temporary table with a primary key and statistics, so every step of the walk is an index lookup whatever
-  -- the planner would have guessed about the statement's own rows (a transition table has neither index nor statistics). Dropped at the end of the
-  -- statement; it only exists when there is a copy to repair.
-  DROP TABLE IF EXISTS pg_temp."artifacts_deleted_rows";
-  CREATE TEMP TABLE "artifacts_deleted_rows" ON COMMIT DROP AS SELECT o."id", o."copied_from_id", o."copy_ancestors" FROM old_rows o;
-  ALTER TABLE pg_temp."artifacts_deleted_rows" ADD PRIMARY KEY ("id");
-  ANALYZE pg_temp."artifacts_deleted_rows";
-  -- One walk for all the copies at once: each copy follows copied_from_id through the pages that exist and the ones this statement deleted (the
-  -- first one is kept even if it is gone), nearest last, and stops at the first page that has a list of its own (that list already holds everything
-  -- above it), at a page that is gone, at a page that copies nothing, or after 101 pages
-  WITH RECURSIVE heirs AS (
-    SELECT c."id", c."copied_from_id" FROM "artifacts" c
-    WHERE c."copied_from_id" IN (SELECT o."id" FROM pg_temp."artifacts_deleted_rows" o) AND cardinality(c."copy_ancestors") = 0
-  ), walk("heir_id", "cur", "depth", "chain", "finished") AS (
-    SELECT h."id", h."copied_from_id", 1, ARRAY[h."copied_from_id"], false FROM heirs h
-    UNION ALL
-    SELECT w."heir_id",
-      CASE WHEN g."go" THEN p."next" ELSE w."cur" END,
-      CASE WHEN g."go" THEN w."depth" + 1 ELSE w."depth" END,
-      CASE WHEN p."id" IS NOT NULL AND cardinality(p."anc") > 0 THEN p."anc" || w."chain"
-           WHEN g."go" THEN ARRAY[p."next"] || w."chain"
-           ELSE w."chain" END,
-      NOT g."go"
-    FROM walk w
-    LEFT JOIN pg_temp."artifacts_deleted_rows" o ON o."id" = w."cur"
-    LEFT JOIN "artifacts" a ON a."id" = w."cur"
-    CROSS JOIN LATERAL (SELECT COALESCE(o."id", a."id") AS "id", COALESCE(o."copied_from_id", a."copied_from_id") AS "next", COALESCE(o."copy_ancestors", a."copy_ancestors") AS "anc") p
-    CROSS JOIN LATERAL (SELECT (p."id" IS NOT NULL AND cardinality(p."anc") = 0 AND p."next" IS NOT NULL AND w."depth" < 101) AS "go") g
-    WHERE NOT w."finished"
-  )
-  UPDATE "artifacts" c SET "copy_ancestors" = CASE WHEN cardinality(r."chain") > 101 THEN r."chain"[cardinality(r."chain") - 100 : cardinality(r."chain")] ELSE r."chain" END
-  FROM (SELECT "heir_id", "chain" FROM walk WHERE "finished") r
-  WHERE c."id" = r."heir_id" AND cardinality(c."copy_ancestors") = 0;
-  DROP TABLE pg_temp."artifacts_deleted_rows";
+  -- ...and as a map in memory (id -> where it was copied from, its list), so a page deleted by this same statement is found without any query.
+  -- No temporary table, no plan that depends on statistics: the rest is single-row lookups by primary key and updates by primary key.
+  SELECT jsonb_object_agg(o."id", jsonb_build_object('f', o."copied_from_id", 'a', to_jsonb(o."copy_ancestors"))) INTO deleted FROM old_rows o;
+  FOR heir IN
+    SELECT c."id", c."copied_from_id" FROM "artifacts" c WHERE c."copied_from_id" = ANY(deleted_ids) AND cardinality(c."copy_ancestors") = 0
+  LOOP
+    -- Made by an older Orbit: follow copied_from_id through the pages that exist and the ones this statement deleted (the first one is kept even
+    -- if it is gone), nearest last, and stop at the first page that has a list of its own (that list already holds everything above it), at a
+    -- page that is gone, at a page that copies nothing, or after 101 pages
+    chain := ARRAY[]::TEXT[];
+    cur := heir."copied_from_id";
+    steps := 0;
+    WHILE cur IS NOT NULL AND steps < 101 LOOP
+      steps := steps + 1;
+      chain := ARRAY[cur] || chain;
+      hit := deleted -> cur;
+      IF hit IS NOT NULL THEN
+        nxt := hit ->> 'f';
+        anc := ARRAY(SELECT t."e" FROM jsonb_array_elements_text(hit -> 'a') WITH ORDINALITY AS t("e", "ord") ORDER BY t."ord");
+      ELSE
+        SELECT a."copied_from_id", a."copy_ancestors" INTO live FROM "artifacts" a WHERE a."id" = cur;
+        IF NOT FOUND THEN EXIT; END IF;
+        nxt := live."copied_from_id";
+        anc := live."copy_ancestors";
+      END IF;
+      IF cardinality(anc) > 0 THEN
+        chain := anc || chain;
+        EXIT;
+      END IF;
+      cur := nxt;
+    END LOOP;
+    IF cardinality(chain) > 101 THEN
+      chain := chain[cardinality(chain) - 100 : cardinality(chain)];
+    END IF;
+    UPDATE "artifacts" c SET "copy_ancestors" = chain WHERE c."id" = heir."id" AND cardinality(c."copy_ancestors") = 0;
+  END LOOP;
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;

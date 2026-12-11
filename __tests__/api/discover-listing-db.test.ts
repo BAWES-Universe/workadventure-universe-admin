@@ -1297,6 +1297,24 @@ run('Discover listing core, in a real database', () => {
       }
     }, 300_000);
 
+    it('L22: thousands of deletes that each repair a copy in ONE transaction neither fail nor pile up locks, and say nothing', async () => {
+      const base = `lock-${tag}`;
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "artifacts" ("id", "maker_bot_id", "maker_name", "title", "kind", "open_scope", "latest_version", "updated_at", "copied_from_id")
+         SELECT '${base}-' || g, 'bot-${tag}', 'Maker', 'Bulk', 'page', 'link', 1, now(), CASE WHEN g % 2 = 0 THEN '${base}-' || (g - 1) ELSE NULL END FROM generate_series(1, 6000) g`,
+      );
+      const locks = await prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`DO $$ DECLARE i int; BEGIN FOR i IN 1..3000 LOOP DELETE FROM "artifacts" WHERE "id" = '${base}-' || (2 * i - 1); END LOOP; END $$`);
+          return (await tx.$queryRawUnsafe<Array<{ n: bigint }>>('SELECT count(*) AS n FROM pg_locks WHERE pid = pg_backend_pid()'))[0].n;
+        },
+        { timeout: 60_000 },
+      );
+      expect(Number(locks)).toBeLessThan(200);
+      expect(Number((await prisma.$queryRawUnsafe<Array<{ n: bigint }>>(`SELECT count(*) AS n FROM "artifacts" WHERE "id" LIKE '${base}-%' AND cardinality("copy_ancestors") = 1`))[0].n)).toBe(3000);
+      await prisma.$executeRawUnsafe(`DELETE FROM "artifacts" WHERE "id" LIKE '${base}-%'`);
+    }, 120_000);
+
     it('a title changed by something that skipped the step is never listed, never asked for, and is brought in line by the status and by the sweep', async () => {
       for (const way of ['status', 'sweep'] as const) {
         const id = await artifact(sara);
