@@ -1425,6 +1425,8 @@ run('cold storage for a Brick’s computer, in a real database', () => {
         // The restored computer was told to stop, and the row does not say it works
         expect(names().filter((call) => call.startsWith('stop:')).length).toBeGreaterThan(stopsBefore);
         expect((await row(brick.botId)).machine).not.toBe('working');
+        // The error that reached the start is the database's own (it was rethrown, not swallowed): the start's failure line carries it
+        expect(errors.mock.calls.some((call) => String(call[0]).includes('A machine did not start') && String(call[1]).includes('the database is busy'))).toBe(true);
         expect(await coldReturnProven()).toBe(false);
         // The pending mark stays
         expect(await prisma.appSetting.findUnique({ where: { key: coldProofPendingKey(brick.botId) } })).not.toBeNull();
@@ -1439,6 +1441,41 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(await row(brick.botId)).toMatchObject({ machine: 'working' });
       expect(await coldReturnProven()).toBe(true);
       expect(await prisma.appSetting.findUnique({ where: { key: coldProofPendingKey(brick.botId) } })).toBeNull();
+    });
+
+    it('CodeRabbit on #1104: the stop after a refused "it works" write is under THIS start\'s ticket: when a newer start has taken the next ticket by then, its computer is not stopped and the provider is not called', async () => {
+      const brick = await idleBrick();
+      await packAway(brick.botId, provider, NOW);
+      await prisma.appSetting.deleteMany({ where: { key: 'cold-first-proof' } });
+      const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      let refused = 0;
+      let newerTicket = -1;
+      // The working-state write is refused, and by the time this start looks again a newer start has woken the computer under the next ticket
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => {
+        if (typeof args[0] === 'function' && String(args[0]).includes('consumePendingProof') && refused === 0) {
+          refused++;
+          return prisma.brickComputer.update({ where: { botId: brick.botId }, data: { wakeEpoch: { increment: 1 }, machine: 'waking' } }).then((bumped) => {
+            newerTicket = bumped.wakeEpoch;
+            throw new Error('the database is busy');
+          });
+        }
+        return real(...args);
+      }) as never);
+      try {
+        const stopsBefore = names().filter((call) => call.startsWith('stop:')).length;
+        const first = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW).catch(() => null);
+        expect(refused).toBe(1);
+        expect(first === null || !first.ok).toBe(true);
+        // The newer start's wake is left as it is: not stopped (no stop call, not `stopping`), and its ticket is the one the row has
+        expect(names().filter((call) => call.startsWith('stop:')).length).toBe(stopsBefore);
+        expect(await row(brick.botId)).toMatchObject({ wakeEpoch: newerTicket });
+        expect((await row(brick.botId)).machine).not.toBe('stopping');
+        expect((await row(brick.botId)).machine).not.toBe('stopped');
+      } finally {
+        spy.mockRestore();
+        errors.mockRestore();
+      }
     });
 
     it('a return that had to use the older copy leaves no pending proof (and takes one away that an earlier return left)', async () => {
