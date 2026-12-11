@@ -293,6 +293,23 @@ run('a screen that is gone, and a wait that is told (8 Dec)', () => {
       expect((await mine(jobId)).filter((one) => one.kind === 'screen_back')).toEqual([]);
     });
 
+    it('a screen_back never said is made stale too when the sweep finishes a take over whose leader stopped (not only a take over that ran here)', async () => {
+      const { sara, jobId } = await held(5);
+      expect(await recoverControl(NOW)).toBeGreaterThanOrEqual(1);
+      const said = await prisma.computerJobTelling.findFirstOrThrow({ where: { jobId, kind: 'screen_back' } });
+      expect(said.staleAt).toBeNull();
+      // The person's take over began its fence and its leader stopped
+      const row = await readControl(sara.brickId);
+      expect(await beginTransition(sara.brickId, 'agent', row?.epoch ?? 0, 'fencing')).not.toBeNull();
+      await prisma.brickComputer.updateMany({ where: { botId: sara.brickId }, data: { controlLeaseUntil: new Date(Date.now() - 1000) } });
+      await recoverControl(NOW);
+      expect((await readControl(sara.brickId))?.state).toBe('human_ready');
+      expect((await prisma.computerJobTelling.findUniqueOrThrow({ where: { id: said.id } })).staleAt).not.toBeNull();
+      // Their own Hand back later brings nothing back to life
+      expect((await handBack(sara.brickId, sara.id)).ok).toBe(true);
+      expect((await mine(jobId)).filter((one) => one.kind === 'screen_back')).toEqual([]);
+    });
+
     it('the person’s own Hand back is never told back to them, and writes no line', async () => {
       const { sara, jobId } = await held(5);
       expect((await handBack(sara.brickId, sara.id)).ok).toBe(true);

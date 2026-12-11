@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { providerPayload } from '@/lib/ai-provider-payload';
 import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-pay';
@@ -263,11 +263,23 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
       return answer.status === 200 && answer.body.source === 'universe-ai' ? { status: 200, body: { ...answer.body, standingInFor: ref } } : answer;
     }
     // A recheck that just brought the key back may have moved it to a new check model (#575): the bot gets the key as it is now
-    const key = health === provider ? provider : ((await prisma.botsAiProvider.findUnique({ where: { providerId: ref } })) ?? provider);
+    // (the key and the bot's choice are read together, so the number served is the one the model was recovered under: a recheck that moved the
+    // check model bumped it, and a report naming the older number would be dropped)
+    let key = provider;
+    let chosen: { aiModel: string | null; aiAssignmentRev: number } = bot;
+    if (health !== provider) {
+      const [again, now] = await prisma.$transaction(
+        [prisma.botsAiProvider.findUnique({ where: { providerId: ref } }), prisma.bot.findUnique({ where: { id: bot.id }, select: { aiProviderRef: true, aiModel: true, aiAssignmentRev: true } })],
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      );
+      key = again ?? provider;
+      // Only while the bot is still on this key: moved meanwhile, the number it was loaded with stays, and its report is dropped as old
+      if (now && now.aiProviderRef === ref) chosen = now;
+    }
     const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
     // The bot's own model on this key; the bot server reads `model` and `supportsVision`, so it needs nothing new
     // For other people the lend to this universe decides which of the key's models may run (#575), as for any bot
-    const model = servedModel(bot, key, lent?.ok ? lent.lendModels : verdict.lendModels) ?? key.model;
+    const model = servedModel(chosen, key, lent?.ok ? lent.lendModels : verdict.lendModels) ?? key.model;
     return {
       status: 200,
       body: {
@@ -279,7 +291,7 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
         }),
         source: 'own-key',
         // The number of the bot's choice of key and model this answer is for: a report of how the reply went names it back (POST /api/bots/:id/ai-health)
-        assignment: bot.aiAssignmentRev,
+        assignment: chosen.aiAssignmentRev,
         keyOwnerId: provider.ownerId,
         keyKind: info?.kind ?? null,
         keyGroup: info?.group ?? null,

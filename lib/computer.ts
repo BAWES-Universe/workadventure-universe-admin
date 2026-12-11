@@ -4580,6 +4580,8 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
   }
   // From here the person has the computer: a page opened from now until it goes back is theirs, never Brick's (the record of where it browsed)
   await noteHands(botId, 'person');
+  // Whoever ran the fence (a take over, or the sweep finishing one whose leader stopped): an unsaid "I took it back" is not true of this stretch
+  await retireScreenBack(botId);
   // Said before the person can type: a screen with a program still running on it is never shown as one without. The check and the screen are ONE write (a crash between two left
   // `fencing` with `running`, which the next try read as no choice and asked again)
   if (epoch === null) {
@@ -4596,11 +4598,17 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
 const hasStragglers = async (botId: string): Promise<boolean> =>
   (await prisma.computerJob.count({ where: { botId, OR: [{ status: 'running' }, { status: 'waiting', control: 'brick' }] } })) > 0;
 
+/**
+ * The screen is the person's again: an automatic "I took it back" that was never said is not true of this stretch any more, and their own hand back
+ * later must not bring it back to life (it would be said of a screen they just handed back themselves).
+ */
+const retireScreenBack = (botId: string) =>
+  prisma.computerJobTelling.updateMany({ where: { kind: 'screen_back', toldAt: null, undeliverableAt: null, staleAt: null, job: { botId } }, data: { staleAt: new Date() } });
+
 /** The job the person is looking at after a take over, or the reason there is none. */
 async function afterTakeOver(botId: string): Promise<Control> {
-  // The screen is the person's again: an automatic "I took it back" that was never said is not true of this stretch any more, and their own hand back
-  // later must not bring it back to life (it would be said of a screen they just handed back themselves)
-  await prisma.computerJobTelling.updateMany({ where: { kind: 'screen_back', toldAt: null, undeliverableAt: null, staleAt: null, job: { botId } }, data: { staleAt: new Date() } });
+  // (also for a screen the person already held: the fence did not run then)
+  await retireScreenBack(botId);
   const job = await prisma.computerJob.findFirst({ where: { botId, status: 'waiting', control: 'person' }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], include: JOB_INCLUDE });
   return job ? { ok: true, job: jobView(job) } : { ok: false, reason: 'nothing_waiting' };
 }

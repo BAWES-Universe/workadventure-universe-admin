@@ -15,7 +15,7 @@ import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { requireServiceToken } from '@/lib/service-tokens';
 
 jest.mock('@/lib/db', () => ({
-  prisma: { bot: { findUnique: jest.fn(), updateMany: jest.fn() }, botsAiProvider: { findUnique: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn() }, aiKeyLend: { findUnique: jest.fn(async () => null) } },
+  prisma: { bot: { findUnique: jest.fn(), updateMany: jest.fn() }, botsAiProvider: { findUnique: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn() }, aiKeyLend: { findUnique: jest.fn(async () => null) }, $transaction: jest.fn(async (run: unknown) => Promise.all(run as unknown[])) },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
@@ -101,8 +101,10 @@ describe('GET /api/bots/:id/ai-credentials with a key that may be down', () => {
       .mockResolvedValueOnce(down({ ifDown: 'stop', model: 'qwen3-8b' }))
       .mockResolvedValueOnce({ ...ownKey, ifDown: 'stop', model: 'llama-3.1-8b', supportsVision: true, settings: { kind: 'lmstudio', caps: { vision: true } } });
     (recheckIfDue as jest.Mock).mockResolvedValue({ ...down({ ifDown: 'stop' }), downSince: null, model: 'llama-3.1-8b' });
+    // The Brick as loaded (number 3) and as it is once the recheck moved the check model it follows (number 4): the number served goes with the model
+    db.bot.findUnique.mockResolvedValueOnce({ ...botOn('key-1'), aiAssignmentRev: 3 }).mockResolvedValueOnce({ aiProviderRef: 'key-1', aiModel: null, aiAssignmentRev: 4 });
     const body = await (await ask()).json();
-    expect(body).toMatchObject({ source: 'own-key', providerId: 'key-1', model: 'llama-3.1-8b', supportsVision: true });
+    expect(body).toMatchObject({ source: 'own-key', providerId: 'key-1', model: 'llama-3.1-8b', supportsVision: true, assignment: 4 });
   });
 
   it('does not ask about a key that may not run the bot: that bot moves to Universe AI as before', async () => {

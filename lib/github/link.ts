@@ -247,9 +247,9 @@ export async function linkGitHub(
       // The key saved for this repository can't be read any more: nothing runs (not even with the sign-in in its place), and the person
       // gets the key card to save a new one or remove it. Nothing is kept, so the same call may be asked again once it is fixed
       if (token.status === 'key_unreadable') {
-        const signIn = await gitHubToken(input.connectionId, fetchImpl);
+        // The card needs only the repository's name (explainRefusal), so the sign-in is not looked up: that could wait for a renewal for nothing
         const why = await explainRefusal(
-          { connectionId: input.connectionId, repo, token: signIn.status === 'ok' ? signIn.token : null, usedRepoKey: true, status: 403, changedNothing: true, unreadableKey: true },
+          { connectionId: input.connectionId, repo, token: null, usedRepoKey: true, status: 403, changedNothing: true, unreadableKey: true },
           fetchImpl,
         );
         const text = why.card ? why.words : `Universe can no longer read the key the person saved for ${cleanRepo(repo)}, so nothing was sent to GitHub. Tell them in one short line that it has to be saved again, or removed to use their GitHub sign-in.`;

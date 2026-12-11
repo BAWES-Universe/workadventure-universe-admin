@@ -370,9 +370,12 @@ describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)
     jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue({ keyCipher: 'not-a-cipher' } as never);
     const card = { repo: 'acme/tools', account: 'acme', accountType: 'Organization', case: 'key_refused', yours: false, partly: false };
     jest.mocked(accessCase).mockClear();
+    jest.mocked(gitHubToken).mockClear();
     const github = jest.fn(async () => new Response('{}', { status: 201 })) as unknown as typeof fetch & jest.Mock;
     try {
       const result = resultOf(await call('unreadable-1', github, OPEN_ISSUE));
+      // The sign-in is not even looked up (a due one could wait for a renewal for nothing): the card needs only the repository's name
+      expect(gitHubToken).not.toHaveBeenCalled();
       expect(github).not.toHaveBeenCalled();
       expect(result.isError).toBe(true);
       expect(result._meta).toEqual({ 'universe/github_access': card });
