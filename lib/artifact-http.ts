@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { validateServiceToken } from '@/lib/service-tokens';
+import { DiscoverError } from '@/lib/discover-shelves';
+import { discoverFields } from '@/lib/discover';
 import { ARTIFACT_KINDS, ArtifactError, CHAT_KINDS, LARGEST_ARTIFACT_BYTES, tooLarge, tooMuchMedia, type ArtifactKind, type MediaUpload } from '@/lib/artifacts';
 import { artifactBytes, artifactMediaBytes } from '@/lib/bot-limit-values';
 import { getServerLimits } from '@/lib/bot-limits';
@@ -119,6 +121,7 @@ export function artifactRoute<B extends z.ZodType>(
       if (error instanceof ArtifactError) {
         return NextResponse.json({ error: error.code, message: error.message, ...(error.extra ?? {}) }, { status: error.status });
       }
+      if (error instanceof DiscoverError) return NextResponse.json({ error: error.code, message: error.message }, { status: error.status });
       // Never the content: only where it broke
       Sentry.captureException(error, { tags: { area: 'artifacts', route: name } });
       console.error(`Error in ${name}:`, error instanceof Error ? error.message : 'unknown');
@@ -205,6 +208,9 @@ export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string(
 
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
 export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
+
+/** `shelf`: "auto" (Universe chooses), "none" (New only) or a shelf id. */
+export const discoverSchema = z.object({ viewer: viewerSchema, ...discoverFields }).strict();
 
 export const deleteSchema = z.object({ viewer: viewerSchema }).strict();
 

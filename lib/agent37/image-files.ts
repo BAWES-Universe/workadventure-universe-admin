@@ -1241,7 +1241,7 @@ find . -maxdepth 5 \( -path './.*' -o -name node_modules -o -name __pycache__ \)
 export const COLD_CTIME_MARGIN_S = 120;
 
 export const UNIVERSE_COLD = String.raw`#!/usr/bin/env python3
-import errno, fcntl, hashlib, json, os, pwd, re, shutil, stat as statmod, subprocess, sys, tarfile, threading, time, urllib.request
+import errno, fcntl, hashlib, json, os, pwd, re, shutil, socket, stat as statmod, subprocess, sys, tarfile, threading, time, urllib.error, urllib.request
 
 try:
     NODE = pwd.getpwnam("node")
@@ -1786,17 +1786,87 @@ def prefix_for(names):
 
 def restore():
     cfg = json.load(sys.stdin)
+    # How long a request or a read may wait for the other side: five minutes (the tests that run it in a folder of their own shorten it)
+    WAIT = 300.0
+    if os.environ.get("UNIVERSE_COLD_HOME"):
+        try:
+            WAIT = min(300.0, max(0.5, float(os.environ.get("UNIVERSE_COLD_WAIT", "300"))))
+        except ValueError:
+            WAIT = 300.0
     # Straight to Orbit: the computer has the open internet and no proxy, so whatever proxy settings the environment carries are not used
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # Its own name on all three downloads: the stock Python client name (Python-urllib) is refused at Cloudflare's edge in front of Orbit (error 1010) before Orbit sees the request
     def fetch():
-        return opener.open(urllib.request.Request(cfg["url"], headers={"Authorization": "Bearer " + cfg["token"]}), timeout=300)
-    def fail(reason):
-        print("restored=0 reason=" + reason)
+        return opener.open(urllib.request.Request(cfg["url"], headers={"Authorization": "Bearer " + cfg["token"], "User-Agent": "UniverseCold/1"}), timeout=WAIT)
+    # Which download was being asked for when it failed, so a refusal says where it happened (peek, unpack, compare)
+    state = {"phase": "peek"}
+    def edge_code(error):
+        # Only Cloudflare's own four-digit code from a short, COMPLETE answer that says nothing else ("error code: 1010"): never any other text of an answer, and never from one that stalls or breaks off
+        try:
+            if not isinstance(error, urllib.error.HTTPError):
+                return ""
+            if "cloudflare" not in str(error.headers.get("Server", "")).lower():
+                return ""
+            # The note is optional: it gets a short wait of its own, not the five minutes a copy gets, and the status is reported without it when the answer does not come
+            box = {}
+            def grab():
+                try:
+                    # One byte more than the longest answer that counts, so an answer with more after it is seen as longer
+                    box["body"] = error.read(65)
+                except Exception:
+                    pass
+            reader = threading.Thread(target=grab, daemon=True)
+            reader.start()
+            reader.join(min(2.0, WAIT))
+            if reader.is_alive() or "body" not in box:
+                # Not closed here: closing waits for the reader that holds the socket, which is the five minutes this wait is meant to skip. The process ends right after the report
+                return ""
+            body = box["body"]
+            if len(body) > 64:
+                return ""
+            # An answer that declares more than it sent was cut off: it counts for nothing
+            declared = error.headers.get("Content-Length")
+            if declared is not None and int(declared) != len(body):
+                return ""
+            found = re.fullmatch(r"error code: (\d{4})\s*", body.decode("ascii"))
+            return " note=cf_" + found.group(1) if found else ""
+        except Exception:
+            return ""
+    def reached(error):
+        # What a request that got no good answer says about the way to Orbit: the status it was refused with, or the kind of network failure. Only a request that failed
+        # when it was made counts (an answer that broke off half way is ambiguous: a copy that does not check out ends its answer that way too), so None for anything else
+        if isinstance(error, urllib.error.HTTPError):
+            return "http_%d" % error.code
+        if isinstance(error, urllib.error.URLError):
+            inner = error.reason
+            if isinstance(inner, socket.gaierror):
+                return "dns"
+            if isinstance(inner, (socket.timeout, TimeoutError)):
+                return "timeout"
+            return "unreachable"
+        return None
+    def fail(reason, error=None):
+        way = reached(error) if error is not None else None
+        if way is not None:
+            print("restored=0 reason=" + way + " phase=" + state["phase"] + edge_code(error))
+        else:
+            print("restored=0 reason=" + reason + " phase=" + state["phase"])
         return 1
+    def request():
+        # Asking for the copy is the way to it: a request that fails (refused, no route, no answer within the time, a broken answer line) says so as a way failure, whichever download it is.
+        # Only the reading of the answer after it started (below) is about the copy
+        try:
+            return fetch(), 0
+        except (socket.timeout, TimeoutError) as error:
+            return None, fail("timeout", error)
+        except Exception as error:
+            return None, fail("unreachable", error)
     # Where the copy's names start (the home folder itself, or inside it): read from its first entries
     base = HOME
+    resp, bad = request()
+    if bad:
+        return bad
     try:
-        resp = fetch()
         names = []
         with tarfile.open(fileobj=resp, mode="r|gz") as archive:
             for member in archive:
@@ -1806,13 +1876,15 @@ def restore():
         resp.close()
         if names:
             base = prefix_for(names)
-    except OSError:
-        return fail("unreachable")
     except Exception:
+        # An answer that began and then broke off or does not read as a copy: about the copy, not the way to it
         return fail("unreadable")
     # 1. Unpack while hashing: the bytes must be the ones that were stored
+    state["phase"] = "unpack"
+    resp, bad = request()
+    if bad:
+        return bad
     try:
-        resp = fetch()
         length = resp.headers.get("Content-Length")
         digest = hashlib.sha256()
         total = 0
@@ -1837,8 +1909,11 @@ def restore():
     if code != 0:
         return fail("unpack")
     # 2. Compare every file on this computer with the copy (the copy is read again, so nothing is trusted from the first pass)
+    state["phase"] = "compare"
+    resp, bad = request()
+    if bad:
+        return bad
     try:
-        resp = fetch()
         compare = subprocess.Popen(
             ["tar", "-dzf", "-", "-C", base, "--wildcards", "--exclude=*.universe/logs*", "--exclude=*.universe/up.lock*", "--exclude=*.universe/relay*", "--exclude=*.universe/restart.pending", "--exclude=*.cache/*", "--exclude=*.hermes/logs*", "--exclude=*gateway.heartbeat*", "--exclude=*.config/universe-chromium*"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)

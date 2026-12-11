@@ -38,7 +38,7 @@ import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { reconcileComputers } from '@/lib/computer-reconcile';
-import { bringBackFromCold, coldStep, dropColdCopiesIfNewer } from '@/lib/computer-cold';
+import { bringBackFromCold, coldStep, consumePendingProof, dropColdCopiesIfNewer } from '@/lib/computer-cold';
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
 import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
@@ -2465,6 +2465,8 @@ async function bringUpMachine(botId: string, provider: Provider, now: Date, kept
         // The fence's mark is saved with the state that says the machine works, and only here (this start still holds the wake ticket); on the same boot the first one stays
         data: { ...(mark ? markUpdate({ markBootId: held[0].mark_boot_id }, mark) : {}), machine: 'working', lastWorkedAt: now, restClaimedAt: null, restoredFrom: from, olderCopyUsed: older, ...(returnStarted !== null ? { returnMs: Date.now() - returnStarted } : {}) },
       });
+      // The first time a computer has come back from cold storage on its newest copy and been made ready: written once, with this write, by whichever start makes it ready (lib/computer-cold.ts, the first proof)
+      await consumePendingProof(tx, botId);
       return true;
     }, rowLockWait());
     if (wrote) return;

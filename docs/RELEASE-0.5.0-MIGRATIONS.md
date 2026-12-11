@@ -320,6 +320,7 @@ the statements it sends keep working against the new columns, which are all null
 230. `20261210190000_file_review_item_key`
 231. `20261211020000_file_review_item_legacy_key`
 232. `20261211080000_bot_ai_assignment_rev`
+233. `20261211100000_discover_listing_core`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
