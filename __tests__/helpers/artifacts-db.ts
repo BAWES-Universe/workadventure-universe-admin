@@ -116,7 +116,7 @@ function withOwner(artifact: Row, include?: Row) {
 
 function createVersion(data: Row) {
   if (db.versions.some((v) => v.artifactId === data.artifactId && v.number === data.number)) throw new Error('unique violation');
-  const row = { id: nextId(), summary: null, askedById: null, askedByName: null, publishedAt: null, media: [], createdAt: new Date(), ...data };
+  const row = { id: nextId(), summary: null, askedById: null, askedByName: null, media: [], createdAt: new Date(), ...data };
   db.versions.push(row);
   return row;
 }
