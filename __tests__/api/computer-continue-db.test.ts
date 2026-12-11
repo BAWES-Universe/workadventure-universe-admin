@@ -203,6 +203,44 @@ run('"try again" carries on in the same conversation (piece 8), in a real databa
       expect(await roomsOf(first.job.id)).toHaveLength(1);
     });
 
+    it('a successor that is gone when the answer is kept on the new key is no answer to write: nothing is written for it, and the person may ask again (CodeRabbit round 13)', async () => {
+      const { sara, jobId: old } = await failedAsOurs('c-gone');
+      const first = await tryAgain(sara, old, minutes(6), { startKey: key() });
+      if (!first.ok) throw new Error('no continuation');
+      const real = prisma.$transaction.bind(prisma) as (fn: (tx: unknown) => Promise<unknown>, options?: unknown) => Promise<unknown>;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) =>
+        typeof fn === 'function'
+          ? real(
+              (tx) =>
+                (fn as (tx: unknown) => Promise<unknown>)(
+                  new Proxy(tx as object, {
+                    get: (target, prop) => {
+                      const value = (target as Record<string | symbol, unknown>)[prop];
+                      if (prop === '$queryRaw') {
+                        // the lock on the successor's row finds no row (a retry took the job away meanwhile)
+                        return (strings: unknown, ...rest: unknown[]) =>
+                          String((strings as { join?: (s: string) => string })?.join?.('') ?? '').includes('FOR SHARE') ? Promise.resolve([]) : (value as (...a: unknown[]) => unknown).call(target, strings, ...rest);
+                      }
+                      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+                    },
+                  })
+                ),
+              options
+            )
+          : real(fn as never, options)) as never);
+      const k = key();
+      let gone: Awaited<ReturnType<typeof tryAgain>>;
+      try {
+        gone = await tryAgain(sara, old, minutes(7), { startKey: k });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(gone).toMatchObject({ ok: false, reason: 'not_kept' });
+      expect(await prisma.computerStartAttempt.count({ where: { botId: sara.brickId, personId: sara.id, startKey: k, jobId: first.job.id } })).toBe(0);
+      // asked again, the job the first made is the answer
+      expect(await tryAgain(sara, old, minutes(8), { startKey: k })).toMatchObject({ ok: true, job: { id: first.job.id } });
+    });
+
     it('two "try again" asks at the same moment make ONE job between them (the unique index), and both are answered with it', async () => {
       const { sara, jobId: old } = await failedAsOurs('c-race');
       const [a, b] = await Promise.all([tryAgain(sara, old, minutes(6), { startKey: key() }), tryAgain(sara, old, minutes(6), { startKey: key() })]);

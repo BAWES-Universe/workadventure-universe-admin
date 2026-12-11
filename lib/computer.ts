@@ -1328,11 +1328,16 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
     const successorId = successor.job.id;
     // The successor's row is held FOR SHARE while the answer is written, as for an unconfirmed one
     const wrote = await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT 1 FROM "computer_jobs" WHERE "id" = ${successorId} FOR SHARE`;
+      const held = await tx.$queryRaw<Array<{ one: number }>>`SELECT 1 AS one FROM "computer_jobs" WHERE "id" = ${successorId} FOR SHARE`;
+      // The successor was taken away meanwhile (a retry removed it): no answer naming it is written (its foreign key would refuse it)
+      if (held.length === 0) return 'gone' as const;
       return (await answerAttemptIn(tx, ownKey, { jobId: successorId })) ? ('written' as const) : ('taken' as const);
     });
     if (wrote === 'written') return successor;
-    return (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? (await madeByKey(input.botId, input.personId, input.startKey)) ?? successor;
+    const stored = (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? (await madeByKey(input.botId, input.personId, input.startKey));
+    if (stored) return stored;
+    // A successor that is gone with no answer stored for the key: nothing to give, and the caller may ask again
+    return wrote === 'gone' ? { ok: false, reason: 'not_kept' } : successor;
   };
   const carried = await continuationAnswer(carry);
   if (carried) return { done: carried };
@@ -3317,7 +3322,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     // An ending Orbit saw itself is always given back; it is kept in the same record
     const orbitSeen = runner === null && (endedBy === 'error' || endedBy === 'pool') && job.startedAt !== null;
     const turnHold = held && !!job.firstTurnSentAt && !job.agentResponseId;
-    const where = { id: jobId, status: job.status, secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...(guard.notStarted ? { queuedFor: job.queuedFor, pauses: job.pauses, stepDone: job.stepDone } : {}), ...(guard.reservation ? { reservationKey: guard.reservation } : {}), ...(guard.generation !== undefined && guard.generation !== null ? { controlGeneration: guard.generation } : {}), ...(guard.brick ? { control: 'brick' as const } : {}), ...(guard.owner ? { ownerEpoch: guard.owner.epoch ?? 0 } : {}), ...(guard.observed ? { control: guard.observed.control, controlGeneration: guard.observed.controlGeneration, ownerEpoch: guard.observed.ownerEpoch, leaseVersion: guard.observed.leaseVersion, handoverSeq: guard.observed.handoverSeq } : {}), agentResponseId: job.agentResponseId };
+    // `pauses` is part of every end write: a pause and a start between the read and the write restore the other fields to what was read, and the end that follows must be made from the pause count of the row it ends (its copy goes with it)
+    const where = { id: jobId, status: job.status, secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, pauses: job.pauses, ...(guard.notStarted ? { queuedFor: job.queuedFor, stepDone: job.stepDone } : {}), ...(guard.reservation ? { reservationKey: guard.reservation } : {}), ...(guard.generation !== undefined && guard.generation !== null ? { controlGeneration: guard.generation } : {}), ...(guard.brick ? { control: 'brick' as const } : {}), ...(guard.owner ? { ownerEpoch: guard.owner.epoch ?? 0 } : {}), ...(guard.observed ? { control: guard.observed.control, controlGeneration: guard.observed.controlGeneration, ownerEpoch: guard.observed.ownerEpoch, leaseVersion: guard.observed.leaseVersion, handoverSeq: guard.observed.handoverSeq } : {}), agentResponseId: job.agentResponseId };
     // Written under the cutoff lock: a finish (it honors a decided cutoff and a kept intent), a refusal (the finalizer owns the ending once an intent is kept or a cutoff is decided) and the finalizer of a decided cutoff (only while the decision stands)
     const locked = finish || !!guard.refusal || !!guard.cutoffRequired || personStop;
     // What is read under the cutoff lock, before anything is written: null = go on and write; else why nothing is written (an intent is kept first, a cutoff decided for a finish, or an intent, a cutoff, a key that ended or a finalizer's missing decision for the others)
