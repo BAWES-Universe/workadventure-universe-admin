@@ -97,55 +97,115 @@ CREATE OR REPLACE FUNCTION "artifacts_keep_copy_ancestors"() RETURNS trigger AS 
 DECLARE
   deleted_ids TEXT[];
   deleted JSONB;
-  heir RECORD;
-  live RECORD;
+  seen JSONB := '{}'::JSONB;
+  seen_count INT := 0;
+  walked JSONB := '{}'::JSONB;
+  walked_count INT := 0;
+  start_id TEXT;
+  lists JSONB;
   hit JSONB;
+  live RECORD;
+  chunk RECORD;
+  heir_ids TEXT[];
+  all_heirs TEXT[];
+  all_starts TEXT[];
+  pos INT;
+  chains TEXT[];
+  stops TEXT[];
   chain TEXT[];
   anc TEXT[];
   cur TEXT;
   nxt TEXT;
+  stop_id TEXT;
   steps INT;
+  n INT;
+  i INT;
 BEGIN
   -- The deleted rows of this statement as an array of ids (one index probe each, whatever the planner thinks of the statement's own rows)
   SELECT array_agg(o."id") INTO deleted_ids FROM old_rows o;
   IF NOT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" = ANY(deleted_ids) AND cardinality(c."copy_ancestors") = 0) THEN
     RETURN NULL;
   END IF;
-  -- ...and as a map in memory (id -> where it was copied from, its list), so a page deleted by this same statement is found without any query.
-  -- No temporary table, no plan that depends on statistics: the rest is single-row lookups by primary key and updates by primary key.
-  SELECT jsonb_object_agg(o."id", jsonb_build_object('f', o."copied_from_id", 'a', to_jsonb(o."copy_ancestors"))) INTO deleted FROM old_rows o;
-  FOR heir IN
-    SELECT c."id", c."copied_from_id" FROM "artifacts" c WHERE c."copied_from_id" = ANY(deleted_ids) AND cardinality(c."copy_ancestors") = 0
-  LOOP
-    -- Made by an older Orbit: follow copied_from_id through the pages that exist and the ones this statement deleted (the first one is kept even
-    -- if it is gone), nearest last, and stop at the first page that has a list of its own (that list already holds everything above it), at a
-    -- page that is gone, at a page that copies nothing, or after 101 pages
-    chain := ARRAY[]::TEXT[];
-    cur := heir."copied_from_id";
-    steps := 0;
-    WHILE cur IS NOT NULL AND steps < 101 LOOP
-      steps := steps + 1;
-      chain := ARRAY[cur] || chain;
-      hit := deleted -> cur;
+  -- ...and as a small map in memory (id -> where it was copied from, and whether it has a list of its own), so a page deleted by this same
+  -- statement is found without any query. The lists themselves are never all in memory: see below. No temporary table, no plan that depends on
+  -- statistics: the rest is single-row lookups and updates by primary key.
+  SELECT jsonb_object_agg(o."id", jsonb_build_object('f', o."copied_from_id", 'n', cardinality(o."copy_ancestors") > 0)) INTO deleted FROM old_rows o;
+  -- The copies that need a list, found ONCE (their ids and where each was copied from: a few megabytes even for 100,000 of them), then handled
+  -- 2,000 at a time. Looking for them again after each round would probe every deleted id again each time.
+  SELECT array_agg(c."id"), array_agg(c."copied_from_id") INTO all_heirs, all_starts FROM "artifacts" c WHERE c."copied_from_id" = ANY(deleted_ids) AND cardinality(c."copy_ancestors") = 0;
+  FOR pos IN 1..COALESCE(cardinality(all_heirs), 0) BY 2000 LOOP
+    heir_ids := all_heirs[pos : pos + 1999];
+    stops := all_starts[pos : pos + 1999];
+    n := cardinality(heir_ids);
+    -- stops[i] first holds where the walk of copy i starts; it ends up as the deleted page whose list the copy takes (or null)
+    chains := ARRAY[]::TEXT[];
+    FOR i IN 1..n LOOP
+      -- Made by an older Orbit: follow copied_from_id through the pages that exist and the ones this statement deleted (the first one is kept even
+      -- if it is gone), nearest last, and stop at the first page that has a list of its own (that list already holds everything above it), at a
+      -- page that is gone, at a page that copies nothing, or after 101 pages
+      chain := ARRAY[]::TEXT[];
+      stop_id := NULL;
+      cur := stops[i];
+      start_id := cur;
+      steps := 0;
+      -- Copies of the same page walk the same way: the result for a page is remembered (a few hundred at most) and taken as it is
+      hit := walked -> start_id;
       IF hit IS NOT NULL THEN
-        nxt := hit ->> 'f';
-        anc := ARRAY(SELECT t."e" FROM jsonb_array_elements_text(hit -> 'a') WITH ORDINALITY AS t("e", "ord") ORDER BY t."ord");
-      ELSE
-        SELECT a."copied_from_id", a."copy_ancestors" INTO live FROM "artifacts" a WHERE a."id" = cur;
-        IF NOT FOUND THEN EXIT; END IF;
-        nxt := live."copied_from_id";
-        anc := live."copy_ancestors";
+        chains := chains || (hit ->> 'c');
+        stops[i] := hit ->> 's';
+        CONTINUE;
       END IF;
-      IF cardinality(anc) > 0 THEN
-        chain := anc || chain;
-        EXIT;
+      WHILE cur IS NOT NULL AND steps < 101 LOOP
+        steps := steps + 1;
+        chain := ARRAY[cur] || chain;
+        hit := deleted -> cur;
+        IF hit IS NOT NULL THEN
+          IF (hit ->> 'n')::BOOLEAN THEN
+            stop_id := cur;
+            EXIT;
+          END IF;
+          nxt := hit ->> 'f';
+        ELSE
+          hit := seen -> cur;
+          IF hit IS NULL THEN
+            SELECT a."copied_from_id", a."copy_ancestors" INTO live FROM "artifacts" a WHERE a."id" = cur;
+            IF NOT FOUND THEN EXIT; END IF;
+            hit := jsonb_build_object('f', live."copied_from_id", 'a', to_jsonb(live."copy_ancestors"));
+            -- Pages walked before are remembered (a few hundred at most), so many copies under the same pages cost one lookup per page
+            IF seen_count < 500 THEN
+              seen := seen || jsonb_build_object(cur, hit);
+              seen_count := seen_count + 1;
+            END IF;
+          END IF;
+          anc := ARRAY(SELECT t."e" FROM jsonb_array_elements_text(hit -> 'a') WITH ORDINALITY AS t("e", "ord") ORDER BY t."ord");
+          IF cardinality(anc) > 0 THEN
+            chain := anc || chain;
+            EXIT;
+          END IF;
+          nxt := hit ->> 'f';
+        END IF;
+        cur := nxt;
+      END LOOP;
+      -- The chain of this copy, as text (ids never contain a comma), and the deleted page whose list goes in front of it
+      chains := chains || array_to_string(chain, ',');
+      IF walked_count < 500 THEN
+        walked := walked || jsonb_build_object(start_id, jsonb_build_object('c', array_to_string(chain, ','), 's', stop_id));
+        walked_count := walked_count + 1;
       END IF;
-      cur := nxt;
+      stops[i] := stop_id;
     END LOOP;
-    IF cardinality(chain) > 101 THEN
-      chain := chain[cardinality(chain) - 100 : cardinality(chain)];
-    END IF;
-    UPDATE "artifacts" c SET "copy_ancestors" = chain WHERE c."id" = heir."id" AND cardinality(c."copy_ancestors") = 0;
+    -- The lists of the deleted pages the walks stopped at: only these, so memory holds at most 2,000 lists at a time
+    SELECT jsonb_object_agg(o."id", to_jsonb(o."copy_ancestors")) INTO lists FROM old_rows o WHERE o."id" = ANY(stops);
+    FOR i IN 1..n LOOP
+      chain := string_to_array(chains[i], ',');
+      IF stops[i] IS NOT NULL THEN
+        chain := ARRAY(SELECT t."e" FROM jsonb_array_elements_text(lists -> stops[i]) WITH ORDINALITY AS t("e", "ord") ORDER BY t."ord") || chain;
+      END IF;
+      IF cardinality(chain) > 101 THEN
+        chain := chain[cardinality(chain) - 100 : cardinality(chain)];
+      END IF;
+      UPDATE "artifacts" c SET "copy_ancestors" = chain WHERE c."id" = heir_ids[i] AND cardinality(c."copy_ancestors") = 0;
+    END LOOP;
   END LOOP;
   RETURN NULL;
 END;

@@ -1297,6 +1297,41 @@ run('Discover listing core, in a real database', () => {
       }
     }, 300_000);
 
+    it('L24: a delete of more than 100,000 pages that each carry a full list of 101 ancestors, each with a copy that has none, neither fails nor takes gigabytes', async () => {
+      // The earlier shape held every deleted row with its whole list in one jsonb value: it failed at about 94,000 such rows ("total size of jsonb
+      // object elements exceeds the maximum of 268435455 bytes") and used about 570 MB at 50,000. Now only the lists the copies of one round need
+      // are read, 2,000 at a time. 2,500 copies are enough to cross a round; every copy with a full list also costs an index update, so more of
+      // them only make the test slower.
+      const pages = 110_000;
+      const copies = 2_500;
+      const base = `big-${tag}-full`;
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "artifacts" ("id", "maker_bot_id", "maker_name", "title", "kind", "open_scope", "latest_version", "updated_at", "copied_from_id", "copy_ancestors")
+         SELECT '${base}-p-' || g, 'bot-${tag}', 'Maker', 'Bulk', 'page', 'link', 1, now(), '${base}-p-' || (g - 1),
+                ARRAY(SELECT '${base}-anc-' || lpad(n::text, 14, '0') FROM generate_series(1, 101) n)
+         FROM generate_series(1, ${pages}) g`,
+      );
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "artifacts" ("id", "maker_bot_id", "maker_name", "title", "kind", "open_scope", "latest_version", "updated_at", "copied_from_id")
+         SELECT '${base}-h-' || g, 'bot-${tag}', 'Maker', 'Bulk', 'page', 'link', 1, now(), '${base}-p-' || g FROM generate_series(1, ${copies}) g`,
+      );
+      const started = Date.now();
+      await prisma.$executeRawUnsafe(`DELETE FROM "artifacts" WHERE "id" LIKE '${base}-p-%'`);
+      const took = Date.now() - started;
+      const repaired = await prisma.$queryRawUnsafe<Array<{ done: bigint; total: bigint }>>(
+        `SELECT count(*) FILTER (WHERE cardinality("copy_ancestors") = 101) AS done, count(*) AS total FROM "artifacts" WHERE "id" LIKE '${base}-h-%'`,
+      );
+      expect(Number(repaired[0].total)).toBe(copies);
+      expect(Number(repaired[0].done)).toBe(copies);
+      for (const n of [77, 2_001, 2_500]) {
+        const sample = await prisma.artifact.findUniqueOrThrow({ where: { id: `${base}-h-${n}` } });
+        expect(sample.copyAncestors[100]).toBe(`${base}-p-${n}`);
+        expect(sample.copyAncestors[0]).toBe(`${base}-anc-${'2'.padStart(14, '0')}`);
+      }
+      expect(took).toBeLessThan(60_000);
+      await prisma.$executeRawUnsafe(`DELETE FROM "artifacts" WHERE "id" LIKE '${base}-h-%'`);
+    }, 300_000);
+
     it('L22: thousands of deletes that each repair a copy in ONE transaction neither fail nor pile up locks, and say nothing', async () => {
       const base = `lock-${tag}`;
       await prisma.$executeRawUnsafe(
