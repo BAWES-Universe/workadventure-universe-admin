@@ -1880,6 +1880,19 @@ describe('cold storage operations on a computer', () => {
     await expect(p.restoreInto('m1', source)).resolves.toEqual({ ok: false, reason: 'unreachable', ms: expect.any(Number) });
   });
 
+  it('reads each field of the failure line whole: a place or note with something stuck on it is not that place or note, and the line itself is the one that says restored=0', async () => {
+    const w = world();
+    const p = provider(w);
+    await p.create('bot-1');
+    w.setExec((command) => (command.startsWith(`${COLD_RUN} restore`) ? 'restored=0 reason=http_403 phase=peek-extra note=cf_1010.extra\n' : 'ok'));
+    await expect(p.restoreInto('m1', source)).resolves.toEqual({ ok: false, reason: 'http_403', ms: expect.any(Number) });
+    w.setExec((command) => (command.startsWith(`${COLD_RUN} restore`) ? 'restored=0 reason=http_403 phase=unpack note=cf_1010 \n' : 'ok'));
+    await expect(p.restoreInto('m1', source)).resolves.toEqual({ ok: false, reason: 'http_403', phase: 'unpack', note: 'cf_1010', ms: expect.any(Number) });
+    // Words from another line are not the failure's
+    w.setExec((command) => (command.startsWith(`${COLD_RUN} restore`) ? 'phase=compare note=cf_1010\nrestored=0 reason=differs_3\n' : 'ok'));
+    await expect(p.restoreInto('m1', source)).resolves.toEqual({ ok: false, reason: 'differs_3', ms: expect.any(Number) });
+  });
+
   it('keeps the number in a reason (how many files differed), which a reason of letters alone lost', async () => {
     const w = world();
     const p = provider(w);

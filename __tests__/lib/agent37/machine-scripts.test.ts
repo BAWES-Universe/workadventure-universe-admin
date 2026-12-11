@@ -26,7 +26,7 @@ let liveCounter = 0;
 let altered: { from: number; body: Buffer } | null = null;
 // Every request the test server saw (not the health check): its User-Agent, and what it was answered with when `refusal` is set. From the request numbered `from` on (1 is the first), a request gets `status`.
 let agents: string[] = [];
-let refusal: { from: number; status: number; body?: string | Buffer; server?: string } | null = null;
+let refusal: { from: number; status: number; body?: string | Buffer; server?: string; declared?: number; stallBody?: boolean } | null = null;
 // From the request numbered `from` on: `headers` never answers at all, `body` sends the headers and a part of the copy and then says nothing, `reset` sends a part and drops the connection
 let stall: { from: number; mode: 'headers' | 'body' | 'reset' } | null = null;
 
@@ -100,7 +100,13 @@ beforeAll(async () => {
       return;
     }
     if (refusal && agents.length >= refusal.from) {
-      res.writeHead(refusal.status, { ...(refusal.server ? { server: refusal.server } : {}), 'content-type': 'text/plain; charset=UTF-8' });
+      // `declared`: says it will send more than it does, then drops the connection; `stallBody`: sends the status and then nothing more
+      res.writeHead(refusal.status, { ...(refusal.server ? { server: refusal.server } : {}), 'content-type': 'text/plain; charset=UTF-8', ...(refusal.declared !== undefined ? { 'content-length': refusal.declared } : refusal.stallBody ? { 'content-length': 100 } : {}) });
+      if (refusal.stallBody) return void res.flushHeaders();
+      if (refusal.declared !== undefined) {
+        res.write(refusal.body ?? '');
+        return void setTimeout(() => res.socket?.destroy(), 100);
+      }
       return res.end(refusal.body ?? '');
     }
     if (req.headers.authorization !== `Bearer ${token}`) {
@@ -362,6 +368,18 @@ describe('restoring a copy on a computer', () => {
       // The short answer with its trailing line and blanks, still read
       refusal = { from: 1, status: 403, server: 'cloudflare', body: Buffer.concat([Buffer.from('error code: 1010'), Buffer.alloc(64 - 16, 0x20)]) };
       expect((await runCold(emptyTarget('target-way-exact'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek note=cf_1010\n');
+    });
+
+    it('keeps Cloudflare\'s code only from a COMPLETE answer: one that says it is longer than it was is the status alone, and an answer that stalls does not hold the report back (a short wait of its own)', async () => {
+      goodArchive();
+      refusal = { from: 1, status: 403, server: 'cloudflare', body: 'error code: 1010\n', declared: 60 };
+      expect((await runCold(emptyTarget('target-way-cut'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek\n');
+      refusal = { from: 1, status: 403, server: 'cloudflare', stallBody: true };
+      const started = Date.now();
+      const out = (await runCold(emptyTarget('target-way-stall'), 'restore', { url: url(), token, sha256: sha(archive) }, { UNIVERSE_COLD_WAIT: '12' })).stdout;
+      expect(out).toBe('restored=0 reason=http_403 phase=peek\n');
+      // Two seconds for the note, not the twelve the socket would wait
+      expect(Date.now() - started).toBeLessThan(6_000);
     });
 
     it.each([[1, 'peek'], [2, 'unpack'], [3, 'compare']] as const)('says timeout, as a way failure, when request number %i gets no answer at all within the time (%s)', async (from, phase) => {
