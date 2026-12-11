@@ -845,13 +845,19 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   const copiesStillGood = async (ids: string[]): Promise<NotLive | null> => {
     const again = await liveJob(jobId, { epoch: input.epoch ?? undefined });
     if (!again.ok) return again;
-    const [held] = await prisma.$queryRaw<Array<{ copied: number; status: string; control: string; generation: number; epoch: number }>>(Prisma.sql`
-      SELECT COUNT(i."id")::int AS "copied", MIN(j."status") AS "status", MIN(j."control") AS "control", MIN(j."control_generation") AS "generation", MIN(j."owner_epoch") AS "epoch"
+    // The finish intent and the computer's own control are read in the same statement: a finish the runner committed to, or a take-over that began (the computer's row moves before the job's), after the look above is no job to give a path for
+    const [held] = await prisma.$queryRaw<Array<{ copied: number; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>(Prisma.sql`
+      SELECT COUNT(i."id")::int AS "copied", MIN(j."status") AS "status", MIN(j."control") AS "control", MIN(j."control_generation") AS "generation", MIN(j."owner_epoch") AS "epoch",
+        COALESCE(BOOL_OR(f."job_id" IS NOT NULL), false) AS "finishing", COALESCE(MIN(c."control_state"), 'agent') AS "machine"
       FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id"
+      LEFT JOIN "computer_finish_intents" f ON f."job_id" = j."id"
+      LEFT JOIN "brick_computers" c ON c."bot_id" = j."bot_id"
       WHERE i."job_id" = ${jobId} AND i."state" = 'copied' AND i."id" IN (${Prisma.join(ids)})`);
     if (!held || held.copied !== ids.length) return { ok: false, reason: 'not_running' };
     if (held.epoch !== again.job.ownerEpoch) return { ok: false, reason: 'superseded' };
     if (held.status !== 'running' || held.control !== 'brick' || held.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
+    if (held.finishing) return { ok: false, reason: 'finish_pending' };
+    if (held.machine !== 'agent') return { ok: false, reason: 'person_has_it' };
     return null;
   };
   // The job and its copies are looked at again AFTER the checks of the files (they wait on the chat's records): a job that ended meanwhile (its end took its folder off) never answers with a path that is gone
@@ -892,7 +898,15 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const standing = async (): Promise<Brought | null> => {
       const now_ = await prisma.computerJobInput.findUnique({ where: { id: row.id }, select: { state: true, failWhy: true } });
       if (now_?.state === 'copied') {
-        // Another request's copy is given as a path only for a job that is still in the same hands as when this ask began (the copy stays for a fresh ask)
+        // Another request's copy is given as a path only while the file is still the person's own and still there, as for a copy found at the start (this ask's own look came before that copy was made)
+        const stillTheirs = await checkFileById(job.botId, job.personId, row.botFileId, new Date());
+        if (!stillTheirs.ok) {
+          const why: CopyFailure = stillTheirs.reason === 'file_gone' ? 'gone' : 'not_yours';
+          await markFailed(row.id, ['copied'], why);
+          await takeOff();
+          return { ok: false, reason: 'file_failed', file: row.name, why };
+        }
+        // ...and only for a job that is still in the same hands as when this ask began (the copy stays for a fresh ask), decided after the file's look
         const changed = await copiesStillGood([row.id]);
         if (changed) return changed;
         ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
@@ -1017,12 +1031,19 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     }
     // The row is still this copy's (the job's end marks it removed together with taking its folder off, and a copy found gone is marked failed BEFORE its folder is taken off), AND the job is still the one looked at above (Brick's, running, under the same
     // control number and owner), decided in ONE statement (one snapshot of the row and its job: no hand-over or removal can fall between the two reads): a path is given only for a copy that is still on the list of a job that has not changed hands
-    const [current] = await prisma.$queryRaw<Array<{ state: string; status: string; control: string; generation: number; epoch: number }>>`
-      SELECT i."state" AS "state", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch"
-      FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id" WHERE i."id" = ${row.id}`;
+    // The finish intent and the computer's own control are part of the same snapshot (a finish committed to, or a take-over that began, after the look above gives no path)
+    const [current] = await prisma.$queryRaw<Array<{ state: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>`
+      SELECT i."state" AS "state", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
+        (f."job_id" IS NOT NULL) AS "finishing", COALESCE(c."control_state", 'agent') AS "machine"
+      FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id"
+      LEFT JOIN "computer_finish_intents" f ON f."job_id" = j."id"
+      LEFT JOIN "brick_computers" c ON c."bot_id" = j."bot_id"
+      WHERE i."id" = ${row.id}`;
     if (!current || current.state !== 'copied') return { ok: false, reason: 'not_running' };
     if (current.epoch !== still.job.ownerEpoch) return { ok: false, reason: 'superseded' };
     if (current.status !== 'running' || current.control !== 'brick' || current.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
+    if (current.finishing) return { ok: false, reason: 'finish_pending' };
+    if (current.machine !== 'agent') return { ok: false, reason: 'person_has_it' };
     ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
   }
   return { ok: true, ready, pending, copying, ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };
