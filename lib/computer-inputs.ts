@@ -9,9 +9,6 @@ const REMOVE_MS = 30_000;
 /** The whole sweep stops at this time (only what is not tried yet is left, for the next job's end): the end of a job and a bring never wait for a backlog on a machine that does not answer. */
 export const SWEEP_BUDGET_MS = 15_000;
 
-/** A removal that was confirmed has its state written with at least this long, even when the removal took the rest of the budget: the write is small, and a row left behind only costs a second removal. */
-const WRITE_GRACE_MS = 1_000;
-
 const LEFT = ['pending', 'copying', 'copied', 'failed'];
 
 /** A database step held to the time that is left: its answer if it comes in time, else nothing (a step that fails or does not answer in time is "not done", never an answer). The step itself is not cancelled, so only reads and idempotent writes go through it. */
@@ -60,9 +57,14 @@ export async function sweepLeftoverInputs(
       tried.push(over);
       const answer = await provider.exec(ref, removeCommand(over), { timeoutMs: Math.max(1_000, Math.min(REMOVE_MS, remaining)) }).catch(() => null);
       if (answer?.exitCode === 0) {
-        // The folder is gone; its rows say so only when the write is confirmed in time, else they stay on the list and the next removal (which finds nothing to remove) says it
-        const wrote = await within(prisma.computerJobInput.updateMany({ where: { jobId: over, state: { in: LEFT } }, data: { state: 'removed' } }), Math.max(WRITE_GRACE_MS, endsAt - clock()));
-        if (!wrote.ok) incomplete = true;
+        // The folder is gone; its rows say so only when the write is confirmed in time (the time that is left of the one budget, and none when the removal took it all), else they stay on the list and the next removal
+        // (which finds nothing to remove) says it. A write that is still under way when the time is up may land later: it only says what is true (the machine said the folder is gone)
+        // No time left: nothing is written (the write is not even begun)
+        if (endsAt - clock() <= 0) incomplete = true;
+        else {
+          const wrote = await within(prisma.computerJobInput.updateMany({ where: { jobId: over, state: { in: LEFT } }, data: { state: 'removed' } }), endsAt - clock());
+          if (!wrote.ok) incomplete = true;
+        }
       } else incomplete = true;
     }
   }
@@ -71,7 +73,8 @@ export async function sweepLeftoverInputs(
     const last = await within(prisma.computerJobInput.findFirst({ where: waiting(), select: { id: true } }), endsAt - clock());
     if (!last.ok || last.value) incomplete = true;
   }
-  return incomplete;
+  // A sweep that finished after its time was up is not clean
+  return incomplete || endsAt - clock() < 0;
 }
 
 /** Folders taken off by one command (the command's length stays small); more go in the next command of the same sweep. */
