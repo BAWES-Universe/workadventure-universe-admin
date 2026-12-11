@@ -1208,6 +1208,23 @@ run('Discover listing core, in a real database', () => {
       await prisma.artifact.update({ where: { id: e2 }, data: { copiedFromId: d2, copyAncestors: [] } });
       await dropPage({ where: { id: d2 } });
       expect((await prisma.artifact.findUniqueOrThrow({ where: { id: e2 } })).copyAncestors).toEqual([a2, b2, c2, d2]);
+      // A copy made by the older Orbit from a page that kept [a2, b2] (a list of its own) has none: a hold on a2 still reaches it, listed or not
+      const holdOnA2 = async () => holdListing((await prisma.discoverListing.findFirstOrThrow({ where: { item: { artifactId: a2 } } })).id, 'policy', omar.id, NOW);
+      await setArtifactDiscover(a2, viewer(sara), { on: true }, ctx());
+      await publishAndList(a2, sara, 2);
+      const f2 = await artifact(omar);
+      await prisma.artifact.update({ where: { id: f2 }, data: { copiedFromId: c2, copyAncestors: [] } });
+      await setArtifactDiscover(f2, viewer(omar), { on: true }, ctx());
+      await publishAndList(f2, omar, 2);
+      expect(await inNewFor(art(f2))).toHaveLength(1);
+      // The hold row alone (the step that tells copies has not run): the list already leaves it out
+      await prisma.discoverHold.create({ data: { kind: 'artifact', key: a2, sourceId: a2, reason: 'policy' } });
+      expect(await inNewFor(art(f2))).toHaveLength(0);
+      await prisma.discoverHold.deleteMany({ where: { sourceId: a2 } });
+      expect(await inNewFor(art(f2))).toHaveLength(1);
+      // And the real hold brings it in line, through the copy that has a list
+      await holdOnA2();
+      expect(await listing(art(f2), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
       // A copy that already has its list keeps it
       const e = await artifact(omar);
       const f = await artifact(omar);

@@ -226,10 +226,12 @@ async function rememberHold(tx: Db, ref: ItemRef, reason: NeedsChangesReason): P
 async function descendantsOf(tx: Db, id: string): Promise<ItemRef[]> {
   const found = new Map<string, ItemRef>();
   let budget = MAX_REACH;
-  const heirs = await tx.artifact.findMany({ where: { copyAncestors: { has: id }, discover: { isNot: null } }, select: { id: true }, orderBy: { id: 'asc' }, take: budget });
-  heirs.forEach((heir) => found.set(heir.id, { kind: 'artifact', id: heir.id }));
+  // Pages that list it among their ancestors (with or without an item: a copy made by an older Orbit from one of them has no list of its own and
+  // is found through copied_from_id from there)
+  const heirs = await tx.artifact.findMany({ where: { copyAncestors: { has: id } }, select: { id: true, discover: { select: { id: true } } }, orderBy: { id: 'asc' }, take: budget });
+  heirs.filter((heir) => heir.discover).forEach((heir) => found.set(heir.id, { kind: 'artifact', id: heir.id }));
   budget -= heirs.length;
-  let level = [id];
+  let level = [id, ...heirs.map((heir) => heir.id)];
   const seen = new Set(level);
   for (let depth = 0; depth <= MAX_COPY_DEPTH && level.length > 0 && budget > 0; depth++) {
     const copies = await tx.artifact.findMany({ where: { copiedFromId: { in: level } }, select: { id: true, discover: { select: { id: true } } }, orderBy: { id: 'asc' }, take: budget });
@@ -929,6 +931,11 @@ function notHeldSql(): Prisma.Sql {
       SELECT 1 FROM up JOIN "discover_holds" h ON h."kind" = 'artifact' AND h."key" = up."id"
       UNION ALL
       SELECT 1 FROM "discover_holds" h WHERE h."kind" = 'artifact' AND h."key" = ANY(a."copy_ancestors")
+      UNION ALL
+      -- a page it was copied from that has a list of its own (an older Orbit made this copy without one): everything above that page counts too
+      SELECT 1 FROM up JOIN "artifacts" x ON x."id" = up."id" JOIN "discover_holds" h ON h."kind" = 'artifact' AND h."key" = ANY(x."copy_ancestors")
+      UNION ALL
+      SELECT 1 FROM up JOIN "artifacts" x ON x."id" = up."id" WHERE up."depth" + cardinality(x."copy_ancestors") > ${MAX_COPY_DEPTH}
       UNION ALL
       SELECT 1 FROM up WHERE up."depth" > ${MAX_COPY_DEPTH}
       UNION ALL
