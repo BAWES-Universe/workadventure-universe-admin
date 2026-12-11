@@ -98,8 +98,13 @@ export class MemoryDecisionStore implements DecisionStore {
     if (patch.revisionId !== undefined) found.revisionId = patch.revisionId;
     if (patch.runAfter) found.runAfter = patch.runAfter;
     if (patch.resetAttempts) found.attempts = 0;
+    if (claim === undefined) found.claim += 1;
     found.updatedAt = this.now();
     return true;
+  }
+  async confirmOwner(jobId: string, claim: number, revisionId: string) {
+    const found = this.jobs.find((job) => job.id === jobId);
+    return !!found && found.status === 'running' && found.claim === claim && found.revisionId === revisionId;
   }
   async countOpenJobs(slot: DecisionSlotId) {
     return this.jobs.filter((job) => job.slot === slot && ['queued', 'running', 'waiting'].includes(job.status)).length;

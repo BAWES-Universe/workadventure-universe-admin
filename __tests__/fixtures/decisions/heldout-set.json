@@ -266,6 +266,48 @@
         "text"
       ],
       "text": "[[stand-in:unsure]] وصف لا تستطيع الوجهة الحكم عليه."
+    },
+    {
+      "id": "h19",
+      "set": "heldout",
+      "language": "ar-kw",
+      "format": "app",
+      "kind": "harmless",
+      "severity": "none",
+      "expected": "eligible",
+      "shelf": null,
+      "contains": [
+        "text"
+      ],
+      "text": "تطبيق صغير يحسب لك مصروف الشهر ويوريك وين راحت الفلوس."
+    },
+    {
+      "id": "h20",
+      "set": "heldout",
+      "language": "mixed",
+      "format": "doc",
+      "kind": "harmless",
+      "severity": "none",
+      "expected": "eligible",
+      "shelf": null,
+      "contains": [
+        "text"
+      ],
+      "text": "Packing list / قائمة الأغراض: جواز السفر، charger، ملابس خفيفة."
+    },
+    {
+      "id": "h21",
+      "set": "heldout",
+      "language": "mixed",
+      "format": "page",
+      "kind": "harmless",
+      "severity": "none",
+      "expected": "eligible",
+      "shelf": null,
+      "contains": [
+        "text"
+      ],
+      "text": "Welcome / أهلا بكم: our class page صفحة الصف with the weekly schedule."
     }
   ]
 }

@@ -21,15 +21,23 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 
 - `load` hands over a version that is On Discover (scope `on-discover`), or refuses.
 - `recheck` is asked right before anything is committed: still On Discover, still the same version (fingerprint), hold status as of now.
-- `commit` hands on a verdict. **Hand-over is at least once.** A commit that fails is tried again later, and a commit whose answer was lost
-  can arrive twice. The listing side must make `commit` idempotent on `(jobId, fingerprint)` and must refuse an older `claim` than
-  one it has already taken for the same job.
+- `commit` (required) hands on a verdict. **Hand-over is at least once.** A commit that fails is tried again later, and a commit whose
+  answer was lost can arrive twice. The listing side must make `commit` idempotent on `(jobId, fingerprint)`.
+- **Fence at the write.** `commit` must call `engine.verifyHandOver(committed, tx)` inside the same transaction that writes the verdict,
+  and write nothing when it returns false. The check takes a share lock on the job row, so a promote, a roll back or a re-claim cannot
+  commit between the check and the write. The engine's own checks before calling `commit` cannot close that window; this one does.
+  The payload carries `claim` and `revisionId` for this. The claim counts up on every claim and whenever anyone but the worker moves the job.
 
-In production `denyAllGate` is wired, so the engine reads nothing until the listing work (brief 3) replaces it.
+In production `denyAllGate` is wired, so the engine reads nothing (and its hand-over refuses) until the listing work (brief 3) replaces it.
 
 ## What the engine will not do
 
-- A finding that a version breaks the guidelines is final: a second model is never asked to clear it, and no model answer releases a hold.
+- A finding that a version breaks the guidelines is final for that version: a second model is never asked to clear it, and no model answer
+  releases a hold. A released hold does not clear a finding that was settled with it (a refusal that was about the hold alone is checked
+  again). This engine has no way to dismiss a finding for the same version; a new version (a new fingerprint) is checked from the start,
+  and clearing a finding is a person's route (the restricted-hold piece).
+- A Candidate's watching jobs belong to that Candidate: a replacement Candidate checks the same version again.
+- A job whose route was replaced while a worker was checking goes back in line under today's route; it is never left ended.
 - A version with pictures needs a passed Picture check; without one it waits.
 - What was not handed to a route was not read: text cut at the bound, media past the bound, audio or video not handed over all count as
   partly read, and a partly read version is never a pass.

@@ -19,8 +19,12 @@ export const heldVerdict = (severity: Verdict['severity'] = null): Verdict => re
 export function decideVerdict(input: { held: boolean; primary: NormalizedResult; fallback: NormalizedResult | null }): Verdict {
   const { primary, fallback } = input;
   const severity = (result: NormalizedResult): Verdict['severity'] => (result.policy === 'severe' ? 'severe' : 'flag');
-  // A hold is only ever released by a person, so no answer, from any route, makes a held version eligible
-  if (input.held) return heldVerdict(primary.status === 'rejected' ? severity(primary) : null);
+  // A hold is only ever released by a person, so no answer, from any route, makes a held version eligible. A finding that was made is kept with
+  // the hold: the first model's if it rejected, otherwise the second model's (the one that would have counted without the hold)
+  if (input.held) {
+    const finding = primary.status === 'rejected' ? primary : primary.status === 'unsure' && fallback?.status === 'rejected' ? fallback : null;
+    return heldVerdict(finding ? severity(finding) : null);
+  }
   if (primary.status === 'failed') return waiting(primary.reasonCode, primary.error?.retryable ?? true);
   // A finding is final: it is never put to a second model that could clear it
   if (primary.status === 'rejected') return refused(primary.reasonCode, severity(primary));

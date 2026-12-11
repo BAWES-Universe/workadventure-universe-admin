@@ -87,7 +87,9 @@ describe('M2: a worker that lost its job can no longer change it', () => {
     expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'dropped' });
     expect(world.gate.commits).toHaveLength(0);
     expect(world.store.logs).toHaveLength(0);
-    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'running', attempts: 2, claim: 2 });
+    const taken = await world.store.getJob('job-1');
+    expect(taken).toMatchObject({ status: 'running', attempts: 2 });
+    expect(taken?.claim).toBeGreaterThan(1);
   });
 
   it('a promoted-then-rolled-back route does not let the old worker commit: the job is taken again by a newer claim on the very same route', async () => {
@@ -105,7 +107,7 @@ describe('M2: a worker that lost its job can no longer change it', () => {
       reclaimed = (await world.store.claimNext('discover-check', null, world.clock.now, LEASE_MS))?.claim;
     };
     expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'dropped' });
-    expect(reclaimed).toBe(2);
+    expect(reclaimed).toBeGreaterThan(1);
     expect((await world.store.getSlot('discover-check')).liveRevisionId).toBe(firstRevision);
     expect(world.gate.commits).toHaveLength(0);
   });
@@ -427,9 +429,10 @@ describe('N3: a claim is never reused, so a revived job cannot be committed by t
     await world.store.updateJob('job-1', { status: 'failed' }, ['running'], 1);
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1'); // revived: attempts start over
     const second = await world.store.claimNext('discover-check', null, world.clock.now, LEASE_MS);
-    expect(second).toMatchObject({ attempts: 1, claim: 2 });
-    expect(await world.store.updateJob('job-1', { status: 'done' }, ['running'], 1)).toBe(false);
-    expect(await world.store.updateJob('job-1', { status: 'done' }, ['running'], 2)).toBe(true);
+    expect(second?.attempts).toBe(1);
+    expect(second?.claim).toBeGreaterThan(first?.claim as number);
+    expect(await world.store.updateJob('job-1', { status: 'done' }, ['running'], first?.claim)).toBe(false);
+    expect(await world.store.updateJob('job-1', { status: 'done' }, ['running'], second?.claim)).toBe(true);
   });
 
   it('a worker whose job was failed, revived and taken by another worker drops its answer', async () => {
@@ -443,7 +446,9 @@ describe('N3: a claim is never reused, so a revived job cannot be committed by t
     };
     expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'dropped' });
     expect(world.gate.commits).toHaveLength(0);
-    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'running', claim: 2 });
+    const taken = await world.store.getJob('job-1');
+    expect(taken).toMatchObject({ status: 'running', attempts: 1 });
+    expect(taken?.claim).toBeGreaterThan(1);
   });
 
   it('a revived Candidate job, taken a second time, is finished by the engine under the new claim (the engine must pass the claim, not the attempts)', async () => {
@@ -464,8 +469,10 @@ describe('N3: a claim is never reused, so a revived job cannot be committed by t
     // attempts is 1 and claim is 2 now: an engine that passed the attempts would be refused and drop its own answer
     expect(await world.engine.runNext('discover-check', 'shadow')).toMatchObject({ kind: 'shadow' });
     expect(updates.length).toBeGreaterThan(0);
-    expect(updates.every((claim) => claim === 2)).toBe(true);
-    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'done', attempts: 1, claim: 2 });
+    const finished = await world.store.getJob('job-1');
+    expect(finished).toMatchObject({ status: 'done', attempts: 1 });
+    expect(finished?.claim).not.toBe(finished?.attempts);
+    expect(updates.every((claim) => claim === finished?.claim)).toBe(true);
     expect(world.store.logs).toHaveLength(1);
   });
 });

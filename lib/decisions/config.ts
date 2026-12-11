@@ -106,9 +106,19 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
     }
   }
 
+  const POINTERS = ['liveRevisionId', 'candidateRevisionId', 'previousLiveRevisionId'] as const;
+
   async function view(slot: DecisionSlotId): Promise<SlotView> {
-    const record = await store.getSlot(slot);
-    const revisions = await store.listRevisions(slot);
+    // The pointers and the states of the settings are read as one picture: the pointers are read again after the states, and if a promote or a
+    // roll back moved them in between, the whole read is made again (a few times), so a response never mixes before and after
+    let record = await store.getSlot(slot);
+    let revisions = await store.listRevisions(slot);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const again = await store.getSlot(slot);
+      if (POINTERS.every((key) => again[key] === record[key])) break;
+      record = again;
+      revisions = await store.listRevisions(slot);
+    }
     const byId = new Map(revisions.map((revision) => [revision.id, revision]));
     const pick = (revisionId: string | null) => (revisionId && byId.get(revisionId) ? toView(byId.get(revisionId) as RevisionRecord) : null);
     const events = await store.listEvents(slot, 20);
@@ -221,9 +231,10 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
       if (!moved) return fail('changed', 409, 'The settings changed. Look again and promote again.');
       if (!(await tx.updateRevision(candidate.id, { state: 'live' }, 'candidate')) || (record.liveRevisionId && !(await tx.updateRevision(record.liveRevisionId, { state: 'retired' }, 'live')))) return fail('changed', 409, 'The settings changed. Look again and promote again.');
       await tx.addEvent({ slot, revisionId: candidate.id, action: 'promote', actorId, evidence: { note: evidence, validation: candidate.validation, replaced: record.liveRevisionId } });
-      return { replacedLive: record.liveRevisionId };
+      return { replacedLive: record.liveRevisionId, promoted: candidate.id };
     });
-    await repin(slot, { replacedLive: changed.replacedLive });
+    // The watching jobs of the Candidate that just went live have nothing left to watch
+    await repin(slot, { replacedLive: changed.replacedLive, replacedCandidate: changed.promoted });
     return view(slot);
   }
 
@@ -239,7 +250,7 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
       // Both states move with the pointers, or nothing does (the transaction is undone)
       if (!(await tx.updateRevision(record.liveRevisionId, { state: 'retired' }, 'live')) || !(await tx.updateRevision(previous.id, { state: 'live' }, 'retired'))) return fail('changed', 409, 'The settings changed. Look again and roll back again.');
       await tx.addEvent({ slot, revisionId: previous.id, action: 'rollback', actorId, evidence: { note, from: record.liveRevisionId } });
-      return { replacedLive: record.liveRevisionId };
+      return { replacedLive: record.liveRevisionId, promoted: null };
     });
     await repin(slot, { replacedLive: changed.replacedLive });
     return view(slot);

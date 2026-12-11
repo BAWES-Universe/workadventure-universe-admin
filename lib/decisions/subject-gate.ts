@@ -26,8 +26,10 @@ export interface GateCurrent {
 
 export interface CommittedVerdict {
   jobId: string;
-  /** The claim the worker handing this over took (it only goes up). */
+  /** The claim the worker handing this over took (it only goes up, and it goes up again whenever the job is moved by anyone but that worker). */
   claim: number;
+  /** The route (revision) the verdict came from: the job must still be pinned to it when the verdict is written. */
+  revisionId: string;
   slot: DecisionSlotId;
   subjectRef: string;
   fingerprint: string;
@@ -38,11 +40,17 @@ export interface SubjectGate {
   load(subjectRef: string, purpose: GatePurpose): Promise<GateLoad>;
   recheck(subjectRef: string): Promise<GateCurrent>;
   /**
-   * Hands a live verdict (eligible or not_listed) to whoever lists things. The hand-over is AT LEAST ONCE: a worker that dies after this
-   * succeeds, or whose call outlasts its deadline, is followed by another that hands the same job over again. So this must be idempotent on
-   * (jobId, fingerprint), and it should refuse a verdict whose claim is older than the job's current claim.
+   * Hands a live verdict (eligible or not_listed) to whoever lists things. Required: a gate that cannot take a verdict must not be given
+   * versions to check, because a job would otherwise end as done with nothing delivered.
+   *
+   * The hand-over is AT LEAST ONCE: a worker that dies after this succeeds, or whose call outlasts its deadline, is followed by another
+   * that hands the same job over again. So this must be idempotent on (jobId, fingerprint).
+   *
+   * It must also be FENCED at the point of writing: inside the same transaction that writes the verdict, call `engine.verifyHandOver(committed,
+   * tx)` and write nothing (throw) when it says no. That check takes a share lock on the job row, so a promote, a roll back or a re-claim
+   * cannot slip in between the check and the write. A check made earlier, or by the engine alone, cannot close that window.
    */
-  commit?(committed: CommittedVerdict): Promise<void>;
+  commit(committed: CommittedVerdict): Promise<void>;
 }
 
 /** What runs until the listing core wires the real gate: nothing is On Discover as far as the engine can tell, so nothing is read. */
@@ -53,5 +61,9 @@ export const denyAllGate: SubjectGate = {
   async recheck(subjectRef) {
     void subjectRef;
     return { eligible: false, fingerprint: '', held: false };
+  },
+  async commit() {
+    // Nothing is ever loaded through this gate, so there is nothing to hand on
+    throw new Error('deny_all_gate');
   },
 };

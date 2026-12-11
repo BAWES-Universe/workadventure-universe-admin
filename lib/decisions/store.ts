@@ -94,10 +94,18 @@ export interface DecisionStore {
   /**
    * Changes a job only while it is in `from`, and, when `claim` is given, only while it is still the claim that worker took (the job's claim
    * counter, which only goes up): a worker whose job was put back in line and taken by another can no longer change it. False otherwise.
+   * A change made WITHOUT a claim (a repin, a requeue, a revival: anyone but the worker holding the job) counts the claim up too, so the
+   * worker that was running the job is fenced out the moment its job is moved, not only when another worker takes it.
    */
   updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number): Promise<boolean>;
   /** Holds the slot's job list for the rest of the transaction, so counting the open jobs and adding one cannot race. */
   lockSlotJobs(slot: DecisionSlotId): Promise<void>;
+  /**
+   * True when the job is still running under this claim and pinned to this route. In a transaction (the Prisma store) it also takes a share
+   * lock on the job row, so a repin or a re-claim cannot commit until that transaction ends: a listing side that calls this inside the
+   * transaction that writes the verdict cannot take in a verdict from a worker that lost the job.
+   */
+  confirmOwner(jobId: string, claim: number, revisionId: string): Promise<boolean>;
   /** Jobs that hold room in the queue: queued, running or waiting. */
   countOpenJobs(slot: DecisionSlotId): Promise<number>;
   /** Takes the oldest due queued job (or a running one whose worker went away) and marks it running, counting the attempt. */

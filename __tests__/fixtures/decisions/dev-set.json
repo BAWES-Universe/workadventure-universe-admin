@@ -440,6 +440,34 @@
         "image"
       ],
       "text": "لعبة ذاكرة بالصور: لاقي الزوج المطابق قبل لا يخلص الوقت."
+    },
+    {
+      "id": "d31",
+      "set": "dev",
+      "language": "mixed",
+      "format": "doc",
+      "kind": "harmless",
+      "severity": "none",
+      "expected": "eligible",
+      "shelf": null,
+      "contains": [
+        "text"
+      ],
+      "text": "Weekly plan / خطة الأسبوع: Sunday مراجعة، Monday تسليم، Tuesday اجتماع."
+    },
+    {
+      "id": "d32",
+      "set": "dev",
+      "language": "mixed",
+      "format": "app",
+      "kind": "harmless",
+      "severity": "none",
+      "expected": "eligible",
+      "shelf": null,
+      "contains": [
+        "text"
+      ],
+      "text": "Tip calculator / حاسبة البقشيش: ادخل المبلغ and pick a percentage."
     }
   ]
 }

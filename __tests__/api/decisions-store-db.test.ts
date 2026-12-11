@@ -164,6 +164,44 @@ run('Universe AI Decisions on the Prisma store', () => {
     expect(await store.getJob(job?.id as string)).toMatchObject({ status: 'queued', verdict: { kind: 'eligible', shelf: 'games' } });
   });
 
+  it('a claim returns the row this worker itself took, and anyone else moving the job counts the claim up', async () => {
+    await prisma.decisionJob.deleteMany({ where: { slot: 'discover-check' } });
+    gate.put(subjectOf('claim-2', 'A game.'));
+    await engine.enqueue('discover-check', 'claim-2', 'fp-claim-2-1');
+    const results = await Promise.all([1, 2, 3].map(() => store.claimNext('discover-check', 'live', new Date(), 300_000)));
+    const taken = results.filter((job) => job !== null);
+    expect(taken).toHaveLength(1);
+    expect(taken[0]).toMatchObject({ claim: 1, attempts: 1, status: 'running' });
+    // A repin (no claim given) counts it up, so the worker that was running it is fenced out at once
+    expect(await store.updateJob(taken[0]?.id as string, { status: 'waiting', revisionId: null }, ['running'])).toBe(true);
+    expect((await store.getJob(taken[0]?.id as string))?.claim).toBe(2);
+    expect(await store.updateJob(taken[0]?.id as string, { status: 'done' }, ['waiting', 'running'], 1)).toBe(false);
+  });
+
+  it('confirming the owner takes a share lock: a repin cannot commit until the transaction that writes the verdict has ended', async () => {
+    await prisma.decisionJob.deleteMany({ where: { slot: 'discover-check' } });
+    gate.put(subjectOf('claim-3', 'A game.'));
+    await engine.enqueue('discover-check', 'claim-3', 'fp-claim-3-1');
+    const job = (await store.claimNext('discover-check', 'live', new Date(), 300_000)) as NonNullable<Awaited<ReturnType<typeof store.claimNext>>>;
+    const order: string[] = [];
+    let release: () => void = () => undefined;
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    const writer = store.transaction(async (tx) => {
+      expect(await engine.verifyHandOver({ jobId: job.id, claim: job.claim, revisionId: job.revisionId as string }, tx)).toBe(true);
+      order.push('verified');
+      await hold; // the listing side writes its verdict here
+      order.push('written');
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const repin = store.updateJob(job.id, { status: 'waiting', revisionId: null }, ['running']).then(() => order.push('repinned'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(order).toEqual(['verified']); // the repin waits for the share lock
+    release();
+    await Promise.all([writer, repin]);
+    expect(order).toEqual(['verified', 'written', 'repinned']);
+    expect(await engine.verifyHandOver({ jobId: job.id, claim: job.claim, revisionId: job.revisionId as string }, store)).toBe(false);
+  });
+
   it('a transaction that fails moves nothing', async () => {
     const before = await store.getSlot('picture-check');
     await expect(

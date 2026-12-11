@@ -135,6 +135,8 @@ function build(db: Db): DecisionStore {
           ...(patch.runAfter ? { runAfter: patch.runAfter } : {}),
           ...(patch.resetAttempts ? { attempts: 0 } : {}),
           ...(patch.verdict !== undefined ? { verdict: json(patch.verdict) } : {}),
+          // Moved by anyone but the worker holding it: that worker is fenced out from now on
+          ...(claim === undefined ? { claim: { increment: 1 } } : {}),
         },
       });
       return result.count === 1;
@@ -154,16 +156,19 @@ function build(db: Db): DecisionStore {
         take: 5,
       });
       for (const candidate of candidates) {
-        const won = await db.decisionJob.updateMany({
+        // The row this worker's own update produced, in the same statement: a later claim by someone else can never be read as ours
+        const won = await db.decisionJob.updateManyAndReturn({
           where: { id: candidate.id, status: candidate.status, updatedAt: candidate.updatedAt },
           data: { status: 'running', attempts: { increment: 1 }, claim: { increment: 1 } },
         });
-        if (won.count === 1) {
-          const row = await db.decisionJob.findUnique({ where: { id: candidate.id } });
-          if (row) return toJob(row);
-        }
+        if (won.length === 1) return toJob(won[0]);
       }
       return null;
+    },
+    async confirmOwner(jobId, claim, revisionId) {
+      // FOR SHARE: inside a transaction this keeps the row from being moved or re-claimed until that transaction ends
+      const rows = await db.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "decision_jobs" WHERE "id" = ${jobId} AND "claim" = ${claim} AND "revision_id" = ${revisionId} AND "status" = 'running' FOR SHARE`;
+      return rows.length === 1;
     },
     async listWaiting(slot, mode) {
       return (await db.decisionJob.findMany({ where: { slot, mode, status: 'waiting' }, orderBy: { createdAt: 'asc' } })).map(toJob);

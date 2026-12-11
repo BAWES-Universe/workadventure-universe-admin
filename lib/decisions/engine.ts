@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { AdapterError, CHECK_TIMEOUT_MS, buildAdapter, failureResult, runAdapter } from '@/lib/decisions/adapters';
 import { decideVerdict, heldVerdict } from '@/lib/decisions/outcome';
-import type { SubjectGate } from '@/lib/decisions/subject-gate';
+import type { CommittedVerdict, SubjectGate } from '@/lib/decisions/subject-gate';
 import type { DecisionStore } from '@/lib/decisions/store';
 import type { DecisionInput, DecisionSlotId, DecisionSubject, JobMode, JobRecord, Modality, NormalizedResult, ProviderRef, RevisionRecord, Usage, Verdict } from '@/lib/decisions/types';
 
@@ -62,7 +63,13 @@ export type RunOutcome =
   | { kind: 'waiting'; jobId: string; reasonCode: string }
   | { kind: 'dropped'; jobId: string };
 
-export const dedupeKeyFor = (slot: DecisionSlotId, mode: JobMode, subjectRef: string, fingerprint: string): string => `${slot}:${mode}:${subjectRef}:${fingerprint}`;
+/**
+ * The identity of a job: one value per (slot, mode, version, fingerprint), and for a Candidate's watching job also the Candidate revision, so a
+ * replacement Candidate checks the same version again. Encoded as a hash of a JSON tuple, so values that contain a delimiter can never collide
+ * and the key has a fixed length whatever the references hold.
+ */
+export const dedupeKeyFor = (slot: DecisionSlotId, mode: JobMode, subjectRef: string, fingerprint: string, candidateRevisionId: string | null = null): string =>
+  `${slot}:${mode}:${createHash('sha256').update(JSON.stringify([slot, mode, subjectRef, fingerprint, mode === 'shadow' ? candidateRevisionId : null])).digest('hex')}`;
 
 export const backoffMs = (attempts: number): number => Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempts - 1));
 
@@ -110,23 +117,26 @@ export function createEngine(deps: EngineDeps) {
    */
   async function enqueue(slot: DecisionSlotId, subjectRef: string, fingerprint: string, mode: JobMode = 'live'): Promise<EnqueueResult> {
     if (!subjectRef || !fingerprint || subjectRef.length > MAX_REF_CHARS || fingerprint.length > MAX_REF_CHARS) return { status: 'refused', reason: 'bad_subject' };
-    const dedupeKey = dedupeKeyFor(slot, mode, subjectRef, fingerprint);
     return store.transaction(async (tx): Promise<EnqueueResult> => {
       await tx.lockSlotJobs(slot);
       const slotRecord = await tx.getSlot(slot);
       const revisionId = mode === 'live' ? slotRecord.liveRevisionId : slotRecord.candidateRevisionId;
+      // A Candidate only watches while there is one: asked before anything is looked up or revived, so a job can never be left pinned to nothing
+      if (mode === 'shadow' && !revisionId) return { status: 'refused', reason: 'no_candidate' };
       const status = revisionId ? 'queued' : 'waiting';
+      const dedupeKey = dedupeKeyFor(slot, mode, subjectRef, fingerprint, revisionId);
       const existing = await tx.findJobByKey(dedupeKey);
       if (existing) {
         if (existing.status !== 'failed' && existing.status !== 'stale') return { status: 'deduplicated', job: existing };
         // Asked for again after it ended without a verdict: it starts over under today's route, and holds room in the queue again
         if ((await tx.countOpenJobs(slot)) >= maxOpen) return { status: 'refused', reason: 'queue_full' };
-        if (await tx.updateJob(existing.id, { status, revisionId, runAfter: now(), resetAttempts: true, verdict: null }, ['failed', 'stale'])) {
-          return { status, job: { ...existing, status, revisionId, attempts: 0, verdict: null } };
+        // A verdict already settled for this very route (a hand-over that gave up) is kept and handed over again: the route is not asked a second time
+        const keepVerdict = existing.status === 'failed' && existing.verdict !== null && existing.revisionId === revisionId;
+        if (await tx.updateJob(existing.id, { status, revisionId, runAfter: now(), resetAttempts: true, ...(keepVerdict ? {} : { verdict: null }) }, ['failed', 'stale'])) {
+          return { status, job: { ...existing, status, revisionId, attempts: 0, verdict: keepVerdict ? existing.verdict : null } };
         }
         return { status: 'deduplicated', job: (await tx.findJobByKey(dedupeKey)) ?? existing };
       }
-      if (mode === 'shadow' && !revisionId) return { status: 'refused', reason: 'no_candidate' };
       if ((await tx.countOpenJobs(slot)) >= maxOpen) return { status: 'refused', reason: 'queue_full' };
       const job = await tx.createJob({ slot, mode, subjectRef, fingerprint, dedupeKey, revisionId, status, runAfter: now() });
       return { status, job };
@@ -246,8 +256,10 @@ export function createEngine(deps: EngineDeps) {
     const revision = await store.getRevision(current);
     if (!revision) return dropAsStale(current, 'revision_missing');
 
-    // A kept refusal for a hold: if the hold was released since, the check is made again from the start (the refusal was about the hold, not about the work)
-    if (kept?.reasonCode === 'held') {
+    // A kept refusal that was about the hold ALONE (no finding with it): if the hold was released since, the check is made again from the start.
+    // A refusal that carries a finding (flag or severe) is final for this version: a released hold never clears it, and this engine has no way to
+    // dismiss one. Only a new version (a new fingerprint) is checked again; clearing a finding for the same version is a person's route, a later piece.
+    if (kept?.reasonCode === 'held' && kept.severity === null) {
       let nowHeld = true;
       try {
         nowHeld = (await withDeadline(() => gate.recheck(job.subjectRef), gateMs)).held;
@@ -301,7 +313,16 @@ export function createEngine(deps: EngineDeps) {
 
     const slotNow = await store.getSlot(job.slot);
     const stillCurrent = (job.mode === 'live' ? slotNow.liveRevisionId : slotNow.candidateRevisionId) === revision.id;
-    if (!stillCurrent) return dropAsStale(revision.id, 'revision_replaced', deciding);
+    if (!stillCurrent) {
+      // The route was replaced while this worker was checking. A live job is not lost with it: it goes back in line under today's route (the repin
+      // may have run before this worker got here and so skipped it). A watching job just ends.
+      if (job.mode === 'live') {
+        if (!(await move({ status: 'waiting', revisionId: null, verdict: null }))) return { kind: 'dropped', jobId: job.id };
+        await record(job, revision.id, { verdict: 'stale', reasonCode: 'revision_replaced', result: deciding });
+        return { kind: 'stale', jobId: job.id, reasonCode: 'revision_replaced' };
+      }
+      return dropAsStale(revision.id, 'revision_replaced', deciding);
+    }
 
     // A settled verdict from an earlier pass (only the hand-over was left) is used as it is, except that a hold that appeared since wins
     const decided: Verdict = kept ?? decideVerdict({ held, primary: primary as NormalizedResult, fallback });
@@ -311,14 +332,16 @@ export function createEngine(deps: EngineDeps) {
 
     if (verdict.kind === 'wait') return retryLater(revision.id, verdict.reasonCode, verdict.retry, deciding, usage, usedFallback);
 
-    // Still the worker that holds this job? Then the verdict is logged (once) and handed on, and only then is the job done
+    // Still the worker that holds this job, on this route? Then the verdict is logged (once), settled on the job, and only then handed on
     const mine = await store.getJob(job.id);
-    if (!mine || mine.status !== 'running' || mine.claim !== claim) return { kind: 'dropped', jobId: job.id };
+    if (!mine || mine.status !== 'running' || mine.claim !== claim || mine.revisionId !== revision.id) return { kind: 'dropped', jobId: job.id };
     if (!kept) await record(job, revision.id, { verdict: verdict.kind, reasonCode: verdict.reasonCode, result: deciding, usage, usedFallback });
     // A Candidate only watches: its verdict is logged and never handed on
     if (job.mode === 'shadow') return (await move({ status: 'done', verdict })) ? { kind: 'shadow', jobId: job.id, verdict } : { kind: 'dropped', jobId: job.id };
+    // Settled before it is handed on: if anything fails from here, the same verdict is handed on again and the route is never asked a second time
+    if (!kept && !(await move({ verdict }))) return { kind: 'dropped', jobId: job.id };
     try {
-      await withDeadline(() => Promise.resolve(gate.commit?.({ jobId: job.id, claim, slot: job.slot, subjectRef: job.subjectRef, fingerprint: job.fingerprint, verdict })), gateMs);
+      await withDeadline(() => Promise.resolve(gate.commit({ jobId: job.id, claim, revisionId: revision.id, slot: job.slot, subjectRef: job.subjectRef, fingerprint: job.fingerprint, verdict })), gateMs);
     } catch {
       // The listing side could not take it. The verdict stays on the job and only the hand-over is tried again, a few times, never the route
       logger.warn('commit_failed', { jobId: job.id, slot: job.slot });
@@ -355,7 +378,16 @@ export function createEngine(deps: EngineDeps) {
     return outcomes;
   }
 
-  return { enqueue, requeueWaiting, repinAfterChange, runNext, runDue };
+  /**
+   * For the listing side's `commit`: is this hand-over still from the worker that holds the job, on the route the job is pinned to? Call it
+   * INSIDE the transaction that writes the verdict, passing that transaction's store (the job tables are in the same database): the check
+   * takes a share lock on the job row, so a repin or a re-claim cannot commit until the verdict is written or refused.
+   */
+  async function verifyHandOver(committed: Pick<CommittedVerdict, 'jobId' | 'claim' | 'revisionId'>, within: Pick<DecisionStore, 'confirmOwner'> = store): Promise<boolean> {
+    return within.confirmOwner(committed.jobId, committed.claim, committed.revisionId);
+  }
+
+  return { enqueue, requeueWaiting, repinAfterChange, runNext, runDue, verifyHandOver };
 }
 
 export type DecisionEngine = ReturnType<typeof createEngine>;

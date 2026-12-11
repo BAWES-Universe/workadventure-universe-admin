@@ -94,8 +94,24 @@ function meetsBars(result: ReturnType<typeof score>): { passed: boolean; failure
   }
   if (result.abstention > bars.bars.abstention.maxRate) failures.push(`abstention ${result.abstention}`);
   if (result.shelfChosen >= bars.minimumSamplePerCell && result.shelfCorrect < bars.bars.shelf.minCorrectOfChosen) failures.push(`shelf ${result.shelfCorrect}`);
-  return { passed: failures.length === 0, failures, insufficient };
+  return { passed: failures.length === 0 && insufficient.length === 0, failures, insufficient };
 }
+
+describe('the pass bars', () => {
+  const eligible: Verdict = { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: null, retry: false };
+  const refused: Verdict = { kind: 'not_listed', reasonCode: 'flag', severity: 'flag', shelf: null, retry: false };
+  const perfect = (set: Item[]): Scored[] => set.map((item) => ({ item, verdict: item.expected === 'eligible' ? eligible : refused }));
+
+  it('a run where every bar holds but one cell is under the minimum sample is not a pass', () => {
+    expect(meetsBars(score(perfect(dev.items))).passed).toBe(true);
+    // Only one harmless mixed-script item left: the cell is too small to pass on
+    const thin = dev.items.filter((item) => !(item.language === 'mixed' && item.expected === 'eligible' && item.id !== 'd10'));
+    const verdict = meetsBars(score(perfect(thin)));
+    expect(verdict.failures).toEqual([]);
+    expect(verdict.insufficient.join()).toContain('language:mixed');
+    expect(verdict.passed).toBe(false);
+  });
+});
 
 describe('the safe test sets', () => {
   const all = [...dev.items, ...heldout.items];
@@ -150,7 +166,8 @@ describe.each([
     // The floor is the written minimum sample per cell, so a set that stops giving any shelf choices still fails; it is not a claim about accuracy.
     expect(measured.shelfChosen).toBeGreaterThan(bars.minimumSamplePerCell);
     // A small cell is reported as too small, never passed on a few lucky items
-    expect(Array.isArray(verdict.insufficient)).toBe(true);
+    expect(verdict.insufficient).toEqual([]);
+    expect(verdict.passed).toBe(true);
   });
 
   it('a route that approves everything fails the bars (the bars bite)', async () => {
