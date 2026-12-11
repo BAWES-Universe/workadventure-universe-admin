@@ -160,15 +160,120 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await runOf(two)).toEqual({});
   });
 
-  it('with one key excepted it clears every other key and leaves that key\'s row untouched (the key the move already cleared)', async () => {
+  it('a check that replaces the key\'s model moves the followers\' assignment number in the same step, so a late report of the old model is dropped, and the explicit Brick\'s number stays', async () => {
     const sara = await person('sara');
-    const one = await keyOf(sara.id);
-    const two = await keyOf(sara.id);
-    const brick = await createBrick({ ownerId: sara.id, name: 'Excepted' });
-    for (const providerId of [one, two]) await stale(providerId, brick.id);
-    await clearBricksRefusals([brick.id], prisma, { exceptKey: one });
-    expect(await runOf(one)).toEqual({ [brick.id]: 1 });
-    expect(await runOf(two)).toEqual({});
+    const providerId = await keyOf(sara.id);
+    const follower = await createBrick({ ownerId: sara.id, name: 'Follows too' });
+    const explicit = await createBrick({ ownerId: sara.id, name: 'Explicit' });
+    await putOn(providerId, follower.id, explicit.id);
+    await prisma.bot.update({ where: { id: explicit.id }, data: { aiModel: 'gpt-y' } });
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    const revOf = async (id: string) => (await prisma.bot.findUniqueOrThrow({ where: { id } })).aiAssignmentRev;
+    const before = { follower: await revOf(follower.id), explicit: await revOf(explicit.id) };
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-z'], facts: {} });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockResolvedValueOnce({ ok: true });
+    await checkAndRecord({ ...(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })), apiKeyEncrypted: null });
+    expect(await revOf(follower.id)).toBe(before.follower + 1);
+    expect(await revOf(explicit.id)).toBe(before.explicit);
+    // The follower was refused on the old model before the check; the report reaches Orbit after it, naming the number it went out on
+    await recordReply(providerId, { ok: false, status: 400 }, follower.id, 'gpt-z', before.follower);
+    expect(await runOf(providerId)).toEqual({});
+    await recordReply(providerId, { ok: false, status: 400 }, follower.id, 'gpt-z', before.follower + 1);
+    expect(await runOf(providerId)).toEqual({ [follower.id]: 1 });
+  });
+
+  it('a refusal while the key is Down is not counted (the key is already the problem), and a report naming an older assignment number is dropped, a matching one counted', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Numbered' });
+    await putOn(key, brick.id);
+    const rev = (await prisma.bot.findUniqueOrThrow({ where: { id: brick.id } })).aiAssignmentRev;
+    await prisma.botsAiProvider.update({ where: { providerId: key }, data: { downSince: NOW, downReason: 'stopped' } });
+    await recordReply(key, { ok: false, status: 400 }, brick.id, 'gpt-x', rev);
+    expect(await runOf(key)).toEqual({});
+    await prisma.botsAiProvider.update({ where: { providerId: key }, data: { downSince: null, downReason: null } });
+    await recordReply(key, { ok: false, status: 400 }, brick.id, 'gpt-x', rev + 7);
+    expect(await runOf(key)).toEqual({});
+    await recordReply(key, { ok: false, status: 400 }, brick.id, 'gpt-x', rev);
+    expect(await runOf(key)).toEqual({ [brick.id]: 1 });
+    // A working reply for an older number clears nothing of the run the Brick has now; the right number does
+    await recordReply(key, { ok: true }, brick.id, 'gpt-x', rev + 7);
+    expect(await runOf(key)).toEqual({ [brick.id]: 1 });
+    await recordReply(key, { ok: true }, brick.id, 'gpt-x', rev);
+    expect(await runOf(key)).toEqual({});
+  });
+
+  it('a refusal that was read while the key was Working but lands after it was marked Down changes nothing (decided in the statement, under the key\'s row)', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Late' });
+    await putOn(key, brick.id);
+    let keyHeld!: () => void;
+    const held = new Promise<void>((resolve) => { keyHeld = resolve; });
+    let finish!: () => void;
+    const mayFinish = new Promise<void>((resolve) => { finish = resolve; });
+    const marking = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${key} FOR UPDATE`;
+      keyHeld();
+      await mayFinish;
+      await tx.botsAiProvider.update({ where: { providerId: key }, data: { downSince: NOW, downReason: 'stopped' } });
+    });
+    await held;
+    // The report reads the key (still Working) and then waits for the key's row
+    const late = recordReply(key, { ok: false, status: 400 }, brick.id, 'gpt-x');
+    await waitUntilBlockedOnLock();
+    finish();
+    await Promise.all([marking, late]);
+    expect(await runOf(key)).toEqual({});
+  });
+
+  it('a working reply takes the key\'s row first, so one that arrives while the key\'s model is being saved waits for the save and sees the new model', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Succeeds' });
+    await putOn(key, brick.id);
+    await stale(key, brick.id, 2);
+    let keyHeld!: () => void;
+    const held = new Promise<void>((resolve) => { keyHeld = resolve; });
+    let finishSave!: () => void;
+    const mayFinish = new Promise<void>((resolve) => { finishSave = resolve; });
+    // The save of a new model: the key's row held, the Brick moved to the model, committed last
+    const save = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${key} FOR UPDATE`;
+      await tx.bot.update({ where: { id: brick.id }, data: { aiModel: 'gpt-new' } });
+      keyHeld();
+      await mayFinish;
+    });
+    await held;
+    // The old model answered fine just now: its report must wait, and then find it is not the Brick's model any more
+    const late = recordReply(key, { ok: true }, brick.id, 'gpt-x');
+    await waitUntilBlockedOnLock();
+    finishSave();
+    await Promise.all([save, late]);
+    expect(await runOf(key)).toEqual({ [brick.id]: 2 });
+  });
+
+  it('deleting a Brick that has no run still takes its key\'s row, so a refusal in flight cannot slip in after the delete', async () => {
+    const sara = await person('sara');
+    const key = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Quiet' });
+    await putOn(key, brick.id);
+    let keyHeld!: () => void;
+    const held = new Promise<void>((resolve) => { keyHeld = resolve; });
+    let release!: () => void;
+    const mayRelease = new Promise<void>((resolve) => { release = resolve; });
+    const refusing = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${key} FOR UPDATE`;
+      keyHeld();
+      await mayRelease;
+    });
+    await held;
+    // The delete finds no run anywhere, yet it must wait for whoever holds the key it runs on
+    const deleting = deleteBrick(brick.id, sara.id, NOW);
+    await waitUntilBlockedOnLock();
+    release();
+    await Promise.all([refusing, deleting]);
+    expect(await prisma.bot.findUniqueOrThrow({ where: { id: brick.id } })).toMatchObject({ deletedAt: expect.any(Date) });
   });
 
   it('a save of the Brick and an edit of its key at the same moment never deadlock: the save takes the key rows before the Brick\'s row, as the edit takes its key and then its Bricks', async () => {

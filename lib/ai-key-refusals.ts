@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
 /**
@@ -10,21 +11,73 @@ export async function clearBrickRefusals(botId: string, db: Pick<typeof prisma, 
 
 /**
  * The same for several Bricks at once (a key's model changed and its Bricks moved with it): one statement. `onlyKey` touches that key's row
- * alone (the move's transaction already holds that row, so it takes no other lock and two edits on two keys cannot wait on each other);
- * `exceptKey` is the opposite, every key but that one (the stale runs on other keys, after the move has already cleared its own row); with
- * neither, every key. `db` is the transaction the move runs in, so a Brick never sits on its new model with the run it had on the old one.
+ * alone (the move's transaction already holds that row, so it takes no other lock and two edits on two keys cannot wait on each other); with
+ * no scope, every key. `db` is the transaction the move runs in, so a Brick never sits on its new model with the run it had on the old one,
+ * and a count the new choice records is never taken out by a clean-up that comes after the move.
  */
-export async function clearBricksRefusals(botIds: string[], db: Pick<typeof prisma, '$executeRaw'> = prisma, scope: { onlyKey?: string; exceptKey?: string } = {}): Promise<void> {
+export async function clearBricksRefusals(botIds: string[], db: Pick<typeof prisma, '$executeRaw'> = prisma, scope: { onlyKey?: string } = {}): Promise<void> {
   if (botIds.length === 0) return;
   if (scope.onlyKey) {
     await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botIds}::text[] WHERE "provider_id" = ${scope.onlyKey} AND jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
     return;
   }
-  if (scope.exceptKey) {
-    await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botIds}::text[] WHERE "provider_id" <> ${scope.exceptKey} AND jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
-    return;
-  }
   await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botIds}::text[] WHERE jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
+}
+
+/**
+ * The Bricks that follow a key's check model (no model of their own) have a new effective model when it is replaced: in the same step their
+ * runs go and their choice's number goes up, so a refusal reported on the old model never counts for the new one. `db` is the transaction
+ * that holds the key's row (it just updated it), so this takes no other lock.
+ */
+export async function forgetFollowersOfCheckModel(db: Pick<typeof prisma, 'bot' | '$executeRaw'>, key: { providerId: string; ownerId: string | null }): Promise<void> {
+  const following = await db.bot.findMany({ where: { aiProviderRef: key.providerId, roomId: null, aiModel: null, deletedAt: null, ownerId: key.ownerId }, select: { id: true } });
+  const ids = following.map((brick) => brick.id);
+  if (ids.length === 0) return;
+  await db.bot.updateMany({ where: { id: { in: ids } }, data: { aiAssignmentRev: { increment: 1 } } });
+  await clearBricksRefusals(ids, db, { onlyKey: key.providerId });
+}
+
+/**
+ * A key's check model is replaced by `model` (it went, or another one answered): the key's row, only while it still has the model it was read
+ * with, and the Bricks that follow it, all in one transaction (see forgetFollowersOfCheckModel). The number of rows the key's save changed:
+ * 0 means someone changed the model meanwhile, and theirs stands.
+ */
+export async function replaceCheckModelOfKey(
+  key: { providerId: string; ownerId: string | null; model?: string | null },
+  model: string,
+  data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
+): Promise<number> {
+  return prisma.$transaction(async (tx) => {
+    const saved = await tx.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null }, data: { model, ...data } });
+    // A check that leaves the model as it was changes nobody's choice
+    if (saved.count > 0 && (key.model ?? null) !== model) await forgetFollowersOfCheckModel(tx, key);
+    return saved.count;
+  });
+}
+
+/** Thrown inside a transaction that took the keys' rows for a Brick that has moved to another key since: the transaction rolls back and goes round with the key it is on now. */
+export class KeyMoved extends Error {
+  constructor(readonly now: string | null) {
+    super('The Brick moved to another key while its keys were being taken');
+  }
+}
+
+/**
+ * Runs `attempt` with the key the Brick is on now to take before its row (`lockKeysOfRun`'s `alsoKey`, so a key with no run yet is taken too: a
+ * refusal that is the Brick's first on it holds the key's row and waits for the Brick's, and a delete that holds the Brick's row and waits for the
+ * key's would end one of them as a deadlock). The attempt checks the key against the Brick's row once it holds it and throws KeyMoved when it
+ * moved; it goes round again with the new key, never more than three times.
+ */
+export async function whileKeyMoves<T>(botId: string, attempt: (lockRef: string | null) => Promise<T>): Promise<T> {
+  let ref = (await prisma.bot.findUnique({ where: { id: botId }, select: { aiProviderRef: true } }))?.aiProviderRef ?? null;
+  for (let round = 1; ; round += 1) {
+    try {
+      return await attempt(ref);
+    } catch (error) {
+      if (!(error instanceof KeyMoved) || round >= 3) throw error;
+      ref = error.now;
+    }
+  }
 }
 
 /**

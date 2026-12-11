@@ -311,6 +311,8 @@ export async function createRequest(
         toolFingerprint: input.toolFingerprint,
         policyRevision: input.policyRevision,
         connectionRef,
+        // Decided in the query, before the ten are taken: ten newer plain cards would otherwise hide the card that covers workflows, and a repeat would make a second one
+        coversWorkflows: input.coversWorkflows === true,
         status: 'waiting',
         reviewExpiresAt: { gt: now },
       },
@@ -318,7 +320,7 @@ export async function createRequest(
       orderBy: { createdAt: 'desc' },
       take: 10,
     });
-    const joined = waiting.find((row) => canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null) && row.coversWorkflows === (input.coversWorkflows === true));
+    const joined = waiting.find((row) => canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null));
     if (joined) return { action: toView(joined), created: false };
     // Its own wait, set by a super admin: whatever the bot server says about a chat card's wait does not apply here
     waitMinutes = (await getBrickLimits()).scheduledCardWait;

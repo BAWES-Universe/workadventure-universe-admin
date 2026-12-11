@@ -900,6 +900,10 @@ model Bot {
   // The model the bot replies with when it runs on a person's own key (#575): one of that key's models, and one its lend
   // allows. Null = the key's check model (BotsAiProvider.model). Not read for Universe AI or a server provider.
   aiModel             String?  @map("ai_model") @db.VarChar(255)
+  // Which choice of key and model the bot is on: goes up by one each time what it replies with changes (a move to another key or model, the
+  // key's model it follows being replaced, a move to Universe AI). A Brick's run of refused replies counts only a report that names the same
+  // number, so a late report from before it moved away and back never counts for the choice it is on now.
+  aiAssignmentRev     Int      @default(0) @map("ai_assignment_rev")
   // How long the bot waits for a tool to answer, in seconds. Null = the bot server's default (90 s).
   toolTimeoutSeconds  Int?     @map("tool_timeout_seconds")
   // The companion (pet) that walks with the bot: a companion texture id from the room's companion list, or none.
@@ -963,6 +967,7 @@ model Bot {
   accessRules BotAccessRule[]
   replyLimitHits BotReplyLimitHit[]
   files          BotFile[]
+  fileReviews    FileReview[]
   fileCounter    BotFileCounter?
   actionRequests BotActionRequest[]
   actionGrants   BotActionGrant[]
@@ -3052,6 +3057,8 @@ model BotFile {
   bot   Bot           @relation(fields: [botId], references: [id], onDelete: Cascade)
   owner User?         @relation("BotFileOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   parts BotFilePart[]
+  /// The reviews of this file (file reading, step 8): gone with the file, so Forget and removing the file also remove their notes
+  reviews FileReview[]
 
   @@unique([botId, number])
   @@index([botId, ownerId, createdAt])
@@ -3979,6 +3986,8 @@ model ComputerJob {
   tokens  ComputerJobToken[]
   visits  ComputerJobVisit[]
   files   ComputerJobFile[]
+  /// The chat file the person said yes to copy onto the computer for this job (file reading, step 5): at most one in this first version
+  inputs  ComputerJobInput[]
   notes   ComputerJobNote[]
   steps   ComputerJobStep[]
   pauseRows ComputerJobPause[]
@@ -4480,6 +4489,33 @@ model ComputerJobToken {
   @@map("computer_job_tokens")
 }
 
+/// A file the person sent their Brick in chat and said yes to copy onto the Brick's computer for ONE job (file reading, step 5). The row is made WITH the job, in the same
+/// transaction, from Orbit's own record of the file (never from what the game says about it). `botFileId` names the file in `bot_files`; it has no foreign key on purpose:
+/// the person may remove the file later, and the job must then find it gone instead of losing its own row. The copy on the machine is removed when the job ends.
+/// (Not `ComputerJobFile`: that table is what a job MADE and handed back to the person.)
+model ComputerJobInput {
+  id         String    @id @default(uuid())
+  jobId      String    @map("job_id")
+  botFileId  String    @map("bot_file_id")
+  // The file's own name and size as Orbit recorded them when the person said yes (a name is only text: it is never put in a command as it is)
+  name       String    @db.VarChar(255)
+  bytes      Int
+  // pending (not copied yet) | copying (one copy is running now: claimed at `copyingAt`, so a second ask never starts a second copy) | copied | failed (could not be copied: `failWhy`) | removed (the copy was taken off the machine at the end of the job)
+  state      String    @default("pending") @db.VarChar(10)
+  copyingAt  DateTime? @map("copying_at")
+  // The id of the request that claimed the copy: only it records how the copy went (a request that was slow to come back after its claim went stale does not settle a row another one is copying)
+  claimId    String?   @map("claim_id") @db.VarChar(40)
+  failWhy    String?   @map("fail_why") @db.VarChar(20)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  copiedAt   DateTime? @map("copied_at")
+
+  job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, botFileId])
+  @@index([jobId])
+  @@map("computer_job_inputs")
+}
+
 /// One start the person asked for, kept BEFORE its job row exists (GPT round 5, S2): a delayed writer whose attempt was settled (made, expired or superseded) can never make a second job, and a reworded retry
 /// under another key finds the attempt that is still open and is answered `earlier`. open: being made (its beat is fresh); made: it made `jobId`; expired: nothing was made and its beat ran out (or it was refused);
 /// superseded: a newer attempt of the same person and Brick settled the question while it was open and stale.
@@ -4868,4 +4904,56 @@ model DiscoverEvent {
 
   @@index([itemId, createdAt])
   @@map("discover_events")
+}
+
+/// A long review of one chat file (file reading, step 8), kept so it can show how far it got and carry on without reading again. `found` / `read` / `reviewed` are always told apart:
+/// found = the files in it, read = the ones the Brick can read, reviewed = the ones it has really gone through. Only the person's own file, sent in their direct chat with this Brick.
+/// The notes are short and are the person's own material: they belong to this review and nothing else reads them, and they go with the file (Forget, removing the file, deleting the Brick).
+/// status: running | finished (every promised file reviewed) | stopped (not finished: `stopReason` says why).
+model FileReview {
+  id          String   @id @default(uuid())
+  botId       String   @map("bot_id")
+  personId    String   @map("person_id")
+  botFileId   String   @map("bot_file_id")
+  // The file as Orbit recorded it when the review began: a name, a size and a signature of where it is kept, so "the same one you sent" can be checked later
+  fileName    String   @map("file_name") @db.VarChar(255)
+  fileBytes   Int      @map("file_bytes")
+  fileSig     String   @map("file_sig") @db.VarChar(64)
+  title       String   @db.VarChar(120)
+  status      String   @default("running") @db.VarChar(10)
+  stopReason  String?  @map("stop_reason") @db.VarChar(20)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at")
+
+  bot   Bot             @relation(fields: [botId], references: [id], onDelete: Cascade)
+  botFile BotFile       @relation(fields: [botFileId], references: [id], onDelete: Cascade)
+  items FileReviewItem[]
+
+  @@index([botId, personId, status])
+  @@index([botFileId])
+  @@map("file_reviews")
+}
+
+/// One file inside a reviewed file. state: pending (to review) | reviewed | unreadable (`reason` says why: locked, old_format, too_big, damaged, other).
+model FileReviewItem {
+  id         String   @id @default(uuid())
+  reviewId   String   @map("review_id")
+  ordinal    Int
+  // Which member it is: the hash of its name as the Brick listed it (two names that read alike once cleaned are two members); `name` is the cleaned one that is shown
+  key        String   @db.VarChar(64)
+  // True for a row made before `key` was the hash of the listed name: its key is the hash of its cleaned name (see the migration), so a name listed again is matched to it by that
+  legacyKey  Boolean  @default(false) @map("legacy_key")
+  name       String   @db.VarChar(255)
+  state      String   @default("pending") @db.VarChar(10)
+  reason     String?  @db.VarChar(12)
+  // What the Brick found in it, in a few lines (capped in code), and how many problems
+  note       String?  @db.VarChar(600)
+  findings   Int      @default(0)
+  reviewedAt DateTime? @map("reviewed_at")
+
+  review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  @@unique([reviewId, ordinal])
+  @@unique([reviewId, key])
+  @@map("file_review_items")
 }

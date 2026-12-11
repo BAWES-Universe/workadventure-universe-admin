@@ -12,6 +12,7 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 
 process.env.ENCRYPTION_KEY = 'ab'.repeat(32);
 
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { changeItem, claimDueRuns, createItem, finishRun, type NewItemInput } from '@/lib/brick-items';
@@ -115,6 +116,28 @@ run('goal and task cards, in a real database', () => {
     const lapsed = await createRequest(sara.brickId, card(sara, goal.id, { arguments: { title: 'Call them' } }), at(62 * MINUTE));
     expect((await createRequest(sara.brickId, card(sara, goal.id, { arguments: { title: 'Call them' } }), at((62 + 1441) * MINUTE))).created).toBe(true);
     expect(lapsed.created).toBe(true);
+  });
+
+  it('joins a repeat of a card that also asks about changing a workflow to that card, even when ten newer plain cards of the same thing wait: the kind of card is decided in the query, before the ten are taken', async () => {
+    const sara = await person('sara');
+    const goal = await goalOf(sara);
+    const withWorkflows = await createRequest(sara.brickId, card(sara, goal.id, { coversWorkflows: true, rememberScope: null }), NOW);
+    expect(withWorkflows.action.coversWorkflows).toBe(true);
+    // Eleven plain cards of the same thing, all newer (made by hand: two plain cards made the usual way join into one)
+    const plain = await createRequest(sara.brickId, card(sara, goal.id), at(MINUTE));
+    const template = await prisma.botActionRequest.findUniqueOrThrow({ where: { id: plain.action.id } });
+    for (let i = 0; i < 11; i += 1) {
+      const rest: Partial<typeof template> = { ...template };
+      delete rest.id;
+      await prisma.botActionRequest.create({ data: { ...(rest as typeof template), rememberScope: template.rememberScope ?? Prisma.JsonNull, proposalKey: `run-${randomUUID()}`, createdAt: new Date(Date.now() + (60 + i) * MINUTE) } });
+    }
+    const repeat = await createRequest(sara.brickId, card(sara, goal.id, { coversWorkflows: true, rememberScope: null }), at(60 * MINUTE));
+    expect(repeat.created).toBe(false);
+    expect(repeat.action.id).toBe(withWorkflows.action.id);
+    // And a repeat of the plain card never joins the one that asks about workflows
+    const plainAgain = await createRequest(sara.brickId, card(sara, goal.id), at(60 * MINUTE));
+    expect(plainAgain.action.coversWorkflows).toBe(false);
+    expect(plainAgain.action.id).not.toBe(withWorkflows.action.id);
   });
 
   it('is only for a going goal or task of this Brick and only for the person it belongs to', async () => {

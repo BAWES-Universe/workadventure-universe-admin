@@ -52,7 +52,7 @@ jest.mock('@/lib/github/app', () => {
 
 jest.mock('@/lib/github/connection', () => {
   const actual = jest.requireActual('@/lib/github/connection');
-  return { ...actual, gitHubToken: jest.fn(async () => ({ status: 'ok', token: 'ghu_sara', login: 'sara' })), gitHubTokenRefused: jest.fn(async () => undefined) };
+  return { ...actual, gitHubToken: jest.fn(async () => ({ status: 'ok', token: 'ghu_sara', login: 'sara', githubId: 7 })), gitHubTokenRefused: jest.fn(async () => undefined) };
 });
 
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
@@ -89,6 +89,8 @@ function fakeGitHub(routes: Route[]) {
     const headers = (init.headers ?? {}) as Record<string, string>;
     calls.push({ method, url, auth: headers.Authorization ?? '' });
     const route = routes.find(([m, path]) => m === method && new URL(url).pathname === path);
+    // The App's list of the person's waiting requests is always readable (the person's id is known): none waiting unless a test says so
+    if (!route && method === 'GET' && new URL(url).pathname === '/app/installation-requests') return new Response('[]', { status: 200 });
     if (!route) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
     return new Response(JSON.stringify(route[3]), { status: route[2] });
   }) as unknown as typeof fetch;
@@ -366,7 +368,7 @@ describe('where a repository stands, for the card', () => {
   it('a look kept for one sign-in is never read for another (a new sign-in or another GitHub account)', async () => {
     const connection = jest.requireMock('@/lib/github/connection') as { gitHubToken: jest.Mock };
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG, ORG_ALL, CAN_PUSH]).impl)).toMatchObject({ state: 'in' });
-    connection.gitHubToken.mockResolvedValueOnce({ status: 'ok', token: 'ghu_other', login: 'other' });
+    connection.gitHubToken.mockResolvedValueOnce({ status: 'ok', token: 'ghu_other', login: 'other', githubId: 8 });
     const other = fakeGitHub([ORG, NO_INSTALLS]);
     expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', other.impl)).toMatchObject({ state: 'not_let_in' });
     expect(other.calls.length).toBeGreaterThan(0);
@@ -382,9 +384,10 @@ describe('where a repository stands, for the card', () => {
       keyPageUrl: null,
       shareUrl: null,
     });
-    // No key: nothing to tell
+    // No key: GitHub could not say, so the card is "unknown", never "not found" (a 503 is not a 404), and nothing is offered
     keys.clear();
-    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([['GET', '/users/BAWES-Universe', 503, {}]]).impl)).toBeNull();
+    forgetAccessLooks();
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([['GET', '/users/BAWES-Universe', 503, {}]]).impl)).toMatchObject({ state: 'unknown', hasKey: false, letInUrl: null, keyPageUrl: null, shareUrl: null });
   });
 
   it('a saved key Universe can no longer read is said so, never taken for no key', async () => {
@@ -591,5 +594,107 @@ describe('a repository name', () => {
   it('is owner/name, with .git taken off', () => {
     expect(cleanRepo(' BAWES-Universe/universe-ux.git ')).toBe('BAWES-Universe/universe-ux');
     for (const bad of ['universe-ux', 'a/b/c', '-x/y', 'x/..', 'x/.', '', 3, null]) expect(cleanRepo(bad)).toBeNull();
+  });
+});
+
+describe('CodeRabbit on the 0.5.7 release: what a look says when GitHub could not answer', () => {
+  const pageOf = (count: number, requester: number, first = 0): Route[1] extends string ? unknown[] : never =>
+    Array.from({ length: count }, (_, i) => ({ account: { login: `other-${first + i}`, type: 'Organization' }, requester: { id: requester } })) as never;
+
+  it('a page of the person\'s waiting requests that cannot be read is "not known", never "none waiting", and is not kept: the next look asks again', async () => {
+    forgetAccessLooks();
+    const broken: Route = ['GET', '/app/installation-requests', 503, {}];
+    const first = fakeGitHub([ORG, NO_INSTALLS, broken]);
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', first.impl)).toMatchObject({ state: 'unknown' });
+    // Not kept for the few seconds a look is kept: GitHub is asked again at once, and this time it answers
+    const waiting: Route = ['GET', '/app/installation-requests', 200, [{ account: { login: 'BAWES-Universe', type: 'Organization' }, requester: { id: 7 } }]];
+    const second = fakeGitHub([ORG, NO_INSTALLS, waiting]);
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', second.impl)).toMatchObject({ state: 'waiting' });
+    expect(second.calls.length).toBeGreaterThan(0);
+  });
+
+  it('reads the person\'s requests page by page: theirs for this account on the second page is found, and a full last page the budget never finished is not "none"', async () => {
+    forgetAccessLooks();
+    const pages: unknown[][] = [pageOf(100, 7), [{ account: { login: 'BAWES-Universe', type: 'Organization' }, requester: { id: 7 } }]];
+    const calls: string[] = [];
+    const paged = (async (url: string, init: RequestInit = {}) => {
+      const parsed = new URL(url);
+      calls.push(`${parsed.pathname}${parsed.search}`);
+      if (parsed.pathname === '/app/installation-requests') return new Response(JSON.stringify(pages[Number(parsed.searchParams.get('page')) - 1] ?? []), { status: 200 });
+      return fakeGitHub([ORG, NO_INSTALLS]).impl(url, init);
+    }) as unknown as typeof fetch;
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', paged)).toMatchObject({ state: 'waiting' });
+    expect(calls.filter((one) => one.startsWith('/app/installation-requests'))).toEqual(['/app/installation-requests?per_page=100&page=1', '/app/installation-requests?per_page=100&page=2']);
+    // Ten full pages and no sign of theirs: more may wait, so it is not "not let in" either
+    forgetAccessLooks();
+    const endless = (async (url: string, init: RequestInit = {}) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/app/installation-requests') return new Response(JSON.stringify(pageOf(100, 7, Number(parsed.searchParams.get('page')) * 100)), { status: 200 });
+      return fakeGitHub([ORG, NO_INSTALLS]).impl(url, init);
+    }) as unknown as typeof fetch;
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', endless)).toMatchObject({ state: 'unknown' });
+  });
+
+  it('an account GitHub says is not there (404) and no key is saved: nothing to show; a 503 is "unknown", never "not found"', async () => {
+    forgetAccessLooks();
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([]).impl)).toBeNull();
+    forgetAccessLooks();
+    // A saved key stays removable even for an account GitHub no longer knows
+    keys.set('c|bawes-universe/universe-ux', { keyCipher: 'not-a-cipher', login: 'sara', createdAt: new Date(), updatedAt: new Date() });
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([]).impl)).toMatchObject({ state: 'key_unreadable', hasKey: true });
+  });
+
+  it('the token, the person\'s GitHub id and "is a key of their own" all come from the one sign-in the token came from', async () => {
+    forgetAccessLooks();
+    const connection = jest.requireMock('@/lib/github/connection') as { gitHubToken: jest.Mock };
+    // The stored connection says it is a key of their own, but the token in hand is a sign-in's (the connection was replaced meanwhile): it is judged as a sign-in
+    connectionRow = { ...connectionRow, authConfig: encryptApiKey(JSON.stringify({ provider: 'github', ownKey: true, accessToken: 'github_pat_old', login: 'old', githubId: 99 })) };
+    connection.gitHubToken.mockResolvedValueOnce({ status: 'ok', token: 'ghu_new', login: 'sara', githubId: 7 });
+    const waiting: Route = ['GET', '/app/installation-requests', 200, [{ account: { login: 'BAWES-Universe', type: 'Organization' }, requester: { id: 7 } }]];
+    const github = fakeGitHub([ORG, NO_INSTALLS, waiting]);
+    // Judged with id 7 (the token's) and as a sign-in: their request, made as 7, is found; the old id 99 and the old key flag are never used
+    expect(await lookAtAccess('o', 'BAWES-Universe/universe-ux', github.impl)).toMatchObject({ state: 'waiting' });
+    expect(github.calls.find((one) => new URL(one.url).pathname === '/user/installations')?.auth).toBe('Bearer ghu_new');
+  });
+});
+
+describe('CodeRabbit on the 0.5.7 release: words, Remove and the saved key', () => {
+  const card = { repo: 'BAWES-Universe/universe-ux', account: 'BAWES-Universe', accountType: 'Organization' as const, case: 'not_let_in' as const, yours: false, partly: false };
+
+  it('a key is offered only for an Organization or the person\'s own account, never for another person\'s', () => {
+    expect(accessWords(card)).toContain('it also offers a key for just this repository');
+    const another = accessWords({ ...card, account: 'someone', repo: 'someone/tools', accountType: 'User' });
+    expect(another).not.toContain('offers a key for just this repository');
+    expect(another).toContain('offers no key for it');
+    // Their own account: they let Universe in themselves
+    expect(accessWords({ ...card, accountType: 'User', yours: true })).toContain('let Universe in themselves');
+  });
+
+  it('making a copy (a fork) never suggests a key: it always runs with the sign-in', () => {
+    const words = accessWords(card, { changedNothing: true, forFork: true });
+    expect(words).toContain('always runs with the person\'s GitHub sign-in');
+    expect(words).toContain('do not suggest a key');
+    expect(words).not.toContain('offers a key for just this repository');
+    expect(words).not.toContain('safe with you');
+  });
+
+  it('Remove after another Remove already took it says none, but a newer key that took its place says changed', async () => {
+    await saveRepoKey('c', 'BAWES-Universe/universe-ux', 'github_pat_ok', fakeGitHub([['GET', '/user', 200, { login: 'sara' }], CAN_PUSH]).impl);
+    const shown = await lookAtAccess('o', 'BAWES-Universe/universe-ux', fakeGitHub([ORG]).impl);
+    const { gitHubRepoKey } = jest.requireMock('@/lib/db').prisma as { gitHubRepoKey: { deleteMany: jest.Mock } };
+    // Another Remove deletes the row between the read and the delete: nothing deleted here, nothing left
+    const real = gitHubRepoKey.deleteMany.getMockImplementation()!;
+    gitHubRepoKey.deleteMany.mockImplementationOnce(async (args: unknown) => {
+      await real(args);
+      return { count: 0 };
+    });
+    expect(await dropRepoKey('c', 'BAWES-Universe/universe-ux', shown!.keyId)).toBe('none');
+  });
+
+  it('a look with only the sign-in, to see a card, never renews it (the call was not approved yet)', async () => {
+    const connection = jest.requireMock('@/lib/github/connection') as { gitHubToken: jest.Mock };
+    connection.gitHubToken.mockClear();
+    await tokenForRepo('c', 'BAWES-Universe/universe-ux', fetch, { renew: false });
+    expect(connection.gitHubToken).toHaveBeenCalledWith('c', fetch, { renew: false });
   });
 });

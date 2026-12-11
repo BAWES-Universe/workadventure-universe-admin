@@ -888,7 +888,7 @@ run('Discover listing core, in a real database', () => {
     });
 
     it('L18/L19: the migration fills in the ancestors of copies made before it (oldest first, at most 101 kept), so a deleted middle page breaks nothing for them either; new copies keep at most 101', async () => {
-      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261210210000_discover_listing_core/migration.sql'), 'utf8');
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261211100000_discover_listing_core/migration.sql'), 'utf8');
       const backfill = sql.slice(sql.indexOf('-- backfill:start') + '-- backfill:start'.length, sql.indexOf('-- backfill:end'));
       // The unmodified migration SQL, run on a scratch table in a schema of its own that is dropped inside the same transaction
       // (it never touches the real artifacts, whatever else is in the database)

@@ -468,6 +468,24 @@ const hasBranch = (name: string) => branches().split('\n').some((line) => line.r
     }
   });
 
+  it('a cleared GitHub sign-in token does not take the git login away: the owner\'s name stays and a key saved for one repository is still looked at (CodeRabbit, the Major)', async () => {
+    const sara = await saraWithGitHub();
+    const jobId = await running(sara);
+    const cleared = { provider: 'github', accessToken: '', login: 'sara-gh', githubId: 501, reconnectRequired: 'GitHub asked for a new sign-in' };
+    await prisma.appConnection.update({ where: { id: sara.connectionId }, data: { authConfig: encryptApiKey(JSON.stringify(cleared)) } });
+    // Before the fix this was null here: the missing token rejected the whole job before any saved repository key was checked
+    expect(await jobGitAccess(jobId)).toMatchObject({ connectionId: sara.connectionId, name: 'sara-gh', email: '501+sara-gh@users.noreply.github.com' });
+    const home = mkdtempSync(join(tmpdir(), 'brick-home-'));
+    try {
+      expect(await readyComputer(jobId, home).then((ready) => ready.done)).toMatchObject({ git: true });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+    // A connection with no sign-in at all (nothing was ever saved) still gives none
+    await prisma.appConnection.update({ where: { id: sara.connectionId }, data: { authConfig: null } });
+    expect(await jobGitAccess(jobId)).toBeNull();
+  });
+
   it('stops the moment the person takes the computer, GitHub is taken from the Brick, or the job ends; a model key is no git key', async () => {
     const sara = await saraWithGitHub();
     const jobId = await running(sara);
