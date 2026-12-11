@@ -474,16 +474,25 @@ run('a chat file on the computer for one job, in a real database', () => {
       const { jobId, row } = await brought('hands');
       let release: () => void = () => undefined;
       const gate = new Promise<void>((resolve) => (release = resolve));
+      let received: () => void = () => undefined;
+      const copyReceived = new Promise<void>((resolve) => (received = resolve));
       fake.execAnswer = async (command) => {
-        if (command.includes('--max-filesize')) await gate;
+        if (command.includes('--max-filesize')) {
+          received();
+          await gate;
+        }
         return {};
       };
       fake.commands.length = 0;
       const copy = bringJobFiles(jobId, { links: { [row.id]: LINK } });
-      for (let i = 0; i < 50 && (await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state !== 'copying'; i++) await new Promise((r) => setTimeout(r, 10));
+      // the state changes only once the computer really has the copy command (never on a poll that may be too early)
+      await copyReceived;
       // the person takes the computer while it downloads
-      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'waiting', control: 'person' } });
-      release();
+      try {
+        await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'waiting', control: 'person' } });
+      } finally {
+        release();
+      }
       expect(await copy).toEqual({ ok: false, reason: 'person_has_it' });
       expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(false);
       expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
@@ -496,15 +505,24 @@ run('a chat file on the computer for one job, in a real database', () => {
       const { jobId, row } = await brought('ended');
       let release: () => void = () => undefined;
       const gate = new Promise<void>((resolve) => (release = resolve));
+      let received: () => void = () => undefined;
+      const copyReceived = new Promise<void>((resolve) => (received = resolve));
       fake.execAnswer = async (command) => {
-        if (command.includes('--max-filesize')) await gate;
+        if (command.includes('--max-filesize')) {
+          received();
+          await gate;
+        }
         return {};
       };
       fake.commands.length = 0;
       const copy = bringJobFiles(jobId, { links: { [row.id]: LINK } });
-      for (let i = 0; i < 50 && (await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state !== 'copying'; i++) await new Promise((r) => setTimeout(r, 10));
-      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done' } });
-      release();
+      // the state changes only once the computer really has the copy command (never on a poll that may be too early)
+      await copyReceived;
+      try {
+        await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'done' } });
+      } finally {
+        release();
+      }
       expect(await copy).toEqual({ ok: false, reason: 'not_running' });
       expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(true);
       expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('removed');
@@ -1153,6 +1171,71 @@ run('a chat file on the computer for one job, in a real database', () => {
       }
     });
 
+    // --- CodeRabbit round 8 on #1095 ---
+
+    it('a file that passed its time to be found while the start was under way is gone, even when its row was not pruned yet: no job is made', async () => {
+      const sara = await owner('expiredmeanwhile');
+      const file = await fileOf(sara);
+      const named = { id: file.id, name: file.name, bytes: file.sizeBytes ?? 0 };
+      const answer = await startJob({
+        botId: sara.brickId,
+        personId: sara.id,
+        title: 'Open it',
+        origin: { kind: 'dm', ref: CHAT },
+        fileCheck: async () => {
+          // it was fine when looked at; its own end time passes before the job is saved (the row is still there)
+          await prisma.botFile.update({ where: { id: file.id }, data: { expiresAt: new Date(Date.now() - 1_000) } });
+          return { ok: true, files: [named] };
+        },
+      });
+      expect(answer).toEqual({ ok: false, reason: 'file_gone' });
+      expect(await prisma.computerJob.count({ where: { personId: sara.id } })).toBe(0);
+    });
+
+    it('a successor the game confirmed after the start read it, before its answer was kept, is the answer, never `earlier`', async () => {
+      const sara = await owner('carryconfirmedmeanwhile');
+      const ended = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it', origin: { kind: 'dm', ref: CHAT } });
+      if (!ended.ok) throw new Error('the job did not start');
+      await prisma.computerJob.update({ where: { id: ended.job.id }, data: { agentSessionId: 'sess-confirmed' } });
+      await finishJob(ended.job.id, 'failed', new Date(), null, 'ours');
+      const other = await startJob({ botId: sara.brickId, personId: sara.id, acks: true, startKey: key(), title: 'Open it again', origin: { kind: 'dm', ref: CHAT }, continuesJobId: ended.job.id });
+      if (!other.ok) throw new Error('the successor did not start');
+      const own = key();
+      // the game confirms the successor right AFTER the start has read it (still unconfirmed) and before its answer is kept
+      const original = prisma.computerJob.findUnique.bind(prisma.computerJob);
+      let acked = false;
+      const spy = jest.spyOn(prisma.computerJob, 'findUnique').mockImplementation(((args: { where?: { id?: string }; select?: { startKey?: boolean; status?: boolean } }) => {
+        const run = original(args as never);
+        if (!acked && args?.where?.id === other.job.id && args?.select?.startKey && args?.select?.status) {
+          acked = true;
+          return run.then(async (row) => {
+            await prisma.computerJob.update({ where: { id: other.job.id }, data: { startAckedAt: new Date() } });
+            return row;
+          });
+        }
+        return run;
+      }) as never);
+      let answer: Awaited<ReturnType<typeof startJob>>;
+      try {
+        answer = await startJob({
+          botId: sara.brickId,
+          personId: sara.id,
+          acks: true,
+          startKey: own,
+          title: 'Open it again',
+          origin: { kind: 'dm', ref: CHAT },
+          continuesJobId: ended.job.id,
+          fileCheck: async () => ({ ok: false, reason: 'file_gone' }),
+        });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(acked).toBe(true);
+      expect(answer).toMatchObject({ ok: true, job: { id: other.job.id } });
+      expect(answer).not.toMatchObject({ reason: 'earlier' });
+      expect(await prisma.computerJob.count({ where: { continuesJobId: ended.job.id } })).toBe(1);
+    });
+
     it('a copy that exits non-zero because the job ended while it ran is answered not_running, never "being copied"', async () => {
       const { jobId, row } = await brought('endedexit');
       let ended = false;
@@ -1236,6 +1319,46 @@ run('a chat file on the computer for one job, in a real database', () => {
       } finally {
         spyHands.mockRestore();
       }
+    });
+
+    // --- CodeRabbit round 8 on #1095 ---
+
+    it('a copy that failed while the look at the job cannot be made is no failure of the file: the ask fails (the runner asks again) and the row is pending again', async () => {
+      const { jobId, row } = await brought('failedlook');
+      let broken = false;
+      const original = prisma.computerJob.findUnique.bind(prisma.computerJob);
+      // the "is it over" look (status only) is answered; every other look at the job fails once the copy has answered
+      const spy = jest.spyOn(prisma.computerJob, 'findUnique').mockImplementation(((args: { select?: Record<string, unknown> }) => {
+        const only = args?.select ? Object.keys(args.select) : [];
+        if (broken && !(only.length === 1 && only[0] === 'status')) return Promise.reject(new Error('the database did not answer'));
+        return original(args as never);
+      }) as never);
+      fake.execAnswer = async (command) => {
+        if (command.includes('--max-filesize')) {
+          broken = true;
+          return { exitCode: 143 };
+        }
+        return {};
+      };
+      try {
+        await expect(bringJobFiles(jobId, { links: { [row.id]: LINK } })).rejects.toThrow('the database did not answer');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ state: 'pending', failWhy: null, claimId: null, copyingAt: null });
+    });
+
+    it('a take-over and a hand back while the copy ran is no path for this ask: the generation it began with is the one it is compared with, and the copied row stays', async () => {
+      const { jobId, row } = await brought('handsback');
+      fake.execAnswer = async (command) => {
+        if (command.includes('--max-filesize')) {
+          // the person took the computer and gave it back while the file was copied: Brick holds it again, under another control number
+          await prisma.computerJob.update({ where: { id: jobId }, data: { controlGeneration: { increment: 1 } } });
+        }
+        return {};
+      };
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toEqual({ ok: false, reason: 'not_running' });
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
     });
   });
 });
@@ -1862,6 +1985,28 @@ describe('the copy folders no job owns any more (CodeRabbit round 6 on #1094: a 
     chmodSync(join(home, 'Inputs', shut), 0o700);
   });
 
+  it('says in its own words that a folder is only taken out of an Inputs that can be written (the mark and the folder go together)', () => {
+    expect(strayRemoveCommand([randomUUID()])).toContain('[ -w Inputs ]');
+    expect(removeCommand(randomUUID())).toContain('[ -w Inputs ]');
+  });
+
+  (asRoot ? it.skip : it)('an Inputs that cannot be written takes nothing out of a stray folder (it keeps its files and its mark), and the job\'s own removal keeps the mark', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const id = randomUUID();
+    folder(home, id);
+    chmodSync(join(home, 'Inputs'), 0o500);
+    try {
+      expect(take([id], home)).toBe(3);
+      expect(existsSync(join(home, 'Inputs', id, 'a.zip'))).toBe(true);
+      expect(existsSync(join(home, 'Inputs', id, JOB_FOLDER_MARK))).toBe(true);
+      spawnSync('sh', ['-c', removeCommand(id)], { env: envOf(home), encoding: 'utf8' });
+      // the folder cannot be taken out of Inputs, so its mark stays: the next sweep finds it again
+      expect(existsSync(join(home, 'Inputs', id, JOB_FOLDER_MARK))).toBe(true);
+    } finally {
+      chmodSync(join(home, 'Inputs'), 0o700);
+    }
+  });
+
   (asRoot ? it.skip : it)('a folder it cannot empty stays marked and listed, so the next sweep finds it again (everything goes before the mark)', () => {
     const home = mkdtempSync(join(dir, 'home-'));
     const stuck = randomUUID();
@@ -1986,5 +2131,61 @@ run('the sweep of stray copy folders asks the computer first, then the database,
     fake.execAnswer = (command) => (command === strayListCommand() ? { stdout: `${overId}\n`, exitCode: 0 } : {});
     const times = [0, 0, 10_000_000];
     expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1', 5_000, () => times.shift() ?? 10_000_000)).toBe(false);
+  });
+
+  // --- CodeRabbit round 8 on #1095 ---
+
+  it('a list that was cut short is no answer of 0: what is not shown is not known to be gone, and nothing is removed', async () => {
+    const sara = await owner('straytruncated');
+    const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Another', origin: { kind: 'dm', ref: CHAT } });
+    if (!first.ok) throw new Error('the job did not start');
+    await finishJob(first.job.id, 'failed', new Date(), null, 'ours');
+    fake.execAnswer = (command) => (command === strayListCommand() ? { stdout: `${first.job.id}\n`, exitCode: 0, truncated: true } : {});
+    fake.commands.length = 0;
+    expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1')).toBe(false);
+    expect(fake.commands.map((entry) => entry.command)).toEqual([strayListCommand()]);
+  });
+
+  it('the look at the jobs is held to the one budget: a database that answers after it is no answer, and no removal is sent', async () => {
+    const sara = await owner('straylate');
+    const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Another', origin: { kind: 'dm', ref: CHAT } });
+    if (!first.ok) throw new Error('the job did not start');
+    await finishJob(first.job.id, 'failed', new Date(), null, 'ours');
+    fake.execAnswer = (command) => (command === strayListCommand() ? { stdout: `${first.job.id}\n`, exitCode: 0 } : {});
+    fake.commands.length = 0;
+    const spy = jest.spyOn(prisma.computerJob, 'findMany').mockImplementation((() => new Promise((resolve) => setTimeout(() => resolve([]), 1_600))) as never);
+    try {
+      const started = Date.now();
+      expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1', 1_000)).toBe(false);
+      // it gave up at its budget, not when the database came back
+      expect(Date.now() - started).toBeLessThan(1_500);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fake.commands.map((entry) => entry.command)).toEqual([strayListCommand()]);
+  });
+
+  it('a removal that comes back after the time was up is no answer of 0, and each removal is given only the time that is left', async () => {
+    const sara = await owner('strayslowremoval');
+    const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Another', origin: { kind: 'dm', ref: CHAT } });
+    if (!first.ok) throw new Error('the job did not start');
+    await finishJob(first.job.id, 'failed', new Date(), null, 'ours');
+    let now = 0;
+    const timeouts: Array<number | undefined> = [];
+    const provider = {
+      exec: async (_ref: string, command: string, options?: { timeoutMs?: number }) => {
+        timeouts.push(options?.timeoutMs);
+        if (command === strayListCommand()) {
+          now += 1_000;
+          return { stdout: `${first.job.id}\n`, exitCode: 0 };
+        }
+        // the removal takes longer than all that was left
+        now += 10_000;
+        return { stdout: '', exitCode: 0 };
+      },
+    };
+    expect(await sweepStrayInputs(sara.brickId, provider, 'ref-1', 5_000, () => now)).toBe(false);
+    // the list was given the budget, the removal what was left of it after the list
+    expect(timeouts).toEqual([5_000, 4_000]);
   });
 });
