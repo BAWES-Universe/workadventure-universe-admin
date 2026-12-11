@@ -107,6 +107,7 @@ DECLARE
   live RECORD;
   chunk RECORD;
   heir_ids TEXT[];
+  has_heirs BOOLEAN;
   all_heirs TEXT[];
   all_starts TEXT[];
   pos INT;
@@ -123,7 +124,10 @@ DECLARE
 BEGIN
   -- The deleted rows of this statement as an array of ids (one index probe each, whatever the planner thinks of the statement's own rows)
   SELECT array_agg(o."id") INTO deleted_ids FROM old_rows o;
-  IF NOT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" = ANY(deleted_ids) AND cardinality(c."copy_ancestors") = 0) THEN
+  -- The two statements that take the whole array of deleted ids run as one-shot statements too (see the round query below): a plan cached after
+  -- a few runs, while the table is small, treats the array as unknown and does not use the index on copied_from_id for it
+  EXECUTE 'SELECT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" = ANY($1) AND cardinality(c."copy_ancestors") = 0)' INTO has_heirs USING deleted_ids;
+  IF NOT has_heirs THEN
     RETURN NULL;
   END IF;
   -- ...and as a small map in memory (id -> where it was copied from, and whether it has a list of its own), so a page deleted by this same
@@ -132,7 +136,7 @@ BEGIN
   SELECT jsonb_object_agg(o."id", jsonb_build_object('f', o."copied_from_id", 'n', cardinality(o."copy_ancestors") > 0)) INTO deleted FROM old_rows o;
   -- The copies that need a list, found ONCE (their ids and where each was copied from: a few megabytes even for 100,000 of them), then handled
   -- 2,000 at a time. Looking for them again after each round would probe every deleted id again each time.
-  SELECT array_agg(c."id"), array_agg(c."copied_from_id") INTO all_heirs, all_starts FROM "artifacts" c WHERE c."copied_from_id" = ANY(deleted_ids) AND cardinality(c."copy_ancestors") = 0;
+  EXECUTE 'SELECT array_agg(c."id"), array_agg(c."copied_from_id") FROM "artifacts" c WHERE c."copied_from_id" = ANY($1) AND cardinality(c."copy_ancestors") = 0' INTO all_heirs, all_starts USING deleted_ids;
   FOR pos IN 1..COALESCE(cardinality(all_heirs), 0) BY 2000 LOOP
     heir_ids := all_heirs[pos : pos + 1999];
     stops := all_starts[pos : pos + 1999];
