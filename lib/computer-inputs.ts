@@ -57,25 +57,37 @@ const STRAY_CHUNK = 40;
  */
 export async function sweepStrayInputs(
   botId: string,
-  provider: { exec: (ref: string, command: string, options?: { timeoutMs?: number }) => Promise<{ exitCode: number; stdout?: string }> },
+  provider: { exec: (ref: string, command: string, options?: { timeoutMs?: number }) => Promise<{ exitCode: number; stdout?: string; truncated?: boolean }> },
   ref: string,
   budgetMs: number = 5_000,
   clock: () => number = Date.now
 ): Promise<boolean> {
   const endsAt = clock() + Math.max(1_000, budgetMs);
-  const left = () => Math.max(1_000, endsAt - clock());
-  const listed = await provider.exec(ref, strayListCommand(), { timeoutMs: left() }).catch(() => null);
-  if (listed?.exitCode !== 0) return false;
+  // The time that is left of ONE budget for every part (the list, the look at the jobs, each removal): none of them is given more than is left, and a part that comes back after the time is up is not "nothing left"
+  const left = () => endsAt - clock();
+  const listed = await provider.exec(ref, strayListCommand(), { timeoutMs: Math.max(1, left()) }).catch(() => null);
+  // A listing that was cut short shows only some of the folders: what is not shown is not known to be gone
+  if (listed?.exitCode !== 0 || listed.truncated) return false;
   const names = [...new Set((listed.stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(line)))];
   if (names.length === 0) return true;
-  const going = await prisma.computerJob.findMany({ where: { id: { in: names }, status: { notIn: ['done', 'stopped', 'failed'] } }, select: { id: true } });
+  // The jobs still going are read AFTER the list, and only for as long as the budget lasts: a database that does not answer in time is no answer
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const lookup = prisma.computerJob.findMany({ where: { id: { in: names }, status: { notIn: ['done', 'stopped', 'failed'] } }, select: { id: true } }).catch(() => null);
+  const going = await Promise.race([
+    lookup,
+    new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), Math.max(0, left()));
+    }),
+  ]).finally(() => timer && clearTimeout(timer));
+  if (!going || left() <= 0) return false;
   const keep = new Set(going.map((job) => job.id));
   const doomed = names.filter((name) => !keep.has(name));
   for (let at = 0; at < doomed.length; at += STRAY_CHUNK) {
     // The time is up: what is not taken is still on the machine, which is not "nothing left"
-    if (clock() >= endsAt) return false;
+    if (left() <= 0) return false;
     const answer = await provider.exec(ref, strayRemoveCommand(doomed.slice(at, at + STRAY_CHUNK)), { timeoutMs: left() }).catch(() => null);
     if (answer?.exitCode !== 0) return false;
   }
-  return true;
+  // A removal that came back after the time was up has taken what it took, but the sweep as a whole did not finish in its budget
+  return left() >= 0;
 }

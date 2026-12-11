@@ -917,7 +917,15 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     // when Brick holds the keyboard. A job that is over is the old way (nothing is kept for it)
     const interrupted = async (): Promise<NotLive | null> => {
       if (await overNow().catch(() => false)) return null;
-      const changed = await handsChanged().catch(() => null);
+      // A look that cannot be made (the database did not answer) is no "same hands": a take-over may be what ended the copy. The claim is let go (back to `pending`, so the same job asks again) and the ask fails, so the
+      // runner asks again; a download failure is only written when the look CONFIRMS the hands are the same
+      let changed: NotLive | null;
+      try {
+        changed = await handsChanged();
+      } catch (error) {
+        await settle({ state: 'pending' }, 'copying').catch(() => null);
+        throw error;
+      }
       if (!changed) return null;
       await settle({ state: 'pending' }, 'copying');
       return changed;
@@ -995,7 +1003,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const current = await prisma.computerJobInput.findUnique({ where: { id: row.id }, select: { state: true, job: { select: { status: true, control: true, controlGeneration: true, ownerEpoch: true } } } });
     if (!current || current.state !== 'copied') return { ok: false, reason: 'not_running' };
     if (current.job.ownerEpoch !== still.job.ownerEpoch) return { ok: false, reason: 'superseded' };
-    if (current.job.status !== 'running' || current.job.control !== 'brick' || current.job.controlGeneration !== still.job.generation) return { ok: false, reason: 'not_running' };
+    if (current.job.status !== 'running' || current.job.control !== 'brick' || current.job.controlGeneration !== live.job.generation) return { ok: false, reason: 'not_running' };
     ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
   }
   return { ok: true, ready, pending, copying, ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };
