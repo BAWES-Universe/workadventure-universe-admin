@@ -1891,6 +1891,18 @@ describe('the copy folders no job owns any more (CodeRabbit round 6 on #1094: a 
     expect(listed(home)).toEqual({ status: 0, names: [hidden] });
   });
 
+  it('a removal whose end mark cannot be renewed says 3 (the mark would age out and a later copy would not be fenced)', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const jobId = randomUUID();
+    folder(home, jobId);
+    const bin = mkdtempSync(join(dir, 'bin-'));
+    writeFileSync(join(bin, 'touch'), '#!/bin/sh\nexit 1\n');
+    chmodSync(join(bin, 'touch'), 0o755);
+    expect(spawnSync('sh', ['-c', removeCommand(jobId)], { env: envOf(home, `${bin}:/usr/bin:/bin`) }).status).toBe(3);
+    // the same removal with a touch that works is 0
+    expect(spawnSync('sh', ['-c', removeCommand(jobId)], { env: envOf(home) }).status).toBe(0);
+  });
+
   it('the mark goes last in the job\'s own removal too, and a repeat of it keeps and renews its own end mark while it clears the old marks of others', () => {
     const home = mkdtempSync(join(dir, 'home-'));
     const jobId = randomUUID();

@@ -238,7 +238,8 @@ export const removeCommand = (jobId: string): string =>
     '[ -e "$m" ] || ( set -C; : > "$m" ) 2>/dev/null',
     '[ -f "$m" ] && [ ! -L "$m" ] || exit 3',
     // A repeat of the removal renews its own mark (a job's removal that is tried again after a day still finds it), and the marks of OTHER jobs older than a day go: only in Orbit's own folder, only regular files, never this job's own
-    'touch -- "$m" 2>/dev/null',
+    // A renewal that fails is a removal that failed (the mark would age out and a later copy would not be fenced): the caller keeps the copy on its list
+    'touch -- "$m" 2>/dev/null || exit 3',
     'find .universe/ended -maxdepth 1 -type f -mmin +1440 ! -path "$m" -exec rm -f -- {} + 2>/dev/null',
     // `Inputs` must be a real folder that can be searched and written when it is there (a link in its place is never followed, and a folder that cannot be searched shows nothing in it, so a missing child there proves nothing)
     '[ -L Inputs ] && exit 3',
