@@ -18,10 +18,10 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { createBrick } from '@/lib/brick-create';
-import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
+import { deleteBrick as deleteBrickReal, undoBrickDelete } from '@/lib/brick-delete';
 import { lookAtTemplate, setTemplateDiscover, shareTemplate, stopSharing, type ShareChoices } from '@/lib/brick-templates';
 import { ArtifactError } from '@/lib/artifacts';
-import { copyArtifact, deleteArtifact, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
+import { copyArtifact, deleteArtifact as deleteArtifactReal, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
 import { ancestorsFor, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
 import { pickTemplate } from '@/lib/brick-template-use';
@@ -63,6 +63,39 @@ type Person = { id: string; uuid: string; email: string };
 let sara: Person, omar: Person;
 const users: string[] = [];
 const shelvesMade: string[] = [];
+
+/**
+ * What this suite made, written down BEFORE anything is deleted, so teardown cleans up exactly it and nothing else in a shared database:
+ * the ids of its items (their log lines outlive them) and of the pages and templates holds point at (holds outlive their item by design).
+ */
+const seenItems = new Set<string>();
+const seenSources = new Set<string>();
+async function remember(): Promise<void> {
+  const mine = { OR: [{ ownerId: { in: users } }, { makerBotId: `bot-${tag}` }] };
+  const items = await prisma.discoverItem.findMany({ where: { OR: [{ artifact: mine }, { brickTemplate: { makerId: { in: users } } }] }, select: { id: true, artifactId: true, brickTemplateId: true } });
+  for (const item of items) {
+    seenItems.add(item.id);
+    if (item.artifactId) seenSources.add(item.artifactId);
+    if (item.brickTemplateId) seenSources.add(item.brickTemplateId);
+  }
+  for (const page of await prisma.artifact.findMany({ where: mine, select: { id: true } })) seenSources.add(page.id);
+}
+const deleteArtifact = async (...args: Parameters<typeof deleteArtifactReal>) => {
+  await remember();
+  return deleteArtifactReal(...args);
+};
+const deleteBrick = async (...args: Parameters<typeof deleteBrickReal>) => {
+  await remember();
+  return deleteBrickReal(...args);
+};
+const dropBricks = async (args: Parameters<typeof prisma.bot.deleteMany>[0]) => {
+  await remember();
+  return prisma.bot.deleteMany(args);
+};
+const dropPage = async (args: Parameters<typeof prisma.artifact.delete>[0]) => {
+  await remember();
+  return prisma.artifact.delete(args);
+};
 
 const viewer = (person: Person): Viewer => ({ person: { signedIn: true, identifier: person.uuid, name: person.uuid }, inChat: false });
 
@@ -113,7 +146,6 @@ const inNewFor = async (ref: ItemRef) => (await inNew()).filter((one) => (ref.ki
 
 run('Discover listing core, in a real database', () => {
   const addressBefore = process.env.NEXT_PUBLIC_API_URL;
-  const suiteStart = new Date();
   beforeAll(async () => {
     // "Just you" needs Orbit's own address to serve the files from
     process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example.test';
@@ -126,17 +158,17 @@ run('Discover listing core, in a real database', () => {
     omar = await person('omar');
   });
 
+  afterEach(async () => {
+    await remember();
+  });
+
   afterAll(async () => {
-    const items = await prisma.discoverItem.findMany({ where: { OR: [{ artifact: { ownerId: { in: users } } }, { brickTemplate: { makerId: { in: users } } }] }, select: { id: true } });
-    await prisma.discoverEvent.deleteMany({ where: { itemId: { in: items.map((item) => item.id) } } });
-    // Holds outlive their item by design (no foreign key), so they are cleaned up by what this suite made: pages of its people and its bot,
-    // and the content holds of the Bricks it shared
-    const pages = (await prisma.artifact.findMany({ where: { OR: [{ ownerId: { in: users } }, { makerBotId: `bot-${tag}` }] }, select: { id: true } })).map((page) => page.id);
+    await remember();
+    await prisma.discoverEvent.deleteMany({ where: { itemId: { in: [...seenItems] } } });
     await prisma.user.deleteMany({ where: { id: { in: users } } });
-    await prisma.artifact.deleteMany({ where: { id: { in: pages } } });
-    await prisma.discoverHold.deleteMany({ where: { OR: [{ sourceId: { in: pages } }, { key: { in: pages } }, { kind: 'content', createdAt: { gte: suiteStart } }] } });
-    // The log lines of items that are gone now (a deleted page or Brick leaves its last line behind)
-    await prisma.$executeRaw`DELETE FROM "discover_events" e WHERE e."created_at" >= ${suiteStart} AND e."item_id" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "discover_items" i WHERE i."id" = e."item_id")`;
+    await prisma.artifact.deleteMany({ where: { id: { in: [...seenSources] } } });
+    // Holds outlive their item by design (no foreign key): only the ones that point at what this suite made
+    await prisma.discoverHold.deleteMany({ where: { OR: [{ sourceId: { in: [...seenSources] } }, { key: { in: [...seenSources] } }] } });
     await prisma.discoverEvent.deleteMany({ where: { kind: 'shelf_record', OR: shelvesMade.map((shelfId) => ({ data: { path: ['shelfId'], equals: shelfId } })) } });
     await prisma.discoverShelf.deleteMany({ where: { id: { in: shelvesMade } } });
     if (addressBefore === undefined) delete process.env.NEXT_PUBLIC_API_URL;
@@ -378,7 +410,7 @@ run('Discover listing core, in a real database', () => {
         expect(await stateOf(tpl(template), 1)).toBe('off');
         expect(await stateOf(tpl(template), 2)).toBe('checking');
       } finally {
-        await prisma.bot.deleteMany({ where: { id: brick.id } });
+        await dropBricks({ where: { id: brick.id } });
       }
     });
   });
@@ -428,7 +460,7 @@ run('Discover listing core, in a real database', () => {
         await undoBrickDelete(brick.id, sara.id, NOW);
         expect(await stateOf(tpl(template), 2)).toBe('checking');
       } finally {
-        await prisma.bot.deleteMany({ where: { id: brick.id } });
+        await dropBricks({ where: { id: brick.id } });
       }
     });
 
@@ -451,7 +483,7 @@ run('Discover listing core, in a real database', () => {
         expect(ok.status).toBe(200);
         expect((await ok.json()).discover).toMatchObject({ on: true, state: 'checking' });
       } finally {
-        await prisma.bot.deleteMany({ where: { id: brick.id } });
+        await dropBricks({ where: { id: brick.id } });
       }
     });
   });
@@ -554,7 +586,7 @@ run('Discover listing core, in a real database', () => {
         // Taking a Pick off needs no version
         expect(await pickTemplate(template, omar.id, false)).toBe('ok');
       } finally {
-        await prisma.bot.deleteMany({ where: { id: brick.id } });
+        await dropBricks({ where: { id: brick.id } });
       }
     });
 
@@ -618,7 +650,7 @@ run('Discover listing core, in a real database', () => {
         await setArtifactDiscover(id, viewer(sara), { on: true, shelf: { shelfId: games } as never }, ctx());
         expect((await discoverStatus(art(id))).shelf.chosen).toBe(games);
       } finally {
-        await prisma.bot.deleteMany({ where: { id: brick.id } });
+        await dropBricks({ where: { id: brick.id } });
       }
     });
 
@@ -720,7 +752,7 @@ run('Discover listing core, in a real database', () => {
         expect(await releaseHold((await listing(tpl(one), 1))!.id, omar.id, at(1))).toBe(true);
         expect(await stateOf(tpl(two), 1)).toBe('checking');
       } finally {
-        await prisma.bot.deleteMany({ where: { id: { in: [first.id, second.id] } } });
+        await dropBricks({ where: { id: { in: [first.id, second.id] } } });
       }
     });
 
@@ -784,14 +816,14 @@ run('Discover listing core, in a real database', () => {
         const one = await share(first.id, sara);
         await setTemplateDiscover(first.id, sara.id, { on: true });
         await holdListing((await listing(tpl(one), 1))!.id, 'policy', omar.id, NOW);
-        await prisma.bot.deleteMany({ where: { id: first.id } });
+        await dropBricks({ where: { id: first.id } });
         const two = await share(second.id, sara);
         await setTemplateDiscover(second.id, sara.id, { on: true });
         expect(await listing(tpl(two), 1)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
         expect(await releaseHold((await listing(tpl(two), 1))!.id, omar.id, at(1))).toBe(true);
         expect(await stateOf(tpl(two), 1)).toBe('checking');
       } finally {
-        await prisma.bot.deleteMany({ where: { id: { in: [first.id, second.id] } } });
+        await dropBricks({ where: { id: { in: [first.id, second.id] } } });
       }
     });
 
@@ -806,7 +838,7 @@ run('Discover listing core, in a real database', () => {
         expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, b]);
         const holdIt = async () => holdListing((await prisma.discoverListing.findFirstOrThrow({ where: { item: { artifactId: a } } })).id, 'policy', omar.id, NOW);
         if (!deleteBeforeHold) await holdIt();
-        await prisma.artifact.delete({ where: { id: b } });
+        await dropPage({ where: { id: b } });
         if (deleteBeforeHold) await holdIt();
         // The last copy is published and turned On
         await prisma.artifact.update({ where: { id: c }, data: { openScope: 'link' } });
@@ -896,7 +928,7 @@ run('Discover listing core, in a real database', () => {
       await setArtifactDiscover(a, viewer(sara), { on: true }, ctx());
       await publishAndList(a, sara, 2);
       await holdListing((await prisma.discoverListing.findFirstOrThrow({ where: { item: { artifactId: a } } })).id, 'policy', omar.id, NOW);
-      await prisma.artifact.delete({ where: { id: b } });
+      await dropPage({ where: { id: b } });
       await setArtifactDiscover(c, viewer(omar), { on: true }, ctx());
       await publishArtifact(c, viewer(omar), { version: 2 }, ctx(at(1)));
       expect(await listing(art(c), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
@@ -935,7 +967,7 @@ run('Discover listing core, in a real database', () => {
         expect(await listings(tpl(template))).toHaveLength(1);
         expect(await stateOf(tpl(template), 1)).toBe('off');
       } finally {
-        await prisma.bot.deleteMany({ where: { id: brick.id } });
+        await dropBricks({ where: { id: brick.id } });
       }
     });
 
@@ -976,7 +1008,7 @@ run('Discover listing core, in a real database', () => {
         expect(await holdingLock(() => deleteBrick(brick.id, sara.id, NOW))).toBe(true);
         expect((await prisma.brickTemplate.findUniqueOrThrow({ where: { id: template } })).pickedAt).toBeNull();
       } finally {
-        await prisma.bot.deleteMany({ where: { id: brick.id } });
+        await dropBricks({ where: { id: brick.id } });
       }
     });
 
@@ -1046,7 +1078,7 @@ run('Discover listing core, in a real database', () => {
         await undoBrickDelete(brick.id, sara.id, NOW);
         expect((await prisma.brickTemplate.findUniqueOrThrow({ where: { id: template } })).pickedAt).toBeNull();
       } finally {
-        await prisma.bot.deleteMany({ where: { id: brick.id } });
+        await dropBricks({ where: { id: brick.id } });
       }
     });
   });
@@ -1112,7 +1144,7 @@ run('Discover listing core, in a real database', () => {
         await setTemplateDiscover(second.id, sara.id, { on: true });
         expect(await listing(tpl(two), 1)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
       } finally {
-        await prisma.bot.deleteMany({ where: { id: { in: [first.id, second.id] } } });
+        await dropBricks({ where: { id: { in: [first.id, second.id] } } });
       }
     });
 
