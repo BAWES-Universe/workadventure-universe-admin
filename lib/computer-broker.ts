@@ -834,8 +834,9 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const checked = await checkFileById(job.botId, job.personId, row.botFileId, now);
     if (!checked.ok) {
       const why: CopyFailure = checked.reason === 'file_gone' ? 'gone' : 'not_yours';
-      await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
+      // Marked failed BEFORE the folder is taken off: a request that is about to give this copy's path sees the copy is not good any more, and never a path whose folder is being removed (a removal that did not happen leaves the `failed` row for the sweep)
       await markFailed(row.id, ['copied'], why);
+      await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
       return { ok: false, reason: 'file_failed', file: row.name, why };
     }
   }
@@ -983,8 +984,8 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const after = await checkFileById(job.botId, job.personId, row.botFileId, new Date());
     if (!after.ok) {
       const why: CopyFailure = after.reason === 'file_gone' ? 'gone' : 'not_yours';
-      await takeOff();
       await markFailed(row.id, ['copied'], why);
+      await takeOff();
       return { ok: false, reason: 'file_failed', file: row.name, why };
     }
     // The job ended while this copy ran, or it is no longer Brick's to act on
@@ -998,12 +999,14 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       }
       return still;
     }
-    // The row is still this copy's (the job's end marks it removed together with taking its folder off), AND the job is still the one looked at above (Brick's, running, under the same control number and owner), decided in ONE statement of code (Prisma sends two
-    // selects for it, the row and then its job, in that order: a hand-over between them is seen, because the job is read last): a path is given only for a copy that is still on the list of a job that has not changed hands since the look above (a look at the row alone could pass over a hand-over)
-    const current = await prisma.computerJobInput.findUnique({ where: { id: row.id }, select: { state: true, job: { select: { status: true, control: true, controlGeneration: true, ownerEpoch: true } } } });
+    // The row is still this copy's (the job's end marks it removed together with taking its folder off, and a copy found gone is marked failed BEFORE its folder is taken off), AND the job is still the one looked at above (Brick's, running, under the same
+    // control number and owner), decided in ONE statement (one snapshot of the row and its job: no hand-over or removal can fall between the two reads): a path is given only for a copy that is still on the list of a job that has not changed hands
+    const [current] = await prisma.$queryRaw<Array<{ state: string; status: string; control: string; generation: number; epoch: number }>>`
+      SELECT i."state" AS "state", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch"
+      FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id" WHERE i."id" = ${row.id}`;
     if (!current || current.state !== 'copied') return { ok: false, reason: 'not_running' };
-    if (current.job.ownerEpoch !== still.job.ownerEpoch) return { ok: false, reason: 'superseded' };
-    if (current.job.status !== 'running' || current.job.control !== 'brick' || current.job.controlGeneration !== live.job.generation) return { ok: false, reason: 'not_running' };
+    if (current.epoch !== still.job.ownerEpoch) return { ok: false, reason: 'superseded' };
+    if (current.status !== 'running' || current.control !== 'brick' || current.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
     ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
   }
   return { ok: true, ready, pending, copying, ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };

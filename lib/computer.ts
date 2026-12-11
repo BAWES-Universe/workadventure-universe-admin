@@ -1278,7 +1278,7 @@ async function filesStillThere(tx: Prisma.TransactionClient, files: Array<{ id: 
   const ids = [...new Set(files.map((file) => file.id))];
   const rows = await tx.$queryRaw<{ id: string; expires_at: Date | null; created_at: Date }[]>`SELECT "id", "expires_at", "created_at" FROM "bot_files" WHERE "id" IN (${Prisma.join(ids)}) FOR SHARE`;
   if (rows.length !== ids.length) return false;
-  const limits = (await getServerLimits()).files;
+  const limits = (await getServerLimits(tx)).files;
   const now = new Date();
   return rows.every((row) => !hasGone({ expiresAt: row.expires_at, createdAt: row.created_at }, limits, now));
 }
@@ -1316,7 +1316,22 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   const continuationAnswer = async (found: Awaited<ReturnType<typeof carryOnFrom>> | null): Promise<Started | null> => {
     if (!found || !('existing' in found)) return null;
     const unconfirmed = input.acks && input.startKey ? await prisma.computerJob.count({ where: { id: found.existing.id, startAckedAt: null } }) : 0;
-    return unconfirmed === 0 ? reuseJob(input.botId, { id: found.existing.id }, now) : null;
+    const successor = unconfirmed === 0 ? await reuseJob(input.botId, { id: found.existing.id }, now) : null;
+    return successor ? keptOnKey(successor) : null;
+  };
+  // A successor that is the answer is kept on THIS start's key too before it is given (the way an unconfirmed one is, below): if the reply is lost, the key's own look finds the job it was answered with. The first answer stored for a key stays:
+  // when another delivery of the key decided first, the key's complete stored answer is the answer, and no job is started either way
+  const keptOnKey = async (successor: Started): Promise<Started> => {
+    if (!input.startKey || !successor.ok) return successor;
+    const ownKey = { botId: input.botId, personId: input.personId, startKey: input.startKey };
+    const successorId = successor.job.id;
+    // The successor's row is held FOR SHARE while the answer is written, as for an unconfirmed one
+    const wrote = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "computer_jobs" WHERE "id" = ${successorId} FOR SHARE`;
+      return (await answerAttemptIn(tx, ownKey, { jobId: successorId })) ? ('written' as const) : ('taken' as const);
+    });
+    if (wrote === 'written') return successor;
+    return (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? (await madeByKey(input.botId, input.personId, input.startKey)) ?? successor;
   };
   const carried = await continuationAnswer(carry);
   if (carried) return { done: carried };
