@@ -112,6 +112,10 @@ export interface RestoreResult {
   reason: string | null;
   /** How long the restore took on the computer, in milliseconds. */
   ms: number;
+  /** Which download of the copy a failure happened on (`peek`, `unpack`, `compare`), when the computer said. Never a path or text of an answer. */
+  phase?: string;
+  /** Cloudflare's own code when the request was refused at its edge (`cf_1010`): the only thing kept from an answer, and only in that exact shape. */
+  note?: string;
   /** `unverified`: the copy has no list of what was outside the home folder (it was made before the list was kept), so nothing outside the home folder was put back. */
   outside?: 'unverified';
 }

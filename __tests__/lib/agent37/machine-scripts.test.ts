@@ -24,6 +24,9 @@ const token = 'download-token';
 let served = 0;
 let liveCounter = 0;
 let altered: { from: number; body: Buffer } | null = null;
+// Every request the test server saw (not the health check): its User-Agent, and what it was answered with when `refusal` is set. From the request numbered `from` on (1 is the first), a request gets `status`.
+let agents: string[] = [];
+let refusal: { from: number; status: number; body?: string; server?: string } | null = null;
 
 function writeTree(root: string) {
   const put = (name: string, content: string | Buffer) => {
@@ -80,6 +83,17 @@ beforeAll(async () => {
   for (const name of ['universe-cold']) fs.writeFileSync(path.join(scripts, name), text(name), { mode: 0o755 });
   server = http.createServer((req, res) => {
     if (req.url === '/health') return res.end('ok');
+    const agent = String(req.headers['user-agent'] ?? '');
+    agents.push(agent);
+    // Cloudflare in front of Orbit refuses the stock Python client name (error 1010) before Orbit sees the request
+    if (agent.startsWith('Python-urllib')) {
+      res.writeHead(403, { server: 'cloudflare', 'content-type': 'text/plain; charset=UTF-8' });
+      return res.end('error code: 1010\n');
+    }
+    if (refusal && agents.length >= refusal.from) {
+      res.writeHead(refusal.status, { ...(refusal.server ? { server: refusal.server } : {}), 'content-type': 'text/plain; charset=UTF-8' });
+      return res.end(refusal.body ?? '');
+    }
     if (req.headers.authorization !== `Bearer ${token}`) {
       res.writeHead(401);
       return res.end();
@@ -267,13 +281,84 @@ describe('restoring a copy on a computer', () => {
     expect(out).toMatch(/restored=0 reason=(unreadable|unpack|compare|differs_\d+)/);
   });
 
-  it('says it could not download when the copy is refused', async () => {
+  it('says the way to the copy was refused, with the status, when the copy is refused', async () => {
     archive = Buffer.from('x');
     const target = path.join(dir, 'target-refused');
     fs.mkdirSync(target, { recursive: true });
     const before = served;
-    expect((await runCold(target, 'restore', { url: url(), token: 'wrong', sha256: sha(archive) })).stdout).toMatch(/restored=0 reason=(unreachable|download)/);
+    expect((await runCold(target, 'restore', { url: url(), token: 'wrong', sha256: sha(archive) })).stdout).toMatch(/restored=0 reason=http_401 phase=peek\n/);
     expect(served).toBe(before);
+  });
+
+  describe('the way to the copy (the three downloads of a restore go out under the computer\'s own name, and a failure says where and how it failed)', () => {
+    const goodArchive = () => {
+      const source = path.join(dir, 'source-way');
+      fs.rmSync(source, { recursive: true, force: true });
+      fs.mkdirSync(source, { recursive: true });
+      writeTree(source);
+      archive = spawnSync('tar', ['-czf', '-', '-C', source, '.']).stdout;
+      return archive;
+    };
+    const emptyTarget = (name: string) => {
+      const target = path.join(dir, name);
+      fs.rmSync(target, { recursive: true, force: true });
+      fs.mkdirSync(target, { recursive: true });
+      return target;
+    };
+    beforeEach(() => {
+      agents = [];
+      refusal = null;
+    });
+    afterEach(() => {
+      refusal = null;
+    });
+
+    it('asks under its own name every time: the stock Python name is refused at the edge, ours is not, so a good copy restores on all three downloads', async () => {
+      goodArchive();
+      const done = await runCold(emptyTarget('target-way-agent'), 'restore', { url: url(), token, sha256: sha(archive) });
+      expect(done.stdout).toMatch(/restored=1 /);
+      expect(agents).toEqual(['UniverseCold/1', 'UniverseCold/1', 'UniverseCold/1']);
+    });
+
+    it.each([[2, 'unpack'], [3, 'compare']] as const)('says the refusal and where it happened when request number %i of a restore is refused (%s)', async (from, phase) => {
+      goodArchive();
+      refusal = { from, status: 403, server: 'cloudflare', body: 'error code: 1010\n' };
+      const out = (await runCold(emptyTarget(`target-way-${phase}`), 'restore', { url: url(), token, sha256: sha(archive) })).stdout;
+      expect(out).toContain(`restored=0 reason=http_403 phase=${phase} note=cf_1010`);
+    });
+
+    it('says the status and Cloudflare\'s code when the first request is refused at the edge, and nothing else of the answer', async () => {
+      goodArchive();
+      refusal = { from: 1, status: 403, server: 'cloudflare', body: 'error code: 1010\n' };
+      const out = (await runCold(emptyTarget('target-way-edge'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout;
+      expect(out).toBe('restored=0 reason=http_403 phase=peek note=cf_1010\n');
+    });
+
+    it('keeps no text of an answer: a refusal that says more than the code, or is not Cloudflare\'s, gives the status only', async () => {
+      goodArchive();
+      refusal = { from: 1, status: 403, server: 'cloudflare', body: 'error code: 1010 secret words\n' };
+      expect((await runCold(emptyTarget('target-way-more'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek\n');
+      refusal = { from: 1, status: 403, server: 'nginx', body: 'error code: 1010\n' };
+      expect((await runCold(emptyTarget('target-way-nginx'), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe('restored=0 reason=http_403 phase=peek\n');
+    });
+
+    it.each([[404], [429], [500], [503]] as const)('says http_%i for that status', async (status) => {
+      goodArchive();
+      refusal = { from: 1, status };
+      expect((await runCold(emptyTarget(`target-way-${status}`), 'restore', { url: url(), token, sha256: sha(archive) })).stdout).toBe(`restored=0 reason=http_${status} phase=peek\n`);
+    });
+
+    it('says unreachable when nothing answers at the address', async () => {
+      goodArchive();
+      const out = (await runCold(emptyTarget('target-way-closed'), 'restore', { url: 'http://127.0.0.1:1/archive', token, sha256: sha(archive) })).stdout;
+      expect(out).toBe('restored=0 reason=unreachable phase=peek\n');
+    });
+
+    it('says dns when the name cannot be found', async () => {
+      goodArchive();
+      const out = (await runCold(emptyTarget('target-way-dns'), 'restore', { url: 'http://no-such-name.invalid/archive', token, sha256: sha(archive) })).stdout;
+      expect(out).toBe('restored=0 reason=dns phase=peek\n');
+    });
   });
 });
 

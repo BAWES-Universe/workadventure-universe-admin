@@ -1865,6 +1865,21 @@ describe('cold storage operations on a computer', () => {
     await expect(p.restoreInto('m1', { ...source, outside: manifest as never })).resolves.toMatchObject({ ok: false, reason: 'finish_outside_tampered' });
   });
 
+  it('carries the status of a refused download, where it happened and Cloudflare\'s code, and nothing else the computer printed', async () => {
+    const w = world();
+    const p = provider(w);
+    await p.create('bot-1');
+    w.setExec((command) => (command.startsWith(`${COLD_RUN} restore`) ? 'restored=0 reason=http_403 phase=unpack note=cf_1010\n' : 'ok'));
+    await expect(p.restoreInto('m1', source)).resolves.toEqual({ ok: false, reason: 'http_403', phase: 'unpack', note: 'cf_1010', ms: expect.any(Number) });
+    // A place or note that is not one of the known words is dropped, not passed on
+    w.setExec((command) => (command.startsWith(`${COLD_RUN} restore`) ? 'restored=0 reason=http_500 phase=somewhere note=cf_12345 secret words\n' : 'ok'));
+    const odd = await p.restoreInto('m1', source);
+    expect(odd).toEqual({ ok: false, reason: 'http_500', ms: expect.any(Number) });
+    // An older script with no place says the reason as before
+    w.setExec((command) => (command.startsWith(`${COLD_RUN} restore`) ? 'restored=0 reason=unreachable\n' : 'ok'));
+    await expect(p.restoreInto('m1', source)).resolves.toEqual({ ok: false, reason: 'unreachable', ms: expect.any(Number) });
+  });
+
   it('keeps the number in a reason (how many files differed), which a reason of letters alone lost', async () => {
     const w = world();
     const p = provider(w);
