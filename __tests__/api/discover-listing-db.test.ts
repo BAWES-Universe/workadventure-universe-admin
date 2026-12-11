@@ -1188,6 +1188,26 @@ run('Discover listing core, in a real database', () => {
       await publishArtifact(d, viewer(omar), { version: 2 }, ctx(at(2)));
       expect(await listing(art(d), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
       expect(await inNewFor(art(d))).toHaveLength(0);
+      // The older Orbit keeps going: a copy of c (which kept [a, b]), a copy of that, and then the middle one is deleted. The list of c is used, so a is not lost
+      const g = await artifact(omar);
+      const h = await artifact(omar);
+      await prisma.artifact.update({ where: { id: g }, data: { copiedFromId: d, copyAncestors: [] } });
+      await prisma.artifact.update({ where: { id: h }, data: { copiedFromId: g, copyAncestors: [] } });
+      await dropPage({ where: { id: g } });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: h } })).copyAncestors).toEqual([a, b, c, d, g]);
+      // The sequence CodeRabbit gave: c kept [a, b] (b deleted), d was made from c and e from d by the older Orbit, then d is deleted
+      const a2 = await artifact(sara);
+      const b2 = await artifact(omar);
+      const c2 = await artifact(omar);
+      const d2 = await artifact(omar);
+      const e2 = await artifact(omar);
+      await prisma.artifact.update({ where: { id: b2 }, data: { copiedFromId: a2, copyAncestors: [] } });
+      await prisma.artifact.update({ where: { id: c2 }, data: { copiedFromId: b2, copyAncestors: [] } });
+      await dropPage({ where: { id: b2 } });
+      await prisma.artifact.update({ where: { id: d2 }, data: { copiedFromId: c2, copyAncestors: [] } });
+      await prisma.artifact.update({ where: { id: e2 }, data: { copiedFromId: d2, copyAncestors: [] } });
+      await dropPage({ where: { id: d2 } });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: e2 } })).copyAncestors).toEqual([a2, b2, c2, d2]);
       // A copy that already has its list keeps it
       const e = await artifact(omar);
       const f = await artifact(omar);

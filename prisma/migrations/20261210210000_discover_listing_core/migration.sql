@@ -92,23 +92,31 @@ CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx" ON "artifacts" USING G
 -- still reaches them (AFTER the delete, so a delete that cascades from a person or a Brick, which removes copies in the same statement, is never in its way). A copy that already has a list is left alone. At most 101 entries are kept, nearest last (101 means "too deep").
 CREATE OR REPLACE FUNCTION "artifacts_keep_copy_ancestors"() RETURNS trigger AS $$
 DECLARE
-  chain TEXT[];
+  chain TEXT[] := ARRAY[]::TEXT[];
+  cur TEXT;
+  page RECORD;
+  steps INT := 0;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" = OLD."id" AND cardinality(c."copy_ancestors") = 0) THEN
     RETURN OLD;
   END IF;
   IF cardinality(OLD."copy_ancestors") > 0 THEN
     chain := OLD."copy_ancestors";
-  ELSIF OLD."copied_from_id" IS NULL THEN
-    chain := ARRAY[]::TEXT[];
   ELSE
-    -- Made by an older Orbit: follow copied_from_id as far as the pages still exist (the first one is kept even if it is gone)
-    WITH RECURSIVE up("id", "next", "depth") AS (
-      SELECT OLD."copied_from_id", (SELECT a."copied_from_id" FROM "artifacts" a WHERE a."id" = OLD."copied_from_id"), 1
-      UNION ALL
-      SELECT up."next", (SELECT a."copied_from_id" FROM "artifacts" a WHERE a."id" = up."next"), up."depth" + 1 FROM up WHERE up."next" IS NOT NULL AND up."depth" < 101
-    )
-    SELECT array_agg(up."id" ORDER BY up."depth" DESC) INTO chain FROM up;
+    -- Made by an older Orbit: follow copied_from_id as far as the pages exist (the first one is kept even if it is gone), and stop at the first
+    -- page that still has a list of its own: that list already holds everything above it
+    cur := OLD."copied_from_id";
+    WHILE cur IS NOT NULL AND steps < 101 LOOP
+      steps := steps + 1;
+      chain := ARRAY[cur] || chain;
+      SELECT a."copied_from_id", a."copy_ancestors" INTO page FROM "artifacts" a WHERE a."id" = cur;
+      IF NOT FOUND THEN EXIT; END IF;
+      IF cardinality(page."copy_ancestors") > 0 THEN
+        chain := page."copy_ancestors" || chain;
+        EXIT;
+      END IF;
+      cur := page."copied_from_id";
+    END LOOP;
   END IF;
   chain := chain || OLD."id";
   IF cardinality(chain) > 101 THEN
