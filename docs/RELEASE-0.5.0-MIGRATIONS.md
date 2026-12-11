@@ -1,11 +1,11 @@
-# Orbit 0.5.0: the migrations this release ships
+# Orbit 0.5.x: the migrations the current release line ships
 
-`prisma/migration-manifest.json` is the exact list of migration directories that deploy with 0.5.0. This page explains it. The list below is written from
+`prisma/migration-manifest.json` is the exact list of migration directories that deploy with the current release line: 0.5.0 and every migration added for the releases after it (the file keeps its 0.5.0 name; the newest migrations, for 0.5.7, are at the end of the list). This page explains it. The list below is written from
 the directory by `node scripts/migration-manifest.mjs --write`, and `__tests__/migrations/release-manifest.test.ts` fails when the directory, the manifest
 or this list drift apart, so what a reviewer reads is what `prisma migrate deploy` runs.
 
 - **Production today (v0.3.44):** 77 migrations (`baseline` in the manifest).
-- **0.5.0 ships:** the baseline plus every migration after it, in the list at the end of this page. Prisma applies the ones a database has not run, in name order.
+- **The current release line (0.5.0 through 0.5.7) ships:** the baseline plus every migration after it, in the list at the end of this page (the list is the inventory for whichever release is being cut; production's own list is its recorded migrations). Prisma applies the ones a database has not run, in name order.
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
@@ -319,6 +319,7 @@ the statements it sends keep working against the new columns, which are all null
 229. `20261210180000_file_reviews`
 230. `20261210190000_file_review_item_key`
 231. `20261211020000_file_review_item_legacy_key`
+232. `20261211080000_bot_ai_assignment_rev`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

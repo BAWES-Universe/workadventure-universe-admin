@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261211020000_file_review_item_legacy_key",
-    "count": 231,
+    "lastMigration": "20261211080000_bot_ai_assignment_rev",
+    "count": 232,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -407,7 +407,8 @@
       "20261210170000_computer_job_input_claim",
       "20261210180000_file_reviews",
       "20261210190000_file_review_item_key",
-      "20261211020000_file_review_item_legacy_key"
+      "20261211020000_file_review_item_legacy_key",
+      "20261211080000_bot_ai_assignment_rev"
     ]
   }
 }

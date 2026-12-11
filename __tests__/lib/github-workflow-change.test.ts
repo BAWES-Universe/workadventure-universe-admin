@@ -36,10 +36,14 @@ describe('which paths are workflows', () => {
 class Repo {
   readonly dir = mkdtempSync(join(tmpdir(), 'wf-'));
   constructor() {
-    this.git('init', '-q', '-b', 'main');
+    // The ids here are 40 hex digits (what GitHub's REST API speaks): a machine whose git defaults to another object format must not change them
+    this.git('init', '-q', '-b', 'main', '--object-format=sha1');
     this.git('config', 'user.email', 't@example.test');
     this.git('config', 'user.name', 't');
     this.git('config', 'commit.gpgsign', 'false');
+    // A thin pack needs git to look for deltas in a window wide enough to find them, whatever the machine's own default is
+    this.git('config', 'pack.window', '250');
+    this.git('config', 'pack.depth', '50');
   }
   git(...args: string[]): string {
     return execFileSync('git', args, { cwd: this.dir, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', HOME: this.dir } }).trim();
@@ -287,6 +291,36 @@ describe('a push, from its own pack', () => {
     expect(asked.filter((path) => path === `/git/trees/${b}`)).toHaveLength(1);
   });
 
+  it('is not sure when the pack asked for more than may be put together (a base that did not fit leaves trees unread), even if what was compared agrees', async () => {
+    repo.write('src/a.ts', `${'// padding line for a delta\n'.repeat(80)}export const a = 4;\n`);
+    const tip = repo.commit('code only');
+    await expect(verdictOf(tip)).resolves.toBe('same');
+    const real = PackObjects.read.bind(PackObjects);
+    // The pack ran out of budget only after every read was answered: the verdict's own last look at it (not the pack's own reads) sees it
+    const spy = jest.spyOn(PackObjects, 'read').mockImplementation((pack) => {
+      const objects = real(pack);
+      if (objects) Object.defineProperty(objects, 'over', { get: () => (new Error().stack ?? '').split('\n')[2]?.includes('workflow-change') ?? false, set: () => undefined });
+      return objects;
+    });
+    try {
+      await expect(verdictOf(tip)).resolves.toBe('unsure');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('works out a root once however many commits share it, and asks GitHub for its tree once', async () => {
+    const github = repo.gitHub([base]);
+    let tip = base;
+    for (let i = 0; i < 5; i += 1) {
+      repo.write(`file-${i}.txt`, `changed ${i}\n`);
+      tip = repo.commit(`only a file ${i}`);
+    }
+    const baseRoot = repo.git('rev-parse', `${base}^{tree}`);
+    await expect(pushVerdict(github, [{ oldId: base, newId: tip }], repo.pack(tip, [base]), async () => base)).resolves.toBe('same');
+    expect(github.mock.calls.filter(([path]) => path === `/git/trees/${baseRoot}`).length).toBeLessThanOrEqual(1);
+  });
+
   it('passes a token GitHub turned away on, never as unsure', async () => {
     repo.write('src/a.ts', 'x\n');
     const tip = repo.commit('code');
@@ -335,9 +369,18 @@ describe('Make a branch from another commit', () => {
   });
 });
 
+/** `git merge-tree --write-tree` (the test merge these tests stand in for) came in git 2.38: say so plainly, rather than fail with a git usage error. */
+function requireGit(major: number, minor: number) {
+  const version = /git version (\d+)\.(\d+)/.exec(execFileSync('git', ['--version'], { encoding: 'utf8' }));
+  if (!version || Number(version[1]) < major || (Number(version[1]) === major && Number(version[2]) < minor)) {
+    throw new Error(`These tests need git ${major}.${minor} or newer (merge-tree --write-tree); this machine has ${version?.[0] ?? 'no git'}. Upgrade git to run them.`);
+  }
+}
+
 describe('Merge a pull request', () => {
   let repo: Repo;
   let base: string;
+  beforeAll(() => requireGit(2, 38));
   beforeEach(() => {
     repo = new Repo();
     repo.write('README.md', 'hello\n');

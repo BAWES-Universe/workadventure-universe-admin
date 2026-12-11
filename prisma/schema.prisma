@@ -893,6 +893,10 @@ model Bot {
   // The model the bot replies with when it runs on a person's own key (#575): one of that key's models, and one its lend
   // allows. Null = the key's check model (BotsAiProvider.model). Not read for Universe AI or a server provider.
   aiModel             String?  @map("ai_model") @db.VarChar(255)
+  // Which choice of key and model the bot is on: goes up by one each time what it replies with changes (a move to another key or model, the
+  // key's model it follows being replaced, a move to Universe AI). A Brick's run of refused replies counts only a report that names the same
+  // number, so a late report from before it moved away and back never counts for the choice it is on now.
+  aiAssignmentRev     Int      @default(0) @map("ai_assignment_rev")
   // How long the bot waits for a tool to answer, in seconds. Null = the bot server's default (90 s).
   toolTimeoutSeconds  Int?     @map("tool_timeout_seconds")
   // The companion (pet) that walks with the bot: a companion texture id from the room's companion list, or none.

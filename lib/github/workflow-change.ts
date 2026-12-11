@@ -240,9 +240,17 @@ class Reader {
     return found;
   }
 
+  /** The workflows line of each root tree already worked out (by the root's id): a root that many commits share is scanned once. */
+  private readonly lines = new Map<string, string>();
+
   async lineOfTree(root: string): Promise<string | null> {
+    const known = this.lines.get(root);
+    if (known !== undefined) return known;
     const entries = await this.tree(root);
-    return entries ? workflowsLine(entries, (id) => this.workflowsIn(id)) : null;
+    const line = entries ? await workflowsLine(entries, (id) => this.workflowsIn(id)) : null;
+    // Only a line that was worked out is kept: a tree that could not be read yet may be put together later (a thin pack's base)
+    if (line !== null) this.lines.set(root, line);
+    return line;
   }
 
   /** Whether two commits hold the same workflows. */
@@ -422,6 +430,8 @@ export async function pushVerdict(get: RepoGet, updates: readonly PushedRef[], p
       if (verdict === 'changes') return 'changes';
       if (verdict === 'unsure') sure = false;
     }
-    return sure ? 'same' : 'unsure';
+    // A thin pack whose bases could not all be put together within its budget leaves trees unread: what was compared is then not the whole
+    // push, so it is not sure
+    return sure && !objects.over ? 'same' : 'unsure';
   });
 }

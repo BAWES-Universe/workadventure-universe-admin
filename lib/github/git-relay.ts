@@ -230,7 +230,7 @@ export function refusedPush(updates: RefUpdate[]): string | null {
  * A push that moves an existing branch (it had a commit before) must build on it: its new tip has to come from the old one through
  * commits the push carries. That is how a forced overwrite is told from an addition, since both look alike in the ref update.
  * Nothing is guessed: a push that cannot be read, is too big to check, or moves a branch back or sideways is turned down, and the
- * Brick is told to push a new branch instead. The reason, or null when it may go.
+ * Brick is told to push a new branch instead (or, for a push too big to check, to split it). The reason, or null when it may go.
  */
 export async function refusedOverwrite(
   updates: RefUpdate[],
@@ -242,10 +242,10 @@ export async function refusedOverwrite(
 ): Promise<string | null> {
   const existing = updates.filter((update) => !ZERO_ID.test(update.oldId) && update.oldId !== update.newId);
   if (existing.length === 0) return null;
-  const why = (ref: string, what: string) => `${what} (${ref}). Bricks add to a branch, they never overwrite one: push to a new branch instead.`;
+  const why = (ref: string, what: string, advice = 'push to a new branch instead') => `${what} (${ref}). Bricks add to a branch, they never overwrite one: ${advice}.`;
   // The commands were read from the start of the body; the pack comes after them, in the same body unzipped
   const whole = contentEncoding === 'gzip' ? await unzipStart(body, VERIFY_MAX_BYTES + 1) : body;
-  if (!whole || whole.length > VERIFY_MAX_BYTES) return why(existing[0].ref, 'This push is too big to check against the branch');
+  if (!whole || whole.length > VERIFY_MAX_BYTES) return why(existing[0].ref, 'This push is too big to check against the branch', 'push it in smaller pieces, each adding fewer commits to the branch');
   const commits = readPackCommits(whole.subarray(packAt));
   if (!commits) return why(existing[0].ref, 'The history of this push could not be read');
   for (const update of existing) {
