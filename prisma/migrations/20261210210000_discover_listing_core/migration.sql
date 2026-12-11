@@ -179,5 +179,5 @@ ALTER TABLE "discover_listings" ADD CONSTRAINT "discover_listings_item_id_fkey" 
 
 -- The two shelves the first catalogue has: Games (playable games only, never templates for making games) and Other
 INSERT INTO "discover_shelves" ("id", "slug", "label_en", "label_ar", "aliases", "order", "artifacts_only", "updated_at") VALUES
-  (gen_random_uuid()::text, 'games', 'Games', 'ألعاب', ARRAY['game', 'play', 'العاب', 'لعبة']::TEXT[], 0, true, CURRENT_TIMESTAMP),
-  (gen_random_uuid()::text, 'other', 'Other', 'أخرى', ARRAY['misc', 'اخرى']::TEXT[], 1, false, CURRENT_TIMESTAMP);
+  (gen_random_uuid()::text, 'games', 'Games', 'ألعاب', ARRAY['game', 'play', 'العاب', 'لعبة']::TEXT[], 0, true, (now() AT TIME ZONE 'UTC')),
+  (gen_random_uuid()::text, 'other', 'Other', 'أخرى', ARRAY['misc', 'اخرى']::TEXT[], 1, false, (now() AT TIME ZONE 'UTC'));

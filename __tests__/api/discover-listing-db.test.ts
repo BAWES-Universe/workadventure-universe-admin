@@ -1197,6 +1197,31 @@ run('Discover listing core, in a real database', () => {
       expect((await prisma.artifact.findUniqueOrThrow({ where: { id: f } })).copyAncestors).toEqual(['kept']);
     });
 
+    it('an inherited hold hides a copy’s own verdict and gives it back on release when the title is the same; a changed title is a new check', async () => {
+      for (const renamed of [false, true]) {
+        const original = await artifact(sara);
+        await setArtifactDiscover(original, viewer(sara), { on: true }, ctx());
+        await publishAndList(original, sara, 2);
+        const copy = await artifact(omar);
+        await prisma.artifact.update({ where: { id: copy }, data: { copiedFromId: original } });
+        await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx());
+        await publishArtifact(copy, viewer(omar), { version: 2 }, ctx());
+        // The copy's own check says: details are missing
+        expect(await answer(art(copy), 2, { kind: 'needs_changes', reason: 'details_missing' })).toMatchObject({ accepted: true });
+        // Universe holds the original: the copy shows the hold
+        await holdListing((await listing(art(original), 2))!.id, 'policy', omar.id, NOW);
+        expect(await listing(art(copy), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy', heldReason: 'details_missing' });
+        if (renamed) {
+          await prisma.artifact.update({ where: { id: copy }, data: { title: 'Quest board, renamed in the hold' } });
+          await publishArtifact(copy, viewer(omar), { version: 2 }, ctx(at(1)));
+          expect(await listing(art(copy), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy', heldReason: null, shownTitle: 'Quest board, renamed in the hold' });
+        }
+        expect(await releaseHold((await listing(art(original), 2))!.id, omar.id, at(2))).toBe(true);
+        if (renamed) expect(await listing(art(copy), 2)).toMatchObject({ state: 'checking', reasonCode: null });
+        else expect(await listing(art(copy), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'details_missing', heldReason: 'details_missing' });
+      }
+    });
+
     it('a title changed by something that skipped the step is never listed, never asked for, and is brought in line by the status and by the sweep', async () => {
       for (const way of ['status', 'sweep'] as const) {
         const id = await artifact(sara);
