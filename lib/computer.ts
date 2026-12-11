@@ -146,7 +146,7 @@ export interface JobView {
   pausedWhy: PausedWhy | null;
   /** The job was paused before and has its work so far (a job "Do this next" put back in line carries on by itself, next). */
   pausedBefore: boolean;
-  /** The names of the chat files copied onto the computer for this job ("with 1 file"): never a link, a path or a size. Empty for every job that has none. */
+  /** The names of the chat files the job was asked to work on, given when it started ("with 1 file"): not a promise that each one was copied, which the copy's own answer says. Never a link, a path or a size. Empty for every job that has none. */
   files: string[];
 }
 
@@ -252,6 +252,7 @@ function jobView(row: JobRow): JobView {
     pausedAt: row.queuedFor === 'paused' ? (row.pausedAt ?? null) : null,
     pausedWhy: row.queuedFor === 'paused' ? ((row.pausedWhy ?? null) as PausedWhy | null) : null,
     pausedBefore: (row.pauses ?? 0) > 0,
+    // The names of the files the job was asked to work on (given when it started): not a list of copies that finished, which the broker's own answer says
     files: (row.inputs ?? []).map((input) => input.name),
   };
 }
@@ -1371,6 +1372,11 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
     if (input.startKey) {
       const same = await reuseJob(input.botId, { botId_personId_startKey: { botId: input.botId, personId: input.personId, startKey: input.startKey } }, now);
       if (same) return same;
+    }
+    // A "try again" that does not ack and has no key of its own (or a different one): the successor an earlier delivery of the same retry made is the answer too, never a refusal for the file that was removed since
+    if (input.continuesJobId) {
+      const successor = await continuationAnswer(await carryOnFrom(input.botId, input.personId, input.continuesJobId));
+      if (successor) return successor;
     }
     return null;
   };

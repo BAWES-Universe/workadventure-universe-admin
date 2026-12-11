@@ -36,7 +36,7 @@ import { Agent37Error, Agent37Unreached, TurnNotSent } from '@/lib/agent37/clien
 import { fenceMachine, finishJob, finishJobUnder, recordFinishIntent, settleTurnHold, underTurnHold, wakeIfStopped, setLeaderStopTimesForTests, giveComputer, handBack, runnableJobs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
 import { verifyJobToken } from '@/lib/computer-token';
 import { cutoffLockKey, lockCutoff, readFaultRows, recordFaults } from '@/lib/computer-faults';
-import { removeCommand, strayCommand } from '@/lib/computer-job-files';
+import { removeCommand, strayListCommand } from '@/lib/computer-job-files';
 import { cancelJobTurn, prepareJob, reattachJobTurn, startTurn } from '@/lib/computer-broker';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -130,21 +130,25 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       const { jobId } = await running();
       fake.commands.length = 0;
       expect(await prepareJob(jobId, RELAY, NOW)).toMatchObject({ ok: true });
-      const strayAt = fake.commands.findIndex((entry) => entry.command === strayCommand([jobId]));
+      const strayAt = fake.commands.findIndex((entry) => entry.command === strayListCommand());
       expect(strayAt).toBeGreaterThanOrEqual(0);
       expect(fake.commands.at(-1)?.command).toContain('relay.json');
       expect(strayAt).toBeLessThan(fake.commands.length - 1);
-      // a machine that does not confirm the folders are gone (exit 3, or no answer) is no machine to work on: the prepare fails, no key is written, and the key made for it ends
+      // a machine that does not confirm the folders are gone (exit 3, or no answer) is no machine to work on: the prepare fails BEFORE any key is made, so the key the job already had still works (nothing was ended), nothing is written
       for (const answer of ['exit', 'throw'] as const) {
         const again = await running();
+        expect(await prepareJob(again.jobId, RELAY, NOW)).toMatchObject({ ok: true });
+        const earlier = /"token":"(cjt_[A-Za-z0-9_-]+)"/.exec(fake.commands.at(-1)?.command ?? '')?.[1] ?? '';
+        expect(await verifyJobToken(earlier, 'model', NOW)).toMatchObject({ ok: true });
         fake.execAnswer = (command) => {
-          if (command !== strayCommand([again.jobId])) return {};
+          if (command !== strayListCommand()) return {};
           if (answer === 'throw') throw new Error('no answer');
           return { exitCode: 3 };
         };
         fake.commands.length = 0;
         expect(await prepareJob(again.jobId, RELAY, NOW)).toEqual({ ok: false, reason: 'failed' });
         expect(fake.commands.some((entry) => entry.command.includes('relay.json'))).toBe(false);
+        expect(await verifyJobToken(earlier, 'model', NOW)).toMatchObject({ ok: true });
         fake.execAnswer = () => ({});
         // and once the machine confirms, the same job is prepared
         expect(await prepareJob(again.jobId, RELAY, NOW)).toMatchObject({ ok: true });
@@ -165,7 +169,7 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       } finally {
         spy.mockRestore();
       }
-      expect(fake.commands.some((entry) => entry.command === strayCommand([jobId]))).toBe(true);
+      expect(fake.commands.some((entry) => entry.command === strayListCommand())).toBe(true);
     });
 
     it('writes a new key and the relay’s address onto the machine, and the key is good', async () => {

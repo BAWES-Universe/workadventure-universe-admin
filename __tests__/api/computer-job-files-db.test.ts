@@ -24,7 +24,7 @@ import { finishJob, giveComputer, runnableJobs, startJob } from '@/lib/computer'
 import { bringJobFiles } from '@/lib/computer-broker';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList } from '@/lib/computer-files';
-import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, strayCommand, JOB_FOLDER_MARK } from '@/lib/computer-job-files';
+import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK } from '@/lib/computer-job-files';
 import { POST } from '@/app/api/bots/[id]/computer-jobs/route';
 import { POST as BRING } from '@/app/api/computer/jobs/[jobId]/bring/route';
 
@@ -611,6 +611,39 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await prisma.computerJob.count({ where: { continuesJobId: ended.job.id } })).toBe(1);
     });
 
+    it('a "try again" with no key of its own whose file was removed while the job was made is answered by the successor another ask made meanwhile, not by file_gone (CodeRabbit round 7)', async () => {
+      const sara = await owner('carrygone');
+      const file = await fileOf(sara);
+      const ended = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it', origin: { kind: 'dm', ref: CHAT } });
+      if (!ended.ok) throw new Error('the job did not start');
+      await prisma.computerJob.update({ where: { id: ended.job.id }, data: { agentSessionId: 'sess-gone' } });
+      await finishJob(ended.job.id, 'failed', new Date(), null, 'ours');
+      let other: Awaited<ReturnType<typeof startJob>> | null = null;
+      const original = prisma.$transaction.bind(prisma);
+      let fired = false;
+      // right before this ask's job is made (the transaction that holds the file rows), the first ask of the same "try again" made the successor, and the person removed the file
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options: unknown) => {
+        if (!fired && typeof fn === 'function' && String(fn).includes('filesStillThere')) {
+          fired = true;
+          return (async () => {
+            other = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it again', origin: { kind: 'dm', ref: CHAT }, continuesJobId: ended.job.id });
+            await prisma.botFile.delete({ where: { id: file.id } });
+            return original(fn as never, options as never);
+          })();
+        }
+        return original(fn as never, options as never);
+      }) as never);
+      let answer;
+      try {
+        answer = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it again', origin: { kind: 'dm', ref: CHAT }, continuesJobId: ended.job.id, files: [{ id: file.id, name: file.name, bytes: Number(file.sizeBytes) }] });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(other).toMatchObject({ ok: true });
+      expect(answer).toMatchObject({ ok: true, job: { id: (other as unknown as { job: { id: string } }).job.id } });
+      expect(await prisma.computerJob.count({ where: { continuesJobId: ended.job.id } })).toBe(1);
+    });
+
     it('a file that is gone still refuses a start that would make a job', async () => {
       const sara = await owner('stillrefuses');
       expect(await post(sara, { files: [{ ref: 'f99999' }] })).toEqual({ ok: false, reason: 'file_gone' });
@@ -1165,21 +1198,43 @@ run('a chat file on the computer for one job, in a real database', () => {
       }
     });
 
-    it('a copy whose row stopped being `copied` in the last moment is no path for the runner', async () => {
-      const { jobId, row } = await brought('rowgone');
-      const original = prisma.computerJobInput.count.bind(prisma.computerJobInput);
-      let flipped = false;
-      const spy = jest.spyOn(prisma.computerJobInput, 'count').mockImplementation(((args: { where?: { id?: string; state?: string } }) => {
-        if (!flipped && args?.where?.id === row.id && args?.where?.state === 'copied') {
-          flipped = true;
-          return prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'removed' } }).then(() => original(args as never));
+    /** Runs `change` right before the one read that decides whether a copy's path is given (the row with its job's state). */
+    const beforeFinalRead = (rowId: string, change: () => Promise<unknown>) => {
+      const original = prisma.computerJobInput.findUnique.bind(prisma.computerJobInput);
+      let done = false;
+      return jest.spyOn(prisma.computerJobInput, 'findUnique').mockImplementation(((args: { where?: { id?: string }; select?: { state?: boolean; job?: unknown } }) => {
+        if (!done && args?.where?.id === rowId && args?.select?.state && args?.select?.job) {
+          done = true;
+          return change().then(() => original(args as never));
         }
         return original(args as never);
       }) as never);
+    };
+
+    it('a copy whose row stopped being `copied` in the last moment is no path for the runner', async () => {
+      const { jobId, row } = await brought('rowgone');
+      const spy = beforeFinalRead(row.id, () => prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'removed' } }));
       try {
         expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toEqual({ ok: false, reason: 'not_running' });
       } finally {
         spy.mockRestore();
+      }
+    });
+
+    it('a copy of a job that changed hands in the last moment is no path for this worker (another owner took it up, or the person took the keyboard)', async () => {
+      const first = await brought('ownergone');
+      const spyOwner = beforeFinalRead(first.row.id, () => prisma.computerJob.update({ where: { id: first.jobId }, data: { ownerEpoch: { increment: 1 } } }));
+      try {
+        expect(await bringJobFiles(first.jobId, { links: { [first.row.id]: LINK } })).toEqual({ ok: false, reason: 'superseded' });
+      } finally {
+        spyOwner.mockRestore();
+      }
+      const second = await brought('handsgone');
+      const spyHands = beforeFinalRead(second.row.id, () => prisma.computerJob.update({ where: { id: second.jobId }, data: { controlGeneration: { increment: 1 } } }));
+      try {
+        expect(await bringJobFiles(second.jobId, { links: { [second.row.id]: LINK } })).toEqual({ ok: false, reason: 'not_running' });
+      } finally {
+        spyHands.mockRestore();
       }
     });
   });
@@ -1534,11 +1589,14 @@ describe('what the removal says (CodeRabbit round 2 on #1094)', () => {
     const go = join(bin, 'go');
     writeFileSync(join(bin, 'curl'), `#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\ntouch '${began}'\nwhile [ ! -e '${go}' ]; do sleep 0.02; done\n# the download lands in a folder made again after the removal took it\nmkdir -p "$(dirname "$out")"\nhead -c 5 /dev/zero > "$out"\n`);
     let child: ReturnType<typeof spawn> | null = null;
-    const running = new Promise<number | null>((resolve) => {
+    const running = new Promise<number | null>((resolve, reject) => {
       // its own process group, so the whole group (the shell and the stub with anything it started) can be ended
       child = spawn('sh', ['-c', copyCommand(late, 'a.zip', LINK, 5)], { env, detached: true });
+      child.on('error', reject);
       child.on('close', (code) => resolve(code));
     });
+    // a spawn that fails rejects `running`: the rejection is read where it is awaited, never left unhandled before that
+    running.catch(() => undefined);
     // a failing assertion below must never leave the shell child waiting for the gate: it is let go (and, failing that, killed) in every case
     const endGroup = () => {
       const pid = (child as ReturnType<typeof spawn> | null)?.pid;
@@ -1557,10 +1615,13 @@ describe('what the removal says (CodeRabbit round 2 on #1094)', () => {
       expect(remove(late, home)).toBe(0);
     } finally {
       writeFileSync(go, '');
-      code = await running;
-      clearTimeout(killer);
-      // nothing of the group is left behind, whatever the stub did
-      endGroup();
+      try {
+        code = await running;
+      } finally {
+        clearTimeout(killer);
+        // nothing of the group is left behind, whatever the stub did (and whether the child ended or failed to start)
+        endGroup();
+      }
     }
     expect(code).toBe(7);
     expect(existsSync(join(home, 'Inputs', late))).toBe(false);
@@ -1689,25 +1750,42 @@ describe('the list of files asked from a computer leaves the job copies out befo
     // and the list that was read keeps the person's uuid-named folder (nothing is dropped by the shape of a name)
     expect(list.items.map((entry) => entry.path)).toContain(`Inputs/${theirs}/notes.txt`);
   });
+
+  it('a folder whose mark is a link is not Orbit\'s: its files stay in the list (the mark must be a real file of its own)', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const id = randomUUID();
+    mkdirSync(join(home, 'Inputs', id), { recursive: true });
+    writeFileSync(join(home, 'Inputs', id, 'mine.txt'), 'x');
+    writeFileSync(join(home, 'real-file'), 'x');
+    symlinkSync(join(home, 'real-file'), join(home, 'Inputs', id, '.orbit-job'));
+    const out = spawnSync('sh', ['-c', FILES_LIST_COMMAND], { env: envOf(home), encoding: 'utf8' }).stdout;
+    expect(out).toContain(`Inputs/${id}/mine.txt`);
+  });
 });
 
 describe('the copy folders no job owns any more (CodeRabbit round 6 on #1094: a restored snapshot can bring a removed copy back)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'stray-'));
-  const stray = (live: string[], home: string) => spawnSync('sh', ['-c', strayCommand(live)], { env: envOf(home), encoding: 'utf8' }).status;
+  const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+  const listed = (home: string) => {
+    const done = spawnSync('sh', ['-c', strayListCommand()], { env: envOf(home), encoding: 'utf8' });
+    return { status: done.status, names: done.stdout.split('\n').filter(Boolean) };
+  };
+  const take = (ids: string[], home: string) => spawnSync('sh', ['-c', strayRemoveCommand(ids)], { env: envOf(home), encoding: 'utf8' }).status;
   const folder = (home: string, id: string, marked = true) => {
     mkdirSync(join(home, 'Inputs', id), { recursive: true });
     writeFileSync(join(home, 'Inputs', id, 'a.zip'), 'x');
     if (marked) writeFileSync(join(home, 'Inputs', id, JOB_FOLDER_MARK), '');
   };
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  afterAll(() => {
+    spawnSync('chmod', ['-R', 'u+rwx', dir]);
+    rmSync(dir, { recursive: true, force: true });
+  });
 
-  it('takes off a marked folder of a job nobody owns, keeps those of the jobs still going, and never touches what is not Orbit\'s', () => {
+  it('lists only the marked folders named like an id, never a link, never what is not Orbit\'s (and removes nothing)', () => {
     const home = mkdtempSync(join(dir, 'home-'));
-    const live = randomUUID();
-    const gone = randomUUID();
+    const marked = randomUUID();
     const personal = randomUUID();
-    folder(home, live);
-    folder(home, gone);
+    folder(home, marked);
     // the person's own folder that happens to be named like an id: it has no mark of Orbit's
     folder(home, personal, false);
     // a marked folder whose name is no id
@@ -1716,37 +1794,112 @@ describe('the copy folders no job owns any more (CodeRabbit round 6 on #1094: a 
     const elsewhere = mkdtempSync(join(dir, 'elsewhere-'));
     writeFileSync(join(elsewhere, JOB_FOLDER_MARK), '');
     writeFileSync(join(elsewhere, 'keep.txt'), 'mine');
-    const linked = randomUUID();
-    symlinkSync(elsewhere, join(home, 'Inputs', linked));
+    symlinkSync(elsewhere, join(home, 'Inputs', randomUUID()));
     // a folder whose mark is a link
     const linkMark = randomUUID();
     mkdirSync(join(home, 'Inputs', linkMark));
     symlinkSync(join(elsewhere, 'keep.txt'), join(home, 'Inputs', linkMark, JOB_FOLDER_MARK));
-    expect(stray([live], home)).toBe(0);
-    expect(existsSync(join(home, 'Inputs', gone))).toBe(false);
-    expect(existsSync(join(home, 'Inputs', live, 'a.zip'))).toBe(true);
-    expect(existsSync(join(home, 'Inputs', personal, 'a.zip'))).toBe(true);
-    expect(existsSync(join(home, 'Inputs', 'my-pictures', 'a.zip'))).toBe(true);
+    expect(listed(home)).toEqual({ status: 0, names: [marked] });
+    expect(existsSync(join(home, 'Inputs', marked, 'a.zip'))).toBe(true);
     expect(readFileSync(join(elsewhere, 'keep.txt'), 'utf8')).toBe('mine');
-    expect(existsSync(join(elsewhere, JOB_FOLDER_MARK))).toBe(true);
-    expect(existsSync(join(home, 'Inputs', linkMark))).toBe(true);
   });
 
-  it('says 0 with nothing to do, and 3 when Inputs is a link or a folder could not be taken off', () => {
+  it('removes exactly the folders it is given, and never a folder that appeared meanwhile or one that is no longer Orbit\'s', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const gone = randomUUID();
+    const later = randomUUID();
+    const unmarked = randomUUID();
+    folder(home, gone);
+    // a folder first there after the list was read: not in the names given, so never taken
+    folder(home, later);
+    // one that lost its mark since it was listed (not Orbit's to take any more): left alone, and not "gone"
+    folder(home, unmarked, false);
+    expect(take([gone], home)).toBe(0);
+    expect(existsSync(join(home, 'Inputs', gone))).toBe(false);
+    expect(existsSync(join(home, 'Inputs', later, 'a.zip'))).toBe(true);
+    expect(take([unmarked], home)).toBe(3);
+    expect(existsSync(join(home, 'Inputs', unmarked, 'a.zip'))).toBe(true);
+    // a name that is no id is never put in the command
+    expect(strayRemoveCommand(['x; rm -rf ~'])).toBe('exit 0');
+    // a folder that is already gone is gone
+    expect(take([gone], home)).toBe(0);
+    // a link in the way is never followed
+    const elsewhere = mkdtempSync(join(dir, 'elsewhere-'));
+    writeFileSync(join(elsewhere, JOB_FOLDER_MARK), '');
+    writeFileSync(join(elsewhere, 'keep.txt'), 'mine');
+    const linked = randomUUID();
+    symlinkSync(elsewhere, join(home, 'Inputs', linked));
+    expect(take([linked], home)).toBe(3);
+    expect(readFileSync(join(elsewhere, 'keep.txt'), 'utf8')).toBe('mine');
+  });
+
+  it('says 0 with nothing to do, and 3 when Inputs is a link', () => {
     const none = mkdtempSync(join(dir, 'home-'));
-    expect(stray([], none)).toBe(0);
+    expect(listed(none)).toEqual({ status: 0, names: [] });
+    expect(take([randomUUID()], none)).toBe(0);
     const linked = mkdtempSync(join(dir, 'home-'));
     const outside = mkdtempSync(join(dir, 'outside-'));
     const id = randomUUID();
     mkdirSync(join(outside, id));
     writeFileSync(join(outside, id, JOB_FOLDER_MARK), '');
     symlinkSync(outside, join(linked, 'Inputs'));
-    expect(stray([], linked)).toBe(3);
+    expect(listed(linked).status).toBe(3);
+    expect(take([id], linked)).toBe(3);
     expect(existsSync(join(outside, id, JOB_FOLDER_MARK))).toBe(true);
+  });
+
+  (asRoot ? it.skip : it)('says 3 when Inputs cannot be read, or a folder named like an id cannot be looked into (a missing mark there proves nothing)', () => {
+    const closed = mkdtempSync(join(dir, 'home-'));
+    mkdirSync(join(closed, 'Inputs'));
+    chmodSync(join(closed, 'Inputs'), 0o300);
+    expect(listed(closed).status).toBe(3);
+    chmodSync(join(closed, 'Inputs'), 0o700);
+    const home = mkdtempSync(join(dir, 'home-'));
+    const shut = randomUUID();
+    folder(home, shut);
+    chmodSync(join(home, 'Inputs', shut), 0o000);
+    expect(listed(home).status).toBe(3);
+    chmodSync(join(home, 'Inputs', shut), 0o700);
+  });
+
+  (asRoot ? it.skip : it)('a folder it cannot empty stays marked and listed, so the next sweep finds it again (everything goes before the mark)', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const stuck = randomUUID();
+    folder(home, stuck);
+    mkdirSync(join(home, 'Inputs', stuck, 'sub'));
+    writeFileSync(join(home, 'Inputs', stuck, 'sub', 'b.txt'), 'x');
+    chmodSync(join(home, 'Inputs', stuck, 'sub'), 0o555);
+    expect(take([stuck], home)).toBe(3);
+    expect(existsSync(join(home, 'Inputs', stuck, JOB_FOLDER_MARK))).toBe(true);
+    expect(existsSync(join(home, 'Inputs', stuck, 'a.zip'))).toBe(false);
+    expect(listed(home)).toEqual({ status: 0, names: [stuck] });
+    // once it can be emptied the folder goes
+    chmodSync(join(home, 'Inputs', stuck, 'sub'), 0o755);
+    expect(take([stuck], home)).toBe(0);
+    expect(existsSync(join(home, 'Inputs', stuck))).toBe(false);
+  });
+
+  it('the mark goes last in the job\'s own removal too, and a repeat of it keeps and renews its own end mark while it clears the old marks of others', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const jobId = randomUUID();
+    folder(home, jobId);
+    const own = join(home, '.universe', 'ended', jobId);
+    const other = join(home, '.universe', 'ended', randomUUID());
+    mkdirSync(join(home, '.universe', 'ended'), { recursive: true });
+    writeFileSync(own, '');
+    writeFileSync(other, '');
+    // both look two days old
+    spawnSync('touch', ['-d', '2 days ago', own, other]);
+    expect(spawnSync('sh', ['-c', removeCommand(jobId)], { env: envOf(home) }).status).toBe(0);
+    expect(existsSync(join(home, 'Inputs', jobId))).toBe(false);
+    expect(existsSync(other)).toBe(false);
+    expect(existsSync(own)).toBe(true);
+    // renewed: no longer older than a day
+    expect(spawnSync('find', [own, '-mmin', '-60'], { encoding: 'utf8' }).stdout.trim()).toBe(own);
   });
 });
 
-run('the sweep of stray copy folders asks the computer with the jobs that are still going', () => {
+run('the sweep of stray copy folders asks the computer first, then the database, and takes only what no job still going owns', () => {
   beforeAll(() => {
     process.env.COMPUTER_PROVIDER = 'fake';
   });
@@ -1764,7 +1917,7 @@ run('the sweep of stray copy folders asks the computer with the jobs that are st
     await prisma.user.deleteMany({ where: { id: { in: people } } });
   });
 
-  it('lists the Brick\'s jobs that are not over as the ones to keep, and says whether the machine answered 0', async () => {
+  it('removes, by name, only the listed folders whose job is not going (a job that is over, or none of this Brick\'s), and says whether the machine answered 0', async () => {
     const sara = await owner('straysweep');
     const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Another', origin: { kind: 'dm', ref: CHAT } });
     if (!first.ok) throw new Error('the job did not start');
@@ -1772,18 +1925,42 @@ run('the sweep of stray copy folders asks the computer with the jobs that are st
     const going = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it', origin: { kind: 'dm', ref: CHAT } });
     if (!going.ok) throw new Error('the second job did not start');
     const overId = first.job.id;
+    const unknown = randomUUID();
+    fake.execAnswer = (command) => (command === strayListCommand() ? { stdout: `${overId}\n${going.job.id}\n${unknown}\nnot-an-id\n`, exitCode: 0 } : {});
     fake.commands.length = 0;
     expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1')).toBe(true);
-    const sent = fake.commands.filter((entry) => entry.command.includes('rm -rf'));
-    expect(sent).toHaveLength(1);
-    expect(sent[0].command).toBe(strayCommand([going.job.id]));
-    expect(sent[0].command).not.toContain(overId);
-    // a machine that fails or does not answer is no answer of 0
+    expect(fake.commands.map((entry) => entry.command)).toEqual([strayListCommand(), strayRemoveCommand([overId, unknown])]);
+    expect(fake.commands[1].command).not.toContain(going.job.id);
+    // nothing listed: nothing more is asked
+    fake.execAnswer = () => ({ stdout: '', exitCode: 0 });
+    fake.commands.length = 0;
+    expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1')).toBe(true);
+    expect(fake.commands).toHaveLength(1);
+    // only jobs still going are listed: nothing is removed
+    fake.execAnswer = () => ({ stdout: `${going.job.id}\n`, exitCode: 0 });
+    fake.commands.length = 0;
+    expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1')).toBe(true);
+    expect(fake.commands).toHaveLength(1);
+  });
+
+  it('is no answer of 0 when the list, the removal, or the time fails', async () => {
+    const sara = await owner('straysweep2');
+    const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Another', origin: { kind: 'dm', ref: CHAT } });
+    if (!first.ok) throw new Error('the job did not start');
+    await finishJob(first.job.id, 'failed', new Date(), null, 'ours');
+    const overId = first.job.id;
     fake.execAnswer = () => ({ exitCode: 3 });
     expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1')).toBe(false);
     fake.execAnswer = () => {
       throw new Error('no answer');
     };
     expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1')).toBe(false);
+    // listed, but the removal says 3
+    fake.execAnswer = (command) => (command === strayListCommand() ? { stdout: `${overId}\n`, exitCode: 0 } : { exitCode: 3 });
+    expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1')).toBe(false);
+    // a time that is up before the removal
+    fake.execAnswer = (command) => (command === strayListCommand() ? { stdout: `${overId}\n`, exitCode: 0 } : {});
+    const times = [0, 0, 10_000_000];
+    expect(await sweepStrayInputs(sara.brickId, fake, 'ref-1', 5_000, () => times.shift() ?? 10_000_000)).toBe(false);
   });
 });

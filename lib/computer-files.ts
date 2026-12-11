@@ -30,7 +30,7 @@ export const FILES_LIST_COMMAND = [
   'HOME_DIR="$HOME"',
   '[ -n "$HOME_DIR" ] || HOME_DIR=/home/node',
   'cd "$HOME_DIR" 2>/dev/null || exit 0',
-  String.raw`find . -maxdepth 5 -regextype posix-extended \( -path './.*' -o \( -regex '\./Inputs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -type d -exec test -f '{}/.orbit-job' \; \) -o -name node_modules -o -name __pycache__ \) -prune -o -type f -printf '%s\t%T@\t%P\n' 2>/dev/null | sort -t "$(printf '\t')" -k2,2nr | head -n 201`,
+  String.raw`find . -maxdepth 5 -regextype posix-extended \( -path './.*' -o \( -regex '\./Inputs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -type d -exec sh -c '[ -f "$1/.orbit-job" ] && [ ! -L "$1/.orbit-job" ]' _ {} \; \) -o -name node_modules -o -name __pycache__ \) -prune -o -type f -printf '%s\t%T@\t%P\n' 2>/dev/null | sort -t "$(printf '\t')" -k2,2nr | head -n 201`,
 ].join('\n');
 
 /** A line that is not size, TAB, seconds, TAB, a clean relative path is dropped: nothing from the machine is trusted as it comes. */

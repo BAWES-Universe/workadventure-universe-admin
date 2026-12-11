@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db';
-import { removeCommand, strayCommand } from '@/lib/computer-job-files';
+import { removeCommand, strayListCommand, strayRemoveCommand } from '@/lib/computer-job-files';
 
 /** Cleanup of leftover copies of ended jobs: this many folders in a page, and at most this many pages in one run (more is left for the next job's end and said so). */
 const CLEANUP_PAGE = 10;
@@ -46,17 +46,36 @@ export async function sweepLeftoverInputs(
   return incomplete;
 }
 
+/** Folders taken off by one command (the command's length stays small); more go in the next command of the same sweep. */
+const STRAY_CHUNK = 40;
+
 /**
- * Takes off the computer every copy folder of Orbit's that no job of this Brick that is still going owns (see `strayCommand`): a restore from a saved copy of the disk can bring back the folder of a job that ended after the copy was
- * taken, and the database's `removed` says nothing about what is on the machine. Run before a job works on the machine, with a short time of its own. True when the machine answered that nothing of that kind is left.
+ * Takes off the computer every copy folder of Orbit's that no job of this Brick that is still going owns (see `strayListCommand`): a restore from a saved copy of the disk can bring back the folder of a job that ended after the copy was
+ * taken, and the database's `removed` says nothing about what is on the machine. In three steps, in this order: the machine says which marked folders it holds, the database says which of those ids are jobs still going (read AFTER the
+ * list, so a job that began before its folder was listed is among them), and only the others are removed, by name. A folder that appears later is never taken by this run. Run before a job works on the machine, with a short time of its own.
+ * True when the machine answered that nothing of that kind is left.
  */
 export async function sweepStrayInputs(
   botId: string,
-  provider: { exec: (ref: string, command: string, options?: { timeoutMs?: number }) => Promise<{ exitCode: number }> },
+  provider: { exec: (ref: string, command: string, options?: { timeoutMs?: number }) => Promise<{ exitCode: number; stdout?: string }> },
   ref: string,
-  budgetMs: number = 5_000
+  budgetMs: number = 5_000,
+  clock: () => number = Date.now
 ): Promise<boolean> {
-  const going = await prisma.computerJob.findMany({ where: { botId, status: { notIn: ['done', 'stopped', 'failed'] } }, select: { id: true } });
-  const answer = await provider.exec(ref, strayCommand(going.map((job) => job.id)), { timeoutMs: Math.max(1_000, budgetMs) }).catch(() => null);
-  return answer?.exitCode === 0;
+  const endsAt = clock() + Math.max(1_000, budgetMs);
+  const left = () => Math.max(1_000, endsAt - clock());
+  const listed = await provider.exec(ref, strayListCommand(), { timeoutMs: left() }).catch(() => null);
+  if (listed?.exitCode !== 0) return false;
+  const names = [...new Set((listed.stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(line)))];
+  if (names.length === 0) return true;
+  const going = await prisma.computerJob.findMany({ where: { id: { in: names }, status: { notIn: ['done', 'stopped', 'failed'] } }, select: { id: true } });
+  const keep = new Set(going.map((job) => job.id));
+  const doomed = names.filter((name) => !keep.has(name));
+  for (let at = 0; at < doomed.length; at += STRAY_CHUNK) {
+    // The time is up: what is not taken is still on the machine, which is not "nothing left"
+    if (clock() >= endsAt) return false;
+    const answer = await provider.exec(ref, strayRemoveCommand(doomed.slice(at, at + STRAY_CHUNK)), { timeoutMs: left() }).catch(() => null);
+    if (answer?.exitCode !== 0) return false;
+  }
+  return true;
 }

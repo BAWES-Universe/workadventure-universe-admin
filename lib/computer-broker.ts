@@ -175,6 +175,10 @@ async function prepareClaimed(jobId: string, address: string, now: Date, claim: 
   // A prepare that was held up past its claim (a stopped process, a database that did not answer) finds another one has it now: it changes no key and
   // writes nothing, and the caller asks again. The keys end only while the claim is still this one's, in the very statement that checks it
   if (!(await holdsPrepareClaim(jobId, claim))) return { ok: false, reason: 'preparing' };
+  // Any copy folder of Orbit's that no job still going owns is taken off BEFORE any key is made (a restore from a saved copy of the disk can bring back the folder of a job that ended after the copy was taken: its row says `removed`, the
+  // machine says otherwise). Before the key, so that a machine that does not confirm it costs no key: the earlier keys of this job are still the ones in use (making this one would have ended them), and the runner simply asks again. A short time of its own.
+  // The Brick is the one this very prepare read the job of: there is no second look that could fail and skip the sweep
+  if (!(await sweepStrayInputs(live.job.botId, live.provider, live.job.ref, 5_000).catch(() => false))) return { ok: false, reason: 'failed' };
   // Only for the job as it stands now: a take-over after the look above gets no key. The key is made ONLY while this owner owns the job and this prepare still holds the claim (decided in the key's own transaction); the
   // older keys of this owner end with it, in the same commit (never another owner's)
   const minted = await mintJobToken(jobId, 'model', now, { generation: live.job.generation }, { epoch, prepareClaim: claim });
@@ -236,14 +240,6 @@ async function prepareClaimed(jobId: string, address: string, now: Date, claim: 
     aliasPart +
     `{ find "$d/jobs" -type f -mtime +7 -delete 2>/dev/null || :; } && ` +
     `{ ${gitPart.command}; } ) 9>"$d/relay.lock"`;
-  // Any copy folder of Orbit's that no job still going owns is taken off BEFORE the key is written (so the key write stays the last command of the prepare): a restore from a saved copy of the disk can bring back the folder of a job
-  // that ended after the copy was taken (its row says `removed`, the machine says otherwise). A short time of its own
-  // Not confirmed gone (the machine did not answer 0): no job works on this machine yet. The key made for this prepare ends, and the runner asks again (a machine that cannot run this could not take the key either).
-  // The Brick is the one this very prepare read the job of: there is no second look that could fail and skip the sweep
-  if (!(await sweepStrayInputs(live.job.botId, live.provider, live.job.ref, 5_000).catch(() => false))) {
-    await endOwnKey(jobId, minted.token, now, claim, ownerEpoch);
-    return { ok: false, reason: 'failed' };
-  }
   try {
     const done = await live.provider.exec(live.job.ref, command, { timeoutMs: 30_000 });
     if (done.exitCode !== 0) {
@@ -994,8 +990,12 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       }
       return still;
     }
-    // The row is still this copy's (the job's end marks it removed together with taking its folder off): a path is given only for a copy that is still on the list
-    if ((await prisma.computerJobInput.count({ where: { id: row.id, state: 'copied' } })) !== 1) return { ok: false, reason: 'not_running' };
+    // The row is still this copy's (the job's end marks it removed together with taking its folder off), AND the job is still the one looked at above (Brick's, running, under the same control number and owner), decided from ONE read: a path
+    // is given only for a copy that is still on the list of a job that has not changed hands since the look above (a separate look at the row alone could pass over a hand-over that happened between the two)
+    const current = await prisma.computerJobInput.findUnique({ where: { id: row.id }, select: { state: true, job: { select: { status: true, control: true, controlGeneration: true, ownerEpoch: true } } } });
+    if (!current || current.state !== 'copied') return { ok: false, reason: 'not_running' };
+    if (current.job.ownerEpoch !== still.job.ownerEpoch) return { ok: false, reason: 'superseded' };
+    if (current.job.status !== 'running' || current.job.control !== 'brick' || current.job.controlGeneration !== still.job.generation) return { ok: false, reason: 'not_running' };
     ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
   }
   return { ok: true, ready, pending, copying, ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };

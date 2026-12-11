@@ -209,6 +209,16 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
 }
 
 /**
+ * The shell lines that take a copy folder `$d` off: everything in it first, Orbit's own mark LAST. The mark is what tells a later sweep the folder is Orbit's, so a removal that fails half way (something that cannot be
+ * deleted) leaves the folder marked and findable, and is tried again; the mark and the folder go only once nothing else is in it. The caller checks the folder is gone.
+ */
+const eraseFolderLines = (): string[] => [
+  `find "$d" -mindepth 1 -maxdepth 1 ! -name ${JOB_FOLDER_MARK} -exec rm -rf -- {} + 2>/dev/null`,
+  'rest=$(ls -A "$d" 2>/dev/null)',
+  `if [ -z "$rest" ] || [ "$rest" = ${JOB_FOLDER_MARK} ]; then rm -f -- "$d/${JOB_FOLDER_MARK}"; rmdir "$d" 2>/dev/null; fi`,
+];
+
+/**
  * The command that removes a job's copied files (and the folder) from the computer. It first leaves the job's `endedMark` (so a copy command that starts or lands later takes itself off), then removes. Nothing outside the job's own folder is touched, apart from that mark and marks of other jobs older than a day. It answers 0 ONLY when the folder is gone: removed now, or
  * confirmed not there (no `Inputs`, or no folder of this job in it). Anything it cannot look at or cannot remove (the home folder cannot be entered, a link where `Inputs` or the folder should be, a
  * folder somewhere else than its place, a removal that left something) is 3: a caller never takes it for a clean machine, and the copy stays on the list to be taken at the next job's end.
@@ -227,8 +237,9 @@ export const removeCommand = (jobId: string): string =>
     '[ ! -L "$m" ] || exit 3',
     '[ -e "$m" ] || ( set -C; : > "$m" ) 2>/dev/null',
     '[ -f "$m" ] && [ ! -L "$m" ] || exit 3',
-    // Marks of other jobs older than a day go: only in Orbit's own folder, only regular files
-    'find .universe/ended -maxdepth 1 -type f -mmin +1440 -exec rm -f -- {} + 2>/dev/null',
+    // A repeat of the removal renews its own mark (a job's removal that is tried again after a day still finds it), and the marks of OTHER jobs older than a day go: only in Orbit's own folder, only regular files, never this job's own
+    'touch -- "$m" 2>/dev/null',
+    'find .universe/ended -maxdepth 1 -type f -mmin +1440 ! -path "$m" -exec rm -f -- {} + 2>/dev/null',
     // `Inputs` must be a real folder that can be searched and written when it is there (a link in its place is never followed, and a folder that cannot be searched shows nothing in it, so a missing child there proves nothing)
     '[ -L Inputs ] && exit 3',
     '[ -e Inputs ] || exit 0',
@@ -238,34 +249,63 @@ export const removeCommand = (jobId: string): string =>
     // Only the job's own real folder: a link in the way is never followed, and is not "gone" either
     '[ -d "$d" ] && [ ! -L "$d" ] || exit 3',
     `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${inputFolder(jobId)}" ] || exit 3`,
-    'rm -rf -- "$d" 2>/dev/null',
+    ...eraseFolderLines(),
     '[ ! -e "$d" ] && [ ! -L "$d" ] || exit 3',
   ].join('\n');
 
 const UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+const UUID_CASE = '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]';
+
 /**
- * The command that removes every copy folder of Orbit's on the computer except those of the jobs that are still going: a folder of a job that is over, or of none that this Brick knows, is Orbit's copy that came back (a restore from a
- * saved copy of the disk that was taken while the job's file was on it). Only folders `Inputs/<uuid>` that hold Orbit's own mark (`JOB_FOLDER_MARK`) are touched, never a link, never a folder of the person's. Answers 0 when every one it found is gone.
+ * The first half of the sweep of stray copy folders: lists (one name a line) the folders `Inputs/<uuid>` that hold Orbit's own mark (`JOB_FOLDER_MARK`), never a link, never a folder of the person's. A restore from a saved copy of the disk
+ * can bring back the folder of a job that ended after the copy was taken. It removes nothing: the caller asks the database which of the names are jobs still going and removes the rest with `strayRemoveCommand`, so a folder first seen later (a
+ * job that began meanwhile) is never taken. Answers 0 with the names when it could look at all of `Inputs`; 3 when it could not (`Inputs` a link or one that cannot be read or searched, or a folder named like an id that cannot be looked into).
+ * No `Inputs` is 0 with nothing listed.
  */
-export function strayCommand(liveJobIds: string[]): string {
-  const keep = liveJobIds.filter((id) => UUID_ID.test(id)).join(' ');
+export function strayListCommand(): string {
   return [
     'umask 077',
     'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
     '[ -L Inputs ] && exit 3',
-    '[ -d Inputs ] || exit 0',
-    `keep=${shellQuote(` ${keep} `)}`,
+    '[ -e Inputs ] || exit 0',
+    '[ -d Inputs ] && [ -r Inputs ] && [ -x Inputs ] || exit 3',
     'bad=0',
     'for d in Inputs/*/; do',
     '  d="${d%/}"',
-    '  [ -d "$d" ] && [ ! -L "$d" ] || continue',
-    `  [ -f "$d/${JOB_FOLDER_MARK}" ] && [ ! -L "$d/${JOB_FOLDER_MARK}" ] || continue`,
     '  n="${d#Inputs/}"',
-    `  case "$n" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) continue ;; esac`,
-    '  case "$keep" in *" $n "*) continue ;; esac',
-    '  rm -rf -- "$d" 2>/dev/null',
-    '  [ ! -e "$d" ] || bad=1',
+    `  case "$n" in ${UUID_CASE}) ;; *) continue ;; esac`,
+    '  [ -d "$d" ] && [ ! -L "$d" ] || continue',
+    // A folder named like an id that cannot be looked into shows no mark, and a missing mark there proves nothing
+    '  [ -r "$d" ] && [ -x "$d" ] || { bad=1; continue; }',
+    `  [ -f "$d/${JOB_FOLDER_MARK}" ] && [ ! -L "$d/${JOB_FOLDER_MARK}" ] || continue`,
+    '  printf \'%s\\n\' "$n"',
+    'done',
+    '[ "$bad" = 0 ] || exit 3',
+  ].join('\n');
+}
+
+/**
+ * The second half: removes exactly these folders (ids a caller found with `strayListCommand` and asked the database about), each only while it is still a real `Inputs/<uuid>` folder holding Orbit's mark, never a link; everything in a
+ * folder goes before its mark (see `eraseFolderLines`). Answers 0 when every one is gone, 3 when one is left.
+ */
+export function strayRemoveCommand(ids: string[]): string {
+  const names = ids.filter((id) => UUID_ID.test(id));
+  if (names.length === 0) return 'exit 0';
+  return [
+    'umask 077',
+    'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
+    '[ -L Inputs ] && exit 3',
+    '[ -e Inputs ] || exit 0',
+    '[ -d Inputs ] && [ -x Inputs ] || exit 3',
+    'bad=0',
+    `for n in ${names.join(' ')}; do`,
+    '  d="Inputs/$n"',
+    '  [ -e "$d" ] || [ -L "$d" ] || continue',
+    // A link, or a folder without Orbit's mark, is not Orbit's to remove: left alone, and it is not "gone" either when it is a folder that was listed
+    `  [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/${JOB_FOLDER_MARK}" ] && [ ! -L "$d/${JOB_FOLDER_MARK}" ] || { bad=1; continue; }`,
+    ...eraseFolderLines().map((line) => `  ${line}`),
+    '  [ ! -e "$d" ] && [ ! -L "$d" ] || bad=1',
     'done',
     '[ "$bad" = 0 ] || exit 3',
   ].join('\n');
