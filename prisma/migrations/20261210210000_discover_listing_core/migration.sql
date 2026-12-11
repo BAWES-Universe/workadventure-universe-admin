@@ -186,18 +186,20 @@ BEGIN
         END IF;
         cur := nxt;
       END LOOP;
-      -- The chain of this copy, as text (ids never contain a comma), and the deleted page whose list goes in front of it
-      chains := chains || array_to_string(chain, ',');
+      -- The chain of this copy, as text (joined by the unit separator, which no id contains), and the deleted page whose list goes in front of it
+      chains := chains || array_to_string(chain, chr(31));
       IF walked_count < 500 THEN
-        walked := walked || jsonb_build_object(start_id, jsonb_build_object('c', array_to_string(chain, ','), 's', stop_id));
+        walked := walked || jsonb_build_object(start_id, jsonb_build_object('c', array_to_string(chain, chr(31)), 's', stop_id));
         walked_count := walked_count + 1;
       END IF;
       stops[i] := stop_id;
     END LOOP;
     -- The lists of the deleted pages the walks stopped at: only these, so memory holds at most 2,000 lists at a time
-    SELECT jsonb_object_agg(o."id", to_jsonb(o."copy_ancestors")) INTO lists FROM old_rows o WHERE o."id" = ANY(stops);
+    -- Run as a one-shot statement: a plan cached after a few runs treats the array as unknown and checks every row against all 2,000 ids one by one
+    -- (200 s instead of 20 s for 110,000 copies); here the array is a constant, so it is hashed (PostgreSQL 14 or later)
+    EXECUTE 'SELECT jsonb_object_agg(o."id", to_jsonb(o."copy_ancestors")) FROM old_rows o WHERE o."id" = ANY($1)' INTO lists USING stops;
     FOR i IN 1..n LOOP
-      chain := string_to_array(chains[i], ',');
+      chain := string_to_array(chains[i], chr(31));
       IF stops[i] IS NOT NULL THEN
         chain := ARRAY(SELECT t."e" FROM jsonb_array_elements_text(lists -> stops[i]) WITH ORDINALITY AS t("e", "ord") ORDER BY t."ord") || chain;
       END IF;

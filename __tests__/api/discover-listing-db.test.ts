@@ -1270,9 +1270,22 @@ run('Discover listing core, in a real database', () => {
       }
     });
 
+    // The database keeps a plan for a statement inside the trigger after a few runs in one session, and the other tests have run it many times by now:
+    // time the big shapes the way a long-lived connection sees them, not a fresh one
+    async function warmTrigger(): Promise<void> {
+      const base = `warm-${tag}-${Math.random().toString(36).slice(2, 8)}`;
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "artifacts" ("id", "maker_bot_id", "maker_name", "title", "kind", "open_scope", "latest_version", "updated_at", "copied_from_id")
+         SELECT '${base}-' || g, 'bot-${tag}', 'Maker', 'Bulk', 'page', 'link', 1, now(), CASE WHEN g % 2 = 0 THEN '${base}-' || (g - 1) END FROM generate_series(1, 40) g`,
+      );
+      for (let n = 1; n <= 12; n += 1) await prisma.$executeRawUnsafe(`DELETE FROM "artifacts" WHERE "id" = '${base}-${2 * n - 1}'`);
+      await prisma.$executeRawUnsafe(`DELETE FROM "artifacts" WHERE "id" LIKE '${base}-%'`);
+    }
+
     it('L21: a delete of very many pages with very many copies that have no list stays fast, whatever plan the database picks for the statement’s own rows', async () => {
       // Pages in chains of five (the first has no parent) and one copy of the last page of each chain, all made by an older Orbit (no list). The
       // pages go in ONE statement. Without the temporary indexed table of deleted rows these two shapes take a minute and many minutes.
+      await warmTrigger();
       for (const { pages, limit } of [{ pages: 50_000, limit: 10_000 }, { pages: 100_000, limit: 20_000 }]) {
         const copies = pages / 5;
         const base = `big-${tag}-${pages}`;
@@ -1302,6 +1315,7 @@ run('Discover listing core, in a real database', () => {
       // object elements exceeds the maximum of 268435455 bytes") and used about 570 MB at 50,000. Now only the lists the copies of one round need
       // are read, 2,000 at a time. 2,500 copies are enough to cross a round; every copy with a full list also costs an index update, so more of
       // them only make the test slower.
+      await warmTrigger();
       const pages = 110_000;
       const copies = 2_500;
       const base = `big-${tag}-full`;
