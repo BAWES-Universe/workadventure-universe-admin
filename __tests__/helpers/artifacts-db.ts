@@ -116,7 +116,7 @@ function withOwner(artifact: Row, include?: Row) {
 
 function createVersion(data: Row) {
   if (db.versions.some((v) => v.artifactId === data.artifactId && v.number === data.number)) throw new Error('unique violation');
-  const row = { id: nextId(), summary: null, askedById: null, askedByName: null, media: [], createdAt: new Date(), ...data };
+  const row = { id: nextId(), summary: null, askedById: null, askedByName: null, publishedAt: null, media: [], createdAt: new Date(), ...data };
   db.versions.push(row);
   return row;
 }
@@ -133,7 +133,7 @@ const client: Row = {
     create: async ({ data, include }: Row) => {
       const { versions, ...fields } = data;
       const now = new Date();
-      const row = { ownerId: null, chatKind: null, chatRef: null, openScope: 'chat', changeScope: 'owner', latestVersion: 1, publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, copiedFromId: null, expiresAt: null, createdAt: now, updatedAt: now, ...fields };
+      const row = { ownerId: null, chatKind: null, chatRef: null, openScope: 'chat', changeScope: 'owner', latestVersion: 1, publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, copiedFromId: null, copyAncestors: [], expiresAt: null, createdAt: now, updatedAt: now, ...fields };
       db.artifacts.push(row);
       if (versions?.create) createVersion({ artifactId: row.id, ...versions.create });
       return withOwner(row, include);
@@ -257,6 +257,10 @@ const client: Row = {
   },
   // Holding a row is all the service asks of a query written out by hand
   $queryRaw: async () => [],
+  // The advisory lock Discover takes before it moves a listing, and "no Discover setting for this artifact": nothing to move
+  // (the listing rules have their own tests against a real database: __tests__/api/discover-listing-db.test.ts)
+  $executeRaw: async () => 0,
+  discoverItem: { findUnique: async () => null },
   // As the database does: a step that fails leaves no row changed. (The bucket is no part of it, as in real life.)
   $transaction: async (fn: (tx: Row) => Promise<unknown>) => {
     const how = db.nextSteps.shift();

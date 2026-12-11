@@ -5,6 +5,7 @@ import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
+import { ancestorsFor, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -692,6 +693,7 @@ async function changeInACopy(
         });
         if (same !== 1) throw new ArtifactError('stale_version', 409, 'The owner changed how it is shared at the same moment; read it again.');
       }
+      const ancestors = await ancestorsFor(tx, artifact);
       return tx.artifact.create({
         data: {
           id,
@@ -703,6 +705,8 @@ async function changeInACopy(
           chatKind: input.chat.kind,
           chatRef: input.chat.ref,
           copiedFromId: artifact.id,
+          // Every page it descends from, kept so a hold on any of them still reaches it when a page in between is gone (Discover)
+          copyAncestors: ancestors,
           ...(isJustYou(artifact) ? { openScope: 'me' } : {}),
           // Nothing is kept for a guest beyond a day, and anyone in their chat may ask for a change meanwhile
           changeScope: who.userId ? 'owner' : 'openers',
@@ -825,6 +829,7 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   const artifact = await loadArtifact(id, now);
   const who = await whoIsLooking(artifact, viewer);
   requireOpen(artifact, who, now);
+  await requireNotTakenBack(artifact, who);
   const shown = shownTo(artifact, who, version);
   const row = await findShown(artifact, shown);
   // Only its owner gets this far with a private one: the address is theirs, for this opening
@@ -833,6 +838,25 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   // Its owner is told whether the published version is still there, so Share can offer to publish again if it is not
   if (view.published && isOwner(artifact, who)) view.published.available = !!(await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: view.published.version } }, select: { id: true } }));
   return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now) };
+}
+
+/**
+ * A visitor of a page shared by link whose owner published it once and then took it back (Unpublish) hears `unpublished`, so the game can say
+ * the owner took it back (Publish round 2 mock, "viewer off"). It is still a 404, and only for someone who is already allowed to open this page
+ * by its address: anyone with the link may. A page that was never published, a private one, and one only shared with its chat are all the same
+ * plain not-found as before, so this tells nobody that a page is there. (Public pages are left as they were.)
+ */
+async function requireNotTakenBack(artifact: ArtifactRow, who: Asker): Promise<void> {
+  if (artifact.openScope !== 'link' || artifact.publishedVersion !== null || linkFollowsLatest(artifact)) return;
+  if (!seesPublishedOnly(artifact, who)) return;
+  const once = await prisma.artifactVersion.findMany({ where: { artifactId: artifact.id, publishedAt: { not: null } }, select: { id: true }, take: 1 });
+  if (once.length === 0) return;
+  // The page was read before the history was, and a Publish may have landed between the two reads. History only grows (Unpublish keeps it), so
+  // the state is read again AFTER it: if it still is "nothing published", the page is taken back right now; if not, the owner has published
+  // again and no withdrawal is told (the open goes on to the plain answer it always gave for a page read before that Publish)
+  const now = await prisma.artifact.findUnique({ where: { id: artifact.id }, select: { openScope: true, publishedVersion: true, followsLatest: true } });
+  if (!now || now.openScope !== 'link' || now.publishedVersion !== null || linkFollowsLatest(now)) return;
+  throw new ArtifactError('unpublished', 404, 'Its owner took this back.');
 }
 
 /**
@@ -919,7 +943,12 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // Only for who could open it when it was read. Its owner may have opened it to others from another window in this
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
-    const { count } = await prisma.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope }, data });
+    const count = await prisma.$transaction(async (tx) => {
+      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope }, data });
+      // Narrower access takes the listing off in the same step (Discover, D13)
+      if (written === 1) await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
+      return written;
+    });
     if (count !== 1) continue;
     // "Just you" asked for again: it is not called done while the bucket still holds a file from before (see makeJustYou)
     if (data.openScope === 'me') await closeOldAddresses(artifact.id, ctx);
@@ -977,6 +1006,8 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
       if (count !== 1) return false;
       // The version remembers when it went live, for "Was published <time>" in Version history
       await tx.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
+      // D13 (Discover): the version that was on Discover leaves in this same step, and the new one waits to be checked
+      await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
       return true;
     });
     if (!landed) continue;
@@ -1023,6 +1054,38 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
   }
   throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
+}
+
+/**
+ * "On Discover" and the shelf of an artifact, for its owner (Discover listing core). Setting it on sends nothing anywhere: the version that is
+ * published now becomes a candidate and waits to be checked; a draft never is one. Only the owner; someone else who can open it gets 403,
+ * someone who cannot gets 404.
+ */
+export async function setArtifactDiscover(id: string, viewer: Viewer, input: DiscoverInput, ctx: Context = defaultContext()): Promise<{ discover: DiscoverStatus }> {
+  const { now } = ctx;
+  const { artifact, userId } = await discoverOwner(id, viewer, now);
+  return { discover: await setOnDiscover({ kind: 'artifact', id: artifact.id }, input, userId, now) };
+}
+
+/** Where an artifact stands on Discover, for its owner. */
+export async function readArtifactDiscover(id: string, viewer: Viewer, ctx: Context = defaultContext()): Promise<{ discover: DiscoverStatus }> {
+  const { now } = ctx;
+  const { artifact } = await discoverOwner(id, viewer, now);
+  return { discover: await discoverStatus({ kind: 'artifact', id: artifact.id }, now) };
+}
+
+/**
+ * Who may touch an artifact's Discover setting: its owner, and for anyone else the same answer as publishing gives (not there, until they
+ * may see it), so the Discover routes tell an outsider nothing about a page that is unpublished or withdrawn.
+ */
+async function discoverOwner(id: string, viewer: Viewer, now: Date): Promise<{ artifact: ArtifactRow; userId: string }> {
+  const artifact = await loadArtifact(id, now);
+  const who = await whoIsLooking(artifact, viewer);
+  requireOpen(artifact, who, now);
+  shownTo(artifact, who);
+  requireOwner(artifact, who);
+  // Only a person owns an artifact, and the owner check above has passed: there is always an id here
+  return { artifact, userId: who.userId as string };
 }
 
 /** How many files are copied at once while an artifact's files move. */
@@ -1094,6 +1157,8 @@ async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.Artif
       });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
       if (inStep) await inStep(tx);
+      // Whatever `data` changed (unpublishing, "Just you", sharing another way, publishing over an older link) moves its Discover listing in the same step
+      await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now: ctx.now });
       for (const move of moves) {
         // Only a version whose file is still where it was copied from. The same version number and the same sharing can
         // come round again with the files somewhere else (made "Just you" and opened to the chat again from another
@@ -1250,6 +1315,8 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
     const versions = await tx.artifactVersion.findMany({ where: { artifactId: artifact.id } });
+    // Its Discover listings go with it: the last line of their story is written first, since the rows and their events' links go
+    await retireDiscoverOf(tx, { kind: 'artifact', id: artifact.id }, ctx.now);
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
     return keysOf(versions);
   });
@@ -1274,6 +1341,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
   checkContent(content, maxBytes);
 
   const copyId = randomUUID();
+  const ancestors = await ancestorsFor(prisma, source);
   const fileKey = newFileKey(copyId, 1, kind);
   const media = placeMedia(fileKey, mergeMedia(mediaOf(row), [], [], kind, maxMediaBytes));
   const created = await storing(files, fileKey, kind, content, media, () =>
@@ -1286,6 +1354,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
         title: shown.title,
         kind,
         copiedFromId: source.id,
+        copyAncestors: ancestors,
         // A copy of a "Just you" artifact starts as "Just you": copying never shows it to anyone else
         ...(isJustYou(source) ? { openScope: 'me' } : {}),
         versions: {

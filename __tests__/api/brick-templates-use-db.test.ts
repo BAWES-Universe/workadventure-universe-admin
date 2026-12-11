@@ -538,12 +538,12 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
     it('lists picks picked by Universe, only those shared with everyone, and only a super admin can pick', async () => {
       const id = await share();
       as(omar);
-      const refused = await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id));
+      const refused = await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, { version: 1 }), ids(id));
       expect(refused.status).toBe(403);
       expect((await lists()).picks).toEqual([]);
 
       session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
-      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(200);
+      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, { version: 1 }), ids(id))).status).toBe(200);
       as(omar);
       expect((await lists()).picks.map((card: { id: string }) => card.id)).toEqual([id]);
 
@@ -558,11 +558,32 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
       as(sara);
       await share({ audience: 'link' });
       session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
-      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(409);
+      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, { version: 1 }), ids(id))).status).toBe(409);
       expect((await deletePick(call('DELETE', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(200);
       as(omar);
       const shown = await lists();
       expect([shown.picks, shown.met]).toEqual([[], []]);
+    });
+
+    it('a Pick must say which version the admin looked at: no body or a wrong body is a 400, a version that moved on is a 409 "changed", and nothing is picked', async () => {
+      const id = await share();
+      session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
+      const picked = async () => (await prisma.brickTemplate.findUniqueOrThrow({ where: { id } })).pickedAt;
+      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(400);
+      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, {}), ids(id))).status).toBe(400);
+      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, { version: 'one' }), ids(id))).status).toBe(400);
+      expect(await picked()).toBeNull();
+      // A newer version is shared while the admin is still looking at version 1
+      as(sara);
+      await prisma.bot.update({ where: { id: brickId }, data: { description: 'A newer line' } });
+      await share();
+      session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
+      const stale = await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, { version: 1 }), ids(id));
+      expect(stale.status).toBe(409);
+      expect(await json(stale)).toMatchObject({ code: 'changed' });
+      expect(await picked()).toBeNull();
+      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, { version: 2 }), ids(id))).status).toBe(200);
+      expect(await picked()).not.toBeNull();
     });
 
     it('does not list a Brick as met when its template became link-only after the list was read', async () => {

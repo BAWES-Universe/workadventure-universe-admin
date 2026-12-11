@@ -1801,15 +1801,32 @@ def restore():
     # Which download was being asked for when it failed, so a refusal says where it happened (peek, unpack, compare)
     state = {"phase": "peek"}
     def edge_code(error):
-        # Only Cloudflare's own four-digit code from a short answer that says nothing else ("error code: 1010"): never any other text of an answer
+        # Only Cloudflare's own four-digit code from a short, COMPLETE answer that says nothing else ("error code: 1010"): never any other text of an answer, and never from one that stalls or breaks off
         try:
             if not isinstance(error, urllib.error.HTTPError):
                 return ""
             if "cloudflare" not in str(error.headers.get("Server", "")).lower():
                 return ""
-            # One byte more than the longest answer that counts, so an answer with more after it is seen as longer; decoded strictly, so a byte that is not text is not a code
-            body = error.read(65)
+            # The note is optional: it gets a short wait of its own, not the five minutes a copy gets, and the status is reported without it when the answer does not come
+            box = {}
+            def grab():
+                try:
+                    # One byte more than the longest answer that counts, so an answer with more after it is seen as longer
+                    box["body"] = error.read(65)
+                except Exception:
+                    pass
+            reader = threading.Thread(target=grab, daemon=True)
+            reader.start()
+            reader.join(min(2.0, WAIT))
+            if reader.is_alive() or "body" not in box:
+                # Not closed here: closing waits for the reader that holds the socket, which is the five minutes this wait is meant to skip. The process ends right after the report
+                return ""
+            body = box["body"]
             if len(body) > 64:
+                return ""
+            # An answer that declares more than it sent was cut off: it counts for nothing
+            declared = error.headers.get("Content-Length")
+            if declared is not None and int(declared) != len(body):
                 return ""
             found = re.fullmatch(r"error code: (\d{4})\s*", body.decode("ascii"))
             return " note=cf_" + found.group(1) if found else ""

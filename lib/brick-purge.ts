@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { computerTimeInBooks, providerFor } from '@/lib/computer';
 import { recordKeptBytes } from '@/lib/computer-disk';
-import { coldHoldKey, deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
+import { coldHoldKey, coldProofPendingKey, deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
 import { clearBrickRefusals, KeyMoved, lockKeysOfRun, whileKeyMoves } from '@/lib/ai-key-refusals';
 
@@ -170,7 +170,7 @@ export async function finishOutside(botId: string, now: Date = new Date()): Prom
     }
   }
   // A Brick with no copy left to delete has nothing to hold either (a row left by an earlier clean-up of its copies)
-  if (!note.copyPending) await prisma.appSetting.deleteMany({ where: { key: coldHoldKey(botId) } }).catch(() => undefined);
+  if (!note.copyPending) await prisma.appSetting.deleteMany({ where: { key: { in: [coldHoldKey(botId), coldProofPendingKey(botId)] } } }).catch(() => undefined);
   if (note.copyPending) {
     // The copies cold storage keeps (rows and their objects) go with the saved copy; a Brick that never was cold has none
     let coldGone = true;

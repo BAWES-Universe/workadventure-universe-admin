@@ -14,7 +14,8 @@ export const runtime = 'nodejs';
  * artifact `url` is an address for this one opening, served by Orbit (GET /af/...), with `urlExpiresAt` beside it (when
  * it stops), and null for a document.
  * Someone who may not open it hears 404, the same as for one that is not there; for a "Just you" artifact asked for from
- * its own chat the code is `kept_private`.
+ * its own chat the code is `kept_private`. Someone who opens a page by its link after its owner published and then unpublished
+ * it hears `unpublished` (still a 404); a page that was never published, and any page they may not open, stay the plain not-found.
  */
 export const POST = artifactRoute('POST /api/artifacts/:id/open', 'game', openSchema, (body, params) =>
   openArtifact(params.id, body.viewer, body.version),

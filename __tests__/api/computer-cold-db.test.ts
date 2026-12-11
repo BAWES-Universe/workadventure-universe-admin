@@ -39,7 +39,7 @@ import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { listDeletedBricks } from '@/lib/brick-default';
 import { computerReadiness } from '@/lib/computer-readiness';
 import { CopyOutcomeUnknown } from '@/lib/agent37/saved-copies';
-import { archiveById, coldHoldKey, deleteAllArchives, heldArchiveIds, releaseHeld, markVerified, removeBrickObjects, mintDownloadToken, pruneArchives, removeStrayCopies, setArchiveStoreForTests, setStrayPassForTests, setWriteLimitForTests, storageDeletionsWaiting, storeArchive, STORAGE_DELETION_ALERT_MS, STRAY_CURSOR_KEY, verifiedArchives } from '@/lib/computer-archives';
+import { archiveById, coldHoldKey, coldProofPendingKey, deleteAllArchives, heldArchiveIds, releaseHeld, markVerified, removeBrickObjects, mintDownloadToken, pruneArchives, removeStrayCopies, setArchiveStoreForTests, setStrayPassForTests, setWriteLimitForTests, storageDeletionsWaiting, storeArchive, STORAGE_DELETION_ALERT_MS, STRAY_CURSOR_KEY, verifiedArchives } from '@/lib/computer-archives';
 import { GET as download } from '@/app/api/computer/archives/[id]/download/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -1333,7 +1333,7 @@ run('cold storage for a Brick’s computer, in a real database', () => {
 
     it('a hold is let go once its copy is no longer a stored copy, and a second pack-away keeps a held copy on top of the two newest', async () => {
       const brick = await idleBrick();
-      const copies = [];
+      const copies: Array<Awaited<ReturnType<typeof storeArchive>>> = [];
       for (const name of ['one', 'two', 'three']) {
         const made = await storeArchive(brick.botId, new Response(name).body as ReadableStream<Uint8Array>);
         await markVerified(made.id, 5);
@@ -1362,7 +1362,7 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(await prisma.appSetting.findUnique({ where: { key: coldHoldKey(brick.botId) } })).toBeNull();
     });
 
-    it('a hold that cannot be written ends the return before the Brick is marked back on the older copy: both copies stay and the next try uses the newest', async () => {
+    it('a hold that cannot be written ends the return like a computer that could not be made ready: the restored computer is removed, the Brick goes back to cold, both copies stay and nothing is left in the middle of a return', async () => {
       const brick = await idleBrick();
       const older = await storeArchive(brick.botId, new Response('older').body as ReadableStream<Uint8Array>);
       await markVerified(older.id, 5);
@@ -1371,17 +1371,169 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'cold', providerRef: null } });
       provider.restoreResults = [{ ok: false, reason: 'sha_mismatch', ms: 1 }];
       const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-      const realUpsert = prisma.appSetting.upsert.bind(prisma.appSetting);
-      const failing = jest.spyOn(prisma.appSetting, 'upsert').mockImplementation(((args: { where: { key: string } }) => (args.where.key === coldHoldKey(brick.botId) ? Promise.reject(new Error('the database is busy')) : realUpsert(args as never))) as never);
+      // A write of the hold that the database refuses (a trigger that only this test has)
+      await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION refuse_cold_hold() RETURNS trigger AS $$ BEGIN IF NEW.key LIKE 'cold-hold:%' THEN RAISE EXCEPTION 'the database is busy'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`);
+      await prisma.$executeRawUnsafe('CREATE TRIGGER refuse_cold_hold BEFORE INSERT OR UPDATE ON app_settings FOR EACH ROW EXECUTE FUNCTION refuse_cold_hold()');
       try {
         const started = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW).catch(() => null);
         expect(started === null || !started.ok).toBe(true);
-        expect(await row(brick.botId)).not.toMatchObject({ machine: 'working', olderCopyUsed: true });
+        // Not stuck in `restoring`/`returning` with the restored computer recorded: it was removed and the Brick is cold again
+        expect(await row(brick.botId)).toMatchObject({ machine: 'cold', packStage: null, providerRef: null, olderCopyUsed: false });
+        expect(names().filter((call) => call.startsWith('remove:'))).toHaveLength(2);
         expect(await prisma.computerArchive.count({ where: { botId: brick.botId, state: 'verified' } })).toBe(2);
+        expect(await prisma.appSetting.findUnique({ where: { key: coldHoldKey(brick.botId) } })).toBeNull();
       } finally {
-        failing.mockRestore();
+        await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS refuse_cold_hold ON app_settings');
+        await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS refuse_cold_hold()');
         errors.mockRestore();
       }
+    });
+
+    it('the proof is written when the computer is made READY, by whichever start does it: a ready that fails writes none, and a later start that makes the same computer ready writes it', async () => {
+      const brick = await idleBrick();
+      await packAway(brick.botId, provider, NOW);
+      expect(await row(brick.botId)).toMatchObject({ machine: 'cold' });
+      // (no return has worked yet in this test)
+      await prisma.appSetting.deleteMany({ where: { key: 'cold-first-proof' } });
+      // The newest copy restores, then the computer cannot be made ready
+      provider.failNext.ready = true;
+      const first = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW).catch(() => null);
+      expect(first === null || !first.ok).toBe(true);
+      expect(await coldReturnProven()).toBe(false);
+      expect(await prisma.appSetting.findUnique({ where: { key: coldProofPendingKey(brick.botId) } })).not.toBeNull();
+      // Another start finds the computer the return made (no return of its own) and makes it ready
+      const second = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Try again' }, new Date(NOW.getTime() + 60_000));
+      expect(second.ok).toBe(true);
+      expect(await row(brick.botId)).toMatchObject({ machine: 'working' });
+      expect(await coldReturnProven()).toBe(true);
+      expect(await prisma.appSetting.findUnique({ where: { key: coldProofPendingKey(brick.botId) } })).toBeNull();
+    });
+
+    it('a return that had to use the older copy leaves no pending proof (and takes one away that an earlier return left)', async () => {
+      await prisma.appSetting.deleteMany({ where: { key: 'cold-first-proof' } });
+      const brick = await idleBrick();
+      const older = await storeArchive(brick.botId, new Response('older').body as ReadableStream<Uint8Array>);
+      await markVerified(older.id, 5);
+      const newer = await storeArchive(brick.botId, new Response('newer').body as ReadableStream<Uint8Array>);
+      await markVerified(newer.id, 5);
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'cold', providerRef: null } });
+      await prisma.appSetting.create({ data: { key: coldProofPendingKey(brick.botId), value: { at: NOW.toISOString() } } });
+      provider.restoreResults = [{ ok: false, reason: 'sha_mismatch', ms: 1 }];
+      expect((await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW)).ok).toBe(true);
+      expect(await prisma.appSetting.findUnique({ where: { key: coldProofPendingKey(brick.botId) } })).toBeNull();
+      expect(await coldReturnProven()).toBe(false);
+    });
+
+    it('the hold and the move to waking are one write: a return that was taken over while its older copy restored commits neither', async () => {
+      const brick = await idleBrick();
+      const older = await storeArchive(brick.botId, new Response('older').body as ReadableStream<Uint8Array>);
+      await markVerified(older.id, 5);
+      const newer = await storeArchive(brick.botId, new Response('newer').body as ReadableStream<Uint8Array>);
+      await markVerified(newer.id, 5);
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'cold', providerRef: null } });
+      provider.restoreResults = [{ ok: false, reason: 'sha_mismatch', ms: 1 }];
+      const restore = provider.restoreInto.bind(provider);
+      let calls = 0;
+      provider.restoreInto = async (ref, source) => {
+        const result = await restore(ref, source);
+        // While the OLDER copy was being restored another run took the return over
+        if (++calls === 2) await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { packClaimId: 'took-over' } });
+        return result;
+      };
+      await expect(bringBackFromCold(brick.botId, provider, NOW)).rejects.toMatchObject({ why: 'busy' });
+      expect(await prisma.appSetting.findUnique({ where: { key: coldHoldKey(brick.botId) } })).toBeNull();
+      expect(await row(brick.botId)).toMatchObject({ olderCopyUsed: false });
+    });
+
+    it('a clean-up that looked at the copies before a return held one does not delete it: the hold is read at the moment of deletion', async () => {
+      const brick = await idleBrick();
+      const copies: Array<Awaited<ReturnType<typeof storeArchive>>> = [];
+      for (const name of ['one', 'two', 'three', 'four']) {
+        const made = await storeArchive(brick.botId, new Response(name).body as ReadableStream<Uint8Array>);
+        await markVerified(made.id, 5);
+        copies.push(made);
+      }
+      // The oldest is outside the newest two, so only a hold keeps it. The hold is written after the clean-up has read the copies and the hold
+      const realFind = prisma.brickComputer.findUnique.bind(prisma.brickComputer);
+      let wrote = false;
+      const spy = jest.spyOn(prisma.brickComputer, 'findUnique').mockImplementation(((args: never) => {
+        if (!wrote) {
+          wrote = true;
+          return prisma.appSetting.create({ data: { key: coldHoldKey(brick.botId), value: { ids: [copies[0].id], at: NOW.toISOString() } } }).then(() => realFind(args));
+        }
+        return realFind(args);
+      }) as never);
+      try {
+        await pruneArchives(brick.botId, null, NOW);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(wrote).toBe(true);
+      const left = (await prisma.computerArchive.findMany({ where: { botId: brick.botId } })).map((copy) => copy.id).sort();
+      expect(left).toEqual([copies[0].id, copies[2].id, copies[3].id].sort());
+    });
+
+    it('a computer whose return is under way still counts against the first-proof cap: no second Brick is packed while it can still fail back to cold', async () => {
+      await prisma.appSetting.deleteMany({ where: { key: 'cold-first-proof' } });
+      const now = new Date();
+      const returning = await idleBrick(0);
+      // A return that is alive (it says so now)
+      await prisma.brickComputer.update({ where: { botId: returning.botId }, data: { machine: 'restoring', packStage: 'returning', packClaimId: 'return-1', packClaimedAt: now, providerRef: 'fake-returning' } });
+      const waiting = await idleBrick(0);
+      await deleteBrick(waiting.botId, waiting.personId, now);
+      expect((await coldStep(provider, now)).packed).toBe(0);
+      expect(await row(waiting.botId)).toMatchObject({ machine: 'stopped', packStage: null });
+      expect(provider.calls.some((call) => call.name === 'prepack')).toBe(false);
+      // The return fails and the Brick is cold again: still one cold computer, still no second pack
+      await prisma.brickComputer.update({ where: { botId: returning.botId }, data: { machine: 'cold', packStage: null, packClaimId: null, packClaimedAt: null, providerRef: null } });
+      expect((await coldStep(provider, now)).packed).toBe(0);
+      expect(await row(waiting.botId)).toMatchObject({ machine: 'stopped', packStage: null });
+      expect(provider.calls.some((call) => call.name === 'prepack')).toBe(false);
+    });
+
+    it('a Brick whose deletion was Undone after the sweep chose it is not packed before the first proof', async () => {
+      await prisma.appSetting.deleteMany({ where: { key: 'cold-first-proof' } });
+      const brick = await idleBrick(0);
+      const now = new Date();
+      await deleteBrick(brick.botId, brick.personId, now);
+      await undoBrickDelete(brick.botId, brick.personId, now);
+      expect(await packAway(brick.botId, provider, now)).toBe('skipped');
+      expect(provider.calls.some((call) => call.name === 'prepack')).toBe(false);
+      expect(await row(brick.botId)).toMatchObject({ machine: 'stopped', packStage: null });
+    });
+
+    it('a held copy outside the newest two is a recovery: it is tried only after both newest copies failed as copies, and not before', async () => {
+      const brick = await idleBrick();
+      const copies: Array<Awaited<ReturnType<typeof storeArchive>>> = [];
+      for (const name of ['held', 'two', 'three', 'four']) {
+        const made = await storeArchive(brick.botId, new Response(name).body as ReadableStream<Uint8Array>);
+        await markVerified(made.id, 5);
+        copies.push(made);
+      }
+      await prisma.appSetting.create({ data: { key: coldHoldKey(brick.botId), value: { ids: [copies[0].id], at: NOW.toISOString() } } });
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'cold', providerRef: null } });
+      // Both newest copies do not check out: the held one is tried third and restores
+      provider.restoreResults = [{ ok: false, reason: 'sha_mismatch', ms: 1 }, { ok: false, reason: 'sha_mismatch', ms: 1 }];
+      expect((await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW)).ok).toBe(true);
+      expect(provider.restored.map((entry) => entry.source.sha256)).toEqual([copies[3].sha256, copies[2].sha256, copies[0].sha256]);
+      expect(await row(brick.botId)).toMatchObject({ machine: 'working', olderCopyUsed: true });
+      // The copies it skipped are held now, and the one it restored is let go
+      expect((await heldArchiveIds(brick.botId)).sort()).toEqual([copies[2].id, copies[3].id].sort());
+    });
+
+    it('a held copy is never the first try: with the newest two sound, only the newest is restored', async () => {
+      const brick = await idleBrick();
+      const copies: Array<Awaited<ReturnType<typeof storeArchive>>> = [];
+      for (const name of ['held', 'two', 'three']) {
+        const made = await storeArchive(brick.botId, new Response(name).body as ReadableStream<Uint8Array>);
+        await markVerified(made.id, 5);
+        copies.push(made);
+      }
+      await prisma.appSetting.create({ data: { key: coldHoldKey(brick.botId), value: { ids: [copies[0].id], at: NOW.toISOString() } } });
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'cold', providerRef: null } });
+      expect((await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW)).ok).toBe(true);
+      expect(provider.restored.map((entry) => entry.source.sha256)).toEqual([copies[2].sha256]);
+      expect(await heldArchiveIds(brick.botId)).toEqual([copies[0].id]);
     });
 
     it('says it is alive while a copy is being restored for a return, so a slow return is not taken for a stopped server', async () => {
