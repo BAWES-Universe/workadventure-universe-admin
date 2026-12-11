@@ -215,7 +215,8 @@ export function copyCommand(jobId: string, name: string, link: string, bytes: nu
 const eraseFolderLines = (): string[] => [
   `find "$d" -mindepth 1 -maxdepth 1 ! -name ${JOB_FOLDER_MARK} -exec rm -rf -- {} + 2>/dev/null`,
   // The folder is looked into AND answers: a look that fails (a folder that can be written and searched but not read) shows nothing, and nothing shown is not "empty", so the mark stays
-  `if rest=$(ls -A "$d" 2>/dev/null) && { [ -z "$rest" ] || [ "$rest" = ${JOB_FOLDER_MARK} ]; }; then rm -f -- "$d/${JOB_FOLDER_MARK}"; rmdir "$d" 2>/dev/null; fi`,
+  // The mark and the folder go only when `Inputs` can be written (a folder cannot be taken out of one that cannot, and an unmarked folder is never found again); and a folder that is still there after its mark was taken off gets the mark back
+  `if rest=$(ls -A "$d" 2>/dev/null) && [ -w Inputs ] && { [ -z "$rest" ] || [ "$rest" = ${JOB_FOLDER_MARK} ]; }; then rm -f -- "$d/${JOB_FOLDER_MARK}"; rmdir "$d" 2>/dev/null || { [ ! -d "$d" ] || ( set -C; : > "$d/${JOB_FOLDER_MARK}" ) 2>/dev/null; }; fi`,
 ];
 
 /**
@@ -298,7 +299,8 @@ export function strayRemoveCommand(ids: string[]): string {
     'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
     '[ -L Inputs ] && exit 3',
     '[ -e Inputs ] || exit 0',
-    '[ -d Inputs ] && [ -x Inputs ] || exit 3',
+    // A folder cannot be taken out of an `Inputs` that cannot be written: nothing is erased then (the contents and the mark would go and the folder stay, unmarked and never found again)
+    '[ -d Inputs ] && [ -x Inputs ] && [ -w Inputs ] || exit 3',
     'bad=0',
     `for n in ${names.join(' ')}; do`,
     '  d="Inputs/$n"',

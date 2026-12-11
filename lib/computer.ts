@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
-import { getBrickLimits } from '@/lib/bot-limits';
+import { getBrickLimits, getServerLimits } from '@/lib/bot-limits';
 import { drawComputerCredit } from '@/lib/computer-credit';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
@@ -41,6 +41,7 @@ import { reconcileComputers } from '@/lib/computer-reconcile';
 import { bringBackFromCold, coldStep, dropColdCopiesIfNewer } from '@/lib/computer-cold';
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
 import { removeCommand } from '@/lib/computer-job-files';
+import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
 import { computersArePaused } from '@/lib/capability-pause';
@@ -1269,13 +1270,17 @@ export async function startKeyHasJob(botId: string, personId: string, startKey: 
 
 /**
  * The chat files a job is made with are still there AT THE MOMENT it is made: their rows are held FOR SHARE until the job's own transaction ends, so a removal of one (it waits for the lock) cannot commit between the look at the file and the job
- * that names it. True when every one is still there (nothing named is also true).
+ * that names it. A file that has passed its time to be found (its own end time, or the days the super admin keeps files findable) while the start was under way is as good as gone, even when the daily pruning has not removed its row: it is read
+ * again on the held row, with the time of NOW. True when every one is still there (nothing named is also true).
  */
 async function filesStillThere(tx: Prisma.TransactionClient, files: Array<{ id: string }> | undefined): Promise<boolean> {
   if (!files?.length) return true;
   const ids = [...new Set(files.map((file) => file.id))];
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "bot_files" WHERE "id" IN (${Prisma.join(ids)}) FOR SHARE`;
-  return rows.length === ids.length;
+  const rows = await tx.$queryRaw<{ id: string; expires_at: Date | null; created_at: Date }[]>`SELECT "id", "expires_at", "created_at" FROM "bot_files" WHERE "id" IN (${Prisma.join(ids)}) FOR SHARE`;
+  if (rows.length !== ids.length) return false;
+  const limits = (await getServerLimits()).files;
+  const now = new Date();
+  return rows.every((row) => !hasGone({ expiresAt: row.expires_at, createdAt: row.created_at }, limits, now));
 }
 
 /** Everything a start does before its job exists, and the saving of the job: the part its mark covers. */
@@ -1339,15 +1344,30 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
         if (successor) return { done: successor };
         // The successor exists but the game has not confirmed it yet: that is `earlier` (the answer the person's lock gives), never this start's file refusal kept on its key
         if (after && 'existing' in after) {
-          const made = await prisma.computerJob.findUnique({ where: { id: after.existing.id }, select: { id: true, status: true, startKey: true } });
+          const made = await prisma.computerJob.findUnique({ where: { id: after.existing.id }, select: { id: true, status: true, startKey: true, startAckedAt: true } });
           if (made) {
+            // One look at the successor decides: confirmed by now (the game acknowledged it between the first look and this one) it is the answer, as any confirmed successor is; only a successor that is still unconfirmed is `earlier`
+            const reuseConfirmed = async () => reuseJob(input.botId, { id: made.id }, now);
+            if (made.startAckedAt !== null) {
+              const reused = await reuseConfirmed();
+              if (reused) return { done: reused };
+            }
             const earlierAnswer: Started = { ok: false, reason: 'earlier', job: { id: made.id, status: made.status, state: startStateOf(made.status), attempt: made.startKey } };
             // Kept on this start's key before it is answered (the way a start that meets an unconfirmed job under the person's lock keeps it): a lost reply is answered the same by the key's own look. The successor is not acknowledged
             if (input.startKey) {
               const ownKey = { botId: input.botId, personId: input.personId, startKey: input.startKey };
-              const wrote = await prisma.$transaction(async (tx) => answerAttemptIn(tx, ownKey, { jobId: made.id }));
+              // The successor's row is held FOR SHARE while the answer is written: its acknowledgement (an update of that row) waits for this transaction, so it either committed first (and is seen here: the successor is the answer) or comes after the answer was kept
+              const wrote = await prisma.$transaction(async (tx) => {
+                const held = await tx.$queryRaw<Array<{ acked: Date | null }>>`SELECT "start_acked_at" AS acked FROM "computer_jobs" WHERE "id" = ${made.id} FOR SHARE`;
+                if (held[0]?.acked) return 'confirmed' as const;
+                return (await answerAttemptIn(tx, ownKey, { jobId: made.id })) ? ('written' as const) : ('taken' as const);
+              });
+              if (wrote === 'confirmed') {
+                const reused = await reuseConfirmed();
+                if (reused) return { done: reused };
+              }
               // Nothing written: another delivery of this key decided it first. The key's complete stored answer is the key's answer (its kept refusal, a job it made, a start it was superseded by), whatever it is
-              if (!wrote) return { done: (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? (await madeByKey(input.botId, input.personId, input.startKey)) ?? earlierAnswer };
+              if (wrote === 'taken') return { done: (await startAnsweredBefore(input.botId, input.personId, input.startKey, now, { readOnly: true })) ?? (await ownAnswerOf(input.botId, input.personId, input.startKey)) ?? (await madeByKey(input.botId, input.personId, input.startKey)) ?? earlierAnswer };
             }
             return { done: earlierAnswer };
           }
