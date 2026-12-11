@@ -151,6 +151,23 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       }
     });
 
+    it('a failing look at the job\'s Brick cannot skip the sweeps: the Brick is the one the prepare already read', async () => {
+      const { jobId } = await running();
+      const original = prisma.computerJob.findUnique.bind(prisma.computerJob);
+      // any separate look that selects only the Brick fails (as a database that blinks would)
+      const spy = jest.spyOn(prisma.computerJob, 'findUnique').mockImplementation(((args: { select?: Record<string, unknown> }) => {
+        if (args?.select && Object.keys(args.select).length === 1 && args.select.botId) return Promise.reject(new Error('the database blinked'));
+        return original(args as never);
+      }) as never);
+      fake.commands.length = 0;
+      try {
+        expect(await prepareJob(jobId, RELAY, NOW)).toMatchObject({ ok: true });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fake.commands.some((entry) => entry.command === strayCommand([jobId]))).toBe(true);
+    });
+
     it('writes a new key and the relay’s address onto the machine, and the key is good', async () => {
       const { sara, jobId } = await running();
       const done = await prepareJob(jobId, RELAY, NOW);
