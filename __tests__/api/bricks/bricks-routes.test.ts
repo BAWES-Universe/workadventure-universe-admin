@@ -309,7 +309,7 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       expect(response.status).toBe(200);
       expect(checkAiProviderRef).toHaveBeenCalledWith('key-1', 'universe-ai', home);
       expect(checkBotModel).toHaveBeenCalledWith(undefined, { ...home, ref: 'key-1', currentRef: 'universe-ai', currentModel: null });
-      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', aiModel: null, updatedById: SARA.id } });
+      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', aiModel: null, aiAssignmentRev: { increment: 1 }, updatedById: SARA.id } });
       // Inside the transaction, so on the transaction's own connection (never a second one while that is held)
       expect(dropOthersVisionKey).toHaveBeenCalledWith(brick.behaviorConfig, SARA.id, expect.objectContaining({ $queryRaw: db.$queryRaw }));
       expect(clearBotRunsOnNotices).toHaveBeenCalledWith(BRICK_ID);
@@ -319,7 +319,7 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
 
     it('saves a model picked on the key, and writes nothing when the key is not its owner’s', async () => {
       await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1', aiModel: 'm-2' } }), params());
-      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', aiModel: 'm-2', updatedById: SARA.id } });
+      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', aiModel: 'm-2', aiAssignmentRev: { increment: 1 }, updatedById: SARA.id } });
       db.bot.update.mockClear();
       (checkAiProviderRef as jest.Mock).mockResolvedValueOnce('AI provider "key-9" does not exist');
       const refused = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-9' } }), params());

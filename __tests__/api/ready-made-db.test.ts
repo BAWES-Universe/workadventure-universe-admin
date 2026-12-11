@@ -28,6 +28,7 @@ import { saveMeterSettings } from '@/lib/meter';
 import { saveComposioBilling } from '@/lib/composio-billing';
 import { createBrick } from '@/lib/brick-create';
 import { forgetGitHubApp, saveGitHubApp } from '@/lib/github/app';
+import { encryptApiKey } from '@/lib/encryption';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -578,6 +579,37 @@ run('ready-made apps through the adapter, in a real database', () => {
       await refused((grant as { id: string }).id);
       expect(adapter.callLink).not.toHaveBeenCalled();
       expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(0);
+    });
+
+    it('answers an authorized GitHub workflow check with the card\'s extra line, and counts nothing: the route passes the check through, no call id needed', async () => {
+      setAdapterForTests(fake());
+      await saveGitHubApp({ id: 77, slug: 'bawes-universe', client_id: 'Iv1.client', client_secret: 's', webhook_secret: null, pem: 'pem', html_url: 'https://github.com/apps/bawes-universe' }, null, null);
+      try {
+        asSara();
+        const github = await (await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: 'github' } }))).json();
+        mockUser.current = null;
+        const grant = await grantToBrick(sara, github.id, saraBrick);
+        // The person's sign-in, good for hours (the check only looks: it never renews a token that is due, so it needs one that still holds)
+        await prisma.appConnection.update({
+          where: { id: github.id },
+          data: { authConfig: encryptApiKey(JSON.stringify({ provider: 'github', accessToken: 'ghu_sara', login: 'sara-gh', githubId: 501, expiresAt: Math.floor(Date.now() / 1000) + 8 * 3600 })) },
+        });
+        const message = { jsonrpc: '2.0', id: 'workflow-check', method: 'tools/call', params: { name: 'github_write_files', arguments: { repo: 'acme/tools', branch: 'main', message: 'CI', files: [{ path: '.github/workflows/ci.yml', content: 'on: push' }] } } };
+        const response = await link(grant!.id, { message, check: true });
+        expect(response.status).toBe(200);
+        const answered = JSON.parse((await response.json()).body);
+        expect(answered.result._meta['universe/github_workflows']).toMatchObject({ ask: true });
+        // Never run, never counted
+        expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(0);
+        // A change that touches no workflow needs no extra line
+        const plain = { ...message, params: { ...message.params, arguments: { ...message.params.arguments, files: [{ path: 'src/a.ts', content: 'a' }] } } };
+        const calm = await link(grant!.id, { message: plain, check: true });
+        const calmAnswer = JSON.parse((await calm.json()).body);
+        expect(calmAnswer.result._meta['universe/github_workflows']).toMatchObject({ ask: false });
+      } finally {
+        await prisma.appSetting.deleteMany({ where: { key: 'github-app' } });
+        forgetGitHubApp();
+      }
     });
 
     it('counts a tool run through the link like a use, once for each call id, and needs a call id', async () => {
