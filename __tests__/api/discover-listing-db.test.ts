@@ -1270,33 +1270,32 @@ run('Discover listing core, in a real database', () => {
       }
     });
 
-    it('L21: a delete of many pages with many copies that have no list stays fast (the pages deleted together are not searched one by one)', async () => {
-      const chains = 4000;
-      const page = (id: string, parent: string | null) => ({ id, ownerId: omar.id, makerBotId: `bot-${tag}`, makerName: 'Maker', title: 'Bulk', kind: 'page', openScope: 'link', latestVersion: 1, copiedFromId: parent, copyAncestors: [] as string[] });
-      const rows: ReturnType<typeof page>[] = [];
-      const deleted: string[] = [];
-      const heirs: Array<{ id: string; chain: string[] }> = [];
-      for (let n = 0; n < chains; n++) {
-        const ids = Array.from({ length: 4 }, () => randomUUID());
-        ids.forEach((id, depth) => {
-          rows.push(page(id, depth === 0 ? null : ids[depth - 1]));
-          deleted.push(id);
-        });
-        const heir = randomUUID();
-        rows.push(page(heir, ids[3]));
-        heirs.push({ id: heir, chain: ids });
+    it('L21: a delete of very many pages with very many copies that have no list stays fast, whatever plan the database picks for the statement’s own rows', async () => {
+      // Pages in chains of five (the first has no parent) and one copy of the last page of each chain, all made by an older Orbit (no list). The
+      // pages go in ONE statement. Without the temporary indexed table of deleted rows these two shapes take a minute and many minutes.
+      for (const { pages, limit } of [{ pages: 50_000, limit: 10_000 }, { pages: 100_000, limit: 20_000 }]) {
+        const copies = pages / 5;
+        const base = `big-${tag}-${pages}`;
+        await prisma.$executeRawUnsafe(
+          `INSERT INTO "artifacts" ("id", "maker_bot_id", "maker_name", "title", "kind", "open_scope", "latest_version", "updated_at", "copied_from_id")
+           SELECT '${base}-p-' || g, 'bot-${tag}', 'Maker', 'Bulk', 'page', 'link', 1, now(), CASE WHEN g % 5 = 1 THEN NULL ELSE '${base}-p-' || (g - 1) END FROM generate_series(1, ${pages}) g`,
+        );
+        await prisma.$executeRawUnsafe(
+          `INSERT INTO "artifacts" ("id", "maker_bot_id", "maker_name", "title", "kind", "open_scope", "latest_version", "updated_at", "copied_from_id")
+           SELECT '${base}-h-' || g, 'bot-${tag}', 'Maker', 'Bulk', 'page', 'link', 1, now(), '${base}-p-' || (g * 5) FROM generate_series(1, ${copies}) g`,
+        );
+        const started = Date.now();
+        await prisma.$executeRawUnsafe(`DELETE FROM "artifacts" WHERE "id" LIKE '${base}-p-%'`);
+        const took = Date.now() - started;
+        const repaired = await prisma.$queryRawUnsafe<Array<{ done: bigint; total: bigint }>>(`SELECT count(*) FILTER (WHERE cardinality("copy_ancestors") = 5) AS done, count(*) AS total FROM "artifacts" WHERE "id" LIKE '${base}-h-%'`);
+        expect(Number(repaired[0].total)).toBe(copies);
+        expect(Number(repaired[0].done)).toBe(copies);
+        const sample = await prisma.artifact.findUniqueOrThrow({ where: { id: `${base}-h-3` } });
+        expect(sample.copyAncestors).toEqual([11, 12, 13, 14, 15].map((n) => `${base}-p-${n}`));
+        expect(took).toBeLessThan(limit);
+        await prisma.$executeRawUnsafe(`DELETE FROM "artifacts" WHERE "id" LIKE '${base}-h-%'`);
       }
-      await prisma.artifact.createMany({ data: rows });
-      const started = Date.now();
-      await prisma.artifact.deleteMany({ where: { id: { in: deleted } } });
-      const took = Date.now() - started;
-      const sample = heirs.filter((_, n) => n % 500 === 0);
-      for (const heir of sample) expect((await prisma.artifact.findUniqueOrThrow({ where: { id: heir.id } })).copyAncestors).toEqual(heir.chain);
-      expect(await prisma.artifact.count({ where: { id: { in: heirs.map((heir) => heir.id) }, NOT: { copyAncestors: { isEmpty: false } } } })).toBe(0);
-      // 16,000 pages deleted at once with 4,000 copies to repair: about a second or less on a laptop; the old shape (a scan of the deleted rows per step) needs many times that
-      expect(took).toBeLessThan(3000);
-      await prisma.artifact.deleteMany({ where: { id: { in: heirs.map((heir) => heir.id) } } });
-    }, 120_000);
+    }, 300_000);
 
     it('a title changed by something that skipped the step is never listed, never asked for, and is brought in line by the status and by the sweep', async () => {
       for (const way of ['status', 'sweep'] as const) {

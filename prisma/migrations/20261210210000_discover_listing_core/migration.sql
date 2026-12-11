@@ -98,13 +98,19 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM "artifacts" c WHERE c."copied_from_id" IN (SELECT o."id" FROM old_rows o) AND cardinality(c."copy_ancestors") = 0) THEN
     RETURN NULL;
   END IF;
-  -- One walk for all the copies at once (a set, so the planner hashes the deleted rows and uses the primary key for the rest): each copy follows
-  -- copied_from_id through the pages that exist and the ones this statement deleted (the first one is kept even if it is gone), nearest last, and
-  -- stops at the first page that has a list of its own (that list already holds everything above it), at a page that is gone, at a page that
-  -- copies nothing, or after 101 pages
+  -- The deleted rows are copied once into a temporary table with a primary key and statistics, so every step of the walk is an index lookup whatever
+  -- the planner would have guessed about the statement's own rows (a transition table has neither index nor statistics). Dropped at the end of the
+  -- statement; it only exists when there is a copy to repair.
+  DROP TABLE IF EXISTS pg_temp."artifacts_deleted_rows";
+  CREATE TEMP TABLE "artifacts_deleted_rows" ON COMMIT DROP AS SELECT o."id", o."copied_from_id", o."copy_ancestors" FROM old_rows o;
+  ALTER TABLE pg_temp."artifacts_deleted_rows" ADD PRIMARY KEY ("id");
+  ANALYZE pg_temp."artifacts_deleted_rows";
+  -- One walk for all the copies at once: each copy follows copied_from_id through the pages that exist and the ones this statement deleted (the
+  -- first one is kept even if it is gone), nearest last, and stops at the first page that has a list of its own (that list already holds everything
+  -- above it), at a page that is gone, at a page that copies nothing, or after 101 pages
   WITH RECURSIVE heirs AS (
     SELECT c."id", c."copied_from_id" FROM "artifacts" c
-    WHERE c."copied_from_id" IN (SELECT o."id" FROM old_rows o) AND cardinality(c."copy_ancestors") = 0
+    WHERE c."copied_from_id" IN (SELECT o."id" FROM pg_temp."artifacts_deleted_rows" o) AND cardinality(c."copy_ancestors") = 0
   ), walk("heir_id", "cur", "depth", "chain", "finished") AS (
     SELECT h."id", h."copied_from_id", 1, ARRAY[h."copied_from_id"], false FROM heirs h
     UNION ALL
@@ -116,7 +122,7 @@ BEGIN
            ELSE w."chain" END,
       NOT g."go"
     FROM walk w
-    LEFT JOIN old_rows o ON o."id" = w."cur"
+    LEFT JOIN pg_temp."artifacts_deleted_rows" o ON o."id" = w."cur"
     LEFT JOIN "artifacts" a ON a."id" = w."cur"
     CROSS JOIN LATERAL (SELECT COALESCE(o."id", a."id") AS "id", COALESCE(o."copied_from_id", a."copied_from_id") AS "next", COALESCE(o."copy_ancestors", a."copy_ancestors") AS "anc") p
     CROSS JOIN LATERAL (SELECT (p."id" IS NOT NULL AND cardinality(p."anc") = 0 AND p."next" IS NOT NULL AND w."depth" < 101) AS "go") g
@@ -125,6 +131,7 @@ BEGIN
   UPDATE "artifacts" c SET "copy_ancestors" = CASE WHEN cardinality(r."chain") > 101 THEN r."chain"[cardinality(r."chain") - 100 : cardinality(r."chain")] ELSE r."chain" END
   FROM (SELECT "heir_id", "chain" FROM walk WHERE "finished") r
   WHERE c."id" = r."heir_id" AND cardinality(c."copy_ancestors") = 0;
+  DROP TABLE pg_temp."artifacts_deleted_rows";
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
