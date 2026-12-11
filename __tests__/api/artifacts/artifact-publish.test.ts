@@ -857,6 +857,25 @@ describe('artifact Publish', () => {
         }
       });
 
+      it('says `unpublished` to a signed-in person who is in another chat, as to any visitor by link', async () => {
+        const id = await published();
+        await unpublishAs(person('owner'), id, true);
+        const res = await call(open, { viewer: viewer(person('stranger'), false, OTHER_BUBBLE) }, { id });
+        expect(res).toMatchObject({ status: 404, body: { error: 'unpublished' } });
+      });
+
+      it('says nothing of it for a copy of the page, which was never published itself', async () => {
+        const id = await published();
+        const copied = await call(copy, { viewer: viewer(person('stranger'), false) }, { id });
+        expect(copied.status).toBe(200);
+        const copyId = copied.body.artifact.id as string;
+        await unpublishAs(person('owner'), id, true);
+        // The page it was copied from says it was taken back; its copy is somebody's own page and is as private as any
+        expect(await asked(person('friend'), id, false)).toMatchObject({ status: 404, body: { error: 'unpublished' } });
+        expect(await asked(person('friend'), copyId, false)).toMatchObject({ status: 404, body: { error: 'not_found' } });
+        expect(db.versions.filter((v) => v.artifactId === copyId).every((v) => v.publishedAt === null)).toBe(true);
+      });
+
       it('leaves a public page as it was', async () => {
         const id = await published();
         await shareAs(id, 'public');
