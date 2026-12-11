@@ -5,7 +5,7 @@ import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
-import { ancestorsOf, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { ancestorsFor, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -687,6 +687,7 @@ async function changeInACopy(
         });
         if (same !== 1) throw new ArtifactError('stale_version', 409, 'The owner changed how it is shared at the same moment; read it again.');
       }
+      const ancestors = await ancestorsFor(tx, artifact);
       return tx.artifact.create({
         data: {
           id,
@@ -699,7 +700,7 @@ async function changeInACopy(
           chatRef: input.chat.ref,
           copiedFromId: artifact.id,
           // Every page it descends from, kept so a hold on any of them still reaches it when a page in between is gone (Discover)
-          copyAncestors: ancestorsOf(artifact),
+          copyAncestors: ancestors,
           ...(isJustYou(artifact) ? { openScope: 'me' } : {}),
           // Nothing is kept for a guest beyond a day, and anyone in their chat may ask for a change meanwhile
           changeScope: who.userId ? 'owner' : 'openers',
@@ -1314,6 +1315,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
   checkContent(content, maxBytes);
 
   const copyId = randomUUID();
+  const ancestors = await ancestorsFor(prisma, source);
   const fileKey = newFileKey(copyId, 1, kind);
   const media = placeMedia(fileKey, mergeMedia(mediaOf(row), [], [], kind, maxMediaBytes));
   const created = await storing(files, fileKey, kind, content, media, () =>
@@ -1326,7 +1328,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
         title: shown.title,
         kind,
         copiedFromId: source.id,
-        copyAncestors: ancestorsOf(source),
+        copyAncestors: ancestors,
         // A copy of a "Just you" artifact starts as "Just you": copying never shows it to anyone else
         ...(isJustYou(source) ? { openScope: 'me' } : {}),
         versions: {

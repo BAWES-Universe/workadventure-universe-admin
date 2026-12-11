@@ -23,7 +23,7 @@ import { lookAtTemplate, setTemplateDiscover, shareTemplate, stopSharing, type S
 import { ArtifactError } from '@/lib/artifacts';
 import { copyArtifact, deleteArtifact, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
-import { ancestorsOf, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
+import { ancestorsFor, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
 import { pickTemplate } from '@/lib/brick-template-use';
 import { PUT as putHold, DELETE as deleteHold } from '@/app/api/admin/discover/listings/[id]/hold/route';
 import { DiscoverError, createShelf, listShelves, resolveShelf, retireShelf, updateShelf } from '@/lib/discover-shelves';
@@ -35,6 +35,7 @@ const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
 const NOW = new Date('2026-12-10T12:00:00Z');
 const at = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+const ANSWER_TIME = at(2000);
 
 /** The artifacts bucket, in memory: only what moving files needs. */
 const bucket = new Map<string, string>();
@@ -93,7 +94,8 @@ const passes = (outcomeShelf?: string | null) => ({ kind: 'pass' as const, ...(o
 async function answer(ref: ItemRef, version: number, outcome: Parameters<typeof acceptCheckResult>[0]['outcome'] = passes()) {
   const one = await listing(ref, version);
   if (!one) throw new Error(`no listing for version ${version}`);
-  return acceptCheckResult({ listingId: one.id, epoch: one.epoch, outcome }, NOW);
+  // Later than any wait a check can be given (a day), so a reply is never early
+  return acceptCheckResult({ listingId: one.id, epoch: one.epoch, outcome }, ANSWER_TIME);
 }
 /** Publishes `version` as its owner, with Discover on, and passes its check. */
 async function publishAndList(id: string, owner: Person, version: number) {
@@ -111,6 +113,7 @@ const inNewFor = async (ref: ItemRef) => (await inNew()).filter((one) => (ref.ki
 
 run('Discover listing core, in a real database', () => {
   const addressBefore = process.env.NEXT_PUBLIC_API_URL;
+  const suiteStart = new Date();
   beforeAll(async () => {
     // "Just you" needs Orbit's own address to serve the files from
     process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example.test';
@@ -126,7 +129,14 @@ run('Discover listing core, in a real database', () => {
   afterAll(async () => {
     const items = await prisma.discoverItem.findMany({ where: { OR: [{ artifact: { ownerId: { in: users } } }, { brickTemplate: { makerId: { in: users } } }] }, select: { id: true } });
     await prisma.discoverEvent.deleteMany({ where: { itemId: { in: items.map((item) => item.id) } } });
+    // Holds outlive their item by design (no foreign key), so they are cleaned up by what this suite made: pages of its people and its bot,
+    // and the content holds of the Bricks it shared
+    const pages = (await prisma.artifact.findMany({ where: { OR: [{ ownerId: { in: users } }, { makerBotId: `bot-${tag}` }] }, select: { id: true } })).map((page) => page.id);
     await prisma.user.deleteMany({ where: { id: { in: users } } });
+    await prisma.artifact.deleteMany({ where: { id: { in: pages } } });
+    await prisma.discoverHold.deleteMany({ where: { OR: [{ sourceId: { in: pages } }, { key: { in: pages } }, { kind: 'content', createdAt: { gte: suiteStart } }] } });
+    // The log lines of items that are gone now (a deleted page or Brick leaves its last line behind)
+    await prisma.$executeRaw`DELETE FROM "discover_events" e WHERE e."created_at" >= ${suiteStart} AND e."item_id" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "discover_items" i WHERE i."id" = e."item_id")`;
     await prisma.discoverEvent.deleteMany({ where: { kind: 'shelf_record', OR: shelvesMade.map((shelfId) => ({ data: { path: ['shelfId'], equals: shelfId } })) } });
     await prisma.discoverShelf.deleteMany({ where: { id: { in: shelvesMade } } });
     if (addressBefore === undefined) delete process.env.NEXT_PUBLIC_API_URL;
@@ -817,6 +827,21 @@ run('Discover listing core, in a real database', () => {
       await publishArtifact(looped, viewer(omar), { version: 2 }, ctx(at(1)));
       expect(await listing(art(looped), 2)).toMatchObject({ state: 'needs_changes' });
       expect(await inNewFor(art(looped))).toHaveLength(0);
+      // A listing that was passing when its chain grew past the limit (or came back to itself) without anyone reconciling: the stored row stays
+      // as it was, and the list leaves it out anyway
+      const stale = await artifact(omar);
+      await setArtifactDiscover(stale, viewer(omar), { on: true }, ctx());
+      await publishAndList(stale, omar, 2);
+      expect(await inNewFor(art(stale))).toHaveLength(1);
+      await prisma.artifact.update({ where: { id: stale }, data: { copyAncestors: Array.from({ length: 101 }, (_, n) => `gone-${tag}-${n}`) } });
+      expect(await stateOf(art(stale), 2)).toBe('on_discover');
+      expect(await inNewFor(art(stale))).toHaveLength(0);
+      const cycle = await artifact(omar);
+      await setArtifactDiscover(cycle, viewer(omar), { on: true }, ctx());
+      await publishAndList(cycle, omar, 2);
+      await prisma.artifact.update({ where: { id: cycle }, data: { copiedFromId: cycle } });
+      expect(await stateOf(art(cycle), 2)).toBe('on_discover');
+      expect(await inNewFor(art(cycle))).toHaveLength(0);
       // Exactly 100 ancestors: held by both
       const edge = await artifact(omar);
       await prisma.artifact.update({ where: { id: edge }, data: { copyAncestors: Array.from({ length: 101 }, (_, n) => `gone-${tag}-${n}`) } });
@@ -833,33 +858,40 @@ run('Discover listing core, in a real database', () => {
     it('L18/L19: the migration fills in the ancestors of copies made before it (oldest first, at most 101 kept), so a deleted middle page breaks nothing for them either; new copies keep at most 101', async () => {
       const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261210210000_discover_listing_core/migration.sql'), 'utf8');
       const backfill = sql.slice(sql.indexOf('-- backfill:start') + '-- backfill:start'.length, sql.indexOf('-- backfill:end'));
+      // The unmodified migration SQL, run on a scratch table in a schema of its own that is dropped inside the same transaction
+      // (it never touches the real artifacts, whatever else is in the database)
+      const backfilled = async (rows: Array<{ id: string; from: string | null; ancestors?: string[] }>): Promise<Map<string, string[]>> => {
+        const schema = `backfill_${tag}_${randomUUID().slice(0, 6)}`;
+        return prisma.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`);
+          await tx.$executeRawUnsafe(`SET LOCAL search_path TO "${schema}"`);
+          await tx.$executeRawUnsafe('CREATE TABLE "artifacts" ("id" TEXT PRIMARY KEY, "copied_from_id" TEXT, "copy_ancestors" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[])');
+          for (const row of rows) await tx.$executeRawUnsafe('INSERT INTO "artifacts" ("id", "copied_from_id", "copy_ancestors") VALUES ($1, $2, $3::text[])', row.id, row.from, row.ancestors ?? []);
+          await tx.$executeRawUnsafe(backfill);
+          const after = await tx.$queryRawUnsafe<Array<{ id: string; copy_ancestors: string[] }>>('SELECT "id", "copy_ancestors" FROM "artifacts"');
+          await tx.$executeRawUnsafe(`DROP SCHEMA "${schema}" CASCADE`);
+          return new Map(after.map((row) => [row.id, row.copy_ancestors]));
+        });
+      };
       const a = await artifact(sara);
       const b = await artifact(omar);
       const c = await artifact(omar);
       // Made before the column existed: only copied_from_id is there. b's original (a) is a page of its own; c was copied from b
-      await prisma.artifact.update({ where: { id: b }, data: { copiedFromId: a } });
-      await prisma.artifact.update({ where: { id: c }, data: { copiedFromId: b } });
-      await prisma.$executeRawUnsafe(backfill);
-      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, b]);
-      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: b } })).copyAncestors).toEqual([a]);
-      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: a } })).copyAncestors).toEqual([]);
+      const first = await backfilled([{ id: 'a', from: null }, { id: 'b', from: 'a' }, { id: 'c', from: 'b' }]);
+      expect(first.get('c')).toEqual(['a', 'b']);
+      expect(first.get('b')).toEqual(['a']);
+      expect(first.get('a')).toEqual([]);
       // Run again after the middle page is gone: what was filled in stays
-      const gone = await artifact(sara);
-      await prisma.artifact.update({ where: { id: c }, data: { copyAncestors: [a, gone, b] } });
-      await prisma.artifact.delete({ where: { id: gone } });
-      await prisma.$executeRawUnsafe(backfill);
-      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, gone, b]);
-      await prisma.artifact.update({ where: { id: c }, data: { copyAncestors: [] } });
-      await prisma.$executeRawUnsafe(backfill);
-      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: c } })).copyAncestors).toEqual([a, b]);
+      const kept = await backfilled([{ id: 'a', from: null }, { id: 'c', from: 'gone', ancestors: ['a', 'gone', 'b'] }]);
+      expect(kept.get('c')).toEqual(['a', 'gone', 'b']);
       // A chain deeper than the limit keeps 101 entries
-      let parent = c;
-      for (let depth = 0; depth < 103; depth++) {
-        parent = (await prisma.artifact.create({ data: { ownerId: omar.id, makerBotId: `bot-${tag}`, makerName: 'Maker', title: 'Deep', kind: 'page', openScope: 'link', latestVersion: 1, copiedFromId: parent } })).id;
-      }
-      await prisma.$executeRawUnsafe(backfill);
-      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: parent } })).copyAncestors).toHaveLength(101);
-      expect(ancestorsOf({ id: 'x', copyAncestors: Array.from({ length: 150 }, (_, n) => `p${n}`) })).toHaveLength(101);
+      const deep = await backfilled(Array.from({ length: 106 }, (_, n) => ({ id: `p${n}`, from: n === 0 ? null : `p${n - 1}` })));
+      expect(deep.get('p105')).toHaveLength(101);
+      expect(deep.get('p105')![100]).toBe('p104');
+      expect(await ancestorsFor(prisma, { id: 'x', copiedFromId: null, copyAncestors: Array.from({ length: 150 }, (_, n) => `p${n}`) })).toHaveLength(101);
+      // The real rows: c was copied from b, b from a (as the backfill would have recorded them)
+      await prisma.artifact.update({ where: { id: b }, data: { copiedFromId: a, copyAncestors: [a] } });
+      await prisma.artifact.update({ where: { id: c }, data: { copiedFromId: b, copyAncestors: [a, b] } });
       // Deleting b leaves c held through a, for a copy made before this release
       await setArtifactDiscover(a, viewer(sara), { on: true }, ctx());
       await publishAndList(a, sara, 2);
@@ -911,17 +943,22 @@ run('Discover listing core, in a real database', () => {
       const brick = await createBrick({ ownerId: sara.id, name: 'Lock Brick', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
       try {
         const template = await share(brick.id, sara);
+        // A Pick that is being made: the lock is taken, the Pick is written inside the same step, and only then is the action asked to go
         const holdingLock = async (action: () => Promise<unknown>) => {
           let release!: () => void;
+          let acquired!: () => void;
           const held = new Promise<void>((resolve) => (release = resolve));
+          const got = new Promise<void>((resolve) => (acquired = resolve));
           const holder = prisma.$transaction(
             async (tx) => {
               await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${brick.id}`}))`;
+              await tx.brickTemplate.update({ where: { id: template }, data: { pickedAt: new Date(), pickedById: omar.id } });
+              acquired();
               await held;
             },
             { timeout: 20_000 },
           );
-          await new Promise((resolve) => setTimeout(resolve, 300));
+          await got;
           let done = false;
           const acting = action().then(() => (done = true));
           await new Promise((resolve) => setTimeout(resolve, 600));
@@ -932,7 +969,10 @@ run('Discover listing core, in a real database', () => {
           return waitedWhileHeld;
         };
         expect(await holdingLock(() => stopSharing(brick.id, sara.id))).toBe(true);
+        // The Pick that was being made is cleared by the stop
+        expect((await prisma.brickTemplate.findUniqueOrThrow({ where: { id: template } })).pickedAt).toBeNull();
         await share(brick.id, sara);
+        // And a fresh Pick on the shared template is cleared by a delete the same way
         expect(await holdingLock(() => deleteBrick(brick.id, sara.id, NOW))).toBe(true);
         expect((await prisma.brickTemplate.findUniqueOrThrow({ where: { id: template } })).pickedAt).toBeNull();
       } finally {
@@ -1008,6 +1048,163 @@ run('Discover listing core, in a real database', () => {
       } finally {
         await prisma.bot.deleteMany({ where: { id: brick.id } });
       }
+    });
+  });
+
+  describe('what CodeRabbit found (first pass on #1098)', () => {
+    const makeBrick = (name: string) => createBrick({ ownerId: sara.id, name, description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
+
+    it('a reply lands only once its check is due: an early one is stale, the same reply on time is taken', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const one = await listing(art(id), 2);
+      expect(await acceptCheckResult({ listingId: one!.id, epoch: one!.epoch, outcome: passes() }, at(-1))).toEqual({ accepted: false, why: 'stale' });
+      expect(await stateOf(art(id), 2)).toBe('checking');
+      // A version that keeps coming back is not due for a while: it cannot be answered before then either
+      for (let round = 0; round < 2; round++) {
+        const current = await listing(art(id), 2);
+        expect(await acceptCheckResult({ listingId: current!.id, epoch: current!.epoch, outcome: { kind: 'cant_verify', reason: 'coverage_missing' } }, ANSWER_TIME)).toMatchObject({ accepted: true });
+        expect(await recheckListing(current!.id, NOW)).toBe(true);
+      }
+      const later = await listing(art(id), 2);
+      expect(later!.epoch).toBe(3);
+      expect(later!.checkQueuedAt!.getTime()).toBeGreaterThan(NOW.getTime());
+      expect(await acceptCheckResult({ listingId: later!.id, epoch: later!.epoch, outcome: passes() }, NOW)).toEqual({ accepted: false, why: 'stale' });
+      expect(await acceptCheckResult({ listingId: later!.id, epoch: later!.epoch, outcome: passes() }, at(10))).toMatchObject({ accepted: true });
+    });
+
+    it('turning it Off is always allowed, even at the limit; turning it On again is what waits', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      const item = await prisma.discoverItem.findFirstOrThrow({ where: { artifactId: id } });
+      await prisma.discoverEvent.createMany({ data: Array.from({ length: MAX_SWITCHES_PER_HOUR }, () => ({ itemId: item.id, kind: 'setting', data: { on: true } })) });
+      await expect(setArtifactDiscover(id, viewer(sara), { on: false }, ctx())).resolves.toMatchObject({ discover: { on: false } });
+      await expect(setArtifactDiscover(id, viewer(sara), { on: true }, ctx())).rejects.toMatchObject({ status: 429, code: 'too_many_changes' });
+    });
+
+    it('an empty shelf id is not an answer', async () => {
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const one = await listing(art(id), 2);
+      await expect(acceptCheckResult({ listingId: one!.id, epoch: one!.epoch, outcome: { kind: 'pass', shelfId: '' } }, ANSWER_TIME)).rejects.toMatchObject({ status: 422 });
+      expect(await stateOf(art(id), 2)).toBe('checking');
+    });
+
+    it('a template held while Discover is Off still holds the content of its new version', async () => {
+      const first = await makeBrick('Off twin');
+      const second = await makeBrick('Off twin');
+      try {
+        const one = await share(first.id, sara);
+        await setTemplateDiscover(first.id, sara.id, { on: true });
+        expect(await answer(tpl(one), 1)).toMatchObject({ accepted: true });
+        await holdListing((await listing(tpl(one), 1))!.id, 'policy', omar.id, NOW);
+        await setTemplateDiscover(first.id, sara.id, { on: false });
+        // A new version is shared while Discover is Off
+        await prisma.bot.update({ where: { id: first.id }, data: { chatInstructions: 'Keep my menus.' } });
+        await share(first.id, sara);
+        // Another Brick gets the same content and turns Discover on
+        await prisma.bot.update({ where: { id: second.id }, data: { chatInstructions: 'Keep my menus.' } });
+        const two = await share(second.id, sara);
+        const hashes = await prisma.brickTemplateVersion.findMany({ where: { templateId: { in: [one, two] }, number: 2 }, select: { contentHash: true } });
+        expect(hashes.length).toBe(1);
+        await setTemplateDiscover(second.id, sara.id, { on: true });
+        expect(await listing(tpl(two), 1)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      } finally {
+        await prisma.bot.deleteMany({ where: { id: { in: [first.id, second.id] } } });
+      }
+    });
+
+    it('a copy made by an older Orbit (no ancestors kept) is repaired when its original goes, and a copy of it records the whole chain', async () => {
+      const original = await artifact(sara);
+      await setArtifactDiscover(original, viewer(sara), { on: true }, ctx());
+      await publishAndList(original, sara, 2);
+      await holdListing((await listing(art(original), 2))!.id, 'policy', omar.id, NOW);
+      const legacy = await artifact(omar);
+      await prisma.artifact.update({ where: { id: legacy }, data: { copiedFromId: original, copyAncestors: [] } });
+      // A copy of that copy is made by this Orbit: the chain it records walks the legacy link
+      const child = (await copyArtifact(legacy, viewer(omar), null, ctx())).artifact.id;
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: child } })).copyAncestors).toEqual([original, legacy]);
+      // The original is deleted: the legacy copy keeps what it needs to stay held
+      await deleteArtifact(original, viewer(sara), ctx(at(1)));
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: legacy } })).copyAncestors).toEqual([original]);
+      await setArtifactDiscover(legacy, viewer(omar), { on: true }, ctx(at(2)));
+      await publishArtifact(legacy, viewer(omar), { version: 2 }, ctx(at(3)));
+      expect(await listing(art(legacy), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+    });
+
+    it('a title changed by something that skipped the step is never listed, never asked for, and is brought in line by the status and by the sweep', async () => {
+      for (const way of ['status', 'sweep'] as const) {
+        const id = await artifact(sara);
+        await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+        await publishAndList(id, sara, 2);
+        expect(await inNewFor(art(id))).toHaveLength(1);
+        // Republished after a rename by an older Orbit: the listing was not told
+        await prisma.artifact.update({ where: { id }, data: { publishedTitle: `Renamed by an older Orbit ${way}` } });
+        expect(await stateOf(art(id), 2)).toBe('on_discover');
+        expect(await inNewFor(art(id))).toHaveLength(0);
+        if (way === 'status') expect(await discoverStatus(art(id), at(1))).toMatchObject({ state: 'checking', version: 2 });
+        else {
+          expect(await reconcileMissing(500, at(1))).toBeGreaterThanOrEqual(1);
+          expect(await listing(art(id), 2)).toMatchObject({ state: 'checking' });
+        }
+        expect(await listing(art(id), 2)).toMatchObject({ shownTitle: `Renamed by an older Orbit ${way}` });
+      }
+    });
+
+    it('the status shows the hold that reaches a page, not only its own: held now, and checking again once the hold is gone', async () => {
+      const original = await artifact(sara);
+      await setArtifactDiscover(original, viewer(sara), { on: true }, ctx());
+      await publishAndList(original, sara, 2);
+      const copy = await artifact(omar);
+      await prisma.artifact.update({ where: { id: copy }, data: { copiedFromId: original } });
+      await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx());
+      await publishAndList(copy, omar, 2);
+      expect(await discoverStatus(art(copy), NOW)).toMatchObject({ state: 'on_discover' });
+      // A hold the copy has not been told about (the step that tells it failed)
+      await prisma.discoverHold.create({ data: { kind: 'artifact', key: original, sourceId: original, reason: 'policy' } });
+      try {
+        expect(await discoverStatus(art(copy), NOW)).toMatchObject({ state: 'needs_changes', reason: { code: 'policy' } });
+      } finally {
+        await prisma.discoverHold.deleteMany({ where: { sourceId: original } });
+      }
+      expect(await discoverStatus(art(copy), at(1))).toMatchObject({ state: 'checking' });
+    });
+
+    it('a version that is no longer a candidate never takes a place in the queue, whatever limit is asked', async () => {
+      const gone = await artifact(sara);
+      await setArtifactDiscover(gone, viewer(sara), { on: true }, ctx());
+      await publishArtifact(gone, viewer(sara), { version: 2 }, ctx());
+      const kept = await artifact(sara);
+      await setArtifactDiscover(kept, viewer(sara), { on: true }, ctx(at(1)));
+      await publishArtifact(kept, viewer(sara), { version: 2 }, ctx(at(1)));
+      // An older Orbit unpublishes the first while its check waits
+      await prisma.artifact.update({ where: { id: gone }, data: { publishedVersion: null } });
+      const queue = await listChecking(1000, at(60));
+      expect(queue.some((one) => one.subjectId === gone)).toBe(false);
+      expect(queue.some((one) => one.subjectId === kept)).toBe(true);
+      expect((await listChecking(queue.length, at(60))).some((one) => one.subjectId === kept)).toBe(true);
+    });
+
+    it('releasing a hold left by a deleted original frees every copy of it, not only the one it was asked from', async () => {
+      const original = await artifact(sara);
+      await setArtifactDiscover(original, viewer(sara), { on: true }, ctx());
+      await publishAndList(original, sara, 2);
+      await holdListing((await listing(art(original), 2))!.id, 'policy', omar.id, NOW);
+      const copies: string[] = [];
+      for (let n = 0; n < 2; n++) {
+        const copy = await artifact(omar);
+        await prisma.artifact.update({ where: { id: copy }, data: { copiedFromId: original } });
+        await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx(at(1)));
+        await publishArtifact(copy, viewer(omar), { version: 2 }, ctx(at(1)));
+        expect(await stateOf(art(copy), 2)).toBe('needs_changes');
+        copies.push(copy);
+      }
+      await deleteArtifact(original, viewer(sara), ctx(at(2)));
+      expect(await releaseHold((await listing(art(copies[0]), 2))!.id, omar.id, at(3))).toBe(true);
+      expect(await stateOf(art(copies[0]), 2)).toBe('checking');
+      expect(await stateOf(art(copies[1]), 2)).toBe('checking');
     });
   });
 

@@ -26,7 +26,9 @@ const holdSchema = z.object({ reason: z.enum(NEEDS_CHANGES_REASONS) }).strict();
  * PUT /api/admin/discover/listings/:id/hold  { reason }
  * Universe takes one listed version off Discover with a fixed reason (an upheld report, something a check let through). The maker sees "needs
  * changes" with that reason; a pending check can never put it back, and turning the setting off and on, or unpublishing and publishing again,
- * brings it back held. A new version is a new question. Logged with who did it. Super admin only.
+ * brings it back held. The hold is on the whole ITEM, across all its versions (not on the one version the listing names): republishing, or a new
+ * version, does not release it and does not trigger a check. It also reaches copies of a page and templates with the same content. Only DELETE
+ * lifts it. Logged with who did it. Super admin only.
  */
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {

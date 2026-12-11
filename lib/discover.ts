@@ -127,9 +127,33 @@ export async function candidateOf(tx: Db, ref: ItemRef, now: Date): Promise<Cand
 /** How far up a chain of copies is followed. A chain longer than this is held (it fails closed), never checked as if nothing held it. */
 export const MAX_COPY_DEPTH = 100;
 
-/** The ancestors a copy of this page records: its own, then the page itself. At most one more than the limit is kept (that many means "too deep"). */
-export function ancestorsOf(page: { id: string; copyAncestors: string[] }): string[] {
-  return [...page.copyAncestors, page.id].slice(-(MAX_COPY_DEPTH + 1));
+/** The most items one hold, release or sweep walks through (reads are paged to what is left of it). Lists never depend on it. */
+const MAX_REACH = 5000;
+
+/**
+ * The ancestors a copy of this page records: the page's own list, then the page itself. A page made before the list was kept (or by an older
+ * Orbit running beside this one) has an empty list and a copied_from_id: its chain is followed here, so a copy of it never starts with a gap.
+ * At most one more than the limit is kept (that many means "too deep").
+ */
+export async function ancestorsFor(db: Pick<Db, 'artifact'>, page: { id: string; copiedFromId: string | null; copyAncestors: string[] }): Promise<string[]> {
+  let list = page.copyAncestors;
+  if (list.length === 0 && page.copiedFromId) {
+    const nearestFirst: string[] = [];
+    const seen = new Set<string>([page.id]);
+    let next: string | null = page.copiedFromId;
+    while (next && !seen.has(next) && nearestFirst.length <= MAX_COPY_DEPTH) {
+      nearestFirst.push(next);
+      seen.add(next);
+      const row: { copiedFromId: string | null; copyAncestors: string[] } | null = await db.artifact.findUnique({ where: { id: next }, select: { copiedFromId: true, copyAncestors: true } });
+      if (row && row.copyAncestors.length > 0) {
+        nearestFirst.push(...[...row.copyAncestors].reverse());
+        break;
+      }
+      next = row?.copiedFromId ?? null;
+    }
+    list = nearestFirst.reverse();
+  }
+  return [...list, page.id].slice(-(MAX_COPY_DEPTH + 1));
 }
 
 interface ReachingHold {
@@ -162,7 +186,11 @@ async function reachingHolds(tx: Db, ref: ItemRef): Promise<{ rows: ReachingHold
       }
       seen.add(next);
       ids.add(next);
-      next = (await tx.artifact.findUnique({ where: { id: next }, select: { copiedFromId: true } }))?.copiedFromId ?? null;
+      // A page in the chain that has its own list (made by this release) carries the rest of the way
+      const row: { copiedFromId: string | null; copyAncestors: string[] } | null = await tx.artifact.findUnique({ where: { id: next }, select: { copiedFromId: true, copyAncestors: true } });
+      row?.copyAncestors.forEach((id) => ids.add(id));
+      if (ids.size > MAX_COPY_DEPTH) tooDeep = true;
+      next = row?.copiedFromId ?? null;
     }
     const rows = ids.size ? await tx.discoverHold.findMany({ where: { kind: 'artifact', key: { in: [...ids] } } }) : [];
     return { rows, tooDeep };
@@ -190,29 +218,52 @@ async function rememberHold(tx: Db, ref: ItemRef, reason: NeedsChangesReason): P
   }
 }
 
+/**
+ * Every page with an item that descends from this page id (the page itself may be gone): the ones that list it among their ancestors and, for
+ * copies made before that was kept, the ones found one level at a time through copied_from_id. Every read is limited to what is left of
+ * MAX_REACH, so a page with a huge number of copies is walked only so far (the lists check every hold themselves, so none is ever listed).
+ */
+async function descendantsOf(tx: Db, id: string): Promise<ItemRef[]> {
+  const found = new Map<string, ItemRef>();
+  let budget = MAX_REACH;
+  const heirs = await tx.artifact.findMany({ where: { copyAncestors: { has: id }, discover: { isNot: null } }, select: { id: true }, orderBy: { id: 'asc' }, take: budget });
+  heirs.forEach((heir) => found.set(heir.id, { kind: 'artifact', id: heir.id }));
+  budget -= heirs.length;
+  let level = [id];
+  const seen = new Set(level);
+  for (let depth = 0; depth <= MAX_COPY_DEPTH && level.length > 0 && budget > 0; depth++) {
+    const copies = await tx.artifact.findMany({ where: { copiedFromId: { in: level } }, select: { id: true, discover: { select: { id: true } } }, orderBy: { id: 'asc' }, take: budget });
+    budget -= copies.length;
+    copies.filter((copy) => copy.discover && !seen.has(copy.id)).forEach((copy) => found.set(copy.id, { kind: 'artifact', id: copy.id }));
+    // A copy without an item of its own may still have copies that do: walk through it too
+    level = copies.map((copy) => copy.id).filter((one) => !seen.has(one));
+    level.forEach((one) => seen.add(one));
+  }
+  found.delete(id);
+  return [...found.values()].slice(0, MAX_REACH);
+}
+
+async function templatesWithContent(tx: Db, hashes: string[], exceptId: string | null): Promise<ItemRef[]> {
+  if (hashes.length === 0) return [];
+  const same = await tx.brickTemplate.findMany({
+    where: { ...(exceptId ? { id: { not: exceptId } } : {}), discover: { isNot: null }, versions: { some: { contentHash: { in: hashes } } } },
+    select: { id: true },
+    orderBy: { id: 'asc' },
+    take: MAX_REACH,
+  });
+  return same.map((one): ItemRef => ({ kind: 'brick_template', id: one.id }));
+}
+
 /** The items a hold (or its release) reaches: copies of a page at any depth, and templates with the same content as one of the item's versions. */
 async function reachedBy(tx: Db, ref: ItemRef): Promise<ItemRef[]> {
-  if (ref.kind === 'artifact') {
-    // Every page that descends from it: the ones that list it among their ancestors (they survive a page in between being gone), and the
-    // copies made before that was kept, found one level at a time
-    const found = new Map<string, ItemRef>();
-    const heirs = await tx.artifact.findMany({ where: { copyAncestors: { has: ref.id }, discover: { isNot: null } }, select: { id: true }, take: 5000 });
-    heirs.forEach((heir) => found.set(heir.id, { kind: 'artifact', id: heir.id }));
-    let level = [ref.id];
-    const seen = new Set(level);
-    for (let depth = 0; depth < MAX_COPY_DEPTH + 1 && level.length > 0 && found.size < 5000; depth++) {
-      const all = await tx.artifact.findMany({ where: { copiedFromId: { in: level } }, select: { id: true, discover: { select: { id: true } } } });
-      all.filter((copy) => copy.discover && !seen.has(copy.id)).forEach((copy) => found.set(copy.id, { kind: 'artifact', id: copy.id }));
-      // A copy without an item of its own may still have copies that do: walk through it too
-      level = all.map((copy) => copy.id).filter((id) => !seen.has(id));
-      level.forEach((id) => seen.add(id));
-    }
-    found.delete(ref.id);
-    return [...found.values()];
-  }
+  if (ref.kind === 'artifact') return descendantsOf(tx, ref.id);
   const hashes = (await tx.brickTemplateVersion.findMany({ where: { templateId: ref.id }, select: { contentHash: true } })).map((row) => row.contentHash);
-  const same = await tx.brickTemplate.findMany({ where: { id: { not: ref.id }, discover: { isNot: null }, versions: { some: { contentHash: { in: hashes } } } }, select: { id: true }, take: 5000 });
-  return same.map((one): ItemRef => ({ kind: 'brick_template', id: one.id }));
+  return templatesWithContent(tx, hashes, ref.id);
+}
+
+/** The items a hold row that has just been removed reached, for a hold whose item no longer exists. */
+async function reachedByRow(tx: Db, row: { kind: string; key: string }): Promise<ItemRef[]> {
+  return row.kind === 'artifact' ? descendantsOf(tx, row.key) : templatesWithContent(tx, [row.key], null);
 }
 
 /**
@@ -220,10 +271,17 @@ async function reachedBy(tx: Db, ref: ItemRef): Promise<ItemRef[]> {
  * stop the others; the failure is raised at the end so the caller knows to ask again (a hold and a release can both be repeated). Lists never
  * depend on this: they check every hold themselves (listOnDiscover).
  */
-async function reachOthers(ref: ItemRef, now: Date, adminId: string): Promise<void> {
-  const others = await prisma.$transaction((tx) => reachedBy(tx, ref));
+async function reachOthers(ref: ItemRef, now: Date, adminId: string, rows: Array<{ kind: string; key: string }> = []): Promise<void> {
+  const others = await prisma.$transaction(async (tx) => {
+    const all = [...(await reachedBy(tx, ref))];
+    for (const row of rows) all.push(...(await reachedByRow(tx, row)));
+    return all;
+  });
   let failed: unknown = null;
+  const seen = new Set<string>();
   for (const other of others) {
+    if (seen.has(other.id)) continue;
+    seen.add(other.id);
     try {
       await prisma.$transaction((tx) => reconcileDiscover(tx, other, { now, actorId: adminId }));
     } catch (error) {
@@ -275,6 +333,9 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   if (!item) return;
   const candidate = await candidateOf(tx, ref, now);
   const desired = item.onDiscover ? candidate.version : null;
+  const ownHold = item.universeHold && isNeedsChangesReason(item.universeHold) ? item.universeHold : null;
+  // Universe's hold is remembered whatever the setting is: Off suppresses the check, never the hold (a new version shared while it is Off still counts)
+  if (ownHold) await rememberHold(tx, ref, ownHold);
   const leaving: OffReason = !item.onDiscover ? 'owner_off' : candidate.version === null ? candidate.whyNone : 'new_version';
   for (const listing of item.listings) {
     if (listing.state === 'off' || listing.versionNumber === desired) continue;
@@ -284,9 +345,7 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   if (desired === null) return;
   const current = item.listings.find((listing) => listing.versionNumber === desired);
   let started: DiscoverListing | null = null;
-  const ownHold = item.universeHold && isNeedsChangesReason(item.universeHold) ? item.universeHold : null;
   const hold = ownHold ?? (await inheritedHold(tx, ref));
-  if (ownHold) await rememberHold(tx, ref, ownHold);
   if (hold) {
     // Universe took this item off (or a page it was copied from, or a template with the same content): whatever is published now (a new
     // version, a renamed title, the setting turned off and on) is held, and nothing is asked of the check engine, until Universe releases it.
@@ -294,16 +353,31 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     if (!current) {
       const held = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'needs_changes', reasonCode: reason, epoch: 1, shownTitle: candidate.title } });
       await logListing(tx, item, held, null, 'needs_changes', reason, actorId);
-    } else if (current.state !== 'needs_changes' || current.reasonCode !== reason || current.shownTitle !== candidate.title) {
-      const held = await tx.discoverListing.update({
-        where: { id: current.id },
-        data: { state: 'needs_changes', reasonCode: reason, epoch: current.epoch + 1, shownTitle: candidate.title, checkQueuedAt: null, listedAt: null },
-      });
-      await logListing(tx, item, held, current.state, 'needs_changes', reason, actorId);
+    } else {
+      // A check's own verdict on this very title stays what it is under the hold (and comes back when the hold goes); one for another title
+      // does not apply any more and is dropped
+      const keepsVerdict = !!current.heldReason && current.shownTitle === candidate.title;
+      if (current.state !== 'needs_changes' || current.reasonCode !== reason || (!keepsVerdict && (current.shownTitle !== candidate.title || current.heldReason))) {
+        const held = await tx.discoverListing.update({
+          where: { id: current.id },
+          data: {
+            state: 'needs_changes',
+            reasonCode: reason,
+            epoch: current.epoch + 1,
+            checkQueuedAt: null,
+            listedAt: null,
+            ...(keepsVerdict ? {} : { shownTitle: candidate.title, heldReason: null }),
+          },
+        });
+        await logListing(tx, item, held, current.state, 'needs_changes', reason, actorId);
+      }
     }
     return;
   }
-  if (current && current.state === 'needs_changes' && !current.heldReason) {
+  if (current && current.state === 'needs_changes' && current.heldReason && current.shownTitle === candidate.title && current.reasonCode !== current.heldReason) {
+    // A hold that covered the check's own verdict has gone: the verdict is what it was (nothing is asked again)
+    await tx.discoverListing.update({ where: { id: current.id }, data: { reasonCode: current.heldReason } });
+  } else if (current && current.state === 'needs_changes' && !current.heldReason) {
     // Held by Universe's hold (a check's own verdict always carries held_reason) and no hold reaches it now: it is a new question
     const epoch = current.epoch + 1;
     started = await tx.discoverListing.update({
@@ -337,6 +411,16 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
  */
 export async function retireDiscoverOf(tx: Db, ref: ItemRef, now: Date): Promise<void> {
   await lockSubject(tx, ref);
+  if (ref.kind === 'artifact') {
+    // The copies this page has that were made without a list of ancestors (before it was kept, or by an older Orbit running beside this one) get
+    // theirs now, while the page is still there to be followed: after it is gone nothing can link them to what it came from (its item or not)
+    const page = await tx.artifact.findUnique({ where: { id: ref.id }, select: { id: true, copiedFromId: true, copyAncestors: true } });
+    if (page) {
+      const heirs = await tx.artifact.findMany({ where: { copiedFromId: ref.id }, select: { id: true, copyAncestors: true } });
+      const bare = heirs.filter((heir) => heir.copyAncestors.length === 0).map((heir) => heir.id);
+      if (bare.length > 0) await tx.artifact.updateMany({ where: { id: { in: bare } }, data: { copyAncestors: await ancestorsFor(tx, page) } });
+    }
+  }
   const item = await tx.discoverItem.findUnique({ where: itemWhere(ref), include: { listings: true } });
   if (!item) return;
   // A page held by Universe, or held because it is a copy of one, leaves its hold behind: its own copies stay held after it is gone. What reached
@@ -426,7 +510,8 @@ export async function setOnDiscover(ref: ItemRef, input: DiscoverInput, actorId:
     }
     if (input.on !== undefined && input.on !== item.onDiscover) {
       // Every switch is a change that can cost a check, so there are only so many an hour (Off and On again is not a way to ask again and again)
-      const recent = await tx.discoverEvent.count({ where: { itemId: item.id, kind: 'setting', createdAt: { gt: new Date(now.getTime() - HOUR_MS) } } });
+      // Turning it Off asks nothing of anyone, so only turning it On is limited (the history is kept either way)
+      const recent = input.on ? await tx.discoverEvent.count({ where: { itemId: item.id, kind: 'setting', createdAt: { gt: new Date(now.getTime() - HOUR_MS) } } }) : 0;
       if (recent >= MAX_SWITCHES_PER_HOUR) throw new DiscoverError('too_many_changes', 429, 'That changed too many times in the last hour. Try again later.');
       await tx.discoverItem.update({ where: { id: item.id }, data: { onDiscover: input.on } });
       await tx.discoverEvent.create({ data: { itemId: item.id, kind: 'setting', actorId, data: { on: input.on } } });
@@ -512,9 +597,21 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
     // The version that is published now has no listing, or only an off one, although it may be listed: a write path of an older Orbit running
     // beside this one skipped the step that makes it. Bring the item in line (the same step every write takes) rather than say "Checking"
     // for something nobody will ever look at.
-    const candidate = await prisma.$transaction((tx) => candidateOf(tx, ref, now));
+    const { candidate, held } = await prisma.$transaction(async (tx) => {
+      const found = await candidateOf(tx, ref, now);
+      return { candidate: found, held: item!.universeHold !== null || (await inheritedHold(tx, ref)) !== null };
+    });
     const listing = item.listings.find((one) => one.versionNumber === candidate.version);
-    if (candidate.version !== null && (!listing || listing.state === 'off')) {
+    // It disagrees with what the item allows now: no listing or an off one; a title that changed (an older Orbit republished after a rename);
+    // a hold that reaches it (a page it was copied from, a template with the same content) it does not show yet, or one that went and left it held
+    const disagrees =
+      candidate.version !== null &&
+      (!listing ||
+        listing.state === 'off' ||
+        listing.shownTitle !== candidate.title ||
+        (held ? listing.state !== 'needs_changes' : listing.state === 'needs_changes' && !listing.heldReason) ||
+        (!held && listing.state === 'needs_changes' && !!listing.heldReason && listing.reasonCode !== listing.heldReason));
+    if (disagrees) {
       await prisma.$transaction((tx) => reconcileDiscover(tx, ref, { now }));
       item = await load();
     }
@@ -577,11 +674,14 @@ export async function reconcileMissing(limit = 100, now: Date = new Date()): Pro
         AND (a."expires_at" IS NULL OR a."expires_at" > ${now})
         AND EXISTS (SELECT 1 FROM "artifact_versions" v WHERE v."artifact_id" = a."id" AND v."number" = a."published_version")
         AND NOT ${bannedSql(Prisma.sql`a."owner_id"`, now)}
-        AND NOT EXISTS (SELECT 1 FROM "discover_listings" l WHERE l."item_id" = i."id" AND l."version_number" = a."published_version" AND l."state" <> 'off'))
+        AND NOT EXISTS (SELECT 1 FROM "discover_listings" l WHERE l."item_id" = i."id" AND l."version_number" = a."published_version" AND l."state" <> 'off'
+          AND l."shown_title" = COALESCE(a."published_title", a."title")))
       OR (t."id" IS NOT NULL AND t."stopped_at" IS NULL AND t."audience" = 'everyone' AND b."deleted_at" IS NULL
         AND EXISTS (SELECT 1 FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = t."current_version")
         AND NOT ${bannedSql(Prisma.sql`t."maker_id"`, now)}
-        AND NOT EXISTS (SELECT 1 FROM "discover_listings" l WHERE l."item_id" = i."id" AND l."version_number" = t."current_version" AND l."state" <> 'off'))
+        AND NOT EXISTS (SELECT 1 FROM "discover_listings" l WHERE l."item_id" = i."id" AND l."version_number" = t."current_version" AND l."state" <> 'off'
+          AND l."shown_title" = (SELECT tv."name" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = t."current_version")))
+      OR EXISTS (SELECT 1 FROM "discover_listings" l WHERE l."item_id" = i."id" AND l."state" <> 'off' AND NOT ${stillEligibleSql(now)})
     )
     ORDER BY i."updated_at" ASC, i."id" ASC
     LIMIT ${Math.max(1, Math.min(limit, 500))}`);
@@ -599,15 +699,23 @@ export async function reconcileMissing(limit = 100, now: Date = new Date()): Pro
  */
 export async function listChecking(limit = 50, now: Date = new Date()): Promise<CheckRequest[]> {
   await reconcileMissing(100, now);
-  const rows = await prisma.discoverListing.findMany({
-    where: { state: 'checking', checkQueuedAt: { lte: now } },
-    orderBy: [{ checkQueuedAt: 'asc' }, { id: 'asc' }],
-    take: Math.max(1, Math.min(limit, 500)),
-    select: { id: true, epoch: true, versionNumber: true, shownTitle: true, checkQueuedAt: true, item: { select: { artifactId: true, brickTemplateId: true } } },
-  });
+  // Only jobs that are still about what the item allows now (the same test as the lists), before the batch is cut: a job for something an older
+  // Orbit unpublished or renamed meanwhile never takes the place of a real one
+  const rows = await prisma.$queryRaw<Array<{ id: string; epoch: number; version_number: number; shown_title: string; check_queued_at: Date | null; artifact_id: string | null; brick_template_id: string | null }>>(Prisma.sql`
+    SELECT l."id", l."epoch", l."version_number", l."shown_title", l."check_queued_at", i."artifact_id", i."brick_template_id"
+    FROM "discover_listings" l
+    JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover"
+    LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
+    LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
+    LEFT JOIN "bots" b ON b."id" = t."bot_id"
+    WHERE l."state" = 'checking' AND l."check_queued_at" <= ${now}
+      AND ${stillEligibleSql(now)}
+      AND ${notHeldSql()}
+    ORDER BY l."check_queued_at" ASC, l."id" ASC
+    LIMIT ${Math.max(1, Math.min(limit, 500))}`);
   return rows.map((row) => {
-    const ref = refOf(row.item);
-    return { listingId: row.id, epoch: row.epoch, kind: ref.kind, subjectId: ref.id, version: row.versionNumber, shownTitle: row.shownTitle, queuedAt: row.checkQueuedAt };
+    const ref: ItemRef = row.artifact_id ? { kind: 'artifact', id: row.artifact_id } : { kind: 'brick_template', id: row.brick_template_id as string };
+    return { listingId: row.id, epoch: row.epoch, kind: ref.kind, subjectId: ref.id, version: row.version_number, shownTitle: row.shown_title, queuedAt: row.check_queued_at };
   });
 }
 
@@ -618,7 +726,7 @@ function checkedOutcome(outcome: unknown): CheckOutcome {
   const given = outcome as { kind?: unknown; reason?: unknown; shelfId?: unknown } | null;
   switch (given?.kind) {
     case 'pass':
-      if (given.shelfId !== undefined && given.shelfId !== null && typeof given.shelfId !== 'string') throw new DiscoverError('invalid_outcome', 422, 'That is not an answer Discover knows.');
+      if (given.shelfId !== undefined && given.shelfId !== null && (typeof given.shelfId !== 'string' || given.shelfId.length === 0)) throw new DiscoverError('invalid_outcome', 422, 'That is not an answer Discover knows.');
       return { kind: 'pass', ...(given.shelfId !== undefined ? { shelfId: given.shelfId as string | null } : {}) };
     case 'needs_changes':
       if (!isNeedsChangesReason(given.reason)) throw new DiscoverError('invalid_reason', 422, 'That is not a reason Discover knows.');
@@ -645,7 +753,8 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
   return prisma.$transaction(async (tx) => {
     await reconcileDiscover(tx, ref, { now });
     const listing = await tx.discoverListing.findUnique({ where: { id: input.listingId } });
-    if (!listing || listing.state !== 'checking' || listing.epoch !== input.epoch) return { accepted: false as const, why: 'stale' as const };
+    // Only the question that is open AND due: a check that was held back (recheckDelayMs) cannot be answered early either
+    if (!listing || listing.state !== 'checking' || listing.epoch !== input.epoch || !listing.checkQueuedAt || listing.checkQueuedAt > now) return { accepted: false as const, why: 'stale' as const };
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
     if (outcome.kind === 'pass') {
       if (outcome.shelfId) assertShelfFits(await activeShelf(tx, outcome.shelfId), ref.kind);
@@ -732,7 +841,10 @@ export async function releaseHold(listingId: string, adminId: string, now: Date 
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
   const ref = refOf(found.item);
+  // The holds lifted here that came from an item that is gone: what they reached is brought in line too (every sibling, not just this one)
+  const liftedRows: Array<{ kind: string; key: string }> = [];
   const released = await prisma.$transaction(async (tx) => {
+    liftedRows.length = 0;
     await lockSubject(tx, ref);
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing) return false;
@@ -747,14 +859,17 @@ export async function releaseHold(listingId: string, adminId: string, now: Date 
     if (!own && !listing.heldReason && orphans.length === 0) return false;
     if (own) await tx.discoverItem.update({ where: { id: item.id }, data: { universeHold: null } });
     await tx.discoverHold.deleteMany({ where: { sourceId: ref.id } });
-    for (const row of orphans) await tx.discoverHold.deleteMany({ where: { kind: row.kind, key: row.key, sourceId: row.sourceId } });
+    for (const row of orphans) {
+      await tx.discoverHold.deleteMany({ where: { kind: row.kind, key: row.key, sourceId: row.sourceId } });
+      liftedRows.push({ kind: row.kind, key: row.key });
+    }
     if (listing.heldReason) await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: null } });
     await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, released: true } } });
     // What was held comes back as a new question (a hold of another page that still reaches it holds it again)
     await reconcileDiscover(tx, ref, { now, actorId: adminId });
     return true;
   });
-  await reachOthers(ref, now, adminId);
+  await reachOthers(ref, now, adminId, liftedRows);
   return released;
 }
 
@@ -779,6 +894,52 @@ export interface ListOptions {
 }
 
 /**
+ * The SQL that says a listing (alias l) is still about what its item allows now: the setting is on, the published version is the listed one, the
+ * title shown is the title checked, and the item is open (an artifact: owned by a person, open by link or Public, its version there, not run out;
+ * a template: shared with everyone, not stopped, its Brick not deleted, its current version), and the maker is not banned from everywhere.
+ * Aliases: l listing, i item, a artifact, t template, b its Brick. Shared by the lists, the check queue and the sweep, so they never disagree.
+ */
+function stillEligibleSql(now: Date): Prisma.Sql {
+  return Prisma.sql`(
+    (a."id" IS NOT NULL AND a."owner_id" IS NOT NULL AND a."open_scope" IN ('link', 'public') AND a."published_version" = l."version_number"
+      AND NOT ${bannedSql(Prisma.sql`a."owner_id"`, now)}
+      AND l."shown_title" = COALESCE(a."published_title", a."title")
+      AND (a."expires_at" IS NULL OR a."expires_at" > ${now})
+      AND EXISTS (SELECT 1 FROM "artifact_versions" v WHERE v."artifact_id" = a."id" AND v."number" = l."version_number"))
+    OR (t."id" IS NOT NULL AND t."stopped_at" IS NULL AND t."audience" = 'everyone' AND t."current_version" = l."version_number" AND b."deleted_at" IS NULL
+      AND NOT ${bannedSql(Prisma.sql`t."maker_id"`, now)}
+      AND l."shown_title" = (SELECT tv."name" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = t."current_version"))
+  )`;
+}
+
+/**
+ * The SQL that says no hold of Universe's reaches the item (aliases as above): not held itself, no page it was copied from (any depth; one too
+ * deep or coming back to itself counts as held) is held, and no held template has the same content. Read straight from the holds, so a copy
+ * that has not been brought in line yet is still never listed or asked of the check engine.
+ */
+function notHeldSql(): Prisma.Sql {
+  return Prisma.sql`(
+    i."universe_hold" IS NULL
+    AND (a."id" IS NULL OR NOT EXISTS (
+      WITH RECURSIVE up("id", "depth") AS (
+        SELECT a."copied_from_id", 1 WHERE a."copied_from_id" IS NOT NULL
+        UNION ALL
+        SELECT x."copied_from_id", up."depth" + 1 FROM up JOIN "artifacts" x ON x."id" = up."id" WHERE x."copied_from_id" IS NOT NULL AND up."depth" <= ${MAX_COPY_DEPTH}
+      )
+      SELECT 1 FROM up JOIN "discover_holds" h ON h."kind" = 'artifact' AND h."key" = up."id"
+      UNION ALL
+      SELECT 1 FROM "discover_holds" h WHERE h."kind" = 'artifact' AND h."key" = ANY(a."copy_ancestors")
+      UNION ALL
+      SELECT 1 FROM up WHERE up."depth" > ${MAX_COPY_DEPTH}
+      UNION ALL
+      SELECT 1 WHERE cardinality(a."copy_ancestors") > ${MAX_COPY_DEPTH}))
+    AND (t."id" IS NULL OR NOT EXISTS (
+      SELECT 1 FROM "brick_template_versions" hv JOIN "discover_holds" h ON h."kind" = 'content' AND h."key" = hv."content_hash" AND h."source_id" <> t."id"
+      WHERE hv."template_id" = t."id" AND hv."number" = t."current_version"))
+  )`;
+}
+
+/**
  * What is On Discover, newest first, for New or for one shelf. The item is read AGAIN here: a listing is shown only while its version is the
  * published one, the setting is on, and the item is open (an artifact: owned by a person, open by link or Public, its version there, not run
  * out; a template: shared with everyone, not stopped, its Brick not deleted, its current version). So a listing that ever outlived the step
@@ -791,36 +952,14 @@ export async function listOnDiscover(options: ListOptions, now: Date = new Date(
   const rows = await prisma.$queryRaw<Array<{ listing_id: string; artifact_id: string | null; brick_template_id: string | null; version_number: number; listed_at: Date; shelf_id: string | null }>>(Prisma.sql`
     SELECT l."id" AS listing_id, i."artifact_id", i."brick_template_id", l."version_number", l."listed_at", sh."id" AS shelf_id
     FROM "discover_listings" l
-    JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover" AND i."universe_hold" IS NULL
+    JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover"
     LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
     LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
     LEFT JOIN "bots" b ON b."id" = t."bot_id"
     LEFT JOIN "discover_shelves" sh ON sh."id" = ${CHOSEN_SHELF_SQL} AND sh."retired_at" IS NULL
     WHERE l."state" = 'on_discover' AND l."listed_at" IS NOT NULL
-      AND (
-        (a."id" IS NOT NULL AND a."owner_id" IS NOT NULL AND a."open_scope" IN ('link', 'public') AND a."published_version" = l."version_number"
-          AND NOT ${bannedSql(Prisma.sql`a."owner_id"`, now)}
-          AND NOT EXISTS (
-            WITH RECURSIVE up("id", "depth") AS (
-              SELECT a."copied_from_id", 1 WHERE a."copied_from_id" IS NOT NULL
-              UNION ALL
-              SELECT x."copied_from_id", up."depth" + 1 FROM up JOIN "artifacts" x ON x."id" = up."id" WHERE x."copied_from_id" IS NOT NULL AND up."depth" <= ${MAX_COPY_DEPTH}
-            )
-            SELECT 1 FROM up JOIN "discover_holds" h ON h."kind" = 'artifact' AND h."key" = up."id"
-            UNION ALL
-            SELECT 1 FROM "discover_holds" h WHERE h."kind" = 'artifact' AND h."key" = ANY(a."copy_ancestors")
-            UNION ALL
-            SELECT 1 FROM up WHERE up."depth" > ${MAX_COPY_DEPTH}
-            UNION ALL
-            SELECT 1 WHERE cardinality(a."copy_ancestors") > ${MAX_COPY_DEPTH})
-          AND l."shown_title" = COALESCE(a."published_title", a."title")
-          AND (a."expires_at" IS NULL OR a."expires_at" > ${now})
-          AND EXISTS (SELECT 1 FROM "artifact_versions" v WHERE v."artifact_id" = a."id" AND v."number" = l."version_number"))
-        OR (t."id" IS NOT NULL AND t."stopped_at" IS NULL AND t."audience" = 'everyone' AND t."current_version" = l."version_number" AND b."deleted_at" IS NULL
-          AND NOT ${bannedSql(Prisma.sql`t."maker_id"`, now)}
-          AND NOT EXISTS (SELECT 1 FROM "brick_template_versions" hv JOIN "discover_holds" h ON h."kind" = 'content' AND h."key" = hv."content_hash" AND h."source_id" <> t."id" WHERE hv."template_id" = t."id" AND hv."number" = t."current_version")
-          AND l."shown_title" = (SELECT tv."name" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = t."current_version"))
-      )
+      AND ${stillEligibleSql(now)}
+      AND ${notHeldSql()}
       ${onShelf}
       ${after}
     ORDER BY l."listed_at" DESC, l."id" DESC
