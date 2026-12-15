@@ -4860,6 +4860,9 @@ model DiscoverListing {
   heldReason    String?   @map("held_reason") @db.VarChar(40)
   // When it may be asked of the check engine: now for a new version, later for a version that keeps coming back (a growing wait)
   checkQueuedAt DateTime? @map("check_queued_at")
+  // When the check was ASKED FOR (checkQueuedAt is when it is due: this plus a growing wait). What a hold's release makes out of date is judged by
+  // this time. Null for a check asked for before this was kept: it reads as checkQueuedAt.
+  checkRequestedAt DateTime? @map("check_requested_at")
   // When it became On Discover: the order of New
   listedAt      DateTime? @map("listed_at")
   createdAt     DateTime  @default(now()) @map("created_at")
