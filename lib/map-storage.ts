@@ -312,6 +312,12 @@ const withRenameTag = (vendor: unknown, tag: RenameTag) => ({
   ...(vendor && typeof vendor === 'object' && !Array.isArray(vendor) ? (vendor as Record<string, unknown>) : {}),
   universeRenameCopy: tag,
 });
+/** The `vendor` field without the rename tag. */
+const withoutRenameTag = (vendor: unknown): Record<string, unknown> => {
+  const rest = { ...((vendor ?? {}) as Record<string, unknown>) };
+  delete rest.universeRenameCopy;
+  return rest;
+};
 const renameTagOf = (wam: StoredWam): RenameTag | undefined => {
   const tag = (wam.vendor as { universeRenameCopy?: Partial<RenameTag> } | undefined)?.universeRenameCopy;
   return tag && typeof tag.from === 'string' && typeof tag.layer === 'string' && typeof tag.roomId === 'string'
@@ -527,7 +533,7 @@ export async function carryOverlayToNewPath<T>(args: {
       const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
       const tag = destination ? renameTagOf(destination) : undefined;
       if (!destination || !tag || tag.roomId !== roomId || tag.from !== fromWamPath) return;
-      const { universeRenameCopy: _pending, ...rest } = destination.vendor as Record<string, unknown>;
+      const rest = withoutRenameTag(destination.vendor);
       const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
       const response = await storageFetch(`${baseUrl}/${toWamPath}`, {
         method: 'PATCH',
@@ -594,15 +600,15 @@ export async function carryOverlayToNewPath<T>(args: {
 
     // What may be written into the destination, and when:
     // - it is empty: fill it;
-    // - it is this room's own earlier copy that nobody has edited since (its tag names this room, the old address, and
-    //   its fingerprint still matches): refresh it with the old room's current items, which may be none at all (an
-    //   editor removed the last item since). A retried rename whose first try copied but did not finish must not be
-    //   refused, nor bring back removed items, just because the old room was edited in between (Opus N1, GPT);
+    // - it is an unfinished copy of a rename (it still has the rename tag) that nobody has edited since (its
+    //   fingerprint still matches): refresh it with the old room's current items, which may be none at all (an editor
+    //   removed the last item since). The tag is taken off once a rename is saved, so a copy that still has it was never
+    //   saved, whichever room made it: it duplicates a file that a rename never edits or deletes, so nothing is lost,
+    //   and a name is never blocked for good by it (Opus N1, GPT, Opus on c3b0a08e);
     // - it is the same items already: nothing to do;
-    // - anything else is somebody's own items, or a copy left by another room (even a deleted one): refuse.
+    // - anything else is somebody's own items: refuse.
     const tag = renameTagOf(destination);
-    const untouchedCopy =
-      tag !== undefined && tag.roomId === roomId && tag.from === fromWamPath && tag.layer === layerHash(destination);
+    const untouchedCopy = tag !== undefined && tag.layer === layerHash(destination);
     if (!isPristine(destination)) {
       if (sameLayer(source, destination)) return finish('kept');
       if (!untouchedCopy) return { result: 'conflict' };
@@ -634,21 +640,46 @@ export async function carryOverlayToNewPath<T>(args: {
 }
 
 /**
- * Does the address hold a copy that a rename made and never finished saving (it still has the rename tag)? A new room
- * must not be created on top of it: it would show the other room's furniture. 'unknown': storage could not say.
+ * A new room is about to be created at this address. If a rename once left an unfinished copy here (it still has the
+ * rename tag and nobody has edited it since), the copy holds another room's furniture: the new room would show it. The
+ * copy is made empty and pointed at the new room's map, in one atomic patch that first checks it is still exactly what
+ * was read. Nothing is lost: the copy was made from a file that a rename never edits or deletes, and the copy itself is
+ * never deleted (deleting a map file also deletes the resources its areas share). The tag goes with it, so no name is
+ * ever blocked for good (Opus on Orbit #1116). A file without the tag, or whose items somebody has edited, is left as it
+ * is, as before this change. Call it under the address's create lock, once the name is known to be free.
+ * 'none': nothing to do; 'released': the unfinished copy was emptied; 'unknown': storage could not say, or the copy
+ * changed while it was looked at: nothing was changed, try again.
  */
-export async function renameLeftoverAt(args: {
+export async function releaseUnfinishedRenameCopy(args: {
   publicMapStorageUrl: string;
   apiToken: string;
   wamPath: string;
-}): Promise<'none' | 'leftover' | 'unknown'> {
-  const { publicMapStorageUrl, apiToken, wamPath } = args;
+  mapUrl: string;
+}): Promise<'none' | 'released' | 'unknown'> {
+  const { publicMapStorageUrl, apiToken, wamPath, mapUrl } = args;
   const state = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
   if (state === 'unknown') return 'unknown';
   if (state === 'missing') return 'none';
   const wam = await readWam(publicMapStorageUrl, wamPath, apiToken);
   if (!wam) return 'unknown';
-  return renameTagOf(wam) ? 'leftover' : 'none';
+  const tag = renameTagOf(wam);
+  if (!tag || tag.layer !== layerHash(wam)) return 'none';
+  const rest = withoutRenameTag(wam.vendor);
+  const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+  const response = await storageFetch(`${baseUrl}/${wamPath}`, {
+    method: 'PATCH',
+    headers: { 'Authorization': `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify([
+      { op: 'test', path: '/entities', value: wam.entities ?? {} },
+      { op: 'test', path: '/areas', value: wam.areas ?? [] },
+      { op: 'test', path: '/vendor', value: wam.vendor },
+      { op: 'replace', path: '/entities', value: {} },
+      { op: 'replace', path: '/areas', value: [] },
+      { op: 'replace', path: '/mapUrl', value: mapUrl },
+      { op: 'replace', path: '/vendor', value: rest },
+    ]),
+  });
+  return response.ok ? 'released' : 'unknown';
 }
 
 export type WamSyncResult =

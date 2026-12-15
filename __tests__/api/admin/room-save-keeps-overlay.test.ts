@@ -579,21 +579,76 @@ describe('creating a room and renaming a room to the same name (Opus L1 on #1116
 });
 
 describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)', () => {
-  const create = (slug: string) =>
+  const create = (slug: string, mapUrl = OLD_MAP) =>
     createRoom(
       new NextRequest('http://localhost:3333/api/admin/rooms', {
         method: 'POST',
         headers: { Authorization: 'Bearer test-admin-token', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ worldId: '8c6f0f64-6d8e-4a53-9f0b-6f3a1d3f0a10', slug, name: 'Another room', mapUrl: OLD_MAP }),
+        body: JSON.stringify({ worldId: '8c6f0f64-6d8e-4a53-9f0b-6f3a1d3f0a10', slug, name: 'Another room', mapUrl }),
       })
     );
 
-  it('a new room is not created on top of a copy whose rename failed to save: 409, nothing created', async () => {
+  it('(a) a rename that failed to save and was never retried does not block the name: a new room starts from an empty overlay on its own map', async () => {
     db.room.update.mockRejectedValueOnce(new Error('database down'));
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBeGreaterThanOrEqual(500);
-    expect(storage.read(RENAMED_WAM_PATH)).toBeDefined(); // the copy stays (deleting it would delete shared resources)
-    const response = await create('lounge-two');
-    expect(response.status).toBe(409);
+    expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished()); // the unfinished copy stays (never deleted) ...
+    const response = await create('lounge-two', NEW_MAP); // the new room has another map
+    expect(response.status).toBe(201);
+    expect(db.room.create).toHaveBeenCalledTimes(1);
+    // ... but it is emptied for the new room, tag gone, and the original room's own overlay is untouched
+    expect(storage.read(RENAMED_WAM_PATH)).toMatchObject({ mapUrl: NEW_MAP, entities: {}, areas: [], vendor: {} });
+    expect(storage.read(WAM_PATH)).toEqual(furnished());
+  });
+
+  it('(b) the copy a lost race between two renames of one room leaves behind does not block the name either', async () => {
+    db.room.update.mockImplementation(async ({ where }: { where: { id: string; slug?: string } }) => {
+      if (where.slug) throw Object.assign(new Error('Record to update not found'), { code: 'P2025' });
+      return existing;
+    });
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+    db.room.update.mockReset();
+    expect((await create('lounge-two')).status).toBe(201);
+    expect(storage.read(RENAMED_WAM_PATH)).toMatchObject({ entities: {}, areas: [] });
+  });
+
+  it('(c) a tag that could not be taken off does not block the name once the room has left it', async () => {
+    storage.hooks.beforeRequest = (call) => {
+      if (call.method === 'PATCH' && call.path === RENAMED_WAM_PATH) {
+        storage.hooks.beforeRequest = undefined;
+        storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+          wam.vendor = { ...(wam.vendor as object), access: 'members' };
+        });
+      }
+    };
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200); // saved, tag stays
+    expect(storage.read(RENAMED_WAM_PATH)?.vendor).toMatchObject({ universeRenameCopy: { roomId: 'room-1' } });
+    // The room has since left that name (here: it is gone), so a new room may take it.
+    expect((await create('lounge-two')).status).toBe(201);
+    expect(storage.read(RENAMED_WAM_PATH)).toMatchObject({ entities: {}, areas: [] });
+  });
+
+  it('a copy somebody has edited is not emptied: it is left as the leftover it is, as before', async () => {
+    db.room.update.mockRejectedValueOnce(new Error('database down'));
+    await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+    storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+      Object.assign(wam.entities, { 'chair-theirs': { x: 9, y: 9, prefabRef: { collectionName: 'FurnitureCollection', id: 'chair' } } });
+    });
+    expect((await create('lounge-two')).status).toBe(201);
+    expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-theirs']);
+  });
+
+  it('a room created while the name is already taken is refused before anything in storage is touched', async () => {
+    db.room.update.mockRejectedValueOnce(new Error('database down'));
+    await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+    let looks = 0;
+    db.room.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => {
+      if (where.id) return existing;
+      looks += 1;
+      return looks === 1 ? null : { id: 'room-3' }; // free at the first look, taken by the time the lock is held
+    });
+    const writesBefore = storage.writes().length;
+    expect((await create('lounge-two')).status).toBe(409);
+    expect(storage.writes().length).toBe(writesBefore);
     expect(db.room.create).not.toHaveBeenCalled();
   });
 
@@ -619,8 +674,9 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     const response = await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
     expect(response.status).toBe(409);
     expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'room-1', slug: 'lounge' } }));
-    // What the stale rename copied is tagged as unfinished, so nobody can build a room on it either.
-    expect((await create('lounge-two')).status).toBe(409);
+    // What the stale rename copied is an unfinished copy: it does not block the name.
+    db.room.update.mockReset();
+    expect((await create('lounge-two')).status).toBe(201);
   });
 
   it('a save that is not a rename still updates by id alone', async () => {
@@ -751,30 +807,31 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
       expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-theirs']);
     });
 
-    it('a copy that came from a different old address is not refreshed from this one', async () => {
+    it('an unfinished copy that came from a different old address (another room\'s) is refreshed too: the name is not blocked for good', async () => {
       db.room.update.mockRejectedValueOnce(new Error('database down'));
       await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
       storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
-        wam.vendor = { universeRenameCopy: { ...(wam.vendor as { universeRenameCopy: object }).universeRenameCopy, from: 'play.example.test/acme/main/other/map.wam' } };
+        wam.vendor = { universeRenameCopy: { ...(wam.vendor as { universeRenameCopy: object }).universeRenameCopy, from: 'play.example.test/acme/main/other/map.wam', roomId: 'room-9' } };
       });
       storage.editorEdit(WAM_PATH, (wam) => {
         Object.assign(wam.entities, chair('chair-new'));
       });
-      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-new']);
     });
 
-    it('a copy left behind by ANOTHER room (for instance one that was deleted) is not refreshed by this room: 409', async () => {
+    it('a tagged copy that somebody edited is NOT taken over by another room: 409, their edit stays', async () => {
       db.room.update.mockRejectedValueOnce(new Error('database down'));
       await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
-      // The copy was made by room-1; pretend it was made by a room that has since been deleted.
       storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
         wam.vendor = { universeRenameCopy: { ...(wam.vendor as { universeRenameCopy: object }).universeRenameCopy, roomId: 'room-9' } };
+        Object.assign(wam.entities, chair('chair-theirs'));
       });
       storage.editorEdit(WAM_PATH, (wam) => {
         Object.assign(wam.entities, chair('chair-new'));
       });
       expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
-      expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {})).toEqual(['chair-1']); // nothing was overwritten
+      expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-theirs']);
     });
 
     it('while the new name is not saved the copy names the room that made it; once it is saved the tag is taken off', async () => {
