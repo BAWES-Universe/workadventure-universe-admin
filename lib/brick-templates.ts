@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { readCadence, type Cadence } from '@/lib/brick-item-time';
 import { blocksSharing, findInText, type Finding } from '@/lib/brick-template-secrets';
-import { discoverStatus, reconcileDiscover, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { discoverStatus, reachFromHold, reconcileDiscover, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 
 /**
  * Sharing a Brick as a template (game #2008, Brick 17), Orbit's half.
@@ -337,7 +337,7 @@ export async function shareTemplate(botId: string, ownerId: string, request: z.i
     if (!existing) {
       const made = await tx.brickTemplate.create({ data: { botId, makerId: ownerId, audience: choices.audience, choices: saved } });
       await tx.brickTemplateVersion.create({ data: versionData(made.id, 1, content, look.contentHash) });
-      return { ok: true as const };
+      return { ok: true as const, held: null };
     }
     const current = await tx.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: existing.id, number: existing.currentVersion } }, select: { contentHash: true } });
     const same = current?.contentHash === look.contentHash;
@@ -356,9 +356,12 @@ export async function shareTemplate(botId: string, ownerId: string, request: z.i
     });
     // D13 (Discover): a new version, a narrower audience or a template that was stopped moves its listing in this same step
     await reconcileDiscover(tx, { kind: 'brick_template', id: existing.id });
-    return { ok: true as const };
+    // A new version while Universe's hold is on this template holds that content too: the templates that already have it are brought in line below
+    return { ok: true as const, held: same ? null : ({ kind: 'brick_template', id: existing.id } as const) };
   });
   if (!done.ok) return done;
+  // In steps of their own, after this one (never two item locks at once). Not a reason to refuse the share: the sweep finishes what fails here
+  if (done.held) await reachFromHold(done.held).catch((error) => console.error('Could not reach the templates with the held content:', error instanceof Error ? error.message : 'unknown'));
   return { ok: true, template: (await readMakerTemplate(botId, ownerId))! };
 }
 
