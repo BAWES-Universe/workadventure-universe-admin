@@ -7,19 +7,38 @@ import { NextRequest } from 'next/server';
 import { fakeMapStorage, STORAGE_URL } from '../../helpers/fake-map-storage';
 
 const mockLock = jest.fn();
+const mockHeldLocks = new Map<string, Promise<void>>();
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), update: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     worldMember: { findFirst: jest.fn() },
-    // The per-room create lock: the test database has no lock to take, so the work just runs (the lock call is recorded).
-    $transaction: jest.fn(async (work: (tx: unknown) => unknown) => work({ $executeRaw: (...args: unknown[]) => mockLock(...args) })),
+    // The per-room create lock, behaving like pg_advisory_xact_lock: a second holder of the same key waits until the
+    // first transaction has finished. (The unit-test database has no real lock to take.)
+    $transaction: jest.fn(async (work: (tx: unknown) => Promise<unknown>) => {
+      let finish!: () => void;
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      const tx = {
+        $executeRaw: async (_strings: unknown, key: string) => {
+          mockLock(key);
+          const before = mockHeldLocks.get(key) ?? Promise.resolve();
+          mockHeldLocks.set(key, before.then(() => finished));
+          await before;
+        },
+      };
+      try {
+        return await work(tx);
+      } finally {
+        finish();
+      }
+    }),
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 
 import { prisma } from '@/lib/db';
 import { PATCH } from '@/app/api/admin/rooms/[id]/route';
+import { ensureWamFile } from '@/lib/map-storage';
 
 const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
 
@@ -89,6 +108,7 @@ beforeEach(() => {
   db.roomTemplateMap.findUnique.mockReset();
   db.worldMember.findFirst.mockReset();
   mockLock.mockReset();
+  mockHeldLocks.clear();
 });
 afterEach(() => {
   global.fetch = realFetch;
@@ -267,5 +287,55 @@ describe('when map-storage is not reachable', () => {
     const response = await save({ mapUrl: NEW_MAP, description: 'Saved during a storage hiccup' });
     expect(response.status).toBe(200);
     expect(writes).toEqual([]);
+  });
+});
+
+describe('two requests creating the same overlay at the same time', () => {
+  const theirCreateArgs = () => ({
+    publicMapStorageUrl: STORAGE_URL,
+    apiToken: 'storage-token',
+    playUrl: 'https://play.example.test',
+    wamPath: RENAMED_WAM_PATH,
+    mapUrl: OLD_MAP,
+  });
+
+  it('two saves renaming a room to the same new place write it once, and the second keeps the first', async () => {
+    const [first, second] = await Promise.all([
+      save({ slug: 'lounge-two', mapUrl: OLD_MAP }),
+      save({ slug: 'lounge-two', mapUrl: OLD_MAP }),
+    ]);
+    expect([first.status, second.status]).toEqual([200, 200]);
+    expect(storage.writes().filter((call) => call.path === RENAMED_WAM_PATH && call.method === 'PUT')).toHaveLength(1);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+  });
+
+  it('a first visit and a room save creating the same file write it once (the other finds it and leaves it)', async () => {
+    storage = fakeMapStorage();
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    const args = { ...theirCreateArgs(), wamPath: WAM_PATH };
+    const results = await Promise.all([ensureWamFile(args), ensureWamFile(args), ensureWamFile(args)]);
+    expect(results.filter((result) => result === 'created')).toHaveLength(1);
+    expect(results.filter((result) => result === 'present')).toHaveLength(2);
+    expect(storage.writes()).toHaveLength(1);
+  });
+
+  it('an editor places an item right after the first creator wrote; the second creator does not wipe it', async () => {
+    storage = fakeMapStorage();
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    const args = { ...theirCreateArgs(), wamPath: WAM_PATH };
+    const first = ensureWamFile(args);
+    const second = ensureWamFile(args); // waits for the lock
+    expect(await first).toBe('created');
+    storage.editorEdit(WAM_PATH, (wam) => {
+      wam.entities['chair-7'] = { x: 3, y: 3, prefabRef: { collectionName: 'FurnitureCollection', id: 'chair' } };
+    });
+    expect(await second).toBe('present');
+    expect(Object.keys(storage.read(WAM_PATH)?.entities ?? {})).toEqual(['chair-7']);
+  });
+
+  it('every request to map-storage carries a time limit, so none can outlive the lock', async () => {
+    await save({ slug: 'lounge-two', mapUrl: NEW_MAP });
+    expect(storage.hadTimeLimit.length).toBeGreaterThan(0);
+    expect(storage.hadTimeLimit.every(Boolean)).toBe(true);
   });
 });

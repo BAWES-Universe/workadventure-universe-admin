@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { safeWamExists, createWamFile, getWamUrl, getWamPath, withWamCreateLock } from '@/lib/map-storage';
+import { safeWamExists, getWamUrl, getWamPath, ensureWamFile } from '@/lib/map-storage';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
@@ -204,19 +204,18 @@ export async function GET(request: NextRequest) {
         // If WAM doesn't exist and mapUrl exists, create WAM via PUT
         if (!wamExists && roomData.mapUrl) {
           try {
-            // Under the same per-room lock as the room save, and looking again first: a file another request
-            // just created (and people may already be editing) is never replaced.
-            const mapUrlForWam = roomData.mapUrl;
-            await withWamCreateLock(wamPath, async () => {
-              if (await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken)) return;
-              await createWamFile(
-                publicMapStorageUrl,
-                wamPath,
-                mapUrlForWam, // External TMJ URL
-                mapStorageApiToken,
-                playUrl
-              );
+            // Under the per-room lock, looking again first: a file another request just created (and people may
+            // already be editing) is never replaced.
+            const ensured = await ensureWamFile({
+              publicMapStorageUrl,
+              apiToken: mapStorageApiToken,
+              playUrl,
+              wamPath,
+              mapUrl: roomData.mapUrl, // External TMJ URL
             });
+            if (ensured === 'skipped') {
+              throw new Error('Map-storage could not say whether the WAM file exists; left it untouched');
+            }
             
             // Update room with wamUrl in database
             await prisma.room.update({

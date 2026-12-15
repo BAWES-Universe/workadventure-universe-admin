@@ -2,7 +2,7 @@ import { PrismaClient } from '@prisma/client';
 import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import 'dotenv/config';
-import { checkWamExists, createWamFile, getWamUrl, getWamPath } from '../lib/map-storage';
+import { safeWamExists, createWamFile, getWamUrl, getWamPath } from '../lib/map-storage';
 
 // Ensure DATABASE_URL is set
 if (!process.env.DATABASE_URL) {
@@ -196,8 +196,10 @@ async function main() {
       const wamPath = getWamPath(domain, universe.slug, world.slug, room.slug);
       const computedWamUrl = getWamUrl(domain, universe.slug, world.slug, room.slug, publicMapStorageUrl);
       
-      // Check if WAM already exists
-      const wamExists = await checkWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
+      // Check if WAM already exists (cache and direct check; a stale cache must not lead to an overwrite).
+      // The seed is a manual setup command for an empty database, run before anyone edits a room, so it does not
+      // take the create lock the app takes.
+      const wamExists = await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
       
       if (!wamExists) {
         // Create WAM file in map-storage

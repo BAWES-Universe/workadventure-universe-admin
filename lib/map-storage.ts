@@ -1,11 +1,18 @@
-import { prisma } from '@/lib/db';
-
 /**
  * Map Storage Integration
  * 
  * Functions for interacting with map-storage service to manage WAM files.
  * WAM files are created via PUT method and reference external TMJ URLs.
  */
+
+/**
+ * Every request to map-storage gives up after this long. The create lock below is held for the whole of a create, so a
+ * request that hangs must never be able to outlive the lock (CodeRabbit, Orbit #1116): at most four requests run under
+ * the lock, so 4 x this timeout stays well inside the lock's transaction timeout.
+ */
+export const MAP_STORAGE_REQUEST_TIMEOUT_MS = 8_000;
+const storageFetch = (url: string, init: RequestInit) =>
+  fetch(url, { ...init, signal: AbortSignal.timeout(MAP_STORAGE_REQUEST_TIMEOUT_MS) });
 
 /**
  * WAM File Format
@@ -79,7 +86,7 @@ export async function checkWamExists(
 ): Promise<boolean> {
   try {
     const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-    const response = await fetch(`${baseUrl}/maps`, {
+    const response = await storageFetch(`${baseUrl}/maps`, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${apiToken}`,
@@ -112,7 +119,7 @@ export async function checkWamExistsDirect(
 ): Promise<boolean> {
   try {
     const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-    const response = await fetch(`${baseUrl}/${wamPath}`, {
+    const response = await storageFetch(`${baseUrl}/${wamPath}`, {
       method: 'HEAD',
       headers: {
         'Authorization': `Bearer ${apiToken}`,
@@ -182,7 +189,7 @@ export async function createWamFile(
 
   try {
     const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-    const response = await fetch(`${baseUrl}/${wamPath}`, {
+    const response = await storageFetch(`${baseUrl}/${wamPath}`, {
       method: 'PUT',
       headers: {
         'Authorization': `Bearer ${apiToken}`,
@@ -219,7 +226,7 @@ export async function checkWamState(
   }
   try {
     const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-    const response = await fetch(`${baseUrl}/${wamPath}`, {
+    const response = await storageFetch(`${baseUrl}/${wamPath}`, {
       method: 'HEAD',
       headers: { 'Authorization': `Bearer ${apiToken}` },
     });
@@ -245,7 +252,7 @@ export async function patchWamMapUrl(
   apiToken: string
 ): Promise<void> {
   const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-  const response = await fetch(`${baseUrl}/${wamPath}`, {
+  const response = await storageFetch(`${baseUrl}/${wamPath}`, {
     method: 'PATCH',
     headers: {
       'Authorization': `Bearer ${apiToken}`,
@@ -271,7 +278,7 @@ export async function copyWamFile(
   apiToken: string
 ): Promise<void> {
   const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-  const read = await fetch(`${baseUrl}/${fromWamPath}`, {
+  const read = await storageFetch(`${baseUrl}/${fromWamPath}`, {
     method: 'GET',
     headers: { 'Authorization': `Bearer ${apiToken}` },
   });
@@ -279,7 +286,7 @@ export async function copyWamFile(
     throw new Error(`Failed to read WAM file to copy: ${read.status} ${read.statusText}`);
   }
   const wam = (await read.json()) as WAMFileFormat;
-  const write = await fetch(`${baseUrl}/${toWamPath}`, {
+  const write = await storageFetch(`${baseUrl}/${toWamPath}`, {
     method: 'PUT',
     headers: {
       'Authorization': `Bearer ${apiToken}`,
@@ -302,13 +309,36 @@ export async function copyWamFile(
  * only edits files that exist.
  */
 export async function withWamCreateLock<T>(wamPath: string, work: () => Promise<T>): Promise<T> {
+  const { prisma } = await import('@/lib/db'); // loaded when needed, so scripts that only read WAM paths need no database
   return prisma.$transaction(
     async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`wam-create:${wamPath}`}, 0))`;
       return work();
     },
-    { maxWait: 10_000, timeout: 30_000 }
+    { maxWait: 10_000, timeout: 60_000 }
   );
+}
+
+/**
+ * Creates a room's WAM file only if it is missing, under the per-room lock, looking again once the lock is held.
+ * 'present': it already existed (or another request just created it) and was left exactly as it is.
+ * 'skipped': storage could not say whether it exists, so nothing was written.
+ */
+export async function ensureWamFile(args: {
+  publicMapStorageUrl: string;
+  apiToken: string;
+  playUrl: string;
+  wamPath: string;
+  mapUrl: string;
+}): Promise<'created' | 'present' | 'skipped'> {
+  const { publicMapStorageUrl, apiToken, playUrl, wamPath, mapUrl } = args;
+  return withWamCreateLock(wamPath, async () => {
+    const state = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
+    if (state === 'unknown') return 'skipped';
+    if (state === 'present') return 'present';
+    await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
+    return 'created';
+  });
 }
 
 export type WamSyncResult =
@@ -326,7 +356,7 @@ async function readWamMapUrl(
 ): Promise<string | undefined> {
   try {
     const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-    const response = await fetch(`${baseUrl}/${wamPath}`, {
+    const response = await storageFetch(`${baseUrl}/${wamPath}`, {
       method: 'GET',
       headers: { 'Authorization': `Bearer ${apiToken}` },
     });

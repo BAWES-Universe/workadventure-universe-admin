@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { safeWamExists, getWamUrl, getWamPath, createWamFile, syncRoomWam } from '@/lib/map-storage';
+import { safeWamExists, getWamUrl, getWamPath, ensureWamFile, syncRoomWam } from '@/lib/map-storage';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -194,13 +194,17 @@ export async function GET(
           } else if (!room.wamUrl && room.mapUrl) {
             // WAM doesn't exist but room has mapUrl - try to create it
             try {
-              await createWamFile(
+              // Under the per-room lock, looking again first: a file a concurrent save just created is kept.
+              const ensured = await ensureWamFile({
                 publicMapStorageUrl,
+                apiToken: mapStorageApiToken,
+                playUrl,
                 wamPath,
-                room.mapUrl,
-                mapStorageApiToken,
-                playUrl
-              );
+                mapUrl: room.mapUrl,
+              });
+              if (ensured === 'skipped') {
+                throw new Error('Map-storage could not say whether the WAM file exists; left it untouched');
+              }
               
               // Update room with wamUrl in database
               await prisma.room.update({

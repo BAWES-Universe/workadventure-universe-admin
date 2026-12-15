@@ -16,12 +16,17 @@ export const STORAGE_URL = 'https://storage.example.test';
 export function fakeMapStorage(initial: Record<string, unknown> = {}) {
   const files = new Map<string, string>(Object.entries(initial).map(([path, wam]) => [path, JSON.stringify(wam)]));
   const calls: StorageCall[] = [];
+  /** Whether each request carried a time limit (an abort signal), in the order the requests came. */
+  const hadTimeLimit: boolean[] = [];
   const hooks: { beforeRequest?: (call: StorageCall) => void } = {};
 
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
   const handler = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    // Storage takes a moment to answer, so requests of two saves running together really interleave.
+    await new Promise((resolve) => setImmediate(resolve));
+    hadTimeLimit.push(init?.signal instanceof AbortSignal);
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
     if (url.origin !== STORAGE_URL) throw new Error(`Unexpected outside request in a test: ${url.href}`);
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -60,6 +65,7 @@ export function fakeMapStorage(initial: Record<string, unknown> = {}) {
   return {
     handler,
     calls,
+    hadTimeLimit,
     hooks,
     read: (path: string) => (files.has(path) ? (JSON.parse(files.get(path) as string) as StoredWam) : undefined),
     /** Another save creates a file, outside of the request being tested. */
