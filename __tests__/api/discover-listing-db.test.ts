@@ -23,13 +23,13 @@ import { lookAtTemplate, setTemplateDiscover, shareTemplate, stopSharing, type S
 import { ArtifactError } from '@/lib/artifacts';
 import { copyArtifact, deleteArtifact as deleteArtifactReal, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
-import { ancestorsFor, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
+import { ancestorsFor, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, pruneReleasedHolds, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
 import { pickTemplate } from '@/lib/brick-template-use';
 import { PUT as putHold, DELETE as deleteHold } from '@/app/api/admin/discover/listings/[id]/hold/route';
 import { DiscoverError, createShelf, listShelves, resolveShelf, retireShelf, updateShelf } from '@/lib/discover-shelves';
 import { GET as getShelves, POST as postShelf } from '@/app/api/admin/discover/shelves/route';
 import { PUT as putTemplateDiscover } from '@/app/api/bricks/[id]/template/discover/route';
-import { runDiscoverSweep, startDiscoverSweep, stopDiscoverSweep } from '@/lib/discover-sweep';
+import { runDiscoverSweep, startDiscoverSweep, stopDiscoverSweep, sweepLimits } from '@/lib/discover-sweep';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -41,6 +41,8 @@ const ANSWER_TIME = at(2000);
  * When a reply to this listing's check is sent: later than any wait a check can be given (a day) after the suite's own clock, and never before the
  * moment the check is due (a Brick template's check is queued by the real clock, so a fixed date would go stale the day it passes).
  */
+/** A moment this many minutes from the real time now: the checks of a Brick template are asked and answered in real time. */
+const later = (minutes: number) => new Date(Date.now() + minutes * 60_000);
 const answerTime = (one: { checkQueuedAt: Date | null }): Date => (one.checkQueuedAt && one.checkQueuedAt > ANSWER_TIME ? new Date(one.checkQueuedAt.getTime() + 1000) : ANSWER_TIME);
 
 /** The artifacts bucket, in memory: only what moving files needs. */
@@ -1667,7 +1669,7 @@ run('Discover listing core, in a real database', () => {
         spy.mockRestore();
       }
       // The hold row is gone and cannot be found again from the copy, but the other copy is still in "needs changes" with no hold on it
-      expect(await prisma.discoverHold.count({ where: { key: original } })).toBe(0);
+      expect(await prisma.discoverHold.count({ where: { key: original, releasedAt: null } })).toBe(0);
       expect((await Promise.all(copies.map((copy) => stateOf(art(copy), 2)))).filter((one) => one === 'needs_changes')).toHaveLength(1);
       expect(await reconcileMissing(500, at(4))).toBeGreaterThanOrEqual(1);
       expect(await Promise.all(copies.map((copy) => stateOf(art(copy), 2)))).toEqual(['checking', 'checking']);
@@ -1697,7 +1699,7 @@ run('Discover listing core, in a real database', () => {
       expect(await releaseHold((await listing(art(m2), 2))!.id, omar.id, at(3))).toBe(true);
       expect(await stateOf(art(m2), 2)).toBe('checking');
       expect(await stateOf(art(n2), 2)).toBe('checking');
-      expect(await prisma.discoverHold.count({ where: { sourceId: root } })).toBe(0);
+      expect(await prisma.discoverHold.count({ where: { sourceId: root, releasedAt: null } })).toBe(0);
     });
 
     it('the migration gives up on a lock after 5 seconds for the statements that lock tables in use, and only for them', () => {
@@ -1818,15 +1820,14 @@ run('Discover listing core, in a real database', () => {
         await withTemplatesHeldUntilAfterShare(
           () => share(held.id, sara),
           async () => {
-            expect(await releaseHold((await listing(tpl(heldTemplate), 2))!.id, omar.id, at(1))).toBe(true);
+            // (later than the approval: a template's checks are asked in real time, so the time is a minute from now)
+            expect(await releaseHold((await listing(tpl(heldTemplate), 2))!.id, omar.id, later(1))).toBe(true);
           },
         );
-        // Not listed on the approval it had before its content was held
-        expect(await stateOf(tpl(otherTemplate), 1)).not.toBe('on_discover');
-        expect(await inNewFor(tpl(otherTemplate))).toHaveLength(0);
-        // And the sweep (which Orbit runs by itself) makes it a new question
-        expect(await reconcileMissing(500, at(2))).toBeGreaterThanOrEqual(1);
+        // Not listed on the approval it had before its content was held: the release itself asked it again (the row that held its content
+        // outlives the release and says when it was released)
         expect(await stateOf(tpl(otherTemplate), 1)).toBe('checking');
+        expect(await inNewFor(tpl(otherTemplate))).toHaveLength(0);
       } finally {
         await dropBricks({ where: { id: { in: [held.id, other.id] } } });
       }
@@ -2160,6 +2161,264 @@ run('Discover listing core, in a real database', () => {
       }
     });
   });
+
+  describe('what CodeRabbit found on the release PR (#1104), fourth pass', () => {
+    const copyOf = async (owner: Person, from: string) => {
+      const id = await artifact(owner);
+      await prisma.artifact.update({ where: { id }, data: { copiedFromId: from, copyAncestors: [from] } });
+      return id;
+    };
+    const real = () => prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    /** The first transaction goes through, every one after it fails: a hold or a release whose own step is saved and whose reach fails. */
+    const failAfterFirst = (spy: jest.SpyInstance, through: (...args: unknown[]) => Promise<unknown>) => {
+      let calls = 0;
+      spy.mockImplementation(((...args: unknown[]) => {
+        calls += 1;
+        return calls > 1 ? Promise.reject(new Error('the database went away')) : through(...args);
+      }) as never);
+    };
+    /** Two Bricks, the first held by Universe, the second approved; then the first is changed to have the content of the second, ready to be shared. */
+    const twins = async (label: string) => {
+      const make = (instructions: string) => createBrick({ ownerId: sara.id, name: `Round Four ${label}`, description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: instructions, hello: 'Hi' });
+      const held = await make(`Keep ${label} recipes.`);
+      const other = await make(`Keep ${label} other recipes.`);
+      const heldTemplate = await share(held.id, sara);
+      await setTemplateDiscover(held.id, sara.id, { on: true });
+      expect(await answer(tpl(heldTemplate), 1)).toMatchObject({ accepted: true });
+      await holdListing((await listing(tpl(heldTemplate), 1))!.id, 'policy', omar.id, NOW);
+      const otherTemplate = await share(other.id, sara);
+      await setTemplateDiscover(other.id, sara.id, { on: true });
+      expect(await answer(tpl(otherTemplate), 1)).toMatchObject({ accepted: true, state: 'on_discover' });
+      await prisma.bot.update({ where: { id: held.id }, data: { chatInstructions: `Keep ${label} other recipes.` } });
+      return { held, other, heldTemplate, otherTemplate };
+    };
+    /** Runs `run` and, right after the share's own step has committed and before anything reaches the templates, `afterShare`. */
+    const withReachHeldUntil = async <T>(run: () => Promise<T>, afterShare: (spy: jest.SpyInstance, through: (...args: unknown[]) => Promise<unknown>) => Promise<void>): Promise<T> => {
+      const through = real();
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) =>
+        through(...args).then(async (value) => {
+          if (value && typeof value === 'object' && 'held' in value && (value as { held: unknown }).held) {
+            spy.mockImplementation(through as never);
+            await afterShare(spy, through);
+          }
+          return value;
+        })) as never);
+      try {
+        return await run();
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    it('1: a check that passed after the hold was released stands, whatever reaches the template later', async () => {
+      const { held, other, heldTemplate, otherTemplate } = await twins('Passed After');
+      try {
+        await withReachHeldUntil(
+          () => share(held.id, sara),
+          async () => {
+            // Universe releases the hold before the share reaches the template; the release asks the template again, and the new check passes
+            expect(await releaseHold((await listing(tpl(heldTemplate), 2))!.id, omar.id, later(1))).toBe(true);
+            const again = (await listing(tpl(otherTemplate), 1))!;
+            expect(again.state).toBe('checking');
+            expect(await acceptCheckResult({ listingId: again.id, epoch: again.epoch, outcome: passes() }, later(2))).toMatchObject({ accepted: true, state: 'on_discover' });
+          },
+        );
+        // The share reached the template afterwards (and the sweep too): the approval given after the release is still there, and listed
+        expect(await listing(tpl(otherTemplate), 1)).toMatchObject({ state: 'on_discover', epoch: 2 });
+        expect(await inNewFor(tpl(otherTemplate))).toHaveLength(1);
+        expect(await reconcileMissing(500, later(3))).toBe(0);
+        expect(await listing(tpl(otherTemplate), 1)).toMatchObject({ state: 'on_discover', epoch: 2 });
+      } finally {
+        await dropBricks({ where: { id: { in: [held.id, other.id] } } });
+      }
+    });
+
+    it('3: a template whose content was held and released, while everything that should have reached it failed, is never listed on its old approval, and the sweep finds it', async () => {
+      const { held, other, heldTemplate, otherTemplate } = await twins('Failed Reach');
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await withReachHeldUntil(
+          () => share(held.id, sara),
+          async (spy, through) => {
+            // Universe releases the hold, and the step that reaches the templates fails (for the release, and then for the share)
+            failAfterFirst(spy, through);
+            await expect(releaseHold((await listing(tpl(heldTemplate), 2))!.id, omar.id, later(1))).rejects.toThrow('the database went away');
+          },
+        );
+        // The template was never told; its old approval is older than the release: in no list, not asked of the check engine
+        expect(await stateOf(tpl(otherTemplate), 1)).toBe('on_discover');
+        expect(await inNewFor(tpl(otherTemplate))).toHaveLength(0);
+        // The row that holds the content outlived the release: the sweep finds the template and asks it again
+        expect((await prisma.discoverHold.findMany({ where: { sourceId: heldTemplate } })).every((row) => row.releasedAt !== null)).toBe(true);
+        expect(await reconcileMissing(500, later(2))).toBeGreaterThanOrEqual(1);
+        expect(await listing(tpl(otherTemplate), 1)).toMatchObject({ state: 'checking' });
+        expect(await inNewFor(tpl(otherTemplate))).toHaveLength(0);
+      } finally {
+        log.mockRestore();
+        await dropBricks({ where: { id: { in: [held.id, other.id] } } });
+      }
+    });
+
+    it('3: the same for a copy of a page: a hold that never reached it and was released asks its older approval again, and a hold on again holds it', async () => {
+      const original = await artifact(sara);
+      await setArtifactDiscover(original, viewer(sara), { on: true }, ctx());
+      await publishAndList(original, sara, 2);
+      const copy = await copyOf(omar, original);
+      await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx());
+      await publishAndList(copy, omar, 2);
+      const originalListing = (await listing(art(original), 2))!;
+      // The hold is put on and what it reaches fails: the copy keeps an approval it must not have, but is in no list
+      const through = real();
+      const spy = jest.spyOn(prisma, '$transaction');
+      failAfterFirst(spy, through);
+      try {
+        await expect(holdListing(originalListing.id, 'policy', omar.id, NOW)).rejects.toThrow('the database went away');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await stateOf(art(copy), 2)).toBe('on_discover');
+      expect(await inNewFor(art(copy))).toHaveLength(0);
+      // Released: the copy never was held in its listing, and its approval is older than the release
+      expect(await releaseHold(originalListing.id, omar.id, at(3000))).toBe(true);
+      expect(await listing(art(copy), 2)).toMatchObject({ state: 'checking' });
+      expect(await prisma.discoverHold.findMany({ where: { key: original, sourceId: original } })).toEqual([expect.objectContaining({ releasedAt: at(3000) })]);
+      // The hold on again is a hold again (the row is not released any more) and reaches the copy
+      await holdListing((await listing(art(original), 2))!.id, 'policy', omar.id, at(3001));
+      expect(await prisma.discoverHold.count({ where: { key: original, releasedAt: null } })).toBe(1);
+      expect(await stateOf(art(copy), 2)).toBe('needs_changes');
+    });
+
+    it('3: a release that is older than the approval changes nothing, and rows of releases made long ago are removed', async () => {
+      const page = await artifact(sara);
+      const day = 24 * 60 * 60 * 1000;
+      const rows = [
+        { key: randomUUID(), releasedAt: new Date(NOW.getTime() - 31 * day) },
+        { key: randomUUID(), releasedAt: new Date(NOW.getTime() - 1 * day) },
+        { key: randomUUID(), releasedAt: null },
+      ];
+      for (const row of rows) await prisma.discoverHold.create({ data: { kind: 'artifact', key: row.key, sourceId: page, reason: 'policy', releasedAt: row.releasedAt } });
+      expect(await pruneReleasedHolds(NOW)).toBe(1);
+      expect((await prisma.discoverHold.findMany({ where: { sourceId: page } })).map((row) => row.key).sort()).toEqual([rows[1].key, rows[2].key].sort());
+      // The sweep removes them too
+      await prisma.discoverHold.update({ where: { kind_key_sourceId: { kind: 'artifact', key: rows[1].key, sourceId: page } }, data: { releasedAt: new Date(Date.now() - 31 * day) } });
+      await runDiscoverSweep();
+      expect(await prisma.discoverHold.count({ where: { sourceId: page } })).toBe(1);
+    });
+
+    it('2: a maker who is banned from everywhere reading the status does not get a check made; one who is not does', async () => {
+      const id = await artifact(omar);
+      await setArtifactDiscover(id, viewer(omar), { on: true }, ctx());
+      // An older Orbit publishes it without making the listing
+      await prisma.artifact.update({ where: { id }, data: { publishedVersion: 2, publishedTitle: 'Quest board' } });
+      const ban = await prisma.ban.create({ data: { userId: omar.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+      try {
+        expect(await discoverStatus(art(id), at(1))).toMatchObject({ state: 'not_listed', version: 2, reason: { code: 'unavailable' } });
+        expect(await listings(art(id))).toHaveLength(0);
+        // The sweep leaves it too, until the ban ends
+        expect(await reconcileMissing(500, at(1))).toBe(0);
+        expect(await listings(art(id))).toHaveLength(0);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      expect(await discoverStatus(art(id), at(2))).toMatchObject({ state: 'checking', version: 2 });
+      expect(await listings(art(id))).toHaveLength(1);
+    });
+
+    it('4: the sweep goes on after a full batch with an item that fails, passes over it, and counts what it did', async () => {
+      const pages: string[] = [];
+      for (let n = 0; n < 3; n++) {
+        const id = await artifact(sara);
+        await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+        await publishAndList(id, sara, 2);
+        // Cleared by something that does not know about Discover: each is a listing the sweep must take off
+        await prisma.artifact.update({ where: { id }, data: { publishedVersion: null, publishedTitle: null } });
+        pages.push(id);
+      }
+      const through = real();
+      let attempts = 0;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+        if (typeof fn !== 'function') return through(fn, options);
+        return through(
+          (tx: Record<string, unknown>) =>
+            (fn as (client: unknown) => Promise<unknown>)(
+              new Proxy(tx, {
+                get(target, key, receiver) {
+                  if (key !== '$executeRaw') return Reflect.get(target, key, receiver);
+                  // The lock every item's step takes first: it fails for the first page, every time it is asked
+                  return (strings: TemplateStringsArray, ...values: unknown[]) => {
+                    if (values.includes(`discover:artifact:${pages[0]}`)) {
+                      attempts += 1;
+                      return Promise.reject(new Error('this one cannot be done'));
+                    }
+                    return (Reflect.get(target, key, receiver) as (...args: unknown[]) => Promise<unknown>).apply(target, [strings, ...values]);
+                  };
+                },
+              }),
+            ),
+          options,
+        );
+      }) as never);
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const before = { ...sweepLimits };
+      sweepLimits.batch = 2;
+      try {
+        // Two of the three in a full batch of two, one of them failing: the round is full, so the sweep goes on and does the third
+        expect(await runDiscoverSweep()).toBe(2);
+        expect(attempts).toBe(1);
+      } finally {
+        Object.assign(sweepLimits, before);
+        spy.mockRestore();
+        log.mockRestore();
+      }
+      expect(await Promise.all(pages.map((one) => stateOf(art(one), 2)))).toEqual(['on_discover', 'off', 'off']);
+    });
+
+    it('5: a callback that throws at once does not escape the timer and does not stop it', async () => {
+      jest.useFakeTimers();
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        stopDiscoverSweep();
+        let calls = 0;
+        startDiscoverSweep(() => {
+          calls += 1;
+          throw new Error('thrown at once');
+        }, 1000);
+        await jest.advanceTimersByTimeAsync(3500);
+        // Asked at every tick: the guard against two runs at once is let go of
+        expect(calls).toBe(3);
+        expect(log).toHaveBeenCalledWith('[Discover] Sweep failed:', 'thrown at once');
+      } finally {
+        stopDiscoverSweep();
+        log.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('6: the column of released holds comes from a migration of its own, with the lock limit on, and the two deployed migrations were not touched', async () => {
+      const dir = (name: string) => readFileSync(join(process.cwd(), `prisma/migrations/${name}/migration.sql`), 'utf8');
+      const sql = dir('20261215200000_discover_holds_released_at');
+      expect(statementsWithoutTimeout(sql)).toEqual([]);
+      expect(sql.indexOf("SET lock_timeout = '5s';")).toBeLessThan(sql.indexOf('ADD COLUMN'));
+      expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.indexOf('CREATE INDEX'));
+      expect(dir('20261211100000_discover_listing_core')).not.toContain('released_at');
+      expect(dir('20261215180000_artifacts_copy_needs_source')).not.toContain('released_at');
+      const columns = await prisma.$queryRaw<Array<{ column_name: string; is_nullable: string }>>`SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'discover_holds' AND column_name = 'released_at'`;
+      expect(columns).toEqual([{ column_name: 'released_at', is_nullable: 'YES' }]);
+    });
+
+    it('6: the check of the lock limit sees the limit changed or switched off before a foreign key, and a limit put back', () => {
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261211100000_discover_listing_core/migration.sql'), 'utf8');
+      const firstKey = sql.indexOf('ALTER TABLE "discover_items" ADD CONSTRAINT');
+      const withBefore = (statement: string) => `${sql.slice(0, firstKey)}${statement}\n${sql.slice(firstKey)}`;
+      for (const override of ["SET lock_timeout = '0';", 'SET lock_timeout = 0;', 'SET lock_timeout TO 0;', "SET LOCAL lock_timeout = '0ms';", 'SET lock_timeout = DEFAULT;', "set lock_timeout='1h';", 'RESET ALL;']) {
+        const found = statementsWithoutTimeout(withBefore(override));
+        expect({ override, found: found.length > 0, onlyKeys: found.every((one) => one.includes('ADD CONSTRAINT')) }).toEqual({ override, found: true, onlyKeys: true });
+      }
+      // The limit put back before the key is a limit
+      expect(statementsWithoutTimeout(withBefore("SET lock_timeout = '0';\nSET lock_timeout = '5s';"))).toEqual([]);
+      expect(statementsWithoutTimeout(sql)).toEqual([]);
+    });
+  });
 });
 
 const call = (method: string, url: string, body?: unknown) =>
@@ -2174,10 +2433,12 @@ function statementsWithoutTimeout(sql: string): string[] {
   const to = sql.indexOf('-- backfill:end');
   let on = false;
   const found: string[] = [];
-  for (const match of sql.matchAll(/^(SET lock_timeout = '5s';|RESET lock_timeout;|ALTER TABLE .*|CREATE (?:UNIQUE )?INDEX .*|CREATE TABLE .*|CREATE TRIGGER .*|DROP TRIGGER .*)/gm)) {
+  // Every statement that sets, changes or clears lock_timeout, whatever its spelling (SET, SET LOCAL, = or TO, any value, DEFAULT), and RESET ALL
+  const statements = /^(SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*[^;]*;|RESET\s+(?:lock_timeout|ALL)\s*;|ALTER TABLE .*|CREATE (?:UNIQUE )?INDEX .*|CREATE TABLE .*|CREATE TRIGGER .*|DROP TRIGGER .*)/gim;
+  for (const match of sql.matchAll(statements)) {
     const text = match[1];
-    if (text.startsWith('SET lock_timeout')) on = true;
-    else if (text.startsWith('RESET lock_timeout')) on = false;
+    if (/^SET\s/i.test(text) && /lock_timeout/i.test(text)) on = /^SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*'?5s'?\s*;$/i.test(text);
+    else if (/^RESET\s/i.test(text)) on = false;
     else if (!on && !(match.index! > from && match.index! < to)) found.push(text);
   }
   return found;
