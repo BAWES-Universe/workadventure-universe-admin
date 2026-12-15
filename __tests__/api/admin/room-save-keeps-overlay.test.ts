@@ -242,13 +242,10 @@ describe('rooms that have no overlay yet, and rooms that are renamed', () => {
     expect(storage.read(WAM_PATH)).toEqual(furnished());
   });
 
-  it('an overlay that another save creates at the new place while this save runs is kept', async () => {
+  it('a furnished overlay that appears at the new place while the rename runs is kept', async () => {
     const theirs = { ...furnished(), entities: { 'table-9': { x: 1, y: 1, prefabRef: { collectionName: 'OfficeCollection', id: 'table' } } } };
-    let looksAtNewPlace = 0;
     storage.hooks.beforeRequest = (call) => {
-      if (call.method === 'HEAD' && call.path === RENAMED_WAM_PATH && ++looksAtNewPlace === 2) {
-        storage.seed(RENAMED_WAM_PATH, theirs);
-      }
+      if (call.method === 'HEAD' && call.path === RENAMED_WAM_PATH && !storage.read(RENAMED_WAM_PATH)) storage.seed(RENAMED_WAM_PATH, theirs);
     };
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
     expect(storage.writes()).toEqual([]);
@@ -359,5 +356,80 @@ describe('two requests creating the same overlay at the same time', () => {
     expect(await second).toBe('present');
     expect(storage.landed).toEqual([`PUT ${WAM_PATH}`]); // only one write ever landed
     expect(Object.keys(storage.read(WAM_PATH)?.entities ?? {})).toEqual(['chair-8']);
+  });
+});
+
+describe('a rename and a visit at the same time (GPT review of #1116)', () => {
+  const emptyOverlay = (mapUrl = OLD_MAP) => ({ version: '2.0.0', mapUrl, entities: {}, areas: [], entityCollections: [], metadata: {} });
+  const visitNewPlace = () =>
+    ensureWamFile({
+      publicMapStorageUrl: STORAGE_URL,
+      apiToken: 'storage-token',
+      playUrl: 'https://play.example.test',
+      wamPath: RENAMED_WAM_PATH,
+      mapUrl: OLD_MAP,
+    });
+
+  it('a visit the moment the new name is saved finds the furniture already there, not an empty overlay', async () => {
+    db.room.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
+      // The new name is committed; a first visit to the new address happens right now.
+      if (data.slug) expect(await visitNewPlace()).toBe('present');
+      return { ...existing, ...data };
+    });
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+  });
+
+  it('an empty overlay already sitting at the new address is filled with the furniture, in one atomic patch', async () => {
+    storage.seed(RENAMED_WAM_PATH, emptyOverlay());
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+    expect(storage.writes().every((call) => call.method === 'PATCH')).toBe(true);
+  });
+
+  it('an empty overlay that gets furnished by an editor just before the fill is not overwritten', async () => {
+    storage.seed(RENAMED_WAM_PATH, emptyOverlay());
+    storage.hooks.beforeRequest = (call) => {
+      if (call.method === 'PATCH' && call.path === RENAMED_WAM_PATH) {
+        storage.hooks.beforeRequest = undefined;
+        storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+          wam.entities['table-2'] = { x: 9, y: 9, prefabRef: { collectionName: 'OfficeCollection', id: 'table' } };
+        });
+      }
+    };
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {})).toEqual(['table-2']);
+  });
+
+  it('if the furniture cannot be moved, the rename is refused and nothing changes; saving again works', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    let broken = true;
+    global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (broken && (init?.method ?? '').toUpperCase() === 'PUT') return new Response('boom', { status: 500 });
+      return storage.handler(url, init);
+    }) as unknown as typeof fetch;
+
+    const refused = await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+    expect(refused.status).toBe(503);
+    expect(db.room.update).not.toHaveBeenCalled(); // the room keeps its old name
+    expect(storage.read(WAM_PATH)).toEqual(furnished());
+
+    broken = false;
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+  });
+
+  it('if storage cannot say whether the old overlay exists, the rename is refused', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    global.fetch = jest.fn(async () => new Response('overloaded', { status: 503 })) as unknown as typeof fetch;
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(503);
+    expect(db.room.update).not.toHaveBeenCalled();
+  });
+
+  it('a room with no overlay yet can be renamed (nothing to move)', async () => {
+    storage = fakeMapStorage();
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(db.room.update).toHaveBeenCalled();
   });
 });

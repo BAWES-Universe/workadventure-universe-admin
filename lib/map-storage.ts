@@ -365,11 +365,98 @@ export async function ensureWamFile(args: {
   });
 }
 
+type StoredWam = { mapUrl?: string; entities?: Record<string, unknown>; areas?: unknown[]; entityCollections?: unknown[] };
+
+async function readWam(publicMapStorageUrl: string, wamPath: string, apiToken: string): Promise<StoredWam | undefined> {
+  try {
+    const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+    const response = await storageFetch(`${baseUrl}/${wamPath}`, {
+      method: 'GET',
+      headers: { 'Authorization': `Bearer ${apiToken}` },
+    });
+    return response.ok ? ((await response.json()) as StoredWam) : undefined;
+  } catch (error) {
+    console.error('Error reading WAM file:', error);
+    return undefined;
+  }
+}
+
+/** Nothing placed yet: what a fresh overlay looks like. */
+const isPristine = (wam: StoredWam) => Object.keys(wam.entities ?? {}).length === 0 && (wam.areas ?? []).length === 0;
+
+export type RenameCarryResult =
+  | 'copied' // the new address had nothing: the old overlay was copied there
+  | 'filled' // the new address had an empty overlay: the old items were put into it, atomically
+  | 'kept' // the new address already has placed items of its own: left exactly as they are
+  | 'nothing-to-move' // the old address has no overlay, or nothing was placed in it
+  | 'skipped'; // storage could not say: nothing was written, and the rename must not go ahead
+
+/**
+ * Moves a room's placed items to its new address BEFORE the new name is saved, so that nobody can visit the new address
+ * and get an empty overlay in between (GPT review of Orbit #1116). The old overlay is never edited or deleted.
+ *
+ * - New address has no file: the old file is copied there.
+ * - New address has an empty file (a visit or an earlier rename left it): the old items are put into it with one atomic
+ *   patch that first checks it is still empty, so an editor's items placed a moment ago are never overwritten.
+ * - New address has placed items: they are the newer truth and are left alone.
+ * Runs under the same per-room create lock as every other creator, for the new address.
+ */
+export async function carryOverlayToNewPath(args: {
+  publicMapStorageUrl: string;
+  apiToken: string;
+  fromWamPath: string;
+  toWamPath: string;
+  mapUrl: string;
+}): Promise<RenameCarryResult> {
+  const { publicMapStorageUrl, apiToken, fromWamPath, toWamPath, mapUrl } = args;
+  if (fromWamPath === toWamPath) return 'nothing-to-move';
+
+  const fromState = await checkWamState(publicMapStorageUrl, fromWamPath, apiToken);
+  if (fromState === 'unknown') return 'skipped';
+  if (fromState === 'missing') return 'nothing-to-move';
+
+  return withWamCreateLock(toWamPath, async () => {
+    const source = await readWam(publicMapStorageUrl, fromWamPath, apiToken);
+    if (!source) return 'skipped';
+    if (isPristine(source)) return 'nothing-to-move';
+
+    const toState = await checkWamState(publicMapStorageUrl, toWamPath, apiToken);
+    if (toState === 'unknown') return 'skipped';
+    if (toState === 'missing') {
+      await copyWamFile(publicMapStorageUrl, fromWamPath, toWamPath, mapUrl, apiToken);
+      return 'copied';
+    }
+
+    const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
+    if (!destination) return 'skipped';
+    if (!isPristine(destination)) return 'kept';
+
+    const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+    const response = await storageFetch(`${baseUrl}/${toWamPath}`, {
+      method: 'PATCH',
+      headers: { 'Authorization': `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify([
+        // Only if it is still empty when the patch is applied; otherwise none of it is applied.
+        { op: 'test', path: '/entities', value: {} },
+        { op: 'test', path: '/areas', value: [] },
+        { op: 'replace', path: '/entities', value: source.entities ?? {} },
+        { op: 'replace', path: '/areas', value: source.areas ?? [] },
+        { op: 'replace', path: '/entityCollections', value: source.entityCollections ?? [] },
+        { op: 'replace', path: '/mapUrl', value: mapUrl },
+      ]),
+    });
+    if (response.ok) return 'filled';
+    // The check inside the patch failed if someone placed an item meanwhile: theirs stays.
+    const again = await readWam(publicMapStorageUrl, toWamPath, apiToken);
+    if (again && !isPristine(again)) return 'kept';
+    throw new Error(`Failed to fill WAM file: ${response.status} ${response.statusText}`);
+  });
+}
+
 export type WamSyncResult =
   | 'unchanged' // the file already points at this map: nothing was written
   | 'map-swapped' // same file, new map link, placed items kept
   | 'created' // there was no file: a fresh one was written
-  | 'copied' // the room moved to a new path: its items were copied there
   | 'skipped'; // storage could not say what exists: nothing was written
 
 /** The map link inside a stored WAM file, or undefined when storage could not give the file. */
@@ -400,7 +487,6 @@ async function readWamMapUrl(
  *   database: a save that committed a new map but failed to reach storage is retried by the next save (CodeRabbit,
  *   Orbit #1116).
  * - The file exists and points elsewhere: only the map link is swapped (atomic patch).
- * - The file is missing and the room was renamed: the old file's contents are copied to the new path.
  * - The file is missing otherwise: a fresh one is written.
  * - Storage could not say whether the file exists: nothing is written.
  *
@@ -412,11 +498,9 @@ export async function syncRoomWam(args: {
   apiToken: string;
   playUrl: string;
   wamPath: string;
-  /** Where the room's file was before this save, when the room's place changed. */
-  previousWamPath?: string;
   mapUrl: string;
 }): Promise<WamSyncResult> {
-  const { publicMapStorageUrl, apiToken, playUrl, wamPath, previousWamPath, mapUrl } = args;
+  const { publicMapStorageUrl, apiToken, playUrl, wamPath, mapUrl } = args;
 
   const alignExisting = async (): Promise<WamSyncResult> => {
     const current = await readWamMapUrl(publicMapStorageUrl, wamPath, apiToken);
@@ -430,23 +514,12 @@ export async function syncRoomWam(args: {
   if (state === 'unknown') return 'skipped';
   if (state === 'present') return alignExisting();
 
-  let copyFrom: string | undefined;
-  if (previousWamPath && previousWamPath !== wamPath) {
-    const previous = await checkWamState(publicMapStorageUrl, previousWamPath, apiToken);
-    if (previous === 'unknown') return 'skipped';
-    if (previous === 'present') copyFrom = previousWamPath;
-  }
-
   return withWamCreateLock(wamPath, async () => {
     // Look again now that nobody else can be creating it: a file that appeared meanwhile is kept.
     const justBefore = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
     if (justBefore === 'unknown') return 'skipped';
     if (justBefore === 'present') return alignExisting();
 
-    if (copyFrom) {
-      await copyWamFile(publicMapStorageUrl, copyFrom, wamPath, mapUrl, apiToken);
-      return 'copied';
-    }
     await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
     return 'created';
   });

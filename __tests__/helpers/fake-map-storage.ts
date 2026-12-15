@@ -63,9 +63,17 @@ export function fakeMapStorage(initial: Record<string, unknown> = {}) {
       const text = files.get(path);
       if (text === undefined) return new Response('Not found', { status: 404 });
       const doc = JSON.parse(text) as Record<string, unknown>;
+      // Like the real service: the whole patch applies to the file as it is now, or none of it does (a failed test).
       for (const op of body as Array<{ op: string; path: string; value?: unknown }>) {
-        if (op.op !== 'replace' || !/^\/[A-Za-z]+$/.test(op.path)) throw new Error(`Test fixture only knows top-level replace, got ${JSON.stringify(op)}`);
-        doc[op.path.slice(1)] = op.value;
+        if (!/^\/[A-Za-z]+$/.test(op.path)) throw new Error(`Test fixture only knows top-level paths, got ${JSON.stringify(op)}`);
+        const key = op.path.slice(1);
+        if (op.op === 'test') {
+          if (JSON.stringify(doc[key]) !== JSON.stringify(op.value)) return new Response('Test failed', { status: 409 });
+        } else if (op.op === 'replace') {
+          doc[key] = op.value;
+        } else {
+          throw new Error(`Test fixture does not know patch op ${op.op}`);
+        }
       }
       files.set(path, JSON.stringify(doc));
       return new Response('Patched.', { status: 200 });

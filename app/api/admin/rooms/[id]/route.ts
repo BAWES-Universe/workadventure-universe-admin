@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { safeWamExists, getWamUrl, getWamPath, ensureWamFile, syncRoomWam } from '@/lib/map-storage';
+import { safeWamExists, getWamUrl, getWamPath, ensureWamFile, syncRoomWam, carryOverlayToNewPath } from '@/lib/map-storage';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -366,6 +366,7 @@ export async function PATCH(
               select: {
                 id: true,
                 ownerId: true,
+                slug: true,
               },
             },
           },
@@ -460,6 +461,47 @@ export async function PATCH(
     }
     // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
     
+    // A rename moves the room to a new address in map-storage. Its placed items are carried there BEFORE the new name is
+    // saved, so a visit to the new address can never meet an empty overlay, and a failure leaves the old name in place.
+    if (data.slug !== undefined && data.slug !== existing.slug) {
+      const storageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
+      const storageToken = process.env.MAP_STORAGE_API_TOKEN;
+      const playUrl = process.env.PLAY_URL;
+      const carriedMapUrl = mapUrl ?? existing.mapUrl;
+      if (storageUrl && storageToken && playUrl && carriedMapUrl) {
+        let domain: string;
+        if (process.env.DEFAULT_DOMAIN) {
+          domain = process.env.DEFAULT_DOMAIN;
+        } else {
+          try {
+            domain = new URL(playUrl).hostname;
+          } catch {
+            domain = 'workadventure.localhost';
+          }
+        }
+        const universeSlug = existing.world.universe.slug;
+        let carried: string;
+        try {
+          carried = await carryOverlayToNewPath({
+            publicMapStorageUrl: storageUrl,
+            apiToken: storageToken,
+            fromWamPath: getWamPath(domain, universeSlug, existing.world.slug, existing.slug),
+            toWamPath: getWamPath(domain, universeSlug, existing.world.slug, data.slug),
+            mapUrl: carriedMapUrl,
+          });
+        } catch (carryError) {
+          console.error('Failed to move the room items to the new address:', carryError);
+          carried = 'skipped';
+        }
+        if (carried === 'skipped') {
+          return NextResponse.json(
+            { error: "Couldn't move this room's placed items to its new name right now. Nothing was changed. Try again." },
+            { status: 503 }
+          );
+        }
+      }
+    }
+    
     const updateData: any = {};
     if (data.slug !== undefined) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
@@ -537,16 +579,11 @@ export async function PATCH(
           
           const wamPath = getWamPath(domain, room.world.universe.slug, room.world.slug, room.slug);
           const computedWamUrl = getWamUrl(domain, room.world.universe.slug, room.world.slug, room.slug, publicMapStorageUrl);
-          const previousWamPath = slugChanged
-            ? getWamPath(domain, room.world.universe.slug, room.world.slug, existing.slug)
-            : undefined;
-          
           const synced = await syncRoomWam({
             publicMapStorageUrl,
             apiToken: mapStorageApiToken,
             playUrl,
             wamPath,
-            previousWamPath,
             mapUrl: room.mapUrl,
           });
           
