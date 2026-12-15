@@ -178,6 +178,8 @@ interface ReachingHold {
   reason: string;
   /** Set when Universe released it. A released row holds nothing; it only says that an approval older than this is asked again. */
   releasedAt: Date | null;
+  /** Where the release stands in the release clock (discover_clock): an approval or a question asked at an earlier tick is asked again. */
+  releasedGen: number | null;
 }
 
 /** What reaches an item: the rows that hold it now, the rows that did and were released (see staleSql), and whether a chain is too deep. */
@@ -230,38 +232,58 @@ function partition(found: ReachingHold[]): { rows: ReachingHold[]; released: Rea
 }
 
 function heldBy({ rows, tooDeep }: Reaching): NeedsChangesReason | null {
-  const reason = rows.map((row) => row.reason).find(isNeedsChangesReason);
+  // More than one hold can reach an item with different reasons: the same one is always chosen (the lowest source, then kind and key), not the
+  // one the database happens to return first
+  const reason = [...rows]
+    .sort((a, b) => (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .map((row) => row.reason)
+    .find(isNeedsChangesReason);
   return reason ?? (tooDeep ? 'policy' : null);
 }
 
-type Approval = Pick<DiscoverListing, 'state' | 'listedAt' | 'checkQueuedAt' | 'checkRequestedAt'>;
-
 /**
- * When the approval of this listing was given (a listing that is On Discover) or its check was ASKED FOR (one that is Checking: not when it is
- * due, which is a growing wait later; a check asked for before the request time was kept reads as its due time). Nothing else has an approval
- * that a hold's release can make old.
+ * The release clock: one number that moves forward by one, inside the transaction of every release of a hold (releaseHold), after the rows of that
+ * hold are taken. Every approval and every question is stamped with the tick that was read right after the step took its item's lock (askedGen),
+ * before anything else was read; a released row carries the tick of its release (releasedGen). So the order of a release and an approval is a
+ * fact of the database, not a comparison of two clocks that can tie to the millisecond or run apart: an approval is older than a release exactly
+ * when its tick is lower. A tick read before a release that commits later is lower than it, so such an approval is never taken for a later one.
  */
-function approvedAt(listing: Approval): Date | null {
-  return listing.state === 'on_discover' ? listing.listedAt : listing.state === 'checking' ? (listing.checkRequestedAt ?? listing.checkQueuedAt) : null;
+async function readClock(tx: Db): Promise<number> {
+  const rows = await tx.$queryRaw<Array<{ value: number }>>`SELECT COALESCE((SELECT "value" FROM "discover_clock" WHERE "id" = 'release'), 1) AS "value"`;
+  return Number(rows[0]?.value ?? 1);
 }
 
-/** A check asked for at `askedAt` for the listing's next epoch: the time it was asked for, and when it is due (a version that keeps coming back waits). */
-function asked(askedAt: Date, epoch: number): { checkRequestedAt: Date; checkQueuedAt: Date } {
-  return { checkRequestedAt: askedAt, checkQueuedAt: new Date(askedAt.getTime() + recheckDelayMs(epoch)) };
+/** The tick the question the listing asks (or the approval it carries) belongs to: the clock when it was asked, never lower than a release it saw. */
+function askedAtTick(clock: number, released: ReachingHold[]): number {
+  return Math.max(clock, ...released.map((row) => row.releasedGen ?? 1));
 }
 
+type Approval = Pick<DiscoverListing, 'state' | 'askedGen'>;
+
 /**
- * The release of a hold that reached this item (a page it was copied from, a template with the same content), when that release came AFTER the
- * approval or the question this listing carries: the approval was given (or the check asked) while the hold was on and nobody brought the item in
- * line (a step that failed, a hold on more copies than one step walks through), so it is not one that came after the release. Null when there is
- * none. An approval given after the release stands; so does a verdict. Strictly later: the check this very release starts is queued at the
- * release time or after, and must not be found stale by it.
+ * The release of a hold that reached this item, when that release came AFTER the approval or the question this listing carries (a listing that
+ * is On Discover or Checking; nothing else has an approval a release can make old): the approval was given (or the check asked) while the hold
+ * was on and nobody brought the item in line (a step that failed, a hold on more copies than one step walks through), so it is not one that
+ * came after the release. The highest such release tick, or null when there is none. An approval given after the release stands; so does a
+ * verdict. Strictly later: the check this very release starts carries the tick of the release itself and must not be found stale by it. A
+ * released row with no tick (written by something that does not know the clock) counts as the first release.
  */
-function releasedAfter(listing: Approval, released: ReachingHold[]): Date | null {
-  const since = approvedAt(listing);
-  if (!since) return null;
-  const later = released.map((row) => row.releasedAt as Date).filter((at) => at.getTime() > since.getTime());
-  return later.length > 0 ? new Date(Math.max(...later.map((at) => at.getTime()))) : null;
+function releasedAfter(listing: Approval, released: ReachingHold[]): number | null {
+  if (listing.state !== 'on_discover' && listing.state !== 'checking') return null;
+  const since = listing.askedGen ?? 0;
+  const later = released.map((row) => row.releasedGen ?? 1).filter((gen) => gen > since);
+  return later.length > 0 ? Math.max(...later) : null;
+}
+
+/** One tick forward (see readClock). Takes the clock row for update until the step commits. */
+async function tickClock(tx: Db): Promise<number> {
+  const rows = await tx.$queryRaw<Array<{ value: number }>>`INSERT INTO "discover_clock" ("id", "value") VALUES ('release', 2) ON CONFLICT ("id") DO UPDATE SET "value" = "discover_clock"."value" + 1 RETURNING "value"`;
+  return Number(rows[0].value);
+}
+
+/** A check asked for at the clock tick `tick` for the listing's next epoch: when it is due (a version that keeps coming back waits) and the tick it belongs to. */
+function asked(now: Date, epoch: number, tick: number): { askedGen: number; checkQueuedAt: Date } {
+  return { askedGen: tick, checkQueuedAt: new Date(now.getTime() + recheckDelayMs(epoch)) };
 }
 
 /**
@@ -284,8 +306,11 @@ async function rememberHold(tx: Db, ref: ItemRef, reason: NeedsChangesReason): P
       ? [{ kind: 'artifact', key: ref.id }]
       : (await tx.brickTemplateVersion.findMany({ where: { templateId: ref.id }, select: { contentHash: true } })).map((row) => ({ kind: 'content', key: row.contentHash }));
   for (const one of keys) {
-    await tx.discoverHold.upsert({ where: { kind_key_sourceId: { kind: one.kind, key: one.key, sourceId: ref.id } }, create: { ...one, sourceId: ref.id, reason }, update: { reason, releasedAt: null } });
+    await tx.discoverHold.upsert({ where: { kind_key_sourceId: { kind: one.kind, key: one.key, sourceId: ref.id } }, create: { ...one, sourceId: ref.id, reason }, update: { reason, releasedAt: null, releasedGen: null } });
   }
+  // What was passed on under this source (the rows a deleted copy of this page left, retireDiscoverOf) carries the reason this hold has now: an
+  // admin who changes it must not leave a copy that was deleted meanwhile with the old one
+  await tx.discoverHold.updateMany({ where: { sourceId: ref.id, releasedAt: null, reason: { not: reason } }, data: { reason } });
 }
 
 /**
@@ -420,6 +445,8 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   // The moment is taken when this step has the lock, not before waiting for it: every time it writes (a check asked for, an approval) is then
   // later than anything that was committed before it got here
   const now = options.now ?? new Date();
+  // The release clock is read first, before any state: a release that commits after this read carries a higher tick than anything stamped here
+  const clock = await readClock(tx);
   const item = await tx.discoverItem.findUnique({ where: itemWhere(ref), include: { listings: true } });
   if (!item) return;
   const candidate = await candidateOf(tx, ref, now);
@@ -430,13 +457,15 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   const leaving: OffReason = !item.onDiscover ? 'owner_off' : candidate.version === null ? candidate.whyNone : 'new_version';
   for (const listing of item.listings) {
     if (listing.state === 'off' || listing.versionNumber === desired) continue;
-    await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'off', reasonCode: leaving, checkQueuedAt: null, checkRequestedAt: null, listedAt: null } });
+    await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'off', reasonCode: leaving, checkQueuedAt: null, askedGen: null, listedAt: null } });
     await logListing(tx, item, listing, listing.state, 'off', leaving, actorId);
   }
   if (desired === null) return;
   const current = item.listings.find((listing) => listing.versionNumber === desired);
   let started: DiscoverListing | null = null;
   const reaching = ownHold ? null : await reachingHolds(tx, ref);
+  // What this step asks is stamped with the clock it read, or with a release it can see that is newer (it committed between the two reads)
+  const tick = askedAtTick(clock, reaching?.released ?? []);
   const hold = ownHold ?? (reaching ? heldBy(reaching) : null);
   if (hold) {
     // Universe took this item off (or a page it was copied from, or a template with the same content): whatever is published now (a new
@@ -457,7 +486,7 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
             reasonCode: reason,
             epoch: current.epoch + 1,
             checkQueuedAt: null,
-            checkRequestedAt: null,
+            askedGen: null,
             listedAt: null,
             ...(keepsVerdict ? {} : { shownTitle: candidate.title, heldReason: null }),
           },
@@ -475,32 +504,31 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     const epoch = current.epoch + 1;
     started = await tx.discoverListing.update({
       where: { id: current.id },
-      data: { state: 'checking', reasonCode: null, epoch, shownTitle: candidate.title, ...asked(now, epoch), listedAt: null },
+      data: { state: 'checking', reasonCode: null, epoch, shownTitle: candidate.title, ...asked(now, epoch, tick), listedAt: null },
     });
     await logListing(tx, item, started, 'needs_changes', 'checking', null, actorId);
   } else if (!current) {
-    started = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'checking', epoch: 1, shownTitle: candidate.title, checkQueuedAt: now, checkRequestedAt: now } });
+    started = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'checking', epoch: 1, shownTitle: candidate.title, checkQueuedAt: now, askedGen: tick } });
     await logListing(tx, item, started, null, 'checking', null, actorId);
   } else if (current.state === 'off' && current.heldReason && current.shownTitle === candidate.title && isNeedsChangesReason(current.heldReason)) {
     // The same version with the same title that was held back: it comes back held, not as a new question
-    const held = await tx.discoverListing.update({ where: { id: current.id }, data: { state: 'needs_changes', reasonCode: current.heldReason, checkQueuedAt: null, checkRequestedAt: null, listedAt: null } });
+    const held = await tx.discoverListing.update({ where: { id: current.id }, data: { state: 'needs_changes', reasonCode: current.heldReason, checkQueuedAt: null, askedGen: null, listedAt: null } });
     await logListing(tx, item, held, 'off', 'needs_changes', current.heldReason, actorId);
   } else if (current.state === 'off' || current.shownTitle !== candidate.title) {
     const epoch = current.epoch + 1;
     started = await tx.discoverListing.update({
       where: { id: current.id },
-      data: { state: 'checking', reasonCode: null, heldReason: null, epoch, shownTitle: candidate.title, ...asked(now, epoch), listedAt: null },
+      data: { state: 'checking', reasonCode: null, heldReason: null, epoch, shownTitle: candidate.title, ...asked(now, epoch, tick), listedAt: null },
     });
     await logListing(tx, item, started, current.state, 'checking', null, actorId);
   } else if (reaching && (current.state === 'on_discover' || current.state === 'checking')) {
     // A hold that reached this item was released after this approval was given (or this check asked for), and the step that should have
     // held it meanwhile did not run or did not finish: it is a new question, as if the hold had just been released
-    const releasedAt = releasedAfter(current, reaching.released);
-    if (releasedAt) {
+    if (releasedAfter(current, reaching.released) !== null) {
       const epoch = current.epoch + 1;
       started = await tx.discoverListing.update({
         where: { id: current.id },
-        data: { state: 'checking', reasonCode: null, heldReason: null, epoch, ...asked(new Date(Math.max(now.getTime(), releasedAt.getTime())), epoch), listedAt: null },
+        data: { state: 'checking', reasonCode: null, heldReason: null, epoch, ...asked(now, epoch, tick), listedAt: null },
       });
       await logListing(tx, item, started, current.state, 'checking', null, actorId);
     }
@@ -537,17 +565,21 @@ export async function retireDiscoverOf(tx: Db, ref: ItemRef, now: Date): Promise
     // The sources of those holds are read AGAIN while their rows are held for share: a release of one of them (which locks that page, not this
     // one) that came between the read above and the write below has marked them by now, and a row written from the read would stay on for good
     // (nothing would ever release it). What is still on is passed on; what was released is not.
+    // The reason is read there too: an admin who changed it meanwhile (holdListing on the source) must not leave this page's copies with the old one
     const sources = [...new Set(reaching.map((row) => row.sourceId))].sort();
-    const stillOn =
-      sources.length === 0
-        ? new Set<string>()
-        : new Set((await tx.$queryRaw<Array<{ source_id: string }>>`SELECT "source_id" FROM "discover_holds" WHERE "source_id" = ANY(${sources}) AND "released_at" IS NULL ORDER BY "source_id", "kind", "key" FOR SHARE`).map((row) => row.source_id));
-    const rows = reaching.filter((row) => stillOn.has(row.sourceId));
-    for (const row of rows) {
+    const current = new Map<string, string>();
+    if (sources.length > 0) {
+      const locked = await tx.$queryRaw<Array<{ kind: string; key: string; source_id: string; reason: string }>>`SELECT "kind", "key", "source_id", "reason" FROM "discover_holds" WHERE "source_id" = ANY(${sources}) AND "released_at" IS NULL ORDER BY "source_id", "kind", "key" FOR SHARE`;
+      for (const row of locked) current.set(`${row.kind}\u001f${row.key}\u001f${row.source_id}`, row.reason);
+    }
+    // Only what is still on is passed on (a released source is not), with the reason it has now
+    for (const row of reaching) {
+      const reason = current.get(`${row.kind}\u001f${row.key}\u001f${row.sourceId}`);
+      if (reason === undefined) continue;
       await tx.discoverHold.upsert({
         where: { kind_key_sourceId: { kind: 'artifact', key: ref.id, sourceId: row.sourceId } },
-        create: { kind: 'artifact', key: ref.id, sourceId: row.sourceId, reason: row.reason },
-        update: { reason: row.reason, releasedAt: null },
+        create: { kind: 'artifact', key: ref.id, sourceId: row.sourceId, reason },
+        update: { reason, releasedAt: null, releasedGen: null },
       });
     }
     if (tooDeep && !own) await rememberHold(tx, ref, 'policy');
@@ -926,13 +958,22 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
   if (!found) return { accepted: false, why: 'stale' };
   const ref = refOf(found.item);
   return prisma.$transaction(async (tx) => {
+    // The item's lock first, then the release clock, then everything else: an approval carries the tick read here, so a hold of a page this one
+    // was copied from that is released while this step runs (its own step commits, the step that brings this item in line waits for the lock
+    // held here) is a release AFTER this approval whatever the time says, and the approval is asked again
+    await lockSubject(tx, ref);
+    const clock = await readClock(tx);
     await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
-    // The moment of the answer is taken when this step has the item's lock (reconcile took it), not before waiting for it: an approval is
-    // never stamped earlier than a hold's release that was committed before it was given
+    // The moment of the answer is taken when this step has the item's lock (reconcile took it), not before waiting for it
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: input.listingId } });
     // Only the question that is open AND due: a check that was held back (recheckDelayMs) cannot be answered early either
     if (!listing || listing.state !== 'checking' || listing.epoch !== input.epoch || !listing.checkQueuedAt || listing.checkQueuedAt > now) return { accepted: false as const, why: 'stale' as const };
+    // One more look at what reaches the item, now that the answer is about to be written: a hold of a page it was copied from that was put on and
+    // released while this step ran has committed its own rows by now, and the question it answers is not the open one any more
+    await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
+    const open = await tx.discoverListing.findUnique({ where: { id: input.listingId }, select: { state: true, epoch: true } });
+    if (!open || open.state !== 'checking' || open.epoch !== input.epoch) return { accepted: false as const, why: 'stale' as const };
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
     if (outcome.kind === 'pass') {
       // A shelf is optional: one that was retired since the check began is simply not used (the version is listed in New). One that is not there,
@@ -946,7 +987,7 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
         assertShelfFits(asked, ref.kind);
         if (asked.retiredAt) autoShelf = null;
       }
-      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, checkQueuedAt: null, checkRequestedAt: null, listedAt: now } });
+      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
       if (outcome.shelfId !== undefined) {
         const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf } });
         await logShelf(tx, item, saved, 'auto', null);
@@ -957,7 +998,7 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     const state: ListingState = outcome.kind;
     await tx.discoverListing.update({
       where: { id: listing.id },
-      data: { state, reasonCode: outcome.reason, checkQueuedAt: null, checkRequestedAt: null, listedAt: null, ...(outcome.kind === 'needs_changes' ? { heldReason: outcome.reason } : {}) },
+      data: { state, reasonCode: outcome.reason, checkQueuedAt: null, askedGen: null, listedAt: null, ...(outcome.kind === 'needs_changes' ? { heldReason: outcome.reason } : {}) },
     });
     await logListing(tx, item, listing, 'checking', state, outcome.reason, null);
     return { accepted: true as const, state };
@@ -975,13 +1016,15 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
   if (!found) return false;
   const ref = refOf(found.item);
   return prisma.$transaction(async (tx) => {
+    await lockSubject(tx, ref);
+    const clock = await readClock(tx);
     await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing || listing.state !== 'cant_verify' || listing.reasonCode === 'too_large') return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
     const epoch = listing.epoch + 1;
-    const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch), listedAt: null } });
+    const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch, clock), listedAt: null } });
     await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
     await logListing(tx, item, next, 'cant_verify', 'checking', null, null);
     return true;
@@ -1059,10 +1102,13 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
     // All the rows are taken in ONE statement, in one order for every step that takes some (lockHoldRows), before any is marked
     const gone = [...new Set(orphans.map((row) => row.sourceId))];
     await lockHoldRows(tx, [ref.id, ...gone]);
-    await tx.discoverHold.updateMany({ where: { sourceId: ref.id, releasedAt: null }, data: { releasedAt: now } });
+    // The release moves the clock one tick forward, after the rows are taken and before they are marked (the clock row stays locked until this
+    // step commits, so two releases take their ticks one after the other, and a step that reads the clock before this commits reads a lower one)
+    const tick = await tickClock(tx);
+    await tx.discoverHold.updateMany({ where: { sourceId: ref.id, releasedAt: null }, data: { releasedAt: now, releasedGen: tick } });
     for (const source of gone) {
       const rows = await tx.discoverHold.findMany({ where: { sourceId: source, releasedAt: null }, select: { kind: true, key: true } });
-      await tx.discoverHold.updateMany({ where: { sourceId: source, releasedAt: null }, data: { releasedAt: now } });
+      await tx.discoverHold.updateMany({ where: { sourceId: source, releasedAt: null }, data: { releasedAt: now, releasedGen: tick } });
       liftedRows.push(...rows);
     }
     if (listing.heldReason) await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: null } });
@@ -1170,13 +1216,13 @@ function notHeldSql(): Prisma.Sql {
 }
 
 /**
- * The SQL that says the listing (alias l) is an approval, or a question, that is older than the release of a hold that reaches its item: see
- * releasedAfter (the same rule, for the lists, the check queue and the sweep). Such a listing is never shown and never asked of the check engine;
+ * The SQL that says the listing (alias l) is an approval, or a question, that is older than the release of a hold that reaches its item (its
+ * tick, asked_gen, is lower than the tick of the release, released_gen: never a comparison of times): see releasedAfter (the same rule, for the
+ * lists, the check queue and the sweep). Such a listing is never shown and never asked of the check engine;
  * reconcileDiscover makes it a new question.
  */
 function staleSql(): Prisma.Sql {
-  const since = Prisma.sql`CASE l."state" WHEN 'on_discover' THEN l."listed_at" WHEN 'checking' THEN COALESCE(l."check_requested_at", l."check_queued_at") END`;
-  return Prisma.sql`(l."state" IN ('on_discover', 'checking') AND ${reachedSql(Prisma.sql`h."released_at" > (${since})`, false)})`;
+  return Prisma.sql`(l."state" IN ('on_discover', 'checking') AND ${reachedSql(Prisma.sql`h."released_at" IS NOT NULL AND COALESCE(h."released_gen", 1) > COALESCE(l."asked_gen", 0)`, false)})`;
 }
 
 /**

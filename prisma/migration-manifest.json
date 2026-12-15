@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261215220000_discover_check_requested_at",
-    "count": 236,
+    "lastMigration": "20261216100000_discover_release_clock",
+    "count": 237,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -412,7 +412,8 @@
       "20261211100000_discover_listing_core",
       "20261215180000_artifacts_copy_needs_source",
       "20261215200000_discover_holds_released_at",
-      "20261215220000_discover_check_requested_at"
+      "20261215220000_discover_check_requested_at",
+      "20261216100000_discover_release_clock"
     ]
   }
 }
