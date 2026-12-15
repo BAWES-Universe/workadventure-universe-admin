@@ -2457,18 +2457,26 @@ async function bringUpMachine(botId: string, provider: Provider, now: Date, kept
       }
     }
     // Only while this start's ticket is still the Brick's: a start that was replaced while it waited for readiness writes nothing
-    const wrote = replaced ? false : await prisma.$transaction(async (tx) => {
-      const held = await tx.$queryRaw<Array<{ wake_epoch: number; mark_boot_id: string | null }>>`SELECT "wake_epoch", "mark_boot_id" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`;
-      if (held[0]?.wake_epoch !== mine) return false;
-      await tx.brickComputer.update({
-        where: { botId },
-        // The fence's mark is saved with the state that says the machine works, and only here (this start still holds the wake ticket); on the same boot the first one stays
-        data: { ...(mark ? markUpdate({ markBootId: held[0].mark_boot_id }, mark) : {}), machine: 'working', lastWorkedAt: now, restClaimedAt: null, restoredFrom: from, olderCopyUsed: older, ...(returnStarted !== null ? { returnMs: Date.now() - returnStarted } : {}) },
-      });
-      // The first time a computer has come back from cold storage on its newest copy and been made ready: written once, with this write, by whichever start makes it ready (lib/computer-cold.ts, the first proof)
-      await consumePendingProof(tx, botId);
-      return true;
-    }, rowLockWait());
+    let wrote = false;
+    try {
+      wrote = replaced ? false : await prisma.$transaction(async (tx) => {
+        const held = await tx.$queryRaw<Array<{ wake_epoch: number; mark_boot_id: string | null }>>`SELECT "wake_epoch", "mark_boot_id" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`;
+        if (held[0]?.wake_epoch !== mine) return false;
+        await tx.brickComputer.update({
+          where: { botId },
+          // The fence's mark is saved with the state that says the machine works, and only here (this start still holds the wake ticket); on the same boot the first one stays
+          data: { ...(mark ? markUpdate({ markBootId: held[0].mark_boot_id }, mark) : {}), machine: 'working', lastWorkedAt: now, restClaimedAt: null, restoredFrom: from, olderCopyUsed: older, ...(returnStarted !== null ? { returnMs: Date.now() - returnStarted } : {}) },
+        });
+        // The first time a computer has come back from cold storage on its newest copy and been made ready: written once, with this write, by whichever start makes it ready (lib/computer-cold.ts, the first proof)
+        await consumePendingProof(tx, botId);
+        return true;
+      }, rowLockWait());
+    } catch (error) {
+      // The write that says the machine works did not land (it rolled back whole: the proof of a return is in it too, so its pending mark stays and a later start tries again): the computer is awake and no job will use it, so it is put to sleep as a
+      // failed readiness is, under this start's own ticket and only while this start still holds the machine, and the start fails as before (the job's failure path marks the row)
+      if (!(await stopMachine(botId, ref, provider, ['waking', 'restoring'], mine).catch(() => false))) await stopLateWake(botId, ref, provider, mine).catch(() => false);
+      throw error;
+    }
     if (wrote) return;
     // A start whose beats failed can be in `ready` when its wake is given up on, and `ready` can restart the machine after the stop was proved: the row says stopped, nobody wants it, and the machine is awake. It is stopped against the
     // state the row has (a replacement's waking row is never stopped), as when the wake call itself lands late (Opus on #1040)
