@@ -5,7 +5,7 @@ import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
-import { ancestorsFor, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -693,7 +693,9 @@ async function changeInACopy(
         });
         if (same !== 1) throw new ArtifactError('stale_version', 409, 'The owner changed how it is shared at the same moment; read it again.');
       }
-      const ancestors = await ancestorsFor(tx, artifact);
+      // Read in this very transaction, with the page's row held: a delete of the page it came from (which repairs this page's own list) is seen whole
+      const ancestors = await ancestorsOfLocked(tx, artifact.id);
+      if (!ancestors) throw new ArtifactError('not_found', 404, 'No such artifact.');
       return tx.artifact.create({
         data: {
           id,
@@ -829,7 +831,6 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   const artifact = await loadArtifact(id, now);
   const who = await whoIsLooking(artifact, viewer);
   requireOpen(artifact, who, now);
-  await requireNotTakenBack(artifact, who);
   const shown = shownTo(artifact, who, version);
   const row = await findShown(artifact, shown);
   // Only its owner gets this far with a private one: the address is theirs, for this opening
@@ -838,25 +839,6 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   // Its owner is told whether the published version is still there, so Share can offer to publish again if it is not
   if (view.published && isOwner(artifact, who)) view.published.available = !!(await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: view.published.version } }, select: { id: true } }));
   return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now) };
-}
-
-/**
- * A visitor of a page shared by link whose owner published it once and then took it back (Unpublish) hears `unpublished`, so the game can say
- * the owner took it back (Publish round 2 mock, "viewer off"). It is still a 404, and only for someone who is already allowed to open this page
- * by its address: anyone with the link may. A page that was never published, a private one, and one only shared with its chat are all the same
- * plain not-found as before, so this tells nobody that a page is there. (Public pages are left as they were.)
- */
-async function requireNotTakenBack(artifact: ArtifactRow, who: Asker): Promise<void> {
-  if (artifact.openScope !== 'link' || artifact.publishedVersion !== null || linkFollowsLatest(artifact)) return;
-  if (!seesPublishedOnly(artifact, who)) return;
-  const once = await prisma.artifactVersion.findMany({ where: { artifactId: artifact.id, publishedAt: { not: null } }, select: { id: true }, take: 1 });
-  if (once.length === 0) return;
-  // The page was read before the history was, and a Publish may have landed between the two reads. History only grows (Unpublish keeps it), so
-  // the state is read again AFTER it: if it still is "nothing published", the page is taken back right now; if not, the owner has published
-  // again and no withdrawal is told (the open goes on to the plain answer it always gave for a page read before that Publish)
-  const now = await prisma.artifact.findUnique({ where: { id: artifact.id }, select: { openScope: true, publishedVersion: true, followsLatest: true } });
-  if (!now || now.openScope !== 'link' || now.publishedVersion !== null || linkFollowsLatest(now)) return;
-  throw new ArtifactError('unpublished', 404, 'Its owner took this back.');
 }
 
 /**
@@ -1341,11 +1323,14 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
   checkContent(content, maxBytes);
 
   const copyId = randomUUID();
-  const ancestors = await ancestorsFor(prisma, source);
   const fileKey = newFileKey(copyId, 1, kind);
   const media = placeMedia(fileKey, mergeMedia(mediaOf(row), [], [], kind, maxMediaBytes));
   const created = await storing(files, fileKey, kind, content, media, () =>
-    prisma.artifact.create({
+    prisma.$transaction(async (tx) => {
+      // The ancestors are read in the transaction that saves the copy, with the source's row held (see ancestorsOfLocked)
+      const ancestors = await ancestorsOfLocked(tx, source.id);
+      if (!ancestors) throw new ArtifactError('not_found', 404, 'No such artifact.');
+      return tx.artifact.create({
       data: {
         id: copyId,
         ownerId: who.userId,
@@ -1371,6 +1356,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
         },
       },
       include: { ...ARTIFACT_INCLUDE, versions: true },
+      });
     }),
   );
   return { artifact: viewOf(created), version: versionView(created.versions[0], addressOf(created, created.versions[0], files)), you: rightsOf(created, who, now) };
