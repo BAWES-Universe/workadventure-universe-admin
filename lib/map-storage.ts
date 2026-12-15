@@ -479,11 +479,12 @@ export async function carryOverlayToNewPath(args: {
   const carried = await withWamCreateLock<RenameCarryResult>(toWamPath, async () => {
     const source = await readWam(publicMapStorageUrl, fromWamPath, apiToken);
     if (!source) return 'skipped';
-    if (isPristine(source)) return 'nothing-to-move';
 
     const toState = await checkWamState(publicMapStorageUrl, toWamPath, apiToken);
     if (toState === 'unknown') return 'skipped';
     if (toState === 'missing') {
+      // Nothing placed in the old room and nothing at the new address: no empty file is made there.
+      if (isPristine(source)) return 'nothing-to-move';
       const copied = await copyWamFile(publicMapStorageUrl, fromWamPath, toWamPath, mapUrl, apiToken);
       if (copied === 'copied') return 'copied';
       // Map-storage refused (412): a file appeared at the new address meanwhile. Treat it like any existing file.
@@ -491,12 +492,15 @@ export async function carryOverlayToNewPath(args: {
 
     const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
     if (!destination) return 'skipped';
+    // An empty old room and an empty new address: nothing to do.
+    if (isPristine(source) && isPristine(destination)) return 'nothing-to-move';
 
     // What may be written into the destination, and when:
     // - it is empty: fill it;
     // - it is this room's own earlier copy that nobody has edited since (its tag names the old address and its
-    //   fingerprint still matches): refresh it with the old room's current items. A retried rename whose first try
-    //   copied but did not finish must not be refused just because the old room was edited in between (Opus N1);
+    //   fingerprint still matches): refresh it with the old room's current items, which may be none at all (an editor
+    //   removed the last item since). A retried rename whose first try copied but did not finish must not be
+    //   refused, nor bring back removed items, just because the old room was edited in between (Opus N1, GPT);
     // - it is the same items already: nothing to do;
     // - anything else is somebody's own items: refuse.
     const tag = renameTagOf(destination);

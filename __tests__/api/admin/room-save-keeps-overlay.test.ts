@@ -616,6 +616,51 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
       expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-last-second']);
     });
 
+    it('a retry after the editor removed the LAST item from the old room empties the untouched copy too (GPT re-read)', async () => {
+      db.room.update.mockRejectedValueOnce(new Error('database down'));
+      await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+      expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {})).toEqual(['chair-1']);
+      storage.editorEdit(WAM_PATH, (wam) => {
+        wam.entities = {};
+        wam.areas = [];
+      });
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(storage.read(RENAMED_WAM_PATH)?.entities).toEqual({});
+      expect(storage.read(RENAMED_WAM_PATH)?.areas).toEqual([]);
+    });
+
+    it('an empty old room does not erase a copy somebody has edited, and refuses to rename onto unrelated furniture', async () => {
+      db.room.update.mockRejectedValueOnce(new Error('database down'));
+      await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+      storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+        Object.assign(wam.entities, chair('lamp-theirs'));
+      });
+      storage.editorEdit(WAM_PATH, (wam) => {
+        wam.entities = {};
+        wam.areas = [];
+      });
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+      expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'lamp-theirs']);
+
+      // Unrelated furniture (no tag at all) at the new address, empty old room: refused too.
+      storage = fakeMapStorage({
+        [WAM_PATH]: { ...furnished(), entities: {}, areas: [] },
+        [RENAMED_WAM_PATH]: { ...furnished(), entities: chair('lamp-old') },
+      });
+      global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+      expect(storage.writes()).toEqual([]);
+    });
+
+    it('an empty old room and no file at the new address: nothing is copied (the new room just gets its usual fresh overlay)', async () => {
+      storage = fakeMapStorage({ [WAM_PATH]: { ...furnished(), entities: {}, areas: [] } });
+      global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(storage.writes().every((call) => call.path === RENAMED_WAM_PATH && call.method === 'PUT')).toBe(true);
+      expect(storage.read(RENAMED_WAM_PATH)).toMatchObject({ entities: {}, areas: [] });
+      expect(storage.createOnlyPuts).toEqual([RENAMED_WAM_PATH]);
+    });
+
     it('the tag is kept in the vendor field next to whatever was there, and nothing else about the file changes', async () => {
       storage = fakeMapStorage({ [WAM_PATH]: { ...furnished(), vendor: { access: 'members' } } });
       global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
