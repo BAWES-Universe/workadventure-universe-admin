@@ -1,0 +1,223 @@
+/**
+ * Orbit #1109: saving a room's details must not reset what people placed in the map editor (chairs, portals, areas).
+ * The editable layer of a room (its WAM file in map-storage) is only touched when the map itself changes, and then only
+ * its map link is swapped, never the placed items. Everything here is made-up data against an in-memory map-storage.
+ */
+import { NextRequest } from 'next/server';
+import { fakeMapStorage, STORAGE_URL } from '../../helpers/fake-map-storage';
+
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    room: { findUnique: jest.fn(), update: jest.fn() },
+    roomTemplateMap: { findUnique: jest.fn() },
+    worldMember: { findFirst: jest.fn() },
+  },
+}));
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
+
+import { prisma } from '@/lib/db';
+import { PATCH } from '@/app/api/admin/rooms/[id]/route';
+
+const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
+
+const OLD_MAP = 'https://maps.example.test/lounge.tmj';
+const NEW_MAP = 'https://maps.example.test/garden.tmj';
+const TEMPLATE_ID = '5d1c2d4e-3b0a-4f0e-9a43-0c3a1b8f2e71';
+const WAM_PATH = 'play.example.test/acme/main/lounge/map.wam';
+const RENAMED_WAM_PATH = 'play.example.test/acme/main/lounge-two/map.wam';
+
+/** A room overlay somebody has already furnished in the editor. */
+const furnished = (mapUrl = OLD_MAP) => ({
+  version: '2.0.0',
+  mapUrl,
+  entities: { 'chair-1': { x: 10, y: 20, prefabRef: { collectionName: 'FurnitureCollection', id: 'chair' } } },
+  areas: [{ id: 'zone-1', name: 'Quiet corner', x: 0, y: 0, width: 64, height: 64, properties: [] }],
+  entityCollections: [{ url: 'https://play.example.test/collections/FurnitureCollection.json', type: 'file' }],
+  metadata: {},
+});
+
+const roomRow = (over: Record<string, unknown> = {}) => ({
+  id: 'room-1',
+  slug: 'lounge',
+  name: 'Lounge',
+  description: 'A place to sit',
+  mapUrl: OLD_MAP,
+  templateMapId: null,
+  isPublic: true,
+  worldId: 'world-1',
+  wamUrl: `${STORAGE_URL}/${WAM_PATH}`,
+  world: { id: 'world-1', slug: 'main', universe: { id: 'uni-1', slug: 'acme', name: 'Acme', ownerId: 'owner-1' } },
+  templateMap: null,
+  ...over,
+});
+
+const save = (body: Record<string, unknown>) =>
+  PATCH(
+    new NextRequest('http://localhost:3333/api/admin/rooms/room-1', {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer test-admin-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+    { params: Promise.resolve({ id: 'room-1' }) },
+  );
+
+let storage: ReturnType<typeof fakeMapStorage>;
+let existing: ReturnType<typeof roomRow>;
+const realFetch = global.fetch;
+
+beforeEach(() => {
+  process.env.ADMIN_API_TOKEN = 'test-admin-token';
+  process.env.PUBLIC_MAP_STORAGE_URL = STORAGE_URL;
+  process.env.MAP_STORAGE_API_TOKEN = 'storage-token';
+  process.env.PLAY_URL = 'https://play.example.test';
+  process.env.DEFAULT_DOMAIN = 'play.example.test';
+
+  storage = fakeMapStorage({ [WAM_PATH]: furnished() });
+  global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+  jest.spyOn(console, 'log').mockImplementation(() => undefined);
+
+  existing = roomRow();
+  // The room by id is the existing row; a lookup by (world, slug) finds no other room, so a rename is allowed.
+  db.room.findUnique
+    .mockReset()
+    .mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? existing : null));
+  // The saved row is the existing row with the sent changes applied, as the database would return it.
+  db.room.update.mockReset().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({ ...existing, ...data }));
+  db.roomTemplateMap.findUnique.mockReset();
+  db.worldMember.findFirst.mockReset();
+});
+afterEach(() => {
+  global.fetch = realFetch;
+  jest.restoreAllMocks();
+});
+
+describe('saving room details keeps the editor items (Orbit #1109)', () => {
+  it('a description-only save on a map-link room writes nothing to map-storage', async () => {
+    const response = await save({ name: 'Lounge', description: 'Now with a new description', mapUrl: OLD_MAP });
+    expect(response.status).toBe(200);
+    expect(storage.writes()).toEqual([]);
+    expect(storage.read(WAM_PATH)).toEqual(furnished());
+  });
+
+  it('a save that sends the template of a template room and its unchanged map writes nothing', async () => {
+    existing = roomRow({ templateMapId: TEMPLATE_ID });
+    db.roomTemplateMap.findUnique.mockResolvedValue({ id: TEMPLATE_ID, isActive: true, mapUrl: OLD_MAP });
+    const response = await save({ description: 'Template room, new words', templateMapId: TEMPLATE_ID });
+    expect(response.status).toBe(200);
+    expect(storage.writes()).toEqual([]);
+    expect(storage.read(WAM_PATH)).toEqual(furnished());
+  });
+
+  it('saving the same details again and again changes nothing', async () => {
+    for (let i = 0; i < 3; i++) {
+      const response = await save({ name: 'Lounge', description: 'A place to sit', mapUrl: OLD_MAP, isPublic: true });
+      expect(response.status).toBe(200);
+    }
+    expect(storage.writes()).toEqual([]);
+    expect(storage.read(WAM_PATH)).toEqual(furnished());
+  });
+
+  it('an item an editor places while the save runs is still there afterwards', async () => {
+    storage.hooks.beforeRequest = () => undefined; // nothing in storage is asked for: the save never calls it
+    const editing = storage.editorEdit.bind(null, WAM_PATH);
+    const racing = save({ description: 'Edited at the same moment', mapUrl: OLD_MAP });
+    editing((wam) => {
+      wam.entities['portal-1'] = { x: 40, y: 8, prefabRef: { collectionName: 'OfficeCollection', id: 'portal' } };
+    });
+    expect((await racing).status).toBe(200);
+    expect(Object.keys(storage.read(WAM_PATH)?.entities ?? {})).toEqual(['chair-1', 'portal-1']);
+    expect(storage.writes()).toEqual([]);
+  });
+});
+
+describe('changing the map', () => {
+  it('swaps only the map link, through the atomic patch, and keeps every placed item and area', async () => {
+    const response = await save({ mapUrl: NEW_MAP });
+    expect(response.status).toBe(200);
+    expect(storage.writes()).toEqual([{ method: 'PATCH', path: WAM_PATH, body: [{ op: 'replace', path: '/mapUrl', value: NEW_MAP }] }]);
+    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP));
+  });
+
+  it('an item an editor places right before the swap is kept too (no read-then-overwrite window)', async () => {
+    storage.hooks.beforeRequest = (call) => {
+      if (call.method === 'PATCH') {
+        storage.hooks.beforeRequest = undefined;
+        storage.editorEdit(WAM_PATH, (wam) => {
+          wam.entities['lamp-1'] = { x: 5, y: 5, prefabRef: { collectionName: 'FurnitureCollection', id: 'lamp' } };
+        });
+      }
+    };
+    expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
+    const after = storage.read(WAM_PATH);
+    expect(after?.mapUrl).toBe(NEW_MAP);
+    expect(Object.keys(after?.entities ?? {})).toEqual(['chair-1', 'lamp-1']);
+    expect(after?.areas).toHaveLength(1);
+  });
+
+  it('switching to another template swaps the map link and keeps the items', async () => {
+    db.roomTemplateMap.findUnique.mockResolvedValue({ id: TEMPLATE_ID, isActive: true, mapUrl: NEW_MAP });
+    expect((await save({ templateMapId: TEMPLATE_ID })).status).toBe(200);
+    expect(storage.writes().map((call) => call.method)).toEqual(['PATCH']);
+    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP));
+  });
+});
+
+describe('rooms that have no overlay yet, and rooms that are renamed', () => {
+  it('creates the overlay when none exists, as before', async () => {
+    storage = fakeMapStorage();
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    existing = roomRow({ wamUrl: null });
+    expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
+    expect(storage.writes().map((call) => call.method)).toEqual(['PUT']);
+    expect(storage.read(WAM_PATH)).toMatchObject({ mapUrl: NEW_MAP, entities: {}, areas: [] });
+  });
+
+  it('renaming the room copies its items to the new place instead of starting empty', async () => {
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+    // The old overlay is never deleted or edited by a rename.
+    expect(storage.read(WAM_PATH)).toEqual(furnished());
+    expect(storage.writes().every((call) => call.path === RENAMED_WAM_PATH)).toBe(true);
+  });
+
+  it('renaming while also changing the map copies the items and points the copy at the new map', async () => {
+    expect((await save({ slug: 'lounge-two', mapUrl: NEW_MAP })).status).toBe(200);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished(NEW_MAP));
+    expect(storage.read(WAM_PATH)).toEqual(furnished());
+  });
+
+  it('renaming onto a place that already has an overlay does not overwrite it', async () => {
+    const theirs = furnished();
+    theirs.entities = { 'table-9': { x: 1, y: 1, prefabRef: { collectionName: 'OfficeCollection', id: 'table' } } } as never;
+    storage = fakeMapStorage({ [WAM_PATH]: furnished(), [RENAMED_WAM_PATH]: theirs });
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.writes()).toEqual([]);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(theirs);
+  });
+});
+
+describe('when map-storage is not reachable', () => {
+  it('still saves the details, and leaves the overlay alone', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    global.fetch = jest.fn(async () => {
+      throw new Error('storage is down');
+    }) as unknown as typeof fetch;
+    const response = await save({ mapUrl: NEW_MAP, description: 'Saved while storage is down' });
+    expect(response.status).toBe(200);
+    expect((await response.json()).description).toBe('Saved while storage is down');
+  });
+
+  it('writes nothing when storage cannot say whether the overlay exists (a hiccup is not "missing")', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const writes: string[] = [];
+    global.fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT' || method === 'PATCH') writes.push(method);
+      return new Response('overloaded', { status: 503 });
+    }) as unknown as typeof fetch;
+    const response = await save({ mapUrl: NEW_MAP, description: 'Saved during a storage hiccup' });
+    expect(response.status).toBe(200);
+    expect(writes).toEqual([]);
+  });
+});

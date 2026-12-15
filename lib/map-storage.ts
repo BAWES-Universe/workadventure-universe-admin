@@ -201,3 +201,143 @@ export async function createWamFile(
   }
 }
 
+/**
+ * Does the WAM file exist? Three answers, because "I could not find out" is not "it is not there".
+ * Only "missing" (the storage itself said 404 to a direct request) may lead to writing a new file.
+ */
+export type WamState = 'present' | 'missing' | 'unknown';
+
+export async function checkWamState(
+  publicMapStorageUrl: string,
+  wamPath: string,
+  apiToken: string
+): Promise<WamState> {
+  if (await checkWamExists(publicMapStorageUrl, wamPath, apiToken)) {
+    return 'present';
+  }
+  try {
+    const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+    const response = await fetch(`${baseUrl}/${wamPath}`, {
+      method: 'HEAD',
+      headers: { 'Authorization': `Bearer ${apiToken}` },
+    });
+    if (response.ok) return 'present';
+    return response.status === 404 ? 'missing' : 'unknown';
+  } catch (error) {
+    console.error('Error directly checking WAM file existence:', error);
+    return 'unknown';
+  }
+}
+
+/**
+ * Points an existing WAM file at another map and touches nothing else in it.
+ *
+ * Map-storage applies the patch to the file as it is at that moment, one write at a time, so anything placed in the
+ * map editor (chairs, portals, areas) is kept, including what was placed a moment ago. A whole-file overwrite would
+ * lose it. Never replace this with read-modify-write: the window between the read and the write loses edits.
+ */
+export async function patchWamMapUrl(
+  publicMapStorageUrl: string,
+  wamPath: string,
+  externalMapUrl: string,
+  apiToken: string
+): Promise<void> {
+  const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+  const response = await fetch(`${baseUrl}/${wamPath}`, {
+    method: 'PATCH',
+    headers: {
+      'Authorization': `Bearer ${apiToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify([{ op: 'replace', path: '/mapUrl', value: externalMapUrl }]),
+  });
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Failed to patch WAM file: ${response.status} ${response.statusText} - ${errorText}`);
+  }
+}
+
+/**
+ * Copies the editable layer of a room to a new path (a renamed room), pointing the copy at `externalMapUrl`.
+ * The original is left exactly as it was. Only call this when the new path is known to be missing.
+ */
+export async function copyWamFile(
+  publicMapStorageUrl: string,
+  fromWamPath: string,
+  toWamPath: string,
+  externalMapUrl: string,
+  apiToken: string
+): Promise<void> {
+  const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+  const read = await fetch(`${baseUrl}/${fromWamPath}`, {
+    method: 'GET',
+    headers: { 'Authorization': `Bearer ${apiToken}` },
+  });
+  if (!read.ok) {
+    throw new Error(`Failed to read WAM file to copy: ${read.status} ${read.statusText}`);
+  }
+  const wam = (await read.json()) as WAMFileFormat;
+  const write = await fetch(`${baseUrl}/${toWamPath}`, {
+    method: 'PUT',
+    headers: {
+      'Authorization': `Bearer ${apiToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ ...wam, mapUrl: externalMapUrl }),
+  });
+  if (!write.ok) {
+    const errorText = await write.text();
+    throw new Error(`Failed to copy WAM file: ${write.status} ${write.statusText} - ${errorText}`);
+  }
+}
+
+export type WamSyncResult =
+  | 'unchanged' // the map did not change: nothing was written
+  | 'map-swapped' // same file, new map link, placed items kept
+  | 'created' // there was no file: a fresh one was written
+  | 'copied' // the room moved to a new path: its items were copied there
+  | 'skipped'; // storage could not say what exists: nothing was written
+
+/**
+ * Brings a room's WAM file in line with a saved room, without ever replacing what people placed in the editor.
+ *
+ * - The file exists and the map did not change: nothing is written (a save of the description must not touch it).
+ * - The file exists and the map changed: only the map link is swapped (atomic patch).
+ * - The file is missing and the room was renamed: the old file's contents are copied to the new path.
+ * - The file is missing otherwise: a fresh one is written.
+ * - Storage could not say whether the file exists: nothing is written.
+ */
+export async function syncRoomWam(args: {
+  publicMapStorageUrl: string;
+  apiToken: string;
+  playUrl: string;
+  wamPath: string;
+  /** Where the room's file was before this save, when the room's place changed. */
+  previousWamPath?: string;
+  mapUrl: string;
+  mapChanged: boolean;
+}): Promise<WamSyncResult> {
+  const { publicMapStorageUrl, apiToken, playUrl, wamPath, previousWamPath, mapUrl, mapChanged } = args;
+
+  const state = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
+  if (state === 'unknown') return 'skipped';
+
+  if (state === 'present') {
+    if (!mapChanged) return 'unchanged';
+    await patchWamMapUrl(publicMapStorageUrl, wamPath, mapUrl, apiToken);
+    return 'map-swapped';
+  }
+
+  if (previousWamPath && previousWamPath !== wamPath) {
+    const previous = await checkWamState(publicMapStorageUrl, previousWamPath, apiToken);
+    if (previous === 'unknown') return 'skipped';
+    if (previous === 'present') {
+      await copyWamFile(publicMapStorageUrl, previousWamPath, wamPath, mapUrl, apiToken);
+      return 'copied';
+    }
+  }
+
+  await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
+  return 'created';
+}
+

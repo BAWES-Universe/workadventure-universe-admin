@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { safeWamExists, getWamUrl, getWamPath, createWamFile } from '@/lib/map-storage';
+import { safeWamExists, getWamUrl, getWamPath, createWamFile, syncRoomWam } from '@/lib/map-storage';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -506,8 +506,12 @@ export async function PATCH(
       },
     });
     
-    // Regenerate WAM file if mapUrl changed and map-storage is configured
-    if (mapUrl !== undefined && room.mapUrl) {
+    // Keep the room's editable layer (its WAM file in map-storage) in line with the saved room.
+    // Saving details must never replace what people placed in the map editor (#1109): the file is only written when the
+    // map really changed (and then only its map link is swapped), when the room has no file yet, or when a rename moved
+    // the room to a new path (its items are copied there). Anything that fails is logged and the saved room is returned.
+    const slugChanged = existing.slug !== room.slug;
+    if (room.mapUrl && (mapUrl !== undefined || slugChanged)) {
       const publicMapStorageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
       const mapStorageApiToken = process.env.MAP_STORAGE_API_TOKEN;
       const playUrl = process.env.PLAY_URL;
@@ -529,17 +533,23 @@ export async function PATCH(
           
           const wamPath = getWamPath(domain, room.world.universe.slug, room.world.slug, room.slug);
           const computedWamUrl = getWamUrl(domain, room.world.universe.slug, room.world.slug, room.slug, publicMapStorageUrl);
+          const previousWamPath = slugChanged
+            ? getWamPath(domain, room.world.universe.slug, room.world.slug, existing.slug)
+            : undefined;
           
-          // Always regenerate WAM file when mapUrl changes (PUT will overwrite existing)
-          try {
-            await createWamFile(
-              publicMapStorageUrl,
-              wamPath,
-              room.mapUrl, // Use the updated mapUrl
-              mapStorageApiToken,
-              playUrl
-            );
-            
+          const synced = await syncRoomWam({
+            publicMapStorageUrl,
+            apiToken: mapStorageApiToken,
+            playUrl,
+            wamPath,
+            previousWamPath,
+            mapUrl: room.mapUrl,
+            mapChanged: mapUrl !== undefined && mapUrl !== existing.mapUrl,
+          });
+          
+          if (synced === 'skipped') {
+            console.warn(`Map-storage could not say whether ${wamPath} exists; left the room's map file untouched`);
+          } else if (room.wamUrl !== computedWamUrl) {
             // Update room with wamUrl in database
             const updatedRoom = await prisma.room.update({
               where: { id: room.id },
@@ -580,14 +590,10 @@ export async function PATCH(
             });
             
             return NextResponse.json(updatedRoom);
-          } catch (wamError) {
-            // Log error but continue - WAM regeneration is optional
-            console.error('Failed to regenerate WAM file after room update:', wamError);
-            // Return room even if WAM regeneration failed
           }
         } catch (error) {
           // Log error but continue - WAM sync is optional
-          console.error('Error regenerating WAM file for room:', error);
+          console.error('Error syncing WAM file for room:', error);
         }
       }
     }

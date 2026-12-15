@@ -1,0 +1,73 @@
+/**
+ * A disposable stand-in for the map-storage service (made-up data only), kept in memory so a test can see exactly what
+ * Orbit wrote. It answers what Orbit asks of it: the maps list, HEAD and GET of a file, PUT (whole file) and PATCH of a
+ * .wam file with JSON Patch (the real service applies a patch to the file as it is at that moment, one write at a time).
+ *
+ * `beforeRequest` runs just before each request is handled: a test uses it to play an editor who placed something in
+ * the room while Orbit was saving.
+ */
+export type StorageCall = { method: string; path: string; body?: unknown };
+
+/** What a test reads back from a stored overlay. */
+export type StoredWam = { mapUrl: string; entities: Record<string, unknown>; areas: unknown[]; [key: string]: unknown };
+
+export const STORAGE_URL = 'https://storage.example.test';
+
+export function fakeMapStorage(initial: Record<string, unknown> = {}) {
+  const files = new Map<string, string>(Object.entries(initial).map(([path, wam]) => [path, JSON.stringify(wam)]));
+  const calls: StorageCall[] = [];
+  const hooks: { beforeRequest?: (call: StorageCall) => void } = {};
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+  const handler = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.origin !== STORAGE_URL) throw new Error(`Unexpected outside request in a test: ${url.href}`);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const path = decodeURIComponent(url.pathname.replace(/^\//, ''));
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    const call: StorageCall = { method, path, ...(body !== undefined ? { body } : {}) };
+    calls.push(call);
+    hooks.beforeRequest?.(call);
+
+    if (method === 'GET' && path === 'maps') {
+      return json({ version: '1', maps: Object.fromEntries([...files.keys()].map((key) => [key, {}])) });
+    }
+    if (method === 'HEAD') return new Response(null, { status: files.has(path) ? 200 : 404 });
+    if (method === 'GET') {
+      const text = files.get(path);
+      return text === undefined ? new Response('Not found', { status: 404 }) : new Response(text, { status: 200 });
+    }
+    if (method === 'PUT') {
+      files.set(path, JSON.stringify(body));
+      return new Response('File successfully uploaded.', { status: 200 });
+    }
+    if (method === 'PATCH') {
+      const text = files.get(path);
+      if (text === undefined) return new Response('Not found', { status: 404 });
+      const doc = JSON.parse(text) as Record<string, unknown>;
+      for (const op of body as Array<{ op: string; path: string; value?: unknown }>) {
+        if (op.op !== 'replace' || !/^\/[A-Za-z]+$/.test(op.path)) throw new Error(`Test fixture only knows top-level replace, got ${JSON.stringify(op)}`);
+        doc[op.path.slice(1)] = op.value;
+      }
+      files.set(path, JSON.stringify(doc));
+      return new Response('Patched.', { status: 200 });
+    }
+    throw new Error(`Test fixture does not know ${method} ${path}`);
+  };
+
+  return {
+    handler,
+    calls,
+    hooks,
+    read: (path: string) => (files.has(path) ? (JSON.parse(files.get(path) as string) as StoredWam) : undefined),
+    /** The editor places something: changes the file the way the map editor does, outside of Orbit. */
+    editorEdit: (path: string, change: (wam: StoredWam) => void) => {
+      const wam = JSON.parse(files.get(path) as string);
+      change(wam);
+      files.set(path, JSON.stringify(wam));
+    },
+    writes: () => calls.filter((call) => call.method === 'PUT' || call.method === 'PATCH' || call.method === 'DELETE'),
+  };
+}
