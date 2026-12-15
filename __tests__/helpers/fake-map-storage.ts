@@ -13,7 +13,16 @@ export type StoredWam = { mapUrl: string; entities: Record<string, unknown>; are
 
 export const STORAGE_URL = 'https://storage.example.test';
 
-export function fakeMapStorage(initial: Record<string, unknown> = {}) {
+export function fakeMapStorage(
+  initial: Record<string, unknown> = {},
+  /** false: an older map-storage that does not know "If-None-Match: *" and replaces the file anyway. */
+  options: { honoursCreateOnly?: boolean } = {}
+) {
+  const honoursCreateOnly = options.honoursCreateOnly ?? true;
+  /** Paths of the PUTs that asked to create only (If-None-Match: *), in order. */
+  const createOnlyPuts: string[] = [];
+  /** Paths of the PUTs that were refused with 412 because the file was there. */
+  const refused: string[] = [];
   const files = new Map<string, string>(Object.entries(initial).map(([path, wam]) => [path, JSON.stringify(wam)]));
   const calls: StorageCall[] = [];
   /** Whether each request carried a time limit (an abort signal), in the order the requests came. */
@@ -55,6 +64,12 @@ export function fakeMapStorage(initial: Record<string, unknown> = {}) {
     }
     if (method === 'PUT') {
       await hooks.slow?.(call);
+      const asksCreateOnly = new Headers(init?.headers).get('If-None-Match') === '*';
+      if (asksCreateOnly) createOnlyPuts.push(path);
+      if (asksCreateOnly && honoursCreateOnly && files.has(path)) {
+        refused.push(path);
+        return new Response('File already exists.', { status: 412 });
+      }
       landed.push(`PUT ${path}`);
       files.set(path, JSON.stringify(body));
       return new Response('File successfully uploaded.', { status: 200 });
@@ -87,6 +102,8 @@ export function fakeMapStorage(initial: Record<string, unknown> = {}) {
     hadTimeLimit,
     limitedMethods,
     landed,
+    createOnlyPuts,
+    refused,
     hooks,
     read: (path: string) => (files.has(path) ? (JSON.parse(files.get(path) as string) as StoredWam) : undefined),
     /** Another save creates a file, outside of the request being tested. */

@@ -2,7 +2,7 @@ import { PrismaClient } from '@prisma/client';
 import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import 'dotenv/config';
-import { safeWamExists, createWamFile, getWamUrl, getWamPath } from '../lib/map-storage';
+import { ensureWamFile, getWamUrl, getWamPath } from '../lib/map-storage';
 
 // Ensure DATABASE_URL is set
 if (!process.env.DATABASE_URL) {
@@ -196,36 +196,30 @@ async function main() {
       const wamPath = getWamPath(domain, universe.slug, world.slug, room.slug);
       const computedWamUrl = getWamUrl(domain, universe.slug, world.slug, room.slug, publicMapStorageUrl);
       
-      // Check if WAM already exists (cache and direct check; a stale cache must not lead to an overwrite).
-      // The seed is a manual setup command for an empty database, run before anyone edits a room, so it does not
-      // take the create lock the app takes.
-      const wamExists = await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
-      
-      if (!wamExists) {
-        // Create WAM file in map-storage
-        await createWamFile(
-          publicMapStorageUrl,
-          wamPath,
-          defaultMapUrl,
-          mapStorageApiToken,
-          playUrl
-        );
-        
-        // Update room with wamUrl
-        await prisma.room.update({
-          where: { id: room.id },
-          data: { wamUrl: computedWamUrl },
-        });
-        
-        console.log('✓ Created WAM file in map-storage:', computedWamUrl);
-      } else {
-        // WAM exists, update room with the URL
-        await prisma.room.update({
-          where: { id: room.id },
-          data: { wamUrl: computedWamUrl },
-        });
-        console.log('✓ WAM file already exists in map-storage, updated room with URL');
+      // Create the WAM file only if map-storage clearly says it is missing, under the same per-room lock the app takes
+      // (an existing file, or a storage answer of "could not say", is never replaced).
+      const ensured = await ensureWamFile({
+        publicMapStorageUrl,
+        apiToken: mapStorageApiToken,
+        playUrl,
+        wamPath,
+        mapUrl: defaultMapUrl,
+      });
+      if (ensured === 'skipped') {
+        throw new Error('Map-storage could not say whether the WAM file exists; left it untouched');
       }
+      
+      // Update room with wamUrl
+      await prisma.room.update({
+        where: { id: room.id },
+        data: { wamUrl: computedWamUrl },
+      });
+      console.log(
+        ensured === 'created'
+          ? '✓ Created WAM file in map-storage:'
+          : '✓ WAM file already exists in map-storage, updated room with URL:',
+        computedWamUrl
+      );
     } catch (wamError) {
       console.warn('⚠️  Failed to create WAM file during seeding (will be created on first access):', wamError instanceof Error ? wamError.message : String(wamError));
     }

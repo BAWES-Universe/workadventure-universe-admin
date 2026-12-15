@@ -433,3 +433,93 @@ describe('a rename and a visit at the same time (GPT review of #1116)', () => {
     expect(db.room.update).toHaveBeenCalled();
   });
 });
+
+describe('create-only writes (paired with map-storage, game #2260)', () => {
+  const theirItem = { 'table-9': { x: 1, y: 1, prefabRef: { collectionName: 'OfficeCollection', id: 'table' } } };
+  const createArgs = (wamPath: string) => ({
+    publicMapStorageUrl: STORAGE_URL,
+    apiToken: 'storage-token',
+    playUrl: 'https://play.example.test',
+    wamPath,
+    mapUrl: OLD_MAP,
+  });
+  /** The file gets furnished at the very moment Orbit's creating PUT reaches storage (a write that arrives late). */
+  const furnishJustBeforeThePut = (path: string) => {
+    storage.hooks.slow = async () => {
+      storage.hooks.slow = undefined;
+      storage.seed(path, { ...furnished(), entities: theirItem });
+    };
+  };
+
+  it('every write that creates a file asks to create only', async () => {
+    storage = fakeMapStorage();
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    await ensureWamFile(createArgs(WAM_PATH));
+    expect(storage.createOnlyPuts).toEqual([WAM_PATH]);
+
+    storage = fakeMapStorage({ [WAM_PATH]: furnished() });
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200); // the copy to the new place
+    expect(storage.createOnlyPuts).toEqual([RENAMED_WAM_PATH]);
+  });
+
+  it('a creating write that arrives after someone furnished the file is refused and changes nothing', async () => {
+    storage = fakeMapStorage();
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    furnishJustBeforeThePut(WAM_PATH);
+    expect(await ensureWamFile(createArgs(WAM_PATH))).toBe('present'); // storage said 412: the file is there, not an error
+    expect(storage.refused).toEqual([WAM_PATH]);
+    expect(storage.landed).toEqual([]);
+    expect(storage.read(WAM_PATH)?.entities).toEqual(theirItem);
+  });
+
+  it('a copy that arrives after someone furnished the new place is refused; the rename still works and theirs stays', async () => {
+    furnishJustBeforeThePut(RENAMED_WAM_PATH);
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.refused).toEqual([RENAMED_WAM_PATH]);
+    expect(storage.read(RENAMED_WAM_PATH)?.entities).toEqual(theirItem);
+    expect(storage.read(WAM_PATH)).toEqual(furnished()); // the old overlay is untouched
+  });
+
+  it('a copy refused because an EMPTY file appeared there fills it with the furniture, atomically', async () => {
+    const empty = { ...furnished(), entities: {}, areas: [] };
+    storage.hooks.slow = async () => {
+      storage.hooks.slow = undefined;
+      storage.seed(RENAMED_WAM_PATH, empty);
+    };
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.refused).toEqual([RENAMED_WAM_PATH]);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+  });
+
+  it('a room save whose creating write is refused still brings the map link up to date', async () => {
+    storage = fakeMapStorage();
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    existing = roomRow({ wamUrl: null });
+    storage.hooks.slow = async () => {
+      storage.hooks.slow = undefined;
+      storage.seed(WAM_PATH, { ...furnished(OLD_MAP), entities: theirItem });
+    };
+    expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
+    expect(storage.refused).toEqual([WAM_PATH]);
+    expect(storage.read(WAM_PATH)).toMatchObject({ mapUrl: NEW_MAP, entities: theirItem });
+  });
+
+  it('an older map-storage that ignores the header is still safe: the lock keeps a slow creator from being overwritten late', async () => {
+    storage = fakeMapStorage({}, { honoursCreateOnly: false });
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    storage.hooks.slow = async () => {
+      storage.hooks.slow = undefined;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    };
+    const first = ensureWamFile(createArgs(WAM_PATH));
+    const second = ensureWamFile(createArgs(WAM_PATH));
+    expect(await first).toBe('created');
+    storage.editorEdit(WAM_PATH, (wam) => {
+      wam.entities['chair-8'] = { x: 2, y: 2, prefabRef: { collectionName: 'FurnitureCollection', id: 'chair' } };
+    });
+    expect(await second).toBe('present');
+    expect(storage.landed).toEqual([`PUT ${WAM_PATH}`]);
+    expect(Object.keys(storage.read(WAM_PATH)?.entities ?? {})).toEqual(['chair-8']);
+  });
+});

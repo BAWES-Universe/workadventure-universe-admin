@@ -8,11 +8,13 @@
 /**
  * Reads and patches give up after this long (they are harmless to abandon).
  *
- * Whole-file writes (PUT) are different: map-storage has no create-only write and cannot be told to stop an accepted
- * PUT, so a PUT is never abandoned by the client. The create lock is held until the PUT has finished or failed at the
- * connection, and the lock's transaction lasts longer than the HTTP client's own limits. Otherwise the lock could be
- * released while a delayed PUT is still on its way to overwrite a file another request created and people furnished
- * (CodeRabbit and the Opus read on Orbit #1116).
+ * Whole-file writes (PUT) are different. Every creating PUT sends "If-None-Match: *" (create only: map-storage answers
+ * 412 and writes nothing when the file is already there), so a late write can never replace a furnished file on a
+ * map-storage that honours it. An older map-storage ignores the header, so a PUT is still never abandoned by the
+ * client: the create lock is held until the PUT has finished or failed at the connection, and the lock's transaction
+ * lasts longer than the HTTP client's own limits. Otherwise the lock could be released while a delayed PUT is still on
+ * its way to overwrite a file another request created and people furnished (CodeRabbit and the Opus read on Orbit
+ * #1116).
  */
 export const MAP_STORAGE_REQUEST_TIMEOUT_MS = 8_000;
 const storageFetch = (url: string, init: RequestInit) =>
@@ -174,7 +176,7 @@ export async function createWamFile(
   externalMapUrl: string,
   apiToken: string,
   playUrl: string
-): Promise<void> {
+): Promise<'created' | 'exists'> {
   const wamFile: WAMFileFormat = {
     version: "2.0.0",
     mapUrl: externalMapUrl, // Points to external TMJ (e.g., GitHub Pages)
@@ -200,9 +202,16 @@ export async function createWamFile(
       headers: {
         'Authorization': `Bearer ${apiToken}`,
         'Content-Type': 'application/json',
+        // Create only: if the file is already there, map-storage answers 412 and writes nothing.
+        'If-None-Match': '*',
       },
       body: JSON.stringify(wamFile),
     });
+
+    if (response.status === 412) {
+      console.log(`WAM file at ${wamPath} already existed; left as it is`);
+      return 'exists';
+    }
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -210,6 +219,7 @@ export async function createWamFile(
     }
 
     console.log(`Created WAM file at ${wamPath}`);
+    return 'created';
   } catch (error) {
     console.error('Error creating WAM file:', error);
     throw new Error(`Failed to create WAM file: ${error instanceof Error ? error.message : String(error)}`);
@@ -282,7 +292,7 @@ export async function copyWamFile(
   toWamPath: string,
   externalMapUrl: string,
   apiToken: string
-): Promise<void> {
+): Promise<'copied' | 'exists'> {
   const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
   const read = await storageFetch(`${baseUrl}/${fromWamPath}`, {
     method: 'GET',
@@ -297,19 +307,23 @@ export async function copyWamFile(
     headers: {
       'Authorization': `Bearer ${apiToken}`,
       'Content-Type': 'application/json',
+      // Create only: a file that appeared at the new address meanwhile is never replaced.
+      'If-None-Match': '*',
     },
     body: JSON.stringify({ ...wam, mapUrl: externalMapUrl }),
   });
+  if (write.status === 412) return 'exists';
   if (!write.ok) {
     const errorText = await write.text();
     throw new Error(`Failed to copy WAM file: ${write.status} ${write.statusText} - ${errorText}`);
   }
+  return 'copied';
 }
 
 
 /**
  * Runs `work` while holding a database lock for one room's WAM path, so two saves of the same room can never both be
- * creating (or copying into) the file at once. Map-storage has no create-only write, so this is what keeps a file that
+ * creating (or copying into) the file at once. An older map-storage ignores the create-only header, so this is what keeps a file that
  * one save just created from being replaced by another save's delayed write. Callers look again for the file once they
  * hold the lock. Every place in Orbit that creates a WAM file takes this lock; the map editor never creates one, it
  * only edits files that exist.
@@ -360,8 +374,8 @@ export async function ensureWamFile(args: {
     const state = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
     if (state === 'unknown') return 'skipped';
     if (state === 'present') return 'present';
-    await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
-    return 'created';
+    const written = await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
+    return written === 'exists' ? 'present' : 'created';
   });
 }
 
@@ -423,8 +437,9 @@ export async function carryOverlayToNewPath(args: {
     const toState = await checkWamState(publicMapStorageUrl, toWamPath, apiToken);
     if (toState === 'unknown') return 'skipped';
     if (toState === 'missing') {
-      await copyWamFile(publicMapStorageUrl, fromWamPath, toWamPath, mapUrl, apiToken);
-      return 'copied';
+      const copied = await copyWamFile(publicMapStorageUrl, fromWamPath, toWamPath, mapUrl, apiToken);
+      if (copied === 'copied') return 'copied';
+      // Map-storage refused (412): a file appeared at the new address meanwhile. Treat it like any existing file.
     }
 
     const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
@@ -490,7 +505,7 @@ async function readWamMapUrl(
  * - The file is missing otherwise: a fresh one is written.
  * - Storage could not say whether the file exists: nothing is written.
  *
- * Map-storage has no create-only write, so creating or copying a file happens under a per-room database lock, after
+ * Creating or copying a file is create-only (If-None-Match: *) and happens under a per-room database lock, after
  * looking for the file again: a file another save created in the meantime is kept (CodeRabbit, Orbit #1116).
  */
 export async function syncRoomWam(args: {
@@ -520,7 +535,8 @@ export async function syncRoomWam(args: {
     if (justBefore === 'unknown') return 'skipped';
     if (justBefore === 'present') return alignExisting();
 
-    await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
+    const written = await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
+    if (written === 'exists') return alignExisting();
     return 'created';
   });
 }
