@@ -162,6 +162,34 @@ describe('changing the map', () => {
   });
 });
 
+describe('a swap that did not reach storage', () => {
+  it('is finished by the next save of the same map, because the file is asked, not the database', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    let failPatch = true;
+    global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (failPatch && (init?.method ?? '').toUpperCase() === 'PATCH') {
+        failPatch = false;
+        return new Response('boom', { status: 500 });
+      }
+      return storage.handler(url, init);
+    }) as unknown as typeof fetch;
+
+    // First save: the database commits map B, storage refuses the swap, the details are still saved.
+    expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
+    expect(storage.read(WAM_PATH)?.mapUrl).toBe(OLD_MAP);
+
+    // Second save of B: the database already says B, but the file still says A, so the swap is retried.
+    existing = roomRow({ mapUrl: NEW_MAP });
+    expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
+    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP));
+
+    // Third save: in sync, nothing written.
+    storage.calls.length = 0;
+    expect((await save({ mapUrl: NEW_MAP, description: 'In sync now' })).status).toBe(200);
+    expect(storage.writes()).toEqual([]);
+  });
+});
+
 describe('rooms that have no overlay yet, and rooms that are renamed', () => {
   it('creates the overlay when none exists, as before', async () => {
     storage = fakeMapStorage();
@@ -184,6 +212,19 @@ describe('rooms that have no overlay yet, and rooms that are renamed', () => {
     expect((await save({ slug: 'lounge-two', mapUrl: NEW_MAP })).status).toBe(200);
     expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished(NEW_MAP));
     expect(storage.read(WAM_PATH)).toEqual(furnished());
+  });
+
+  it('an overlay that another save creates at the new place while this save runs is kept', async () => {
+    const theirs = { ...furnished(), entities: { 'table-9': { x: 1, y: 1, prefabRef: { collectionName: 'OfficeCollection', id: 'table' } } } };
+    let looksAtNewPlace = 0;
+    storage.hooks.beforeRequest = (call) => {
+      if (call.method === 'HEAD' && call.path === RENAMED_WAM_PATH && ++looksAtNewPlace === 2) {
+        storage.seed(RENAMED_WAM_PATH, theirs);
+      }
+    };
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.writes()).toEqual([]);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(theirs);
   });
 
   it('renaming onto a place that already has an overlay does not overwrite it', async () => {

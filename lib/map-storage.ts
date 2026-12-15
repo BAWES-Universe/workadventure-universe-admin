@@ -292,20 +292,46 @@ export async function copyWamFile(
 }
 
 export type WamSyncResult =
-  | 'unchanged' // the map did not change: nothing was written
+  | 'unchanged' // the file already points at this map: nothing was written
   | 'map-swapped' // same file, new map link, placed items kept
   | 'created' // there was no file: a fresh one was written
   | 'copied' // the room moved to a new path: its items were copied there
   | 'skipped'; // storage could not say what exists: nothing was written
 
+/** The map link inside a stored WAM file, or undefined when storage could not give the file. */
+async function readWamMapUrl(
+  publicMapStorageUrl: string,
+  wamPath: string,
+  apiToken: string
+): Promise<string | undefined> {
+  try {
+    const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+    const response = await fetch(`${baseUrl}/${wamPath}`, {
+      method: 'GET',
+      headers: { 'Authorization': `Bearer ${apiToken}` },
+    });
+    if (!response.ok) return undefined;
+    const wam = (await response.json()) as { mapUrl?: unknown };
+    return typeof wam.mapUrl === 'string' ? wam.mapUrl : undefined;
+  } catch (error) {
+    console.error('Error reading WAM file map link:', error);
+    return undefined;
+  }
+}
+
 /**
  * Brings a room's WAM file in line with a saved room, without ever replacing what people placed in the editor.
  *
- * - The file exists and the map did not change: nothing is written (a save of the description must not touch it).
- * - The file exists and the map changed: only the map link is swapped (atomic patch).
+ * - The file exists and already points at the room's map: nothing is written. The file itself is asked, never the
+ *   database: a save that committed a new map but failed to reach storage is retried by the next save (CodeRabbit,
+ *   Orbit #1116).
+ * - The file exists and points elsewhere: only the map link is swapped (atomic patch).
  * - The file is missing and the room was renamed: the old file's contents are copied to the new path.
  * - The file is missing otherwise: a fresh one is written.
  * - Storage could not say whether the file exists: nothing is written.
+ *
+ * Map-storage has no create-only write, so the file is looked for again right before a copy or a create: a file that
+ * appeared in the meantime is kept. That narrows the window to one round trip; it cannot close it.
  */
 export async function syncRoomWam(args: {
   publicMapStorageUrl: string;
@@ -315,29 +341,37 @@ export async function syncRoomWam(args: {
   /** Where the room's file was before this save, when the room's place changed. */
   previousWamPath?: string;
   mapUrl: string;
-  mapChanged: boolean;
 }): Promise<WamSyncResult> {
-  const { publicMapStorageUrl, apiToken, playUrl, wamPath, previousWamPath, mapUrl, mapChanged } = args;
+  const { publicMapStorageUrl, apiToken, playUrl, wamPath, previousWamPath, mapUrl } = args;
+
+  const alignExisting = async (): Promise<WamSyncResult> => {
+    const current = await readWamMapUrl(publicMapStorageUrl, wamPath, apiToken);
+    if (current === undefined) return 'skipped';
+    if (current === mapUrl) return 'unchanged';
+    await patchWamMapUrl(publicMapStorageUrl, wamPath, mapUrl, apiToken);
+    return 'map-swapped';
+  };
 
   const state = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
   if (state === 'unknown') return 'skipped';
+  if (state === 'present') return alignExisting();
 
-  if (state === 'present') {
-    if (!mapChanged) return 'unchanged';
-    await patchWamMapUrl(publicMapStorageUrl, wamPath, mapUrl, apiToken);
-    return 'map-swapped';
-  }
-
+  let copyFrom: string | undefined;
   if (previousWamPath && previousWamPath !== wamPath) {
     const previous = await checkWamState(publicMapStorageUrl, previousWamPath, apiToken);
     if (previous === 'unknown') return 'skipped';
-    if (previous === 'present') {
-      await copyWamFile(publicMapStorageUrl, previousWamPath, wamPath, mapUrl, apiToken);
-      return 'copied';
-    }
+    if (previous === 'present') copyFrom = previousWamPath;
   }
 
+  // Last look before writing a new file: if another save created it meanwhile, keep that one.
+  const justBefore = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
+  if (justBefore === 'unknown') return 'skipped';
+  if (justBefore === 'present') return alignExisting();
+
+  if (copyFrom) {
+    await copyWamFile(publicMapStorageUrl, copyFrom, wamPath, mapUrl, apiToken);
+    return 'copied';
+  }
   await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
   return 'created';
 }
-

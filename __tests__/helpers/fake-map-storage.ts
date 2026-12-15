@@ -62,6 +62,10 @@ export function fakeMapStorage(initial: Record<string, unknown> = {}) {
     calls,
     hooks,
     read: (path: string) => (files.has(path) ? (JSON.parse(files.get(path) as string) as StoredWam) : undefined),
+    /** Another save creates a file, outside of the request being tested. */
+    seed: (path: string, wam: unknown) => {
+      files.set(path, JSON.stringify(wam));
+    },
     /** The editor places something: changes the file the way the map editor does, outside of Orbit. */
     editorEdit: (path: string, change: (wam: StoredWam) => void) => {
       const wam = JSON.parse(files.get(path) as string);

@@ -508,7 +508,7 @@ export async function PATCH(
     
     // Keep the room's editable layer (its WAM file in map-storage) in line with the saved room.
     // Saving details must never replace what people placed in the map editor (#1109): the file is only written when the
-    // map really changed (and then only its map link is swapped), when the room has no file yet, or when a rename moved
+    // file does not already point at the room's map (and then only its map link is swapped), when the room has no file yet, or when a rename moved
     // the room to a new path (its items are copied there). Anything that fails is logged and the saved room is returned.
     const slugChanged = existing.slug !== room.slug;
     if (room.mapUrl && (mapUrl !== undefined || slugChanged)) {
@@ -544,7 +544,6 @@ export async function PATCH(
             wamPath,
             previousWamPath,
             mapUrl: room.mapUrl,
-            mapChanged: mapUrl !== undefined && mapUrl !== existing.mapUrl,
           });
           
           if (synced === 'skipped') {
