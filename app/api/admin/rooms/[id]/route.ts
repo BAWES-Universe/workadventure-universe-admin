@@ -461,53 +461,6 @@ export async function PATCH(
     }
     // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
     
-    // A rename moves the room to a new address in map-storage. Its placed items are carried there BEFORE the new name is
-    // saved, so a visit to the new address can never meet an empty overlay, and a failure leaves the old name in place.
-    if (data.slug !== undefined && data.slug !== existing.slug) {
-      const storageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
-      const storageToken = process.env.MAP_STORAGE_API_TOKEN;
-      const playUrl = process.env.PLAY_URL;
-      const carriedMapUrl = mapUrl ?? existing.mapUrl;
-      if (storageUrl && storageToken && playUrl && carriedMapUrl) {
-        let domain: string;
-        if (process.env.DEFAULT_DOMAIN) {
-          domain = process.env.DEFAULT_DOMAIN;
-        } else {
-          try {
-            domain = new URL(playUrl).hostname;
-          } catch {
-            domain = 'workadventure.localhost';
-          }
-        }
-        const universeSlug = existing.world.universe.slug;
-        let carried: string;
-        try {
-          carried = await carryOverlayToNewPath({
-            publicMapStorageUrl: storageUrl,
-            apiToken: storageToken,
-            fromWamPath: getWamPath(domain, universeSlug, existing.world.slug, existing.slug),
-            toWamPath: getWamPath(domain, universeSlug, existing.world.slug, data.slug),
-            mapUrl: carriedMapUrl,
-          });
-        } catch (carryError) {
-          console.error('Failed to move the room items to the new address:', carryError);
-          carried = 'skipped';
-        }
-        if (carried === 'conflict') {
-          return NextResponse.json(
-            { error: 'A room that used this name earlier left different placed items at that address. Nothing was changed. Choose another name.' },
-            { status: 409 }
-          );
-        }
-        if (carried === 'skipped') {
-          return NextResponse.json(
-            { error: "Couldn't move this room's placed items to its new name right now. Nothing was changed. Try again." },
-            { status: 503 }
-          );
-        }
-      }
-    }
-    
     const updateData: any = {};
     if (data.slug !== undefined) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
@@ -520,7 +473,7 @@ export async function PATCH(
     }
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
     
-    const room = await prisma.room.update({
+    const saveRoom = () => prisma.room.update({
       where: { id },
       data: updateData,
       include: {
@@ -557,6 +510,69 @@ export async function PATCH(
         },
       },
     });
+    let room: Awaited<ReturnType<typeof saveRoom>> | undefined;
+
+    // A rename moves the room to a new address in map-storage. Its placed items are carried there BEFORE the new name is
+    // saved, so a visit to the new address can never meet an empty overlay, and a failure leaves the old name in place.
+    // The new address stays reserved (its lock held) until the new name is saved, and the name is looked at again once
+    // the lock is held, so two rooms racing for one name cannot leave the loser's furniture at the winner's address.
+    const storageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
+    const storageToken = process.env.MAP_STORAGE_API_TOKEN;
+    const playUrl = process.env.PLAY_URL;
+    const carriedMapUrl = mapUrl ?? existing.mapUrl;
+    if (data.slug !== undefined && data.slug !== existing.slug && storageUrl && storageToken && playUrl && carriedMapUrl) {
+      let domain: string;
+      if (process.env.DEFAULT_DOMAIN) {
+        domain = process.env.DEFAULT_DOMAIN;
+      } else {
+        try {
+          domain = new URL(playUrl).hostname;
+        } catch {
+          domain = 'workadventure.localhost';
+        }
+      }
+      const universeSlug = existing.world.universe.slug;
+      const newSlug = data.slug;
+      let carried: Awaited<ReturnType<typeof carryOverlayToNewPath<Awaited<ReturnType<typeof saveRoom>>>>>;
+      try {
+        carried = await carryOverlayToNewPath({
+          publicMapStorageUrl: storageUrl,
+          apiToken: storageToken,
+          roomId: existing.id,
+          fromWamPath: getWamPath(domain, universeSlug, existing.world.slug, existing.slug),
+          toWamPath: getWamPath(domain, universeSlug, existing.world.slug, newSlug),
+          mapUrl: carriedMapUrl,
+          isDestinationFree: async () =>
+            !(await prisma.room.findUnique({ where: { worldId_slug: { worldId: existing.worldId, slug: newSlug } } })),
+          commit: saveRoom,
+        });
+      } catch (carryError) {
+        console.error('Failed to move the room items to the new address:', carryError);
+        carried = { result: 'skipped' };
+      }
+      if (carried.result === 'taken') {
+        return NextResponse.json(
+          { error: 'Room with this slug already exists in this world' },
+          { status: 409 }
+        );
+      }
+      if (carried.result === 'conflict') {
+        return NextResponse.json(
+          { error: 'A room that used this name earlier left different placed items at that address. Nothing was changed. Choose another name.' },
+          { status: 409 }
+        );
+      }
+      if (carried.result === 'skipped') {
+        return NextResponse.json(
+          { error: "Couldn't move this room's placed items to its new name right now. Nothing was changed. Try again." },
+          { status: 503 }
+        );
+      }
+      if (carried.commitFailed) throw carried.commitFailed.error; // the name could not be saved: the usual error answer
+      room = carried.committed;
+    }
+
+    if (!room) room = await saveRoom();
     
     // Keep the room's editable layer (its WAM file in map-storage) in line with the saved room.
     // Saving details must never replace what people placed in the map editor (#1109): the file is only written when the

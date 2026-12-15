@@ -296,7 +296,7 @@ const sameLayer = (a: StoredWam, b: StoredWam) =>
 const layerHash = (wam: StoredWam) =>
   createHash('sha256').update(canonical([wam.entities ?? {}, wam.areas ?? []])).digest('hex');
 
-type RenameTag = { from: string; layer: string };
+type RenameTag = { from: string; layer: string; roomId: string };
 /** Adds the rename tag to a file's `vendor` field (free-form data nobody else reads), keeping what was there. */
 const withRenameTag = (vendor: unknown, tag: RenameTag) => ({
   ...(vendor && typeof vendor === 'object' && !Array.isArray(vendor) ? (vendor as Record<string, unknown>) : {}),
@@ -304,7 +304,9 @@ const withRenameTag = (vendor: unknown, tag: RenameTag) => ({
 });
 const renameTagOf = (wam: StoredWam): RenameTag | undefined => {
   const tag = (wam.vendor as { universeRenameCopy?: Partial<RenameTag> } | undefined)?.universeRenameCopy;
-  return tag && typeof tag.from === 'string' && typeof tag.layer === 'string' ? (tag as RenameTag) : undefined;
+  return tag && typeof tag.from === 'string' && typeof tag.layer === 'string' && typeof tag.roomId === 'string'
+    ? (tag as RenameTag)
+    : undefined;
 };
 
 /**
@@ -316,7 +318,8 @@ export async function copyWamFile(
   fromWamPath: string,
   toWamPath: string,
   externalMapUrl: string,
-  apiToken: string
+  apiToken: string,
+  roomId: string
 ): Promise<'copied' | 'exists'> {
   const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
   const read = await storageFetch(`${baseUrl}/${fromWamPath}`, {
@@ -335,12 +338,13 @@ export async function copyWamFile(
       // Create only: a file that appeared at the new address meanwhile is never replaced.
       'If-None-Match': '*',
     },
-    // The copy is tagged with where it came from and a fingerprint of what was copied, so a retry of the same rename
-    // can tell "my own copy, nobody has edited it" from "someone else's items" (Opus N1 on Orbit #1116).
+    // The copy is tagged with where it came from, a fingerprint of what was copied and the room that made it, so a
+    // retry of the same rename can tell "my own copy, nobody has edited it" from "someone else's items", also when an
+    // earlier room's copy was left behind by a deleted room (Opus N1, CodeRabbit on Orbit #1116).
     body: JSON.stringify({
       ...wam,
       mapUrl: externalMapUrl,
-      vendor: withRenameTag((wam as StoredWam).vendor, { from: fromWamPath, layer: layerHash(wam as StoredWam) }),
+      vendor: withRenameTag((wam as StoredWam).vendor, { from: fromWamPath, layer: layerHash(wam as StoredWam), roomId }),
     }),
   });
   if (write.status === 412) return 'exists';
@@ -370,6 +374,15 @@ export const WAM_CREATE_LOCK_HOLD_MS = 2 * 60_000;
 const WAM_LOCK_ATTEMPTS = 4;
 const WAM_LOCK_PAUSE_MS = 250;
 
+/**
+ * Most lock holders at once in one process. A holder keeps one database connection while it talks to storage, and
+ * Orbit's pool is small (10), so first visits to ten different rooms with a slow storage could otherwise take every
+ * connection and make unrelated queries wait (CodeRabbit on Orbit #1116). Past this many, a request is told "busy" at
+ * once, without touching the database, exactly like a busy room.
+ */
+export const WAM_LOCK_MAX_HOLDERS = 3;
+let wamLockHolders = 0;
+
 export async function withWamCreateLock<T>(
   wamPath: string,
   work: () => Promise<T>,
@@ -379,15 +392,23 @@ export async function withWamCreateLock<T>(
   const pauseMs = Math.max(0, options.pauseMs ?? WAM_LOCK_PAUSE_MS);
   const { prisma } = await import('@/lib/db'); // loaded when needed, so scripts that only read WAM paths need no database
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    const result = await prisma.$transaction(
-      async (tx) => {
-        const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`
-          SELECT pg_try_advisory_xact_lock(hashtextextended(${`wam-create:${wamPath}`}, 0)) AS locked`;
-        if (!rows[0]?.locked) return WAM_ROOM_BUSY;
-        return work();
-      },
-      { maxWait: 2_000, timeout: WAM_CREATE_LOCK_HOLD_MS }
-    );
+    let result: T | typeof WAM_ROOM_BUSY = WAM_ROOM_BUSY;
+    if (wamLockHolders < WAM_LOCK_MAX_HOLDERS) {
+      wamLockHolders++;
+      try {
+        result = await prisma.$transaction(
+          async (tx) => {
+            const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+              SELECT pg_try_advisory_xact_lock(hashtextextended(${`wam-create:${wamPath}`}, 0)) AS locked`;
+            if (!rows[0]?.locked) return WAM_ROOM_BUSY;
+            return work();
+          },
+          { maxWait: 2_000, timeout: WAM_CREATE_LOCK_HOLD_MS }
+        );
+      } finally {
+        wamLockHolders--;
+      }
+    }
     if (result !== WAM_ROOM_BUSY) return result as T;
     if (attempt < attempts) await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
   }
@@ -450,6 +471,13 @@ export type RenameCarryResult =
   | 'nothing-to-move' // the old address has no overlay, or nothing was placed in it
   | 'skipped'; // storage could not say: nothing was written, and the rename must not go ahead
 
+/** What a rename came to. `committed` is the saved room once the new name was saved; `commitFailed` if saving it threw. */
+export type RenameOutcome<T> = {
+  result: RenameCarryResult | 'taken'; // 'taken': another room got the new name first. Only 'conflict', 'skipped' and 'taken' save nothing.
+  committed?: T;
+  commitFailed?: { error: unknown };
+};
+
 /**
  * Moves a room's placed items to its new address BEFORE the new name is saved, so that nobody can visit the new address
  * and get an empty overlay in between (GPT review of Orbit #1116). The old overlay is never edited or deleted.
@@ -460,66 +488,87 @@ export type RenameCarryResult =
  * - New address has the same placed items (an earlier try of this rename): nothing to do.
  * - New address has different placed items (renaming back to an earlier name, or onto an earlier room's name): the
  *   rename is refused ('conflict'), because silently keeping either side would hide the other's edits.
- * A room whose lock is busy, or storage that cannot answer, gives 'skipped'. Runs under the same per-room create lock as every other creator, for the new address.
+ *
+ * The new address is reserved for the whole rename: everything runs under that address's create lock, which is held
+ * until `commit` (saving the new name) has finished. Once the lock is held, `isDestinationFree` is asked again, so a
+ * room that lost a race for the same name ('taken') never writes its furniture to the winner's address (CodeRabbit).
+ * A room whose lock is busy, or storage that cannot answer, gives 'skipped'.
  */
-export async function carryOverlayToNewPath(args: {
+export async function carryOverlayToNewPath<T>(args: {
   publicMapStorageUrl: string;
   apiToken: string;
+  /** The room being renamed: a retry by this same room may refresh its own untouched copy, no other room may. */
+  roomId: string;
   fromWamPath: string;
   toWamPath: string;
   mapUrl: string;
-}): Promise<RenameCarryResult> {
-  const { publicMapStorageUrl, apiToken, fromWamPath, toWamPath, mapUrl } = args;
-  if (fromWamPath === toWamPath) return 'nothing-to-move';
+  /** Asked once the new address is reserved: is the new name still free? */
+  isDestinationFree?: () => Promise<boolean>;
+  /** Saves the new name. Runs while the new address is still reserved, after the items have been carried. */
+  commit: () => Promise<T>;
+}): Promise<RenameOutcome<T>> {
+  const { publicMapStorageUrl, apiToken, roomId, fromWamPath, toWamPath, mapUrl, isDestinationFree, commit } = args;
 
-  const fromState = await checkWamState(publicMapStorageUrl, fromWamPath, apiToken);
-  if (fromState === 'unknown') return 'skipped';
-  if (fromState === 'missing') {
-    // The old room never had an overlay, so nothing is moved. The new address is still looked at: furniture left there
-    // by an earlier room must not be taken over silently (Opus L1 on the re-read), so a furnished address is refused.
-    const lookedAt = await withWamCreateLock<RenameCarryResult>(toWamPath, async () => {
+  const finish = async (result: Exclude<RenameCarryResult, 'conflict' | 'skipped'>): Promise<RenameOutcome<T>> => {
+    try {
+      return { result, committed: await commit() };
+    } catch (error) {
+      return { result, commitFailed: { error } };
+    }
+  };
+
+  const carried = await withWamCreateLock<RenameOutcome<T>>(toWamPath, async () => {
+    if (isDestinationFree && !(await isDestinationFree())) return { result: 'taken' };
+    if (fromWamPath === toWamPath) return finish('nothing-to-move');
+
+    const fromState = await checkWamState(publicMapStorageUrl, fromWamPath, apiToken);
+    if (fromState === 'unknown') return { result: 'skipped' };
+    if (fromState === 'missing') {
+      // The old room never had an overlay, so nothing is moved. The new address is still looked at: furniture left there
+      // by an earlier room must not be taken over silently (Opus L1 on the re-read), so a furnished address is refused.
       const toState = await checkWamState(publicMapStorageUrl, toWamPath, apiToken);
-      if (toState === 'unknown') return 'skipped';
-      if (toState === 'missing') return 'nothing-to-move';
+      if (toState === 'unknown') return { result: 'skipped' };
+      if (toState === 'missing') return finish('nothing-to-move');
       const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
-      if (!destination) return 'skipped';
-      return isPristine(destination) ? 'nothing-to-move' : 'conflict';
-    });
-    return lookedAt === WAM_ROOM_BUSY ? 'skipped' : lookedAt;
-  }
+      if (!destination) return { result: 'skipped' };
+      return isPristine(destination) ? finish('nothing-to-move') : { result: 'conflict' };
+    }
 
-  const carried = await withWamCreateLock<RenameCarryResult>(toWamPath, async () => {
-    const source = await readWam(publicMapStorageUrl, fromWamPath, apiToken);
-    if (!source) return 'skipped';
+    let source = await readWam(publicMapStorageUrl, fromWamPath, apiToken);
+    if (!source) return { result: 'skipped' };
 
     const toState = await checkWamState(publicMapStorageUrl, toWamPath, apiToken);
-    if (toState === 'unknown') return 'skipped';
+    if (toState === 'unknown') return { result: 'skipped' };
     if (toState === 'missing') {
       // Nothing placed in the old room and nothing at the new address: no empty file is made there.
-      if (isPristine(source)) return 'nothing-to-move';
-      const copied = await copyWamFile(publicMapStorageUrl, fromWamPath, toWamPath, mapUrl, apiToken);
-      if (copied === 'copied') return 'copied';
-      // Map-storage refused (412): a file appeared at the new address meanwhile. Treat it like any existing file.
+      if (isPristine(source)) return finish('nothing-to-move');
+      const copied = await copyWamFile(publicMapStorageUrl, fromWamPath, toWamPath, mapUrl, apiToken, roomId);
+      if (copied === 'copied') return finish('copied');
+      // Map-storage refused (412): a file appeared at the new address meanwhile. Treat it like any existing file, with
+      // the old room read again: an editor may have changed it since the first read (CodeRabbit on Orbit #1116).
+      source = await readWam(publicMapStorageUrl, fromWamPath, apiToken);
+      if (!source) return { result: 'skipped' };
     }
 
     const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
-    if (!destination) return 'skipped';
+    if (!destination) return { result: 'skipped' };
     // An empty old room and an empty new address: nothing to do.
-    if (isPristine(source) && isPristine(destination)) return 'nothing-to-move';
+    if (isPristine(source) && isPristine(destination)) return finish('nothing-to-move');
 
     // What may be written into the destination, and when:
     // - it is empty: fill it;
-    // - it is this room's own earlier copy that nobody has edited since (its tag names the old address and its
-    //   fingerprint still matches): refresh it with the old room's current items, which may be none at all (an editor
-    //   removed the last item since). A retried rename whose first try copied but did not finish must not be
+    // - it is this room's own earlier copy that nobody has edited since (its tag names this room, the old address, and
+    //   its fingerprint still matches): refresh it with the old room's current items, which may be none at all (an
+    //   editor removed the last item since). A retried rename whose first try copied but did not finish must not be
     //   refused, nor bring back removed items, just because the old room was edited in between (Opus N1, GPT);
     // - it is the same items already: nothing to do;
-    // - anything else is somebody's own items: refuse.
+    // - anything else is somebody's own items, or a copy left by another room (even a deleted one): refuse.
     const tag = renameTagOf(destination);
-    const untouchedCopy = tag !== undefined && tag.from === fromWamPath && tag.layer === layerHash(destination);
+    const untouchedCopy =
+      tag !== undefined && tag.roomId === roomId && tag.from === fromWamPath && tag.layer === layerHash(destination);
     if (!isPristine(destination)) {
-      if (sameLayer(source, destination)) return 'kept';
-      if (!untouchedCopy) return 'conflict';
+      if (sameLayer(source, destination)) return finish('kept');
+      if (!untouchedCopy) return { result: 'conflict' };
     }
 
     const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
@@ -535,16 +584,16 @@ export async function carryOverlayToNewPath(args: {
         { op: 'replace', path: '/areas', value: source.areas ?? [] },
         { op: 'replace', path: '/entityCollections', value: source.entityCollections ?? [] },
         { op: 'replace', path: '/mapUrl', value: mapUrl },
-        { op: 'add', path: '/vendor', value: withRenameTag(destination.vendor, { from: fromWamPath, layer: layerHash(source) }) },
+        { op: 'add', path: '/vendor', value: withRenameTag(destination.vendor, { from: fromWamPath, layer: layerHash(source), roomId }) },
       ]),
     });
-    if (response.ok) return 'filled';
+    if (response.ok) return finish('filled');
     // The check inside the patch failed if someone placed an item meanwhile: theirs stays.
     const again = await readWam(publicMapStorageUrl, toWamPath, apiToken);
-    if (again && !isPristine(again)) return sameLayer(source, again) ? 'kept' : 'conflict';
+    if (again && !isPristine(again)) return sameLayer(source, again) ? finish('kept') : { result: 'conflict' };
     throw new Error(`Failed to fill WAM file: ${response.status} ${response.statusText}`);
   });
-  return carried === WAM_ROOM_BUSY ? 'skipped' : carried;
+  return carried === WAM_ROOM_BUSY ? { result: 'skipped' } : carried;
 }
 
 export type WamSyncResult =

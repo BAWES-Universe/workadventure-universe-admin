@@ -361,10 +361,12 @@ describe('two requests creating the same overlay at the same time', () => {
 
   it('every request to storage carries a time limit, so a stuck storage cannot keep the lock for long', async () => {
     await save({ slug: 'lounge-two', mapUrl: NEW_MAP }); // copies the overlay (a GET and a PUT) to the new place
-    await save({ mapUrl: OLD_MAP }); // swaps the map link (a PATCH)
+    await save({ mapUrl: NEW_MAP }); // the original room is saved with the other map: swaps its map link (a PATCH)
     expect(storage.limitedMethods.length).toBeGreaterThan(0);
     expect(storage.limitedMethods.every((entry) => entry.endsWith(':true'))).toBe(true);
-    expect(storage.limitedMethods.some((entry) => entry.startsWith('PUT'))).toBe(true);
+    expect(storage.limitedMethods).toContain('PUT:true');
+    expect(storage.limitedMethods).toContain('PATCH:true'); // a swap really happened, and it carried a limit too
+    expect(storage.read(WAM_PATH)).toMatchObject({ mapUrl: NEW_MAP });
   });
 
   it('a room that is busy being created is answered at once: the caller gets "skipped" and nothing is written', async () => {
@@ -418,12 +420,15 @@ describe('a rename and a visit at the same time (GPT review of #1116)', () => {
     });
 
   it('a visit the moment the new name is saved finds the furniture already there, not an empty overlay', async () => {
+    let visit: Promise<string> | undefined;
     db.room.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
-      // The new name is committed; a first visit to the new address happens right now.
-      if (data.slug) expect(await visitNewPlace()).toBe('present');
+      // The new name is being committed; a first visit to the new address happens right now. The new address is still
+      // reserved, so the visit waits its few short tries and comes in once the rename lets go.
+      if (data.slug) visit = visitNewPlace();
       return { ...existing, ...data };
     });
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(await visit).toBe('present');
     expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished());
   });
 
@@ -481,6 +486,68 @@ describe('a rename and a visit at the same time (GPT review of #1116)', () => {
     global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
     expect(db.room.update).toHaveBeenCalled();
+  });
+});
+
+describe('a rename reserves the new address until the new name is saved (CodeRabbit on #1116)', () => {
+  it('the new name is saved while the new address is still locked, so nobody can write there in between', async () => {
+    let lockedWhileSaving: boolean | undefined;
+    db.room.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
+      if (data.slug) lockedWhileSaving = mockHeldLocks.has(`wam-create:${RENAMED_WAM_PATH}`);
+      return { ...existing, ...data };
+    });
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(lockedWhileSaving).toBe(true);
+    expect(mockHeldLocks.size).toBe(0); // and let go afterwards
+  });
+
+  it('a room that lost the race for the name writes nothing: the winner got it while this one waited for the lock', async () => {
+    // The first look (before the lock) finds the name free; by the time the lock is held another room has taken it.
+    let nameLooks = 0;
+    db.room.findUnique.mockImplementation(async ({ where }: { where: { id?: string; worldId_slug?: unknown } }) => {
+      if (where.id) return existing;
+      nameLooks += 1;
+      return nameLooks === 1 ? null : { id: 'room-2', slug: 'lounge-two' };
+    });
+    const response = await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+    expect(response.status).toBe(409);
+    expect(db.room.update).not.toHaveBeenCalled();
+    expect(storage.writes()).toEqual([]); // no copy at the winner's address
+    expect(storage.read(RENAMED_WAM_PATH)).toBeUndefined();
+  });
+
+  it('a room with no overlay that wins the name is not left with the loser\'s furniture', async () => {
+    // Room 2 (no overlay) takes the name while room 1 (furnished) is looking. Room 1 is refused before it copies.
+    storage = fakeMapStorage({ [WAM_PATH]: furnished() });
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    let nameLooks = 0;
+    db.room.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => {
+      if (where.id) return existing;
+      nameLooks += 1;
+      return nameLooks === 1 ? null : { id: 'room-2' };
+    });
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+    expect(storage.read(RENAMED_WAM_PATH)).toBeUndefined();
+  });
+});
+
+describe('a copy that storage refuses is filled from the old room read again (CodeRabbit on #1116)', () => {
+  it('an item the editor removed meanwhile does not come back through the fallback', async () => {
+    // The copy is refused because an empty file appeared at the new place; at that very moment the editor removes
+    // everything from the old room. The fallback must use the old room as it is now, not as it was read earlier.
+    const empty = { ...furnished(), entities: {}, areas: [] };
+    storage.hooks.slow = async () => {
+      storage.hooks.slow = undefined;
+      storage.seed(RENAMED_WAM_PATH, empty);
+      storage.editorEdit(WAM_PATH, (wam) => {
+        wam.entities = {};
+        wam.areas = [];
+      });
+    };
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.refused).toEqual([RENAMED_WAM_PATH]);
+    expect(storage.read(RENAMED_WAM_PATH)?.entities).toEqual({});
+    expect(storage.read(RENAMED_WAM_PATH)?.areas).toEqual([]);
   });
 });
 
@@ -596,6 +663,25 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
         Object.assign(wam.entities, chair('chair-new'));
       });
       expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+    });
+
+    it('a copy left behind by ANOTHER room (for instance one that was deleted) is not refreshed by this room: 409', async () => {
+      db.room.update.mockRejectedValueOnce(new Error('database down'));
+      await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+      // The copy was made by room-1; pretend it was made by a room that has since been deleted.
+      storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+        wam.vendor = { universeRenameCopy: { ...(wam.vendor as { universeRenameCopy: object }).universeRenameCopy, roomId: 'room-9' } };
+      });
+      storage.editorEdit(WAM_PATH, (wam) => {
+        Object.assign(wam.entities, chair('chair-new'));
+      });
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+      expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {})).toEqual(['chair-1']); // nothing was overwritten
+    });
+
+    it('the copy names the room that made it', async () => {
+      await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+      expect((storage.read(RENAMED_WAM_PATH)?.vendor as { universeRenameCopy: { roomId: string } }).universeRenameCopy.roomId).toBe('room-1');
     });
 
     it('an edit that lands in the copy right before the refresh is kept (the refresh is one atomic patch)', async () => {
