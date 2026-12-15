@@ -519,12 +519,39 @@ export async function carryOverlayToNewPath<T>(args: {
 }): Promise<RenameOutcome<T>> {
   const { publicMapStorageUrl, apiToken, roomId, fromWamPath, toWamPath, mapUrl, isDestinationFree, commit } = args;
 
-  const finish = async (result: Exclude<RenameCarryResult, 'conflict' | 'skipped'>): Promise<RenameOutcome<T>> => {
+  // The copy's tag means "made by a rename that has not been saved yet". Once the new name is saved the tag is taken
+  // off again (best effort, one atomic patch that only changes `vendor`), so what stays behind after a rename that
+  // FAILED to save is recognisable: a new room is never created on top of it (CodeRabbit on Orbit #1116).
+  const clearTag = async () => {
     try {
-      return { result, committed: await commit() };
+      const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
+      const tag = destination ? renameTagOf(destination) : undefined;
+      if (!destination || !tag || tag.roomId !== roomId || tag.from !== fromWamPath) return;
+      const { universeRenameCopy: _pending, ...rest } = destination.vendor as Record<string, unknown>;
+      const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+      const response = await storageFetch(`${baseUrl}/${toWamPath}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify([
+          { op: 'test', path: '/vendor', value: destination.vendor },
+          { op: 'replace', path: '/vendor', value: rest },
+        ]),
+      });
+      if (!response.ok) console.warn(`Could not take the rename tag off ${toWamPath}: ${response.status}`);
+    } catch (error) {
+      console.warn('Could not take the rename tag off the new address:', error);
+    }
+  };
+
+  const finish = async (result: Exclude<RenameCarryResult, 'conflict' | 'skipped'>): Promise<RenameOutcome<T>> => {
+    let committed: T;
+    try {
+      committed = await commit();
     } catch (error) {
       return { result, commitFailed: { error } };
     }
+    if (result === 'copied' || result === 'filled' || result === 'kept') await clearTag();
+    return { result, committed };
   };
 
   const carried = await withWamCreateLock<RenameOutcome<T>>(toWamPath, async () => {
@@ -604,6 +631,24 @@ export async function carryOverlayToNewPath<T>(args: {
     throw new Error(`Failed to fill WAM file: ${response.status} ${response.statusText}`);
   });
   return carried === WAM_ROOM_BUSY ? { result: 'skipped' } : carried;
+}
+
+/**
+ * Does the address hold a copy that a rename made and never finished saving (it still has the rename tag)? A new room
+ * must not be created on top of it: it would show the other room's furniture. 'unknown': storage could not say.
+ */
+export async function renameLeftoverAt(args: {
+  publicMapStorageUrl: string;
+  apiToken: string;
+  wamPath: string;
+}): Promise<'none' | 'leftover' | 'unknown'> {
+  const { publicMapStorageUrl, apiToken, wamPath } = args;
+  const state = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
+  if (state === 'unknown') return 'unknown';
+  if (state === 'missing') return 'none';
+  const wam = await readWam(publicMapStorageUrl, wamPath, apiToken);
+  if (!wam) return 'unknown';
+  return renameTagOf(wam) ? 'leftover' : 'none';
 }
 
 export type WamSyncResult =

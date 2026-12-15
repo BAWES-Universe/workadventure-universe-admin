@@ -578,6 +578,57 @@ describe('creating a room and renaming a room to the same name (Opus L1 on #1116
   });
 });
 
+describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)', () => {
+  const create = (slug: string) =>
+    createRoom(
+      new NextRequest('http://localhost:3333/api/admin/rooms', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test-admin-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ worldId: '8c6f0f64-6d8e-4a53-9f0b-6f3a1d3f0a10', slug, name: 'Another room', mapUrl: OLD_MAP }),
+      })
+    );
+
+  it('a new room is not created on top of a copy whose rename failed to save: 409, nothing created', async () => {
+    db.room.update.mockRejectedValueOnce(new Error('database down'));
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBeGreaterThanOrEqual(500);
+    expect(storage.read(RENAMED_WAM_PATH)).toBeDefined(); // the copy stays (deleting it would delete shared resources)
+    const response = await create('lounge-two');
+    expect(response.status).toBe(409);
+    expect(db.room.create).not.toHaveBeenCalled();
+  });
+
+  it('a room with a name nobody used, or one with ordinary leftover furniture and no rename tag, is created as before', async () => {
+    expect((await create('brand-new')).status).toBe(201);
+    storage.seed(RENAMED_WAM_PATH, furnished());
+    expect((await create('lounge-two')).status).toBe(201); // old behaviour kept: only an unfinished rename copy is refused
+  });
+
+  it('when storage cannot say what is at the address, no room is created: 503', async () => {
+    storage.hooks.beforeRequest = () => undefined;
+    global.fetch = jest.fn(async () => new Response('down', { status: 503 })) as unknown as typeof fetch;
+    expect((await create('lounge-two')).status).toBe(503);
+    expect(db.room.create).not.toHaveBeenCalled();
+  });
+
+  it('a rename commits only if the room still has the name it was copied from; a second rename that lost the race gets 409', async () => {
+    // Another rename of this same room (to another name) was saved first, so the room no longer has the slug this request read.
+    db.room.update.mockImplementation(async ({ where }: { where: { id: string; slug?: string } }) => {
+      if (where.slug) throw Object.assign(new Error('Record to update not found'), { code: 'P2025' });
+      return existing;
+    });
+    const response = await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+    expect(response.status).toBe(409);
+    expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'room-1', slug: 'lounge' } }));
+    // What the stale rename copied is tagged as unfinished, so nobody can build a room on it either.
+    expect((await create('lounge-two')).status).toBe(409);
+  });
+
+  it('a save that is not a rename still updates by id alone', async () => {
+    await save({ description: 'Only the words change' });
+    expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'room-1' } }));
+  });
+});
+
 describe('a copy that storage refuses is filled from the old room read again (CodeRabbit on #1116)', () => {
   it('an item the editor removed meanwhile does not come back through the fallback', async () => {
     // The copy is refused because an empty file appeared at the new place; at that very moment the editor removes
@@ -726,9 +777,27 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
       expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {})).toEqual(['chair-1']); // nothing was overwritten
     });
 
-    it('the copy names the room that made it', async () => {
+    it('while the new name is not saved the copy names the room that made it; once it is saved the tag is taken off', async () => {
+      db.room.update.mockRejectedValueOnce(new Error('database down'));
       await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
       expect((storage.read(RENAMED_WAM_PATH)?.vendor as { universeRenameCopy: { roomId: string } }).universeRenameCopy.roomId).toBe('room-1');
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished());
+      expect(storage.read(RENAMED_WAM_PATH)?.vendor).toEqual({}); // the tag is gone, nothing else was in `vendor`
+    });
+
+    it('a tag that cannot be taken off (somebody changed `vendor` meanwhile) does not fail the rename and is left as it is', async () => {
+      // Right before the careful patch that removes the tag, somebody else changes `vendor`, so that patch is refused.
+      storage.hooks.beforeRequest = (call) => {
+        if (call.method === 'PATCH' && call.path === RENAMED_WAM_PATH) {
+          storage.hooks.beforeRequest = undefined;
+          storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+            wam.vendor = { ...(wam.vendor as object), access: 'members' };
+          });
+        }
+      };
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(storage.read(RENAMED_WAM_PATH)?.vendor).toMatchObject({ access: 'members', universeRenameCopy: { roomId: 'room-1' } });
     });
 
     it('an edit that lands in the copy right before the refresh is kept (the refresh is one atomic patch)', async () => {
@@ -835,11 +904,12 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
       expect(storage.writes()).toEqual([]);
     });
 
-    it('the tag is kept in the vendor field next to whatever was there, and nothing else about the file changes', async () => {
+    it('the tag sits in the vendor field next to whatever was there, is taken off again and nothing else about the file changes', async () => {
       storage = fakeMapStorage({ [WAM_PATH]: { ...furnished(), vendor: { access: 'members' } } });
       global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
       expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
-      expect(storage.read(RENAMED_WAM_PATH)?.vendor).toMatchObject({ access: 'members', universeRenameCopy: { from: WAM_PATH } });
+      // The tag is only there while the new name is not saved; what was in `vendor` before stays.
+      expect(storage.read(RENAMED_WAM_PATH)?.vendor).toEqual({ access: 'members' });
       expect(storage.read(WAM_PATH)?.vendor).toEqual({ access: 'members' }); // the old file is untouched
     });
   });

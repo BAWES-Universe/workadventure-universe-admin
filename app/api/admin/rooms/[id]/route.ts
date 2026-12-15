@@ -473,8 +473,12 @@ export async function PATCH(
     }
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
     
+    // A rename commits only if the room still has the name its items were copied from: a second rename of the same
+    // room that got in first leaves this one to fail here (409), not to move the room away from edits made at the other
+    // new address (CodeRabbit on Orbit #1116).
+    const isRename = data.slug !== undefined && data.slug !== existing.slug;
     const saveRoom = () => prisma.room.update({
-      where: { id },
+      where: isRename ? { id, slug: existing.slug } : { id },
       data: updateData,
       include: {
         world: {
@@ -559,7 +563,16 @@ export async function PATCH(
           { status: 503 }
         );
       }
-      if (carried.commitFailed) throw carried.commitFailed.error; // the name could not be saved: the usual error answer
+      if (carried.commitFailed) {
+        const failure = carried.commitFailed.error;
+        if (failure && typeof failure === 'object' && (failure as { code?: unknown }).code === 'P2025') {
+          return NextResponse.json(
+            { error: 'This room was renamed or removed while you were saving. Nothing was changed. Reload and try again.' },
+            { status: 409 }
+          );
+        }
+        throw failure; // the name could not be saved: the usual error answer
+      }
       room = carried.committed;
     }
 

@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
-import { getWamDomain, getWamPath, withWamCreateLock, WAM_ROOM_BUSY } from '@/lib/map-storage';
+import { getWamDomain, getWamPath, withWamCreateLock, renameLeftoverAt, WAM_ROOM_BUSY } from '@/lib/map-storage';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
 
 const createRoomSchema = z.object({
@@ -424,16 +424,36 @@ export async function POST(request: NextRequest) {
     // saves the new name: a rename that has just checked the name is free can never be followed by a room with the same
     // name, which would leave the rename's copy at that room's address (Opus L1 on Orbit #1116). A busy address: try again.
     const playUrl = process.env.PLAY_URL;
-    const created =
-      process.env.PUBLIC_MAP_STORAGE_URL && playUrl
-        ? await withWamCreateLock(
-            getWamPath(getWamDomain(playUrl), world.universe.slug, world.slug, data.slug),
-            createRoom
-          )
-        : await createRoom();
+    const storageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
+    const storageToken = process.env.MAP_STORAGE_API_TOKEN;
+    // A rename that failed to save its new name can leave its copy at that address (tagged, never deleted: deleting a
+    // map file also deletes the resources its areas share). A new room must not be created on top of it, or it would
+    // show the other room's furniture (CodeRabbit on Orbit #1116).
+    const wamPath = playUrl ? getWamPath(getWamDomain(playUrl), world.universe.slug, world.slug, data.slug) : undefined;
+    const check: { leftover: 'none' | 'leftover' | 'unknown' } = { leftover: 'none' };
+    const createUnlessLeftover = async () => {
+      if (storageUrl && storageToken && wamPath) {
+        check.leftover = await renameLeftoverAt({ publicMapStorageUrl: storageUrl, apiToken: storageToken, wamPath });
+        if (check.leftover !== 'none') return undefined;
+      }
+      return createRoom();
+    };
+    const created = storageUrl && playUrl && wamPath ? await withWamCreateLock(wamPath, createUnlessLeftover) : await createRoom();
     if (created === WAM_ROOM_BUSY) {
       return NextResponse.json(
         { error: "This name is being set up right now. Nothing was created. Try again in a moment." },
+        { status: 503 }
+      );
+    }
+    if (check.leftover === 'leftover') {
+      return NextResponse.json(
+        { error: 'A room that used this name earlier left placed items at that address. Nothing was created. Choose another name.' },
+        { status: 409 }
+      );
+    }
+    if (check.leftover === 'unknown' || !created) {
+      return NextResponse.json(
+        { error: "Couldn't check this name's address right now. Nothing was created. Try again in a moment." },
         { status: 503 }
       );
     }
