@@ -6,11 +6,14 @@
 import { NextRequest } from 'next/server';
 import { fakeMapStorage, STORAGE_URL } from '../../helpers/fake-map-storage';
 
+const mockLock = jest.fn();
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), update: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     worldMember: { findFirst: jest.fn() },
+    // The per-room create lock: the test database has no lock to take, so the work just runs (the lock call is recorded).
+    $transaction: jest.fn(async (work: (tx: unknown) => unknown) => work({ $executeRaw: (...args: unknown[]) => mockLock(...args) })),
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -85,6 +88,7 @@ beforeEach(() => {
   db.room.update.mockReset().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({ ...existing, ...data }));
   db.roomTemplateMap.findUnique.mockReset();
   db.worldMember.findFirst.mockReset();
+  mockLock.mockReset();
 });
 afterEach(() => {
   global.fetch = realFetch;
@@ -97,6 +101,7 @@ describe('saving room details keeps the editor items (Orbit #1109)', () => {
     expect(response.status).toBe(200);
     expect(storage.writes()).toEqual([]);
     expect(storage.read(WAM_PATH)).toEqual(furnished());
+    expect(mockLock).not.toHaveBeenCalled(); // no lock, no database work, when there is nothing to write
   });
 
   it('a save that sends the template of a template room and its unchanged map writes nothing', async () => {
@@ -198,11 +203,13 @@ describe('rooms that have no overlay yet, and rooms that are renamed', () => {
     expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
     expect(storage.writes().map((call) => call.method)).toEqual(['PUT']);
     expect(storage.read(WAM_PATH)).toMatchObject({ mapUrl: NEW_MAP, entities: {}, areas: [] });
+    expect(mockLock).toHaveBeenCalledTimes(1);
   });
 
   it('renaming the room copies its items to the new place instead of starting empty', async () => {
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
     expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+    expect(mockLock).toHaveBeenCalledTimes(1); // creating the copy happens under the per-room lock
     // The old overlay is never deleted or edited by a rename.
     expect(storage.read(WAM_PATH)).toEqual(furnished());
     expect(storage.writes().every((call) => call.path === RENAMED_WAM_PATH)).toBe(true);

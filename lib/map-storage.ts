@@ -1,3 +1,5 @@
+import { prisma } from '@/lib/db';
+
 /**
  * Map Storage Integration
  * 
@@ -291,6 +293,24 @@ export async function copyWamFile(
   }
 }
 
+
+/**
+ * Runs `work` while holding a database lock for one room's WAM path, so two saves of the same room can never both be
+ * creating (or copying into) the file at once. Map-storage has no create-only write, so this is what keeps a file that
+ * one save just created from being replaced by another save's delayed write. Callers look again for the file once they
+ * hold the lock. Every place in Orbit that creates a WAM file takes this lock; the map editor never creates one, it
+ * only edits files that exist.
+ */
+export async function withWamCreateLock<T>(wamPath: string, work: () => Promise<T>): Promise<T> {
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`wam-create:${wamPath}`}, 0))`;
+      return work();
+    },
+    { maxWait: 10_000, timeout: 30_000 }
+  );
+}
+
 export type WamSyncResult =
   | 'unchanged' // the file already points at this map: nothing was written
   | 'map-swapped' // same file, new map link, placed items kept
@@ -330,8 +350,8 @@ async function readWamMapUrl(
  * - The file is missing otherwise: a fresh one is written.
  * - Storage could not say whether the file exists: nothing is written.
  *
- * Map-storage has no create-only write, so the file is looked for again right before a copy or a create: a file that
- * appeared in the meantime is kept. That narrows the window to one round trip; it cannot close it.
+ * Map-storage has no create-only write, so creating or copying a file happens under a per-room database lock, after
+ * looking for the file again: a file another save created in the meantime is kept (CodeRabbit, Orbit #1116).
  */
 export async function syncRoomWam(args: {
   publicMapStorageUrl: string;
@@ -363,15 +383,17 @@ export async function syncRoomWam(args: {
     if (previous === 'present') copyFrom = previousWamPath;
   }
 
-  // Last look before writing a new file: if another save created it meanwhile, keep that one.
-  const justBefore = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
-  if (justBefore === 'unknown') return 'skipped';
-  if (justBefore === 'present') return alignExisting();
+  return withWamCreateLock(wamPath, async () => {
+    // Look again now that nobody else can be creating it: a file that appeared meanwhile is kept.
+    const justBefore = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
+    if (justBefore === 'unknown') return 'skipped';
+    if (justBefore === 'present') return alignExisting();
 
-  if (copyFrom) {
-    await copyWamFile(publicMapStorageUrl, copyFrom, wamPath, mapUrl, apiToken);
-    return 'copied';
-  }
-  await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
-  return 'created';
+    if (copyFrom) {
+      await copyWamFile(publicMapStorageUrl, copyFrom, wamPath, mapUrl, apiToken);
+      return 'copied';
+    }
+    await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
+    return 'created';
+  });
 }
