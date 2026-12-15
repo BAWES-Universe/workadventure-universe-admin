@@ -627,6 +627,28 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     expect(storage.read(RENAMED_WAM_PATH)).toMatchObject({ entities: {}, areas: [] });
   });
 
+  it('an edit that lands between reading the unfinished copy and emptying it stops the emptying: 503, nothing created, the edit stays (Opus, patch precondition)', async () => {
+    db.room.update.mockRejectedValueOnce(new Error('database down'));
+    await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+    // The copy was read as untouched; just before the emptying patch lands, somebody places an item and an area in it.
+    storage.hooks.beforeRequest = (call) => {
+      if (call.method === 'PATCH' && call.path === RENAMED_WAM_PATH) {
+        storage.hooks.beforeRequest = undefined;
+        storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+          Object.assign(wam.entities, { 'chair-theirs': { x: 9, y: 9, prefabRef: { collectionName: 'FurnitureCollection', id: 'chair' } } });
+        });
+      }
+    };
+    const response = await create('lounge-two', NEW_MAP);
+    expect(response.status).toBe(503);
+    expect(db.room.create).not.toHaveBeenCalled();
+    // The patch tested items, areas and the vendor block against what was read, so none of it was applied.
+    const stored = storage.read(RENAMED_WAM_PATH);
+    expect(Object.keys(stored?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-theirs']);
+    expect(stored?.mapUrl).toBe(OLD_MAP);
+    expect(stored?.vendor).toMatchObject({ universeRenameCopy: expect.anything() });
+  });
+
   it('a copy somebody has edited is not emptied: it is left as the leftover it is, as before', async () => {
     db.room.update.mockRejectedValueOnce(new Error('database down'));
     await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
