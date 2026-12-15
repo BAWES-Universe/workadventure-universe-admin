@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { safeWamExists, getWamUrl, getWamPath, ensureWamFile, syncRoomWam, carryOverlayToNewPath } from '@/lib/map-storage';
+import { safeWamExists, getWamUrl, getWamPath, ensureWamFile, syncRoomWam, carryOverlayToNewPath, getWamDomain } from '@/lib/map-storage';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -521,16 +521,7 @@ export async function PATCH(
     const playUrl = process.env.PLAY_URL;
     const carriedMapUrl = mapUrl ?? existing.mapUrl;
     if (data.slug !== undefined && data.slug !== existing.slug && storageUrl && storageToken && playUrl && carriedMapUrl) {
-      let domain: string;
-      if (process.env.DEFAULT_DOMAIN) {
-        domain = process.env.DEFAULT_DOMAIN;
-      } else {
-        try {
-          domain = new URL(playUrl).hostname;
-        } catch {
-          domain = 'workadventure.localhost';
-        }
-      }
+      const domain = getWamDomain(playUrl);
       const universeSlug = existing.world.universe.slug;
       const newSlug = data.slug;
       let carried: Awaited<ReturnType<typeof carryOverlayToNewPath<Awaited<ReturnType<typeof saveRoom>>>>>;

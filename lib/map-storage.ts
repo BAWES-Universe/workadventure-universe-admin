@@ -79,6 +79,16 @@ export function getWamPath(
   return `${domain}/${universe}/${world}/${room}/map.wam`;
 }
 
+/** The domain that room addresses in map-storage start with: DEFAULT_DOMAIN, else the host of PLAY_URL. */
+export function getWamDomain(playUrl: string): string {
+  if (process.env.DEFAULT_DOMAIN) return process.env.DEFAULT_DOMAIN;
+  try {
+    return new URL(playUrl).hostname;
+  } catch {
+    return 'workadventure.localhost';
+  }
+}
+
 /**
  * Checks if a WAM file exists in map-storage
  * Uses GET /maps endpoint to query the maps cache

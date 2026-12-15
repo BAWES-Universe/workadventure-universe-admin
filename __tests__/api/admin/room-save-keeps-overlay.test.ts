@@ -10,7 +10,8 @@ const mockLock = jest.fn();
 const mockHeldLocks = new Set<string>();
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findUnique: jest.fn(), update: jest.fn() },
+    room: { findUnique: jest.fn(), update: jest.fn(), create: jest.fn() },
+    world: { findUnique: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     worldMember: { findFirst: jest.fn() },
     // The per-room create lock, behaving like pg_try_advisory_xact_lock: a second request for the same key is told
@@ -39,6 +40,7 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 
 import { prisma } from '@/lib/db';
 import { PATCH } from '@/app/api/admin/rooms/[id]/route';
+import { POST as createRoom } from '@/app/api/admin/rooms/route';
 import { ensureWamFile } from '@/lib/map-storage';
 
 const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
@@ -109,6 +111,8 @@ beforeEach(() => {
     .mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? existing : null));
   // The saved row is the existing row with the sent changes applied, as the database would return it.
   db.room.update.mockReset().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({ ...existing, ...data }));
+  db.world.findUnique.mockReset().mockResolvedValue({ id: 'world-1', slug: 'main', universe: { id: 'uni-1', slug: 'acme', ownerId: 'owner-1' } });
+  db.room.create.mockReset().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({ ...existing, ...data, id: 'room-2' }));
   db.roomTemplateMap.findUnique.mockReset();
   db.worldMember.findFirst.mockReset();
   mockLock.mockReset();
@@ -526,6 +530,49 @@ describe('a rename reserves the new address until the new name is saved (CodeRab
       nameLooks += 1;
       return nameLooks === 1 ? null : { id: 'room-2' };
     });
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+    expect(storage.read(RENAMED_WAM_PATH)).toBeUndefined();
+  });
+});
+
+describe('creating a room and renaming a room to the same name (Opus L1 on #1116)', () => {
+  const create = (slug: string) =>
+    createRoom(
+      new NextRequest('http://localhost:3333/api/admin/rooms', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test-admin-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ worldId: '8c6f0f64-6d8e-4a53-9f0b-6f3a1d3f0a10', slug, name: 'Another room', mapUrl: OLD_MAP }),
+      })
+    );
+
+  it('a new room is inserted while its address is locked', async () => {
+    let lockedWhileInserting: boolean | undefined;
+    db.room.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
+      lockedWhileInserting = mockHeldLocks.has(`wam-create:${RENAMED_WAM_PATH}`);
+      return { ...existing, ...data, id: 'room-2' };
+    });
+    expect((await create('lounge-two')).status).toBe(201);
+    expect(lockedWhileInserting).toBe(true);
+    expect(mockHeldLocks.size).toBe(0);
+  });
+
+  it('a room cannot be created with a name a rename is just moving furniture to; the rename goes through and keeps its copy', async () => {
+    let creation: Response | undefined;
+    // The rename has passed its name check and is copying; right then somebody creates a room with that name.
+    storage.hooks.slow = async () => {
+      storage.hooks.slow = undefined;
+      creation = await create('lounge-two');
+    };
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(creation?.status).toBe(503);
+    expect(db.room.create).not.toHaveBeenCalled();
+    expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished()); // the copy is the renamed room's, nothing else claimed it
+  });
+
+  it('a rename cannot go on once a room with that name was created: nothing is copied', async () => {
+    expect((await create('lounge-two')).status).toBe(201);
+    // The new room now holds the name; the rename looks again inside its lock and finds it taken.
+    db.room.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? existing : { id: 'room-2' }));
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
     expect(storage.read(RENAMED_WAM_PATH)).toBeUndefined();
   });
