@@ -1,5 +1,5 @@
 -- Discover listing core (10 Dec 2026): the "On Discover" setting of an item, a listing per published version, shelves and a log.
--- Additive only: no existing column changes (two indexes, one column with a constant default and one delete trigger that only fills that new column are added to `artifacts`), so an older Orbit running beside this one never meets any of it.
+-- Additive only: no existing column changes (two indexes, one column with a constant default, one delete trigger that only fills that new column and one insert trigger that only refuses a copy of a page that is gone are added to `artifacts`), so an older Orbit running beside this one never meets any of it.
 
 -- Every statement that needs a lock on `artifacts` or another table that is in use (the foreign keys, the indexes, the column, the trigger) gives up
 -- after 5 seconds instead of queueing behind a long transaction of an older Orbit that is still serving (and everything after it behind us): the
@@ -234,6 +234,28 @@ CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"
 AFTER DELETE ON "artifacts"
 REFERENCING OLD TABLE AS old_rows
 FOR EACH STATEMENT EXECUTE FUNCTION "artifacts_keep_copy_ancestors"();
+
+-- Rolling deploy, the other half: an older Orbit that copies a page does not lock the page it copies from. It may have read the page just before
+-- another writer deleted it, and then insert the copy AFTER the delete trigger above has looked for copies: that copy would have an empty list and
+-- point at a page that is gone, so a hold on an earlier page could never reach it. A copy that arrives with no list therefore locks the page it was
+-- copied from (shared, so a delete of that page waits until the copy is saved and then finds it) and is refused when that page is gone. A copy made
+-- by this release always arrives with its list (and has locked the page itself), so it is never touched.
+CREATE OR REPLACE FUNCTION "artifacts_copy_needs_source"() RETURNS trigger AS $$
+BEGIN
+  IF NEW."copied_from_id" IS NOT NULL AND cardinality(NEW."copy_ancestors") = 0 THEN
+    PERFORM 1 FROM "artifacts" WHERE "id" = NEW."copied_from_id" FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'The page % was copied from is gone', NEW."copied_from_id" USING ERRCODE = 'foreign_key_violation';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS "artifacts_copy_needs_source_trigger" ON "artifacts";
+CREATE TRIGGER "artifacts_copy_needs_source_trigger"
+BEFORE INSERT ON "artifacts"
+FOR EACH ROW EXECUTE FUNCTION "artifacts_copy_needs_source"();
 
 CREATE UNIQUE INDEX "discover_items_artifact_id_key" ON "discover_items"("artifact_id");
 CREATE UNIQUE INDEX "discover_items_brick_template_id_key" ON "discover_items"("brick_template_id");
