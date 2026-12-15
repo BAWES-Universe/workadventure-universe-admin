@@ -23,7 +23,7 @@ import { lookAtTemplate, setTemplateDiscover, shareTemplate, stopSharing, type S
 import { ArtifactError } from '@/lib/artifacts';
 import { copyArtifact, deleteArtifact as deleteArtifactReal, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
-import { ancestorsFor, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, pruneReleasedHolds, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
+import { ancestorsFor, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
 import { pickTemplate } from '@/lib/brick-template-use';
 import { PUT as putHold, DELETE as deleteHold } from '@/app/api/admin/discover/listings/[id]/hold/route';
 import { DiscoverError, createShelf, listShelves, resolveShelf, retireShelf, updateShelf } from '@/lib/discover-shelves';
@@ -2288,21 +2288,47 @@ run('Discover listing core, in a real database', () => {
       expect(await stateOf(art(copy), 2)).toBe('needs_changes');
     });
 
-    it('3: a release that is older than the approval changes nothing, and rows of releases made long ago are removed', async () => {
-      const page = await artifact(sara);
+    it('3: an item whose repair keeps failing stays hidden for as long as it takes (no row of a release is ever removed), and is repaired when it can', async () => {
+      const original = await artifact(sara);
+      const copy = await copyOf(omar, original);
+      await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx());
+      await publishAndList(copy, omar, 2);
       const day = 24 * 60 * 60 * 1000;
-      const rows = [
-        { key: randomUUID(), releasedAt: new Date(NOW.getTime() - 31 * day) },
-        { key: randomUUID(), releasedAt: new Date(NOW.getTime() - 1 * day) },
-        { key: randomUUID(), releasedAt: null },
-      ];
-      for (const row of rows) await prisma.discoverHold.create({ data: { kind: 'artifact', key: row.key, sourceId: page, reason: 'policy', releasedAt: row.releasedAt } });
-      expect(await pruneReleasedHolds(NOW)).toBe(1);
-      expect((await prisma.discoverHold.findMany({ where: { sourceId: page } })).map((row) => row.key).sort()).toEqual([rows[1].key, rows[2].key].sort());
-      // The sweep removes them too
-      await prisma.discoverHold.update({ where: { kind_key_sourceId: { kind: 'artifact', key: rows[1].key, sourceId: page } }, data: { releasedAt: new Date(Date.now() - 31 * day) } });
+      // Approved 40 days ago; the page it was copied from was held and released 31 days ago, and nothing has been able to bring the copy in line since
+      await prisma.discoverListing.updateMany({ where: { item: { artifactId: copy } }, data: { listedAt: new Date(Date.now() - 40 * day) } });
+      await prisma.discoverHold.create({ data: { kind: 'artifact', key: original, sourceId: original, reason: 'policy', releasedAt: new Date(Date.now() - 31 * day) } });
+      const through = real();
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+        if (typeof fn !== 'function') return through(fn, options);
+        return through(
+          (tx: Record<string, unknown>) =>
+            (fn as (client: unknown) => Promise<unknown>)(
+              new Proxy(tx, {
+                get(target, key, receiver) {
+                  if (key !== '$executeRaw') return Reflect.get(target, key, receiver);
+                  return (strings: TemplateStringsArray, ...values: unknown[]) =>
+                    values.includes(`discover:artifact:${copy}`) ? Promise.reject(new Error('this one cannot be done')) : (Reflect.get(target, key, receiver) as (...args: unknown[]) => Promise<unknown>).apply(target, [strings, ...values]);
+                },
+              }),
+            ),
+          options,
+        );
+      }) as never);
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await runDiscoverSweep();
+        await runDiscoverSweep();
+      } finally {
+        spy.mockRestore();
+        log.mockRestore();
+      }
+      // Still the old approval, still not listed, and the row that says why is still there
+      expect(await stateOf(art(copy), 2)).toBe('on_discover');
+      expect(await inNewFor(art(copy))).toHaveLength(0);
+      expect(await prisma.discoverHold.count({ where: { key: original, sourceId: original, releasedAt: { not: null } } })).toBe(1);
+      // The repair works again: it is a new question
       await runDiscoverSweep();
-      expect(await prisma.discoverHold.count({ where: { sourceId: page } })).toBe(1);
+      expect(await stateOf(art(copy), 2)).toBe('checking');
     });
 
     it('2: a maker who is banned from everywhere reading the status does not get a check made; one who is not does', async () => {

@@ -831,14 +831,6 @@ export async function reconcileMissingBatch(limit = 100, now: Date = new Date(),
   return { selected: rows.length, handled, last: last ? { updatedAt: last.updated_at, id: last.id } : null };
 }
 
-/** Deletes the rows of holds released this long ago: every approval they could make old has been asked again by then (the sweep runs every minute). */
-export const RELEASED_HOLD_KEPT_MS = 30 * 24 * 60 * 60 * 1000;
-
-export async function pruneReleasedHolds(now: Date = new Date()): Promise<number> {
-  const gone = await prisma.discoverHold.deleteMany({ where: { releasedAt: { lt: new Date(now.getTime() - RELEASED_HOLD_KEPT_MS) } } });
-  return gone.count;
-}
-
 /**
  * The listings waiting for a check, oldest first, and only those whose time has come (a version that keeps coming back waits longer each time:
  * recheckDelayMs). This is the queue the check engine reads (a row in Checking IS the job: it carries the version, the title and the epoch to

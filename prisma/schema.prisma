@@ -4885,7 +4885,7 @@ model DiscoverHold {
   createdAt DateTime @default(now()) @map("created_at")
   // When Universe released it. A released hold keeps its row: what it reached (a copy, a Brick with the same content) must not go back to an
   // approval it had before the release, and nothing may depend on a step that can fail after the release to remember that. An approval
-  // older than this is asked again; one given after it stands. Only a row with no date holds anything. Old rows are pruned (pruneReleasedHolds).
+  // older than this is asked again; one given after it stands. Only a row with no date holds anything. The rows are kept (they are tiny): an old one may still be what hides an approval whose repair keeps failing.
   releasedAt DateTime? @map("released_at")
 
   @@id([kind, key, sourceId])

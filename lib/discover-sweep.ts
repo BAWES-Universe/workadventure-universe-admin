@@ -1,4 +1,4 @@
-import { pruneReleasedHolds, reconcileMissingBatch, type SweepCursor } from '@/lib/discover';
+import { reconcileMissingBatch, type SweepCursor } from '@/lib/discover';
 
 /**
  * How often Orbit finishes what a hold, a release or an older Orbit running beside it left half done (reconcileMissing: a copy still held after
@@ -15,7 +15,8 @@ const slot = globalThis as unknown as Record<symbol, ReturnType<typeof setInterv
 /**
  * One sweep: rounds of reconcileMissingBatch, each starting where the last one ended (an item that fails every time is passed over, not asked
  * again in every round), for as long as a round is full (it looked at a whole batch, whatever it brought in line), never for more than `sweepLimits.rounds`.
- * Then the rows of holds released long ago are removed. Returns how many items it brought in line.
+ * Returns how many items it brought in line. Rows of released holds are never removed: one that is old can still be what keeps an out-of-date
+ * approval hidden when its repair keeps failing, and the rows are tiny.
  */
 export async function runDiscoverSweep(): Promise<number> {
   let total = 0;
@@ -26,7 +27,6 @@ export async function runDiscoverSweep(): Promise<number> {
     after = batch.last;
     if (batch.selected < sweepLimits.batch || !after) break;
   }
-  await pruneReleasedHolds().catch((error) => console.error('[Discover] Could not remove old released holds:', error instanceof Error ? error.message : 'unknown'));
   return total;
 }
 
