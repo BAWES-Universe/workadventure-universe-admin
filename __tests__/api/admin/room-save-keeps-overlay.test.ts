@@ -59,6 +59,9 @@ const furnished = (mapUrl = OLD_MAP) => ({
   metadata: {},
 });
 
+/** A stored overlay without the small "copied from" tag a rename leaves in its free-form `vendor` field. */
+const untagged = (wam: Record<string, unknown> | undefined) => (wam ? { ...wam, vendor: undefined } : wam);
+
 const roomRow = (over: Record<string, unknown> = {}) => ({
   id: 'room-1',
   slug: 'lounge',
@@ -229,7 +232,7 @@ describe('rooms that have no overlay yet, and rooms that are renamed', () => {
 
   it('renaming the room copies its items to the new place instead of starting empty', async () => {
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
-    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+    expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished());
     expect(mockLock).toHaveBeenCalledTimes(1); // creating the copy happens under the per-room lock
     // The old overlay is never deleted or edited by a rename.
     expect(storage.read(WAM_PATH)).toEqual(furnished());
@@ -238,7 +241,7 @@ describe('rooms that have no overlay yet, and rooms that are renamed', () => {
 
   it('renaming while also changing the map copies the items and points the copy at the new map', async () => {
     expect((await save({ slug: 'lounge-two', mapUrl: NEW_MAP })).status).toBe(200);
-    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished(NEW_MAP));
+    expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished(NEW_MAP));
     expect(storage.read(WAM_PATH)).toEqual(furnished());
   });
 
@@ -329,7 +332,7 @@ describe('two requests creating the same overlay at the same time', () => {
     ]);
     expect([first.status, second.status]).toEqual([200, 200]);
     expect(storage.writes().filter((call) => call.path === RENAMED_WAM_PATH && call.method === 'PUT')).toHaveLength(1);
-    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+    expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished());
   });
 
   it('a first visit and a room save creating the same file write it once (the other finds it and leaves it)', async () => {
@@ -421,13 +424,13 @@ describe('a rename and a visit at the same time (GPT review of #1116)', () => {
       return { ...existing, ...data };
     });
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
-    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+    expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished());
   });
 
   it('an empty overlay already sitting at the new address is filled with the furniture, in one atomic patch', async () => {
     storage.seed(RENAMED_WAM_PATH, emptyOverlay());
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
-    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+    expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished());
     expect(storage.writes().every((call) => call.method === 'PATCH')).toBe(true);
   });
 
@@ -463,7 +466,7 @@ describe('a rename and a visit at the same time (GPT review of #1116)', () => {
 
     broken = false;
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
-    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+    expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished());
   });
 
   it('if storage cannot say whether the old overlay exists, the rename is refused', async () => {
@@ -536,7 +539,7 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
     };
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
     expect(storage.refused).toEqual([RENAMED_WAM_PATH]);
-    expect(storage.read(RENAMED_WAM_PATH)).toEqual(furnished());
+    expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished());
   });
 
   it('a room save whose creating write is refused still brings the map link up to date', async () => {
@@ -550,6 +553,76 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
     expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
     expect(storage.refused).toEqual([WAM_PATH]);
     expect(storage.read(WAM_PATH)).toMatchObject({ mapUrl: NEW_MAP, entities: theirItem });
+  });
+
+  describe('a rename that is tried again (Opus N1 on #1116)', () => {
+    const chair = (id: string) => ({ [id]: { x: 5, y: 5, prefabRef: { collectionName: 'FurnitureCollection', id: 'chair' } } });
+
+    it('a retry refreshes the room\'s own untouched copy, even though the old room was edited after the first try', async () => {
+      // First try: the items are copied to the new place, but saving the new name fails.
+      db.room.update.mockRejectedValueOnce(new Error('database down'));
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBeGreaterThanOrEqual(500);
+      expect(untagged(storage.read(RENAMED_WAM_PATH))).toEqual(furnished());
+      // The old room is edited meanwhile (the new name was never saved, so nobody works in the copy).
+      storage.editorEdit(WAM_PATH, (wam) => {
+        Object.assign(wam.entities, chair('chair-new'));
+      });
+      // Second try goes through and the new place now has the newer items.
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-new']);
+      expect(Object.keys(storage.read(WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-new']);
+    });
+
+    it('a copy somebody has edited since is NOT refreshed: the rename is refused and their edit stays', async () => {
+      db.room.update.mockRejectedValueOnce(new Error('database down'));
+      await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+      storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+        Object.assign(wam.entities, chair('chair-theirs'));
+      });
+      storage.editorEdit(WAM_PATH, (wam) => {
+        Object.assign(wam.entities, chair('chair-new'));
+      });
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+      expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-theirs']);
+    });
+
+    it('a copy that came from a different old address is not refreshed from this one', async () => {
+      db.room.update.mockRejectedValueOnce(new Error('database down'));
+      await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+      storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+        wam.vendor = { universeRenameCopy: { ...(wam.vendor as { universeRenameCopy: object }).universeRenameCopy, from: 'play.example.test/acme/main/other/map.wam' } };
+      });
+      storage.editorEdit(WAM_PATH, (wam) => {
+        Object.assign(wam.entities, chair('chair-new'));
+      });
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+    });
+
+    it('an edit that lands in the copy right before the refresh is kept (the refresh is one atomic patch)', async () => {
+      db.room.update.mockRejectedValueOnce(new Error('database down'));
+      await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+      storage.editorEdit(WAM_PATH, (wam) => {
+        Object.assign(wam.entities, chair('chair-new'));
+      });
+      storage.hooks.beforeRequest = (call) => {
+        if (call.method === 'PATCH' && call.path === RENAMED_WAM_PATH) {
+          storage.hooks.beforeRequest = undefined;
+          storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+            Object.assign(wam.entities, chair('chair-last-second'));
+          });
+        }
+      };
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+      expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-last-second']);
+    });
+
+    it('the tag is kept in the vendor field next to whatever was there, and nothing else about the file changes', async () => {
+      storage = fakeMapStorage({ [WAM_PATH]: { ...furnished(), vendor: { access: 'members' } } });
+      global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(storage.read(RENAMED_WAM_PATH)?.vendor).toMatchObject({ access: 'members', universeRenameCopy: { from: WAM_PATH } });
+      expect(storage.read(WAM_PATH)?.vendor).toEqual({ access: 'members' }); // the old file is untouched
+    });
   });
 
   it('an older map-storage that ignores the header is still safe: the lock keeps a slow creator from being overwritten late', async () => {

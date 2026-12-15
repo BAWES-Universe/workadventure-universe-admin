@@ -85,7 +85,10 @@ export function fakeMapStorage(
         if (op.op === 'test') {
           if (JSON.stringify(doc[key]) !== JSON.stringify(op.value)) return new Response('Test failed', { status: 409 });
         } else if (op.op === 'replace') {
+          if (!(key in doc)) return new Response('Replace on a missing member', { status: 409 }); // like JSON Patch
           doc[key] = op.value;
+        } else if (op.op === 'add') {
+          doc[key] = op.value; // JSON Patch: adds the member or replaces it
         } else {
           throw new Error(`Test fixture does not know patch op ${op.op}`);
         }

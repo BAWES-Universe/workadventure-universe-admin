@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /**
  * Map Storage Integration
  * 
@@ -281,6 +283,30 @@ export async function patchWamMapUrl(
   }
 }
 
+/** The same placed items and areas, whatever order the keys came back in. */
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_key, v) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)))
+      : v
+  );
+const sameLayer = (a: StoredWam, b: StoredWam) =>
+  canonical([a.entities ?? {}, a.areas ?? []]) === canonical([b.entities ?? {}, b.areas ?? []]);
+/** A fingerprint of the placed items and areas: it changes as soon as anybody edits them. */
+const layerHash = (wam: StoredWam) =>
+  createHash('sha256').update(canonical([wam.entities ?? {}, wam.areas ?? []])).digest('hex');
+
+type RenameTag = { from: string; layer: string };
+/** Adds the rename tag to a file's `vendor` field (free-form data nobody else reads), keeping what was there. */
+const withRenameTag = (vendor: unknown, tag: RenameTag) => ({
+  ...(vendor && typeof vendor === 'object' && !Array.isArray(vendor) ? (vendor as Record<string, unknown>) : {}),
+  universeRenameCopy: tag,
+});
+const renameTagOf = (wam: StoredWam): RenameTag | undefined => {
+  const tag = (wam.vendor as { universeRenameCopy?: Partial<RenameTag> } | undefined)?.universeRenameCopy;
+  return tag && typeof tag.from === 'string' && typeof tag.layer === 'string' ? (tag as RenameTag) : undefined;
+};
+
 /**
  * Copies the editable layer of a room to a new path (a renamed room), pointing the copy at `externalMapUrl`.
  * The original is left exactly as it was. Only call this when the new path is known to be missing.
@@ -309,7 +335,13 @@ export async function copyWamFile(
       // Create only: a file that appeared at the new address meanwhile is never replaced.
       'If-None-Match': '*',
     },
-    body: JSON.stringify({ ...wam, mapUrl: externalMapUrl }),
+    // The copy is tagged with where it came from and a fingerprint of what was copied, so a retry of the same rename
+    // can tell "my own copy, nobody has edited it" from "someone else's items" (Opus N1 on Orbit #1116).
+    body: JSON.stringify({
+      ...wam,
+      mapUrl: externalMapUrl,
+      vendor: withRenameTag((wam as StoredWam).vendor, { from: fromWamPath, layer: layerHash(wam as StoredWam) }),
+    }),
   });
   if (write.status === 412) return 'exists';
   if (!write.ok) {
@@ -385,7 +417,13 @@ export async function ensureWamFile(args: {
   return result === WAM_ROOM_BUSY ? 'skipped' : result;
 }
 
-type StoredWam = { mapUrl?: string; entities?: Record<string, unknown>; areas?: unknown[]; entityCollections?: unknown[] };
+type StoredWam = {
+  mapUrl?: string;
+  entities?: Record<string, unknown>;
+  areas?: unknown[];
+  entityCollections?: unknown[];
+  vendor?: unknown;
+};
 
 async function readWam(publicMapStorageUrl: string, wamPath: string, apiToken: string): Promise<StoredWam | undefined> {
   try {
@@ -404,19 +442,9 @@ async function readWam(publicMapStorageUrl: string, wamPath: string, apiToken: s
 /** Nothing placed yet: what a fresh overlay looks like. */
 const isPristine = (wam: StoredWam) => Object.keys(wam.entities ?? {}).length === 0 && (wam.areas ?? []).length === 0;
 
-/** The same placed items and areas, whatever order the keys came back in. */
-const canonical = (value: unknown): string =>
-  JSON.stringify(value, (_key, v) =>
-    v && typeof v === 'object' && !Array.isArray(v)
-      ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)))
-      : v
-  );
-const sameLayer = (a: StoredWam, b: StoredWam) =>
-  canonical([a.entities ?? {}, a.areas ?? []]) === canonical([b.entities ?? {}, b.areas ?? []]);
-
 export type RenameCarryResult =
   | 'copied' // the new address had nothing: the old overlay was copied there
-  | 'filled' // the new address had an empty overlay: the old items were put into it, atomically
+  | 'filled' // the new address had an empty overlay, or this room's own untouched copy: the old items were put into it, atomically
   | 'kept' // the new address already has the same placed items (an earlier try of this same rename): left as they are
   | 'conflict' // the new address has DIFFERENT placed items (an earlier room's, or newer edits): nothing was changed
   | 'nothing-to-move' // the old address has no overlay, or nothing was placed in it
@@ -463,20 +491,35 @@ export async function carryOverlayToNewPath(args: {
 
     const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
     if (!destination) return 'skipped';
-    if (!isPristine(destination)) return sameLayer(source, destination) ? 'kept' : 'conflict';
+
+    // What may be written into the destination, and when:
+    // - it is empty: fill it;
+    // - it is this room's own earlier copy that nobody has edited since (its tag names the old address and its
+    //   fingerprint still matches): refresh it with the old room's current items. A retried rename whose first try
+    //   copied but did not finish must not be refused just because the old room was edited in between (Opus N1);
+    // - it is the same items already: nothing to do;
+    // - anything else is somebody's own items: refuse.
+    const tag = renameTagOf(destination);
+    const untouchedCopy = tag !== undefined && tag.from === fromWamPath && tag.layer === layerHash(destination);
+    if (!isPristine(destination)) {
+      if (sameLayer(source, destination)) return 'kept';
+      if (!untouchedCopy) return 'conflict';
+    }
 
     const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
     const response = await storageFetch(`${baseUrl}/${toWamPath}`, {
       method: 'PATCH',
       headers: { 'Authorization': `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify([
-        // Only if it is still empty when the patch is applied; otherwise none of it is applied.
-        { op: 'test', path: '/entities', value: {} },
-        { op: 'test', path: '/areas', value: [] },
+        // Only if the destination still holds exactly what was just read (empty, or the untouched copy); otherwise
+        // none of it is applied and whatever somebody placed meanwhile stays.
+        { op: 'test', path: '/entities', value: destination.entities ?? {} },
+        { op: 'test', path: '/areas', value: destination.areas ?? [] },
         { op: 'replace', path: '/entities', value: source.entities ?? {} },
         { op: 'replace', path: '/areas', value: source.areas ?? [] },
         { op: 'replace', path: '/entityCollections', value: source.entityCollections ?? [] },
         { op: 'replace', path: '/mapUrl', value: mapUrl },
+        { op: 'add', path: '/vendor', value: withRenameTag(destination.vendor, { from: fromWamPath, layer: layerHash(source) }) },
       ]),
     });
     if (response.ok) return 'filled';
