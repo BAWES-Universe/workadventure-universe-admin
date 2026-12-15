@@ -4,7 +4,8 @@
 -- Every statement that needs a lock on `artifacts` or another table that is in use (the foreign keys, the indexes, the column, the trigger) gives up
 -- after 5 seconds instead of queueing behind a long transaction of an older Orbit that is still serving (and everything after it behind us): the
 -- migration fails cleanly, `prisma migrate resolve --rolled-back 20261211100000_discover_listing_core` and deploy again (docs/PRISMA-DEPLOYMENT.md).
--- The statements are safe to run again (IF NOT EXISTS, DROP IF EXISTS). The backfill is outside it: a wait on a row it updates is not a reason to fail.
+-- The whole file is one transaction, so a statement that gives up undoes everything before it and nothing is left half done. The backfill is outside
+-- the limit: a wait on a row it updates is not a reason to fail. The limit is cleared after the last foreign key at the end of the file.
 SET lock_timeout = '5s';
 
 CREATE TABLE "discover_shelves" (
@@ -233,7 +234,6 @@ CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"
 AFTER DELETE ON "artifacts"
 REFERENCING OLD TABLE AS old_rows
 FOR EACH STATEMENT EXECUTE FUNCTION "artifacts_keep_copy_ancestors"();
-RESET lock_timeout;
 
 CREATE UNIQUE INDEX "discover_items_artifact_id_key" ON "discover_items"("artifact_id");
 CREATE UNIQUE INDEX "discover_items_brick_template_id_key" ON "discover_items"("brick_template_id");
@@ -287,6 +287,8 @@ ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_maker_shelf_id_fkey"
 ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_lock_shelf_id_fkey" FOREIGN KEY ("lock_shelf_id") REFERENCES "discover_shelves"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 ALTER TABLE "discover_items" ADD CONSTRAINT "discover_items_locked_by_id_fkey" FOREIGN KEY ("locked_by_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 ALTER TABLE "discover_listings" ADD CONSTRAINT "discover_listings_item_id_fkey" FOREIGN KEY ("item_id") REFERENCES "discover_items"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+-- The limit ends after the last foreign key (the ones above lock `artifacts`, `brick_templates` and `users`)
+RESET lock_timeout;
 
 -- The two shelves the first catalogue has: Games (playable games only, never templates for making games) and Other
 INSERT INTO "discover_shelves" ("id", "slug", "label_en", "label_ar", "aliases", "order", "artifacts_only", "updated_at") VALUES

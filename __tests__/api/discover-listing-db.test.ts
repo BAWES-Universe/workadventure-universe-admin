@@ -1691,6 +1691,22 @@ run('Discover listing core, in a real database', () => {
       expect(second).toBeLessThan(sql.indexOf('CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx"'));
       expect(second).toBeLessThan(sql.indexOf('CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"'));
       expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.indexOf('CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"'));
+      // ...and it ends after the last foreign key, which locks the tables it points at (artifacts, brick_templates, users)
+      expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.lastIndexOf('ADD CONSTRAINT'));
+      // Every statement that creates or alters something outside the backfill sits inside a window where the limit is set
+      const windows: Array<[number, number]> = [];
+      let open = -1;
+      for (const match of sql.matchAll(/^(SET lock_timeout = '5s';|RESET lock_timeout;)/gm)) {
+        if (match[1].startsWith('SET')) open = match.index!;
+        else windows.push([open, match.index!]);
+      }
+      const backfillFrom = sql.indexOf('-- backfill:start');
+      const backfillTo = sql.indexOf('-- backfill:end');
+      for (const match of sql.matchAll(/^(ALTER TABLE|CREATE (?:UNIQUE )?INDEX|CREATE TABLE|CREATE TRIGGER|DROP TRIGGER)/gm)) {
+        const at = match.index!;
+        if (at > backfillFrom && at < backfillTo) continue;
+        expect(windows.some(([from, to]) => at > from && at < to)).toBe(true);
+      }
     });
   });
 
