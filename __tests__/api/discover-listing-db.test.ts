@@ -1717,10 +1717,21 @@ run('Discover listing core, in a real database', () => {
       expect(second).toBeGreaterThan(sql.indexOf('-- backfill:end'));
       expect(second).toBeLessThan(sql.indexOf('CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx"'));
       expect(second).toBeLessThan(sql.indexOf('CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"'));
-      expect(second).toBeLessThan(sql.indexOf('CREATE TRIGGER "artifacts_copy_needs_source_trigger"'));
       expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.lastIndexOf('ADD CONSTRAINT'));
       // Statement by statement, in order: the limit is on at every one that creates or alters something outside the backfill
       expect(statementsWithoutTimeout(sql)).toEqual([]);
+    });
+
+    it('the trigger that refuses a copy of a page that is gone is in a migration of its own, newer than the Discover one, with the lock limit on', async () => {
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261215180000_artifacts_copy_needs_source/migration.sql'), 'utf8');
+      expect(statementsWithoutTimeout(sql)).toEqual([]);
+      expect(sql.indexOf("SET lock_timeout = '5s';")).toBeLessThan(sql.indexOf('CREATE TRIGGER'));
+      expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.indexOf('CREATE TRIGGER'));
+      // The Discover migration (already deployed to the development database) does not carry it
+      expect(readFileSync(join(process.cwd(), 'prisma/migrations/20261211100000_discover_listing_core/migration.sql'), 'utf8')).not.toContain('artifacts_copy_needs_source');
+      // And it is there after a deploy
+      const rows = await prisma.$queryRaw<Array<{ tgname: string }>>`SELECT tgname FROM pg_trigger WHERE tgrelid = 'artifacts'::regclass AND NOT tgisinternal AND tgname = 'artifacts_copy_needs_source_trigger'`;
+      expect(rows).toHaveLength(1);
     });
 
     it('the check of the lock limit sees a RESET placed before a foreign key, even with the final RESET still at the end', () => {
@@ -1828,7 +1839,8 @@ run('Discover listing core, in a real database', () => {
       const before = (await listing(art(id), 2))!;
       const ban = await prisma.ban.create({ data: { userId: omar.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
       try {
-        await reconcileMissing(500, at(1));
+        // The sweep finds nothing to do for a banned maker whose listing is as it should be (a ban is not a reason to touch it)
+        expect(await reconcileMissing(500, at(1))).toBe(0);
         expect((await discoverStatus(art(id), at(1)))).toMatchObject({ state: 'not_listed', version: 2, reason: { code: 'unavailable' } });
         // A step that has nothing to do with the ban (the same version published again) runs the same reconcile
         await publishArtifact(id, viewer(omar), { version: 2 }, ctx(at(1)));
@@ -1855,7 +1867,7 @@ run('Discover listing core, in a real database', () => {
         expect(await answer(tpl(template), 1)).toMatchObject({ accepted: true, state: 'on_discover' });
         const ban = await prisma.ban.create({ data: { userId: sara.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
         try {
-          await reconcileMissing(500, at(1));
+          expect(await reconcileMissing(500, at(1))).toBe(0);
           expect(await inNewFor(tpl(template))).toHaveLength(0);
           expect(await stateOf(tpl(template), 1)).toBe('on_discover');
         } finally {
@@ -1913,6 +1925,38 @@ run('Discover listing core, in a real database', () => {
         jest.useRealTimers();
       }
       expect(readFileSync(join(process.cwd(), 'instrumentation.ts'), 'utf8')).toContain('startDiscoverSweep()');
+    });
+
+    it('the sweep goes on past an item that cannot be brought in line, and says so in the log', async () => {
+      const pages: string[] = [];
+      for (let n = 0; n < 2; n++) {
+        const id = await artifact(sara);
+        await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+        await publishAndList(id, sara, 2);
+        // Cleared by something that does not know about Discover: each is a listing the sweep must take off
+        await prisma.artifact.update({ where: { id }, data: { publishedVersion: null, publishedTitle: null } });
+        pages.push(id);
+      }
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      let calls = 0;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => {
+        calls += 1;
+        return calls === 1 ? Promise.reject(new Error('this one cannot be done')) : real(...args);
+      }) as never);
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        // Not a failure of the sweep, and it says how many it did
+        expect(await reconcileMissing(500, at(1))).toBe(1);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('[Discover] Could not bring'), 'this one cannot be done');
+      } finally {
+        spy.mockRestore();
+        log.mockRestore();
+      }
+      // One of the two was brought in line; the one that failed is done by the next run
+      const states = await Promise.all(pages.map((one) => stateOf(art(one), 2)));
+      expect([...states].sort()).toEqual(['off', 'on_discover']);
+      expect(await reconcileMissing(500, at(2))).toBe(1);
+      expect(await Promise.all(pages.map((one) => stateOf(art(one), 2)))).toEqual(['off', 'off']);
     });
 
     it('a passing check decides about its suggested shelf from ONE read: a retirement that lands after it does not refuse the pass', async () => {

@@ -716,7 +716,7 @@ export interface CheckRequest {
 /**
  * Items that are On Discover with a version that may be listed but no live listing for it: a write path of an older Orbit running beside this
  * one (a rolling deploy), or a future path that forgot the step, skipped it. Each is brought in line by the same step every write takes.
- * Returns how many it looked at.
+ * Returns how many it brought in line (one that fails is logged and skipped, never a reason to stop).
  */
 export async function reconcileMissing(limit = 100, now: Date = new Date()): Promise<number> {
   // Exactly what candidateOf would accept, so every row this finds is one reconcile will really change (never one it can do nothing for, which
@@ -754,11 +754,19 @@ export async function reconcileMissing(limit = 100, now: Date = new Date()): Pro
     )
     ORDER BY i."updated_at" ASC, i."id" ASC
     LIMIT ${Math.max(1, Math.min(limit, 500))}`);
+  // One item that cannot be brought in line (it throws every time) must not stop the others, nor make every run fail: it is told to the logs and
+  // the rest go on. It stays among the first the next time, which costs one slot of the batch.
+  let handled = 0;
   for (const row of rows) {
     const ref: ItemRef = row.artifact_id ? { kind: 'artifact', id: row.artifact_id } : { kind: 'brick_template', id: row.brick_template_id as string };
-    await prisma.$transaction((tx) => reconcileDiscover(tx, ref, { now }));
+    try {
+      await prisma.$transaction((tx) => reconcileDiscover(tx, ref, { now }));
+      handled += 1;
+    } catch (error) {
+      console.error(`[Discover] Could not bring ${ref.kind} ${ref.id} in line:`, error instanceof Error ? error.message : 'unknown');
+    }
   }
-  return rows.length;
+  return handled;
 }
 
 /**
