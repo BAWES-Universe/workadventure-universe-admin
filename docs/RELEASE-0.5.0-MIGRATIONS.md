@@ -322,6 +322,7 @@ the statements it sends keep working against the new columns, which are all null
 232. `20261211080000_bot_ai_assignment_rev`
 233. `20261211100000_discover_listing_core`
 234. `20261215180000_artifacts_copy_needs_source`
+235. `20261215200000_discover_holds_released_at`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
