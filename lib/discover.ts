@@ -265,14 +265,16 @@ function releasedAfter(listing: Approval, released: ReachingHold[]): Date | null
 }
 
 /**
- * Takes the rows of the holds that came from these sources (not released), for update, in a fixed order, and waits for whoever holds them. The
+ * Takes the rows of the holds that came from these sources (not released), for update, in ONE statement and a fixed order, and waits for whoever holds them. The
  * release takes them BEFORE it marks them: a step that passes a hold on under another page (retireDiscoverOf, which holds them for share) either
  * finishes first, so the release's own statement (a new one: it sees what that step wrote) marks its rows too, or comes after, finds them
  * released and writes nothing.
  */
 async function lockHoldRows(tx: Db, sourceIds: string[]): Promise<void> {
   if (sourceIds.length === 0) return;
-  await tx.$queryRaw`SELECT 1 FROM "discover_holds" WHERE "source_id" = ANY(${sourceIds}) AND "released_at" IS NULL ORDER BY "source_id", "kind", "key" FOR UPDATE`;
+  // One statement, one order (source, kind, key): the same as the share lock of retireDiscoverOf, so two steps that take rows of the same
+  // sources from different directions wait for each other in a line and never in a circle
+  await tx.$queryRaw`SELECT 1 FROM "discover_holds" WHERE "source_id" = ANY(${[...new Set(sourceIds)]}) AND "released_at" IS NULL ORDER BY "source_id", "kind", "key" FOR UPDATE`;
 }
 
 /** Remembers Universe's hold on this item where copies and same-content Bricks will find it (idempotent; a hold that was released is on again). */
@@ -1052,12 +1054,12 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
     if (own) await tx.discoverItem.update({ where: { id: item.id }, data: { universeHold: null } });
     // A released hold keeps its row, with the time: what it reached must not go back to an approval older than this, even if the step that
     // brings it in line (below) fails or never runs
-    await lockHoldRows(tx, [ref.id]);
-    await tx.discoverHold.updateMany({ where: { sourceId: ref.id, releasedAt: null }, data: { releasedAt: now } });
     // Everything an item that is gone left behind is released, not only the row that reached this item: its copies that were deleted before it
     // left rows of their own under the same source, and what those reached is held by nothing now. Rows of other sources stay.
-    const gone = [...new Set(orphans.map((row) => row.sourceId))].sort();
-    await lockHoldRows(tx, gone);
+    // All the rows are taken in ONE statement, in one order for every step that takes some (lockHoldRows), before any is marked
+    const gone = [...new Set(orphans.map((row) => row.sourceId))];
+    await lockHoldRows(tx, [ref.id, ...gone]);
+    await tx.discoverHold.updateMany({ where: { sourceId: ref.id, releasedAt: null }, data: { releasedAt: now } });
     for (const source of gone) {
       const rows = await tx.discoverHold.findMany({ where: { sourceId: source, releasedAt: null }, select: { kind: true, key: true } });
       await tx.discoverHold.updateMany({ where: { sourceId: source, releasedAt: null }, data: { releasedAt: now } });

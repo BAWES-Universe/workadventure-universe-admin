@@ -2438,6 +2438,32 @@ run('Discover listing core, in a real database', () => {
       expect(columns).toEqual([{ column_name: 'released_at', is_nullable: 'YES' }]);
     });
 
+    it('3: checks that are open when the column arrives get their request time worked out from the due time and the wait of their epoch', async () => {
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261215220000_discover_check_requested_at/migration.sql'), 'utf8');
+      const backfill = sql.slice(sql.indexOf('-- backfill:start'), sql.indexOf('-- backfill:end')).replace(/^--.*$/gm, '').trim();
+      expect(backfill.startsWith('UPDATE "discover_listings"')).toBe(true);
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      const item = await prisma.discoverItem.findUniqueOrThrow({ where: { artifactId: id } });
+      const due = at(500);
+      const made = async (version: number, epoch: number, state: string) =>
+        prisma.discoverListing.create({ data: { itemId: item.id, versionNumber: version, state, epoch, shownTitle: 'Quest board', checkQueuedAt: due, checkRequestedAt: null } });
+      const first = await made(1, 1, 'checking');
+      const third = await made(2, 3, 'checking');
+      const fifth = await made(3, 5, 'checking');
+      const forever = await made(4, 4000, 'checking');
+      const notChecking = await made(5, 5, 'cant_verify');
+      await prisma.$executeRawUnsafe(backfill);
+      const read = async (listingId: string) => (await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } })).checkRequestedAt;
+      expect((await read(first.id))?.getTime()).toBe(due.getTime());
+      expect((await read(third.id))?.getTime()).toBe(due.getTime() - 1 * 60_000);
+      expect((await read(fifth.id))?.getTime()).toBe(due.getTime() - 4 * 60_000);
+      expect((await read(forever.id))?.getTime()).toBe(due.getTime() - 1440 * 60_000);
+      expect(await read(notChecking.id)).toBeNull();
+      // The same waits as the code gives (recheckDelayMs): the backfill and the rule agree
+      expect([1, 3, 5, 4000].map((epoch) => Math.min(epoch <= 2 ? 0 : 2 ** (epoch - 3), 24 * 60) * 60_000)).toEqual([0, 60_000, 4 * 60_000, 1440 * 60_000]);
+    });
+
     it('6: the check of the lock limit sees the limit changed or switched off before a foreign key, and a limit put back', () => {
       const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261211100000_discover_listing_core/migration.sql'), 'utf8');
       const firstKey = sql.indexOf('ALTER TABLE "discover_items" ADD CONSTRAINT');
@@ -2591,6 +2617,71 @@ run('Discover listing core, in a real database', () => {
       expect(await releaseHold(aListing.id, omar.id, at(3001))).toBe(true);
       expect(await activeRows(a)).toBe(0);
       expect(await stateOf(art(c), 2)).toBe('checking');
+    });
+
+    it('2: a delete that holds its rows and has written its inherited row before the release starts is waited for, and the release marks that row too', async () => {
+      const { a, b, c, aListing } = await heldChain();
+      let releasing: Promise<boolean> | null = null;
+      await prisma.$transaction(async (tx) => {
+        await retireDiscoverOf(tx, art(b), at(3000));
+        // The row for the copy of the copy is written and not committed; the release starts now and has to wait for the delete
+        expect(await tx.discoverHold.count({ where: { key: b, sourceId: a, releasedAt: null } })).toBe(1);
+        releasing = releaseHold(aListing.id, omar.id, at(3000));
+        await sleep(400);
+        expect(await prisma.discoverHold.count({ where: { sourceId: a, releasedAt: { not: null } } })).toBe(0);
+      });
+      expect(await releasing).toBe(true);
+      // The release saw what the delete wrote, after it committed: nothing is left on, and the copy of the copy is free
+      expect(await activeRows(a)).toBe(0);
+      expect(await stateOf(art(c), 2)).toBe('checking');
+    });
+
+    it('2: a release and the delete of a copy that take rows of the same two sources from different directions do not deadlock', async () => {
+      // x sorts before y: the delete takes x's rows then y's; the release of y (x was deleted, and still holds y through its row) must do the same
+      const [x, y] = [await artifact(sara), await artifact(sara)].sort();
+      await prisma.artifact.update({ where: { id: y }, data: { copiedFromId: x, copyAncestors: [x] } });
+      const z = await copyOf(sara, y, [x, y]);
+      for (const id of [x, y, z]) await listed(id, sara);
+      await holdListing((await listing(art(x), 2))!.id, 'policy', omar.id, NOW);
+      const yListing = (await listing(art(y), 2))!;
+      await holdListing(yListing.id, 'policy', omar.id, NOW);
+      await deleteArtifact(x, viewer(sara), ctx(at(2)));
+      // The release has taken the rows it takes first; the delete of z starts, and waits for them; then the release goes on
+      const through = real();
+      let paused = false;
+      let retiring: Promise<unknown> = Promise.resolve();
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+        if (paused || typeof fn !== 'function') return through(fn, options);
+        paused = true;
+        return through(
+          (tx: Record<string, unknown>) =>
+            (fn as (client: unknown) => Promise<unknown>)(
+              new Proxy(tx, {
+                get(target, key, receiver) {
+                  if (key !== '$queryRaw') return Reflect.get(target, key, receiver);
+                  return async (...args: unknown[]) => {
+                    const answer = await (Reflect.get(target, key, receiver) as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+                    if (String((args[0] as TemplateStringsArray | undefined)?.join?.(' ')).includes('FOR UPDATE')) {
+                      retiring = prisma.$transaction((other) => retireDiscoverOf(other as never, art(z), at(3000)));
+                      retiring.catch(() => undefined);
+                      await sleep(500);
+                    }
+                    return answer;
+                  };
+                },
+              }),
+            ),
+          options,
+        );
+      }) as never);
+      let outcomes: PromiseSettledResult<unknown>[];
+      try {
+        outcomes = await Promise.allSettled([releaseHold(yListing.id, omar.id, at(3001)), new Promise((resolve) => setTimeout(resolve, 100)).then(() => retiring)]);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(outcomes.map((one) => one.status)).toEqual(['fulfilled', 'fulfilled']);
+      expect(await prisma.discoverHold.count({ where: { sourceId: { in: [x, y] }, releasedAt: null } })).toBe(0);
     });
 
     it('3: a release judges a check that was delayed by when it was asked for, not by when it is due', async () => {
