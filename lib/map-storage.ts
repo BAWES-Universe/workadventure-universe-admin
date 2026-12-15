@@ -6,21 +6,20 @@
  */
 
 /**
- * Reads and patches give up after this long (they are harmless to abandon).
+ * Reads and patches give up after this long, a whole-file write (PUT) after `MAP_STORAGE_WRITE_TIMEOUT_MS`.
  *
- * Whole-file writes (PUT) are different. Every creating PUT sends "If-None-Match: *" (create only: map-storage answers
- * 412 and writes nothing when the file is already there), so a late write can never replace a furnished file on a
- * map-storage that honours it. An older map-storage ignores the header, so a PUT is still never abandoned by the
- * client: the create lock is held until the PUT has finished or failed at the connection, and the lock's transaction
- * lasts longer than the HTTP client's own limits. Otherwise the lock could be released while a delayed PUT is still on
- * its way to overwrite a file another request created and people furnished (CodeRabbit and the Opus read on Orbit
- * #1116).
+ * Every creating PUT sends "If-None-Match: *" (create only): a map-storage that has the paired change (game #2260)
+ * answers 412 and writes nothing when the file is already there, so a write that arrives late can never replace a
+ * furnished file. An older map-storage ignores the header; there, a PUT dropped by the client could still land late.
+ * That is the accepted window until #2260 is deployed. It is kept small by the limits here and by the per-room lock.
  */
 export const MAP_STORAGE_REQUEST_TIMEOUT_MS = 8_000;
+export const MAP_STORAGE_WRITE_TIMEOUT_MS = 30_000;
 const storageFetch = (url: string, init: RequestInit) =>
   fetch(url, { ...init, signal: AbortSignal.timeout(MAP_STORAGE_REQUEST_TIMEOUT_MS) });
-/** A whole-file write: no client time limit (see above). */
-const storageWrite = (url: string, init: RequestInit) => fetch(url, init);
+/** A whole-file write: a longer limit than a read, since the file is written to disk or S3 before storage answers. */
+const storageWrite = (url: string, init: RequestInit) =>
+  fetch(url, { ...init, signal: AbortSignal.timeout(MAP_STORAGE_WRITE_TIMEOUT_MS) });
 
 /**
  * WAM File Format
@@ -322,45 +321,51 @@ export async function copyWamFile(
 
 
 /**
- * Runs `work` while holding a database lock for one room's WAM path, so two saves of the same room can never both be
- * creating (or copying into) the file at once. An older map-storage ignores the create-only header, so this is what keeps a file that
- * one save just created from being replaced by another save's delayed write. Callers look again for the file once they
- * hold the lock. Every place in Orbit that creates a WAM file takes this lock; the map editor never creates one, it
- * only edits files that exist.
+ * Runs `work` while holding a database lock for one room's WAM path, so two requests can never both be creating (or
+ * copying into) the file at once. Callers look again for the file once they hold the lock. Every place in Orbit that
+ * creates a WAM file takes this lock; the map editor never creates one, it only edits files that exist.
+ *
+ * A busy room is answered at once, never waited for inside a transaction: waiting would hold one of Orbit's few
+ * database connections per waiter, and a burst of waiters starved the whole process (Opus read of Orbit #1116). The
+ * lock is tried a few times with a short pause between tries, outside any transaction, then `WAM_ROOM_BUSY` is
+ * returned and the caller uses its existing fallback (plain map link, no write, or a refused rename).
  */
-/**
- * How long the lock's transaction may last: longer than the HTTP client's own header and body limits (5 minutes each),
- * so the lock is never released while a PUT is still in flight.
- */
-export const WAM_CREATE_LOCK_HOLD_MS = 12 * 60_000;
+export const WAM_ROOM_BUSY = 'busy' as const;
 
-/** How long a request waits for a busy room's create lock before giving up. */
-export const WAM_CREATE_LOCK_WAIT_MS = 10_000;
+/** How long the lock's transaction may last: longer than the slowest legitimate chain of storage calls inside it. */
+export const WAM_CREATE_LOCK_HOLD_MS = 2 * 60_000;
+
+const WAM_LOCK_ATTEMPTS = 4;
+const WAM_LOCK_PAUSE_MS = 250;
 
 export async function withWamCreateLock<T>(
   wamPath: string,
   work: () => Promise<T>,
-  options: { waitMs?: number } = {}
-): Promise<T> {
-  const waitMs = Math.max(1, Math.floor(options.waitMs ?? WAM_CREATE_LOCK_WAIT_MS));
+  options: { attempts?: number; pauseMs?: number } = {}
+): Promise<T | typeof WAM_ROOM_BUSY> {
+  const attempts = Math.max(1, Math.floor(options.attempts ?? WAM_LOCK_ATTEMPTS));
+  const pauseMs = Math.max(0, options.pauseMs ?? WAM_LOCK_PAUSE_MS);
   const { prisma } = await import('@/lib/db'); // loaded when needed, so scripts that only read WAM paths need no database
-  return prisma.$transaction(
-    async (tx) => {
-      // A request that waits for a busy room gives up after `waitMs` (Postgres cancels the wait itself), so
-      // many first visits to one new room can never hold database connections for ever.
-      await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${waitMs}ms'`);
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`wam-create:${wamPath}`}, 0))`;
-      await tx.$executeRawUnsafe('SET LOCAL lock_timeout = 0');
-      return work();
-    },
-    { maxWait: 10_000, timeout: WAM_CREATE_LOCK_HOLD_MS }
-  );
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const result = await prisma.$transaction(
+      async (tx) => {
+        const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+          SELECT pg_try_advisory_xact_lock(hashtextextended(${`wam-create:${wamPath}`}, 0)) AS locked`;
+        if (!rows[0]?.locked) return WAM_ROOM_BUSY;
+        return work();
+      },
+      { maxWait: 2_000, timeout: WAM_CREATE_LOCK_HOLD_MS }
+    );
+    if (result !== WAM_ROOM_BUSY) return result as T;
+    if (attempt < attempts) await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
+  }
+  return WAM_ROOM_BUSY;
 }
 
 /**
  * Creates a room's WAM file only if it is missing, under the per-room lock, looking again once the lock is held.
  * 'present': it already existed (or another request just created it) and was left exactly as it is.
- * 'skipped': storage could not say whether it exists, so nothing was written.
+ * 'skipped': storage could not say whether it exists, or another request is busy creating it: nothing was written.
  */
 export async function ensureWamFile(args: {
   publicMapStorageUrl: string;
@@ -370,13 +375,14 @@ export async function ensureWamFile(args: {
   mapUrl: string;
 }): Promise<'created' | 'present' | 'skipped'> {
   const { publicMapStorageUrl, apiToken, playUrl, wamPath, mapUrl } = args;
-  return withWamCreateLock(wamPath, async () => {
+  const result = await withWamCreateLock<'created' | 'present' | 'skipped'>(wamPath, async () => {
     const state = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
     if (state === 'unknown') return 'skipped';
     if (state === 'present') return 'present';
     const written = await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
     return written === 'exists' ? 'present' : 'created';
   });
+  return result === WAM_ROOM_BUSY ? 'skipped' : result;
 }
 
 type StoredWam = { mapUrl?: string; entities?: Record<string, unknown>; areas?: unknown[]; entityCollections?: unknown[] };
@@ -398,10 +404,21 @@ async function readWam(publicMapStorageUrl: string, wamPath: string, apiToken: s
 /** Nothing placed yet: what a fresh overlay looks like. */
 const isPristine = (wam: StoredWam) => Object.keys(wam.entities ?? {}).length === 0 && (wam.areas ?? []).length === 0;
 
+/** The same placed items and areas, whatever order the keys came back in. */
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_key, v) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)))
+      : v
+  );
+const sameLayer = (a: StoredWam, b: StoredWam) =>
+  canonical([a.entities ?? {}, a.areas ?? []]) === canonical([b.entities ?? {}, b.areas ?? []]);
+
 export type RenameCarryResult =
   | 'copied' // the new address had nothing: the old overlay was copied there
   | 'filled' // the new address had an empty overlay: the old items were put into it, atomically
-  | 'kept' // the new address already has placed items of its own: left exactly as they are
+  | 'kept' // the new address already has the same placed items (an earlier try of this same rename): left as they are
+  | 'conflict' // the new address has DIFFERENT placed items (an earlier room's, or newer edits): nothing was changed
   | 'nothing-to-move' // the old address has no overlay, or nothing was placed in it
   | 'skipped'; // storage could not say: nothing was written, and the rename must not go ahead
 
@@ -412,8 +429,10 @@ export type RenameCarryResult =
  * - New address has no file: the old file is copied there.
  * - New address has an empty file (a visit or an earlier rename left it): the old items are put into it with one atomic
  *   patch that first checks it is still empty, so an editor's items placed a moment ago are never overwritten.
- * - New address has placed items: they are the newer truth and are left alone.
- * Runs under the same per-room create lock as every other creator, for the new address.
+ * - New address has the same placed items (an earlier try of this rename): nothing to do.
+ * - New address has different placed items (renaming back to an earlier name, or onto an earlier room's name): the
+ *   rename is refused ('conflict'), because silently keeping either side would hide the other's edits.
+ * A room whose lock is busy, or storage that cannot answer, gives 'skipped'. Runs under the same per-room create lock as every other creator, for the new address.
  */
 export async function carryOverlayToNewPath(args: {
   publicMapStorageUrl: string;
@@ -429,7 +448,7 @@ export async function carryOverlayToNewPath(args: {
   if (fromState === 'unknown') return 'skipped';
   if (fromState === 'missing') return 'nothing-to-move';
 
-  return withWamCreateLock(toWamPath, async () => {
+  const carried = await withWamCreateLock<RenameCarryResult>(toWamPath, async () => {
     const source = await readWam(publicMapStorageUrl, fromWamPath, apiToken);
     if (!source) return 'skipped';
     if (isPristine(source)) return 'nothing-to-move';
@@ -444,7 +463,7 @@ export async function carryOverlayToNewPath(args: {
 
     const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
     if (!destination) return 'skipped';
-    if (!isPristine(destination)) return 'kept';
+    if (!isPristine(destination)) return sameLayer(source, destination) ? 'kept' : 'conflict';
 
     const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
     const response = await storageFetch(`${baseUrl}/${toWamPath}`, {
@@ -463,9 +482,10 @@ export async function carryOverlayToNewPath(args: {
     if (response.ok) return 'filled';
     // The check inside the patch failed if someone placed an item meanwhile: theirs stays.
     const again = await readWam(publicMapStorageUrl, toWamPath, apiToken);
-    if (again && !isPristine(again)) return 'kept';
+    if (again && !isPristine(again)) return sameLayer(source, again) ? 'kept' : 'conflict';
     throw new Error(`Failed to fill WAM file: ${response.status} ${response.statusText}`);
   });
+  return carried === WAM_ROOM_BUSY ? 'skipped' : carried;
 }
 
 export type WamSyncResult =
@@ -505,8 +525,8 @@ async function readWamMapUrl(
  * - The file is missing otherwise: a fresh one is written.
  * - Storage could not say whether the file exists: nothing is written.
  *
- * Creating or copying a file is create-only (If-None-Match: *) and happens under a per-room database lock, after
- * looking for the file again: a file another save created in the meantime is kept (CodeRabbit, Orbit #1116).
+ * Creating or copying a file is create-only (If-None-Match: *) and happens under a per-room database lock (a busy
+ * room is 'skipped' at once), after looking for the file again: a file another save created in the meantime is kept (CodeRabbit, Orbit #1116).
  */
 export async function syncRoomWam(args: {
   publicMapStorageUrl: string;
@@ -529,7 +549,7 @@ export async function syncRoomWam(args: {
   if (state === 'unknown') return 'skipped';
   if (state === 'present') return alignExisting();
 
-  return withWamCreateLock(wamPath, async () => {
+  const result = await withWamCreateLock<WamSyncResult>(wamPath, async () => {
     // Look again now that nobody else can be creating it: a file that appeared meanwhile is kept.
     const justBefore = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
     if (justBefore === 'unknown') return 'skipped';
@@ -539,4 +559,5 @@ export async function syncRoomWam(args: {
     if (written === 'exists') return alignExisting();
     return 'created';
   });
+  return result === WAM_ROOM_BUSY ? 'skipped' : result;
 }

@@ -9,7 +9,7 @@ import { fakeMapStorage, STORAGE_URL } from '../../helpers/fake-map-storage';
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findFirst: jest.fn(), update: jest.fn() },
-    $transaction: jest.fn(async (work: (tx: unknown) => Promise<unknown>) => work({ $executeRaw: jest.fn(), $executeRawUnsafe: jest.fn() })),
+    $transaction: jest.fn(async (work: (tx: unknown) => Promise<unknown>) => work({ $queryRaw: jest.fn(async () => [{ locked: true }]) })),
   },
 }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));

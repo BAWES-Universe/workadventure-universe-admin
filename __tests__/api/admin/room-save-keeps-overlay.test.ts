@@ -7,30 +7,30 @@ import { NextRequest } from 'next/server';
 import { fakeMapStorage, STORAGE_URL } from '../../helpers/fake-map-storage';
 
 const mockLock = jest.fn();
-const mockHeldLocks = new Map<string, Promise<void>>();
+const mockHeldLocks = new Set<string>();
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), update: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     worldMember: { findFirst: jest.fn() },
-    // The per-room create lock, behaving like pg_advisory_xact_lock: a second holder of the same key waits until the
-    // first transaction has finished. (The unit-test database has no real lock to take.)
+    // The per-room create lock, behaving like pg_try_advisory_xact_lock: a second request for the same key is told
+    // "not locked" at once while the first transaction is still open; the lock is freed when that transaction ends.
+    // (The unit-test database has no real lock to take.)
     $transaction: jest.fn(async (work: (tx: unknown) => Promise<unknown>) => {
-      let finish!: () => void;
-      const finished = new Promise<void>((resolve) => (finish = resolve));
+      const mine: string[] = [];
       const tx = {
-        $executeRawUnsafe: async () => 0,
-        $executeRaw: async (_strings: unknown, key: string) => {
+        $queryRaw: async (_strings: unknown, key: string) => {
           mockLock(key);
-          const before = mockHeldLocks.get(key) ?? Promise.resolve();
-          mockHeldLocks.set(key, before.then(() => finished));
-          await before;
+          if (mockHeldLocks.has(key)) return [{ locked: false }];
+          mockHeldLocks.add(key);
+          mine.push(key);
+          return [{ locked: true }];
         },
       };
       try {
         return await work(tx);
       } finally {
-        finish();
+        mine.forEach((key) => mockHeldLocks.delete(key));
       }
     }),
   },
@@ -242,12 +242,14 @@ describe('rooms that have no overlay yet, and rooms that are renamed', () => {
     expect(storage.read(WAM_PATH)).toEqual(furnished());
   });
 
-  it('a furnished overlay that appears at the new place while the rename runs is kept', async () => {
+  it('a different furnished overlay that appears at the new place while the rename runs is kept, and the rename is refused', async () => {
     const theirs = { ...furnished(), entities: { 'table-9': { x: 1, y: 1, prefabRef: { collectionName: 'OfficeCollection', id: 'table' } } } };
     storage.hooks.beforeRequest = (call) => {
       if (call.method === 'HEAD' && call.path === RENAMED_WAM_PATH && !storage.read(RENAMED_WAM_PATH)) storage.seed(RENAMED_WAM_PATH, theirs);
     };
-    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    // A different furnished overlay at the new place: refused, nothing written, theirs stays.
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+    expect(db.room.update).not.toHaveBeenCalled();
     expect(storage.writes()).toEqual([]);
     expect(storage.read(RENAMED_WAM_PATH)).toEqual(theirs);
   });
@@ -257,9 +259,32 @@ describe('rooms that have no overlay yet, and rooms that are renamed', () => {
     theirs.entities = { 'table-9': { x: 1, y: 1, prefabRef: { collectionName: 'OfficeCollection', id: 'table' } } } as never;
     storage = fakeMapStorage({ [WAM_PATH]: furnished(), [RENAMED_WAM_PATH]: theirs });
     global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
-    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+    expect(db.room.update).not.toHaveBeenCalled();
     expect(storage.writes()).toEqual([]);
     expect(storage.read(RENAMED_WAM_PATH)).toEqual(theirs);
+  });
+
+  it('renaming onto a place that already holds the SAME items (an earlier try of this rename) goes through', async () => {
+    storage = fakeMapStorage({ [WAM_PATH]: furnished(), [RENAMED_WAM_PATH]: furnished() });
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect(storage.writes()).toEqual([]);
+  });
+
+  it('renaming back to an earlier name does not hide the newer edits made under the other name', async () => {
+    // lounge -> lounge-two (items copied), someone edits under lounge-two, then the room is renamed back to lounge.
+    const newer = { ...furnished(), entities: { ...furnished().entities, 'plant-3': { x: 5, y: 5, prefabRef: { collectionName: 'FurnitureCollection', id: 'plant' } } } };
+    storage = fakeMapStorage({ [WAM_PATH]: furnished(), [RENAMED_WAM_PATH]: newer });
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    existing = roomRow({ slug: 'lounge-two', wamUrl: `${STORAGE_URL}/${RENAMED_WAM_PATH}` });
+    const response = await save({ slug: 'lounge', mapUrl: OLD_MAP });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toMatch(/Choose another name/);
+    expect(db.room.update).not.toHaveBeenCalled();
+    expect(storage.writes()).toEqual([]);
+    expect(storage.read(RENAMED_WAM_PATH)).toEqual(newer);
+    expect(storage.read(WAM_PATH)).toEqual(furnished());
   });
 });
 
@@ -331,11 +356,30 @@ describe('two requests creating the same overlay at the same time', () => {
     expect(Object.keys(storage.read(WAM_PATH)?.entities ?? {})).toEqual(['chair-7']);
   });
 
-  it('reads and patches carry a time limit; a whole-file write never does, so the lock cannot outlive a slow write', async () => {
+  it('every request to storage carries a time limit, so a stuck storage cannot keep the lock for long', async () => {
     await save({ slug: 'lounge-two', mapUrl: NEW_MAP }); // copies the overlay (a GET and a PUT) to the new place
     await save({ mapUrl: OLD_MAP }); // swaps the map link (a PATCH)
-    expect(storage.limitedMethods.filter((entry) => entry.startsWith('PUT'))).toEqual(['PUT:false']);
-    expect(storage.limitedMethods.filter((entry) => !entry.startsWith('PUT')).every((entry) => entry.endsWith(':true'))).toBe(true);
+    expect(storage.limitedMethods.length).toBeGreaterThan(0);
+    expect(storage.limitedMethods.every((entry) => entry.endsWith(':true'))).toBe(true);
+    expect(storage.limitedMethods.some((entry) => entry.startsWith('PUT'))).toBe(true);
+  });
+
+  it('a room that is busy being created is answered at once: the caller gets "skipped" and nothing is written', async () => {
+    storage = fakeMapStorage();
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    mockHeldLocks.add(`wam-create:${WAM_PATH}`); // another request holds this room's lock for the whole time
+    const started = Date.now();
+    expect(await ensureWamFile({ ...theirCreateArgs(), wamPath: WAM_PATH })).toBe('skipped');
+    expect(Date.now() - started).toBeLessThan(2000); // a few short tries, never a long wait
+    expect(storage.writes()).toEqual([]);
+  });
+
+  it('a busy room does not stop a rename from being refused cleanly (nothing changes, try again)', async () => {
+    mockHeldLocks.add(`wam-create:${RENAMED_WAM_PATH}`);
+    const response = await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
+    expect(response.status).toBe(503);
+    expect(db.room.update).not.toHaveBeenCalled();
+    expect(storage.writes()).toEqual([]);
   });
 
   it('a slow whole-file write finishes before the next creator looks, so it cannot be overwritten late', async () => {
@@ -397,8 +441,11 @@ describe('a rename and a visit at the same time (GPT review of #1116)', () => {
         });
       }
     };
-    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    // Their newer items differ from the old room's: the rename is refused, both files stay as they are.
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+    expect(db.room.update).not.toHaveBeenCalled();
     expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {})).toEqual(['table-2']);
+    expect(storage.read(WAM_PATH)).toEqual(furnished());
   });
 
   it('if the furniture cannot be moved, the rename is refused and nothing changes; saving again works', async () => {
@@ -473,9 +520,9 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
     expect(storage.read(WAM_PATH)?.entities).toEqual(theirItem);
   });
 
-  it('a copy that arrives after someone furnished the new place is refused; the rename still works and theirs stays', async () => {
+  it('a copy that arrives after someone furnished the new place is refused; theirs stays and the rename is refused (different items)', async () => {
     furnishJustBeforeThePut(RENAMED_WAM_PATH);
-    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
     expect(storage.refused).toEqual([RENAMED_WAM_PATH]);
     expect(storage.read(RENAMED_WAM_PATH)?.entities).toEqual(theirItem);
     expect(storage.read(WAM_PATH)).toEqual(furnished()); // the old overlay is untouched

@@ -493,6 +493,12 @@ export async function PATCH(
           console.error('Failed to move the room items to the new address:', carryError);
           carried = 'skipped';
         }
+        if (carried === 'conflict') {
+          return NextResponse.json(
+            { error: 'A room that used this name earlier left different placed items at that address. Nothing was changed. Choose another name.' },
+            { status: 409 }
+          );
+        }
         if (carried === 'skipped') {
           return NextResponse.json(
             { error: "Couldn't move this room's placed items to its new name right now. Nothing was changed. Try again." },

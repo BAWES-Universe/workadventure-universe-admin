@@ -6,7 +6,7 @@
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest --runInBand __tests__/lib/wam-create-lock-db.test.ts
  */
 import { prisma } from '@/lib/db';
-import { withWamCreateLock } from '@/lib/map-storage';
+import { withWamCreateLock, WAM_ROOM_BUSY } from '@/lib/map-storage';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -52,15 +52,32 @@ run('withWamCreateLock (real database)', () => {
     await expect(withWamCreateLock(path, async () => 'next one ran')).resolves.toBe('next one ran');
   });
 
-  it('a request that waits for a busy room gives up instead of waiting for ever', async () => {
+  it('a busy room is answered "busy" after a few quick tries, and the work never runs', async () => {
     const path = 'play.example.test/acme/main/busy/map.wam';
     let release!: () => void;
     const holder = withWamCreateLock(path, () => new Promise<void>((resolve) => (release = resolve)));
     await pause(100);
-    // The wait is capped; a short cap is passed here so the test does not take ten seconds.
     const started = Date.now();
-    await expect(withWamCreateLock(path, async () => 'never runs', { waitMs: 300 })).rejects.toBeDefined();
-    expect(Date.now() - started).toBeLessThan(3000);
+    let ran = false;
+    const answer = await withWamCreateLock(path, async () => { ran = true; return 'never'; }, { attempts: 3, pauseMs: 50 });
+    expect(answer).toBe(WAM_ROOM_BUSY);
+    expect(ran).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2000);
+    release();
+    await holder;
+  });
+
+  it('many requests for one busy room do not use up the database connections (Opus M1 on #1116)', async () => {
+    const path = 'play.example.test/acme/main/crowded/map.wam';
+    let release!: () => void;
+    const holder = withWamCreateLock(path, () => new Promise<void>((resolve) => (release = resolve)));
+    await pause(100);
+    // Twice the size of the connection pool, all at the same busy room, each trying once.
+    const crowd = Array.from({ length: 25 }, () => withWamCreateLock(path, async () => 'never', { attempts: 1 }));
+    const started = Date.now();
+    await prisma.$queryRaw`SELECT 1`; // an unrelated query must not have to wait for the crowd
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(await Promise.all(crowd)).toEqual(Array(25).fill(WAM_ROOM_BUSY));
     release();
     await holder;
   });
