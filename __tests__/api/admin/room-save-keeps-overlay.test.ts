@@ -658,6 +658,8 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
       expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
       expect(storage.writes().every((call) => call.path === RENAMED_WAM_PATH && call.method === 'PUT')).toBe(true);
       expect(storage.read(RENAMED_WAM_PATH)).toMatchObject({ entities: {}, areas: [] });
+      // A fresh overlay, not a copy of the old empty file: a copy would carry the rename tag in `vendor`.
+      expect(storage.read(RENAMED_WAM_PATH)?.vendor).toBeUndefined();
       expect(storage.createOnlyPuts).toEqual([RENAMED_WAM_PATH]);
     });
 
@@ -666,6 +668,15 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
       global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
       expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
       expect(db.room.update).not.toHaveBeenCalled();
+      expect(storage.writes()).toEqual([]);
+    });
+
+    it('conservative on purpose: when the old overlay is gone from storage, even an untouched copy of it at the new address is refused (409), not finished', async () => {
+      db.room.update.mockRejectedValueOnce(new Error('database down'));
+      await save({ slug: 'lounge-two', mapUrl: OLD_MAP }); // first try copies the items to the new address
+      storage = fakeMapStorage({ [RENAMED_WAM_PATH]: storage.read(RENAMED_WAM_PATH) }); // the old file has vanished
+      global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
       expect(storage.writes()).toEqual([]);
     });
 
