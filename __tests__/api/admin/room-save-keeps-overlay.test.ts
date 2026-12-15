@@ -334,9 +334,30 @@ describe('two requests creating the same overlay at the same time', () => {
     expect(Object.keys(storage.read(WAM_PATH)?.entities ?? {})).toEqual(['chair-7']);
   });
 
-  it('every request to map-storage carries a time limit, so none can outlive the lock', async () => {
-    await save({ slug: 'lounge-two', mapUrl: NEW_MAP });
-    expect(storage.hadTimeLimit.length).toBeGreaterThan(0);
-    expect(storage.hadTimeLimit.every(Boolean)).toBe(true);
+  it('reads and patches carry a time limit; a whole-file write never does, so the lock cannot outlive a slow write', async () => {
+    await save({ slug: 'lounge-two', mapUrl: NEW_MAP }); // copies the overlay (a GET and a PUT) to the new place
+    await save({ mapUrl: OLD_MAP }); // swaps the map link (a PATCH)
+    expect(storage.limitedMethods.filter((entry) => entry.startsWith('PUT'))).toEqual(['PUT:false']);
+    expect(storage.limitedMethods.filter((entry) => !entry.startsWith('PUT')).every((entry) => entry.endsWith(':true'))).toBe(true);
+  });
+
+  it('a slow whole-file write finishes before the next creator looks, so it cannot be overwritten late', async () => {
+    storage = fakeMapStorage();
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    // Storage is slow to finish the first creator's PUT; the editor then furnishes the file the moment it lands.
+    storage.hooks.slow = async () => {
+      storage.hooks.slow = undefined;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    };
+    const args = { ...theirCreateArgs(), wamPath: WAM_PATH };
+    const first = ensureWamFile(args);
+    const second = ensureWamFile(args);
+    expect(await first).toBe('created');
+    storage.editorEdit(WAM_PATH, (wam) => {
+      wam.entities['chair-8'] = { x: 2, y: 2, prefabRef: { collectionName: 'FurnitureCollection', id: 'chair' } };
+    });
+    expect(await second).toBe('present');
+    expect(storage.landed).toEqual([`PUT ${WAM_PATH}`]); // only one write ever landed
+    expect(Object.keys(storage.read(WAM_PATH)?.entities ?? {})).toEqual(['chair-8']);
   });
 });

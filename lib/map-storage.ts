@@ -6,13 +6,19 @@
  */
 
 /**
- * Every request to map-storage gives up after this long. The create lock below is held for the whole of a create, so a
- * request that hangs must never be able to outlive the lock (CodeRabbit, Orbit #1116): at most four requests run under
- * the lock, so 4 x this timeout stays well inside the lock's transaction timeout.
+ * Reads and patches give up after this long (they are harmless to abandon).
+ *
+ * Whole-file writes (PUT) are different: map-storage has no create-only write and cannot be told to stop an accepted
+ * PUT, so a PUT is never abandoned by the client. The create lock is held until the PUT has finished or failed at the
+ * connection, and the lock's transaction lasts longer than the HTTP client's own limits. Otherwise the lock could be
+ * released while a delayed PUT is still on its way to overwrite a file another request created and people furnished
+ * (CodeRabbit and the Opus read on Orbit #1116).
  */
 export const MAP_STORAGE_REQUEST_TIMEOUT_MS = 8_000;
 const storageFetch = (url: string, init: RequestInit) =>
   fetch(url, { ...init, signal: AbortSignal.timeout(MAP_STORAGE_REQUEST_TIMEOUT_MS) });
+/** A whole-file write: no client time limit (see above). */
+const storageWrite = (url: string, init: RequestInit) => fetch(url, init);
 
 /**
  * WAM File Format
@@ -189,7 +195,7 @@ export async function createWamFile(
 
   try {
     const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-    const response = await storageFetch(`${baseUrl}/${wamPath}`, {
+    const response = await storageWrite(`${baseUrl}/${wamPath}`, {
       method: 'PUT',
       headers: {
         'Authorization': `Bearer ${apiToken}`,
@@ -286,7 +292,7 @@ export async function copyWamFile(
     throw new Error(`Failed to read WAM file to copy: ${read.status} ${read.statusText}`);
   }
   const wam = (await read.json()) as WAMFileFormat;
-  const write = await storageFetch(`${baseUrl}/${toWamPath}`, {
+  const write = await storageWrite(`${baseUrl}/${toWamPath}`, {
     method: 'PUT',
     headers: {
       'Authorization': `Bearer ${apiToken}`,
@@ -308,6 +314,12 @@ export async function copyWamFile(
  * hold the lock. Every place in Orbit that creates a WAM file takes this lock; the map editor never creates one, it
  * only edits files that exist.
  */
+/**
+ * How long the lock's transaction may last: longer than the HTTP client's own header and body limits (5 minutes each),
+ * so the lock is never released while a PUT is still in flight.
+ */
+export const WAM_CREATE_LOCK_HOLD_MS = 12 * 60_000;
+
 /** How long a request waits for a busy room's create lock before giving up. */
 export const WAM_CREATE_LOCK_WAIT_MS = 10_000;
 
@@ -327,7 +339,7 @@ export async function withWamCreateLock<T>(
       await tx.$executeRawUnsafe('SET LOCAL lock_timeout = 0');
       return work();
     },
-    { maxWait: 10_000, timeout: 60_000 }
+    { maxWait: 10_000, timeout: WAM_CREATE_LOCK_HOLD_MS }
   );
 }
 

@@ -18,7 +18,14 @@ export function fakeMapStorage(initial: Record<string, unknown> = {}) {
   const calls: StorageCall[] = [];
   /** Whether each request carried a time limit (an abort signal), in the order the requests came. */
   const hadTimeLimit: boolean[] = [];
-  const hooks: { beforeRequest?: (call: StorageCall) => void } = {};
+  const limitedMethods: string[] = [];
+  const hooks: {
+    beforeRequest?: (call: StorageCall) => void;
+    /** Storage is slow to finish this request: the write lands (or not) only after this resolves. */
+    slow?: (call: StorageCall) => Promise<void> | undefined;
+  } = {};
+  /** The order in which writes landed, to show that one finished before another began. */
+  const landed: string[] = [];
 
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -27,6 +34,8 @@ export function fakeMapStorage(initial: Record<string, unknown> = {}) {
     // Storage takes a moment to answer, so requests of two saves running together really interleave.
     await new Promise((resolve) => setImmediate(resolve));
     hadTimeLimit.push(init?.signal instanceof AbortSignal);
+    // (a PUT is recorded with the others below; tests read which requests carried a limit through `limitedMethods`)
+    limitedMethods.push(`${(init?.method ?? 'GET').toUpperCase()}:${init?.signal instanceof AbortSignal}`);
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
     if (url.origin !== STORAGE_URL) throw new Error(`Unexpected outside request in a test: ${url.href}`);
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -45,6 +54,8 @@ export function fakeMapStorage(initial: Record<string, unknown> = {}) {
       return text === undefined ? new Response('Not found', { status: 404 }) : new Response(text, { status: 200 });
     }
     if (method === 'PUT') {
+      await hooks.slow?.(call);
+      landed.push(`PUT ${path}`);
       files.set(path, JSON.stringify(body));
       return new Response('File successfully uploaded.', { status: 200 });
     }
@@ -66,6 +77,8 @@ export function fakeMapStorage(initial: Record<string, unknown> = {}) {
     handler,
     calls,
     hadTimeLimit,
+    limitedMethods,
+    landed,
     hooks,
     read: (path: string) => (files.has(path) ? (JSON.parse(files.get(path) as string) as StoredWam) : undefined),
     /** Another save creates a file, outside of the request being tested. */
