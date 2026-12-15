@@ -661,6 +661,36 @@ describe('create-only writes (paired with map-storage, game #2260)', () => {
       expect(storage.createOnlyPuts).toEqual([RENAMED_WAM_PATH]);
     });
 
+    it('an old room with no overlay at all can not be renamed onto an address that still holds furniture (Opus L1)', async () => {
+      storage = fakeMapStorage({ [RENAMED_WAM_PATH]: { ...furnished(), entities: chair('lamp-left-behind') } });
+      global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(409);
+      expect(db.room.update).not.toHaveBeenCalled();
+      expect(storage.writes()).toEqual([]);
+    });
+
+    it('an old room with no overlay can be renamed onto an empty overlay or onto nothing; no copy is made', async () => {
+      storage = fakeMapStorage({ [RENAMED_WAM_PATH]: { ...furnished(), entities: {}, areas: [] } });
+      global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(storage.writes()).toEqual([]);
+
+      storage = fakeMapStorage();
+      global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(storage.writes().every((call) => call.method === 'PUT' && call.path === RENAMED_WAM_PATH)).toBe(true);
+    });
+
+    it('an empty old room and an EMPTY overlay at the new address: nothing is written', async () => {
+      storage = fakeMapStorage({
+        [WAM_PATH]: { ...furnished(), entities: {}, areas: [] },
+        [RENAMED_WAM_PATH]: { ...furnished(), entities: {}, areas: [] },
+      });
+      global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+      expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
+      expect(storage.writes()).toEqual([]);
+    });
+
     it('the tag is kept in the vendor field next to whatever was there, and nothing else about the file changes', async () => {
       storage = fakeMapStorage({ [WAM_PATH]: { ...furnished(), vendor: { access: 'members' } } });
       global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;

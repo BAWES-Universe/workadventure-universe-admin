@@ -474,7 +474,19 @@ export async function carryOverlayToNewPath(args: {
 
   const fromState = await checkWamState(publicMapStorageUrl, fromWamPath, apiToken);
   if (fromState === 'unknown') return 'skipped';
-  if (fromState === 'missing') return 'nothing-to-move';
+  if (fromState === 'missing') {
+    // The old room never had an overlay, so nothing is moved. The new address is still looked at: furniture left there
+    // by an earlier room must not be taken over silently (Opus L1 on the re-read), so a furnished address is refused.
+    const lookedAt = await withWamCreateLock<RenameCarryResult>(toWamPath, async () => {
+      const toState = await checkWamState(publicMapStorageUrl, toWamPath, apiToken);
+      if (toState === 'unknown') return 'skipped';
+      if (toState === 'missing') return 'nothing-to-move';
+      const destination = await readWam(publicMapStorageUrl, toWamPath, apiToken);
+      if (!destination) return 'skipped';
+      return isPristine(destination) ? 'nothing-to-move' : 'conflict';
+    });
+    return lookedAt === WAM_ROOM_BUSY ? 'skipped' : lookedAt;
+  }
 
   const carried = await withWamCreateLock<RenameCarryResult>(toWamPath, async () => {
     const source = await readWam(publicMapStorageUrl, fromWamPath, apiToken);
