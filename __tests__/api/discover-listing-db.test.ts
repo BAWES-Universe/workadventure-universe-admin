@@ -29,6 +29,7 @@ import { PUT as putHold, DELETE as deleteHold } from '@/app/api/admin/discover/l
 import { DiscoverError, createShelf, listShelves, resolveShelf, retireShelf, updateShelf } from '@/lib/discover-shelves';
 import { GET as getShelves, POST as postShelf } from '@/app/api/admin/discover/shelves/route';
 import { PUT as putTemplateDiscover } from '@/app/api/bricks/[id]/template/discover/route';
+import { runDiscoverSweep, startDiscoverSweep, stopDiscoverSweep } from '@/lib/discover-sweep';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -1567,14 +1568,40 @@ run('Discover listing core, in a real database', () => {
       await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
       await publishArtifact(id, viewer(sara), { version: 3 }, ctx(at(1)));
       expect(await stateOf(art(id), 2)).toBe('off');
-      // Version 2 is published again just after the status has looked at the item, before it looks at what is published
-      const real = prisma.discoverShelf.findMany.bind(prisma.discoverShelf);
-      const spy = jest.spyOn(prisma.discoverShelf, 'findMany').mockImplementationOnce((async (...args: Parameters<typeof real>) => {
-        await publishArtifact(id, viewer(sara), { version: 2 }, ctx(at(2)));
-        return real(...args);
+      // Version 2 is published again after the status has read the item and its listings, and before it reads what is published: the status
+      // reads in one snapshot, so the second read still sees what the first saw (a single read of each, in separate statements, would see the publish)
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      let fired = false;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+        // The first step the status starts is its read
+        if (fired || typeof fn !== 'function') return real(fn, options);
+        return real(
+          (tx: { artifact: { findUnique: (...args: unknown[]) => Promise<unknown> } }) =>
+            (fn as (client: unknown) => Promise<unknown>)(
+              new Proxy(tx, {
+                get(target, key, receiver) {
+                  if (key !== 'artifact') return Reflect.get(target, key, receiver);
+                  return new Proxy(target.artifact, {
+                    get(model, name) {
+                      if (name !== 'findUnique') return Reflect.get(model, name);
+                      return async (...args: unknown[]) => {
+                        if (!fired) {
+                          fired = true;
+                          await publishArtifact(id, viewer(sara), { version: 2 }, ctx(at(2)));
+                        }
+                        return model.findUnique(...args);
+                      };
+                    },
+                  });
+                },
+              }),
+            ),
+          options,
+        );
       }) as never);
       try {
         const status = await discoverStatus(art(id), at(3));
+        expect(fired).toBe(true);
         // Never version 2 with the old "off" listing it had before this very publish queued its check
         expect(status).not.toMatchObject({ version: 2, state: 'off' });
         expect(status).toMatchObject({ version: 3, state: 'checking' });
@@ -1685,28 +1712,297 @@ run('Discover listing core, in a real database', () => {
       const reset = sql.indexOf('RESET lock_timeout;');
       expect(reset).toBeGreaterThan(sql.indexOf('ADD COLUMN IF NOT EXISTS "copy_ancestors"'));
       expect(reset).toBeLessThan(sql.indexOf('-- backfill:start'));
-      // And again for the index and the trigger that follow it, cleared at the end
+      // And again for the index and the triggers that follow it, cleared at the end: after the last foreign key, which locks the tables it points at
       const second = sql.indexOf(set, reset);
       expect(second).toBeGreaterThan(sql.indexOf('-- backfill:end'));
       expect(second).toBeLessThan(sql.indexOf('CREATE INDEX IF NOT EXISTS "artifacts_copy_ancestors_idx"'));
       expect(second).toBeLessThan(sql.indexOf('CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"'));
-      expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.indexOf('CREATE TRIGGER "artifacts_keep_copy_ancestors_trigger"'));
-      // ...and it ends after the last foreign key, which locks the tables it points at (artifacts, brick_templates, users)
       expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.lastIndexOf('ADD CONSTRAINT'));
-      // Every statement that creates or alters something outside the backfill sits inside a window where the limit is set
-      const windows: Array<[number, number]> = [];
-      let open = -1;
-      for (const match of sql.matchAll(/^(SET lock_timeout = '5s';|RESET lock_timeout;)/gm)) {
-        if (match[1].startsWith('SET')) open = match.index!;
-        else windows.push([open, match.index!]);
+      // Statement by statement, in order: the limit is on at every one that creates or alters something outside the backfill
+      expect(statementsWithoutTimeout(sql)).toEqual([]);
+    });
+
+    it('the trigger that refuses a copy of a page that is gone is in a migration of its own, newer than the Discover one, with the lock limit on', async () => {
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261215180000_artifacts_copy_needs_source/migration.sql'), 'utf8');
+      expect(statementsWithoutTimeout(sql)).toEqual([]);
+      expect(sql.indexOf("SET lock_timeout = '5s';")).toBeLessThan(sql.indexOf('CREATE TRIGGER'));
+      expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.indexOf('CREATE TRIGGER'));
+      // The Discover migration (already deployed to the development database) does not carry it
+      expect(readFileSync(join(process.cwd(), 'prisma/migrations/20261211100000_discover_listing_core/migration.sql'), 'utf8')).not.toContain('artifacts_copy_needs_source');
+      // And it is there after a deploy
+      const rows = await prisma.$queryRaw<Array<{ tgname: string }>>`SELECT tgname FROM pg_trigger WHERE tgrelid = 'artifacts'::regclass AND NOT tgisinternal AND tgname = 'artifacts_copy_needs_source_trigger'`;
+      expect(rows).toHaveLength(1);
+    });
+
+    it('the check of the lock limit sees a RESET placed before a foreign key, even with the final RESET still at the end', () => {
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261211100000_discover_listing_core/migration.sql'), 'utf8');
+      const firstKey = sql.indexOf('ALTER TABLE "discover_items" ADD CONSTRAINT');
+      const early = `${sql.slice(0, firstKey)}RESET lock_timeout;\n${sql.slice(firstKey)}`;
+      const found = statementsWithoutTimeout(early);
+      expect(found.length).toBeGreaterThan(0);
+      expect(found.every((one) => one.includes('ADD CONSTRAINT'))).toBe(true);
+    });
+  });
+
+  describe('what CodeRabbit found on the release PR (#1104), third pass', () => {
+    const copyOf = async (owner: Person, from: string, ancestors: string[]) => {
+      const id = await artifact(owner);
+      await prisma.artifact.update({ where: { id }, data: { copiedFromId: from, copyAncestors: ancestors } });
+      return id;
+    };
+    const legacyCopy = (owner: Person, from: string, tx: Pick<typeof prisma, 'artifact'> = prisma) =>
+      // What an older Orbit writes: the page it was copied from, and no list of ancestors
+      tx.artifact.create({ data: { ownerId: owner.id, makerBotId: `bot-${tag}`, makerName: 'Maker', title: 'Legacy copy', kind: 'page', openScope: 'link', latestVersion: 1, copiedFromId: from } });
+    /** Runs `run`, and right after the share's own step has committed (the one that held something), before anything reaches the templates, does `afterShare`. */
+    const withTemplatesHeldUntilAfterShare = async <T>(run: () => Promise<T>, afterShare: () => Promise<void>): Promise<T> => {
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => {
+        const result = real(...args);
+        // The share's own step is the one whose answer says what was held
+        return result.then(async (value) => {
+          if (value && typeof value === 'object' && 'held' in value && (value as { held: unknown }).held) {
+            spy.mockImplementation(real as never);
+            await afterShare();
+          }
+          return value;
+        });
+      }) as never);
+      try {
+        return await run();
+      } finally {
+        spy.mockRestore();
       }
-      const backfillFrom = sql.indexOf('-- backfill:start');
-      const backfillTo = sql.indexOf('-- backfill:end');
-      for (const match of sql.matchAll(/^(ALTER TABLE|CREATE (?:UNIQUE )?INDEX|CREATE TABLE|CREATE TRIGGER|DROP TRIGGER)/gm)) {
-        const at = match.index!;
-        if (at > backfillFrom && at < backfillTo) continue;
-        expect(windows.some(([from, to]) => at > from && at < to)).toBe(true);
+    };
+
+    it('a copy an older Orbit makes from a page that is gone is refused, and one made while that page is being deleted is found by the delete', async () => {
+      const root = await artifact(sara);
+      await setArtifactDiscover(root, viewer(sara), { on: true }, ctx());
+      await publishAndList(root, sara, 2);
+      await holdListing((await listing(art(root), 2))!.id, 'policy', omar.id, NOW);
+      // The page it would copy is already gone
+      await expect(legacyCopy(omar, randomUUID())).rejects.toMatchObject({ code: 'P2003' }); // a foreign key violation, as the database reports it
+      // The page is deleted while an older Orbit saves a copy of it: the delete waits for the copy, then finds it and gives it the whole chain
+      const middle = await copyOf(omar, root, [root]);
+      let late = '';
+      let deleting: Promise<unknown> = Promise.resolve();
+      await prisma.$transaction(async (tx) => {
+        late = (await legacyCopy(omar, middle, tx)).id;
+        deleting = dropPage({ where: { id: middle } });
+        const outcome = await Promise.race([deleting.then(() => 'deleted'), new Promise((resolve) => setTimeout(() => resolve('waiting'), 500))]);
+        expect(outcome).toBe('waiting');
+      });
+      await deleting;
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: late } })).copyAncestors).toEqual([root, middle]);
+      // So the hold on the first page still reaches it: it is held the moment it is published and listed on
+      await setArtifactDiscover(late, viewer(omar), { on: true }, ctx(at(1)));
+      bucket.set(`${late}/v1.html`, '<p>v1</p>');
+      await prisma.artifactVersion.create({ data: { artifactId: late, number: 1, fileKey: `${late}/v1.html`, sizeBytes: 10 } });
+      await publishArtifact(late, viewer(omar), { version: 1 }, ctx(at(1)));
+      expect(await listing(art(late), 1)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+    });
+
+    it('a template whose content was held and then released before the content was reached is asked about again, never listed on its old approval', async () => {
+      const make = (instructions: string) => createBrick({ ownerId: sara.id, name: 'Quick Release Twin', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: instructions, hello: 'Hi' });
+      const held = await make('Keep my recipes.');
+      const other = await make('Keep my other recipes.');
+      try {
+        const heldTemplate = await share(held.id, sara);
+        await setTemplateDiscover(held.id, sara.id, { on: true });
+        expect(await answer(tpl(heldTemplate), 1)).toMatchObject({ accepted: true });
+        await holdListing((await listing(tpl(heldTemplate), 1))!.id, 'policy', omar.id, NOW);
+        const otherTemplate = await share(other.id, sara);
+        await setTemplateDiscover(other.id, sara.id, { on: true });
+        expect(await answer(tpl(otherTemplate), 1)).toMatchObject({ accepted: true, state: 'on_discover' });
+        await prisma.bot.update({ where: { id: held.id }, data: { chatInstructions: 'Keep my other recipes.' } });
+        // Universe releases the hold in the moment between the share and the step that reaches the templates with the new content
+        await withTemplatesHeldUntilAfterShare(
+          () => share(held.id, sara),
+          async () => {
+            expect(await releaseHold((await listing(tpl(heldTemplate), 2))!.id, omar.id, at(1))).toBe(true);
+          },
+        );
+        // Not listed on the approval it had before its content was held
+        expect(await stateOf(tpl(otherTemplate), 1)).not.toBe('on_discover');
+        expect(await inNewFor(tpl(otherTemplate))).toHaveLength(0);
+        // And the sweep (which Orbit runs by itself) makes it a new question
+        expect(await reconcileMissing(500, at(2))).toBeGreaterThanOrEqual(1);
+        expect(await stateOf(tpl(otherTemplate), 1)).toBe('checking');
+      } finally {
+        await dropBricks({ where: { id: { in: [held.id, other.id] } } });
       }
+    });
+
+    it('a ban from everywhere hides an item and clears nothing: the sweep, the status and every other step leave the approval as it was', async () => {
+      const id = await artifact(omar);
+      await setArtifactDiscover(id, viewer(omar), { on: true }, ctx());
+      await publishAndList(id, omar, 2);
+      const before = (await listing(art(id), 2))!;
+      const ban = await prisma.ban.create({ data: { userId: omar.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+      try {
+        // The sweep finds nothing to do for a banned maker whose listing is as it should be (a ban is not a reason to touch it)
+        expect(await reconcileMissing(500, at(1))).toBe(0);
+        expect((await discoverStatus(art(id), at(1)))).toMatchObject({ state: 'not_listed', version: 2, reason: { code: 'unavailable' } });
+        // A step that has nothing to do with the ban (the same version published again) runs the same reconcile
+        await publishArtifact(id, viewer(omar), { version: 2 }, ctx(at(1)));
+        expect(await inNewFor(art(id))).toHaveLength(0);
+        expect(await listing(art(id), 2)).toMatchObject({ state: 'on_discover', epoch: before.epoch, listedAt: before.listedAt });
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      // The ban ended: it is listed as it was, with no new check
+      expect(await inNewFor(art(id))).toHaveLength(1);
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'on_discover', epoch: before.epoch });
+      expect((await discoverStatus(art(id), at(2))).state).toBe('on_discover');
+      // A page an older Orbit unpublished is still swept off, ban or not
+      await prisma.artifact.update({ where: { id }, data: { publishedVersion: null, publishedTitle: null } });
+      expect(await reconcileMissing(500, at(3))).toBeGreaterThanOrEqual(1);
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'off', reasonCode: 'unpublished' });
+    });
+
+    it('a Brick template of a banned maker is left as it was too, by the sweep', async () => {
+      const brick = await createBrick({ ownerId: sara.id, name: 'Banned Maker', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my banned recipes.', hello: 'Hi' });
+      try {
+        const template = await share(brick.id, sara);
+        await setTemplateDiscover(brick.id, sara.id, { on: true });
+        expect(await answer(tpl(template), 1)).toMatchObject({ accepted: true, state: 'on_discover' });
+        const ban = await prisma.ban.create({ data: { userId: sara.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+        try {
+          expect(await reconcileMissing(500, at(1))).toBe(0);
+          expect(await inNewFor(tpl(template))).toHaveLength(0);
+          expect(await stateOf(tpl(template), 1)).toBe('on_discover');
+        } finally {
+          await prisma.ban.delete({ where: { id: ban.id } });
+        }
+        expect(await inNewFor(tpl(template))).toHaveLength(1);
+      } finally {
+        await dropBricks({ where: { id: brick.id } });
+      }
+    });
+
+    it('a copy a failed release left held is finished by the sweep Orbit runs by itself, and the timer is started once and by the server', async () => {
+      const original = await artifact(sara);
+      await setArtifactDiscover(original, viewer(sara), { on: true }, ctx());
+      await publishAndList(original, sara, 2);
+      await holdListing((await listing(art(original), 2))!.id, 'policy', omar.id, NOW);
+      const copies: string[] = [];
+      for (let n = 0; n < 2; n++) {
+        const copy = await copyOf(omar, original, [original]);
+        await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx(at(1)));
+        await publishArtifact(copy, viewer(omar), { version: 2 }, ctx(at(1)));
+        expect(await stateOf(art(copy), 2)).toBe('needs_changes');
+        copies.push(copy);
+      }
+      await deleteArtifact(original, viewer(sara), ctx(at(2)));
+      // Every step after the release itself fails, so the other copy is left held and a second try finds nothing to do
+      let calls = 0;
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => {
+        calls += 1;
+        if (calls >= 3) return Promise.reject(new Error('the database went away'));
+        return real(...args);
+      }) as never);
+      try {
+        await expect(releaseHold((await listing(art(copies[0]), 2))!.id, omar.id, at(3))).rejects.toThrow('the database went away');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await releaseHold((await listing(art(copies[0]), 2))!.id, omar.id, at(4))).toBe(false);
+      expect((await Promise.all(copies.map((copy) => stateOf(art(copy), 2)))).filter((one) => one === 'needs_changes')).toHaveLength(1);
+      // The sweep that Orbit runs on its own (one run of it here) leaves nothing held
+      expect(await runDiscoverSweep()).toBeGreaterThanOrEqual(1);
+      expect(await Promise.all(copies.map((copy) => stateOf(art(copy), 2)))).toEqual(['checking', 'checking']);
+      // The timer runs it at its interval, once only, and the server starts it
+      jest.useFakeTimers();
+      try {
+        const run = jest.fn(async () => 0);
+        stopDiscoverSweep();
+        startDiscoverSweep(run, 1000);
+        startDiscoverSweep(run, 1000);
+        await jest.advanceTimersByTimeAsync(3500);
+        expect(run).toHaveBeenCalledTimes(3);
+      } finally {
+        stopDiscoverSweep();
+        jest.useRealTimers();
+      }
+      expect(readFileSync(join(process.cwd(), 'instrumentation.ts'), 'utf8')).toContain('startDiscoverSweep()');
+    });
+
+    it('the sweep goes on past an item that cannot be brought in line, and says so in the log', async () => {
+      const pages: string[] = [];
+      for (let n = 0; n < 2; n++) {
+        const id = await artifact(sara);
+        await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+        await publishAndList(id, sara, 2);
+        // Cleared by something that does not know about Discover: each is a listing the sweep must take off
+        await prisma.artifact.update({ where: { id }, data: { publishedVersion: null, publishedTitle: null } });
+        pages.push(id);
+      }
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      let calls = 0;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => {
+        calls += 1;
+        return calls === 1 ? Promise.reject(new Error('this one cannot be done')) : real(...args);
+      }) as never);
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        // Not a failure of the sweep, and it says how many it did
+        expect(await reconcileMissing(500, at(1))).toBe(1);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('[Discover] Could not bring'), 'this one cannot be done');
+      } finally {
+        spy.mockRestore();
+        log.mockRestore();
+      }
+      // One of the two was brought in line; the one that failed is done by the next run
+      const states = await Promise.all(pages.map((one) => stateOf(art(one), 2)));
+      expect([...states].sort()).toEqual(['off', 'on_discover']);
+      expect(await reconcileMissing(500, at(2))).toBe(1);
+      expect(await Promise.all(pages.map((one) => stateOf(art(one), 2)))).toEqual(['off', 'off']);
+    });
+
+    it('a passing check decides about its suggested shelf from ONE read: a retirement that lands after it does not refuse the pass', async () => {
+      const suggested = await newShelf('Retired during the check');
+      const id = await artifact(sara);
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      const asked = (await listing(art(id), 2))!;
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      let fired = false;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+        if (fired || typeof fn !== 'function') return real(fn, options);
+        return real(
+          (tx: { discoverShelf: { findUnique: (...args: unknown[]) => Promise<unknown> } }) =>
+            (fn as (client: unknown) => Promise<unknown>)(
+              new Proxy(tx, {
+                get(target, key, receiver) {
+                  if (key !== 'discoverShelf') return Reflect.get(target, key, receiver);
+                  return new Proxy(target.discoverShelf, {
+                    get(model, name) {
+                      if (name !== 'findUnique') return Reflect.get(model, name);
+                      return async (...args: unknown[]) => {
+                        const found = await model.findUnique(...args);
+                        if (!fired) {
+                          // The shelf is retired in another step right after it was read
+                          fired = true;
+                          await retireShelf(suggested.id, null, NOW);
+                        }
+                        return found;
+                      };
+                    },
+                  });
+                },
+              }),
+            ),
+          options,
+        );
+      }) as never);
+      try {
+        expect(await acceptCheckResult({ listingId: asked.id, epoch: asked.epoch, outcome: passes(suggested.id) }, answerTime(asked))).toMatchObject({ accepted: true, state: 'on_discover' });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fired).toBe(true);
+      // Listed in New (the retired shelf is no place to show it on)
+      expect(await inNewFor(art(id))).toHaveLength(1);
     });
   });
 
@@ -1868,6 +2164,24 @@ run('Discover listing core, in a real database', () => {
 
 const call = (method: string, url: string, body?: unknown) =>
   new NextRequest(`http://localhost${url}`, { method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+
+/**
+ * The statements of a migration that create or alter something (outside the backfill) while no `SET lock_timeout` is in force. Read in order: a
+ * RESET ends the limit until the next SET.
+ */
+function statementsWithoutTimeout(sql: string): string[] {
+  const from = sql.indexOf('-- backfill:start');
+  const to = sql.indexOf('-- backfill:end');
+  let on = false;
+  const found: string[] = [];
+  for (const match of sql.matchAll(/^(SET lock_timeout = '5s';|RESET lock_timeout;|ALTER TABLE .*|CREATE (?:UNIQUE )?INDEX .*|CREATE TABLE .*|CREATE TRIGGER .*|DROP TRIGGER .*)/gm)) {
+    const text = match[1];
+    if (text.startsWith('SET lock_timeout')) on = true;
+    else if (text.startsWith('RESET lock_timeout')) on = false;
+    else if (!on && !(match.index! > from && match.index! < to)) found.push(text);
+  }
+  return found;
+}
 
 /** Sara shares her Brick as a template, as the maker does: read the look, then share what was read. Returns the template's id. */
 async function share(botId: string, owner: Person, choices: Partial<ShareChoices> = {}): Promise<string> {
