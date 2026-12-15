@@ -308,11 +308,23 @@ export async function copyWamFile(
  * hold the lock. Every place in Orbit that creates a WAM file takes this lock; the map editor never creates one, it
  * only edits files that exist.
  */
-export async function withWamCreateLock<T>(wamPath: string, work: () => Promise<T>): Promise<T> {
+/** How long a request waits for a busy room's create lock before giving up. */
+export const WAM_CREATE_LOCK_WAIT_MS = 10_000;
+
+export async function withWamCreateLock<T>(
+  wamPath: string,
+  work: () => Promise<T>,
+  options: { waitMs?: number } = {}
+): Promise<T> {
+  const waitMs = Math.max(1, Math.floor(options.waitMs ?? WAM_CREATE_LOCK_WAIT_MS));
   const { prisma } = await import('@/lib/db'); // loaded when needed, so scripts that only read WAM paths need no database
   return prisma.$transaction(
     async (tx) => {
+      // A request that waits for a busy room gives up after `waitMs` (Postgres cancels the wait itself), so
+      // many first visits to one new room can never hold database connections for ever.
+      await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${waitMs}ms'`);
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`wam-create:${wamPath}`}, 0))`;
+      await tx.$executeRawUnsafe('SET LOCAL lock_timeout = 0');
       return work();
     },
     { maxWait: 10_000, timeout: 60_000 }

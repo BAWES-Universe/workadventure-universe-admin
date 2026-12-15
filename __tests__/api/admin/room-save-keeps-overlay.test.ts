@@ -19,6 +19,7 @@ jest.mock('@/lib/db', () => ({
       let finish!: () => void;
       const finished = new Promise<void>((resolve) => (finish = resolve));
       const tx = {
+        $executeRawUnsafe: async () => 0,
         $executeRaw: async (_strings: unknown, key: string) => {
           mockLock(key);
           const before = mockHeldLocks.get(key) ?? Promise.resolve();
