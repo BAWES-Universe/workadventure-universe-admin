@@ -2798,6 +2798,8 @@ run('Discover listing core, in a real database', () => {
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\n-- explain syntax\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
       // and `--` inside a block comment is only text: the comment still ends at its `*/`
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\n/* a -- b */ RESET lock_timeout;\n${alter}`)).toEqual([alter]);
+      // a `;` and a RESET inside a function body (not at the start of a statement, not behind a comment marker) end nothing: only the `$$` branch of the scanner blanks the body
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCREATE FUNCTION f() RETURNS void AS $$ BEGIN NULL; RESET lock_timeout; END; $$ LANGUAGE plpgsql;\n${alter}`)).toEqual([]);
       // neither marker means anything inside a function body
       expect(statementsWithoutTimeout(`CREATE FUNCTION f() RETURNS void AS $$ BEGIN /* RESET lock_timeout; END; $$ LANGUAGE plpgsql;\nSET lock_timeout = '5s';\n${alter}`)).toEqual([]);
       expect(statementsWithoutTimeout(`CREATE FUNCTION f() RETURNS void AS $$ BEGIN RESET lock_timeout; END; $$ LANGUAGE plpgsql;\nSET lock_timeout = '5s';\n${alter}`)).toEqual([]);

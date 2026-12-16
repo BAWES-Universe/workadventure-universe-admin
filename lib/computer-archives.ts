@@ -489,17 +489,37 @@ export function openArchive(row: Pick<ArchiveRow, 'objectKey'>): Promise<{ strea
   return store.open(row.objectKey);
 }
 
+/** How long the bucket is given to answer `archiveObjectGone`: it runs while a return holds its claim, so an answer that never comes must not hold the return for ever. */
+const OBJECT_PROBE_MS = 10_000;
+let objectProbeMs = OBJECT_PROBE_MS;
+
+/** For tests: how long the bucket is given to answer the probe (null: the real limit). */
+export function setObjectProbeLimitForTests(ms: number | null): void {
+  objectProbeMs = ms ?? OBJECT_PROBE_MS;
+}
+
 /**
- * Whether the bucket says a stored copy's object is NOT THERE (and nothing else): true only for that answer, false when the object is there and for any other trouble (the bucket cannot be read, a wrong
- * bucket or key): those say nothing about the copy. Asked by a return whose download failed with a 500, which an Orbit that does not know the 404 answers for a missing object (see `wayFailed` in computer-cold.ts).
+ * Whether the bucket says a stored copy's object is NOT THERE (and nothing else): true only for that answer, false when the object is there, for any other trouble (the bucket cannot be read, a wrong bucket or key), and when the
+ * bucket does not answer in time: those say nothing about the copy. Asked by a return whose download failed with a 500, which an Orbit that does not know the 404 answers for a missing object (see `wayFailed` in computer-cold.ts).
+ * The answer is bounded: the return that asks holds its claim (the sweep takes a return over only when it stops saying it is alive), and the bucket is most likely to be slow just when a 500 came. An opening that finishes late is let go.
  */
 export async function archiveObjectGone(row: Pick<ArchiveRow, 'objectKey'>): Promise<boolean> {
+  const opening = Promise.resolve().then(() => store.open(row.objectKey));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'late'>((resolve) => {
+    timer = setTimeout(() => resolve('late'), objectProbeMs);
+  });
   try {
-    const opened = await store.open(row.objectKey);
-    opened.stream.destroy();
+    const first = await Promise.race([opening.then((opened) => ({ opened }), (error: unknown) => ({ error })), late]);
+    if (first === 'late') {
+      opening.then((opened) => opened.stream.destroy(), () => undefined);
+      return false;
+    }
+    if ('error' in first) return first.error instanceof SavedCopyMissing;
+    first.opened.stream.destroy();
     return false;
-  } catch (error) {
-    return error instanceof SavedCopyMissing;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

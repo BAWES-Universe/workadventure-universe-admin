@@ -39,7 +39,7 @@ import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { listDeletedBricks } from '@/lib/brick-default';
 import { computerReadiness } from '@/lib/computer-readiness';
 import { CopyOutcomeUnknown } from '@/lib/agent37/saved-copies';
-import { archiveById, coldHoldKey, coldProofPendingKey, deleteAllArchives, heldArchiveIds, releaseHeld, markVerified, removeBrickObjects, mintDownloadToken, pruneArchives, removeStrayCopies, setArchiveStoreForTests, setStrayPassForTests, setWriteLimitForTests, storageDeletionsWaiting, storeArchive, STORAGE_DELETION_ALERT_MS, STRAY_CURSOR_KEY, verifiedArchives } from '@/lib/computer-archives';
+import { archiveById, setObjectProbeLimitForTests, coldHoldKey, coldProofPendingKey, deleteAllArchives, heldArchiveIds, releaseHeld, markVerified, removeBrickObjects, mintDownloadToken, pruneArchives, removeStrayCopies, setArchiveStoreForTests, setStrayPassForTests, setWriteLimitForTests, storageDeletionsWaiting, storeArchive, STORAGE_DELETION_ALERT_MS, STRAY_CURSOR_KEY, verifiedArchives } from '@/lib/computer-archives';
 import { GET as download } from '@/app/api/computer/archives/[id]/download/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -1212,6 +1212,24 @@ run('cold storage for a Brick’s computer, in a real database', () => {
           bucket.store.open = open;
         }
         expect(await row(brick.botId)).toMatchObject({ machine: 'cold', olderCopyUsed: false });
+        expect((await verifiedArchives(brick.botId)).length).toBe(2);
+      });
+
+      it('a bucket that never answers the question is given a few seconds and then taken for an outage: the return ends as a failure of the way, it does not hold its claim for ever', async () => {
+        const { brick, newer } = await twoCopies();
+        const open = bucket.store.open.bind(bucket.store);
+        bucket.store.open = () => new Promise(() => undefined);
+        setObjectProbeLimitForTests(100);
+        try {
+          provider.restoreResults = [{ ok: false, reason: 'http_500', phase: 'peek', ms: 1 }];
+          const started = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW);
+          expect(started).toMatchObject({ ok: false, reason: 'broken_start' });
+          expect(provider.restored.map((entry) => entry.source.sha256)).toEqual([newer.sha256]);
+        } finally {
+          setObjectProbeLimitForTests(null);
+          bucket.store.open = open;
+        }
+        expect(await row(brick.botId)).toMatchObject({ machine: 'cold', packStage: null, olderCopyUsed: false });
         expect((await verifiedArchives(brick.botId)).length).toBe(2);
       });
     });
@@ -2655,6 +2673,24 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect((await proofRow())!.value).toMatchObject({ botId: ready.botId });
       // The ones still waiting were kept
       for (const brick of bricks.slice(0, 3)) expect(await pendingOf(brick.botId)).not.toBeNull();
+    });
+
+    it('C: when the sweep has reached the last key it starts again at the first (a marker behind it that was not ready then is looked at again)', async () => {
+      await unprove();
+      await prisma.appSetting.deleteMany({ where: { key: { startsWith: 'cold-proof-pending:' } } });
+      const returnedAt = new Date(NOW.getTime() - 60_000);
+      const bricks = [await idleBrick(), await idleBrick(), await idleBrick()].sort((a, b) => (a.botId < b.botId ? -1 : 1));
+      for (const brick of bricks) {
+        await returnOf(brick.botId, returnedAt, { machine: 'waking', lastWorkedAt: new Date(NOW.getTime() - 120_000) });
+        await markerFor(brick.botId, returnedAt);
+      }
+      // A sweep that looks at every marker: none is ready, all stay, and the next one goes on after the last key
+      expect(await settlePendingProofs(100)).toBe(0);
+      // The computer with the FIRST key is made ready by an older Orbit now: only starting again from the first key can see it
+      await returnOf(bricks[0].botId, returnedAt, { machine: 'working', lastWorkedAt: new Date(NOW.getTime() - 1000) });
+      expect(await settlePendingProofs(2)).toBe(1);
+      expect(await coldReturnProven()).toBe(true);
+      expect((await proofRow())!.value).toMatchObject({ botId: bricks[0].botId });
     });
 
     it('C: the sweep looks at the pending proofs in the order of their keys', async () => {
