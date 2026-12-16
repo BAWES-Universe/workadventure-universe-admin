@@ -278,6 +278,8 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
  * own (no schema of its own), as a list of copy ids. A held copy is never deleted by a clean-up (`pruneArchives`, so neither a plain save nor a second pack-away takes it). It is let go when a return
  * restores that very copy, when it is no longer a stored copy, or when the Brick's copies are deleted.
  */
+// The key, the shape of its value ({ ids: [...] }) and the lock key (lockColdHold) are also read by the trigger computer_archives_keep_held (migration 20261216120000_cold_hold_guard), which
+// keeps an older Orbit from deleting a held copy: change them together.
 export const coldHoldKey = (botId: string): string => `cold-hold:${botId}`;
 
 /** The ids of the copies held for this Brick. */

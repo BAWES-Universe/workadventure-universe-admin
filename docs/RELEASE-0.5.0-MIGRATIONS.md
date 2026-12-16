@@ -43,6 +43,7 @@ already ran part of the 0.5.0 work (development, staging): there they run agains
 | `20261120090000_archive_deletion_since` | Marks copies already `superseded` as waiting for deletion from the moment of the migration |
 | `20261211100000_discover_listing_core` | Adds `artifacts.copy_ancestors` and, once, **fills it for every copy** (follows `copied_from_id`, at most 101 pages kept); only copies and only that new column are touched, and only while it is empty. Also adds the Discover tables, two indexes on `artifacts`, one on `brick_template_versions`, and the triggers that keep the list on copy and delete |
 | `20261216100000_discover_release_clock` | **Drops** `discover_listings.check_requested_at` (the request time of `20261215220000`), adds the release clock; open Discover approvals and checks start at tick 0 and released holds at tick 1, so an item with a released hold in its history is asked once more. **Rolling deploy:** an environment that runs the earlier Discover code (develop at migration 236) fails every Discover query once this commits, until that code is replaced: deploy the code together with this migration there. Production (232 to 237 in one step) never runs the earlier code |
+| `20261216110000_discover_gates` | Adds `discover_listings.gate_gen` (every existing listing gets 0, so today's approvals stay valid), the table `discover_gates`, and three row-level triggers (`artifacts`, `brick_templates`, `bots`; each runs only for an update that ends or changes a publication). No column of those three tables changes and nothing is backfilled; `CREATE TRIGGER` waits briefly for writers of its table (5 s limit; on a timeout `prisma migrate resolve --rolled-back 20261216110000_discover_gates` and deploy again) |
 
 Three migrations build an index and say so in their own header: `20261119090001` and `20261119090002` use `CREATE INDEX CONCURRENTLY` (one statement each, so
 Prisma runs them outside a transaction and checkouts in flight are never blocked), and `20261119230000_ai_usage_report_key` builds a **non-concurrent** unique
@@ -51,6 +52,8 @@ index on `bots_ai_usage`, which blocks writes to that table while it builds: che
 `20261211100000_discover_listing_core` builds two **non-concurrent** indexes on `artifacts` (`copied_from_id`, and a GIN on `copy_ancestors`) in the same transaction as the backfill above, so it holds an
 exclusive lock on `artifacts` (reads wait too) for the whole migration: about 1.5 s for 300k rows plus about 4-5 s per 100,000 copies (measured on main 232 with 300k artifacts, 100k of them copies: 4.47 s in all, 4.35 s of it blocking `artifacts`). Run
 `SELECT count(*), count(copied_from_id) FROM artifacts;` first and deploy in a quiet window; on a timeout, `prisma migrate resolve --rolled-back 20261211100000_discover_listing_core` and deploy again.
+
+`20261216120000_cold_hold_guard` adds one `BEFORE UPDATE OF state` trigger on `computer_archives` (no rows change): an Orbit that does not know about cold-copy holds (0.5.7 and before, in a rolling deploy or after a rollback) takes a copy for deletion with one `UPDATE ... SET state = 'superseded'`, and for a held copy that statement now answers 0 rows and changes nothing. `CREATE TRIGGER` waits briefly for writers of the table (5 s limit; on a timeout `prisma migrate resolve --rolled-back 20261216120000_cold_hold_guard` and deploy again). If the hold key (`coldHoldKey`) is renamed or moved, the trigger must move with it.
 
 ## One owner for each obligation (old and new versions side by side)
 
@@ -331,6 +334,8 @@ the statements it sends keep working against the new columns, which are all null
 235. `20261215200000_discover_holds_released_at`
 236. `20261215220000_discover_check_requested_at`
 237. `20261216100000_discover_release_clock`
+238. `20261216110000_discover_gates`
+239. `20261216120000_cold_hold_guard`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
