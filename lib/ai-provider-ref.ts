@@ -1,3 +1,6 @@
+import { decryptApiKey } from '@/lib/encryption';
+import { allowKeyAttempt, probeChat } from '@/lib/ai-key-models';
+import { kindInfo } from '@/lib/ai-key-kinds';
 import { prisma } from '@/lib/db';
 import { KEY_FOR_BOT_TEXT, checkKeyForBot, type BotForKey } from '@/lib/ai-key-pay';
 import { canCallTools, keyModels, modelFactsOf, noToolsWords } from '@/lib/ai-key-model-list';
@@ -85,9 +88,29 @@ export async function checkBotModel(
   const list = await keyModels(key);
   if (!list.ok) return list.message;
   if (!list.models.includes(model)) return 'That model isn’t on this key’s list. Pick one it has.';
-  // Every bot reply offers tools, so a model the provider says calls none would never reply (#706)
+  // Keep the picker restriction (#706) even when an existing bot can fall back to plain chat.
   if (!canCallTools(modelFactsOf(key, model))) return noToolsWords(model);
-  return null;
+  // Only a changed pick for a personal Brick. Room bots still use the list and lend checks above.
+  if (context.roomId !== null) return null;
+  if (!allowKeyAttempt(context.actorId)) return 'Too many tries. Wait a minute and try again.';
+  const settings = key.settings;
+  const info = kindInfo(settings && typeof settings === 'object' && 'kind' in settings ? settings.kind : undefined);
+  if (!info) return 'This key’s type is not known.';
+  let apiKey: string | undefined;
+  try {
+    apiKey = key.apiKeyEncrypted ? decryptApiKey(key.apiKeyEncrypted) : undefined;
+  } catch {
+    return 'The saved key can’t be read. Add it again.';
+  }
+  const target = { kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, ...(!list.listed ? { noList: true } : {}) };
+  const chat = await probeChat({ ...target, withTool: true });
+  if (chat.ok) return null;
+  if (chat.reason !== 'request') return chat.message;
+  // As in Edit key, a plain reply distinguishes a tool refusal from rejection of the tiny probe itself.
+  const plain = await probeChat(target);
+  if (plain.ok) return noToolsWords(model);
+  if (plain.reason !== 'request') return plain.message;
+  return list.listed ? null : chat.message;
 }
 
 /** Someone else's key: its model is its owner's to pick, as the key is theirs to put a bot on. */

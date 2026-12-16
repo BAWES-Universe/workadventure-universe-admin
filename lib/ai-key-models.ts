@@ -1,5 +1,5 @@
 import { ADDRESS_PROBLEM_TEXT, AddressError, checkPublicHttpsUrl, safeGet, safeRequest } from '@/lib/ai-key-fetch';
-import { authHeaders, chatPath, chatProbeBody, hostedBase, keyRefused, kindInfo, typedEndpoint, writeModelId, type AiKeyKind, type AiKeyKindInfo } from '@/lib/ai-key-kinds';
+import { authHeaders, chatPath, chatProbeBody, responsesProbeBody, hostedBase, isTypedEndpoint, keyRefused, kindInfo, typedEndpoint, writeModelId, type AiKeyKind, type AiKeyKindInfo } from '@/lib/ai-key-kinds';
 
 /**
  * Asks a key's provider which models it has. This is also the check that it answers: Add key stays off until the list
@@ -313,33 +313,50 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
     if (error instanceof AddressError) return { ok: false, message: ADDRESS_PROBLEM_TEXT[error.problem], reason: error.problem === 'unresolved' ? 'unreachable' : 'other' };
     return { ok: false, message: 'That address can’t be used.', reason: 'other' };
   }
-  const ask = (extra: Record<string, unknown>) =>
-    safeRequest(checked, {
+  const started = Date.now();
+  const timeoutMs = Math.min(info.group === 'own-computer' ? 120_000 : 30_000, input.timeoutMs ?? Infinity);
+  const ask = (extra: Record<string, unknown>, responses?: { remaining: number }) => {
+    // Keep the checked host and pinned addresses. Never use an address from an error.
+    const target = responses ? { ...checked, url: new URL(checked.url.href) } : checked;
+    if (responses) target.url.pathname = target.url.pathname.replace(/\/chat\/completions$/, '/responses');
+    return safeRequest(target, {
       method: 'POST',
       headers: authHeaders(info, apiKey),
-      body: { ...chatProbeBody(info, input.model, { withTool: input.withTool }), ...extra },
-      // A server on your own computer may load its model on the first call, which can take well over 30 seconds
-      timeoutMs: Math.min(info.group === 'own-computer' ? 120_000 : 30_000, input.timeoutMs ?? Infinity),
+      body: responses ? responsesProbeBody(input.model) : { ...chatProbeBody(info, input.model, { withTool: input.withTool }), ...extra },
+      timeoutMs: responses?.remaining ?? timeoutMs,
       maxBytes: 200_000,
     });
+  };
   let result = await ask({});
+  // A refusal specific to Chat Completions proves nothing about the model's tool support (#1568).
+  let redirected = false;
+  if (input.withTool && info.providerType === 'openai' && !isTypedEndpoint(info, resolved.target.endpoint) &&
+      result.ok && (result.status === 400 || result.status === 422) &&
+      /function tools with reasoning_effort are not supported [^\n]*\/chat\/completions\.\s+to use function tools, use \/v1\/responses\b/i.test(errorWords(result.body))) {
+    const remaining = timeoutMs - (Date.now() - started);
+    if (remaining <= 0) return { ok: false, reason: 'unreachable', message: `${info.label} didn’t answer. Try again in a moment.` };
+    redirected = true;
+    result = await ask({}, { remaining });
+  }
   // Alibaba's thinking models (open-source Qwen3 among them) refuse a non-streaming reply unless thinking is off. The bot server
   // handles that the same way when it asks for one-shot replies; the check must not call such a model broken.
-  if (result.ok && result.status === 400 && /enable_thinking/i.test(result.body)) result = await ask({ enable_thinking: false });
+  if (!redirected && result.ok && result.status === 400 && /enable_thinking/i.test(result.body)) result = await ask({ enable_thinking: false });
   if (!result.ok) return { ok: false, reason: 'unreachable', message: `${info.label} didn’t answer. Try again in a moment.` };
   if (result.status >= 200 && result.status < 300) return { ok: true };
   if (keyRefused(info, result.status, result.body)) return { ok: false, reason: 'rejected', status: result.status, message: `${info.label} didn’t accept this key.` };
   if (result.status === 429 || result.status === 529) return { ok: false, reason: 'busy', status: result.status, message: `${info.label} is busy right now. Try again in a moment.` };
   // Claude says "out of credit" and "spend limit reached" as a plain 400; other providers' 400s are about the request
   if (result.status === 402 || (info.protocol === 'anthropic' && result.status === 400 && /credit balance|usage limits|billing/i.test(result.body))) return { ok: false, reason: 'credit', status: result.status, message: `${info.label} says this key is out of credit.` };
-  if (result.status === 404) return { ok: false, reason: 'gone', message: `${info.label} no longer has the model ${input.model}.` };
+  // A router can have a chat endpoint but none that accept tools. Ask plain before saying the model is gone.
+  const toolRouteMissing = input.withTool && result.status === 404 && /no endpoints found that support tool use\b/i.test(errorWords(result.body));
+  if (result.status === 404 && !toolRouteMissing) return { ok: false, reason: 'gone', message: `${info.label} no longer has the model ${input.model}.` };
   // Some providers answer a model they do not have, or one this key may not use, with a 400 or 422 instead of a 404
   if ((result.status === 400 || result.status === 422) && MODEL_REFUSED.test(errorWords(result.body))) {
     return { ok: false, reason: 'gone', message: `${info.label} won’t give this key the model ${input.model}.` };
   }
   return {
     ok: false,
-    reason: result.status >= 500 ? 'unreachable' : [400, 413, 422].includes(result.status) ? 'request' : 'other',
+    reason: result.status >= 500 ? 'unreachable' : !redirected && (toolRouteMissing || [400, 413, 422].includes(result.status)) ? 'request' : 'other',
     status: result.status,
     message: `${info.label} ${input.noList ? 'answered' : 'lists its models'}, but a chat call to ${input.model} failed (${result.status}). Check the model.`,
   };

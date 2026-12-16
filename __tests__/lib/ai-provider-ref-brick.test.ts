@@ -4,9 +4,11 @@
  * admin's included.
  */
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
+import { probeChat } from '@/lib/ai-key-models';
 import { prisma } from '@/lib/db';
 import { keyModels } from '@/lib/ai-key-model-list';
 
+jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeChat: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findUnique: jest.fn(), findFirst: jest.fn() } } }));
 jest.mock('@/lib/ai-key-model-list', () => ({ ...jest.requireActual('@/lib/ai-key-model-list'), keyModels: jest.fn() }));
 
@@ -17,8 +19,9 @@ const brick = (actorId: string) => ({ actorId, makerId: SARA, roomId: null, owne
 
 beforeEach(() => {
   jest.resetAllMocks();
-  db.botsAiProvider.findUnique.mockImplementation(async ({ where }: { where: { providerId: string } }) => ({ providerId: where.providerId, ownerId: SARA, endpoint: null, apiKeyEncrypted: null, settings: {}, model: 'm-1' }));
-  (keyModels as jest.Mock).mockResolvedValue({ ok: true, models: ['m-1', 'm-2'] });
+  db.botsAiProvider.findUnique.mockImplementation(async ({ where }: { where: { providerId: string } }) => ({ providerId: where.providerId, ownerId: SARA, endpoint: null, apiKeyEncrypted: null, settings: { kind: 'ollama' }, model: 'm-1' }));
+  (probeChat as jest.Mock).mockResolvedValue({ ok: true });
+  (keyModels as jest.Mock).mockResolvedValue({ ok: true, listed: true, models: ['m-1', 'm-2'] });
 });
 
 describe('a Brick’s key', () => {
@@ -35,8 +38,9 @@ describe('a Brick’s key', () => {
     expect(await checkAiProviderRef('key-2', 'universe-ai', brick(SARA))).toBe('AI provider "key-2" does not exist');
   });
 
-  it('lets any model on the key be picked that the key lists', async () => {
+  it('checks a listed model before a Brick moves to a personal key', async () => {
     expect(await checkBotModel('m-2', { ...brick(SARA), ref: 'key-1', currentRef: 'universe-ai', currentModel: null })).toBeNull();
+    expect(probeChat).toHaveBeenCalledWith(expect.objectContaining({ model: 'm-2', withTool: true }));
     expect(await checkBotModel('m-9', { ...brick(SARA), ref: 'key-1', currentRef: 'key-1', currentModel: 'm-1' })).toBe('That model isn’t on this key’s list. Pick one it has.');
   });
 });
