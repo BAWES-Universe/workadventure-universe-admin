@@ -67,11 +67,25 @@ ALTER TABLE "brick_work_cards"
 -- A card another transaction holds is skipped, never waited for: that transaction
 -- takes the Brick rows after the card, so waiting here would be a deadlock. The
 -- Orbit claim poll removes a skipped card (sweepOrphans in lib/brick-work-cards.ts).
+-- The skipped cards are written to a small queue so the poll never has to scan every
+-- card for a missing Brick. The queue has no unique key, so two deletes never wait on each other.
+CREATE TABLE "brick_work_card_leftovers" (
+    "id" BIGSERIAL NOT NULL,
+    "card_id" TEXT NOT NULL,
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "brick_work_card_leftovers_pkey" PRIMARY KEY ("id")
+);
+
+CREATE INDEX "brick_work_card_leftovers_card_id_idx" ON "brick_work_card_leftovers"("card_id");
+
 CREATE FUNCTION "purge_brick_work_cards"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     DELETE FROM "brick_work_cards" WHERE "id" IN (
         SELECT "id" FROM "brick_work_cards" WHERE "from_id" = OLD."id" OR "to_id" = OLD."id"
         FOR UPDATE SKIP LOCKED);
+    INSERT INTO "brick_work_card_leftovers" ("card_id")
+        SELECT "id" FROM "brick_work_cards" WHERE "from_id" = OLD."id" OR "to_id" = OLD."id";
     RETURN OLD;
 END;
 $$;

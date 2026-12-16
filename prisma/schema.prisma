@@ -5032,3 +5032,13 @@ model BrickWorkCard {
   @@index([deliveredAt, endedAt])
   @@map("brick_work_cards")
 }
+
+// Cards a Brick delete found held by another transaction; the claim poll removes them (sweepOrphans).
+model BrickWorkCardLeftover {
+  id        BigInt   @id @default(autoincrement())
+  cardId    String   @map("card_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([cardId])
+  @@map("brick_work_card_leftovers")
+}

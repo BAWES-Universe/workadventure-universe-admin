@@ -282,41 +282,66 @@ async function main() {
       assert.equal((await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: mine.id } })).deliveredAt, null);
       await mustPass({ op: 'delivered', id: mine.id, claim: mine.claim, eventId: '$mine' });
 
-      // A card whose Brick delete found it held by another transaction stays until the next poll removes it.
-      const [oA, oB] = [randomUUID(), randomUUID()];
-      await prisma.bot.createMany({ data: [
-        { id: oA, ownerId, name: 'Orphan A', aiProviderRef: 'demo-design' },
-        { id: oB, ownerId, name: 'Orphan B', aiProviderRef: 'demo-design' },
-      ] });
-      const orphan = await send({ ...ask(), fromId: oA, toName: 'Orphan B' });
-      assert('id' in orphan && orphan.id);
-      if (db.kind === 'postgres') {
-        const { Client } = await import('pg');
-        const holder = new Client({ connectionString: db.url }), deleter = new Client({ connectionString: db.url });
-        await holder.connect();
-        await deleter.connect();
-        try {
-          await holder.query('BEGIN');
-          await holder.query('SELECT id FROM brick_work_cards WHERE id = $1 FOR UPDATE', [orphan.id]);
-          await deleter.query("SET statement_timeout = '3s'");
-          // Held by a worker: the delete does not wait for the card (waiting is the deadlock).
-          await deleter.query('DELETE FROM bots WHERE id = $1', [oA]);
-          assert.equal((await holder.query('SELECT id FROM bots WHERE id = $1 FOR UPDATE', [oA])).rowCount, 0);
-          await holder.query('COMMIT');
-        } finally {
-          await holder.end();
-          await deleter.end();
+      // A card whose Brick delete found it held by another transaction stays until the next poll removes it,
+      // whichever side of the pair was deleted. The delete queues the card, so the poll never scans every card.
+      for (const side of ['from', 'to'] as const) {
+        const [oA, oB] = [randomUUID(), randomUUID()];
+        await prisma.bot.createMany({ data: [
+          { id: oA, ownerId, name: `Orphan A ${side}`, aiProviderRef: 'demo-design' },
+          { id: oB, ownerId, name: `Orphan B ${side}`, aiProviderRef: 'demo-design' },
+        ] });
+        const orphan = await send({ ...ask(), fromId: oA, toName: `Orphan B ${side}` });
+        assert('id' in orphan && orphan.id);
+        const gone = side === 'from' ? oA : oB;
+        if (db.kind === 'postgres') {
+          const { Client } = await import('pg');
+          const holder = new Client({ connectionString: db.url }), deleter = new Client({ connectionString: db.url });
+          await holder.connect();
+          await deleter.connect();
+          try {
+            await holder.query('BEGIN');
+            await holder.query('SELECT id FROM brick_work_cards WHERE id = $1 FOR UPDATE', [orphan.id]);
+            await deleter.query("SET statement_timeout = '3s'");
+            // Held by a worker: the delete does not wait for the card (waiting is the deadlock).
+            await deleter.query('DELETE FROM bots WHERE id = $1', [gone]);
+            assert.equal((await holder.query('SELECT id FROM bots WHERE id = $1 FOR UPDATE', [gone])).rowCount, 0);
+            await holder.query('COMMIT');
+          } finally {
+            await holder.end();
+            await deleter.end();
+          }
+          assert.equal(await prisma.brickWorkCard.count({ where: { id: orphan.id } }), 1, 'a held card is skipped');
+          assert.equal(await prisma.brickWorkCardLeftover.count({ where: { cardId: orphan.id } }), 1, 'and queued for the poll');
+        } else {
+          // One connection cannot hold a card from outside: leave the card behind the way a skip does.
+          await prisma.$executeRawUnsafe('ALTER TABLE bots DISABLE TRIGGER brick_work_card_purge');
+          await prisma.bot.delete({ where: { id: gone } });
+          await prisma.$executeRawUnsafe('ALTER TABLE bots ENABLE TRIGGER brick_work_card_purge');
+          await prisma.brickWorkCardLeftover.create({ data: { cardId: orphan.id } });
+          assert.equal(await prisma.brickWorkCard.count({ where: { id: orphan.id } }), 1);
         }
-        assert.equal(await prisma.brickWorkCard.count({ where: { id: orphan.id } }), 1, 'a held card is skipped');
-      } else {
-        await prisma.$executeRawUnsafe('ALTER TABLE bots DISABLE TRIGGER brick_work_card_purge');
-        await prisma.bot.delete({ where: { id: oA } });
-        await prisma.$executeRawUnsafe('ALTER TABLE bots ENABLE TRIGGER brick_work_card_purge');
-        assert.equal(await prisma.brickWorkCard.count({ where: { id: orphan.id } }), 1);
+        await poll();
+        assert.equal(await prisma.brickWorkCard.count({ where: { id: orphan.id } }), 0, `the next poll removes the leftover card (${side})`);
+        assert.equal(await prisma.brickWorkCardLeftover.count({ where: { cardId: orphan.id } }), 0, 'and empties the queue');
+        await prisma.bot.deleteMany({ where: { id: { in: [oA, oB] } } });
       }
-      await poll();
-      assert.equal(await prisma.brickWorkCard.count({ where: { id: orphan.id } }), 0, 'the next poll removes the leftover card');
-      await prisma.bot.delete({ where: { id: oB } });
+      // A card nobody queued is never looked for: the poll reads the queue, not every card.
+      {
+        const [pA, pB] = [randomUUID(), randomUUID()];
+        await prisma.bot.createMany({ data: [
+          { id: pA, ownerId, name: 'Quiet A', aiProviderRef: 'demo-design' },
+          { id: pB, ownerId, name: 'Quiet B', aiProviderRef: 'demo-design' },
+        ] });
+        const quiet = await send({ ...ask(), fromId: pA, toName: 'Quiet B' });
+        assert('id' in quiet && quiet.id);
+        await prisma.$executeRawUnsafe('ALTER TABLE bots DISABLE TRIGGER brick_work_card_purge');
+        await prisma.bot.delete({ where: { id: pA } });
+        await prisma.$executeRawUnsafe('ALTER TABLE bots ENABLE TRIGGER brick_work_card_purge');
+        await poll();
+        assert.equal(await prisma.brickWorkCard.count({ where: { id: quiet.id } }), 1, 'only queued cards are swept');
+        await prisma.brickWorkCard.delete({ where: { id: quiet.id } });
+        await prisma.bot.delete({ where: { id: pB } });
+      }
 
       // An outcome that can never be delivered is closed, not leased again on every poll.
       const delivering = await start();

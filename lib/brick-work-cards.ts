@@ -308,13 +308,21 @@ async function receipt(tx: Tx, input: Extract<WorkCommand, { op: 'deliver' | 'de
 }
 
 // The delete trigger on bots skips a card another transaction holds: waiting for it, while that transaction
-// waits for the Brick row the delete holds, is a deadlock. A skipped card is removed here on the next poll.
+// waits for the Brick row the delete holds, is a deadlock. The trigger queues the skipped card, and the poll
+// removes it here. Only the queue is read, never every card, so the cost does not grow with the cards kept.
 async function sweepOrphans(tx: Tx) {
   await tx.$executeRaw`DELETE FROM brick_work_cards WHERE id IN (
     SELECT c.id FROM brick_work_cards c
-     WHERE NOT EXISTS (SELECT 1 FROM bots b WHERE b.id = c.from_id)
-        OR NOT EXISTS (SELECT 1 FROM bots b WHERE b.id = c.to_id)
-     ORDER BY c.id LIMIT 100 FOR UPDATE OF c SKIP LOCKED)`;
+     WHERE c.id IN (SELECT card_id FROM brick_work_card_leftovers ORDER BY id LIMIT 100)
+       AND (NOT EXISTS (SELECT 1 FROM bots b WHERE b.id = c.from_id)
+         OR NOT EXISTS (SELECT 1 FROM bots b WHERE b.id = c.to_id))
+     ORDER BY c.id FOR UPDATE OF c SKIP LOCKED)`;
+  await tx.$executeRaw`DELETE FROM brick_work_card_leftovers l
+    WHERE l.id IN (SELECT id FROM brick_work_card_leftovers ORDER BY id LIMIT 100)
+      AND NOT EXISTS (SELECT 1 FROM brick_work_cards c
+        WHERE c.id = l.card_id
+          AND (NOT EXISTS (SELECT 1 FROM bots b WHERE b.id = c.from_id)
+            OR NOT EXISTS (SELECT 1 FROM bots b WHERE b.id = c.to_id)))`;
 }
 
 export async function workCardCommand(input: WorkCommand) {
