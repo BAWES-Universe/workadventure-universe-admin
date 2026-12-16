@@ -627,17 +627,20 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
           // The move to `waking`, the hold on the newer copies this return skipped, and the proof a newest-copy return leaves for the start that makes the computer ready are ONE write: a run that was taken over
           // commits none of them, and a hold that cannot be written ends the return (below) instead of leaving a computer on the older copy with its newest copy open to a clean-up
           // The writes come first and the move last, so a run that was taken over (the move changes nothing) rolls the hold and the pending proof back with it
+          // The pending proof carries the moment this return is written on the Brick's row (`returned_at`), so it belongs to THIS return only: a later return by anyone, an older 0.5.7 worker among them, writes another
+          // moment, and the proof no longer matches (see `consumePendingProof`)
+          const stamp = new Date();
           await prisma.$transaction(async (tx) => {
             if (at > 0) {
               await holdArchives(botId, archives.slice(0, at).map((row) => row.id), tx);
               await tx.appSetting.deleteMany({ where: { key: coldProofPendingKey(botId) } });
             } else {
-              const value = { at: new Date().toISOString(), archive: archive.id };
+              const value = { at: stamp.toISOString(), archive: archive.id, returnedAt: stamp.toISOString() };
               await tx.appSetting.upsert({ where: { key: coldProofPendingKey(botId) }, create: { key: coldProofPendingKey(botId), value }, update: { value } });
             }
             const moved = await tx.brickComputer.updateMany({
               where: { botId, machine: 'restoring', packStage: 'returning', packClaimId: claimId },
-              data: { machine: 'waking', packStage: null, packClaimedAt: null, olderCopyUsed: at > 0, restoredFrom: at > 0 ? archive.createdAt : null, returnedAt: new Date(), returnMs: ms },
+              data: { machine: 'waking', packStage: null, packClaimedAt: null, olderCopyUsed: at > 0, restoredFrom: at > 0 ? archive.createdAt : null, returnedAt: stamp, returnMs: ms },
             });
             if (moved.count !== 1) throw new ReturnTakenOver();
           });
@@ -736,24 +739,85 @@ async function candidates(now: Date, days: number, take: number, idleOpen: boole
 /** Where the first proof is kept: written once by the system, by no person, the first time a computer comes back from cold storage on its newest copy and is made ready. */
 const FIRST_PROOF_KEY = 'cold-first-proof';
 
+/** The moment a proof or a pending proof says it belongs to (the `returned_at` the return wrote on the Brick's row), or null for one that says none (written before a proof was tied to its return). */
+function returnedAtOf(value: unknown): number | null {
+  const text = value && typeof value === 'object' ? (value as { returnedAt?: unknown }).returnedAt : null;
+  const at = typeof text === 'string' ? Date.parse(text) : Number.NaN;
+  return Number.isFinite(at) ? at : null;
+}
+
 /**
  * Whether a computer has ever come back from cold storage on its newest copy AND been made ready (the proof is written by `consumePendingProof` when a start has marked the computer working after a newest-copy return). It is kept in a row of its own and never taken back, so a Brick that is purged or packed away again later cannot close it: a proof that went with the Brick that gave it would
- * leave one cold computer blocking every other for good.
+ * leave one cold computer blocking every other for good. A proof that names no return (one written before a proof was tied to its return, which a leftover marker could have made) does not count: the next real return writes the proof again.
+ * The database's own guard on a pack-away (migration 20261216130000) reads the same row, the same way (the value has a `returnedAt`).
  */
 export async function coldReturnProven(): Promise<boolean> {
-  return (await prisma.appSetting.findUnique({ where: { key: FIRST_PROOF_KEY }, select: { key: true } })) !== null;
+  const proof = await prisma.appSetting.findUnique({ where: { key: FIRST_PROOF_KEY }, select: { value: true } });
+  return proof !== null && returnedAtOf(proof.value) !== null;
+}
+
+/** Whether the pending proof of a Brick is the proof of the return the Brick's row says it last had, and that return used the newest copy. */
+function pendingMatches(pending: unknown, row: { returnedAt: Date | null; olderCopyUsed: boolean } | null): boolean {
+  const at = returnedAtOf(pending);
+  return at !== null && row !== null && row.returnedAt !== null && row.returnedAt.getTime() === at && !row.olderCopyUsed;
+}
+
+/** Writes the first proof (and takes the pending one back) for a Brick whose pending proof is its own return's. Never overwrites a proof that names its return. */
+async function recordFirstProof(tx: Pick<typeof prisma, 'appSetting'>, botId: string, pending: { archive?: unknown; returnedAt?: unknown }): Promise<void> {
+  const proof = await tx.appSetting.findUnique({ where: { key: FIRST_PROOF_KEY }, select: { value: true } });
+  if (!proof || returnedAtOf(proof.value) === null) {
+    const value = { at: new Date().toISOString(), botId, archive: typeof pending.archive === 'string' ? pending.archive : null, returnedAt: pending.returnedAt as string };
+    await tx.appSetting.upsert({ where: { key: FIRST_PROOF_KEY }, create: { key: FIRST_PROOF_KEY, value }, update: { value } });
+  }
+  await tx.appSetting.deleteMany({ where: { key: coldProofPendingKey(botId) } });
 }
 
 /**
  * Writes the first proof, once, INSIDE the transaction that marks the computer `working`, when a return on the newest copy left one pending for this Brick (`coldProofPendingKey`, written with the return's own commit).
  * Whichever start makes the computer ready consumes it: a start that was retried, or that took over a stale wake, counts as much as the one that ran the return, and a write that fails fails that start's own
  * transaction with it, so a proof is never lost with the machine already working. Older-copy returns leave none.
+ * The pending proof counts only for the return it was written with: when the Brick's row says another return happened since (the computer was packed again and brought back by a worker that does not know the proof, or on an
+ * older copy), the pending proof is taken back and proves nothing.
  */
-export async function consumePendingProof(tx: Pick<typeof prisma, 'appSetting'>, botId: string): Promise<void> {
-  const pending = await tx.appSetting.findUnique({ where: { key: coldProofPendingKey(botId) }, select: { key: true } });
+export async function consumePendingProof(tx: Pick<typeof prisma, 'appSetting' | 'brickComputer'>, botId: string): Promise<void> {
+  const pending = await tx.appSetting.findUnique({ where: { key: coldProofPendingKey(botId) }, select: { value: true } });
   if (!pending) return;
-  await tx.appSetting.createMany({ data: [{ key: FIRST_PROOF_KEY, value: { at: new Date().toISOString(), botId } }], skipDuplicates: true });
-  await tx.appSetting.deleteMany({ where: { key: coldProofPendingKey(botId) } });
+  const row = await tx.brickComputer.findUnique({ where: { botId }, select: { returnedAt: true, olderCopyUsed: true } });
+  if (!pendingMatches(pending.value, row)) {
+    await tx.appSetting.deleteMany({ where: { key: coldProofPendingKey(botId) } });
+    return;
+  }
+  await recordFirstProof(tx, botId, pending.value as { archive?: unknown; returnedAt?: unknown });
+}
+
+/**
+ * The sweep's part of the proof: a pending proof that no start is going to consume. One that is another return's is taken back. One whose return was made ready by a worker that does not write the proof (an older Orbit
+ * running beside this one marked the computer working) is written now, when the Brick's row says that return is the last and the computer worked after it. A return that is still being made ready is left alone.
+ */
+export async function settlePendingProofs(): Promise<number> {
+  let settled = 0;
+  for (const pending of await prisma.appSetting.findMany({ where: { key: { startsWith: 'cold-proof-pending:' } }, select: { key: true, value: true }, orderBy: { key: 'asc' }, take: 100 })) {
+    const botId = pending.key.slice('cold-proof-pending:'.length);
+    try {
+      settled += await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 AS one FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`;
+        const current = await tx.appSetting.findUnique({ where: { key: pending.key }, select: { value: true } });
+        if (!current) return 0;
+        const row = await tx.brickComputer.findUnique({ where: { botId }, select: { returnedAt: true, olderCopyUsed: true, machine: true, lastWorkedAt: true } });
+        if (!pendingMatches(current.value, row)) {
+          await tx.appSetting.deleteMany({ where: { key: pending.key } });
+          return 0;
+        }
+        const ready = row !== null && (row.machine === 'working' || row.machine === 'resting') && row.lastWorkedAt !== null && row.returnedAt !== null && row.lastWorkedAt.getTime() >= row.returnedAt.getTime();
+        if (!ready) return 0;
+        await recordFirstProof(tx, botId, current.value as { archive?: unknown; returnedAt?: unknown });
+        return 1;
+      }, rowLockWait());
+    } catch (error) {
+      console.error('[Computer] Could not settle the proof of a return:', words(error));
+    }
+  }
+  return settled;
 }
 
 /** The lock that makes the first-proof cap (one computer cold or being packed until a return has worked) hold across servers: whoever counts and claims does it under this. */
@@ -898,6 +962,7 @@ export async function coldStep(provider: ComputerProvider | null, now: Date = ne
     // The first proof: cold storage removes a computer for good only once a computer has come back from it (a return that used the newest copy), here, for real.
     // Until then it packs one computer at a time and only a deleted Brick's (nobody is using it, and an Undo brings it back through the same return); after that idle ones
     // follow, as before. Nobody turns this on or off: it opens by itself when the first return has worked.
+    await settlePendingProofs().catch((error) => console.error('[Computer] Could not settle the proofs of returns:', words(error)));
     const proven = await coldReturnProven();
     for (const botId of await candidates(now, coldStorageDays, proven ? PACK_PER_SWEEP : 1, proven)) {
       const result = await packAway(botId, cold, now);
