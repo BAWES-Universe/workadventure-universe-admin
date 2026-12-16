@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
+import { afterAction, recordArtifact } from '@/lib/artifact-analytics/record';
 import { promoteResult } from '@/lib/owned-results';
 
 export const runtime = 'nodejs';
@@ -23,5 +24,11 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
   const title = body && typeof body.title === 'string' ? body.title : null;
   const made = await promoteResult(id, user.id, { title });
   if (made.status === 'refused') return made.reason === 'not_found' ? NextResponse.json({ error: 'Not found' }, { status: 404 }) : NextResponse.json({ error: WHY[made.reason] }, { status: 422 });
+  if (made.status === 'made') {
+    const at = Date.now();
+    const { artifactId, kind } = made;
+    const userId = user.id;
+    afterAction(() => recordArtifact({ name: 'artifact_made', artifactId, version: 1, kind, scope: 'me', made_by: 'person' }, userId, at));
+  }
   return NextResponse.json({ artifactId: made.artifactId, ...(made.status === 'made' ? { kind: made.kind, openScope: 'me' } : { already: true }) }, { status: made.status === 'made' ? 201 : 200 });
 }

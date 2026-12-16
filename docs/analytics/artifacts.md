@@ -1,0 +1,88 @@
+# How people make, open and share Apps
+
+An **open** means Orbit served a version to a window, a public page or a Brick reader. A **render** means a host saw that version load successfully and appear on screen. Neither measures play or engagement. Compare versions separately. A missing time or an absent result is unknown.
+
+## Event dictionary
+
+Each row lists all product properties. **App** means `artifact_hash` (HMAC-SHA256 in hex) and `version` (the positive integer actually shown or changed). **Opening** adds `opening_id` (a random UUID for this opening only), `surface` (`game` or `public`) and `viewer` (`owner`, `person` for another account, `guest` or `brick`). All routes below are relative to `/api/artifacts` unless an absolute path is shown.
+
+| Event | Product properties | Where and when |
+| --- | --- | --- |
+| `artifact_made` | App, `kind`, `made_by`, `scope` | POST to the collection for a Brick, `/api/workbench/outputs/:id/artifact` for a person turning a result into an App, or the new App created by a copy. Reopening a converted result emits nothing. |
+| `artifact_version` | App | `:id/change` on the same App, or `:id/restore` when the new version is saved. Listing versions creates none. |
+| `artifact_opened` | Opening | `:id/open` for a game window, `:id/read` for a Brick in the game, or the public page `/a/:id`. Use the served version even if a newer draft exists. |
+| `artifact_preview` | App | A recognized link crawler on `/a/:id`. Metadata generation itself emits nothing. |
+| `artifact_open_refused` | `reason` only | A refused window or Brick read, or an unavailable public page. Only `not_found`, `kept_private`, `version_not_found` or `other`. |
+| `artifact_sharing_changed` | App, `from_scope`, `to_scope`, `from_change`, `to_change`, `by_owner` | Successful `:id/share` with an actual change. Opening rights and editing rights are separate. The access check supplies the prior values on the successful attempt. |
+| `artifact_published` | App | `:id/publish`, for the version published, including an explicit republish. |
+| `artifact_unpublished` | App | `:id/unpublish`, for the version withdrawn. Repeating the request with nothing live emits nothing. |
+| `artifact_copy_completed` | App, `source_hash`, `source_version` when known | `:id/copy` or a change by a different Brick that created its own copy. App refers to the destination. The source version may be pinned. |
+| `artifact_restored` | App, `from_version` | `:id/restore`. The new version also has its own `artifact_version` event. |
+| `artifact_rendered` | Opening | `:id/render` after a host receipt is accepted once. Only `person` and `guest` can appear. Guest receipts stay separate. |
+
+Kinds are `app`, `page`, `markdown` and `svg`. The maker is `brick`, `person` or `copy`. Opening scope is `me`, `chat`, `link` or `public`. Editing scope is `owner` or `openers`. `by_owner` is a boolean. `source_hash` uses the same keyed digest as `artifact_hash`. Version fields are positive integers.
+
+Only a window open carries `X-Artifact-Intent: window` from the game server. Polls, renewals, preloads, retries, list reads and calls without a known intent cannot prove a window opened. Older game servers therefore produce no window samples. Public page requests normally have no Orbit bearer session and count as guests. An avatar, browser or chat never supplies an account id.
+
+## What leaves Orbit
+
+[The event schema](../../lib/artifact-analytics/events.ts) validates each event and discards unknown fields before serialization. Every [capture request](https://github.com/PostHog/posthog.com/blob/master/contents/docs/api/capture.mdx#single-event) contains the project key, event name, UTC timestamp, top-level `distinct_id` and properties. The only added properties are `$geoip_disable = true` and `$process_person_profile = false`. No client IP or forwarding headers are sent. Orbit uses its own User UUID for a real account and the literal `guest` for anonymous activity, Brick reads, link previews and refusals. Do not count that label as a person.
+
+Never send titles, content, prompts, summaries, files, page or file addresses, request bodies, chat or room ids, search terms, viewer names, emails, provider identifiers, session credentials, receipts or raw App ids. A link can grant access. Even the source of a copy uses HMAC-SHA256 with a key derived from Orbit's existing `ENCRYPTION_KEY` under `artifact-analytics/v1`. A missing derivation key drops an export requiring a hash. Rotation changes the mapping.
+
+A super admin with an Orbit bearer session can POST a JSON object containing exactly one `id` or `hash` to `/api/admin/artifact-analytics/lookup`. It returns only that current App's id and hash with caching disabled. Reverse lookup compares digests in bounded pages inside Orbit. Its work grows with the number of Apps. Deleted Apps and digests from a different key cannot be resolved. Keep the result inside Orbit.
+
+Use `POSTHOG_API_KEY` and `POSTHOG_HOST` (legacy `POSTHOG_URL`, then the EU ingestion host). No key produces one startup notice and no network traffic. Next schedules work after deciding the answer. The exporter processes one request at a time and drops new samples at capacity. It never retries or follows redirects. Its bound follows [OpenTelemetry's log queue](https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/sdk.md#batching-processor). Its timeout uses [PostHog's short remote request budget](https://github.com/PostHog/posthog-js/blob/main/packages/core/src/posthog-core-stateless.ts#L507-L511). A crash, a full queue or an unavailable service can lose a sample. Opening, sharing and publishing do not wait for delivery.
+
+## Popular Apps by version
+
+These are read-only HogQL examples for internal use. Replace the two illustrative UTC dates with the start and exclusive end of the period. Count each account once across the entire period for one App version, even if it opened on several days or surfaces. A new version starts with no evidence. This query describes the versions people saw and does not determine whether an App may be listed.
+
+```sql
+SELECT properties.artifact_hash AS app_hash,
+       properties.version AS app_version,
+       uniqExact(distinct_id) AS people
+FROM events
+WHERE event = 'artifact_rendered'
+  AND properties.viewer = 'person'
+  AND distinct_id != 'guest'
+  AND timestamp >= toDateTime('2026-12-01 00:00:00', 'UTC')
+  AND timestamp <  toDateTime('2026-12-08 00:00:00', 'UTC')
+GROUP BY properties.artifact_hash, properties.version
+ORDER BY people DESC, app_hash, app_version
+```
+
+## Render coverage
+
+This is a diagnostic ratio of matched openings. It counts individual opening ids, with separate rows for people and guests. Guest traffic cannot identify distinct people. A receipt without its original opening in the export cannot raise coverage. The inner query selects the cohort by **open time**, so a matching render just after the period still counts. Wait for in-flight reports before interpreting the last period. An unmatched opening can mean missing evidence or missing telemetry.
+
+```sql
+SELECT app_hash, app_version, surface_name, viewer_class,
+       count() AS openings,
+       sum(render_seen) AS matched_openings,
+       sum(render_seen) / nullIf(count(), 0) AS coverage
+FROM (
+    SELECT properties.artifact_hash AS app_hash,
+           properties.version AS app_version,
+           properties.surface AS surface_name,
+           properties.viewer AS viewer_class,
+           properties.opening_id AS opening_key,
+           distinct_id,
+           max(if(event = 'artifact_rendered', 1, 0)) AS render_seen
+    FROM events
+    WHERE event IN ('artifact_opened', 'artifact_rendered')
+      AND properties.viewer IN ('person', 'guest')
+      AND properties.opening_id IS NOT NULL
+      AND timestamp >= toDateTime('2026-12-01 00:00:00', 'UTC')
+    GROUP BY properties.artifact_hash, properties.version, properties.surface,
+             properties.viewer, properties.opening_id, distinct_id
+    HAVING countIf(event = 'artifact_opened'
+                   AND timestamp < toDateTime('2026-12-08 00:00:00', 'UTC')) > 0
+) AS pairs
+GROUP BY app_hash, app_version, surface_name, viewer_class
+ORDER BY app_hash, app_version, surface_name, viewer_class
+```
+
+## Local proof and the dev check
+
+Run `npx jest --runInBand --testPathPatterns='artifact|owned-results|release-manifest|shared-page-policy'` locally. Tests use invented names and local doubles. The HTTP smoke script, `node scripts/dev-artifact-measurement.mjs`, is for an authorized dev run only. It expects the existing test accounts `apps-owner@example.test` and `apps-reader@example.test`, a test Brick the owner can use, and the dev credentials `DEV_ADMIN_API_TOKEN` and `DEV_ARTIFACT_BOT_ID`. It creates one sample, opens it for the other person, makes it public, publishes it, visits the public link anonymously and removes its own sample. It prints the expected event names. It never simulates a render or reads PostHog.
