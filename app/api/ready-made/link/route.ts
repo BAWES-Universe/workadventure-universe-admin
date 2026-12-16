@@ -62,8 +62,13 @@ export async function POST(request: NextRequest) {
     const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null };
     const outcome = github ? await linkGitHub({ ...linkInput, serverId, ...(check ? { check: true } : {}) }) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {
-      case 'done':
-        return json(request, outcome.answer);
+      case 'done': {
+        // Only Orbit can attest that it stopped the call before dispatch. Never forward an
+        // adapter's extra fields as evidence, even if its JSON-RPC body says the same thing.
+        const { status, contentType, sessionId, body } = outcome.answer;
+        const refused = !github && 'dispatch' in outcome && outcome.dispatch === 'refused';
+        return json(request, { status, contentType, sessionId, body, ...(refused ? { dispatch: 'refused' } : {}) });
+      }
       case 'off':
       case 'gone':
         return json(request, { error: 'Not found' }, 404);
