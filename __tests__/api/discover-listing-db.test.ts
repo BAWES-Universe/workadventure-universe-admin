@@ -86,6 +86,11 @@ async function remember(): Promise<void> {
     if (item.artifactId) seenSources.add(item.artifactId);
     if (item.brickTemplateId) seenSources.add(item.brickTemplateId);
   }
+  // The Brick of a template carries a gate row of its own (a template's gate is its own and its Brick's)
+  for (const template of await prisma.brickTemplate.findMany({ where: { makerId: { in: users } }, select: { id: true, botId: true } })) {
+    seenSources.add(template.id);
+    seenSources.add(template.botId);
+  }
   for (const page of await prisma.artifact.findMany({ where: mine, select: { id: true } })) seenSources.add(page.id);
 }
 const deleteArtifact = async (...args: Parameters<typeof deleteArtifactReal>) => {
@@ -176,6 +181,8 @@ run('Discover listing core, in a real database', () => {
     await prisma.artifact.deleteMany({ where: { id: { in: [...seenSources] } } });
     // Holds outlive their item by design (no foreign key): only the ones that point at what this suite made
     await prisma.discoverHold.deleteMany({ where: { OR: [{ sourceId: { in: [...seenSources] } }, { key: { in: [...seenSources] } }] } });
+    // The gate rows an older writer's changes made (no foreign key either): only the ones of what this suite made
+    await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...seenSources] } } });
     await prisma.discoverEvent.deleteMany({ where: { kind: 'shelf_record', OR: shelvesMade.map((shelfId) => ({ data: { path: ['shelfId'], equals: shelfId } })) } });
     await prisma.discoverShelf.deleteMany({ where: { id: { in: shelvesMade } } });
     if (addressBefore === undefined) delete process.env.NEXT_PUBLIC_API_URL;
@@ -3064,22 +3071,50 @@ run('Discover listing core, in a real database', () => {
     });
 
     it('4: a backend counts as waiting only for the backend that holds what it waits for', async () => {
-      // Two transactions that touch nothing in common: neither waits for the other, whatever else waits on the server
-      let free!: () => void;
-      const gate = new Promise<void>((resolve) => (free = resolve));
-      let pids!: [number, number];
-      const other = prisma.$transaction(async (one) => {
-        const mine = await pidOf(one);
-        await prisma.$transaction(async (two) => {
-          pids = [mine, await pidOf(two)];
-          free();
+      // A third transaction really waits on a row a fourth holds. Two more that touch nothing in common are NOT reported as blocked: the
+      // old rule ("someone is waiting on a row lock") would have called them waiting too.
+      const key = randomUUID();
+      const source = randomUUID();
+      await prisma.discoverHold.create({ data: { kind: 'artifact', key, sourceId: source, reason: 'policy' } });
+      let finish!: () => void;
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      const pids: Record<string, number> = {};
+      const open = (name: string, run?: (tx: { $queryRaw: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown> }) => Promise<unknown>) => {
+        let ready!: () => void;
+        const up = new Promise<void>((resolve) => (ready = resolve));
+        const done = prisma.$transaction(async (tx) => {
+          pids[name] = await pidOf(tx);
+          if (run) await run(tx);
+          ready();
+          await finished;
         });
-      });
-      await gate;
-      expect(pids[0]).not.toBe(pids[1]);
-      expect(await isBlockedBy(pids[0], pids[1])).toBe(false);
-      expect(await isBlockedBy(pids[1], pids[0])).toBe(false);
-      await other;
+        done.catch(() => undefined);
+        return { up, done };
+      };
+      const all: Array<Promise<unknown>> = [];
+      try {
+        const holder = open('holder', (tx) => tx.$queryRaw`SELECT 1 FROM discover_holds WHERE kind = 'artifact' AND key = ${key} AND source_id = ${source} FOR UPDATE`);
+        await holder.up;
+        const waiter = open('waiter', (tx) => tx.$queryRaw`SELECT 1 FROM discover_holds WHERE kind = 'artifact' AND key = ${key} AND source_id = ${source} FOR SHARE`);
+        await until('the third transaction waits for the fourth', () => (pids.waiter && pids.holder ? isBlockedBy(pids.waiter, pids.holder) : Promise.resolve(false)));
+        const one = open('one');
+        const two = open('two');
+        await Promise.all([one.up, two.up]);
+        all.push(holder.done, waiter.done, one.done, two.done);
+        expect(new Set(Object.values(pids)).size).toBe(4);
+        // The waiting is reported for the pair that has it, in that direction only
+        expect(await isBlockedBy(pids.waiter, pids.holder)).toBe(true);
+        expect(await isBlockedBy(pids.holder, pids.waiter)).toBe(false);
+        // Nobody else is called blocked, while a third one really waits
+        expect(await isBlockedBy(pids.one, pids.two)).toBe(false);
+        expect(await isBlockedBy(pids.two, pids.one)).toBe(false);
+        expect(await isBlockedBy(pids.one, pids.holder)).toBe(false);
+        expect(await isBlockedBy(pids.two, pids.waiter)).toBe(false);
+      } finally {
+        finish();
+        await Promise.allSettled(all);
+        await prisma.discoverHold.deleteMany({ where: { sourceId: source } });
+      }
     });
 
     it('3: a question asked again for a version that could not be verified belongs to a release that committed while it was being asked', async () => {
@@ -3222,7 +3257,10 @@ run('Discover listing core, in a real database', () => {
       const second = await copyOf(sara, original);
       await listed(second, sara);
       await holdListing((await listing(art(original), 2))!.id, 'policy', omar.id, NOW);
-      // The page is gone and left its hold behind: only a release from one of its copies can lift it
+      // The page is gone and left its hold behind: only a release from one of its copies can lift it. The suite writes down what it deletes first
+      await remember();
+      expect(seenSources.has(original)).toBe(true);
+      expect(seenItems.has((await listing(art(original), 2))!.itemId)).toBe(true);
       await prisma.$transaction(async (tx) => {
         await retireDiscoverOf(tx, art(original), at(1));
         await tx.discoverListing.deleteMany({ where: { item: { artifactId: original } } });
