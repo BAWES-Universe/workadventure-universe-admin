@@ -1030,7 +1030,14 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
     const epoch = listing.epoch + 1;
     // A new question, asked now: it belongs to the clock as read, or to a release that committed since and that this step can see (the same
     // rule as the check reconcile asks), so that release does not find the question it came before older than itself
-    const { released } = await reachingHolds(tx, ref);
+    const reaching = await reachingHolds(tx, ref);
+    // A hold that was put on a page it was copied from after the first look above (that step waits for this one's lock to bring the item in
+    // line) is live now: the question cannot run, so the item is brought in line with it here and nothing is asked
+    if (heldBy(reaching)) {
+      await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
+      return false;
+    }
+    const { released } = reaching;
     const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch, askedAtTick(clock, released)), listedAt: null } });
     await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
     await logListing(tx, item, next, 'cant_verify', 'checking', null, null);
@@ -1094,11 +1101,15 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
     if (!listing) return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
     // Holds that reach it from an item that no longer exists: nobody else can lift those
-    const orphans: ReachingHold[] = [];
-    for (const row of (await reachingHolds(tx, ref)).rows) {
-      const there = row.kind === 'artifact' ? await tx.artifact.findUnique({ where: { id: row.sourceId }, select: { id: true } }) : await tx.brickTemplate.findUnique({ where: { id: row.sourceId }, select: { id: true } });
-      if (!there) orphans.push(row);
-    }
+    const orphansOf = async (): Promise<ReachingHold[]> => {
+      const found: ReachingHold[] = [];
+      for (const row of (await reachingHolds(tx, ref)).rows) {
+        const there = row.kind === 'artifact' ? await tx.artifact.findUnique({ where: { id: row.sourceId }, select: { id: true } }) : await tx.brickTemplate.findUnique({ where: { id: row.sourceId }, select: { id: true } });
+        if (!there) found.push(row);
+      }
+      return found;
+    };
+    const orphans = await orphansOf();
     const own = item.universeHold !== null;
     if (!own && !listing.heldReason && orphans.length === 0) return false;
     if (own) await tx.discoverItem.update({ where: { id: item.id }, data: { universeHold: null } });
@@ -1109,6 +1120,10 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
     // All the rows are taken in ONE statement, in one order for every step that takes some (lockHoldRows), before any is marked
     const gone = [...new Set(orphans.map((row) => row.sourceId))];
     await lockHoldRows(tx, [ref.id, ...gone]);
+    // Another release of the same orphan hold (from a copy of the same page: it takes a different item's lock) may have taken the rows and
+    // committed while this step waited for them: they are looked at AGAIN, now that they are held, and when none is left and there is nothing
+    // of this item's own to clear, nothing is released: the clock does not move and no second release is logged
+    if (!own && !listing.heldReason && (await orphansOf()).length === 0) return false;
     // The release moves the clock one tick forward, after the rows are taken and before they are marked (the clock row stays locked until this
     // step commits, so two releases take their ticks one after the other, and a step that reads the clock before this commits reads a lower one)
     const tick = await tickClock(tx);
