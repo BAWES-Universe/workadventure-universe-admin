@@ -253,6 +253,21 @@ async function readClock(tx: Db): Promise<number> {
   return Number(rows[0]?.value ?? 1);
 }
 
+/**
+ * The publication counter of the subject (discover_gates, moved by database triggers whenever a publication ends or changes, whatever code wrote
+ * it: an older Orbit that unpublishes and publishes the same version, narrows a page and widens it, stops a template and shares it again, deletes a
+ * Brick and undoes it). A template has two: its own and its Brick's. Read BEFORE anything of the subject's state is read, so a step never stamps the
+ * counter of a state it did not see: an interruption that commits between the two reads leaves the listing older than the counter, never newer.
+ */
+async function readGate(tx: Db, ref: ItemRef): Promise<number> {
+  const rows =
+    ref.kind === 'artifact'
+      ? await tx.$queryRaw<Array<{ value: number }>>`SELECT COALESCE((SELECT "gen" FROM "discover_gates" WHERE "kind" = 'artifact' AND "subject_id" = ${ref.id}), 0) AS "value"`
+      : await tx.$queryRaw<Array<{ value: number }>>`SELECT COALESCE((SELECT "gen" FROM "discover_gates" WHERE "kind" = 'brick_template' AND "subject_id" = ${ref.id}), 0)
+          + COALESCE((SELECT g."gen" FROM "discover_gates" g JOIN "brick_templates" t ON t."bot_id" = g."subject_id" WHERE g."kind" = 'bot' AND t."id" = ${ref.id}), 0) AS "value"`;
+  return Number(rows[0]?.value ?? 0);
+}
+
 /** The tick the question the listing asks (or the approval it carries) belongs to: the clock when it was asked, never lower than a release it saw. */
 function askedAtTick(clock: number, released: ReachingHold[]): number {
   return Math.max(clock, ...released.map((row) => row.releasedGen ?? 1));
@@ -281,9 +296,9 @@ async function tickClock(tx: Db): Promise<number> {
   return Number(rows[0].value);
 }
 
-/** A check asked for at the clock tick `tick` for the listing's next epoch: when it is due (a version that keeps coming back waits) and the tick it belongs to. */
-function asked(now: Date, epoch: number, tick: number): { askedGen: number; checkQueuedAt: Date } {
-  return { askedGen: tick, checkQueuedAt: new Date(now.getTime() + recheckDelayMs(epoch)) };
+/** A check asked for at the clock tick `tick` and the publication counter `gate` for the listing's next epoch: when it is due (a version that keeps coming back waits) and what it belongs to. */
+function asked(now: Date, epoch: number, tick: number, gate: number): { askedGen: number; gateGen: number; checkQueuedAt: Date } {
+  return { askedGen: tick, gateGen: gate, checkQueuedAt: new Date(now.getTime() + recheckDelayMs(epoch)) };
 }
 
 /**
@@ -451,6 +466,7 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   const now = options.now ?? new Date();
   // The release clock is read first, before any state: a release that commits after this read carries a higher tick than anything stamped here
   const clock = await readClock(tx);
+  const gate = await readGate(tx, ref);
   const item = await tx.discoverItem.findUnique({ where: itemWhere(ref), include: { listings: true } });
   if (!item) return;
   const candidate = await candidateOf(tx, ref, now);
@@ -465,7 +481,12 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     await logListing(tx, item, listing, listing.state, 'off', leaving, actorId);
   }
   if (desired === null) return;
-  const current = item.listings.find((listing) => listing.versionNumber === desired);
+  const found = item.listings.find((listing) => listing.versionNumber === desired);
+  // A listing whose counter differs from the subject's went through an end of its publication that nothing here saw (an older Orbit, see readGate):
+  // it is treated as an Off listing (held back, or asked again with a new epoch) and carries this counter from now on
+  const interrupted = !!found && found.state !== 'off' && found.gateGen !== gate;
+  const current = found && interrupted ? { ...found, state: 'off' } : found;
+  if (found && interrupted) await tx.discoverListing.update({ where: { id: found.id }, data: { gateGen: gate } });
   let started: DiscoverListing | null = null;
   const reaching = ownHold ? null : await reachingHolds(tx, ref);
   // What this step asks is stamped with the clock it read, or with a release it can see that is newer (it committed between the two reads)
@@ -476,13 +497,14 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     // version, a renamed title, the setting turned off and on) is held, and nothing is asked of the check engine, until Universe releases it.
     const reason = hold;
     if (!current) {
-      const held = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'needs_changes', reasonCode: reason, epoch: 1, shownTitle: candidate.title } });
+      const held = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'needs_changes', reasonCode: reason, epoch: 1, shownTitle: candidate.title, gateGen: gate } });
       await logListing(tx, item, held, null, 'needs_changes', reason, actorId);
     } else {
       // A check's own verdict on this very title stays what it is under the hold (and comes back when the hold goes); one for another title
       // does not apply any more and is dropped
       const keepsVerdict = !!current.heldReason && current.shownTitle === candidate.title;
-      if (current.state !== 'needs_changes' || current.reasonCode !== reason || (!keepsVerdict && (current.shownTitle !== candidate.title || current.heldReason))) {
+      // (an interrupted listing is treated as Off here, so what it was really is read from `found`: one that was already held for this reason stays as it is)
+      if (found!.state !== 'needs_changes' || current.reasonCode !== reason || (!keepsVerdict && (current.shownTitle !== candidate.title || current.heldReason))) {
         const held = await tx.discoverListing.update({
           where: { id: current.id },
           data: {
@@ -491,11 +513,12 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
             epoch: current.epoch + 1,
             checkQueuedAt: null,
             askedGen: null,
+            gateGen: gate,
             listedAt: null,
             ...(keepsVerdict ? {} : { shownTitle: candidate.title, heldReason: null }),
           },
         });
-        await logListing(tx, item, held, current.state, 'needs_changes', reason, actorId);
+        await logListing(tx, item, held, found!.state, 'needs_changes', reason, actorId);
       }
     }
     return;
@@ -508,23 +531,25 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     const epoch = current.epoch + 1;
     started = await tx.discoverListing.update({
       where: { id: current.id },
-      data: { state: 'checking', reasonCode: null, epoch, shownTitle: candidate.title, ...asked(now, epoch, tick), listedAt: null },
+      data: { state: 'checking', reasonCode: null, epoch, shownTitle: candidate.title, ...asked(now, epoch, tick, gate), listedAt: null },
     });
     await logListing(tx, item, started, 'needs_changes', 'checking', null, actorId);
   } else if (!current) {
-    started = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'checking', epoch: 1, shownTitle: candidate.title, checkQueuedAt: now, askedGen: tick } });
+    started = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'checking', epoch: 1, shownTitle: candidate.title, checkQueuedAt: now, askedGen: tick, gateGen: gate } });
     await logListing(tx, item, started, null, 'checking', null, actorId);
   } else if (current.state === 'off' && current.heldReason && current.shownTitle === candidate.title && isNeedsChangesReason(current.heldReason)) {
-    // The same version with the same title that was held back: it comes back held, not as a new question
-    const held = await tx.discoverListing.update({ where: { id: current.id }, data: { state: 'needs_changes', reasonCode: current.heldReason, checkQueuedAt: null, askedGen: null, listedAt: null } });
-    await logListing(tx, item, held, 'off', 'needs_changes', current.heldReason, actorId);
+    // The same version with the same title that was held back: it comes back held, not as a new question (one that was held for this very reason
+    // and only went through an end nobody saw has nothing to change: its counter is already written, and the log gets no line)
+    if (interrupted && found!.state === 'needs_changes' && found!.reasonCode === current.heldReason) return;
+    const held = await tx.discoverListing.update({ where: { id: current.id }, data: { state: 'needs_changes', reasonCode: current.heldReason, checkQueuedAt: null, askedGen: null, gateGen: gate, listedAt: null } });
+    await logListing(tx, item, held, found!.state, 'needs_changes', current.heldReason, actorId);
   } else if (current.state === 'off' || current.shownTitle !== candidate.title) {
     const epoch = current.epoch + 1;
     started = await tx.discoverListing.update({
       where: { id: current.id },
-      data: { state: 'checking', reasonCode: null, heldReason: null, epoch, shownTitle: candidate.title, ...asked(now, epoch, tick), listedAt: null },
+      data: { state: 'checking', reasonCode: null, heldReason: null, epoch, shownTitle: candidate.title, ...asked(now, epoch, tick, gate), listedAt: null },
     });
-    await logListing(tx, item, started, current.state, 'checking', null, actorId);
+    await logListing(tx, item, started, found!.state, 'checking', null, actorId);
   } else if (reaching && (current.state === 'on_discover' || current.state === 'checking')) {
     // A hold that reached this item was released after this approval was given (or this check asked for), and the step that should have
     // held it meanwhile did not run or did not finish: it is a new question, as if the hold had just been released
@@ -532,9 +557,9 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
       const epoch = current.epoch + 1;
       started = await tx.discoverListing.update({
         where: { id: current.id },
-        data: { state: 'checking', reasonCode: null, heldReason: null, epoch, ...asked(now, epoch, tick), listedAt: null },
+        data: { state: 'checking', reasonCode: null, heldReason: null, epoch, ...asked(now, epoch, tick, gate), listedAt: null },
       });
-      await logListing(tx, item, started, current.state, 'checking', null, actorId);
+      await logListing(tx, item, started, found!.state, 'checking', null, actorId);
     }
   }
   if (started) await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
@@ -747,15 +772,16 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
     prisma.$transaction(
       async (tx) => {
         const found = await tx.discoverItem.findUnique({ where: itemWhere(ref), include: { listings: true } });
-        if (!found) return { item: null, candidate: null, hold: null, released: [] };
+        if (!found) return { item: null, candidate: null, hold: null, released: [], gate: 0 };
+        const gate = await readGate(tx, ref);
         const candidate = await candidateOf(tx, ref, now);
         const own = found.universeHold && isNeedsChangesReason(found.universeHold) ? found.universeHold : null;
         const reaching = own ? null : await reachingHolds(tx, ref);
-        return { item: found, candidate, hold: own ?? (reaching ? heldBy(reaching) : null), released: reaching?.released ?? [] };
+        return { item: found, candidate, hold: own ?? (reaching ? heldBy(reaching) : null), released: reaching?.released ?? [], gate };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
     );
-  let { item, candidate, hold, released } = await read();
+  let { item, candidate, hold, released, gate } = await read();
   if (item?.onDiscover && candidate) {
     // The version that is published now has no listing, or only an off one, although it may be listed: a write path of an older Orbit running
     // beside this one skipped the step that makes it. Bring the item in line (the same step every write takes) rather than say "Checking"
@@ -772,6 +798,8 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
       candidate.version !== null &&
       (!listing ||
         listing.state === 'off' ||
+        // its publication was ended and restored by something that did not tell Discover (an older Orbit)
+        listing.gateGen !== gate ||
         listing.shownTitle !== candidate.title ||
         (hold ? listing.state !== 'needs_changes' || listing.reasonCode !== hold : listing.state === 'needs_changes' && !listing.heldReason) ||
         (!hold && listing.state === 'needs_changes' && !!listing.heldReason && listing.reasonCode !== listing.heldReason) ||
@@ -780,7 +808,7 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
     if (disagrees) {
       await prisma.$transaction((tx) => reconcileDiscover(tx, ref, { now }));
       // Both are read again after the repair, together
-      ({ item, candidate, hold, released } = await read());
+      ({ item, candidate, hold, released, gate } = await read());
     }
   }
   const retired = new Set((await prisma.discoverShelf.findMany({ where: { retiredAt: { not: null } }, select: { id: true } })).map((shelf) => shelf.id));
@@ -1022,6 +1050,7 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
   return prisma.$transaction(async (tx) => {
     await lockSubject(tx, ref);
     const clock = await readClock(tx);
+    const gate = await readGate(tx, ref);
     await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
@@ -1030,8 +1059,15 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
     const epoch = listing.epoch + 1;
     // A new question, asked now: it belongs to the clock as read, or to a release that committed since and that this step can see (the same
     // rule as the check reconcile asks), so that release does not find the question it came before older than itself
-    const { released } = await reachingHolds(tx, ref);
-    const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch, askedAtTick(clock, released)), listedAt: null } });
+    const reaching = await reachingHolds(tx, ref);
+    // A hold that was put on a page it was copied from after the first look above (that step waits for this one's lock to bring the item in
+    // line) is live now: the question cannot run, so the item is brought in line with it here and nothing is asked
+    if (heldBy(reaching)) {
+      await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
+      return false;
+    }
+    const { released } = reaching;
+    const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch, askedAtTick(clock, released), gate), listedAt: null } });
     await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
     await logListing(tx, item, next, 'cant_verify', 'checking', null, null);
     return true;
@@ -1094,11 +1130,15 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
     if (!listing) return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
     // Holds that reach it from an item that no longer exists: nobody else can lift those
-    const orphans: ReachingHold[] = [];
-    for (const row of (await reachingHolds(tx, ref)).rows) {
-      const there = row.kind === 'artifact' ? await tx.artifact.findUnique({ where: { id: row.sourceId }, select: { id: true } }) : await tx.brickTemplate.findUnique({ where: { id: row.sourceId }, select: { id: true } });
-      if (!there) orphans.push(row);
-    }
+    const orphansOf = async (): Promise<ReachingHold[]> => {
+      const found: ReachingHold[] = [];
+      for (const row of (await reachingHolds(tx, ref)).rows) {
+        const there = row.kind === 'artifact' ? await tx.artifact.findUnique({ where: { id: row.sourceId }, select: { id: true } }) : await tx.brickTemplate.findUnique({ where: { id: row.sourceId }, select: { id: true } });
+        if (!there) found.push(row);
+      }
+      return found;
+    };
+    const orphans = await orphansOf();
     const own = item.universeHold !== null;
     if (!own && !listing.heldReason && orphans.length === 0) return false;
     if (own) await tx.discoverItem.update({ where: { id: item.id }, data: { universeHold: null } });
@@ -1109,6 +1149,10 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
     // All the rows are taken in ONE statement, in one order for every step that takes some (lockHoldRows), before any is marked
     const gone = [...new Set(orphans.map((row) => row.sourceId))];
     await lockHoldRows(tx, [ref.id, ...gone]);
+    // Another release of the same orphan hold (from a copy of the same page: it takes a different item's lock) may have taken the rows and
+    // committed while this step waited for them: they are looked at AGAIN, now that they are held, and when none is left and there is nothing
+    // of this item's own to clear, nothing is released: the clock does not move and no second release is logged
+    if (!own && !listing.heldReason && (await orphansOf()).length === 0) return false;
     // The release moves the clock one tick forward, after the rows are taken and before they are marked (the clock row stays locked until this
     // step commits, so two releases take their ticks one after the other, and a step that reads the clock before this commits reads a lower one)
     const tick = await tickClock(tx);
@@ -1173,10 +1217,13 @@ function eligibleSql(now: Date, withBan: boolean): Prisma.Sql {
       ${banned(Prisma.sql`a."owner_id"`)}
       AND l."shown_title" = COALESCE(a."published_title", a."title")
       AND (a."expires_at" IS NULL OR a."expires_at" > ${now})
-      AND EXISTS (SELECT 1 FROM "artifact_versions" v WHERE v."artifact_id" = a."id" AND v."number" = l."version_number"))
+      AND EXISTS (SELECT 1 FROM "artifact_versions" v WHERE v."artifact_id" = a."id" AND v."number" = l."version_number")
+      AND l."gate_gen" = COALESCE((SELECT g."gen" FROM "discover_gates" g WHERE g."kind" = 'artifact' AND g."subject_id" = a."id"), 0))
     OR (t."id" IS NOT NULL AND t."stopped_at" IS NULL AND t."audience" = 'everyone' AND t."current_version" = l."version_number" AND b."deleted_at" IS NULL
       ${banned(Prisma.sql`t."maker_id"`)}
-      AND l."shown_title" = (SELECT tv."name" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = t."current_version"))
+      AND l."shown_title" = (SELECT tv."name" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = t."current_version")
+      AND l."gate_gen" = COALESCE((SELECT g."gen" FROM "discover_gates" g WHERE g."kind" = 'brick_template' AND g."subject_id" = t."id"), 0)
+        + COALESCE((SELECT g."gen" FROM "discover_gates" g WHERE g."kind" = 'bot' AND g."subject_id" = t."bot_id"), 0))
   )`;
 }
 
