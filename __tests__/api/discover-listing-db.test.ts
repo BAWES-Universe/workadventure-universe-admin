@@ -3380,6 +3380,26 @@ run('Discover listing core, in a real database', () => {
         expect(await listing(art(id), 2)).toMatchObject({ state: 'checking' });
       });
 
+      it('a listing with the check\'s own needs-changes answer that goes through an end nobody saw stays as it is: same epoch, its counter moves, no line in the log', async () => {
+        const id = await artifact(sara);
+        await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+        await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+        const asked = (await listing(art(id), 2))!;
+        expect(await acceptCheckResult({ listingId: asked.id, epoch: asked.epoch, outcome: { kind: 'needs_changes', reason: 'cover_mismatch' } }, answerTime(asked))).toMatchObject({ accepted: true, state: 'needs_changes' });
+        const answered = (await listing(art(id), 2))!;
+        expect(answered).toMatchObject({ state: 'needs_changes', reasonCode: 'cover_mismatch', heldReason: 'cover_mismatch' });
+        const title = (await prisma.artifact.findUniqueOrThrow({ where: { id } })).publishedTitle!;
+        const lines = () => prisma.discoverEvent.count({ where: { itemId: answered.itemId, kind: 'listing' } });
+        const before = await lines();
+        await oldUnpublish(id);
+        await oldPublish(id, 2, title);
+        await prisma.$transaction((tx) => reconcileDiscover(tx, art(id), { now: at(3000) }));
+        const after = (await listing(art(id), 2))!;
+        expect(after).toMatchObject({ state: 'needs_changes', reasonCode: 'cover_mismatch', heldReason: 'cover_mismatch', epoch: answered.epoch });
+        expect(after.gateGen).toBeGreaterThan(answered.gateGen);
+        expect(await lines()).toBe(before);
+      });
+
       it('another version published and then this one again, and a title changed and put back', async () => {
         const { id, title } = await approved();
         await oldPublish(id, 3, title);
