@@ -5,6 +5,7 @@
 import { endingFacts } from '@/lib/computer-report';
 import { UNREACHABLE_WORDS } from '@/lib/task-receipt-words';
 import { prisma } from '@/lib/db';
+import { Prisma } from '@prisma/client';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
@@ -87,6 +88,13 @@ it('says the credit still owed back, with the failure note, when the snapshot sh
   db.$transaction.mockImplementation(async (work: (tx: unknown) => unknown) => work(clientOf(() => late)));
   const facts = (await endingFacts([job as never])).get('job-1')!;
   expect(facts).toEqual({ why: 'The site would not load', givenBack: true, pendingRefund: 5000 });
+});
+
+it('takes the snapshot at RepeatableRead: under the default level every read of an interactive transaction would see its own moment again', async () => {
+  db.$transaction.mockImplementation(async (work: (tx: unknown) => unknown) => work(clientOf(() => late)));
+  await endingFacts([job as never]);
+  expect(db.$transaction).toHaveBeenCalledTimes(1);
+  expect(db.$transaction.mock.calls[0][1]).toEqual({ isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 });
 
 it('reads no book at all when nothing failed on our side', async () => {
