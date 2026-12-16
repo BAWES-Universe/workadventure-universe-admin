@@ -9,6 +9,8 @@ import { canSeeRoom } from '@/lib/room-visibility';
 
 const updateRoomSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
+  /** The name the form was loaded with; a rename made from an out-of-date page is refused. */
+  expectedSlug: z.string().optional(),
   name: z.string().min(1).max(200).optional(),
   description: z.string().optional().nullable(),
   mapUrl: z.string().url().optional().nullable().or(z.literal('')),
@@ -403,6 +405,15 @@ export async function PATCH(
       }
     }
     
+    // A rename made from a page that was loaded before the room was renamed would move the room somewhere the person
+    // never saw: refused, nothing is changed (Opus on Orbit #1116).
+    if (data.expectedSlug !== undefined && data.expectedSlug !== existing.slug) {
+      return NextResponse.json(
+        { error: 'This room was renamed while you were editing. Nothing was changed. Reload and try again.' },
+        { status: 409 }
+      );
+    }
+
     // Check if slug is being changed and already exists
     if (data.slug && data.slug !== existing.slug) {
       const slugExists = await prisma.room.findUnique({

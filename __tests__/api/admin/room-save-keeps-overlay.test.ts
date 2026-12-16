@@ -742,6 +742,29 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-new']);
   });
 
+  it('a rename made from a page loaded before the room was renamed is refused (409) and changes nothing (Opus M1 on #1116)', async () => {
+    // The room is now called lounge-two; the person's page still shows "lounge" and asks for "lounge-three".
+    existing = roomRow({ slug: 'lounge-two' });
+    storage.seed('play.example.test/acme/main/lounge-two/map.wam', furnished());
+    const writesBefore = storage.writes().length;
+    const response = await save({ slug: 'lounge-three', expectedSlug: 'lounge', name: 'Stale edit' });
+    expect(response.status).toBe(409);
+    expect(db.room.update).not.toHaveBeenCalled();
+    expect(storage.writes().length).toBe(writesBefore);
+  });
+
+  it('a rename from an up-to-date page (expectedSlug is the current name) goes through', async () => {
+    const response = await save({ slug: 'lounge-two', expectedSlug: 'lounge', mapUrl: OLD_MAP });
+    expect(response.status).toBe(200);
+    expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'room-1', slug: 'lounge' } }));
+  });
+
+  it('a stale details save that sends only the fields its person changed leaves the name and the other fields alone (Opus L1 on #1116)', async () => {
+    existing = roomRow({ slug: 'lounge-two', name: 'Renamed by somebody', description: 'Their words' });
+    await save({ isPublic: false });
+    expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: { isPublic: false } }));
+  });
+
   it('a save that is not a rename still updates by id alone', async () => {
     await save({ description: 'Only the words change' });
     expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'room-1' } }));

@@ -36,6 +36,7 @@ import { timeAgoShort } from '@/lib/time-ago';
 import { authenticatedFetch } from '@/lib/client-auth';
 import { EmptyCard, Figure, Figures, InContext, KindIcon, LoadingRows, PageHeader, SectionHeader, SettingSwitch, Settings, StatusPill } from '../../components/ds';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
+import { buildRoomSaveBody } from '@/lib/room-save-body';
 
 interface Room {
   id: string;
@@ -313,24 +314,15 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       
-      // Build request body based on mode
-      const requestBody: any = {
-        slug: formData.slug,
-        name: formData.name,
-        description: formData.description || null,
-        isPublic: formData.isPublic,
-      };
-      
-      if (useCustomMap) {
-        requestBody.mapUrl = formData.mapUrl.trim();
-        requestBody.templateMapId = null; // Clear template reference
-      } else {
-        requestBody.templateMapId = formData.templateMapId;
-        // Explicitly don't send mapUrl - API will set it from template
-        // This ensures the old mapUrl value doesn't interfere
-        requestBody.mapUrl = undefined;
+      // Only what changed since the page loaded is sent, so a page that is out of date never writes old values back
+      // over somebody else's changes (and never renames the room back).
+      const requestBody = room ? buildRoomSaveBody(room, formData, useCustomMap) : {};
+      if (Object.keys(requestBody).length === 0) {
+        setIsEditing(false); // nothing changed: nothing to save
+        setSaving(false);
+        return;
       }
-      
+
       const response = await authenticatedFetch(`/api/admin/rooms/${id}`, {
         method: 'PATCH',
         headers: {
