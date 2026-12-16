@@ -53,8 +53,8 @@ export default async function PublicArtifactPage({ params }: { params: Promise<{
   const { id } = await params;
   const universeUrl = getPlayOrigin();
   const found = await load(id);
-  await measurePublicPage(id, typeof found === 'object' ? found.version : found);
+  const opening = await measurePublicPage(id, typeof found === 'object' ? found.version : found);
   if (found === 'gone') return <LinkNotAvailable universeUrl={universeUrl} />;
   if (found === 'broken') return <LinkNotAvailable universeUrl={universeUrl} tryAgain />;
-  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} />;
+  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} opening={opening} />;
 }

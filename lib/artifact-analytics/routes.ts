@@ -8,10 +8,11 @@ import { isBotIdentifier } from '@/lib/bot-visitor';
 import { prisma } from '@/lib/db';
 import type { ArtifactEvent } from './events';
 import { checks, type Observation } from './observation';
+import { issueGameRender } from './render';
 import { afterAction, recordArtifact } from './record';
 
 type Action = 'make' | 'change' | 'read' | 'open' | 'share' | 'publish' | 'unpublish' | 'copy' | 'restore';
-type Answer = { artifact: ArtifactView; version?: { number: number }; you?: { owner: boolean } };
+type Answer = { renderToken?: string; artifact: ArtifactView; version?: { number: number }; you?: { owner: boolean } };
 type Input = { viewer?: { person: Person }; version?: number | null; number?: number };
 
 function schedule(events: ArtifactEvent[], userId: string | null, at: number, made?: { artifactId: string; number: number }): void {
@@ -43,6 +44,10 @@ function measured(action: Action, input: Input, result: Answer, { id, before }: 
     const viewer = brick ? 'brick' : result.you?.owner ? 'owner' : userId ? 'person' : 'guest';
     const openingId = randomUUID();
     schedule([{ name: 'artifact_opened', ...app, openingId, viewer, surface: 'game' }], brick ? null : userId, at);
+    if (action === 'open' && input.viewer && !brick && result.you && before) {
+      const renderToken = issueGameRender({ ...app, openingId, openedAt: at, person: input.viewer.person, owner: result.you.owner, userId });
+      if (renderToken) return { ...result, renderToken };
+    }
     return result;
   }
 

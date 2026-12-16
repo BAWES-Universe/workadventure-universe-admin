@@ -1,6 +1,7 @@
 import Page, { generateMetadata } from '@/app/a/[id]/page';
 import { openByLink } from '@/lib/artifact-service';
 import { ArtifactError } from '@/lib/artifacts';
+import { issuePublicRender } from '@/lib/artifact-analytics/render';
 import { recordArtifact } from '@/lib/artifact-analytics/record';
 import { getSessionData } from '@/lib/auth-token';
 import { prisma } from '@/lib/db';
@@ -11,6 +12,7 @@ jest.mock('next/headers', () => ({ headers: jest.fn() }));
 jest.mock('next/server', () => ({ ...jest.requireActual('next/server'), after: jest.fn() }));
 jest.mock('@/lib/artifact-service', () => ({ openByLink: jest.fn() }));
 jest.mock('@/lib/artifact-analytics/record', () => ({ ...jest.requireActual('@/lib/artifact-analytics/record'), recordArtifact: jest.fn() }));
+jest.mock('@/lib/artifact-analytics/render', () => ({ issuePublicRender: jest.fn() }));
 jest.mock('@/lib/auth-token', () => ({ getSessionData: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn() }, artifact: { findUnique: jest.fn() } } }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
@@ -31,6 +33,7 @@ beforeEach(() => {
   (headers as jest.Mock).mockResolvedValue(incoming);
   (after as jest.Mock).mockImplementation((task) => { pending.push(task); });
   jest.mocked(openByLink).mockResolvedValue(view);
+  jest.mocked(issuePublicRender).mockReturnValue('signed-opening');
 });
 
 it('counts the public page once after the response, independently of metadata and without personal data', async () => {
@@ -39,12 +42,17 @@ it('counts the public page once after the response, independently of metadata an
   const page = await Page({ params });
   expect(page.props.view).toEqual(view);
   expect(recordArtifact).not.toHaveBeenCalled();
+  expect(page.props.opening).toEqual({ renderToken: 'signed-opening', signedIn: false });
   await flush();
   expect(recordArtifact).toHaveBeenCalledTimes(1);
   expect(recordArtifact).toHaveBeenCalledWith({
     name: 'artifact_opened', surface: 'public', artifactId: id, version: view.version, viewer: 'guest',
     openingId: expect.stringMatching(/^[a-f0-9-]{36}$/),
   }, null, expect.any(Number));
+  const [event, , openedAt] = jest.mocked(recordArtifact).mock.calls[0];
+  expect(issuePublicRender).toHaveBeenCalledWith({
+    artifactId: id, version: view.version, openingId: 'openingId' in event ? event.openingId : null, sessionId: null, openedAt,
+  });
   expect(getSessionData).not.toHaveBeenCalled();
 });
 
@@ -54,6 +62,7 @@ it.each(['Slackbot-LinkExpanding 1.0', 'Twitterbot', 'Discordbot/2.0', 'Telegram
   await Page({ params });
   await flush();
   expect(recordArtifact).toHaveBeenCalledTimes(1);
+  expect(issuePublicRender).not.toHaveBeenCalled();
   expect(recordArtifact).toHaveBeenCalledWith({ name: 'artifact_preview', artifactId: id, version: view.version }, null, expect.any(Number));
   expect(getSessionData).not.toHaveBeenCalled();
 });
@@ -67,6 +76,7 @@ it.each([
   const page = await Page({ params });
   expect(page.props.view).toEqual(view);
   expect(after).not.toHaveBeenCalled();
+  expect(issuePublicRender).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -80,6 +90,7 @@ it.each([
   expect(getSessionData).not.toHaveBeenCalled();
   await flush();
   expect(getSessionData).toHaveBeenCalledWith(sessionId);
+  expect(issuePublicRender).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
   expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ name: 'artifact_opened', viewer }), guest || brick ? null : userId, expect.any(Number));
 });
 
@@ -98,6 +109,7 @@ it.each(['not_found', 'other'])('reports only %s on an unavailable public link',
     jest.mocked(openByLink).mockRejectedValue(reason === 'not_found' ? new ArtifactError('not_found', 404, 'gone') : new Error('private reason'));
     const page = await Page({ params });
     expect(page.props.view).toBeUndefined();
+    expect(issuePublicRender).not.toHaveBeenCalled();
     await flush();
     expect(recordArtifact).toHaveBeenCalledTimes(1);
     expect(recordArtifact).toHaveBeenCalledWith({ name: 'artifact_open_refused', reason }, null, expect.any(Number));
@@ -111,6 +123,23 @@ it('the page still opens when measurement cannot be scheduled or recorded', asyn
   expect((await Page({ params })).props.view).toEqual(view);
   jest.mocked(recordArtifact).mockRejectedValueOnce(new Error('no storage'));
   expect((await Page({ params })).props.view).toEqual(view);
+  await flush();
+  expect(recordArtifact).toHaveBeenCalledTimes(1);
+});
+
+it.each(['sec-fetch-dest', 'sec-fetch-mode'])('records an ordinary visit without %s but issues no receipt', async (key) => {
+  incoming.delete(key);
+  expect((await Page({ params })).props.opening).toBeUndefined();
+  await flush();
+  expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ name: 'artifact_opened' }), null, expect.any(Number));
+  expect(issuePublicRender).not.toHaveBeenCalled();
+});
+
+it('keeps the same page and open event if issuing the receipt fails', async () => {
+  jest.mocked(issuePublicRender).mockImplementationOnce(() => { throw new Error('unavailable'); });
+  const page = await Page({ params });
+  expect(page.props.view).toEqual(view);
+  expect(page.props.opening).toBeUndefined();
   await flush();
   expect(recordArtifact).toHaveBeenCalledTimes(1);
 });

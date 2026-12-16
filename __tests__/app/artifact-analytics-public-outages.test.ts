@@ -9,6 +9,7 @@ jest.mock('next/headers', () => ({ headers: jest.fn() }));
 jest.mock('next/server', () => ({ ...jest.requireActual('next/server'), after: jest.fn() }));
 jest.mock('@/lib/artifact-service', () => ({ openByLink: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: {} }));
+jest.mock('@/lib/artifact-analytics/facts', () => ({ recordFact: jest.fn().mockResolvedValue(undefined) }));
 
 const id = '74df9535-52ff-42ca-9031-e0887f84d409';
 const params = Promise.resolve({ id });

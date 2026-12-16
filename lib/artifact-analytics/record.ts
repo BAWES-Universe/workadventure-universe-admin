@@ -1,3 +1,4 @@
+import { recordFact } from './facts';
 import { after } from 'next/server';
 import { captureArtifact, type ArtifactEvent } from './events';
 
@@ -18,4 +19,5 @@ export function afterAction(work: () => Promise<void>): void {
 
 export async function recordArtifact(event: ArtifactEvent, userId: string | null, occurredAt: number): Promise<void> {
   captureArtifact(event, userId, occurredAt);
+  await recordFact(event, userId, occurredAt);
 }

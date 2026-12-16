@@ -6,6 +6,7 @@ import { isSessionId } from '@/lib/session-store';
 import { isBotIdentifier } from '@/lib/bot-visitor';
 import { prisma } from '@/lib/db';
 import { afterAction, recordArtifact } from './record';
+import { issuePublicRender } from './render';
 
 type Outcome = number | 'gone' | 'broken';
 
@@ -58,6 +59,11 @@ export async function measurePublicPage(artifactId: string, outcome: Outcome) {
         await recordArtifact({ name: 'artifact_opened', surface: 'public', artifactId, version: outcome, viewer, openingId }, userId, openedAt);
       }
     });
+    // A client fetch, a preview and an unclassified request never receive a receipt to redeem.
+    if (kind === 'public' && typeof outcome === 'number' && request.get('sec-fetch-dest') === 'document' && request.get('sec-fetch-mode') === 'navigate') {
+      const renderToken = issuePublicRender({ artifactId, version: outcome, sessionId, openingId, openedAt });
+      if (renderToken) return { renderToken, signedIn: sessionId !== null };
+    }
   } catch {
     // No request context or no background work available. The same App still opens.
   }

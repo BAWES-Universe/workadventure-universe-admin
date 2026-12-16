@@ -22,6 +22,7 @@ jest.mock('@/lib/bot-access', () => ({ checkBotAccess: async () => ({ allowed: t
 jest.mock('@/lib/bot-privacy', () => ({ loadBotPrivacy: async () => ({ hidden: true }) }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/owned-results', () => ({ promoteResult: jest.fn() }));
+jest.mock('@/lib/artifact-analytics/facts', () => ({ recordFact: jest.fn() }));
 
 const owner = '3a57986c-6858-403a-a799-ca227ec6949d';
 const reader = '695ffa63-28c4-45ae-ace1-47b99bfce49c';
@@ -185,6 +186,56 @@ it('returns the decided response even when no background work can be scheduled',
   await call(open, { viewer }, 'missing', 'window', 404);
   expect(after).toHaveBeenCalledTimes(5);
   expect(network).not.toHaveBeenCalled();
+});
+
+it('ties the returned window receipt to the exact open fact, even with no PostHog key', async () => {
+  delete process.env.POSTHOG_API_KEY;
+  const { recordFact } = jest.requireMock('@/lib/artifact-analytics/facts');
+  recordFact.mockClear();
+  const { artifact: { id } } = await call(make, input);
+  const readerView = { viewer: { ...viewer, person: other } };
+  const result = await call(open, readerView, id);
+  expect(result.renderToken).toEqual(expect.any(String));
+  expect(result.renderToken).not.toContain(other.identifier);
+  const [openingId, version, when] = result.renderToken.split('.');
+  for (const intent of ['lookup', 'retry', 'preload', '']) {
+    expect(await call(open, readerView, id, intent)).not.toHaveProperty('renderToken');
+  }
+  expect(await call(open, { viewer }, id)).not.toHaveProperty('renderToken');
+  expect(await call(read, bot, id)).not.toHaveProperty('renderToken');
+  await call(share, { viewer, openScope: 'public' }, id);
+  await call(publish, { viewer }, id);
+  await call(copy, readerView, id);
+  await call(unpublish, { viewer }, id);
+  await call(unpublish, { viewer }, id); // Repeat request has no transition to record.
+  expect(recordFact).not.toHaveBeenCalled();
+  await flush();
+  expect(recordFact).toHaveBeenCalledWith({
+    name: 'artifact_opened', surface: 'game', viewer: 'person', artifactId: id, version: Number(version), openingId,
+  }, reader, Number(when));
+  expect(recordFact.mock.calls.map(([event]: [{ name: string }]) => event.name)).toEqual([
+    'artifact_made', 'artifact_opened', 'artifact_opened', 'artifact_opened', 'artifact_sharing_changed',
+    'artifact_published', 'artifact_made', 'artifact_copy_completed', 'artifact_unpublished',
+  ]);
+  expect(network).not.toHaveBeenCalled();
+});
+
+it('never waits for a stuck fact writer or reports failure on a broken one', async () => {
+  const { recordFact } = jest.requireMock('@/lib/artifact-analytics/facts');
+  recordFact.mockClear();
+  const { artifact: { id } } = await call(make, input);
+  await flush();
+  let resume: () => void = () => {};
+  recordFact.mockImplementationOnce(() => new Promise<void>((done) => { resume = done; }));
+  await call(open, { viewer }, id);
+  const stuck = tasks.shift()!();
+  recordFact.mockRejectedValueOnce(new Error('database unavailable'));
+  await call(share, { viewer, openScope: 'public' }, id);
+  await call(publish, { viewer }, id);
+  await flush();
+  expect(payloads().map((event) => event.event)).toEqual(['artifact_made', 'artifact_opened', 'artifact_sharing_changed', 'artifact_published']);
+  resume();
+  await stuck;
 });
 
 it('keeps the original version on an unpinned copy even when the new App starts at version one', async () => {
