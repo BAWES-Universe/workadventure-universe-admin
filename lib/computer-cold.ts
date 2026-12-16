@@ -21,6 +21,7 @@ import {
   removeStrayCopies,
   STORAGE_DELETION_ALERT_MS,
   storageDeletionsWaiting,
+  archiveObjectGone,
   downloadUrl,
   markVerified,
   mintDownloadToken,
@@ -89,6 +90,17 @@ export function isWayFailure(reason: string | null | undefined): boolean {
   if (reason === 'unreachable' || reason === 'timeout' || reason === 'dns') return true;
   const status = /^http_(\d{3})$/.exec(reason);
   return status !== null && status[1] !== '404';
+}
+
+/**
+ * Whether a failed restore of THIS copy failed on the way to it. `isWayFailure` reads the answer; one answer is read again here: a 500. Orbit 0.5.8's download route answers 404 for a copy whose object is gone from the bucket (so a
+ * return goes on to the older copy), but the route of 0.5.7 answers 500, and for the minutes a deploy has both running a worker's download can be served by either. A 500 therefore proves nothing by itself: the bucket is asked (the
+ * return runs in this process, which can read it) whether the object is there. Only the bucket's own "not there" turns the 500 into a failure of the copy; a bucket that cannot be read, or an object that is there, leaves it a failure of the way.
+ */
+async function wayFailed(reason: string | null | undefined, archive: Pick<ArchiveRow, 'objectKey'>): Promise<boolean> {
+  if (!isWayFailure(reason)) return false;
+  if (reason === 'http_500' && (await archiveObjectGone(archive).catch(() => false))) return false;
+  return true;
 }
 
 /** What a failed restore says, for a log line and for Sentry: the reason, where it happened and Cloudflare's code when that was the answer. Never an address, a token or any text of an answer. */
@@ -661,7 +673,7 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
       }
       lastReason = result.reason ?? 'unknown';
       // A failure on the way to the copy (refused, no route, too slow) says nothing about this copy: the newest is kept for a later try and the older one is not used for it
-      const way = !threw && isWayFailure(result.reason);
+      const way = !threw && (await wayFailed(result.reason, archive));
       const said = proofSaid(result);
       console.error(`[Computer] A copy did not restore (${proofWords(said)})${!threw && !way && at + 1 < archives.length ? '; the older one is tried' : ''}`);
       if (!threw) {
@@ -762,12 +774,22 @@ function pendingMatches(pending: unknown, row: { returnedAt: Date | null; olderC
   return at !== null && row !== null && row.returnedAt !== null && row.returnedAt.getTime() === at && !row.olderCopyUsed;
 }
 
-/** Writes the first proof (and takes the pending one back) for a Brick whose pending proof is its own return's. Never overwrites a proof that names its return. */
+/**
+ * Writes the first proof (and takes the pending one back) for a Brick whose pending proof is its own return's. Never overwrites a proof that names its return, whoever else is writing at the same time:
+ * two Bricks that were cold at rollout can become ready together, each in a transaction that locks only its own computer's row, and both read the same proof that names no return. So the write is conditional on
+ * what was read: a first one is inserted only if nobody did meanwhile (`skipDuplicates`), a proof that names no return is replaced only while it is still exactly what was read. Whoever lost looks again and finds the proof
+ * that won (a transaction that waited for the winner's row sees it once the winner has committed, because the condition is checked again then).
+ */
 async function recordFirstProof(tx: Pick<typeof prisma, 'appSetting'>, botId: string, pending: { archive?: unknown; returnedAt?: unknown }): Promise<void> {
-  const proof = await tx.appSetting.findUnique({ where: { key: FIRST_PROOF_KEY }, select: { value: true } });
-  if (!proof || returnedAtOf(proof.value) === null) {
-    const value = { at: new Date().toISOString(), botId, archive: typeof pending.archive === 'string' ? pending.archive : null, returnedAt: pending.returnedAt as string };
-    await tx.appSetting.upsert({ where: { key: FIRST_PROOF_KEY }, create: { key: FIRST_PROOF_KEY, value }, update: { value } });
+  const value = { at: new Date().toISOString(), botId, archive: typeof pending.archive === 'string' ? pending.archive : null, returnedAt: pending.returnedAt as string };
+  for (let tries = 0; tries < 3; tries++) {
+    const proof = await tx.appSetting.findUnique({ where: { key: FIRST_PROOF_KEY }, select: { value: true } });
+    if (proof && returnedAtOf(proof.value) !== null) break;
+    if (!proof) {
+      if ((await tx.appSetting.createMany({ data: [{ key: FIRST_PROOF_KEY, value }], skipDuplicates: true })).count === 1) break;
+    } else if ((await tx.appSetting.updateMany({ where: { key: FIRST_PROOF_KEY, value: { equals: proof.value as Prisma.InputJsonValue } }, data: { value } })).count === 1) {
+      break;
+    }
   }
   await tx.appSetting.deleteMany({ where: { key: coldProofPendingKey(botId) } });
 }
@@ -790,13 +812,26 @@ export async function consumePendingProof(tx: Pick<typeof prisma, 'appSetting' |
   await recordFirstProof(tx, botId, pending.value as { archive?: unknown; returnedAt?: unknown });
 }
 
+const SETTLE_BATCH = 100;
+const PENDING_PREFIX = 'cold-proof-pending:';
+/** Where the last sweep stopped (the key of the last pending proof it looked at): the next one goes on from there and starts again from the first key at the end, so markers that cannot settle yet never keep the ones behind them from being looked at. */
+let pendingCursor = '';
+
+async function nextPendingProofs(limit: number): Promise<Array<{ key: string; value: unknown }>> {
+  const read = (key: Prisma.StringFilter, take: number) => prisma.appSetting.findMany({ where: { key: { startsWith: PENDING_PREFIX, ...key } }, select: { key: true, value: true }, orderBy: { key: 'asc' }, take });
+  const rows = await read({ gt: pendingCursor }, limit);
+  if (rows.length < limit && pendingCursor !== '') rows.push(...(await read({ lte: pendingCursor }, limit - rows.length)));
+  pendingCursor = rows.length > 0 ? rows[rows.length - 1].key : '';
+  return rows;
+}
+
 /**
  * The sweep's part of the proof: a pending proof that no start is going to consume. One that is another return's is taken back. One whose return was made ready by a worker that does not write the proof (an older Orbit
  * running beside this one marked the computer working) is written now, when the Brick's row says that return is the last and the computer worked after it. A return that is still being made ready is left alone.
  */
-export async function settlePendingProofs(): Promise<number> {
+export async function settlePendingProofs(limit: number = SETTLE_BATCH): Promise<number> {
   let settled = 0;
-  for (const pending of await prisma.appSetting.findMany({ where: { key: { startsWith: 'cold-proof-pending:' } }, select: { key: true, value: true }, orderBy: { key: 'asc' }, take: 100 })) {
+  for (const pending of await nextPendingProofs(limit)) {
     const botId = pending.key.slice('cold-proof-pending:'.length);
     try {
       settled += await prisma.$transaction(async (tx) => {
@@ -808,7 +843,9 @@ export async function settlePendingProofs(): Promise<number> {
           await tx.appSetting.deleteMany({ where: { key: pending.key } });
           return 0;
         }
-        const ready = row !== null && (row.machine === 'working' || row.machine === 'resting') && row.lastWorkedAt !== null && row.returnedAt !== null && row.lastWorkedAt.getTime() >= row.returnedAt.getTime();
+        // A computer that was made ready and then stopped by its owner before the sweep came is just as ready: stopping changes neither `lastWorkedAt` nor `returnedAt`, and a wake that failed leaves `lastWorkedAt` where it was
+        // (before the return), so it proves nothing
+        const ready = row !== null && (row.machine === 'working' || row.machine === 'resting' || row.machine === 'stopped') && row.lastWorkedAt !== null && row.returnedAt !== null && row.lastWorkedAt.getTime() >= row.returnedAt.getTime();
         if (!ready) return 0;
         await recordFirstProof(tx, botId, current.value as { archive?: unknown; returnedAt?: unknown });
         return 1;
