@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { safeWamExists, createWamFile, getWamUrl, getWamPath } from '@/lib/map-storage';
+import { checkWamState, getWamUrl, getWamPath, ensureWamFile } from '@/lib/map-storage';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
@@ -197,20 +197,26 @@ export async function GET(request: NextRequest) {
         const wamPath = getWamPath(domain, universeSlug, worldSlug, roomSlug);
         const computedWamUrl = getWamUrl(domain, universeSlug, worldSlug, roomSlug, publicMapStorageUrl);
         
-        // Check if WAM exists using dual-check guard (cache + direct HEAD)
-        // This prevents false cache misses from overwriting existing WAM files
-        const wamExists = await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
+        // Ask map-storage (cache and a direct check). "Could not find out" is not "missing": only a clear
+        // "missing" may lead to creating a file, so a stale cache plus a storage hiccup never replaces a furnished one.
+        const wamState = await checkWamState(publicMapStorageUrl, wamPath, mapStorageApiToken);
+        const wamExists = wamState === 'present';
         
         // If WAM doesn't exist and mapUrl exists, create WAM via PUT
-        if (!wamExists && roomData.mapUrl) {
+        if (wamState === 'missing' && roomData.mapUrl) {
           try {
-            await createWamFile(
+            // Under the per-room lock, looking again first: a file another request just created (and people may
+            // already be editing) is never replaced.
+            const ensured = await ensureWamFile({
               publicMapStorageUrl,
+              apiToken: mapStorageApiToken,
+              playUrl,
               wamPath,
-              roomData.mapUrl, // External TMJ URL
-              mapStorageApiToken,
-              playUrl
-            );
+              mapUrl: roomData.mapUrl, // External TMJ URL
+            });
+            if (ensured === 'skipped') {
+              throw new Error('Map-storage could not say whether the WAM file exists; left it untouched');
+            }
             
             // Update room with wamUrl in database
             await prisma.room.update({

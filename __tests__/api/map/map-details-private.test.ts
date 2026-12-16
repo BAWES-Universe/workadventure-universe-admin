@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/map/route';
 import { prisma } from '@/lib/db';
-import { safeWamExists, createWamFile } from '@/lib/map-storage';
+import { checkWamState, createWamFile, ensureWamFile } from '@/lib/map-storage';
 import { validateAccessToken } from '@/lib/oidc';
 
 jest.mock('@/lib/db', () => ({
@@ -13,7 +13,8 @@ jest.mock('@/lib/oidc', () => ({
   validateAccessToken: jest.fn(async (token: string) => (token === 'oidc-token' ? { sub: 'user-1' } : null)),
 }));
 jest.mock('@/lib/map-storage', () => ({
-  safeWamExists: jest.fn(async () => true),
+  checkWamState: jest.fn(async () => 'present'),
+  ensureWamFile: jest.fn(),
   createWamFile: jest.fn(),
   getWamUrl: jest.fn(() => 'https://maps.example.test/secret-universe/secret-world/secret-room/map.wam'),
   getWamPath: jest.fn(() => 'secret-universe/secret-world/secret-room/map.wam'),
@@ -63,7 +64,7 @@ describe('map details of members-only rooms', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    (safeWamExists as jest.Mock).mockResolvedValue(true);
+    (checkWamState as jest.Mock).mockResolvedValue('present');
   });
 
   describe.each([
@@ -92,13 +93,15 @@ describe('map details of members-only rooms', () => {
       expect(json.authenticationMandatory).toBe(true);
       SECRETS.forEach((secret) => expect(JSON.stringify(json)).not.toContain(secret));
       expect(validateAccessToken).toHaveBeenCalledWith('made-up-token');
-      expect(safeWamExists).not.toHaveBeenCalled();
+      expect(checkWamState).not.toHaveBeenCalled();
+      expect(ensureWamFile).not.toHaveBeenCalled(); // the helper the route really calls (GPT read of #1116)
       expect(createWamFile).not.toHaveBeenCalled();
     });
 
     it('does not look up, create or write a map file for someone who has not signed in', async () => {
       await call();
-      expect(safeWamExists).not.toHaveBeenCalled();
+      expect(checkWamState).not.toHaveBeenCalled();
+      expect(ensureWamFile).not.toHaveBeenCalled(); // the helper the route really calls (GPT read of #1116)
       expect(createWamFile).not.toHaveBeenCalled();
       expect(prisma.room.update).not.toHaveBeenCalled();
     });

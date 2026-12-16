@@ -10,7 +10,8 @@ jest.mock('@/lib/db', () => ({
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn(async () => null) }));
 jest.mock('@/lib/map-storage', () => ({
-  safeWamExists: jest.fn(async () => true),
+  checkWamState: jest.fn(async () => 'present'),
+  ensureWamFile: jest.fn(),
   createWamFile: jest.fn(),
   getWamUrl: jest.fn(() => 'https://maps.example.test/universe/world/room/map.wam'),
   getWamPath: jest.fn(() => 'universe/world/room/map.wam'),

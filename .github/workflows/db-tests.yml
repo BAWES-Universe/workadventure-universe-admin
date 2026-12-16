@@ -45,4 +45,4 @@ jobs:
       - name: The migrations match the schema
         run: npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
       - name: Run the database tests
-        run: npx jest --runInBand __tests__/api/file-reviews-db.test.ts
+        run: npx jest --runInBand __tests__/api/file-reviews-db.test.ts __tests__/lib/wam-create-lock-db.test.ts

@@ -3,6 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
+import { getWamDomain, getWamPath, withWamCreateLock, releaseUnfinishedRenameCopy, WAM_ROOM_BUSY } from '@/lib/map-storage';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
 
 const createRoomSchema = z.object({
@@ -336,6 +337,7 @@ export async function POST(request: NextRequest) {
           select: {
             id: true,
             ownerId: true,
+            slug: true,
           },
         },
       },
@@ -387,7 +389,7 @@ export async function POST(request: NextRequest) {
       );
     }
     
-    const room = await prisma.room.create({
+    const createRoom = () => prisma.room.create({
       data: {
         worldId: data.worldId,
         slug: data.slug,
@@ -417,6 +419,60 @@ export async function POST(request: NextRequest) {
         },
       },
     });
+    
+    // The room's address in map-storage is held while the row is inserted, like a rename holds the new address while it
+    // saves the new name: a rename that has just checked the name is free can never be followed by a room with the same
+    // name, which would leave the rename's copy at that room's address (Opus L1 on Orbit #1116). A busy address: try again.
+    const playUrl = process.env.PLAY_URL;
+    const storageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
+    const storageToken = process.env.MAP_STORAGE_API_TOKEN;
+    // A rename that failed to save its new name can leave an unfinished copy at that address (tagged, never deleted:
+    // deleting a map file also deletes the resources its areas share). The new room must not show the other room's
+    // furniture, so such a copy is emptied first (CodeRabbit, Opus on Orbit #1116). The name is looked at again once the
+    // lock is held, as a rename that just saved it holds the same lock.
+    const wamPath = playUrl ? getWamPath(getWamDomain(playUrl), world.universe.slug, world.slug, data.slug) : undefined;
+    const check: { storage: 'ok' | 'unknown'; taken: boolean } = { storage: 'ok', taken: false };
+    const createAfterRelease = async () => {
+      if (storageUrl && storageToken && wamPath) {
+        if (
+          await prisma.room.findUnique({ where: { worldId_slug: { worldId: data.worldId, slug: data.slug } } })
+        ) {
+          check.taken = true;
+          return undefined;
+        }
+        const released = await releaseUnfinishedRenameCopy({
+          publicMapStorageUrl: storageUrl,
+          apiToken: storageToken,
+          wamPath,
+          mapUrl: mapUrl as string,
+        });
+        if (released === 'unknown') {
+          check.storage = 'unknown';
+          return undefined;
+        }
+      }
+      return createRoom();
+    };
+    const created = storageUrl && playUrl && wamPath ? await withWamCreateLock(wamPath, createAfterRelease) : await createRoom();
+    if (created === WAM_ROOM_BUSY) {
+      return NextResponse.json(
+        { error: "This name is being set up right now. Nothing was created. Try again in a moment." },
+        { status: 503 }
+      );
+    }
+    if (check.taken) {
+      return NextResponse.json(
+        { error: 'Room with this slug already exists in this world' },
+        { status: 409 }
+      );
+    }
+    if (check.storage === 'unknown' || !created) {
+      return NextResponse.json(
+        { error: "Couldn't check this name's address right now. Nothing was created. Try again in a moment." },
+        { status: 503 }
+      );
+    }
+    const room = created;
     
     return NextResponse.json(room, { status: 201 });
   } catch (error) {
