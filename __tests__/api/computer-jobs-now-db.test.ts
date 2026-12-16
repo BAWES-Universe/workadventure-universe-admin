@@ -166,6 +166,17 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
     }
   });
 
+  it('keeps a transition distinct from job ownership even after the returning job is running again', async () => {
+    const owner = await person('handoff');
+    const active = await job(owner, 'Preview', { status: 'running', control: 'brick', startedAt: minutes(-4) });
+    for (const controlState of ['agent', 'fencing', 'returning', 'agent']) {
+      await prisma.brickComputer.update({ where: { botId: owner.brickId }, data: { controlState } });
+      const view = await computerView(owner.brickId, owner.id);
+      expect(view?.job).toMatchObject({ id: active.id, screenHeldByPerson: false });
+      expect(view?.screenChangingHands === true).toBe(controlState !== 'agent');
+    }
+  });
+
   it('keeps the prior attempt private when its owner or Brick differs, even for identical titles', async () => {
     const owner = await person('own');
     const other = await person('other');

@@ -157,6 +157,8 @@ export interface JobView {
 type ViewedJob = JobView & { continuesJobId: string | null; screenHeldByPerson: boolean };
 
 export interface ComputerView {
+  /** A job can already be running again before the hand-back completes. */
+  screenChangingHands?: boolean;
   /** False on a server with no computer provider: nothing is made and the page says computers are not open yet. */
   available: boolean;
   /** The owner gave this Brick a computer and has not turned it off. */
@@ -317,6 +319,7 @@ export async function computerView(botId: string, ownerId: string, now: Date = n
   return {
     available,
     on: !!row && row.enabled,
+    ...(row?.controlState === 'returning' || (row?.controlState === 'fencing' && row.takeOverCheck !== 'blocked') ? { screenChangingHands: true } : {}),
     machine: (row?.machine ?? 'none') as MachineState,
     job: holding ? viewed(holding) : null,
     queued: jobs.filter((job) => job.status === 'queued').map(viewed),
