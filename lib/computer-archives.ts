@@ -265,6 +265,9 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
         const claim = await tx.$queryRaw<Array<{ machine: string; pack_stage: string | null; pack_claimed_at: Date | null }>>`SELECT "machine", "pack_stage", "pack_claimed_at" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR SHARE SKIP LOCKED`;
         const returning = claim[0];
         if (!returning && (await tx.$queryRaw<Array<{ one: number }>>`SELECT 1 AS one FROM "brick_computers" WHERE "bot_id" = ${botId}`).length > 0) return -1;
+        // A clean-up after a plain save is for a computer that is awake with its files (the save just ran): one that went cold, is being packed or is being brought back meanwhile keeps every copy it has (the older one is the
+        // fallback when the newest fails as a copy)
+        if (createdBefore && returning && (returning.machine === 'cold' || returning.machine === 'packing' || returning.machine === 'restoring')) return -1;
         if (returning && returning.machine === 'restoring' && returning.pack_stage === 'returning' && !!returning.pack_claimed_at && now.getTime() - returning.pack_claimed_at.getTime() < LIVE_CLAIM_MS) return -1;
         return tx.$executeRaw`UPDATE computer_archives SET state = 'superseded', deletion_since = COALESCE(deletion_since, ${now}) WHERE id = ${row.id} AND state = ${row.state}`;
       });

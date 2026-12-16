@@ -2802,6 +2802,7 @@ run('Discover listing core, in a real database', () => {
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCREATE FUNCTION f() RETURNS void AS $$ BEGIN NULL; RESET lock_timeout; END; $$ LANGUAGE plpgsql;\n${alter}`)).toEqual([]);
       // a `$$` inside a quoted string is text, not the start of a function body: what follows it is still read
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE a IS 'note $$';\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
+      // (The doubled quote: 'it''s' reads as two strings that touch, which hide the same text, so this case does not tell the `''` rule from its absence; it is kept for the reading of the statement, not as proof of the rule)
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE a IS 'it''s a $$ note; RESET lock_timeout;';\n${alter}`)).toEqual([]);
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE "a$$" IS 'x';\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
       // a `--` or `/*` inside a string opens no comment
@@ -3824,6 +3825,9 @@ run('Discover listing core, in a real database', () => {
       it('8: a page that an older Orbit deletes leaves the same lines in the log as a delete by 0.5.8, and a delete by 0.5.8 writes each line once', async () => {
         const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261216140000_discover_retirement_events/migration.sql'), 'utf8');
         expect(statementsWithoutTimeout(sql)).toEqual([]);
+        // The items trigger is created before the listings one: a step that writes an item and then a listing while the migration runs meets them in the order it takes its own locks
+        expect(sql.indexOf('CREATE TRIGGER "discover_items_log_retirement"')).toBeGreaterThan(-1);
+        expect(sql.indexOf('CREATE TRIGGER "discover_items_log_retirement"')).toBeLessThan(sql.indexOf('CREATE TRIGGER "discover_listings_log_retirement"'));
         const made = async () => {
           const id = await artifact(sara);
           await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());

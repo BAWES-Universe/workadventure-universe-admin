@@ -731,20 +731,30 @@ export interface ColdSweep {
  * says, oldest first. Computers in backoff after a failed try are left for later.
  */
 async function candidates(now: Date, days: number, take: number, idleOpen: boolean): Promise<string[]> {
-  const deleted = await prisma.brickComputer.findMany({
-    where: {
-      machine: { in: ['resting', 'stopped'] },
-      NOT: { providerRef: null },
-      packStage: null,
-      bot: { deletedAt: { not: null }, goneAt: { gt: now } },
-      OR: [{ packTriedAt: null }, { packTriedAt: { lte: new Date(now.getTime() - backoffMs(1)) } }],
-    },
-    select: { botId: true, packTriedAt: true, packFailures: true },
-    orderBy: [{ packTriedAt: { sort: 'asc', nulls: 'first' } }],
-    // More than asked for: a row still in its longer backoff is dropped below, and must not hide an eligible one behind it (as idleCandidates does)
-    take: take * 5 + 20,
-  });
-  const first = deleted.filter((row) => !row.packTriedAt || now.getTime() - row.packTriedAt.getTime() >= backoffMs(row.packFailures)).map((row) => row.botId).slice(0, take);
+  // Page by page, past the computers still in their (longer) backoff, until enough that can be tried were found or there are no more: a computer that keeps failing never hides one behind it, however many there are
+  const first: string[] = [];
+  const pageSize = take * 5 + 20;
+  for (let offset = 0; first.length < take; offset += pageSize) {
+    const page = await prisma.brickComputer.findMany({
+      where: {
+        machine: { in: ['resting', 'stopped'] },
+        NOT: { providerRef: null },
+        packStage: null,
+        bot: { deletedAt: { not: null }, goneAt: { gt: now } },
+        OR: [{ packTriedAt: null }, { packTriedAt: { lte: new Date(now.getTime() - backoffMs(1)) } }],
+      },
+      select: { botId: true, packTriedAt: true, packFailures: true },
+      orderBy: [{ packTriedAt: { sort: 'asc', nulls: 'first' } }, { botId: 'asc' }],
+      skip: offset,
+      take: pageSize,
+    });
+    for (const row of page) {
+      if (row.packTriedAt && now.getTime() - row.packTriedAt.getTime() < backoffMs(row.packFailures)) continue;
+      first.push(row.botId);
+      if (first.length >= take) break;
+    }
+    if (page.length < pageSize) break;
+  }
   // Until one computer has really come back from cold storage in production, idle computers are not packed: only a deleted Brick's (see coldReturnProven)
   if (first.length >= take || !idleOpen) return first.slice(0, take);
   return [...first, ...(await idleCandidates(now, days, take - first.length, first))];
@@ -865,27 +875,32 @@ const FIRST_PROOF_LOCK = 'cold-first-proof';
 /** The computers idle for more days than the Limit says, oldest first, that are not in backoff after a failed try. */
 async function idleCandidates(now: Date, days: number, take: number, skip: string[]): Promise<string[]> {
   const before = new Date(now.getTime() - days * DAY);
-  const rows = await prisma.brickComputer.findMany({
-    where: {
-      machine: { in: ['resting', 'stopped'] },
-      NOT: { providerRef: null },
-      packStage: null,
-      botId: { notIn: skip },
-      AND: [{ OR: [{ lastWorkedAt: { lte: before } }, { lastWorkedAt: null, madeAt: { lte: before } }] }, { OR: [{ packTriedAt: null }, { packTriedAt: { lte: new Date(now.getTime() - backoffMs(1)) } }] }],
-    },
-    select: { botId: true, packTriedAt: true, packFailures: true },
-    // Computers never tried come first, then the one tried longest ago: a computer that keeps failing never holds up the ones behind it
-    orderBy: [{ packTriedAt: { sort: 'asc', nulls: 'first' } }, { lastWorkedAt: 'asc' }],
-    take: take * 5 + 20,
-  });
   const idle: string[] = [];
-  for (const row of rows) {
-    if (row.packTriedAt && now.getTime() - row.packTriedAt.getTime() < backoffMs(row.packFailures)) continue;
-    // Anything queued or running, or any job made or ended inside the idle days, means the Brick was used
-    // A paused job is not use: it holds nothing and may wait for weeks, and when it is resumed it goes through the line, which brings the computer back
-    if ((await prisma.computerJob.count({ where: { botId: row.botId, OR: [{ status: { in: ['running', 'waiting'] } }, { status: 'queued', ...NOT_PAUSED }, { createdAt: { gt: before } }, { endedAt: { gt: before } }] } })) > 0) continue;
-    idle.push(row.botId);
-    if (idle.length >= take) break;
+  const pageSize = take * 5 + 20;
+  for (let offset = 0; idle.length < take; offset += pageSize) {
+    const rows = await prisma.brickComputer.findMany({
+      where: {
+        machine: { in: ['resting', 'stopped'] },
+        NOT: { providerRef: null },
+        packStage: null,
+        botId: { notIn: skip },
+        AND: [{ OR: [{ lastWorkedAt: { lte: before } }, { lastWorkedAt: null, madeAt: { lte: before } }] }, { OR: [{ packTriedAt: null }, { packTriedAt: { lte: new Date(now.getTime() - backoffMs(1)) } }] }],
+      },
+      select: { botId: true, packTriedAt: true, packFailures: true },
+      // Computers never tried come first, then the one tried longest ago: a computer that keeps failing never holds up the ones behind it (the pages go on past those still in backoff or in use)
+      orderBy: [{ packTriedAt: { sort: 'asc', nulls: 'first' } }, { lastWorkedAt: 'asc' }, { botId: 'asc' }],
+      skip: offset,
+      take: pageSize,
+    });
+    for (const row of rows) {
+      if (row.packTriedAt && now.getTime() - row.packTriedAt.getTime() < backoffMs(row.packFailures)) continue;
+      // Anything queued or running, or any job made or ended inside the idle days, means the Brick was used
+      // A paused job is not use: it holds nothing and may wait for weeks, and when it is resumed it goes through the line, which brings the computer back
+      if ((await prisma.computerJob.count({ where: { botId: row.botId, OR: [{ status: { in: ['running', 'waiting'] } }, { status: 'queued', ...NOT_PAUSED }, { createdAt: { gt: before } }, { endedAt: { gt: before } }] } })) > 0) continue;
+      idle.push(row.botId);
+      if (idle.length >= take) break;
+    }
+    if (rows.length < pageSize) break;
   }
   return idle;
 }
@@ -978,6 +993,10 @@ export async function coldStep(provider: ComputerProvider | null, now: Date = ne
     for (const row of await prisma.computerArchive.findMany({ where: { state: { in: ['superseded', 'failed', 'staging'] } }, distinct: ['botId'], select: { botId: true }, take: 50 })) {
       await pruneArchives(row.botId, null, now);
     }
+    // A plain save's clean-up that found the Brick's row held (or failed) left its older cold copies: a Brick whose computer is awake and was saved plainly AFTER a verified cold copy was made has no use for that copy. Held copies and
+    // copies a pack-away made after the save are left by the clean-up itself (`createdBefore`)
+    const saved = await prisma.$queryRaw<Array<{ bot_id: string; files_saved_at: Date }>>(Prisma.sql`SELECT DISTINCT c."bot_id", c."files_saved_at" FROM "computer_archives" a JOIN "brick_computers" c ON c."bot_id" = a."bot_id" WHERE a."state" = 'verified' AND c."machine" IN ('working', 'resting', 'stopped') AND c."returned_at" IS NOT NULL AND c."files_saved_at" IS NOT NULL AND a."created_at" < c."files_saved_at" LIMIT 50`);
+    for (const one of saved) await dropColdCopiesIfNewer(one.bot_id, one.files_saved_at);
     // Copies of a Brick that no longer has a computer record were left by a pack-away that met its Brick's purge: a Brick that is gone keeps nothing
     const orphans = await prisma.$queryRaw<Array<{ bot_id: string }>>(Prisma.sql`SELECT DISTINCT a."bot_id" FROM "computer_archives" a WHERE NOT EXISTS (SELECT 1 FROM "brick_computers" c WHERE c."bot_id" = a."bot_id") LIMIT 50`);
     for (const orphan of orphans) await deleteAllArchives(orphan.bot_id).catch((error) => console.error('[Computer] Could not delete the copies of a purged Brick:', words(error)));
