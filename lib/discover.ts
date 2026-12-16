@@ -503,20 +503,20 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   // it is treated as an Off listing (held back, or asked again with a new epoch) and carries this counter from now on
   const interrupted = !!found && found.state !== 'off' && found.gateGen !== gate;
   const current = found && interrupted ? { ...found, state: 'off' } : found;
-  if (found && interrupted && candidate.banned && (found.state === 'on_discover' || found.state === 'checking' || found.state === 'cant_verify')) {
-    // The maker is banned from everywhere, and the approval (or the question) belongs to a publication that was ended and restored by something that did not tell Discover: it
-    // is not an approval any more, and the new question waits until the ban ends (a ban starts nothing; the sweep asks it when the ban is over, as for any off version).
-    // An approval that was not interrupted is left alone: a ban hides it and clears nothing
-    await tx.discoverListing.update({ where: { id: found.id }, data: { state: 'off', reasonCode: 'unavailable', checkQueuedAt: null, askedGen: null, listedAt: null, gateGen: gate } });
-    await logListing(tx, item, found, found.state, 'off', 'unavailable', actorId);
-    return;
-  }
-  if (found && interrupted) await tx.discoverListing.update({ where: { id: found.id }, data: { gateGen: gate } });
   let started: DiscoverListing | null = null;
   const reaching = ownHold ? null : await reachingHolds(tx, ref);
   // What this step asks is stamped with the clock it read, or with a release it can see that is newer (it committed between the two reads)
   const tick = askedAtTick(clock, reaching?.released ?? []);
   const hold = ownHold ?? (reaching ? heldBy(reaching) : null);
+  if (!hold && found && interrupted && candidate.banned && (found.state === 'on_discover' || found.state === 'checking' || found.state === 'cant_verify')) {
+    // The maker is banned from everywhere, and the approval (or the question) belongs to a publication that was ended and restored by something that did not tell Discover: it
+    // is not an approval any more, and the new question waits until the ban ends (a ban starts nothing; the sweep asks it when the ban is over, as for any off version).
+    // An approval that was not interrupted is left alone: a ban hides it and clears nothing. A hold that reaches the item comes first (below): a held listing is held, and only the check that would be asked during the ban waits
+    await tx.discoverListing.update({ where: { id: found.id }, data: { state: 'off', reasonCode: 'unavailable', checkQueuedAt: null, askedGen: null, listedAt: null, gateGen: gate } });
+    await logListing(tx, item, found, found.state, 'off', 'unavailable', actorId);
+    return;
+  }
+  if (found && interrupted) await tx.discoverListing.update({ where: { id: found.id }, data: { gateGen: gate } });
   if (hold) {
     // Universe took this item off (or a page it was copied from, or a template with the same content): whatever is published now (a new
     // version, a renamed title, the setting turned off and on) is held, and nothing is asked of the check engine, until Universe releases it.
@@ -568,6 +568,9 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     if (interrupted && found!.state === 'needs_changes' && found!.reasonCode === current.heldReason) return;
     const held = await tx.discoverListing.update({ where: { id: current.id }, data: { state: 'needs_changes', reasonCode: current.heldReason, checkQueuedAt: null, askedGen: null, gateGen: gate, listedAt: null } });
     await logListing(tx, item, held, found!.state, 'needs_changes', current.heldReason, actorId);
+  } else if (candidate.banned && found!.state === 'off') {
+    // The maker is banned from everywhere and this listing is off (a ban took an interrupted approval off, a version that came back, the setting turned off and on): the replacement check is not started during the ban, so its wait
+    // does not run while nobody can see it. It is started by the first step after the ban ends (the sweep finds an off version with no live listing then). An approval that is not off is left as it is: a ban clears nothing
   } else if (current.state === 'off' || current.shownTitle !== candidate.title) {
     const epoch = current.epoch + 1;
     started = await tx.discoverListing.update({
@@ -856,6 +859,9 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
   // The listing and the counter come from one snapshot: a listing made under another counter than the publication has now (its publication was ended and restored by something that did not tell
   // Discover, after the repair above or when the repair could not run) says nothing about what is published now. It is not listed until the sweep (or the next read) has asked again
   if (listing.gateGen !== gate) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
+  // A hold that reaches the item in the SAME snapshot decides what is said, whatever the stored listing says yet (the repair above, or the step that fans a hold out to a copy, may not have written it): the lists and the
+  // queue already leave a held item out, so it is "needs changes" with the hold's reason, never "Checking" for a check nobody will be asked
+  if (hold && listing.state !== 'off') return { itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf };
   return { itemId: item.id, on: true, state: listing.state as ListingState, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf };
 }
 

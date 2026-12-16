@@ -3,7 +3,7 @@ import type { Readable } from 'node:stream';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { derivedKey } from '@/lib/encryption';
-import { CopyOutcomeUnknown, deleteSealed, listSealed, openSealedStream, storeSealed, type Sealed } from '@/lib/agent37/saved-copies';
+import { CopyOutcomeUnknown, SavedCopyMissing, deleteSealed, listSealed, openSealedStream, storeSealed, type Sealed } from '@/lib/agent37/saved-copies';
 
 /**
  * The versioned copies of a Brick computer's home folder that cold storage keeps (lib/computer-cold.ts).
@@ -487,6 +487,20 @@ export async function removeBrickObjects(botId: string, now: Date = new Date()):
 /** Opens a stored copy decrypted, as a stream, for the download route. */
 export function openArchive(row: Pick<ArchiveRow, 'objectKey'>): Promise<{ stream: Readable; bytes: number }> {
   return store.open(row.objectKey);
+}
+
+/**
+ * Whether the bucket says a stored copy's object is NOT THERE (and nothing else): true only for that answer, false when the object is there and for any other trouble (the bucket cannot be read, a wrong
+ * bucket or key): those say nothing about the copy. Asked by a return whose download failed with a 500, which an Orbit that does not know the 404 answers for a missing object (see `wayFailed` in computer-cold.ts).
+ */
+export async function archiveObjectGone(row: Pick<ArchiveRow, 'objectKey'>): Promise<boolean> {
+  try {
+    const opened = await store.open(row.objectKey);
+    opened.stream.destroy();
+    return false;
+  } catch (error) {
+    return error instanceof SavedCopyMissing;
+  }
 }
 
 // ---------- The address a computer restores from ----------

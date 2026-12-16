@@ -1166,6 +1166,56 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(await row(brick.botId)).toMatchObject({ machine: 'working', olderCopyUsed: true });
     });
 
+    describe('an older Orbit answers 500 for a copy whose object is gone from the bucket (rollout: 0.5.8 answers 404), CodeRabbit on #1104', () => {
+      const twoCopies = async () => {
+        const brick = await idleBrick();
+        const older = await storeArchive(brick.botId, new Response('older').body as ReadableStream<Uint8Array>);
+        await markVerified(older.id, 5);
+        const newer = await storeArchive(brick.botId, new Response('newer').body as ReadableStream<Uint8Array>);
+        await markVerified(newer.id, 5);
+        await prisma.computerArchive.update({ where: { id: older.id }, data: { createdAt: new Date('2026-10-30T10:00:00Z') } });
+        await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'cold', providerRef: null } });
+        return { brick, older, newer };
+      };
+
+      it('a 500 for a newest copy that is not in the bucket is about that copy: the older one is tried', async () => {
+        const { brick, older, newer } = await twoCopies();
+        bucket.objects.delete((await archiveById(newer.id))!.objectKey);
+        provider.restoreResults = [{ ok: false, reason: 'http_500', phase: 'peek', ms: 1 }];
+        const started = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW);
+        expect(started.ok).toBe(true);
+        expect(provider.restored.map((entry) => entry.source.sha256)).toEqual([newer.sha256, older.sha256]);
+        expect(await row(brick.botId)).toMatchObject({ machine: 'working', olderCopyUsed: true });
+      });
+
+      it('a 500 for a copy that IS in the bucket is still about the way: the newest is kept, the older one is not tried', async () => {
+        const { brick, newer } = await twoCopies();
+        provider.restoreResults = [{ ok: false, reason: 'http_500', phase: 'peek', ms: 1 }];
+        const started = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW);
+        expect(started).toMatchObject({ ok: false, reason: 'broken_start' });
+        expect(provider.restored.map((entry) => entry.source.sha256)).toEqual([newer.sha256]);
+        expect(await row(brick.botId)).toMatchObject({ machine: 'cold', olderCopyUsed: false });
+      });
+
+      it('a 500 while the bucket itself cannot be read (an outage, not a missing copy) is about the way: no copy is marked bad and the older one is not tried', async () => {
+        const { brick, newer } = await twoCopies();
+        const open = bucket.store.open.bind(bucket.store);
+        bucket.store.open = async () => {
+          throw new Error('The bucket cannot be read');
+        };
+        try {
+          provider.restoreResults = [{ ok: false, reason: 'http_500', phase: 'peek', ms: 1 }];
+          const started = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW);
+          expect(started).toMatchObject({ ok: false, reason: 'broken_start' });
+          expect(provider.restored.map((entry) => entry.source.sha256)).toEqual([newer.sha256]);
+        } finally {
+          bucket.store.open = open;
+        }
+        expect(await row(brick.botId)).toMatchObject({ machine: 'cold', olderCopyUsed: false });
+        expect((await verifiedArchives(brick.botId)).length).toBe(2);
+      });
+    });
+
     it('a computer that cannot be made ready for the newest copy (restoreInto THROWS) ends the return: the older copy is not tried, the computer is removed, and the next job tries the newest copy again', async () => {
       const brick = await idleBrick();
       const older = await storeArchive(brick.botId, new Response('older').body as ReadableStream<Uint8Array>);
@@ -2429,6 +2479,27 @@ run('cold storage for a Brick’s computer, in a real database', () => {
     const markerFor = (botId: string, returnedAt: Date | null) =>
       prisma.appSetting.upsert({ where: { key: coldProofPendingKey(botId) }, create: { key: coldProofPendingKey(botId), value: { at: NOW.toISOString(), archive: 'a', ...(returnedAt ? { returnedAt: returnedAt.toISOString() } : {}) } }, update: { value: { at: NOW.toISOString(), archive: 'a', ...(returnedAt ? { returnedAt: returnedAt.toISOString() } : {}) } } });
     const consume = (botId: string) => prisma.$transaction((tx) => consumePendingProof(tx, botId));
+    /**
+     * A transaction that takes the lock the 0.5.8 claim takes first and keeps it until `release`. `ready` fulfils when the lock is held and REJECTS as soon as the transaction fails (it cannot start, or the statement
+     * fails), so a test that waits for it reports the database error instead of running into Jest's timeout.
+     */
+    const holdLock = (take: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<unknown> = (tx) => (tx as typeof prisma).$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('cold-first-proof', 0))`) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let held!: () => void;
+      let broke!: (error: unknown) => void;
+      const ready = new Promise<void>((resolve, reject) => {
+        held = resolve;
+        broke = reject;
+      });
+      const done = prisma.$transaction(async (tx) => {
+        await take(tx);
+        held();
+        await gate;
+      });
+      done.catch((error) => broke(error));
+      return { ready, release, done };
+    };
 
     it('A: before a return is proved the claim of an older packer is refused for an idle Brick, for a second Brick, and goes through for the one deleted Brick; with the proof it goes through', async () => {
       await unprove();
@@ -2467,26 +2538,17 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       await unprove();
       const gone = await idleBrick();
       await deleteIt(gone.botId);
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => (release = resolve));
-      let held!: () => void;
-      const holding = new Promise<void>((resolve) => (held = resolve));
       // What the 0.5.8 claim does first, in a transaction that stays open
-      const other = prisma.$transaction(async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('cold-first-proof', 0))`;
-        held();
-        await gate;
-      });
-      other.catch(() => undefined);
+      const taken = holdLock();
       try {
-        await holding;
+        await taken.ready;
         const claim = oldClaim(gone.botId);
         const outcome = await Promise.race([claim, new Promise<'waited'>((resolve) => setTimeout(() => resolve('waited'), 1500))]);
         expect(outcome).toBe(0);
         expect(await row(gone.botId)).toMatchObject({ machine: 'resting' });
       } finally {
-        release();
-        await other;
+        taken.release();
+        await taken.done.catch(() => undefined);
       }
       expect(await oldClaim(gone.botId)).toBe(1);
     });
@@ -2511,6 +2573,88 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(await oldClaim(over.botId)).toBe(0);
       await prisma.bot.update({ where: { id: over.botId }, data: { goneAt: new Date(Date.now() + DAY) } });
       expect(await oldClaim(over.botId)).toBe(1);
+    });
+
+    it('A: a test that waits for the lock of the claim hears of a setup that failed at once (not after the timeout)', async () => {
+      const taken = holdLock(async () => {
+        throw new Error('the lock query broke');
+      });
+      const outcome = await Promise.race([taken.ready.then(() => 'ready', (error) => (error as Error).message), new Promise<string>((resolve) => setTimeout(() => resolve('timed out'), 1500))]);
+      expect(outcome).toBe('the lock query broke');
+      taken.release();
+      await taken.done.catch(() => undefined);
+    });
+
+    it('B: two Bricks that become ready together, both having read a proof that names no return, leave the first valid proof in place (the second write is conditional on what it read)', async () => {
+      const first = await idleBrick();
+      const second = await idleBrick();
+      const at = new Date(NOW.getTime() - 5000);
+      await prisma.appSetting.update({ where: { key: 'cold-first-proof' }, data: { value: { at: NOW.toISOString(), botId: 'from-a-leftover-marker' } } });
+      for (const brick of [first, second]) {
+        await markerFor(brick.botId, at);
+        await returnOf(brick.botId, at);
+      }
+      let secondRead!: () => void;
+      const secondHasRead = new Promise<void>((resolve) => (secondRead = resolve));
+      let firstDone!: () => void;
+      const firstFinished = new Promise<void>((resolve) => (firstDone = resolve));
+      // Each transaction reads the proof once, and then waits: the first for the second to have read it too, the second for the first to be written and committed
+      const reading = (tx: unknown, after: () => Promise<void>) => {
+        let waited = false;
+        return new Proxy(tx as typeof prisma, {
+          get(target, key, receiver) {
+            if (key !== 'appSetting') return Reflect.get(target, key, receiver);
+            return new Proxy(target.appSetting, {
+              get(model, name) {
+                if (name !== 'findUnique') return Reflect.get(model, name);
+                return async (...args: unknown[]) => {
+                  const answer = await (model.findUnique as (...a: unknown[]) => Promise<unknown>)(...args);
+                  if (!waited && (args[0] as { where?: { key?: string } })?.where?.key === 'cold-first-proof') {
+                    waited = true;
+                    await after();
+                  }
+                  return answer;
+                };
+              },
+            });
+          },
+        });
+      };
+      const one = prisma.$transaction((tx) => consumePendingProof(reading(tx, () => secondHasRead) as never, first.botId));
+      one.then(firstDone, firstDone);
+      const two = prisma.$transaction((tx) =>
+        consumePendingProof(
+          reading(tx, async () => {
+            secondRead();
+            await firstFinished;
+          }) as never,
+          second.botId,
+        ),
+      );
+      await Promise.all([one, two]);
+      expect((await proofRow())!.value).toMatchObject({ botId: first.botId, returnedAt: at.toISOString() });
+      expect(await pendingOf(second.botId)).toBeNull();
+    });
+
+    it('C: markers that cannot settle yet do not keep the ones behind them from being looked at: the sweep goes on from where it stopped and starts again at the end', async () => {
+      await unprove();
+      await prisma.appSetting.deleteMany({ where: { key: { startsWith: 'cold-proof-pending:' } } });
+      const returnedAt = new Date(NOW.getTime() - 60_000);
+      const bricks = [await idleBrick(), await idleBrick(), await idleBrick(), await idleBrick()].sort((a, b) => (a.botId < b.botId ? -1 : 1));
+      // The first three are still being made ready; the one with the LAST key was made ready by a worker that does not write the proof
+      for (const brick of bricks.slice(0, 3)) {
+        await returnOf(brick.botId, returnedAt, { machine: 'waking', lastWorkedAt: new Date(NOW.getTime() - 120_000) });
+        await markerFor(brick.botId, returnedAt);
+      }
+      const ready = bricks[3];
+      await returnOf(ready.botId, returnedAt, { machine: 'working', lastWorkedAt: new Date(NOW.getTime() - 1000) });
+      await markerFor(ready.botId, returnedAt);
+      // Two at a time: the same two would be read for ever if every sweep began at the first key
+      for (let sweeps = 0; sweeps < 4 && !(await coldReturnProven()); sweeps++) await settlePendingProofs(2);
+      expect(await coldReturnProven()).toBe(true);
+      expect((await proofRow())!.value).toMatchObject({ botId: ready.botId });
+      // The ones still waiting were kept
+      for (const brick of bricks.slice(0, 3)) expect(await pendingOf(brick.botId)).not.toBeNull();
     });
 
     it('C: the sweep looks at the pending proofs in the order of their keys', async () => {
@@ -2610,19 +2754,26 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect((await proofRow())!.value).toMatchObject({ botId: ready.botId, returnedAt: returnedAt.toISOString() });
     });
 
-    it('C: the sweep does not prove from a computer that worked BEFORE the return, nor from a stopped one', async () => {
+    it('C: the sweep does not prove from a computer that worked BEFORE the return (a wake that failed, whether or not it was stopped after), but does from one that was made ready and then stopped by its owner', async () => {
       await unprove();
       const early = await idleBrick();
-      const stopped = await idleBrick();
+      const failedThenStopped = await idleBrick();
+      const readyThenStopped = await idleBrick();
       const returnedAt = new Date(NOW.getTime() - 60_000);
       await returnOf(early.botId, returnedAt, { machine: 'working', lastWorkedAt: new Date(NOW.getTime() - 120_000) });
       await markerFor(early.botId, returnedAt);
-      await returnOf(stopped.botId, returnedAt, { machine: 'stopped', lastWorkedAt: new Date(NOW.getTime() - 1000) });
-      await markerFor(stopped.botId, returnedAt);
+      await returnOf(failedThenStopped.botId, returnedAt, { machine: 'stopped', lastWorkedAt: new Date(NOW.getTime() - 120_000) });
+      await markerFor(failedThenStopped.botId, returnedAt);
       expect(await settlePendingProofs()).toBe(0);
       expect(await coldReturnProven()).toBe(false);
       expect(await pendingOf(early.botId)).not.toBeNull();
-      expect(await pendingOf(stopped.botId)).not.toBeNull();
+      expect(await pendingOf(failedThenStopped.botId)).not.toBeNull();
+      // Made ready (working after the return), then turned off before the sweep came: stopping changes neither moment
+      await returnOf(readyThenStopped.botId, returnedAt, { machine: 'stopped', lastWorkedAt: new Date(NOW.getTime() - 1000) });
+      await markerFor(readyThenStopped.botId, returnedAt);
+      expect(await settlePendingProofs()).toBe(1);
+      expect(await coldReturnProven()).toBe(true);
+      expect((await proofRow())!.value).toMatchObject({ botId: readyThenStopped.botId, returnedAt: returnedAt.toISOString() });
     });
   });
 });
