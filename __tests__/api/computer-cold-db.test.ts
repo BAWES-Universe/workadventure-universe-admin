@@ -39,7 +39,7 @@ import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { listDeletedBricks } from '@/lib/brick-default';
 import { computerReadiness } from '@/lib/computer-readiness';
 import { CopyOutcomeUnknown } from '@/lib/agent37/saved-copies';
-import { archiveById, setObjectProbeLimitForTests, coldHoldKey, coldProofPendingKey, deleteAllArchives, heldArchiveIds, releaseHeld, markVerified, removeBrickObjects, mintDownloadToken, pruneArchives, removeStrayCopies, setArchiveStoreForTests, setStrayPassForTests, setWriteLimitForTests, storageDeletionsWaiting, storeArchive, STORAGE_DELETION_ALERT_MS, STRAY_CURSOR_KEY, verifiedArchives } from '@/lib/computer-archives';
+import { archiveById, archiveObjectGone, setObjectProbeLimitForTests, coldHoldKey, coldProofPendingKey, deleteAllArchives, heldArchiveIds, releaseHeld, markVerified, removeBrickObjects, mintDownloadToken, pruneArchives, removeStrayCopies, setArchiveStoreForTests, setStrayPassForTests, setWriteLimitForTests, storageDeletionsWaiting, storeArchive, STORAGE_DELETION_ALERT_MS, STRAY_CURSOR_KEY, verifiedArchives } from '@/lib/computer-archives';
 import { GET as download } from '@/app/api/computer/archives/[id]/download/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -1213,6 +1213,29 @@ run('cold storage for a Brick’s computer, in a real database', () => {
         }
         expect(await row(brick.botId)).toMatchObject({ machine: 'cold', olderCopyUsed: false });
         expect((await verifiedArchives(brick.botId)).length).toBe(2);
+      });
+
+      it('the question to the bucket is a request that is ended when the wait is given up and when the check is over (a hung request keeps no socket)', async () => {
+        const { newer } = await twoCopies();
+        const archive = (await archiveById(newer.id))!;
+        const signals: Array<AbortSignal | undefined> = [];
+        const open = bucket.store.open.bind(bucket.store);
+        bucket.store.open = (key, signal) => {
+          signals.push(signal);
+          return signals.length === 1 ? new Promise(() => undefined) : open(key, signal);
+        };
+        setObjectProbeLimitForTests(50);
+        try {
+          expect(await archiveObjectGone(archive)).toBe(false);
+          expect(signals[0]).toBeDefined();
+          expect(signals[0]!.aborted).toBe(true);
+          // An answer that comes: the request is over too
+          expect(await archiveObjectGone(archive)).toBe(false);
+          expect(signals[1]!.aborted).toBe(true);
+        } finally {
+          setObjectProbeLimitForTests(null);
+          bucket.store.open = open;
+        }
       });
 
       it('a bucket that never answers the question is given a few seconds and then taken for an outage: the return ends as a failure of the way, it does not hold its claim for ever', async () => {
@@ -2657,6 +2680,8 @@ run('cold storage for a Brick’s computer, in a real database', () => {
     it('C: markers that cannot settle yet do not keep the ones behind them from being looked at: the sweep goes on from where it stopped and starts again at the end', async () => {
       await unprove();
       await prisma.appSetting.deleteMany({ where: { key: { startsWith: 'cold-proof-pending:' } } });
+      // With no marker the sweep's place is back at the start: what an earlier test left behind decides nothing here
+      await settlePendingProofs();
       const returnedAt = new Date(NOW.getTime() - 60_000);
       const bricks = [await idleBrick(), await idleBrick(), await idleBrick(), await idleBrick()].sort((a, b) => (a.botId < b.botId ? -1 : 1));
       // The first three are still being made ready; the one with the LAST key was made ready by a worker that does not write the proof
@@ -2678,6 +2703,8 @@ run('cold storage for a Brick’s computer, in a real database', () => {
     it('C: when the sweep has reached the last key it starts again at the first (a marker behind it that was not ready then is looked at again)', async () => {
       await unprove();
       await prisma.appSetting.deleteMany({ where: { key: { startsWith: 'cold-proof-pending:' } } });
+      // With no marker the sweep's place is back at the start: what an earlier test left behind decides nothing here
+      await settlePendingProofs();
       const returnedAt = new Date(NOW.getTime() - 60_000);
       const bricks = [await idleBrick(), await idleBrick(), await idleBrick()].sort((a, b) => (a.botId < b.botId ? -1 : 1));
       for (const brick of bricks) {

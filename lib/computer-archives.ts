@@ -48,7 +48,8 @@ export const DOWNLOAD_LIFE_MS = 45 * 60 * 1000;
 export interface ArchiveStore {
   /** `mayPublish` is asked right before the copy goes in place; a no answer publishes nothing and fails the write. */
   put(finalKey: string, stagingKey: string, archive: ReadableStream<Uint8Array>, mayPublish?: () => Promise<boolean>): Promise<Sealed>;
-  open(key: string): Promise<{ stream: Readable; bytes: number }>;
+  /** `signal` ends the request when the caller gives up on its answer. */
+  open(key: string, signal?: AbortSignal): Promise<{ stream: Readable; bytes: number }>;
   remove(keys: string[]): Promise<void>;
   /** The objects under a prefix and when each was last written, up to `max`, in key order, after `startAfter` when it is given. */
   list(prefix: string, max: number, startAfter?: string): Promise<Array<{ key: string; modifiedAt: Date }>>;
@@ -504,7 +505,9 @@ export function setObjectProbeLimitForTests(ms: number | null): void {
  * The answer is bounded: the return that asks holds its claim (the sweep takes a return over only when it stops saying it is alive), and the bucket is most likely to be slow just when a 500 came. An opening that finishes late is let go.
  */
 export async function archiveObjectGone(row: Pick<ArchiveRow, 'objectKey'>): Promise<boolean> {
-  const opening = Promise.resolve().then(() => store.open(row.objectKey));
+  // The request is ended when the wait is given up and when the check is over (a hung request does not keep its socket)
+  const request = new AbortController();
+  const opening = Promise.resolve().then(() => store.open(row.objectKey, request.signal));
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<'late'>((resolve) => {
     timer = setTimeout(() => resolve('late'), objectProbeMs);
@@ -520,6 +523,7 @@ export async function archiveObjectGone(row: Pick<ArchiveRow, 'objectKey'>): Pro
     return false;
   } finally {
     clearTimeout(timer);
+    request.abort();
   }
 }
 
