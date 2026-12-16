@@ -20,7 +20,7 @@ import { deleteBrick, removeGoneBricks, undoBrickDelete } from '@/lib/brick-dele
 import { makeBrickOnce } from '@/lib/brick-make';
 import { BrickRequestKeyUsed, NewBricksLimit } from '@/lib/brick-new-limit';
 import { BRICK_HAS_NO_ROOM } from '@/lib/brick';
-import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
+import { checkAiProviderRef, checkBotModel, keyVersionOf } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
@@ -51,7 +51,7 @@ jest.mock('@/lib/brick-home', () => ({ dropHomesWithoutAccess: jest.fn(async () 
 jest.mock('@/lib/brick-make', () => ({ ...jest.requireActual('@/lib/brick-make'), makeBrickOnce: jest.fn() }));
 jest.mock('@/lib/bot-limits', () => ({ ...jest.requireActual('@/lib/bot-limits'), getBrickLimits: jest.fn(async () => ({ undoDays: 7, offerAfter: 3 })) }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
-jest.mock('@/lib/ai-provider-ref', () => ({ checkAiProviderRef: jest.fn(async () => null), checkBotModel: jest.fn(async () => null) }));
+jest.mock('@/lib/ai-provider-ref', () => ({ ...jest.requireActual('@/lib/ai-provider-ref'), checkAiProviderRef: jest.fn(async () => null), checkBotModel: jest.fn(async () => null) }));
 jest.mock('@/lib/bot-vision', () => ({ ...jest.requireActual('@/lib/bot-vision'), checkConfigVision: jest.fn(async () => null), dropOthersVisionKey: jest.fn(async () => null) }));
 jest.mock('@/lib/notices', () => ({ ...jest.requireActual('@/lib/notices'), clearBotRunsOnNotices: jest.fn(async () => undefined) }));
 jest.mock('@/lib/ai-key-refusals', () => ({ ...jest.requireActual('@/lib/ai-key-refusals'), clearBrickRefusals: jest.fn(async () => undefined), lockKeysOfRun: jest.fn(async () => undefined) }));
@@ -308,7 +308,7 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1' } }), params());
       expect(response.status).toBe(200);
       expect(checkAiProviderRef).toHaveBeenCalledWith('key-1', 'universe-ai', home);
-      expect(checkBotModel).toHaveBeenCalledWith(undefined, { ...home, ref: 'key-1', currentRef: 'universe-ai', currentModel: null });
+      expect(checkBotModel).toHaveBeenCalledWith(undefined, { ...home, ref: 'key-1', currentRef: 'universe-ai', currentModel: null }, expect.any(Function));
       expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', aiModel: null, aiAssignmentRev: { increment: 1 }, updatedById: SARA.id } });
       // Inside the transaction, so on the transaction's own connection (never a second one while that is held)
       expect(dropOthersVisionKey).toHaveBeenCalledWith(brick.behaviorConfig, SARA.id, expect.objectContaining({ $queryRaw: db.$queryRaw }));
@@ -328,6 +328,48 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       (checkBotModel as jest.Mock).mockResolvedValueOnce('That model isn’t on this key’s list. Pick one it has.');
       expect((await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'nope' } }), params())).status).toBe(400);
       expect(db.bot.update).not.toHaveBeenCalled();
+    });
+
+    describe('a model checked live stays tied to the key it was checked on', () => {
+      const row = { endpoint: 'https://api.openai.com/v1', api_key_encrypted: 'sealed', kind: 'openai' };
+      const version = keyVersionOf({ endpoint: row.endpoint, apiKeyEncrypted: row.api_key_encrypted, kind: row.kind });
+      // The live check reads the key row; the save reads it again under its own hold
+      function checkedOn(now: typeof row | null) {
+        (checkBotModel as jest.Mock).mockImplementationOnce(async (_model: unknown, _context: unknown, probed?: (key: { keyId: string; version: string }) => void) => {
+          probed?.({ keyId: 'key-1', version });
+          return null;
+        });
+        db.$queryRaw.mockImplementation(async (query: { sql?: string }) => (String(query?.sql).includes('bots_ai_providers')
+          ? (now ? [now] : [])
+          : [{ behavior_config: brick.behaviorConfig, ai_provider_ref: brick.aiProviderRef, ai_model: brick.aiModel }]));
+      }
+      const save = () => changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1', aiModel: 'm-3' } }), params());
+
+      it('saves when the key is the one that was checked', async () => {
+        checkedOn(row);
+        expect((await save()).status).toBe(200);
+        expect(db.bot.update).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        ['moved to another address', { ...row, endpoint: 'https://elsewhere.example/v1' }],
+        ['saved again with another key', { ...row, api_key_encrypted: 'resealed' }],
+        ['made another kind', { ...row, kind: 'ollama' }],
+        ['gone, or no longer its owner’s', null],
+      ])('writes nothing and asks to open it again when the key was %s meanwhile', async (_name, now) => {
+        checkedOn(now);
+        const response = await save();
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: 'This Brick changed while it was saved. Open it again.' });
+        expect(db.bot.update).not.toHaveBeenCalled();
+        expect(clearBrickRefusals).not.toHaveBeenCalled();
+        expect(clearBotRunsOnNotices).not.toHaveBeenCalled();
+      });
+
+      it('asks about no key when nothing was checked live', async () => {
+        expect((await save()).status).toBe(200);
+        expect(db.$queryRaw.mock.calls.some(([query]) => String(query?.sql).includes('bots_ai_providers'))).toBe(false);
+      });
     });
 
     it('a new model alone also starts its refusals clean, inside the save', async () => {

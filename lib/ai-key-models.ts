@@ -292,14 +292,41 @@ export async function probeModels(input: KeyTargetInput & { apiKey?: unknown }):
 }
 
 /**
+ * Waits for `work` no longer than `ms`. When the time is up the answer is `{ done: false }` and the work is left running (a model list is
+ * shared with other callers, so one caller giving up must not cancel it); what it later says, or fails with, is ignored here.
+ */
+export function withinTime<T>(work: Promise<T>, ms: number): Promise<{ done: true; value: T } | { done: false }> {
+  if (!Number.isFinite(ms)) return work.then((value) => ({ done: true as const, value }));
+  return new Promise((resolve, reject) => {
+    let over = false;
+    const timer = setTimeout(() => {
+      over = true;
+      resolve({ done: false });
+    }, Math.max(0, ms));
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        if (!over) resolve({ done: true, value });
+      },
+      (error) => {
+        clearTimeout(timer);
+        if (!over) reject(error);
+      }
+    );
+  });
+}
+
+/**
  * Asks the key's provider for one tiny reply from the saved model. A model list can answer while chat does not (the model
  * was removed, chat credit ran out), so this is what proves a key that went Down on failed replies works again.
  *
  * `noList`: the provider has no model list, so its words must not say it lists its models. `withTool`: the reply offers one
  * tool, as a bot's reply always does, since a provider can refuse a model only when tools come with the call. `status`: the
  * HTTP status when the provider answered with an error (absent when nobody answered in time). `timeoutMs`: waits no longer
- * than this, when it is shorter than the provider's usual wait. A Brick pick passes the same start time to both
- * checks so the comparison cannot restart the clock.
+ * than this for each request, when it is shorter than the provider's usual wait. `startedAt`: only a Brick pick passes it, and then
+ * the address check and every request share ONE clock that began there, so the comparison cannot restart it. Without it (the key
+ * health check, Add key and Edit key) each request has its own full wait, as it always had: a slow but timely refusal that asks
+ * for a retry (Alibaba's thinking mode, the Responses redirect) still leaves the retry a full wait.
  */
 export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; model: string; noList?: boolean; withTool?: boolean; timeoutMs?: number; startedAt?: number }): Promise<{ ok: true } | { ok: false; message: string; reason: ProbeFailure; status?: number }> {
   const resolved = keyTarget(input);
@@ -309,20 +336,22 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
   if (apiKey && !KEY_CHARACTERS.test(apiKey)) return { ok: false, message: KEY_LOOKS_WRONG, reason: 'other' };
   const timeoutMs = Math.min(info.group === 'own-computer' ? 120_000 : 30_000, input.timeoutMs ?? Infinity);
   const unreachable = { ok: false, reason: 'unreachable', message: `${info.label} didn’t answer. Try again in a moment.` } as const;
-  let deadline = input.startedAt === undefined ? undefined : input.startedAt + timeoutMs;
+  // One clock for a Brick pick; none for a standalone check
+  const deadline = input.startedAt === undefined ? undefined : input.startedAt + timeoutMs;
   if (deadline !== undefined && Date.now() >= deadline) return unreachable;
   let checked;
   try {
-    checked = await checkPublicHttpsUrl(`${modelsUrl.replace(/\/models$/, '')}${chatPath(info)}`);
+    // The address lookup is part of the pick's wait: a slow lookup that outlives the time left is an unreachable provider, and no request follows it
+    const lookup = await withinTime(checkPublicHttpsUrl(`${modelsUrl.replace(/\/models$/, '')}${chatPath(info)}`), deadline === undefined ? Infinity : deadline - Date.now());
+    if (!lookup.done) return unreachable;
+    checked = lookup.value;
   } catch (error) {
     if (error instanceof AddressError) return { ok: false, message: ADDRESS_PROBLEM_TEXT[error.problem], reason: error.problem === 'unresolved' ? 'unreachable' : 'other' };
     return { ok: false, message: 'That address can’t be used.', reason: 'other' };
   }
   const ask = (extra: Record<string, unknown>, responses = false) => {
-    const now = Date.now();
-    // Standalone key checks start their existing HTTP budget here. A picker already started its clock.
-    deadline ??= now + timeoutMs;
-    const remaining = Math.min(timeoutMs, deadline - now);
+    const remaining = deadline === undefined ? timeoutMs : Math.min(timeoutMs, deadline - Date.now());
+    // Never a request after the pick's time is over
     if (remaining <= 0) return { ok: false, reason: 'timeout' } as const;
     // Keep the checked host and pinned addresses. Never use an address from an error.
     const target = responses ? { ...checked, url: new URL(checked.url.href) } : checked;
@@ -331,14 +360,16 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
       method: 'POST',
       headers: authHeaders(info, apiKey),
       body: responses ? responsesProbeBody(input.model) : { ...chatProbeBody(info, input.model, { withTool: input.withTool }), ...extra },
+      // A server on your own computer may load its model on the first call, which can take well over 30 seconds
       timeoutMs: remaining,
       maxBytes: 200_000,
     });
   };
   let result = await ask({});
-  // A refusal specific to Chat Completions proves nothing about the model's tool support (#1568).
+  // A refusal specific to Chat Completions proves nothing about the model's tool support (#1568). Only a provider whose own /responses route is
+  // known (`responsesApi`) is sent the second, authenticated request: speaking the OpenAI chat format does not mean a provider has that route.
   let redirected = false;
-  if (input.withTool && info.providerType === 'openai' && !isTypedEndpoint(info, resolved.target.endpoint) &&
+  if (input.withTool && info.responsesApi && !isTypedEndpoint(info, resolved.target.endpoint) &&
       result.ok && (result.status === 400 || result.status === 422) &&
       /function tools with reasoning_effort are not supported [^\n]*\/chat\/completions\.\s+to use function tools, use \/v1\/responses\b/i.test(errorWords(result.body))) {
     redirected = true;

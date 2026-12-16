@@ -1,4 +1,5 @@
-import { checkBotModel } from '@/lib/ai-provider-ref';
+import { checkBotModel, keyVersionOf } from '@/lib/ai-provider-ref';
+import { AI_KEY_KINDS, kindInfo } from '@/lib/ai-key-kinds';
 import { prisma } from '@/lib/db';
 import { checkPublicHttpsUrl, safeRequest } from '@/lib/ai-key-fetch';
 import { keyModels, noToolsWords } from '@/lib/ai-key-model-list';
@@ -95,14 +96,67 @@ describe('one time budget per pick', () => {
     expect(post).toHaveBeenCalledTimes(1);
   });
 
-  it('respects a shorter caller timeout when redirecting a standalone tool check', async () => {
+  it('gives a standalone tool check a full wait for each request, capped by a shorter caller timeout', async () => {
     post.mockImplementationOnce(async () => {
       jest.advanceTimersByTime(4_000);
       return reply(422, redirect);
     });
     expect(await probeChat({ kind: 'openai', model: 'sample', withTool: true, timeoutMs: 12_000 })).toEqual({ ok: true });
-    expect(post.mock.calls.map(([, options]) => options.timeoutMs)).toEqual([12_000, 8_000]);
+    expect(post.mock.calls.map(([, options]) => options.timeoutMs)).toEqual([12_000, 12_000]);
     expect(post.mock.calls[1][0].url.pathname).toBe('/v1/responses');
+  });
+
+  it.each([redirect, 'enable_thinking'])('keeps a full wait for the retry of a slow standalone check (key health, Add key) after %s', async message => {
+    // Nearly the whole first wait went on the slow refusal: the base still gave the retry its own full wait
+    post.mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(29_000);
+      return reply(400, message);
+    });
+    expect(await probeChat({ kind: 'openai', model: 'sample', withTool: true })).toEqual({ ok: true });
+    expect(post.mock.calls.map(([, options]) => options.timeoutMs)).toEqual([30_000, 30_000]);
+    post.mockReset();
+    post.mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(31_000);
+      return reply(400, message);
+    }).mockResolvedValue(reply(200));
+    expect(await probeChat({ kind: 'openai', model: 'sample', withTool: true })).toEqual({ ok: true });
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares one clock only when the caller starts one', async () => {
+    post.mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(29_000);
+      return reply(400, 'enable_thinking');
+    });
+    expect(await probeChat({ kind: 'openai', model: 'sample', withTool: true, startedAt: Date.now() })).toEqual({ ok: true });
+    expect(post.mock.calls.map(([, options]) => options.timeoutMs)).toEqual([30_000, 1_000]);
+  });
+
+  it('gives up on an address lookup that outlasts the pick and sends nothing, however late it ends', async () => {
+    let finish: (value: unknown) => void = () => undefined;
+    (checkPublicHttpsUrl as jest.Mock).mockImplementationOnce((address: string) => new Promise((resolve) => { finish = () => resolve({ url: new URL(address), addresses: ['checked'] }); }));
+    const pending = pick();
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(await pending).toContain('didn’t answer');
+    finish(undefined);
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('gives up on a model list that outlasts the pick without cancelling the shared lookup, and sends nothing', async () => {
+    let finished = false;
+    (keyModels as jest.Mock).mockImplementationOnce(() => new Promise((resolve) => {
+      setTimeout(() => { finished = true; resolve({ ok: true, listed: true, models: ['sample'], facts: {} }); }, 40_000);
+    }));
+    const pending = pick();
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(await pending).toContain('didn’t answer');
+    expect(finished).toBe(false);
+    await jest.advanceTimersByTimeAsync(10_000);
+    // The lookup went on and finished for whoever else shares it; this pick stays over
+    expect(finished).toBe(true);
+    expect(checkPublicHttpsUrl).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
   });
 
   it('stops before resolving another address if the model list used the remaining time', async () => {
@@ -192,4 +246,44 @@ it('does not try Responses at a typed server or on a plain probe', async () => {
   expect(post.mock.calls.map(([address]) => address.url.href)).toEqual([
     'https://server.example/v1/chat/completions', 'https://server.example/v1/chat/completions',
   ]);
+});
+
+it('never sends the Responses retry to a provider that merely speaks the chat format', async () => {
+  find.mockResolvedValue({ ...key, settings: { kind: 'openrouter' }, endpoint: 'https://openrouter.ai/api/v1' });
+  post.mockResolvedValue(reply(400, redirect));
+  await pick();
+  expect(post.mock.calls.map(([address]) => address.url.pathname)).not.toContain('/api/v1/responses');
+  expect(post.mock.calls.map(([address]) => address.url.pathname).every((path) => path.endsWith('/chat/completions'))).toBe(true);
+});
+
+it('names only OpenAI itself as having a Responses route', () => {
+  expect(kindInfo('openai')?.responsesApi).toBe(true);
+  expect(AI_KEY_KINDS.filter((info) => info.responsesApi).map((info) => info.kind)).toEqual(['openai']);
+});
+
+describe('the key a live check stood on', () => {
+  const sealed = { endpoint: 'https://api.openai.com/v1', apiKeyEncrypted: 'sealed', kind: 'openai' };
+
+  it('is reported for a Brick pick that was checked live, as a digest that holds nothing secret', async () => {
+    const probed = jest.fn();
+    expect(await checkBotModel('sample', context, probed)).toBeNull();
+    expect(probed).toHaveBeenCalledWith({ keyId: 'key', version: keyVersionOf(sealed) });
+    expect(JSON.stringify(probed.mock.calls)).not.toContain('sealed');
+  });
+
+  it('changes when the address, the saved key or the kind changes, and only then', () => {
+    const version = keyVersionOf(sealed);
+    expect(keyVersionOf({ ...sealed })).toBe(version);
+    for (const change of [{ endpoint: 'https://other.example/v1' }, { apiKeyEncrypted: 'resealed' }, { kind: 'ollama' }]) {
+      expect(keyVersionOf({ ...sealed, ...change })).not.toBe(version);
+    }
+  });
+
+  it('is not reported when nothing was checked live (unchanged pick, or a model known to have no tools)', async () => {
+    const probed = jest.fn();
+    await checkBotModel('old', context, probed);
+    find.mockResolvedValue({ ...key, settings: { ...key.settings, modelFacts: { sample: { tools: false } } } });
+    await checkBotModel('sample', context, probed);
+    expect(probed).not.toHaveBeenCalled();
+  });
 });

@@ -78,6 +78,11 @@ export interface AiKeyKindInfo {
   /** Some providers answer a wrong key with a 400 and not a 401. This text in the answer says it was the key (Gemini). */
   wrongKeyText?: RegExp;
   tier: KeyTier;
+  /**
+   * The provider has its own OpenAI `/responses` route (and honors `store: false` there). Speaking the OpenAI chat format says nothing about it
+   * (OpenRouter, Gemini and the rest answer the chat route only), so a check that follows a Responses redirect asks only a kind that says so.
+   */
+  responsesApi?: boolean;
   /** The model the Add a key page picks first, when the provider lists it (the one that gets a person started fastest). */
   suggestedModel?: string;
   /** What the provider's docs say about a model when its list says nothing (DeepSeek's list holds ids only). A fact the list does give wins. */
@@ -140,7 +145,7 @@ const NAMED_KINDS: AiKeyKindInfo[] = [
   }),
   define({
     kind: 'openai', label: 'OpenAI', logo: 'openai', group: 'hosted', providerType: 'openai', address: 'none', apiKey: 'required',
-    benefit: 'The GPT models.', base: 'https://api.openai.com/v1', tokenLimitField: 'max_completion_tokens',
+    benefit: 'The GPT models.', base: 'https://api.openai.com/v1', tokenLimitField: 'max_completion_tokens', responsesApi: true,
     steps: [{ text: 'On platform.openai.com, open API keys.' }],
   }),
   define({
