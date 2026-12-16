@@ -6,7 +6,7 @@ import { UNREACHABLE_WORDS, appLabel } from '@/lib/task-receipt-words';
 import { isSearchToolkit } from '@/lib/search-apps';
 import { hasMachineDetail, hasSecretShape } from '@/lib/computer-redact';
 import { readFilesList } from '@/lib/computer-files';
-import { refundStatesFor } from '@/lib/computer-refunds';
+import { refundStatesFor, type RefundState } from '@/lib/computer-refunds';
 import { markLateTold, tagLateBatch } from '@/lib/instant/executor';
 import { outwardWait, screenHeldByPerson, silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
 import { HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
@@ -264,8 +264,8 @@ export function filesMadeBy(end: unknown, start: unknown, skip: ReadonlySet<stri
  * Whether the minutes of this try stay off the person's month, from the books: the job's computer-time event is written against nobody and marked as
  * given back, or no minutes were counted at all. A try whose time still counts for the person is never said to be given back.
  */
-async function givenBackIn(jobId: string, seconds: number): Promise<boolean> {
-  const event = await prisma.meterEvent.findUnique({ where: { eventId: `computer:${jobId}:time` }, select: { personId: true, detail: true } });
+async function givenBackIn(jobId: string, seconds: number, db: Pick<Prisma.TransactionClient, 'meterEvent'> = prisma): Promise<boolean> {
+  const event = await db.meterEvent.findUnique({ where: { eventId: `computer:${jobId}:time` }, select: { personId: true, detail: true } });
   if (!event) return seconds === 0;
   const detail = event.detail && typeof event.detail === 'object' && !Array.isArray(event.detail) ? (event.detail as Record<string, unknown>) : {};
   return event.personId === null && detail.givenBack === true;
@@ -287,20 +287,29 @@ export async function endingFacts(ended: readonly EndingRow[]): Promise<Map<stri
   // What a failed try drew from credit and is still owed back (one read for the page): said with the report, never promised as made while the books have not acknowledged it
   // Every job told as `failed` (a failed try, and one our own pool cut off, which stays `stopped` but is reported as failed too and can owe a refund as well)
   const failedIds = ended.filter((job) => kindOfEnding(job.status, job.endedBy) === 'failed').map((job) => job.id);
-  const owedBack = await refundStatesFor(failedIds);
-  // A job Orbit gave back because its computer could not reach our own model service says that, in the words a receipt uses, rather than the computer's own sentence about a model that never answered
-  const unreachable = new Set(failedIds.length === 0 ? [] : (await prisma.computerGiveBackDecision.findMany({ where: { jobId: { in: failedIds }, state: 'given', reason: RELAY_UNREACHABLE }, select: { jobId: true } })).map((one) => one.jobId));
-  const facts = new Map<string, EndingFacts>();
-  for (const job of ended) {
-    const kind = kindOfEnding(job.status, job.endedBy);
-    const givenBack = kind === 'failed' ? await givenBackIn(job.id, job.secondsRun) : false;
-    // A credit still owed back is said only for a job that IS being given back: one that was refused (the person's, or over the bound) keeps its credit, so nothing is owed to it
-    const pendingRefund = kind === 'failed' && givenBack ? (owedBack.get(job.id)?.pendingMicros ?? 0) : 0;
-    const why = kind === 'failed' && givenBack && pendingRefund === 0 && unreachable.has(job.id)
-      ? UNREACHABLE_WORDS
-      : kind === 'failed' || kind === 'rule' ? plainFailureNote(job.endNote) : null;
-    facts.set(job.id, { why, givenBack, pendingRefund });
-  }
+  // The refund state, the give-back decision and the time event are three books that one ending changes one after another (it settles a hold, publishes its time event, a late
+  // look at the relay resolves the decision and detaches the event, and the refund follows). They are read in ONE snapshot, so a report never joins a refund state from before
+  // with a decision from after and says "you weren't charged" while credit is still owed back.
+  const read = async (db: Prisma.TransactionClient | null) => {
+    const owedBack = db ? await refundStatesFor(failedIds, db) : new Map<string, RefundState>();
+    // A job Orbit gave back because its computer could not reach our own model service says that, in the words a receipt uses, rather than the computer's own sentence about a model that never answered
+    const unreachable = new Set(!db ? [] : (await db.computerGiveBackDecision.findMany({ where: { jobId: { in: failedIds }, state: 'given', reason: RELAY_UNREACHABLE }, select: { jobId: true } })).map((one) => one.jobId));
+    const facts = new Map<string, EndingFacts>();
+    for (const job of ended) {
+      const kind = kindOfEnding(job.status, job.endedBy);
+      const givenBack = kind === 'failed' && db ? await givenBackIn(job.id, job.secondsRun, db) : false;
+      // A credit still owed back is said only for a job that IS being given back: one that was refused (the person's, or over the bound) keeps its credit, so nothing is owed to it
+      const pendingRefund = kind === 'failed' && givenBack ? (owedBack.get(job.id)?.pendingMicros ?? 0) : 0;
+      const why = kind === 'failed' && givenBack && pendingRefund === 0 && unreachable.has(job.id)
+        ? UNREACHABLE_WORDS
+        : kind === 'failed' || kind === 'rule' ? plainFailureNote(job.endNote) : null;
+      facts.set(job.id, { why, givenBack, pendingRefund });
+    }
+    return facts;
+  };
+  // Nothing failed on our side: no book is read at all
+  if (failedIds.length === 0) return read(null);
+  const facts = await prisma.$transaction((tx) => read(tx), { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   return facts;
 }
 
