@@ -4860,9 +4860,9 @@ model DiscoverListing {
   heldReason    String?   @map("held_reason") @db.VarChar(40)
   // When it may be asked of the check engine: now for a new version, later for a version that keeps coming back (a growing wait)
   checkQueuedAt DateTime? @map("check_queued_at")
-  // When the check was ASKED FOR (checkQueuedAt is when it is due: this plus a growing wait). What a hold's release makes out of date is judged by
-  // this time. Null for a check asked for before this was kept: it reads as checkQueuedAt.
-  checkRequestedAt DateTime? @map("check_requested_at")
+  // The number of the release clock (DiscoverClock) this listing's check was asked for at, or its approval given at: read BEFORE anything else
+  // was. A released hold that reaches the item with a higher number is newer than that: the question or the approval is asked again.
+  askedGen      Int?      @map("asked_gen")
   // When it became On Discover: the order of New
   listedAt      DateTime? @map("listed_at")
   createdAt     DateTime  @default(now()) @map("created_at")
@@ -4888,13 +4888,25 @@ model DiscoverHold {
   createdAt DateTime @default(now()) @map("created_at")
   // When Universe released it. A released hold keeps its row: what it reached (a copy, a Brick with the same content) must not go back to an
   // approval it had before the release, and nothing may depend on a step that can fail after the release to remember that. An approval
-  // older than this is asked again; one given after it stands. Only a row with no date holds anything. The rows are kept (they are tiny): an old one may still be what hides an approval whose repair keeps failing.
+  // older than this release (by releasedGen, not by the date) is asked again; one given after it stands. Only a row with no date holds anything. The rows are kept (they are tiny): an old one may still be what hides an approval whose repair keeps failing.
   releasedAt DateTime? @map("released_at")
+  // The number of the release clock this hold was released at (see DiscoverClock): what tells a release from an approval, never the time.
+  releasedGen Int? @map("released_gen")
 
   @@id([kind, key, sourceId])
   @@index([sourceId])
   @@index([releasedAt])
   @@map("discover_holds")
+}
+
+// One row, id "release": the number of the last release of a hold. A release moves it forward and keeps the row locked until it commits, so a
+// reader sees either the number from before the release or the one after it, never one that a release has not committed. Every approval and every
+// check asked reads it first and keeps it (DiscoverListing.askedGen); a release marks its holds with its number (DiscoverHold.releasedGen).
+model DiscoverClock {
+  id    String @id
+  value Int
+
+  @@map("discover_clock")
 }
 
 // What changed in Discover and who changed it (a listing moved, a shelf moved, a lock set). Ids and codes only: never titles,
