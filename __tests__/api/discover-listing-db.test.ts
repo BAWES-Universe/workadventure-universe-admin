@@ -2800,6 +2800,15 @@ run('Discover listing core, in a real database', () => {
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\n/* a -- b */ RESET lock_timeout;\n${alter}`)).toEqual([alter]);
       // a `;` and a RESET inside a function body (not at the start of a statement, not behind a comment marker) end nothing: only the `$$` branch of the scanner blanks the body
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCREATE FUNCTION f() RETURNS void AS $$ BEGIN NULL; RESET lock_timeout; END; $$ LANGUAGE plpgsql;\n${alter}`)).toEqual([]);
+      // a `$$` inside a quoted string is text, not the start of a function body: what follows it is still read
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE a IS 'note $$';\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE a IS 'it''s a $$ note; RESET lock_timeout;';\n${alter}`)).toEqual([]);
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE "a$$" IS 'x';\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
+      // a `--` or `/*` inside a string opens no comment
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE a IS 'a -- b /* c';\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
+      // tagged dollar quotes are bodies too, and a `$$` inside one with another tag is part of it
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCREATE FUNCTION f() RETURNS void AS $fn$ BEGIN NULL; RESET lock_timeout; x := $$a$$; END; $fn$ LANGUAGE plpgsql;\n${alter}`)).toEqual([]);
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCREATE FUNCTION f() RETURNS void AS $fn$ BEGIN NULL; END; $fn$ LANGUAGE plpgsql;\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
       // neither marker means anything inside a function body
       expect(statementsWithoutTimeout(`CREATE FUNCTION f() RETURNS void AS $$ BEGIN /* RESET lock_timeout; END; $$ LANGUAGE plpgsql;\nSET lock_timeout = '5s';\n${alter}`)).toEqual([]);
       expect(statementsWithoutTimeout(`CREATE FUNCTION f() RETURNS void AS $$ BEGIN RESET lock_timeout; END; $$ LANGUAGE plpgsql;\nSET lock_timeout = '5s';\n${alter}`)).toEqual([]);
@@ -3693,6 +3702,166 @@ run('Discover listing core, in a real database', () => {
         await releaseHold(interrupted.id, omar.id, at(3001));
       });
 
+      it('5: a hold that is placed and released on the original while the maker is banned does not start the replacement check at the release: its wait starts when the ban is over', async () => {
+        const { id } = await approved();
+        const first = (await listing(art(id), 2))!;
+        const ban = await prisma.ban.create({ data: { userId: sara.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+        try {
+          await holdListing(first.id, 'policy', omar.id, at(3000));
+          expect(await listing(art(id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+          await releaseHold(first.id, omar.id, at(3001));
+          // Not asked at the release (its wait would have started there, with nobody able to see it): off, no due time
+          expect(await listing(art(id), 2)).toMatchObject({ state: 'off', reasonCode: 'unavailable', checkQueuedAt: null });
+        } finally {
+          await prisma.ban.delete({ where: { id: ban.id } });
+        }
+        await reconcileMissing(500, at(3002));
+        expect(await listing(art(id), 2)).toMatchObject({ state: 'checking', epoch: first.epoch + 2 });
+      });
+
+      it('5: a version with no listing yet gets none while its maker is banned, and a release that finds an approval stale asks nothing during the ban; both are made by the first sweep after it', async () => {
+        const original = await artifact(sara);
+        await listed(original, sara);
+        const copy = await copyOf(omar, original);
+        await listed(copy, omar);
+        const approvedCopy = (await listing(art(copy), 2))!;
+        const ban = await prisma.ban.create({ data: { userId: omar.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+        const bannedFresh = await artifact(omar);
+        await setArtifactDiscover(bannedFresh, viewer(omar), { on: true }, ctx());
+        try {
+          await publishArtifact(bannedFresh, viewer(omar), { version: 2 }, ctx());
+          expect(await listing(art(bannedFresh), 2)).toBeFalsy();
+          // A hold on the original that was released after the copy was approved, and has not reached the copy yet
+          const tick = Number((await prisma.discoverClock.findUniqueOrThrow({ where: { id: 'release' } })).value);
+          await prisma.discoverHold.create({ data: { kind: 'artifact', key: original, sourceId: original, reason: 'policy', releasedAt: new Date(), releasedGen: tick + 1 } });
+          await reconcileMissing(500, at(3000));
+          expect(await listing(art(copy), 2)).toMatchObject({ state: 'off', reasonCode: 'unavailable', checkQueuedAt: null });
+        } finally {
+          await prisma.ban.delete({ where: { id: ban.id } });
+        }
+        await reconcileMissing(500, at(3001));
+        expect(await listing(art(bannedFresh), 2)).toMatchObject({ state: 'checking', epoch: 1 });
+        expect(await listing(art(copy), 2)).toMatchObject({ state: 'checking', epoch: approvedCopy.epoch + 1 });
+        await prisma.discoverHold.deleteMany({ where: { sourceId: original } });
+      });
+
+      it('7: a status read says "not listed" for an approval that a release in its own snapshot has made stale (the release has not reached it yet), and "Checking" for a question asked after the release', async () => {
+        const original = await artifact(sara);
+        await listed(original, sara);
+        const copy = await copyOf(omar, original);
+        await listed(copy, omar);
+        await oldEndAndRestore(copy, (await prisma.artifact.findUniqueOrThrow({ where: { id: copy } })).publishedTitle!);
+        const through = real();
+        let reads = 0;
+        const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+          if (options && (options as { isolationLevel?: unknown }).isolationLevel) {
+            reads += 1;
+            // Universe's hold on the original was placed and released after the repair asked the question; its fan-out to the copy has not run
+            if (reads === 2)
+              return (async () => {
+                const tick = Number((await prisma.discoverClock.findUniqueOrThrow({ where: { id: 'release' } })).value);
+                await prisma.discoverHold.create({ data: { kind: 'artifact', key: original, sourceId: original, reason: 'policy', releasedAt: new Date(), releasedGen: tick + 1 } });
+                return through(fn, options);
+              })();
+          }
+          return through(fn, options);
+        }) as never);
+        try {
+          let status: Awaited<ReturnType<typeof discoverStatus>>;
+          try {
+            status = await discoverStatus(art(copy), at(3000));
+          } finally {
+            spy.mockRestore();
+          }
+          expect(reads).toBe(2);
+          expect(status).toMatchObject({ on: true, state: 'not_listed', version: 2 });
+          // Once nothing moves, the next step asks again, and the status says "Checking" for the question asked after the release
+          await reconcileMissing(500, at(3001));
+          expect((await discoverStatus(art(copy), at(3002))).state).toBe('checking');
+        } finally {
+          await prisma.discoverHold.deleteMany({ where: { sourceId: original } });
+        }
+      });
+
+      it('7: a live hold in the snapshot is said as "needs changes" with its reason even when the publication was ended and restored again since the repair; without the hold it is "not listed"', async () => {
+        for (const held of [true, false]) {
+          const original = await artifact(sara);
+          await listed(original, sara);
+          const copy = await copyOf(omar, original);
+          await listed(copy, omar);
+          const title = (await prisma.artifact.findUniqueOrThrow({ where: { id: copy } })).publishedTitle!;
+          await oldEndAndRestore(copy, title);
+          const through = real();
+          let reads = 0;
+          const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+            if (options && (options as { isolationLevel?: unknown }).isolationLevel) {
+              reads += 1;
+              if (reads === 2)
+                return (async () => {
+                  await oldEndAndRestore(copy, title);
+                  if (held) await prisma.discoverHold.create({ data: { kind: 'artifact', key: original, sourceId: original, reason: 'policy' } });
+                  return through(fn, options);
+                })();
+            }
+            return through(fn, options);
+          }) as never);
+          try {
+            let status: Awaited<ReturnType<typeof discoverStatus>>;
+            try {
+              status = await discoverStatus(art(copy), at(3000));
+            } finally {
+              spy.mockRestore();
+            }
+            expect(reads).toBe(2);
+            if (held) expect(status).toMatchObject({ on: true, state: 'needs_changes', version: 2, reason: expect.objectContaining({ code: 'policy' }) });
+            else expect(status).toMatchObject({ on: true, state: 'not_listed', version: 2, reason: null });
+          } finally {
+            await prisma.discoverHold.deleteMany({ where: { sourceId: original } });
+          }
+        }
+      });
+
+      it('8: a page that an older Orbit deletes leaves the same lines in the log as a delete by 0.5.8, and a delete by 0.5.8 writes each line once', async () => {
+        const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261216140000_discover_retirement_events/migration.sql'), 'utf8');
+        expect(statementsWithoutTimeout(sql)).toEqual([]);
+        const made = async () => {
+          const id = await artifact(sara);
+          await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+          await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+          const item = await prisma.discoverItem.findFirstOrThrow({ where: { artifactId: id } });
+          const asked = (await listing(art(id), 2))!;
+          expect(asked.state).toBe('checking');
+          return { id, item, asked };
+        };
+        const lines = async (itemId: string) => {
+          const events = await prisma.discoverEvent.findMany({ where: { itemId }, orderBy: { createdAt: 'asc' } });
+          return {
+            off: events.filter((event) => event.kind === 'listing' && (event.data as { to?: string }).to === 'off'),
+            deleted: events.filter((event) => event.kind === 'setting' && (event.data as { deleted?: boolean }).deleted === true),
+          };
+        };
+        // An older Orbit: the page is deleted by a statement that knows nothing about Discover (the item and its listings cascade away)
+        const older = await made();
+        await prisma.$executeRaw`DELETE FROM artifacts WHERE id = ${older.id}`;
+        expect(await prisma.discoverListing.count({ where: { itemId: older.item.id } })).toBe(0);
+        const fromOlder = await lines(older.item.id);
+        expect(fromOlder.off).toHaveLength(1);
+        expect(fromOlder.off[0]).toMatchObject({ listingId: older.asked.id, data: { version: 2, epoch: older.asked.epoch, from: 'checking', to: 'off', reason: 'unavailable' } });
+        expect(fromOlder.deleted).toHaveLength(1);
+        // 0.5.8: the step that deletes the page retires the item first; the database adds nothing to it
+        const current = await made();
+        await deleteArtifact(current.id, viewer(sara), ctx());
+        const fromCurrent = await lines(current.item.id);
+        expect(fromCurrent.off).toHaveLength(1);
+        expect(fromCurrent.off[0]).toMatchObject({ listingId: current.asked.id, data: { from: 'checking', to: 'off', reason: 'unavailable' } });
+        expect(fromCurrent.deleted).toHaveLength(1);
+        // A listing that was off already says nothing more when it goes
+        const quiet = await made();
+        await prisma.discoverListing.update({ where: { id: quiet.asked.id }, data: { state: 'off', reasonCode: 'unavailable' } });
+        await prisma.$executeRaw`DELETE FROM artifacts WHERE id = ${quiet.id}`;
+        expect((await lines(quiet.item.id)).off).toHaveLength(0);
+      });
+
       it('a wait for a signal from a transaction fails at once when the transaction fails first (it cannot start), or ends without giving the signal', async () => {
         const soon = <T,>(wait: Promise<T>) => Promise.race([wait.then(() => 'ready', (error) => (error as Error).message), new Promise<string>((resolve) => setTimeout(() => resolve('timed out'), 1000))]);
         expect(await soon(readyUnlessFailed(new Promise<void>(() => undefined), Promise.reject(new Error('the transaction could not start'))))).toBe('the transaction could not start');
@@ -3925,10 +4094,13 @@ const call = (method: string, url: string, body?: unknown) =>
 function statementsWithoutTimeout(sql: string): string[] {
   const from = sql.indexOf('-- backfill:start');
   const to = sql.indexOf('-- backfill:end');
-  // Comments (block and line) and function bodies are blanked (every offset stays where it was): a `;` in a comment or inside a `$$` body ends nothing.
-  // ONE pass reads all three, because what a marker means depends on where it stands: `/*` inside a line comment is text (the line comment ends at the newline), `--` inside a block comment is text, and so is either inside a `$$` body.
-  // PostgreSQL nests block comments: `/* a /* b */ c */` is ONE comment, so the depth is counted (a lazy pattern would end it at the first `*/` and show what follows)
+  // Comments (block and line) and dollar-quoted bodies are blanked (every offset stays where it was): a `;` in a comment or inside a function body ends nothing. Quoted text ('...' and "...") is kept as it is (the `'5s'` of a
+  // SET is read from it) with the characters that mean something outside it (`;`, `-`, `/`, `*`, `$`) made harmless.
+  // ONE pass reads all of it, because what a marker means depends on where it stands: `/*` inside a line comment is text (the line comment ends at the newline), `--` inside a block comment is text, `$$` inside a string is text,
+  // and so is anything inside a function body. PostgreSQL nests block comments: `/* a /* b */ c */` is ONE comment, so the depth is counted (a lazy pattern would end it at the first `*/` and show what follows).
+  // Known limits: no backslash escapes (E'...'), no `U&"..."`; none of the migrations uses them.
   const blank = (text: string) => text.replace(/[^\n]/g, ' ');
+  const harmless = (text: string) => text.replace(/[;\-/*$]/g, '_');
   let masked = '';
   for (let at = 0, depth = 0; at < sql.length; ) {
     if (depth > 0) {
@@ -3953,9 +4125,23 @@ function statementsWithoutTimeout(sql: string): string[] {
       const stop = end === -1 ? sql.length : end;
       masked += blank(sql.slice(at, stop));
       at = stop;
-    } else if (sql.startsWith('$$', at)) {
-      const end = sql.indexOf('$$', at + 2);
-      const stop = end === -1 ? sql.length : end + 2;
+    } else if (sql[at] === "'" || sql[at] === '"') {
+      // A quoted string or identifier ends at its closing quote; a doubled quote inside is a quote
+      const quote = sql[at];
+      let stop = at + 1;
+      while (stop < sql.length) {
+        if (sql[stop] === quote && sql[stop + 1] === quote) stop += 2;
+        else if (sql[stop] === quote) break;
+        else stop += 1;
+      }
+      stop = Math.min(stop + 1, sql.length);
+      masked += harmless(sql.slice(at, stop));
+      at = stop;
+    } else if (sql[at] === '$' && /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.test(sql.slice(at, at + 64)) && !/[A-Za-z0-9_$]/.test(sql[at - 1] ?? ' ')) {
+      // A dollar-quoted body ($$ ... $$, $fn$ ... $fn$) ends at the same tag
+      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(at, at + 64))![0];
+      const end = sql.indexOf(tag, at + tag.length);
+      const stop = end === -1 ? sql.length : end + tag.length;
       masked += blank(sql.slice(at, stop));
       at = stop;
     } else {

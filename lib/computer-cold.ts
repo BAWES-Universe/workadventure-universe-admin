@@ -697,13 +697,14 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
   }, 'restoring');
 }
 
-/** After a return that went well, on the newest copy, and a newer plain copy exists, the cold copies are not needed any more. Never throws. */
-export async function dropColdCopiesIfNewer(botId: string): Promise<void> {
+/** After a return that went well, on the newest copy, and a newer plain copy exists (its save began at `savedFrom`), the cold copies made before it are not needed any more. Never throws. */
+export async function dropColdCopiesIfNewer(botId: string, savedFrom: Date = new Date()): Promise<void> {
   try {
     const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { packedAt: true, returnedAt: true, machine: true } });
     if (!row || !row.returnedAt || row.machine === 'cold' || row.machine === 'packing' || row.machine === 'restoring') return;
     // Copies a return skipped for an older one are held (see `holdArchives`): `pruneArchives` leaves them, so this drops the others only
-    await pruneArchives(botId, null, new Date(), 0);
+    // Only the cold copies that existed when that save began: one a pack-away made since is newer than the save, and a return may be about to restore from it
+    await pruneArchives(botId, null, new Date(), 0, savedFrom);
   } catch (error) {
     console.error('[Computer] Could not drop old cold copies:', words(error));
   }
@@ -740,9 +741,10 @@ async function candidates(now: Date, days: number, take: number, idleOpen: boole
     },
     select: { botId: true, packTriedAt: true, packFailures: true },
     orderBy: [{ packTriedAt: { sort: 'asc', nulls: 'first' } }],
-    take,
+    // More than asked for: a row still in its longer backoff is dropped below, and must not hide an eligible one behind it (as idleCandidates does)
+    take: take * 5 + 20,
   });
-  const first = deleted.filter((row) => !row.packTriedAt || now.getTime() - row.packTriedAt.getTime() >= backoffMs(row.packFailures)).map((row) => row.botId);
+  const first = deleted.filter((row) => !row.packTriedAt || now.getTime() - row.packTriedAt.getTime() >= backoffMs(row.packFailures)).map((row) => row.botId).slice(0, take);
   // Until one computer has really come back from cold storage in production, idle computers are not packed: only a deleted Brick's (see coldReturnProven)
   if (first.length >= take || !idleOpen) return first.slice(0, take);
   return [...first, ...(await idleCandidates(now, days, take - first.length, first))];
