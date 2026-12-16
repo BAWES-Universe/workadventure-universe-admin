@@ -78,6 +78,8 @@ export class ColdError extends Error {
 }
 
 const words = (error: unknown) => (error instanceof Error ? error.message : 'unknown').replace(/\s+/g, ' ').slice(0, 180);
+/** The most pages of candidates one sweep reads (a page is a few dozen computers): a sweep never walks the whole table behind computers that keep failing; the next sweep starts again from the front. */
+const MAX_CANDIDATE_PAGES = 20;
 const backoffMs = (failures: number) => Math.min(DAY, 30 * MIN * 2 ** Math.min(Math.max(failures, 1) - 1, 6));
 
 /**
@@ -734,7 +736,7 @@ async function candidates(now: Date, days: number, take: number, idleOpen: boole
   // Page by page, past the computers still in their (longer) backoff, until enough that can be tried were found or there are no more: a computer that keeps failing never hides one behind it, however many there are
   const first: string[] = [];
   const pageSize = take * 5 + 20;
-  for (let offset = 0; first.length < take; offset += pageSize) {
+  for (let page = 0, offset = 0; first.length < take && page < MAX_CANDIDATE_PAGES; page++, offset += pageSize) {
     const page = await prisma.brickComputer.findMany({
       where: {
         machine: { in: ['resting', 'stopped'] },
@@ -877,7 +879,7 @@ async function idleCandidates(now: Date, days: number, take: number, skip: strin
   const before = new Date(now.getTime() - days * DAY);
   const idle: string[] = [];
   const pageSize = take * 5 + 20;
-  for (let offset = 0; idle.length < take; offset += pageSize) {
+  for (let page = 0, offset = 0; idle.length < take && page < MAX_CANDIDATE_PAGES; page++, offset += pageSize) {
     const rows = await prisma.brickComputer.findMany({
       where: {
         machine: { in: ['resting', 'stopped'] },
@@ -993,9 +995,10 @@ export async function coldStep(provider: ComputerProvider | null, now: Date = ne
     for (const row of await prisma.computerArchive.findMany({ where: { state: { in: ['superseded', 'failed', 'staging'] } }, distinct: ['botId'], select: { botId: true }, take: 50 })) {
       await pruneArchives(row.botId, null, now);
     }
-    // A plain save's clean-up that found the Brick's row held (or failed) left its older cold copies: a Brick whose computer is awake and was saved plainly AFTER a verified cold copy was made has no use for that copy. Held copies and
-    // copies a pack-away made after the save are left by the clean-up itself (`createdBefore`)
-    const saved = await prisma.$queryRaw<Array<{ bot_id: string; files_saved_at: Date }>>(Prisma.sql`SELECT DISTINCT c."bot_id", c."files_saved_at" FROM "computer_archives" a JOIN "brick_computers" c ON c."bot_id" = a."bot_id" WHERE a."state" = 'verified' AND c."machine" IN ('working', 'resting', 'stopped') AND c."returned_at" IS NOT NULL AND c."files_saved_at" IS NOT NULL AND a."created_at" < c."files_saved_at" LIMIT 50`);
+    // A plain save's clean-up that found the Brick's row held (or failed) left its older cold copies: a Brick whose computer is awake and was saved plainly AFTER its return (`files_saved_at` later than `returned_at`: a return with no
+    // save since has nothing to replace) and after a verified cold copy was made has no use for that copy. Copies that are held are not looked for (a Brick whose only old copies are held would fill every sweep), and
+    // the clean-up itself leaves copies made after the save. In a fixed order, so the same fifty are not the only ones looked at
+    const saved = await prisma.$queryRaw<Array<{ bot_id: string; files_saved_at: Date }>>(Prisma.sql`SELECT DISTINCT c."bot_id", c."files_saved_at" FROM "computer_archives" a JOIN "brick_computers" c ON c."bot_id" = a."bot_id" WHERE a."state" = 'verified' AND c."machine" IN ('working', 'resting', 'stopped') AND c."returned_at" IS NOT NULL AND c."files_saved_at" IS NOT NULL AND c."files_saved_at" > c."returned_at" AND a."created_at" < c."files_saved_at" AND NOT EXISTS (SELECT 1 FROM "app_settings" h WHERE h."key" = 'cold-hold:' || a."bot_id" AND h."value" -> 'ids' @> to_jsonb(a."id")) ORDER BY c."bot_id" LIMIT 50`);
     for (const one of saved) await dropColdCopiesIfNewer(one.bot_id, one.files_saved_at);
     // Copies of a Brick that no longer has a computer record were left by a pack-away that met its Brick's purge: a Brick that is gone keeps nothing
     const orphans = await prisma.$queryRaw<Array<{ bot_id: string }>>(Prisma.sql`SELECT DISTINCT a."bot_id" FROM "computer_archives" a WHERE NOT EXISTS (SELECT 1 FROM "brick_computers" c WHERE c."bot_id" = a."bot_id") LIMIT 50`);

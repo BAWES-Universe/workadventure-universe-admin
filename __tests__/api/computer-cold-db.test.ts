@@ -2071,6 +2071,35 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(await prisma.computerArchive.count({ where: { id: after.id, state: 'verified' } })).toBe(1);
     });
 
+    it('the sweep\'s look for cold copies a save left is not filled by Bricks whose old copies are HELD: fifty of them do not starve the one that needs it', async () => {
+      const bricks = [];
+      for (let i = 0; i < 52; i++) bricks.push(await idleBrick());
+      bricks.sort((a, b) => (a.botId < b.botId ? -1 : 1));
+      const target = bricks[bricks.length - 1];
+      const copies = new Map<string, string>();
+      for (const brick of bricks) {
+        const copy = await storeArchive(brick.botId, new Response('copy').body as ReadableStream<Uint8Array>);
+        await markVerified(copy.id, 5);
+        copies.set(brick.botId, copy.id);
+        await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'working', returnedAt: new Date(Date.now() - 60_000), filesSavedAt: new Date(Date.now() + 60_000) } });
+        // Every Brick but the target holds its copy (a return that used an older copy leaves the newer one held)
+        if (brick !== target) await prisma.appSetting.create({ data: { key: coldHoldKey(brick.botId), value: { ids: [copy.id], at: new Date().toISOString() } } });
+      }
+      await coldStep(provider, new Date());
+      expect(await prisma.computerArchive.count({ where: { id: copies.get(target.botId) } })).toBe(0);
+      expect(await prisma.computerArchive.count({ where: { id: { in: bricks.filter((b) => b !== target).map((b) => copies.get(b.botId)!) }, state: 'verified' } })).toBe(51);
+    }, 120_000);
+
+    it('the sweep drops nothing for a Brick that came back from cold storage and has not been saved plainly since: its copies are the ones it came from', async () => {
+      const brick = await idleBrick();
+      const copy = await storeArchive(brick.botId, new Response('copy').body as ReadableStream<Uint8Array>);
+      await markVerified(copy.id, 5);
+      // The save stamp is the one the pack-away wrote (before the return)
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'working', filesSavedAt: new Date(Date.now() + 60_000), returnedAt: new Date(Date.now() + 120_000) } });
+      await coldStep(provider, new Date());
+      expect(await prisma.computerArchive.count({ where: { id: copy.id, state: 'verified' } })).toBe(1);
+    });
+
     it('a clean-up that looked at the computer before a return claimed it, and reaches the copy only after, takes nothing: the copy the return reads is not superseded under it', async () => {
       const brick = await idleBrick();
       await packAway(brick.botId, provider, NOW);
