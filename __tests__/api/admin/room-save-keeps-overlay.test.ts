@@ -10,7 +10,7 @@ const mockLock = jest.fn();
 const mockHeldLocks = new Set<string>();
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findUnique: jest.fn(), update: jest.fn(), create: jest.fn() },
+    room: { findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn(), create: jest.fn() },
     world: { findUnique: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     worldMember: { findFirst: jest.fn() },
@@ -91,6 +91,7 @@ const save = (body: Record<string, unknown>) =>
 
 let storage: ReturnType<typeof fakeMapStorage>;
 let existing: ReturnType<typeof roomRow>;
+let lastSaved: ReturnType<typeof roomRow> | undefined;
 const realFetch = global.fetch;
 
 beforeEach(() => {
@@ -106,11 +107,23 @@ beforeEach(() => {
 
   existing = roomRow();
   // The room by id is the existing row; a lookup by (world, slug) finds no other room, so a rename is allowed.
+  lastSaved = undefined;
   db.room.findUnique
     .mockReset()
-    .mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? existing : null));
+    .mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
+      if (!where.id) return null;
+      // A look at the map link alone (just before the file is synchronised) sees the latest saved row.
+      return select?.mapUrl ? { mapUrl: (lastSaved ?? existing).mapUrl } : existing;
+    });
   // The saved row is the existing row with the sent changes applied, as the database would return it.
-  db.room.update.mockReset().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({ ...existing, ...data }));
+  db.room.update.mockReset().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
+    lastSaved = { ...existing, ...data } as typeof existing;
+    return lastSaved;
+  });
+  db.room.updateMany.mockReset().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
+    lastSaved = { ...(lastSaved ?? existing), ...data } as typeof existing;
+    return { count: 1 };
+  });
   db.world.findUnique.mockReset().mockResolvedValue({ id: 'world-1', slug: 'main', universe: { id: 'uni-1', slug: 'acme', ownerId: 'owner-1' } });
   db.room.create.mockReset().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({ ...existing, ...data, id: 'room-2' }));
   db.roomTemplateMap.findUnique.mockReset();
@@ -778,11 +791,38 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     db.roomTemplateMap.findUnique.mockResolvedValue({ id: TEMPLATE_ID, isActive: true, mapUrl: NEW_MAP });
     const response = await save({ description: 'Template room, new words' });
     expect(response.status).toBe(200);
-    expect(db.roomTemplateMap.findUnique).toHaveBeenCalledWith({ where: { id: TEMPLATE_ID } });
-    expect(db.room.update).toHaveBeenCalledWith(
-      expect.objectContaining({ data: { description: 'Template room, new words', mapUrl: NEW_MAP } })
-    );
+    expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: { description: 'Template room, new words' } }));
+    // The link is refreshed after the save, and only if the room is still exactly as that save left it.
+    expect(db.room.updateMany).toHaveBeenCalledWith({
+      where: { id: 'room-1', templateMapId: TEMPLATE_ID, mapUrl: OLD_MAP },
+      data: { mapUrl: NEW_MAP },
+    });
     expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP)); // map link swapped, items kept
+  });
+
+  it('a switch to a custom map that commits while a template save is running is not overwritten by the template (Opus M1 P1 on #1116)', async () => {
+    existing = roomRow({ templateMapId: TEMPLATE_ID });
+    db.roomTemplateMap.findUnique.mockResolvedValue({ id: TEMPLATE_ID, isActive: true, mapUrl: NEW_MAP });
+    // By the time the refresh runs, the room has left its template: nothing matches the condition, nothing is written.
+    db.room.updateMany.mockResolvedValue({ count: 0 });
+    const response = await save({ description: 'Template room, new words' });
+    expect(response.status).toBe(200);
+    expect(db.room.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ templateMapId: TEMPLATE_ID, mapUrl: OLD_MAP }) })
+    );
+    expect(storage.read(WAM_PATH)).toEqual(furnished()); // the file keeps the room's own map
+  });
+
+  it('a save does not put an older map in the file when the map changed while the save was running (Opus L1 P2 on #1116)', async () => {
+    // This save was written when the room still had the old map; before the file is synchronised another save changes it.
+    const base = existing;
+    db.room.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
+      lastSaved = { ...base, ...data, mapUrl: NEW_MAP } as typeof existing; // the other save landed first
+      return { ...base, ...data }; // what this save returned still shows the old map
+    });
+    const response = await save({ description: 'Only the words change' });
+    expect(response.status).toBe(200);
+    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP)); // the file follows the room as it is now
   });
 
   it('a template room whose template is gone or switched off keeps its map link and the save still works', async () => {

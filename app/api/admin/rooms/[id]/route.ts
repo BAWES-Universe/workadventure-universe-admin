@@ -469,13 +469,8 @@ export async function PATCH(
     } else if (data.mapUrl !== undefined) {
       // If templateMapId is not provided but mapUrl is, use the provided mapUrl
       mapUrl = data.mapUrl || undefined;
-    } else if (existing.templateMapId) {
-      // A template room takes its template's current map link on every save, as it did when the form sent the template
-      // each time. The template is the one the room has now, never one the form remembers (Opus on Orbit #1116).
-      const roomsTemplate = await prisma.roomTemplateMap.findUnique({ where: { id: existing.templateMapId } });
-      if (roomsTemplate?.isActive) mapUrl = roomsTemplate.mapUrl;
     }
-    // If neither the template nor a map link applies, mapUrl stays undefined (won't update)
+    // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
     
     // A name is written only when it really changes. The details form sends the name it read on every save, and writing
     // that back would move a room that was renamed meanwhile back to its old address without any of the rename checks
@@ -596,6 +591,25 @@ export async function PATCH(
     }
 
     if (!room) room = await saveRoom();
+
+    // A template room takes its template's current map link on a save that does not send the map, as it did when the
+    // form sent the template every time. This happens AFTER the save and only if the room is still exactly as that save
+    // left it (same template, same link): a switch to a custom map that committed meanwhile is never overwritten
+    // (Opus on Orbit #1116).
+    let refreshedFromTemplate = false;
+    if (existing.templateMapId && data.templateMapId === undefined && data.mapUrl === undefined) {
+      const roomsTemplate = await prisma.roomTemplateMap.findUnique({ where: { id: existing.templateMapId } });
+      if (roomsTemplate?.isActive && roomsTemplate.mapUrl !== room.mapUrl) {
+        const moved = await prisma.room.updateMany({
+          where: { id: room.id, templateMapId: existing.templateMapId, mapUrl: room.mapUrl },
+          data: { mapUrl: roomsTemplate.mapUrl },
+        });
+        if (moved.count === 1) {
+          room = { ...room, mapUrl: roomsTemplate.mapUrl };
+          refreshedFromTemplate = true;
+        }
+      }
+    }
     
     // Keep the room's editable layer (its WAM file in map-storage) in line with the saved room.
     // Saving details must never replace what people placed in the map editor (#1109): the file is only written when the
@@ -605,7 +619,7 @@ export async function PATCH(
     // Any save checks the file, not only one that carries the map: the form sends only what changed, so a map swap that
     // failed at storage is finished by the next save of anything (the check writes nothing when the file already points
     // at the room's map).
-    if (room.mapUrl && (mapUrl !== undefined || slugChanged || Object.keys(updateData).length > 0)) {
+    if (room.mapUrl && (mapUrl !== undefined || slugChanged || refreshedFromTemplate || Object.keys(updateData).length > 0)) {
       const publicMapStorageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
       const mapStorageApiToken = process.env.MAP_STORAGE_API_TOKEN;
       const playUrl = process.env.PLAY_URL;
@@ -627,12 +641,15 @@ export async function PATCH(
           
           const wamPath = getWamPath(domain, room.world.universe.slug, room.world.slug, room.slug);
           const computedWamUrl = getWamUrl(domain, room.world.universe.slug, room.world.slug, room.slug, publicMapStorageUrl);
+          // The map the room has right now: a map change that committed since this save was written must not be undone
+          // in the file by this save (Opus on Orbit #1116).
+          const current = await prisma.room.findUnique({ where: { id: room.id }, select: { mapUrl: true } });
           const synced = await syncRoomWam({
             publicMapStorageUrl,
             apiToken: mapStorageApiToken,
             playUrl,
             wamPath,
-            mapUrl: room.mapUrl,
+            mapUrl: current?.mapUrl || room.mapUrl,
           });
           
           if (synced === 'skipped') {
