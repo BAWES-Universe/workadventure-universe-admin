@@ -6,6 +6,7 @@ const stored = new Map<string, Buffer>();
 // The signal each copy into place was sent with (a copy that is not bounded could land after the row that names it was taken)
 const copySignals: Array<AbortSignal | undefined> = [];
 const deleteSignals: Array<AbortSignal | undefined> = [];
+const getSignals: Array<AbortSignal | undefined> = [];
 // Bodies a test hands out for a key to read (a download that is still coming)
 const openBodies = new Map<string, Readable>();
 let abortCalled = false;
@@ -37,6 +38,7 @@ jest.mock('@/lib/artifact-storage', () => ({
     s3: {
       send: async (command: { input: { Key: string; CopySource?: string } }, options?: { abortSignal?: AbortSignal }) => {
         const kind = command.constructor.name;
+        if (kind === 'GetObjectCommand') getSignals.push(options?.abortSignal);
         if (kind === 'CopyObjectCommand') {
           if (failCopy) throw new Error('bucket could not copy');
           copySignals.push(options?.abortSignal);
@@ -100,6 +102,7 @@ beforeEach(() => {
   stored.clear();
   copySignals.length = 0;
   deleteSignals.length = 0;
+  getSignals.length = 0;
   abortCalled = false;
   failUpload = false;
   failCopy = false;
@@ -124,6 +127,30 @@ describe('opening a stored copy', () => {
     const error = await openSealedStream('computer-cold/bot-1/none').catch((caught) => caught);
     expect(error).not.toBeInstanceOf(SavedCopyMissing);
     expect(error).toMatchObject({ name: 'NoSuchBucket' });
+  });
+});
+
+describe('opening a stored copy: the request and the response are let go', () => {
+  it('sends the signal it was given with the request, so a caller that gives up on the answer ends the request (and its socket)', async () => {
+    const give = new AbortController();
+    await openSealedStream('computer-cold/bot-1/none', give.signal).catch(() => undefined);
+    expect(getSignals).toEqual([give.signal]);
+    await openSealedStream('computer-cold/bot-1/none').catch(() => undefined);
+    expect(getSignals[1]).toBeUndefined();
+  });
+
+  it('lets go of the response when the bucket answered but the copy cannot be opened (no key to open it with)', async () => {
+    const body = new Readable({ read() {} });
+    openBodies.set('computer-cold/bot-1/x', body);
+    const key = process.env.ENCRYPTION_KEY;
+    delete process.env.ENCRYPTION_KEY;
+    try {
+      await expect(openSealedStream('computer-cold/bot-1/x')).rejects.toThrow('ENCRYPTION_KEY');
+    } finally {
+      process.env.ENCRYPTION_KEY = key;
+      openBodies.delete('computer-cold/bot-1/x');
+    }
+    expect(body.destroyed).toBe(true);
   });
 });
 
