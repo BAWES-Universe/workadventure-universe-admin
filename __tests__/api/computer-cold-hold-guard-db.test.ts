@@ -47,6 +47,18 @@ run('a held cold copy against an older clean-up', () => {
     await prisma.appSetting.deleteMany({ where: { key: { in: bots.map(coldHoldKey) } } });
   });
 
+  it('the trigger is the one the old take meets: before an update of state on the archives table, for each row, only for the step to superseded, by the guard function', async () => {
+    const [{ def }] = await prisma.$queryRaw<Array<{ def: string }>>`SELECT pg_get_triggerdef(t.oid) AS def FROM pg_trigger t WHERE t.tgname = 'computer_archives_keep_held' AND t.tgrelid = 'computer_archives'::regclass AND NOT t.tgisinternal`;
+    expect(def).toContain('BEFORE UPDATE OF state ON public.computer_archives');
+    expect(def).toContain('FOR EACH ROW');
+    expect(def).toContain("new.state)::text = 'superseded'::text");
+    expect(def).toContain("old.state)::text IS DISTINCT FROM 'superseded'::text");
+    expect(def).toContain('EXECUTE FUNCTION computer_archives_keep_held()');
+    // Only one such trigger, and it is enabled
+    const rows = await prisma.$queryRaw<Array<{ enabled: string }>>`SELECT tgenabled::text AS enabled FROM pg_trigger WHERE tgname = 'computer_archives_keep_held' AND NOT tgisinternal`;
+    expect(rows).toEqual([{ enabled: 'O' }]);
+  });
+
   it('the old take answers 0 rows for a held copy and changes nothing, without an error; a copy that is not held is taken as before', async () => {
     const {
       botId,

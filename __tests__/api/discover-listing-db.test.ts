@@ -3360,6 +3360,26 @@ run('Discover listing core, in a real database', () => {
         await askedAgain(id);
       });
 
+      it('a listing that is held and goes through an end nobody saw stays as it is: its counter moves, and the log gets no line', async () => {
+        const { id, title } = await approved();
+        const listed = (await listing(art(id), 2))!;
+        expect(await holdListing(listed.id, 'policy', omar.id, at(10))).toBe(true);
+        const held = (await listing(art(id), 2))!;
+        expect(held).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+        const lines = () => prisma.discoverEvent.count({ where: { itemId: held.itemId, kind: 'listing' } });
+        const before = await lines();
+        await oldUnpublish(id);
+        await oldPublish(id, 2, title);
+        await prisma.$transaction((tx) => reconcileDiscover(tx, art(id), { now: at(3000) }));
+        const after = (await listing(art(id), 2))!;
+        expect(after).toMatchObject({ state: 'needs_changes', reasonCode: 'policy', epoch: held.epoch });
+        expect(after.gateGen).toBeGreaterThan(held.gateGen);
+        expect(await lines()).toBe(before);
+        // And it still comes back as a question when the hold goes
+        expect(await releaseHold(held.id, omar.id, at(3001))).toBe(true);
+        expect(await listing(art(id), 2)).toMatchObject({ state: 'checking' });
+      });
+
       it('another version published and then this one again, and a title changed and put back', async () => {
         const { id, title } = await approved();
         await oldPublish(id, 3, title);

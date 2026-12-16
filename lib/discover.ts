@@ -503,7 +503,8 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
       // A check's own verdict on this very title stays what it is under the hold (and comes back when the hold goes); one for another title
       // does not apply any more and is dropped
       const keepsVerdict = !!current.heldReason && current.shownTitle === candidate.title;
-      if (current.state !== 'needs_changes' || current.reasonCode !== reason || (!keepsVerdict && (current.shownTitle !== candidate.title || current.heldReason))) {
+      // (an interrupted listing is treated as Off here, so what it was really is read from `found`: one that was already held for this reason stays as it is)
+      if (found!.state !== 'needs_changes' || current.reasonCode !== reason || (!keepsVerdict && (current.shownTitle !== candidate.title || current.heldReason))) {
         const held = await tx.discoverListing.update({
           where: { id: current.id },
           data: {
@@ -537,7 +538,9 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     started = await tx.discoverListing.create({ data: { itemId: item.id, versionNumber: desired, state: 'checking', epoch: 1, shownTitle: candidate.title, checkQueuedAt: now, askedGen: tick, gateGen: gate } });
     await logListing(tx, item, started, null, 'checking', null, actorId);
   } else if (current.state === 'off' && current.heldReason && current.shownTitle === candidate.title && isNeedsChangesReason(current.heldReason)) {
-    // The same version with the same title that was held back: it comes back held, not as a new question
+    // The same version with the same title that was held back: it comes back held, not as a new question (one that was held for this very reason
+    // and only went through an end nobody saw has nothing to change: its counter is already written, and the log gets no line)
+    if (interrupted && found!.state === 'needs_changes' && found!.reasonCode === current.heldReason) return;
     const held = await tx.discoverListing.update({ where: { id: current.id }, data: { state: 'needs_changes', reasonCode: current.heldReason, checkQueuedAt: null, askedGen: null, gateGen: gate, listedAt: null } });
     await logListing(tx, item, held, found!.state, 'needs_changes', current.heldReason, actorId);
   } else if (current.state === 'off' || current.shownTitle !== candidate.title) {
