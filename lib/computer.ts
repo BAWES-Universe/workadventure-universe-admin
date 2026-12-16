@@ -58,6 +58,9 @@ import {
   AFTER_TAKE_OVER,
   HOLDS_MACHINE,
   PERSON_ONLY,
+  PREVIOUS_ATTEMPT,
+  previousAttemptId,
+  screenHeldByPerson,
   outwardWait,
   costOfSeconds,
   givenBackJob,
@@ -151,6 +154,8 @@ export interface JobView {
   files: string[];
 }
 
+type ViewedJob = JobView & { continuesJobId: string | null; screenHeldByPerson: boolean };
+
 export interface ComputerView {
   /** False on a server with no computer provider: nothing is made and the page says computers are not open yet. */
   available: boolean;
@@ -158,12 +163,12 @@ export interface ComputerView {
   on: boolean;
   machine: MachineState;
   /** The job that has the machine (running, or waiting for its person); null when it rests. */
-  job: JobView | null;
+  job: ViewedJob | null;
   /**
    * Jobs in line behind it, or waiting for the person's allowance. ORDER (a contract with the game, GPT eighth note E2): the order the line is taken, NOT by age: highest queue rank first, then OLDEST asked first. A caller that
    * wants "newest first" sorts by each job's `askedAt` itself. Every job here, and `job`, carries `askedAt`.
    */
-  queued: JobView[];
+  queued: ViewedJob[];
   /** The person's month for computers: the share left (0 to 1), or null when no allowance is set up yet. Never a count or a price. */
   month: { leftFraction: number; unlimited: boolean; endsAt: Date } | null;
   files: { bytes: number; savedAt: Date | null; /** What was on the computer when its last job ended; null until one has. */ list: FilesList | null };
@@ -291,20 +296,30 @@ async function monthOfPerson(personId: string, now: Date): Promise<ComputerView[
 export async function computerView(botId: string, ownerId: string, now: Date = new Date()): Promise<ComputerView | null> {
   if (!(await brickOf(botId, ownerId))) return null;
   const available = getComputerProvider() !== null;
-  const row = await prisma.brickComputer.findUnique({ where: { botId } });
-  // In the order the line is taken (paused jobs keep their place in it): the highest rank first, then the oldest
-  const jobs = await prisma.computerJob.findMany({
-    where: { botId, status: { in: ['running', 'waiting', 'queued'] } },
-    orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
-    include: JOB_INCLUDE,
+  // A hand-back between the two reads must not combine an old screen grant and a different job.
+  const [row, jobs] = await prisma.$transaction(
+    [
+      prisma.brickComputer.findUnique({ where: { botId } }),
+      prisma.computerJob.findMany({
+        where: { botId, personId: ownerId, status: { in: ['running', 'waiting', 'queued'] } },
+        orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
+        include: { ...JOB_INCLUDE, continues: PREVIOUS_ATTEMPT },
+      }),
+    ],
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
+  const viewed = (job: (typeof jobs)[number]): ViewedJob => ({
+    ...jobView(job),
+    continuesJobId: previousAttemptId(job.continues, botId, ownerId),
+    screenHeldByPerson: screenHeldByPerson(job, row?.controlState),
   });
   const holding = jobs.find((job) => HOLDS_MACHINE.includes(job.status as never)) ?? null;
   return {
     available,
     on: !!row && row.enabled,
     machine: (row?.machine ?? 'none') as MachineState,
-    job: holding ? jobView(holding) : null,
-    queued: jobs.filter((job) => job.status === 'queued').map(jobView),
+    job: holding ? viewed(holding) : null,
+    queued: jobs.filter((job) => job.status === 'queued').map(viewed),
     month: row?.enabled ? await monthOfPerson(ownerId, now) : null,
     files: { bytes: toNumber(row?.filesBytes), savedAt: row?.filesSavedAt ?? null, list: readFilesList(row?.filesList) },
     restoredFrom: row?.restoredFrom ?? null,
