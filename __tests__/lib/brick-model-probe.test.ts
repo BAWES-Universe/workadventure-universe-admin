@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { checkPublicHttpsUrl, safeRequest } from '@/lib/ai-key-fetch';
 import { keyModels, noToolsWords } from '@/lib/ai-key-model-list';
 import { decryptApiKey } from '@/lib/encryption';
-import { allowKeyAttempt } from '@/lib/ai-key-models';
+import { allowKeyAttempt, probeChat } from '@/lib/ai-key-models';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findUnique: jest.fn() } } }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn() }));
@@ -53,7 +53,7 @@ it('follows the specific redirect with the same tool and checked address, withou
   });
 });
 
-it.each([[400, 'does not support tools'], [404, 'No endpoints found that support tool use'], [422, 'bad request']])(
+it.each([[400, 'does not support tools'], [422, 'bad request']])(
   'shows the existing words when only the tool is refused (%s)', async (status, message) => {
     post.mockResolvedValueOnce(reply(Number(status), String(message)));
     expect(await pick()).toBe(noToolsWords('sample'));
@@ -61,6 +61,77 @@ it.each([[400, 'does not support tools'], [404, 'No endpoints found that support
     expect(post.mock.calls[1][1].body.tools).toBeUndefined();
   }
 );
+
+it('keeps the normal 404 result even if the provider mentions tool endpoints', async () => {
+  post.mockResolvedValueOnce(reply(404, 'No endpoints found that support tool use'));
+  expect(await pick()).toContain('no longer has the model sample');
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+describe('one time budget per pick', () => {
+  beforeEach(() => { jest.useFakeTimers(); });
+  afterEach(() => { jest.useRealTimers(); });
+
+  it.each([redirect, 'enable_thinking', 'request refused'])('uses only the remaining time after %s', async message => {
+    post.mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(7_000);
+      return reply(400, message);
+    });
+    const result = await pick();
+    expect(result).toBe(message === 'request refused' ? noToolsWords('sample') : null);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls[0][1].timeoutMs).toBe(30_000);
+    expect(post.mock.calls[1][1].timeoutMs).toBe(23_000);
+    if (message === redirect) expect(post.mock.calls[1][0].url.pathname).toBe('/v1/responses');
+    if (message === 'enable_thinking') expect(post.mock.calls[1][1].body.enable_thinking).toBe(false);
+  });
+
+  it.each([redirect, 'enable_thinking', 'request refused'])('does not send another request at the deadline after %s', async message => {
+    post.mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(30_000);
+      return reply(400, message);
+    });
+    expect(await pick()).toContain('didn’t answer');
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('respects a shorter caller timeout when redirecting a standalone tool check', async () => {
+    post.mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(4_000);
+      return reply(422, redirect);
+    });
+    expect(await probeChat({ kind: 'openai', model: 'sample', withTool: true, timeoutMs: 12_000 })).toEqual({ ok: true });
+    expect(post.mock.calls.map(([, options]) => options.timeoutMs)).toEqual([12_000, 8_000]);
+    expect(post.mock.calls[1][0].url.pathname).toBe('/v1/responses');
+  });
+
+  it('stops before resolving another address if the model list used the remaining time', async () => {
+    (keyModels as jest.Mock).mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(30_000);
+      return { ok: true, listed: true, models: ['sample'], facts: {} };
+    });
+    expect(await pick()).toContain('didn’t answer');
+    expect(checkPublicHttpsUrl).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('deducts address checks and all earlier requests from the own-computer budget', async () => {
+    find.mockResolvedValue({ ...key, settings: { kind: 'ollama' }, endpoint: 'https://server.example', apiKeyEncrypted: null });
+    (checkPublicHttpsUrl as jest.Mock).mockImplementation(async (address: string) => {
+      jest.advanceTimersByTime(1_000);
+      return { url: new URL(address), addresses: ['checked'] };
+    });
+    post.mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(10_000);
+      return reply(400, 'enable_thinking');
+    }).mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(5_000);
+      return reply(400, 'bad request');
+    });
+    expect(await pick()).toBe(noToolsWords('sample'));
+    expect(post.mock.calls.map(([, options]) => options.timeoutMs)).toEqual([119_000, 109_000, 103_000]);
+  });
+});
 
 it('keeps a listed model that refuses both tiny requests, but requires a reply for a typed model', async () => {
   post.mockResolvedValue(reply(400, 'max_tokens too small'));

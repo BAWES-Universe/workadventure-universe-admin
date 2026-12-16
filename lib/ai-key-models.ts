@@ -298,14 +298,19 @@ export async function probeModels(input: KeyTargetInput & { apiKey?: unknown }):
  * `noList`: the provider has no model list, so its words must not say it lists its models. `withTool`: the reply offers one
  * tool, as a bot's reply always does, since a provider can refuse a model only when tools come with the call. `status`: the
  * HTTP status when the provider answered with an error (absent when nobody answered in time). `timeoutMs`: waits no longer
- * than this, when it is shorter than the provider's usual wait.
+ * than this, when it is shorter than the provider's usual wait. A Brick pick passes the same start time to both
+ * checks so the comparison cannot restart the clock.
  */
-export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; model: string; noList?: boolean; withTool?: boolean; timeoutMs?: number }): Promise<{ ok: true } | { ok: false; message: string; reason: ProbeFailure; status?: number }> {
+export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; model: string; noList?: boolean; withTool?: boolean; timeoutMs?: number; startedAt?: number }): Promise<{ ok: true } | { ok: false; message: string; reason: ProbeFailure; status?: number }> {
   const resolved = keyTarget(input);
   if (!resolved.ok) return { ...resolved, reason: 'other' };
   const { info, modelsUrl } = resolved.target;
   const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
   if (apiKey && !KEY_CHARACTERS.test(apiKey)) return { ok: false, message: KEY_LOOKS_WRONG, reason: 'other' };
+  const timeoutMs = Math.min(info.group === 'own-computer' ? 120_000 : 30_000, input.timeoutMs ?? Infinity);
+  const unreachable = { ok: false, reason: 'unreachable', message: `${info.label} didn’t answer. Try again in a moment.` } as const;
+  let deadline = input.startedAt === undefined ? undefined : input.startedAt + timeoutMs;
+  if (deadline !== undefined && Date.now() >= deadline) return unreachable;
   let checked;
   try {
     checked = await checkPublicHttpsUrl(`${modelsUrl.replace(/\/models$/, '')}${chatPath(info)}`);
@@ -313,9 +318,12 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
     if (error instanceof AddressError) return { ok: false, message: ADDRESS_PROBLEM_TEXT[error.problem], reason: error.problem === 'unresolved' ? 'unreachable' : 'other' };
     return { ok: false, message: 'That address can’t be used.', reason: 'other' };
   }
-  const started = Date.now();
-  const timeoutMs = Math.min(info.group === 'own-computer' ? 120_000 : 30_000, input.timeoutMs ?? Infinity);
-  const ask = (extra: Record<string, unknown>, responses?: { remaining: number }) => {
+  const ask = (extra: Record<string, unknown>, responses = false) => {
+    const now = Date.now();
+    // Standalone key checks start their existing HTTP budget here. A picker already started its clock.
+    deadline ??= now + timeoutMs;
+    const remaining = Math.min(timeoutMs, deadline - now);
+    if (remaining <= 0) return { ok: false, reason: 'timeout' } as const;
     // Keep the checked host and pinned addresses. Never use an address from an error.
     const target = responses ? { ...checked, url: new URL(checked.url.href) } : checked;
     if (responses) target.url.pathname = target.url.pathname.replace(/\/chat\/completions$/, '/responses');
@@ -323,7 +331,7 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
       method: 'POST',
       headers: authHeaders(info, apiKey),
       body: responses ? responsesProbeBody(input.model) : { ...chatProbeBody(info, input.model, { withTool: input.withTool }), ...extra },
-      timeoutMs: responses?.remaining ?? timeoutMs,
+      timeoutMs: remaining,
       maxBytes: 200_000,
     });
   };
@@ -333,30 +341,26 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
   if (input.withTool && info.providerType === 'openai' && !isTypedEndpoint(info, resolved.target.endpoint) &&
       result.ok && (result.status === 400 || result.status === 422) &&
       /function tools with reasoning_effort are not supported [^\n]*\/chat\/completions\.\s+to use function tools, use \/v1\/responses\b/i.test(errorWords(result.body))) {
-    const remaining = timeoutMs - (Date.now() - started);
-    if (remaining <= 0) return { ok: false, reason: 'unreachable', message: `${info.label} didn’t answer. Try again in a moment.` };
     redirected = true;
-    result = await ask({}, { remaining });
+    result = await ask({}, true);
   }
   // Alibaba's thinking models (open-source Qwen3 among them) refuse a non-streaming reply unless thinking is off. The bot server
   // handles that the same way when it asks for one-shot replies; the check must not call such a model broken.
   if (!redirected && result.ok && result.status === 400 && /enable_thinking/i.test(result.body)) result = await ask({ enable_thinking: false });
-  if (!result.ok) return { ok: false, reason: 'unreachable', message: `${info.label} didn’t answer. Try again in a moment.` };
+  if (!result.ok) return unreachable;
   if (result.status >= 200 && result.status < 300) return { ok: true };
   if (keyRefused(info, result.status, result.body)) return { ok: false, reason: 'rejected', status: result.status, message: `${info.label} didn’t accept this key.` };
   if (result.status === 429 || result.status === 529) return { ok: false, reason: 'busy', status: result.status, message: `${info.label} is busy right now. Try again in a moment.` };
   // Claude says "out of credit" and "spend limit reached" as a plain 400; other providers' 400s are about the request
   if (result.status === 402 || (info.protocol === 'anthropic' && result.status === 400 && /credit balance|usage limits|billing/i.test(result.body))) return { ok: false, reason: 'credit', status: result.status, message: `${info.label} says this key is out of credit.` };
-  // A router can have a chat endpoint but none that accept tools. Ask plain before saying the model is gone.
-  const toolRouteMissing = input.withTool && result.status === 404 && /no endpoints found that support tool use\b/i.test(errorWords(result.body));
-  if (result.status === 404 && !toolRouteMissing) return { ok: false, reason: 'gone', message: `${info.label} no longer has the model ${input.model}.` };
+  if (result.status === 404) return { ok: false, reason: 'gone', message: `${info.label} no longer has the model ${input.model}.` };
   // Some providers answer a model they do not have, or one this key may not use, with a 400 or 422 instead of a 404
   if ((result.status === 400 || result.status === 422) && MODEL_REFUSED.test(errorWords(result.body))) {
     return { ok: false, reason: 'gone', message: `${info.label} won’t give this key the model ${input.model}.` };
   }
   return {
     ok: false,
-    reason: result.status >= 500 ? 'unreachable' : !redirected && (toolRouteMissing || [400, 413, 422].includes(result.status)) ? 'request' : 'other',
+    reason: result.status >= 500 ? 'unreachable' : !redirected && [400, 413, 422].includes(result.status) ? 'request' : 'other',
     status: result.status,
     message: `${info.label} ${input.noList ? 'answered' : 'lists its models'}, but a chat call to ${input.model} failed (${result.status}). Check the model.`,
   };

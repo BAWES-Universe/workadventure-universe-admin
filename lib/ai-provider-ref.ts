@@ -85,10 +85,10 @@ export async function checkBotModel(
   const verdict = await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot: botOf(context) });
   if (!verdict.ok) return KEY_FOR_BOT_TEXT[verdict.reason];
   if (verdict.lendModels && !verdict.lendModels.includes(model)) return 'That model isn’t allowed in this universe. Pick one the key allows here.';
+  const startedAt = Date.now();
   const list = await keyModels(key);
   if (!list.ok) return list.message;
   if (!list.models.includes(model)) return 'That model isn’t on this key’s list. Pick one it has.';
-  // Keep the picker restriction (#706) even when an existing bot can fall back to plain chat.
   if (!canCallTools(modelFactsOf(key, model))) return noToolsWords(model);
   // Only a changed pick for a personal Brick. Room bots still use the list and lend checks above.
   if (context.roomId !== null) return null;
@@ -102,7 +102,7 @@ export async function checkBotModel(
   } catch {
     return 'The saved key can’t be read. Add it again.';
   }
-  const target = { kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, ...(!list.listed ? { noList: true } : {}) };
+  const target = { startedAt, kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, ...(!list.listed ? { noList: true } : {}) };
   const chat = await probeChat({ ...target, withTool: true });
   if (chat.ok) return null;
   if (chat.reason !== 'request') return chat.message;
