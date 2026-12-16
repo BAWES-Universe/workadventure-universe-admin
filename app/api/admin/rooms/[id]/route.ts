@@ -469,8 +469,13 @@ export async function PATCH(
     } else if (data.mapUrl !== undefined) {
       // If templateMapId is not provided but mapUrl is, use the provided mapUrl
       mapUrl = data.mapUrl || undefined;
+    } else if (existing.templateMapId) {
+      // A template room takes its template's current map link on every save, as it did when the form sent the template
+      // each time. The template is the one the room has now, never one the form remembers (Opus on Orbit #1116).
+      const roomsTemplate = await prisma.roomTemplateMap.findUnique({ where: { id: existing.templateMapId } });
+      if (roomsTemplate?.isActive) mapUrl = roomsTemplate.mapUrl;
     }
-    // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
+    // If neither the template nor a map link applies, mapUrl stays undefined (won't update)
     
     // A name is written only when it really changes. The details form sends the name it read on every save, and writing
     // that back would move a room that was renamed meanwhile back to its old address without any of the rename checks
@@ -597,7 +602,10 @@ export async function PATCH(
     // file does not already point at the room's map (and then only its map link is swapped), when the room has no file yet, or when a rename moved
     // the room to a new path (its items are copied there). Anything that fails is logged and the saved room is returned.
     const slugChanged = existing.slug !== room.slug;
-    if (room.mapUrl && (mapUrl !== undefined || slugChanged)) {
+    // Any save checks the file, not only one that carries the map: the form sends only what changed, so a map swap that
+    // failed at storage is finished by the next save of anything (the check writes nothing when the file already points
+    // at the room's map).
+    if (room.mapUrl && (mapUrl !== undefined || slugChanged || Object.keys(updateData).length > 0)) {
       const publicMapStorageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
       const mapStorageApiToken = process.env.MAP_STORAGE_API_TOKEN;
       const playUrl = process.env.PLAY_URL;

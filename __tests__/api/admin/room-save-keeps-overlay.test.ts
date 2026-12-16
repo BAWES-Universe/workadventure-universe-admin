@@ -765,6 +765,34 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: { isPublic: false } }));
   });
 
+  it('a save of anything finishes a map swap that failed at storage earlier, keeping the placed items (Opus M1 on #1116)', async () => {
+    // The database already has the new map; the file in storage still points at the old one.
+    existing = roomRow({ mapUrl: NEW_MAP });
+    const response = await save({ description: 'Only the words change' });
+    expect(response.status).toBe(200);
+    expect(storage.read(WAM_PATH)).toEqual({ ...furnished(NEW_MAP) });
+  });
+
+  it('a template room takes its template\'s current map link on a save that does not send the map (Opus L1 on #1116)', async () => {
+    existing = roomRow({ templateMapId: TEMPLATE_ID });
+    db.roomTemplateMap.findUnique.mockResolvedValue({ id: TEMPLATE_ID, isActive: true, mapUrl: NEW_MAP });
+    const response = await save({ description: 'Template room, new words' });
+    expect(response.status).toBe(200);
+    expect(db.roomTemplateMap.findUnique).toHaveBeenCalledWith({ where: { id: TEMPLATE_ID } });
+    expect(db.room.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { description: 'Template room, new words', mapUrl: NEW_MAP } })
+    );
+    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP)); // map link swapped, items kept
+  });
+
+  it('a template room whose template is gone or switched off keeps its map link and the save still works', async () => {
+    existing = roomRow({ templateMapId: TEMPLATE_ID });
+    db.roomTemplateMap.findUnique.mockResolvedValue({ id: TEMPLATE_ID, isActive: false, mapUrl: NEW_MAP });
+    expect((await save({ description: 'Words' })).status).toBe(200);
+    expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: { description: 'Words' } }));
+    expect(storage.writes()).toEqual([]);
+  });
+
   it('a save that is not a rename still updates by id alone', async () => {
     await save({ description: 'Only the words change' });
     expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'room-1' } }));
