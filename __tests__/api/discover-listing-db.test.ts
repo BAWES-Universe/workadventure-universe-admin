@@ -23,7 +23,7 @@ import { lookAtTemplate, setTemplateDiscover, shareTemplate, stopSharing, type S
 import { ArtifactError } from '@/lib/artifacts';
 import { copyArtifact, deleteArtifact as deleteArtifactReal, publishArtifact, setArtifactDiscover, setSharing, unpublishArtifact, readArtifactDiscover, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
-import { ancestorsFor, retireDiscoverOf, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
+import { ancestorsFor, reconcileDiscover, retireDiscoverOf, MAX_SWITCHES_PER_HOUR, acceptCheckResult, setOnDiscover, discoverStatus, holdListing, listChecking, listOnDiscover, lockShelf, reconcileMissing, recheckListing, releaseHold, unlockShelf, type ItemRef } from '@/lib/discover';
 import { pickTemplate } from '@/lib/brick-template-use';
 import { PUT as putHold, DELETE as deleteHold } from '@/app/api/admin/discover/listings/[id]/hold/route';
 import { DiscoverError, createShelf, listShelves, resolveShelf, retireShelf, updateShelf } from '@/lib/discover-shelves';
@@ -85,6 +85,11 @@ async function remember(): Promise<void> {
     seenItems.add(item.id);
     if (item.artifactId) seenSources.add(item.artifactId);
     if (item.brickTemplateId) seenSources.add(item.brickTemplateId);
+  }
+  // The Brick of a template carries a gate row of its own (a template's gate is its own and its Brick's)
+  for (const template of await prisma.brickTemplate.findMany({ where: { makerId: { in: users } }, select: { id: true, botId: true } })) {
+    seenSources.add(template.id);
+    seenSources.add(template.botId);
   }
   for (const page of await prisma.artifact.findMany({ where: mine, select: { id: true } })) seenSources.add(page.id);
 }
@@ -176,6 +181,8 @@ run('Discover listing core, in a real database', () => {
     await prisma.artifact.deleteMany({ where: { id: { in: [...seenSources] } } });
     // Holds outlive their item by design (no foreign key): only the ones that point at what this suite made
     await prisma.discoverHold.deleteMany({ where: { OR: [{ sourceId: { in: [...seenSources] } }, { key: { in: [...seenSources] } }] } });
+    // The gate rows an older writer's changes made (no foreign key either): only the ones of what this suite made
+    await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...seenSources] } } });
     await prisma.discoverEvent.deleteMany({ where: { kind: 'shelf_record', OR: shelvesMade.map((shelfId) => ({ data: { path: ['shelfId'], equals: shelfId } })) } });
     await prisma.discoverShelf.deleteMany({ where: { id: { in: shelvesMade } } });
     if (addressBefore === undefined) delete process.env.NEXT_PUBLIC_API_URL;
@@ -357,6 +364,11 @@ run('Discover listing core, in a real database', () => {
       await prisma.artifact.update({ where: { id }, data: { openScope: 'public', publishedVersion: 3 } });
       expect(await inNewFor(art(id))).toHaveLength(0);
       await prisma.artifact.update({ where: { id }, data: { publishedVersion: 2 } });
+      // The page was narrowed, showed another version and came back (written without Discover, as an older Orbit does): the approval from before is
+      // not shown again, it is asked again, and a pass lists it
+      expect(await inNewFor(art(id))).toHaveLength(0);
+      await reconcileMissing(500, at(3000));
+      expect(await answer(art(id), 2)).toMatchObject({ accepted: true });
       expect(await inNewFor(art(id))).toHaveLength(1);
       await prisma.artifact.update({ where: { id }, data: { expiresAt: at(-1) } });
       expect(await inNew()).not.toContainEqual(expect.objectContaining({ subjectId: id }));
@@ -2626,8 +2638,8 @@ run('Discover listing core, in a real database', () => {
       // The retirement says when it has started (inside its own transaction); the release waits for that signal and for the retirement to be
       // blocked on the rows the release holds, and fails the test when either never comes
       let retiring: Promise<unknown> | null = null;
-      let retirementStarted!: () => void;
-      const started = new Promise<void>((resolve) => (retirementStarted = resolve));
+      let retirementStarted!: (pid: number) => void;
+      const started = new Promise<number>((resolve) => (retirementStarted = resolve));
       const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
         if (paused || typeof fn !== 'function') return through(fn, options);
         paused = true;
@@ -2640,18 +2652,22 @@ run('Discover listing core, in a real database', () => {
                   return async (...args: unknown[]) => {
                     const answer = await (Reflect.get(target, key, receiver) as (...a: unknown[]) => Promise<unknown>).apply(target, args);
                     if (String((args[0] as TemplateStringsArray | undefined)?.join?.(' ')).includes('FOR UPDATE')) {
+                      // The two backends are known by their process ids: the release's own and the retirement's, taken inside their transactions
+                      const writerPid = await pidOf(target as never);
                       retiring = prisma.$transaction(async (other) => {
-                        retirementStarted();
+                        retirementStarted(await pidOf(other));
                         await retireDiscoverOf(other as never, art(z), at(3000));
                       });
                       retiring.catch(() => undefined);
-                      await started;
-                      // The retirement is waiting for the rows the release holds: the database says so (no timer)
-                      let blocked = 0;
-                      for (let tries = 0; tries < 200 && blocked === 0; tries++) {
-                        blocked = Number((await prisma.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FOR SHARE%' AND query LIKE '%discover_holds%'`)[0].n) > 0 ? 1 : (await sleep(25), 0);
+                      const retirementPid = await started;
+                      // The retirement is waiting for the rows THIS release holds: the database says so, by who blocks whom (no timer, and no
+                      // other test's backend can stand in)
+                      let blocked = false;
+                      for (let tries = 0; tries < 400 && !blocked; tries++) {
+                        blocked = await isBlockedBy(retirementPid, writerPid);
+                        if (!blocked) await sleep(25);
                       }
-                      expect(blocked).toBe(1);
+                      expect(blocked).toBe(true);
                     }
                     return answer;
                   };
@@ -2764,6 +2780,10 @@ run('Discover listing core, in a real database', () => {
       // Same line, every way round
       expect(statementsWithoutTimeout(`RESET lock_timeout; ${alter}`)).toEqual([alter]);
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s'; RESET lock_timeout; ${alter}`)).toEqual([alter]);
+      // A block comment between them hides nothing: the database still applies the reset
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s'; /* note */ RESET lock_timeout; ${alter}`)).toEqual([alter]);
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\n/* a reset; ${alter}\n   is only text */\n${alter}`)).toEqual([]);
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nRESET /* x */ lock_timeout;\n${alter}`)).toEqual([alter]);
       expect(statementsWithoutTimeout(`SET lock_timeout = '0'; ${alter}`)).toEqual([alter]);
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s'; RESET ALL; ${alter} CREATE INDEX "x_idx" ON "discover_items"("x");`)).toEqual([alter, 'CREATE INDEX "x_idx" ON "discover_items"("x");']);
       // The limit on protects what follows on the same line; a comment or a function body with a ; in it ends nothing
@@ -2992,10 +3012,19 @@ run('Discover listing core, in a real database', () => {
                       return async (...args: unknown[]) => {
                         const answer = await (model.upsert as (...a: unknown[]) => Promise<unknown>)(...args);
                         if (!retiring) {
-                          retiring = prisma.$transaction((other) => retireDiscoverOf(other as never, art(d), at(3001)));
+                          const writerPid = await pidOf(target as never);
+                          let retirementPid = 0;
+                          let pidKnown!: () => void;
+                          const known = new Promise<void>((resolve) => (pidKnown = resolve));
+                          retiring = prisma.$transaction(async (other) => {
+                            retirementPid = await pidOf(other);
+                            pidKnown();
+                            await retireDiscoverOf(other as never, art(d), at(3001));
+                          });
                           (retiring as Promise<unknown>).catch(() => undefined);
-                          // The delete is waiting for rows of a: the database says so
-                          await until('the delete is waiting for the rows', async () => Number((await prisma.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FOR SHARE%' AND query LIKE '%discover_holds%'`)[0].n) > 0);
+                          await known;
+                          // The delete is waiting for rows of a that THIS step holds: the database says so, by who blocks whom
+                          await until('the delete is blocked by this step', () => isBlockedBy(retirementPid, writerPid));
                         }
                         return answer;
                       };
@@ -3026,13 +3055,66 @@ run('Discover listing core, in a real database', () => {
       // finds first (k1) belongs to the HIGHER source
       const [k1, k2] = [randomUUID(), randomUUID()].sort();
       const [s1, s2] = [randomUUID(), randomUUID()].sort();
-      await prisma.discoverHold.create({ data: { kind: 'artifact', key: k1, sourceId: s2, reason: 'cover_mismatch' } });
-      await prisma.discoverHold.create({ data: { kind: 'artifact', key: k2, sourceId: s1, reason: 'policy' } });
-      const id = await artifact(sara);
-      await prisma.artifact.update({ where: { id }, data: { copiedFromId: k1, copyAncestors: [k1, k2] } });
-      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
-      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
-      expect(await listing(art(id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      try {
+        await prisma.discoverHold.create({ data: { kind: 'artifact', key: k1, sourceId: s2, reason: 'cover_mismatch' } });
+        await prisma.discoverHold.create({ data: { kind: 'artifact', key: k2, sourceId: s1, reason: 'policy' } });
+        const id = await artifact(sara);
+        await prisma.artifact.update({ where: { id }, data: { copiedFromId: k1, copyAncestors: [k1, k2] } });
+        await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+        await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+        expect(await listing(art(id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      } finally {
+        // Those two rows belong to no page the suite knows, so nothing else would remove them
+        await prisma.discoverHold.deleteMany({ where: { OR: [{ key: { in: [k1, k2] } }, { sourceId: { in: [s1, s2] } }] } });
+      }
+      expect(await prisma.discoverHold.count({ where: { OR: [{ key: { in: [k1, k2] } }, { sourceId: { in: [s1, s2] } }] } })).toBe(0);
+    });
+
+    it('4: a backend counts as waiting only for the backend that holds what it waits for', async () => {
+      // A third transaction really waits on a row a fourth holds. Two more that touch nothing in common are NOT reported as blocked: the
+      // old rule ("someone is waiting on a row lock") would have called them waiting too.
+      const key = randomUUID();
+      const source = randomUUID();
+      await prisma.discoverHold.create({ data: { kind: 'artifact', key, sourceId: source, reason: 'policy' } });
+      let finish!: () => void;
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      const pids: Record<string, number> = {};
+      const open = (name: string, run?: (tx: { $queryRaw: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown> }) => Promise<unknown>) => {
+        let ready!: () => void;
+        const up = new Promise<void>((resolve) => (ready = resolve));
+        const done = prisma.$transaction(async (tx) => {
+          pids[name] = await pidOf(tx);
+          if (run) await run(tx);
+          ready();
+          await finished;
+        });
+        done.catch(() => undefined);
+        return { up, done };
+      };
+      const all: Array<Promise<unknown>> = [];
+      try {
+        const holder = open('holder', (tx) => tx.$queryRaw`SELECT 1 FROM discover_holds WHERE kind = 'artifact' AND key = ${key} AND source_id = ${source} FOR UPDATE`);
+        await holder.up;
+        const waiter = open('waiter', (tx) => tx.$queryRaw`SELECT 1 FROM discover_holds WHERE kind = 'artifact' AND key = ${key} AND source_id = ${source} FOR SHARE`);
+        await until('the third transaction waits for the fourth', () => (pids.waiter && pids.holder ? isBlockedBy(pids.waiter, pids.holder) : Promise.resolve(false)));
+        const one = open('one');
+        const two = open('two');
+        await Promise.all([one.up, two.up]);
+        all.push(holder.done, waiter.done, one.done, two.done);
+        expect(new Set(Object.values(pids)).size).toBe(4);
+        // The waiting is reported for the pair that has it, in that direction only
+        expect(await isBlockedBy(pids.waiter, pids.holder)).toBe(true);
+        expect(await isBlockedBy(pids.holder, pids.waiter)).toBe(false);
+        // Nobody else is called blocked, while a third one really waits
+        expect(await isBlockedBy(pids.one, pids.two)).toBe(false);
+        expect(await isBlockedBy(pids.two, pids.one)).toBe(false);
+        expect(await isBlockedBy(pids.one, pids.holder)).toBe(false);
+        expect(await isBlockedBy(pids.two, pids.waiter)).toBe(false);
+      } finally {
+        finish();
+        await Promise.allSettled(all);
+        await prisma.discoverHold.deleteMany({ where: { sourceId: source } });
+      }
     });
 
     it('3: a question asked again for a version that could not be verified belongs to a release that committed while it was being asked', async () => {
@@ -3100,6 +3182,328 @@ run('Discover listing core, in a real database', () => {
       await reconcileMissing(500, at(3001));
       expect(await listing(art(copy), 2)).toMatchObject({ state: 'checking', epoch: stuck.epoch + 1, askedGen: now });
     });
+
+    /** The recheck (and the release below) is run with `hook` called once, the first time the step calls `model.method` on its transaction. */
+    const interleaving = (model: string, method: string, hook: (raw: Record<string, unknown>) => Promise<void>) => {
+      const through = real();
+      let wrapped = false;
+      let done = false;
+      return jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+        if (wrapped || typeof fn !== 'function') return through(fn, options);
+        wrapped = true;
+        return through(
+          (tx: Record<string, unknown>) =>
+            (fn as (client: unknown) => Promise<unknown>)(
+              new Proxy(tx, {
+                get(target, key, receiver) {
+                  if (key !== model) return Reflect.get(target, key, receiver);
+                  return new Proxy(target[model] as Record<string, unknown>, {
+                    get(delegate, name) {
+                      if (name !== method) return Reflect.get(delegate, name);
+                      return async (...args: unknown[]) => {
+                        if (!done) {
+                          done = true;
+                          await hook(target);
+                        }
+                        return (delegate[method] as (...a: unknown[]) => Promise<unknown>)(...args);
+                      };
+                    },
+                  });
+                },
+              }),
+            ),
+          options,
+        );
+      }) as never);
+    };
+
+    it('1: a question asked again is not asked when a hold on the page it was copied from came on after the step first looked: the item is held, and nothing is recorded as asked', async () => {
+      const original = await artifact(sara);
+      await listed(original, sara);
+      const copy = await copyOf(omar, original);
+      await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx());
+      await publishArtifact(copy, viewer(omar), { version: 2 }, ctx());
+      const asked = (await listing(art(copy), 2))!;
+      expect(await acceptCheckResult({ listingId: asked.id, epoch: asked.epoch, outcome: { kind: 'cant_verify', reason: 'check_unavailable' } }, answerTime(asked))).toMatchObject({ accepted: true, state: 'cant_verify' });
+      const stuck = (await listing(art(copy), 2))!;
+      const originalListing = (await listing(art(original), 2))!;
+      let holding: Promise<boolean> | null = null;
+      const asking = () => prisma.discoverEvent.count({ where: { itemId: stuck.itemId, kind: 'listing', data: { path: ['to'], equals: 'checking' } } });
+      const before = await asking();
+      // After the step has read the listing (it cannot be verified) and before it reads what reaches the item: the page is held, and that commits
+      const spy = interleaving('discoverItem', 'findUniqueOrThrow', async () => {
+        holding = holdListing(originalListing.id, 'policy', omar.id, at(10));
+        holding.catch(() => undefined);
+        await until('the hold is committed', async () => (await prisma.discoverHold.count({ where: { sourceId: original, releasedAt: null } })) > 0);
+      });
+      let again: boolean;
+      try {
+        again = await recheckListing(stuck.id, at(3000));
+      } finally {
+        spy.mockRestore();
+      }
+      expect(again).toBe(false);
+      expect(await holding).toBe(true);
+      expect(await listing(art(copy), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      // Nothing says "checking" in the log for this question
+      expect(await asking()).toBe(before);
+    });
+
+    it('2: the second release of the same orphan hold, from another copy, releases nothing: the clock does not move and no second release is logged', async () => {
+      const original = await artifact(sara);
+      await listed(original, sara);
+      const first = await copyOf(omar, original);
+      await listed(first, omar);
+      const second = await copyOf(sara, original);
+      await listed(second, sara);
+      await holdListing((await listing(art(original), 2))!.id, 'policy', omar.id, NOW);
+      // The page is gone and left its hold behind: only a release from one of its copies can lift it. The suite writes down what it deletes first
+      await remember();
+      expect(seenSources.has(original)).toBe(true);
+      expect(seenItems.has((await listing(art(original), 2))!.itemId)).toBe(true);
+      await prisma.$transaction(async (tx) => {
+        await retireDiscoverOf(tx, art(original), at(1));
+        await tx.discoverListing.deleteMany({ where: { item: { artifactId: original } } });
+        await tx.discoverItem.deleteMany({ where: { artifactId: original } });
+        await tx.artifact.delete({ where: { id: original } });
+      });
+      const firstListing = (await listing(art(first), 2))!;
+      const secondListing = (await listing(art(second), 2))!;
+      expect([firstListing.state, secondListing.state]).toEqual(['needs_changes', 'needs_changes']);
+      const before = await clock();
+      let releasing: Promise<boolean> | null = null;
+      // The second release has read the live rows and is about to take them; the first release, from the other copy, runs and commits
+      const through = real();
+      let wrapped = false;
+      const spy2 = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+        if (wrapped || typeof fn !== 'function') return through(fn, options);
+        wrapped = true;
+        let done = false;
+        return through(
+          (tx: Record<string, unknown>) =>
+            (fn as (client: unknown) => Promise<unknown>)(
+              new Proxy(tx, {
+                get(target, key, receiver) {
+                  if (key !== '$queryRaw') return Reflect.get(target, key, receiver);
+                  return async (...args: unknown[]) => {
+                    if (!done && String((args[0] as TemplateStringsArray | undefined)?.join?.(' ')).includes('FOR UPDATE')) {
+                      done = true;
+                      releasing = releaseHold(firstListing.id, omar.id, at(3001));
+                      (releasing as Promise<boolean>).catch(() => undefined);
+                      await until('the first release is committed', async () => (await prisma.discoverHold.count({ where: { key: original, releasedAt: { not: null } } })) > 0);
+                    }
+                    return (Reflect.get(target, key, receiver) as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+                  };
+                },
+              }),
+            ),
+          options,
+        );
+      }) as never);
+      let secondOutcome: boolean;
+      try {
+        secondOutcome = await releaseHold(secondListing.id, omar.id, at(3002));
+      } finally {
+        spy2.mockRestore();
+      }
+      expect(secondOutcome).toBe(false);
+      expect(await releasing).toBe(true);
+      // One release, one tick, one line in the log
+      expect(await clock()).toBe(before + 1);
+      const releases = (itemId: string) => prisma.discoverEvent.count({ where: { itemId, kind: 'hold', data: { path: ['released'], equals: true } } });
+      expect(await releases(firstListing.itemId)).toBe(1);
+      expect(await releases(secondListing.itemId)).toBe(0);
+      expect(await prisma.discoverHold.count({ where: { key: original, releasedAt: null } })).toBe(0);
+      // What the release reached is a new question for both copies
+      expect(await Promise.all([first, second].map((one) => stateOf(art(one), 2)))).toEqual(['checking', 'checking']);
+    });
+
+    describe('an older Orbit ends and restores a publication without telling Discover (CodeRabbit architecture finding 7)', () => {
+      // What Orbit 0.5.7 writes, word for word, with no call to Discover
+      const oldUnpublish = (id: string) => prisma.$executeRaw`UPDATE artifacts SET published_version = NULL, published_title = NULL, published_at = NULL, follows_latest = false WHERE id = ${id}`;
+      const oldPublish = (id: string, version: number, title: string) => prisma.$executeRaw`UPDATE artifacts SET published_version = ${version}, published_title = ${title}, published_at = now(), follows_latest = false WHERE id = ${id}`;
+      const oldScope = (id: string, scope: string) => prisma.$executeRaw`UPDATE artifacts SET open_scope = ${scope}, updated_at = now() WHERE id = ${id}`;
+      const approved = async () => {
+        const id = await artifact(sara);
+        await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+        await publishAndList(id, sara, 2);
+        expect(await inNewFor(art(id))).toHaveLength(1);
+        const page = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+        return { id, title: page.publishedTitle ?? page.title, scope: page.openScope };
+      };
+      /** The approval from before is not shown, its question cannot be answered, and it is asked again and can be approved again. */
+      const askedAgain = async (id: string) => {
+        expect(await inNewFor(art(id))).toHaveLength(0);
+        const before = (await listing(art(id), 2))!;
+        expect(await acceptCheckResult({ listingId: before.id, epoch: before.epoch, outcome: passes() }, ANSWER_TIME)).toEqual({ accepted: false, why: 'stale' });
+        await reconcileMissing(500, at(3000));
+        expect(await listing(art(id), 2)).toMatchObject({ state: 'checking', epoch: before.epoch + 1 });
+        expect(await inNewFor(art(id))).toHaveLength(0);
+        expect(await answer(art(id), 2)).toMatchObject({ accepted: true });
+        expect(await inNewFor(art(id))).toHaveLength(1);
+      };
+
+      it('unpublish and publish the same version with the same title', async () => {
+        const { id, title } = await approved();
+        await oldUnpublish(id);
+        await oldPublish(id, 2, title);
+        await askedAgain(id);
+      });
+
+      it('narrowed to a chat and back, and to its maker only and back', async () => {
+        const { id, scope } = await approved();
+        await oldScope(id, 'chat');
+        await oldScope(id, scope);
+        await askedAgain(id);
+        await oldScope(id, 'me');
+        await oldScope(id, scope);
+        await askedAgain(id);
+      });
+
+      it('a listing that is held and goes through an end nobody saw stays as it is: its counter moves, and the log gets no line', async () => {
+        const { id, title } = await approved();
+        const listed = (await listing(art(id), 2))!;
+        expect(await holdListing(listed.id, 'policy', omar.id, at(10))).toBe(true);
+        const held = (await listing(art(id), 2))!;
+        expect(held).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+        const lines = () => prisma.discoverEvent.count({ where: { itemId: held.itemId, kind: 'listing' } });
+        const before = await lines();
+        await oldUnpublish(id);
+        await oldPublish(id, 2, title);
+        await prisma.$transaction((tx) => reconcileDiscover(tx, art(id), { now: at(3000) }));
+        const after = (await listing(art(id), 2))!;
+        expect(after).toMatchObject({ state: 'needs_changes', reasonCode: 'policy', epoch: held.epoch });
+        expect(after.gateGen).toBeGreaterThan(held.gateGen);
+        expect(await lines()).toBe(before);
+        // And it still comes back as a question when the hold goes
+        expect(await releaseHold(held.id, omar.id, at(3001))).toBe(true);
+        expect(await listing(art(id), 2)).toMatchObject({ state: 'checking' });
+      });
+
+      it('a listing with the check\'s own needs-changes answer that goes through an end nobody saw stays as it is: same epoch, its counter moves, no line in the log', async () => {
+        const id = await artifact(sara);
+        await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+        await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+        const asked = (await listing(art(id), 2))!;
+        expect(await acceptCheckResult({ listingId: asked.id, epoch: asked.epoch, outcome: { kind: 'needs_changes', reason: 'cover_mismatch' } }, answerTime(asked))).toMatchObject({ accepted: true, state: 'needs_changes' });
+        const answered = (await listing(art(id), 2))!;
+        expect(answered).toMatchObject({ state: 'needs_changes', reasonCode: 'cover_mismatch', heldReason: 'cover_mismatch' });
+        const title = (await prisma.artifact.findUniqueOrThrow({ where: { id } })).publishedTitle!;
+        const lines = () => prisma.discoverEvent.count({ where: { itemId: answered.itemId, kind: 'listing' } });
+        const before = await lines();
+        await oldUnpublish(id);
+        await oldPublish(id, 2, title);
+        await prisma.$transaction((tx) => reconcileDiscover(tx, art(id), { now: at(3000) }));
+        const after = (await listing(art(id), 2))!;
+        expect(after).toMatchObject({ state: 'needs_changes', reasonCode: 'cover_mismatch', heldReason: 'cover_mismatch', epoch: answered.epoch });
+        expect(after.gateGen).toBeGreaterThan(answered.gateGen);
+        expect(await lines()).toBe(before);
+      });
+
+      it('another version published and then this one again, and a title changed and put back', async () => {
+        const { id, title } = await approved();
+        await oldPublish(id, 3, title);
+        await oldPublish(id, 2, title);
+        await askedAgain(id);
+        await oldPublish(id, 2, 'Another name');
+        await oldPublish(id, 2, title);
+        await askedAgain(id);
+      });
+
+      it('a template stopped and shared again with the same content, moved away from everyone and back, and its Brick deleted and restored', async () => {
+        const brick = await createBrick({ ownerId: sara.id, name: 'Gate Brick', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my recipes.', hello: 'Hi' });
+        try {
+          const template = await share(brick.id, sara);
+          await setTemplateDiscover(brick.id, sara.id, { on: true });
+          expect(await answer(tpl(template), 1)).toMatchObject({ accepted: true });
+          const shown = async () => (await inNew()).some((one) => one.subjectId === template);
+          const again = async () => {
+            expect(await shown()).toBe(false);
+            const before = (await listing(tpl(template), 1))!;
+            expect(await acceptCheckResult({ listingId: before.id, epoch: before.epoch, outcome: passes() })).toEqual({ accepted: false, why: 'stale' });
+            await reconcileMissing(500, later(1));
+            expect(await listing(tpl(template), 1)).toMatchObject({ state: 'checking', epoch: before.epoch + 1 });
+            expect(await answer(tpl(template), 1)).toMatchObject({ accepted: true });
+            expect(await shown()).toBe(true);
+          };
+          expect(await shown()).toBe(true);
+          await prisma.$executeRaw`UPDATE brick_templates SET stopped_at = now() WHERE id = ${template}`;
+          await prisma.$executeRaw`UPDATE brick_templates SET stopped_at = NULL WHERE id = ${template}`;
+          await again();
+          await prisma.$executeRaw`UPDATE brick_templates SET audience = 'link' WHERE id = ${template}`;
+          await prisma.$executeRaw`UPDATE brick_templates SET audience = 'everyone' WHERE id = ${template}`;
+          await again();
+          await prisma.$executeRaw`UPDATE bots SET deleted_at = now(), gone_at = now(), enabled_before_delete = enabled, enabled = false WHERE id = ${brick.id}`;
+          await prisma.$executeRaw`UPDATE bots SET deleted_at = NULL, gone_at = NULL, enabled = COALESCE(enabled_before_delete, enabled), enabled_before_delete = NULL WHERE id = ${brick.id}`;
+          await again();
+        } finally {
+          await dropBricks({ where: { id: brick.id } });
+        }
+      });
+
+      it('writes that end nothing change nothing: the new code publishing the same version again, a page widened from link to public, an edit that is not published', async () => {
+        const { id, title } = await approved();
+        const before = (await listing(art(id), 2))!;
+        const gates = () => prisma.discoverGate.count({ where: { kind: 'artifact', subjectId: id } });
+        expect(await gates()).toBe(0);
+        // The new code publishing the same version again (only published_at moves), and link to public and back
+        await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+        await prisma.artifact.update({ where: { id }, data: { openScope: 'public' } });
+        await prisma.artifact.update({ where: { id }, data: { openScope: 'link' } });
+        // An edit that is not published: a new latest version and a new title
+        await prisma.artifact.update({ where: { id }, data: { title: 'A draft title', latestVersion: 4 } });
+        expect(await gates()).toBe(0);
+        expect(await listing(art(id), 2)).toMatchObject({ state: 'on_discover', epoch: before.epoch, gateGen: before.gateGen });
+        expect(await inNewFor(art(id))).toHaveLength(1);
+        // A page that was never published and is narrowed and widened moves nothing either
+        const other = await artifact(sara);
+        await oldScope(other, 'chat');
+        await oldScope(other, 'link');
+        expect(await prisma.discoverGate.count({ where: { kind: 'artifact', subjectId: other } })).toBe(0);
+        expect(title).toBeTruthy();
+      });
+
+      it('an interruption that commits between the step reading the counter and reading the page is never stamped as seen', async () => {
+        const { id, title } = await approved();
+        const before = (await listing(art(id), 2))!;
+        const spy = interleaving('discoverItem', 'findUnique', async () => {
+          // After the counter was read and before the page is: the whole interruption commits
+          await oldUnpublish(id);
+          await oldPublish(id, 2, title);
+        });
+        try {
+          await prisma.$transaction((tx) => reconcileDiscover(tx, art(id), { now: at(3000) }));
+        } finally {
+          spy.mockRestore();
+        }
+        // That step saw the page as it was before the interruption (the counter it read is the old one): the listing still carries the old counter
+        expect(await listing(art(id), 2)).toMatchObject({ state: 'on_discover', gateGen: before.gateGen });
+        // The next one sees the new counter and asks again
+        await prisma.$transaction((tx) => reconcileDiscover(tx, art(id), { now: at(3001) }));
+        expect(await listing(art(id), 2)).toMatchObject({ state: 'checking', epoch: before.epoch + 1 });
+      });
+
+      it('the migration: the lock limit covers it, the triggers carry their WHEN clauses, and an update that ends nothing never calls the function', async () => {
+        const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261216110000_discover_gates/migration.sql'), 'utf8');
+        expect(statementsWithoutTimeout(sql)).toEqual([]);
+        expect(sql.indexOf("SET lock_timeout = '5s';")).toBeLessThan(sql.indexOf('CREATE TABLE "discover_gates"'));
+        expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.indexOf('ADD COLUMN "gate_gen"'));
+        // The guard on the cold copies has the same limit
+        expect(statementsWithoutTimeout(readFileSync(join(process.cwd(), 'prisma/migrations/20261216120000_cold_hold_guard/migration.sql'), 'utf8'))).toEqual([]);
+        const triggers = await prisma.$queryRaw<Array<{ tgname: string; def: string }>>`SELECT tgname, pg_get_triggerdef(oid) AS def FROM pg_trigger WHERE tgname IN ('artifacts_discover_gate', 'brick_templates_discover_gate', 'bots_discover_gate') ORDER BY tgname`;
+        expect(triggers.map((one) => one.tgname)).toEqual(['artifacts_discover_gate', 'bots_discover_gate', 'brick_templates_discover_gate']);
+        for (const one of triggers) {
+          expect(one.def).toContain('FOR EACH ROW WHEN');
+          expect(one.def).toContain('AFTER UPDATE OF');
+        }
+        // Writes of a page that is not published, and writes that end nothing, call nothing: no gate row appears
+        const quiet = await artifact(sara);
+        await prisma.$executeRaw`UPDATE artifacts SET open_scope = open_scope, title = 'Another title' WHERE id = ${quiet}`;
+        await prisma.$executeRaw`UPDATE artifacts SET published_version = 2, published_title = 'Quest board' WHERE id = ${quiet}`;
+        await prisma.$executeRaw`UPDATE artifacts SET open_scope = 'public' WHERE id = ${quiet}`;
+        expect(await prisma.discoverGate.count({ where: { subjectId: quiet } })).toBe(0);
+      });
+    });
   });
 });
 
@@ -3115,9 +3519,9 @@ const call = (method: string, url: string, body?: unknown) =>
 function statementsWithoutTimeout(sql: string): string[] {
   const from = sql.indexOf('-- backfill:start');
   const to = sql.indexOf('-- backfill:end');
-  // Comments and function bodies are blanked (every offset stays where it was): a `;` in a comment or inside a `$$` body ends nothing
+  // Comments (block and line) and function bodies are blanked (every offset stays where it was): a `;` in a comment or inside a `$$` body ends nothing
   const blank = (text: string) => text.replace(/[^\n]/g, ' ');
-  const masked = sql.replace(/--[^\n]*/g, blank).replace(/\$\$[\s\S]*?\$\$/g, blank);
+  const masked = sql.replace(/\/\*[\s\S]*?\*\//g, blank).replace(/--[^\n]*/g, blank).replace(/\$\$[\s\S]*?\$\$/g, blank);
   let on = false;
   const found: string[] = [];
   for (let start = 0; start < masked.length; ) {
@@ -3147,4 +3551,14 @@ async function share(botId: string, owner: Person, choices: Partial<ShareChoices
   const shared = await shareTemplate(botId, owner.id, { ...full, token: looked.look.token });
   if (!shared.ok) throw new Error(shared.error);
   return (await prisma.brickTemplate.findUniqueOrThrow({ where: { botId } })).id;
+}
+
+/** The id of the database process a transaction runs in. */
+async function pidOf(client: { $queryRaw: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown> }): Promise<number> {
+  return Number(((await client.$queryRaw`SELECT pg_backend_pid() AS pid`) as Array<{ pid: number }>)[0].pid);
+}
+
+/** Whether the process `waiter` is waiting for a lock that the process `holder` has (the database's own answer, never another backend's). */
+async function isBlockedBy(waiter: number, holder: number): Promise<boolean> {
+  return Boolean((await prisma.$queryRaw<Array<{ blocked: boolean }>>`SELECT ${holder}::int = ANY(pg_blocking_pids(${waiter}::int)) AS blocked`)[0].blocked);
 }
