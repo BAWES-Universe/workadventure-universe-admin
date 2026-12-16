@@ -268,6 +268,17 @@ async function readGate(tx: Db, ref: ItemRef): Promise<number> {
   return Number(rows[0]?.value ?? 0);
 }
 
+/**
+ * Holds the publication of the subject still until this step commits: the rows an older Orbit changes to end or restore a publication (the artifact's, or the template's and
+ * its Brick's) are taken for share, so such a write waits for this step (and, once it has committed, moves the counter and is seen by the next step). A step that decides on the
+ * state of a publication and writes the decision (an answer, a new question) takes this FIRST, before the item's own lock: a writer takes the row and then the item's lock, so
+ * everyone takes them in that order and none waits for the other for good. Nothing is read or written by it.
+ */
+async function lockPublication(tx: Db, ref: ItemRef): Promise<void> {
+  if (ref.kind === 'artifact') await tx.$queryRaw`SELECT 1 AS "one" FROM "artifacts" WHERE "id" = ${ref.id} FOR SHARE`;
+  else await tx.$queryRaw`SELECT 1 AS "one" FROM "brick_templates" t JOIN "bots" b ON b."id" = t."bot_id" WHERE t."id" = ${ref.id} FOR SHARE OF t, b`;
+}
+
 /** The tick the question the listing asks (or the approval it carries) belongs to: the clock when it was asked, never lower than a release it saw. */
 function askedAtTick(clock: number, released: ReachingHold[]): number {
   return Math.max(clock, ...released.map((row) => row.releasedGen ?? 1));
@@ -486,6 +497,14 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   // it is treated as an Off listing (held back, or asked again with a new epoch) and carries this counter from now on
   const interrupted = !!found && found.state !== 'off' && found.gateGen !== gate;
   const current = found && interrupted ? { ...found, state: 'off' } : found;
+  if (found && interrupted && candidate.banned && (found.state === 'on_discover' || found.state === 'checking' || found.state === 'cant_verify')) {
+    // The maker is banned from everywhere, and the approval (or the question) belongs to a publication that was ended and restored by something that did not tell Discover: it
+    // is not an approval any more, and the new question waits until the ban ends (a ban starts nothing; the sweep asks it when the ban is over, as for any off version).
+    // An approval that was not interrupted is left alone: a ban hides it and clears nothing
+    await tx.discoverListing.update({ where: { id: found.id }, data: { state: 'off', reasonCode: 'unavailable', checkQueuedAt: null, askedGen: null, listedAt: null, gateGen: gate } });
+    await logListing(tx, item, found, found.state, 'off', 'unavailable', actorId);
+    return;
+  }
   if (found && interrupted) await tx.discoverListing.update({ where: { id: found.id }, data: { gateGen: gate } });
   let started: DiscoverListing | null = null;
   const reaching = ownHold ? null : await reachingHolds(tx, ref);
@@ -828,6 +847,9 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
   const listing = item.listings.find((one) => one.versionNumber === candidate!.version);
   // Only a listing that is there says where it stands; a version with none is simply not listed (never "Checking" with nothing queued)
   if (!listing) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
+  // The listing and the counter come from one snapshot: a listing made under another counter than the publication has now (its publication was ended and restored by something that did not tell
+  // Discover, after the repair above or when the repair could not run) says nothing about what is published now. It is not listed until the sweep (or the next read) has asked again
+  if (listing.gateGen !== gate) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
   return { itemId: item.id, on: true, state: listing.state as ListingState, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf };
 }
 
@@ -990,6 +1012,9 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
   if (!found) return { accepted: false, why: 'stale' };
   const ref = refOf(found.item);
   return prisma.$transaction(async (tx) => {
+    // The publication is held still first (see lockPublication): an older Orbit that ends and restores it waits until this answer is written, so an answer is never written
+    // for a question that belongs to a publication that is gone, and a verdict written before such a change stands
+    await lockPublication(tx, ref);
     // The item's lock first, then the release clock, then everything else: an approval carries the tick read here, so a hold of a page this one
     // was copied from that is released while this step runs (its own step commits, the step that brings this item in line waits for the lock
     // held here) is a release AFTER this approval whatever the time says, and the approval is asked again
@@ -1048,6 +1073,8 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
   if (!found) return false;
   const ref = refOf(found.item);
   return prisma.$transaction(async (tx) => {
+    // The publication is held still from here to the commit (see lockPublication): the counter read below is the one this question is stamped with, and it cannot move before the question is written
+    await lockPublication(tx, ref);
     await lockSubject(tx, ref);
     const clock = await readClock(tx);
     const gate = await readGate(tx, ref);
@@ -1119,13 +1146,40 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
   // The holds lifted here that came from an item that is gone: what they reached is brought in line too (every sibling, not just this one)
   const liftedRows: Array<{ kind: string; key: string }> = [];
   let releasedAt = askedNow ?? new Date();
-  const released = await prisma.$transaction(async (tx) => {
+  // The sources of holds that turned out, once their rows were taken, to belong to an item that is gone and was not in the set the step took: the step is written again with them in the set
+  let widened: string[] = [];
+  let released: boolean | null = null;
+  for (let attempt = 0; released === null; attempt++) {
+    try {
+      released = await releaseOnce(ref, listingId, adminId, askedNow, widened, liftedRows, (at) => (releasedAt = at));
+    } catch (error) {
+      if (!(error instanceof WidenRelease)) throw error;
+      if (attempt >= 4) throw new DiscoverError('busy', 409, 'Holds are being changed at this moment: try again.');
+      widened = [...new Set([...widened, ...error.sources])];
+    }
+  }
+  // Items the hold reached are brought in line too, whatever this call answers, so asking again after a failure finishes the job. A release that
+  // released something raises a failure of that (the caller asks again); one that released nothing answers "not released" whatever the look finds
+  if (released) await reachOthers(ref, releasedAt, adminId, liftedRows);
+  else await reachOthers(ref, releasedAt, adminId, liftedRows).catch((error) => console.error('[Discover] Could not bring the items a hold reached in line after a release that released nothing:', error instanceof Error ? error.message : 'unknown'));
+  return released;
+}
+
+/** Thrown inside a release when the rows it took are not all the holds of items that are gone: the step is written again with these sources taken too. */
+class WidenRelease extends Error {
+  constructor(public sources: string[]) {
+    super('widen');
+  }
+}
+
+async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, askedNow: Date | undefined, widened: string[], liftedRows: Array<{ kind: string; key: string }>, settled: (at: Date) => void): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
     liftedRows.length = 0;
     await lockSubject(tx, ref);
     // The moment of the release is taken HERE, when this step has the item's lock, not when it was asked for: it may have waited for a step that
     // committed an approval, or a hold row, meanwhile, and that approval must come out older than the release
     const now = askedNow ?? new Date();
-    releasedAt = now;
+    settled(now);
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing) return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
@@ -1138,23 +1192,27 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
       }
       return found;
     };
-    const orphans = await orphansOf();
     const own = item.universeHold !== null;
-    if (!own && !listing.heldReason && orphans.length === 0) return false;
-    if (own) await tx.discoverItem.update({ where: { id: item.id }, data: { universeHold: null } });
-    // A released hold keeps its row, with the time: what it reached must not go back to an approval older than this, even if the step that
-    // brings it in line (below) fails or never runs
     // Everything an item that is gone left behind is released, not only the row that reached this item: its copies that were deleted before it
     // left rows of their own under the same source, and what those reached is held by nothing now. Rows of other sources stay.
     // All the rows are taken in ONE statement, in one order for every step that takes some (lockHoldRows), before any is marked
+    const taken = [...new Set([ref.id, ...(await orphansOf()).map((row) => row.sourceId), ...widened])];
+    await lockHoldRows(tx, taken);
+    // The rows are looked at AGAIN now that they are held: another release of the same orphan hold (from a copy of the same page: it takes a
+    // different item's lock) may have taken some and committed while this step waited, and a page may have been deleted meanwhile, which makes
+    // its hold an orphan's that this step does not hold. The decision and the update are about the rows that are live in what is held: when
+    // a source turned up that is not held, the step starts again with it taken too (it takes nothing it did not decide on)
+    const orphans = await orphansOf();
     const gone = [...new Set(orphans.map((row) => row.sourceId))];
-    await lockHoldRows(tx, [ref.id, ...gone]);
-    // Another release of the same orphan hold (from a copy of the same page: it takes a different item's lock) may have taken the rows and
-    // committed while this step waited for them: they are looked at AGAIN, now that they are held, and when none is left and there is nothing
-    // of this item's own to clear, nothing is released: the clock does not move and no second release is logged
-    if (!own && !listing.heldReason && (await orphansOf()).length === 0) return false;
+    if (gone.some((source) => !taken.includes(source))) throw new WidenRelease(gone);
+    // Nothing of this item's own to clear and nothing left that an item that is gone left behind: nothing is released, the clock does not
+    // move and no release is logged
+    if (!own && !listing.heldReason && orphans.length === 0) return false;
+    if (own) await tx.discoverItem.update({ where: { id: item.id }, data: { universeHold: null } });
     // The release moves the clock one tick forward, after the rows are taken and before they are marked (the clock row stays locked until this
     // step commits, so two releases take their ticks one after the other, and a step that reads the clock before this commits reads a lower one)
+    // A released hold keeps its row, with the time: what it reached must not go back to an approval older than this, even if the step that
+    // brings it in line (below) fails or never runs
     const tick = await tickClock(tx);
     await tx.discoverHold.updateMany({ where: { sourceId: ref.id, releasedAt: null }, data: { releasedAt: now, releasedGen: tick } });
     for (const source of gone) {
@@ -1168,8 +1226,6 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
     await reconcileDiscover(tx, ref, { now, actorId: adminId });
     return true;
   });
-  await reachOthers(ref, releasedAt, adminId, liftedRows);
-  return released;
 }
 
 // ---- Lists ---------------------------------------------------------------------------------------------------------
