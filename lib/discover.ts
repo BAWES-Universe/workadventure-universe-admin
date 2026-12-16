@@ -301,6 +301,10 @@ async function lockHoldRows(tx: Db, sourceIds: string[]): Promise<void> {
 
 /** Remembers Universe's hold on this item where copies and same-content Bricks will find it (idempotent; a hold that was released is on again). */
 async function rememberHold(tx: Db, ref: ItemRef, reason: NeedsChangesReason): Promise<void> {
+  // The rows of this source are taken first, in ONE statement and the order every other step takes them in (lockHoldRows): the upsert below locks
+  // the page's own row and the update after it every other live row of the source, and a copy that is deleted at the same moment takes all of
+  // them for share in that order, so without this two steps could each wait for a row the other holds
+  await lockHoldRows(tx, [ref.id]);
   const keys =
     ref.kind === 'artifact'
       ? [{ kind: 'artifact', key: ref.id }]
@@ -1024,7 +1028,10 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
     if (!listing || listing.state !== 'cant_verify' || listing.reasonCode === 'too_large') return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
     const epoch = listing.epoch + 1;
-    const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch, clock), listedAt: null } });
+    // A new question, asked now: it belongs to the clock as read, or to a release that committed since and that this step can see (the same
+    // rule as the check reconcile asks), so that release does not find the question it came before older than itself
+    const { released } = await reachingHolds(tx, ref);
+    const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch, askedAtTick(clock, released)), listedAt: null } });
     await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
     await logListing(tx, item, next, 'cant_verify', 'checking', null, null);
     return true;

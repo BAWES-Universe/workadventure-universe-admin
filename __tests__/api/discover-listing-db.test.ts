@@ -2962,6 +2962,144 @@ run('Discover listing core, in a real database', () => {
       await releaseHold(next.id, omar.id, at(14));
       expect(await clock()).toBe(before + 2);
     });
+
+    it('3: a change of the reason of a hold and the delete of another copy, taking the rows of the same source from different directions, do not deadlock', async () => {
+      // The page a has the highest id, so the row a deleted copy b left under it ((b, a)) sorts BEFORE the page's own row ((a, a))
+      const [first, second, third] = [await artifact(sara), await artifact(sara), await artifact(sara)].sort();
+      const [b, d, a] = [first, second, third];
+      for (const copy of [b, d]) await prisma.artifact.update({ where: { id: copy }, data: { copiedFromId: a, copyAncestors: [a] } });
+      for (const id of [a, b, d]) await listed(id, sara);
+      const aListing = (await listing(art(a), 2))!;
+      await holdListing(aListing.id, 'policy', omar.id, NOW);
+      await prisma.$transaction((tx) => retireDiscoverOf(tx, art(b), at(3000)));
+      expect(await reasonOf(b, a)).toBe('policy');
+      // The reason changes; the page's own row is written, and now another copy is deleted: its statement takes the rows of a for share, in order
+      const through = real();
+      let wrapped = false;
+      let retiring: Promise<unknown> | null = null;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+        if (wrapped || typeof fn !== 'function') return through(fn, options);
+        wrapped = true;
+        return through(
+          (tx: Record<string, unknown>) =>
+            (fn as (client: unknown) => Promise<unknown>)(
+              new Proxy(tx, {
+                get(target, key, receiver) {
+                  if (key !== 'discoverHold') return Reflect.get(target, key, receiver);
+                  return new Proxy(target.discoverHold as { upsert: unknown }, {
+                    get(model, name) {
+                      if (name !== 'upsert') return Reflect.get(model, name);
+                      return async (...args: unknown[]) => {
+                        const answer = await (model.upsert as (...a: unknown[]) => Promise<unknown>)(...args);
+                        if (!retiring) {
+                          retiring = prisma.$transaction((other) => retireDiscoverOf(other as never, art(d), at(3001)));
+                          (retiring as Promise<unknown>).catch(() => undefined);
+                          // The delete is waiting for rows of a: the database says so
+                          await until('the delete is waiting for the rows', async () => Number((await prisma.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FOR SHARE%' AND query LIKE '%discover_holds%'`)[0].n) > 0);
+                        }
+                        return answer;
+                      };
+                    },
+                  });
+                },
+              }),
+            ),
+          options,
+        );
+      }) as never);
+      let changed: PromiseSettledResult<unknown>;
+      try {
+        changed = (await Promise.allSettled([holdListing(aListing.id, 'cover_mismatch', omar.id, at(3001))]))[0];
+      } finally {
+        spy.mockRestore();
+      }
+      const retirement = retiring as unknown as Promise<unknown> | null;
+      expect(retirement).not.toBeNull();
+      const deleted = (await Promise.allSettled([retirement as Promise<unknown>]))[0];
+      expect([changed.status, deleted.status]).toEqual(['fulfilled', 'fulfilled']);
+      // Every row of the source has the reason it has now, the one the delete wrote too
+      expect(await Promise.all([a, b, d].map((key) => reasonOf(key, a)))).toEqual(['cover_mismatch', 'cover_mismatch', 'cover_mismatch']);
+    });
+
+    it('1: when two holds with different reasons reach an item, the reason of the lowest source is the one shown, whatever order the database returns them in', async () => {
+      // The rows are keyed by the pages the item descends from (k1 < k2) but their sources go the other way (s1 < s2): the row the database
+      // finds first (k1) belongs to the HIGHER source
+      const [k1, k2] = [randomUUID(), randomUUID()].sort();
+      const [s1, s2] = [randomUUID(), randomUUID()].sort();
+      await prisma.discoverHold.create({ data: { kind: 'artifact', key: k1, sourceId: s2, reason: 'cover_mismatch' } });
+      await prisma.discoverHold.create({ data: { kind: 'artifact', key: k2, sourceId: s1, reason: 'policy' } });
+      const id = await artifact(sara);
+      await prisma.artifact.update({ where: { id }, data: { copiedFromId: k1, copyAncestors: [k1, k2] } });
+      await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+      await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+      expect(await listing(art(id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+    });
+
+    it('3: a question asked again for a version that could not be verified belongs to a release that committed while it was being asked', async () => {
+      const original = await artifact(sara);
+      await listed(original, sara);
+      const copy = await copyOf(omar, original);
+      await setArtifactDiscover(copy, viewer(omar), { on: true }, ctx());
+      await publishArtifact(copy, viewer(omar), { version: 2 }, ctx());
+      const asked = (await listing(art(copy), 2))!;
+      expect(await acceptCheckResult({ listingId: asked.id, epoch: asked.epoch, outcome: { kind: 'cant_verify', reason: 'check_unavailable' } }, answerTime(asked))).toMatchObject({ accepted: true, state: 'cant_verify' });
+      const stuck = (await listing(art(copy), 2))!;
+      const originalListing = (await listing(art(original), 2))!;
+      const through = real();
+      let wrapped = false;
+      let interleaved = false;
+      let holding: Promise<boolean> | null = null;
+      let releasing: Promise<boolean> | null = null;
+      const interleave = async () => {
+        interleaved = true;
+        // The step has read the clock and has not read the item yet: a hold on the page is put on and released, and both are committed
+        holding = holdListing(originalListing.id, 'policy', omar.id, at(10));
+        holding.catch(() => undefined);
+        await until('the hold is committed', async () => (await prisma.discoverHold.count({ where: { sourceId: original } })) > 0);
+        releasing = releaseHold(originalListing.id, omar.id, at(11));
+        releasing.catch(() => undefined);
+        await until('the release is committed', async () => (await prisma.discoverHold.count({ where: { sourceId: original, releasedAt: { not: null } } })) > 0);
+      };
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+        if (wrapped || typeof fn !== 'function') return through(fn, options);
+        wrapped = true;
+        return through(
+          (tx: Record<string, unknown>) =>
+            (fn as (client: unknown) => Promise<unknown>)(
+              new Proxy(tx, {
+                get(target, key, receiver) {
+                  if (key !== 'discoverItem') return Reflect.get(target, key, receiver);
+                  return new Proxy(target.discoverItem as { findUnique: unknown }, {
+                    get(model, name) {
+                      if (name !== 'findUnique') return Reflect.get(model, name);
+                      return async (...args: unknown[]) => {
+                        if (!interleaved) await interleave();
+                        return (model.findUnique as (...a: unknown[]) => Promise<unknown>)(...args);
+                      };
+                    },
+                  });
+                },
+              }),
+            ),
+          options,
+        );
+      }) as never);
+      let again: boolean;
+      try {
+        again = await recheckListing(stuck.id, at(3000));
+      } finally {
+        spy.mockRestore();
+      }
+      expect(interleaved).toBe(true);
+      expect(again).toBe(true);
+      expect(await holding).toBe(true);
+      expect(await releasing).toBe(true);
+      // The question carries the release it can see, so that release (and the sweep) does not ask it a second time
+      const now = await clock();
+      expect(await listing(art(copy), 2)).toMatchObject({ state: 'checking', epoch: stuck.epoch + 1, askedGen: now });
+      await reconcileMissing(500, at(3001));
+      expect(await listing(art(copy), 2)).toMatchObject({ state: 'checking', epoch: stuck.epoch + 1, askedGen: now });
+    });
   });
 });
 

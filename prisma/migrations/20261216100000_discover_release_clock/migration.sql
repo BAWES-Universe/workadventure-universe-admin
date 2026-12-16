@@ -11,6 +11,10 @@
 --  * discover_listings.asked_gen: the number the listing's check was asked at, or its approval given at.
 --  * discover_listings.check_requested_at (the request time of the previous migration) is not needed any more and goes.
 --
+-- A rolling deploy: dropping check_requested_at breaks any instance that still runs the code of the previous migration (develop at 236: Prisma
+-- names every column of discover_listings in its queries) until that instance is replaced. On such a dev or staging environment deploy the code
+-- together with this migration. Production goes from 232 to 237 in one step and never runs the earlier code.
+--
 -- The rows that exist now: a hold that was released is given number 1, and an approval or a question that is open is given 0, so one that a
 -- released hold reaches is asked again once (never the other way round: nothing stays listed on an old approval).
 --
