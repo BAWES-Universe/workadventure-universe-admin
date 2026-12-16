@@ -1,0 +1,375 @@
+// Exercise the real state transitions, row locks and migrations. No provider
+// calls, chat connections or background workers. CREDIT_BOOKS_PG exercises
+// actual concurrent connections in addition to the default PGlite run.
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { connect, startTestDatabase } from './credit-books-db';
+import type { WorkCommand, WorkRoute } from '../../lib/brick-work-contract';
+
+async function main() {
+  const db = await startTestDatabase();
+  try {
+    const { prisma, close } = await connect(db);
+    try {
+      Object.assign(globalThis, { prisma });
+      process.env.DATABASE_URL = db.url;
+      const { workCardCommand: send, readWorkRecord, deleteWorkRecord } = await import('@/lib/brick-work-cards');
+      const { workCommand } = await import('@/lib/brick-work-contract');
+      const ownerId = randomUUID(), fromId = randomUUID(), toId = randomUUID(), guest = randomUUID();
+      const userId = 'case-owner', matrixUserId = '@maker:example.test', matrixChatId = matrixUserId, roomId = '!home:example.test';
+      const origin = { fromId, userId, roomId };
+      await prisma.user.createMany({ data: [
+        { id: ownerId, uuid: userId, matrixChatId: matrixUserId },
+        { id: guest, uuid: 'visitor', matrixChatId: '@visitor:example.test' },
+      ] });
+      await prisma.botsAiProvider.createMany({ data: [
+        { providerId: 'demo-design', ownerId, enabled: true, name: 'Mine', type: 'demo' },
+        { providerId: 'demo-build', enabled: true, name: 'Shared', type: 'demo' },
+      ] });
+      await prisma.bot.createMany({ data: [
+        { id: fromId, ownerId, name: 'Mock', aiProviderRef: 'demo-design' },
+        { id: toId, ownerId, name: 'Build', aiProviderRef: 'demo-design' },
+      ] });
+      const askRoute: WorkRoute = { provider: 'demo-design', account: ownerId, model: 'mock', source: 'own-key' };
+      const route: WorkRoute = { provider: 'demo-build', account: 'universe-ai', model: 'build', source: 'universe-ai' };
+      const ask = () => ({
+        op: 'ask' as const, ...origin, toName: 'Build', eventId: '$' + randomUUID(), route: askRoute, ask: 'Review settings only.',
+        files: [{ id: 'fig', name: 'mock.txt', text: 'settings' }],
+      });
+      const poll = async () => {
+        const value = await send({ op: 'claim' });
+        assert('run' in value);
+        return value;
+      };
+      const mustFail = async (cmd: WorkCommand) => assert.deepEqual(await send(cmd), { ok: false }, cmd.op);
+      const mustPass = async (cmd: WorkCommand) => assert.deepEqual(await send(cmd), { ok: true }, cmd.op);
+      const take = async () => {
+        const { run } = await poll();
+        assert(run, 'claim due');
+        assert.equal(run.toId, toId);
+        assert.equal(run.matrixUserId, matrixUserId);
+        assert.equal(run.ask, 'Review settings only.');
+        assert.equal(run.files[0].text, 'settings');
+        return { id: run.id, claim: run.claim, toId };
+      };
+      type Proof = Awaited<ReturnType<typeof take>>;
+      const start = async () => {
+        const value = await send(ask());
+        assert('id' in value);
+        const proof = await take();
+        assert.equal(value.id, proof.id);
+        return proof;
+      };
+      const model = (proof: Proof) => ({ op: 'check' as const, ...proof, action: 'model' as const, route });
+      const end = (proof: Proof) => ({ op: 'finish' as const, ...proof, answer: 'Looks good.', route });
+      const expire = (id: string) => prisma.brickWorkCard.update({ where: { id }, data: { leaseUntil: new Date(0) } });
+      const receipt = async (reason: string | null) => {
+        const { notice, run } = await poll();
+        assert.equal(run, null);
+        assert(notice);
+        assert.equal(notice.reason, reason);
+        assert.equal(notice.roomId, roomId);
+        assert.equal(notice.fromId, fromId);
+        assert.equal(notice.answer, reason === null ? 'Looks good.' : null);
+        const { id, claim } = notice;
+        assert.deepEqual(await send({ op: 'deliver', id, claim }), { ok: true, notice });
+        await mustPass({ op: 'delivered', id, claim, eventId: '$sent' });
+        await mustFail({ op: 'deliver', id, claim });
+        assert.equal((await poll()).notice, null);
+        const sent = await prisma.brickWorkCard.findUniqueOrThrow({ where: { id } });
+        assert.equal(sent.claim, null, 'acknowledged outcome cannot be leased again');
+        assert.equal(sent.deliveredEventId, '$sent');
+      };
+
+      const first = ask();
+      assert(workCommand.safeParse(first).success);
+      await mustFail({ ...first, userId: 'visitor' });
+      await mustFail({ ...first, toName: 'Mock' });
+      const [kept, duplicate] = await Promise.all([send(first), send(first)]);
+      assert.deepEqual(kept, duplicate);
+      assert('id' in kept && kept.id);
+      assert.deepEqual(await send({ op: 'list', ...origin }), { ok: true, cards: [
+        { id: kept.id, ask: first.ask, status: 'queued', toName: first.toName },
+      ] });
+      await mustFail({ op: 'list', ...origin, userId: 'visitor' });
+      assert.equal(await readWorkRecord(guest, kept.id), null);
+      assert.equal(await deleteWorkRecord(guest, kept.id), false);
+      const claims = (await Promise.all([poll(), poll()])).flatMap(item => item.run ? [item.run] : []);
+      assert.equal(claims.length, 1);
+      const lost = { id: kept.id, toId, claim: claims[0].claim };
+      await expire(kept.id);
+      const work = await take();
+      assert.equal(work.id, kept.id);
+      assert.notEqual(work.claim, lost.claim);
+      await mustFail(model(lost));
+      await mustFail(model({ ...work, toId: fromId }));
+      await mustPass(model(work));
+      await mustPass({ op: 'check', ...work, action: 'file', fileId: 'fig' });
+      await mustPass(end(work));
+      await mustFail({ ...end(work), answer: 'Overwrite' });
+      await mustFail(model(work));
+      const record = await readWorkRecord(ownerId, work.id);
+      assert(record);
+      assert.equal(record.answer, 'Looks good.');
+      assert.deepEqual(record.fromRoute, askRoute);
+      assert.deepEqual(record.toRoute, route);
+      assert(!('files' in record || 'claim' in record || 'matrixUserId' in record));
+      const pending = (await poll()).notice!;
+      assert.equal((await poll()).notice, null, 'cannot concurrently deliver');
+      await expire(work.id);
+      await mustFail({ op: 'deliver', id: work.id, claim: pending.claim });
+      await receipt(null);
+      assert.equal(await deleteWorkRecord(ownerId, work.id), true);
+      assert.equal(await readWorkRecord(ownerId, work.id), null);
+      await mustFail(first);
+      assert.equal((await poll()).run, null, 'deleted record cannot be replayed');
+      const tombstone = await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: work.id } });
+      assert(!JSON.stringify(tombstone).includes(first.ask));
+      assert.deepEqual(tombstone.files, []);
+
+      const loop = ask();
+      await send(loop);
+      await mustFail({ ...loop, ask: 'Change the menu too.' });
+      await receipt('loop');
+      await send(ask());
+      const competing = { ...ask(), fromId: toId, toName: 'Mock', roomId: '!second:example.test' };
+      await mustFail(competing);
+      await mustFail(competing);
+      await receipt('open_pair');
+
+      const stopped = await start();
+      await mustPass(model(stopped));
+      const stop = { op: 'stop' as const, ...origin, id: stopped.id };
+      await mustFail({ ...stop, roomId: '!other:example.test' });
+      await mustFail({ ...stop, fromId: toId });
+      await mustFail({ ...stop, userId: 'visitor' });
+      assert.deepEqual(await send(stop), { ok: true, status: 'stopped' });
+      await mustFail(end(stopped));
+      await mustFail(model(stopped));
+      await mustFail({ op: 'retry', ...stopped });
+      await receipt('stopped');
+
+      const moved = await start();
+      await mustPass(model(moved));
+      await prisma.bot.update({ where: { id: toId }, data: { enabled: false } });
+      await mustFail(end(moved));
+      await receipt('access');
+      await prisma.bot.update({ where: { id: toId }, data: { enabled: true } });
+
+      for (const reason of ['second_hop', 'no_answer', 'provider_down'] as const) {
+        const proof = await start();
+        await mustPass(model(proof));
+        await mustPass({ ...proof, op: 'end', reason });
+        await mustFail(end(proof));
+        await receipt(reason);
+      }
+      const wrongAccount = await start();
+      await mustFail({ ...model(wrongAccount), route: { ...askRoute, account: guest } });
+      await receipt('access');
+      const file = await start();
+      await mustPass(model(file));
+      await mustFail({ op: 'check', ...file, action: 'file', fileId: 'unrelated' });
+      await receipt('scope');
+      const forged = await start();
+      await mustPass(model(forged));
+      await mustFail({ ...end(forged), route: askRoute });
+      await receipt('scope');
+      const dead = await start();
+      await mustPass(model(dead));
+      await expire(dead.id);
+      await receipt('dead_run');
+      await mustFail(end(dead));
+      const transient = await start();
+      await mustPass(model(transient));
+      await mustPass({ ...transient, op: 'retry' });
+      const retry = await take();
+      assert.equal(retry.id, transient.id);
+      await mustFail(end(transient));
+      await mustPass({ ...model(retry), route: askRoute });
+      await mustPass({ ...end(retry), route: askRoute });
+      await receipt(null);
+
+      // The durable OK is shown in the originating chat. Only the helper acts.
+      process.env.ENCRYPTION_KEY = 'cd'.repeat(32);
+      const { createRequest, decide, claim, finishAttempt } = await import('@/lib/bot-actions');
+      const propose = async (proof: Proof) => {
+        await mustPass(model(proof));
+        return (await createRequest(fromId, {
+          conversationKey: 'work:' + proof.id, proposalKey: 'work:' + proof.id,
+          requesterKey: userId, work: { claim: proof.claim, toId, roomId },
+          connectionRef: 'notes', toolName: 'create_note', heading: 'makesNew',
+          arguments: { title: 'Settings note' }, policyRevision: 4, toolFingerprint: 'fp',
+        })).action;
+      };
+      const waiting = await start();
+      const cancelled = await propose(waiting);
+      await mustFail(end(waiting));
+      assert.equal((await send({ ...stop, id: waiting.id })).ok, true);
+      const afterStop = await prisma.botActionRequest.findUniqueOrThrow({ where: { id: cancelled.id } });
+      assert.equal(afterStop.status, 'closed', 'Stop must also retire the waiting OK');
+      assert.equal((await claim(fromId, cancelled.id, {})).claimed, false);
+      await receipt('stopped');
+      const stale = await start();
+      const ignored = await propose(stale);
+      await prisma.botActionRequest.update({ where: { id: ignored.id }, data: { reviewExpiresAt: new Date(0) } });
+      await receipt('failed');
+      const fresh = await start();
+      const proposed = await propose(fresh);
+      await decide(fromId, proposed.id, { actorKey: userId, decision: 'approve', revision: 1 });
+      const approved = await claim(fromId, proposed.id, {});
+      assert(approved.claimed);
+      await finishAttempt(fromId, proposed.id, { attemptId: approved.attemptId, outcome: 'succeeded' });
+      const resumed = await take();
+      assert.equal(resumed.id, fresh.id);
+      await mustPass(model(resumed));
+      await mustFail({ op: 'check', ...resumed, action: 'app' });
+      await receipt('scope');
+
+      // A task on an authorized server fallback still uses the same window
+      // and share as existing tasks. An owner key keeps its existing route.
+      const { getServerLimitsOrThrow } = await import('@/lib/bot-limits');
+      const { fairUsage } = await getServerLimitsOrThrow();
+      await prisma.botsAiUsage.createMany({ data: Array.from({ length: fairUsage.signedIn }, () => ({
+        botId: toId, providerId: route.provider, talkedPersonId: ownerId, channel: 'task',
+      })) });
+      await prisma.bot.update({ where: { id: toId }, data: { aiProviderRef: route.provider } });
+      const pinned = await start();
+      await mustFail({ ...model(pinned), route: { ...route, account: route.provider, source: 'provider' } });
+      await receipt('usage');
+      await prisma.bot.update({ where: { id: toId }, data: { aiProviderRef: askRoute.provider } });
+      const held = await start();
+      await mustFail(model(held));
+      await receipt('usage');
+      const own = await start();
+      await mustPass({ ...model(own), route: askRoute });
+      await mustPass({ ...end(own), route: askRoute });
+      await receipt(null);
+      await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
+
+      // A lent key, or another person's key, can never start a job as the owner's own key, and a
+      // server key can never be named by a provider that belongs to a person.
+      const other = randomUUID(), lent = randomUUID();
+      await prisma.user.create({ data: { id: other, uuid: 'other-owner', matrixChatId: '@other:example.test' } });
+      await prisma.botsAiProvider.create({ data: { providerId: 'demo-lent', ownerId: other, enabled: true, name: 'Lent', type: 'demo' } });
+      await prisma.bot.create({ data: { id: lent, ownerId, name: 'Lent', aiProviderRef: 'demo-lent' } });
+      await mustFail({ ...ask(), fromId: lent, route: { provider: 'demo-lent', account: ownerId, model: 'mock', source: 'own-key' } });
+      await mustFail({ ...ask(), route: { provider: 'demo-design', account: 'universe-ai', model: 'mock', source: 'universe-ai' } });
+      assert.equal(await prisma.brickWorkCard.count({ where: { fromId: lent } }), 0);
+
+      // The record belongs to the owner on the card. A Brick that changes hands is not readable by its new owner.
+      const [aId, bId] = [randomUUID(), randomUUID()];
+      await prisma.bot.createMany({ data: [
+        { id: aId, ownerId, name: 'Pass A', aiProviderRef: 'demo-design' },
+        { id: bId, ownerId, name: 'Pass B', aiProviderRef: 'demo-design' },
+      ] });
+      const passed = await send({ ...ask(), fromId: aId, toName: 'Pass B' });
+      assert('id' in passed && passed.id);
+      assert(await readWorkRecord(ownerId, passed.id));
+      await prisma.bot.updateMany({ where: { id: { in: [aId, bId] } }, data: { ownerId: other } });
+      assert.equal(await readWorkRecord(other, passed.id), null, 'the new owner of both Bricks reads nothing');
+      assert.equal(await readWorkRecord(ownerId, passed.id), null);
+      await prisma.bot.deleteMany({ where: { id: { in: [aId, bId, lent] } } });
+      assert.equal(await prisma.brickWorkCard.count({ where: { id: passed.id } }), 0);
+
+      // A worker holding an old claim cannot confirm or fetch another worker's outcome.
+      const guarded = await start();
+      await mustPass(model(guarded));
+      await mustPass(end(guarded));
+      const mine = (await poll()).notice!;
+      assert.equal(mine.id, guarded.id);
+      await mustFail({ op: 'deliver', id: mine.id, claim: randomUUID() });
+      await mustFail({ op: 'delivered', id: mine.id, claim: randomUUID(), eventId: '$stolen' });
+      assert.equal((await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: mine.id } })).deliveredAt, null);
+      await mustPass({ op: 'delivered', id: mine.id, claim: mine.claim, eventId: '$mine' });
+
+      // A card whose Brick delete found it held by another transaction stays until the next poll removes it,
+      // whichever side of the pair was deleted. The delete queues the card, so the poll never scans every card.
+      for (const side of ['from', 'to'] as const) {
+        const [oA, oB] = [randomUUID(), randomUUID()];
+        await prisma.bot.createMany({ data: [
+          { id: oA, ownerId, name: `Orphan A ${side}`, aiProviderRef: 'demo-design' },
+          { id: oB, ownerId, name: `Orphan B ${side}`, aiProviderRef: 'demo-design' },
+        ] });
+        const orphan = await send({ ...ask(), fromId: oA, toName: `Orphan B ${side}` });
+        assert('id' in orphan && orphan.id);
+        const gone = side === 'from' ? oA : oB;
+        if (db.kind === 'postgres') {
+          const { Client } = await import('pg');
+          const holder = new Client({ connectionString: db.url }), deleter = new Client({ connectionString: db.url });
+          await holder.connect();
+          await deleter.connect();
+          try {
+            await holder.query('BEGIN');
+            await holder.query('SELECT id FROM brick_work_cards WHERE id = $1 FOR UPDATE', [orphan.id]);
+            await deleter.query("SET statement_timeout = '3s'");
+            // Held by a worker: the delete does not wait for the card (waiting is the deadlock).
+            await deleter.query('DELETE FROM bots WHERE id = $1', [gone]);
+            assert.equal((await holder.query('SELECT id FROM bots WHERE id = $1 FOR UPDATE', [gone])).rowCount, 0);
+            await holder.query('COMMIT');
+          } finally {
+            await holder.end();
+            await deleter.end();
+          }
+          assert.equal(await prisma.brickWorkCard.count({ where: { id: orphan.id } }), 1, 'a held card is skipped');
+          assert.equal(await prisma.brickWorkCardLeftover.count({ where: { cardId: orphan.id } }), 1, 'and queued for the poll');
+        } else {
+          // One connection cannot hold a card from outside: leave the card behind the way a skip does.
+          await prisma.$executeRawUnsafe('ALTER TABLE bots DISABLE TRIGGER brick_work_card_purge');
+          await prisma.bot.delete({ where: { id: gone } });
+          await prisma.$executeRawUnsafe('ALTER TABLE bots ENABLE TRIGGER brick_work_card_purge');
+          await prisma.brickWorkCardLeftover.create({ data: { cardId: orphan.id } });
+          assert.equal(await prisma.brickWorkCard.count({ where: { id: orphan.id } }), 1);
+        }
+        await poll();
+        assert.equal(await prisma.brickWorkCard.count({ where: { id: orphan.id } }), 0, `the next poll removes the leftover card (${side})`);
+        assert.equal(await prisma.brickWorkCardLeftover.count({ where: { cardId: orphan.id } }), 0, 'and empties the queue');
+        await prisma.bot.deleteMany({ where: { id: { in: [oA, oB] } } });
+      }
+      // A card nobody queued is never looked for: the poll reads the queue, not every card.
+      {
+        const [pA, pB] = [randomUUID(), randomUUID()];
+        await prisma.bot.createMany({ data: [
+          { id: pA, ownerId, name: 'Quiet A', aiProviderRef: 'demo-design' },
+          { id: pB, ownerId, name: 'Quiet B', aiProviderRef: 'demo-design' },
+        ] });
+        const quiet = await send({ ...ask(), fromId: pA, toName: 'Quiet B' });
+        assert('id' in quiet && quiet.id);
+        await prisma.$executeRawUnsafe('ALTER TABLE bots DISABLE TRIGGER brick_work_card_purge');
+        await prisma.bot.delete({ where: { id: pA } });
+        await prisma.$executeRawUnsafe('ALTER TABLE bots ENABLE TRIGGER brick_work_card_purge');
+        await poll();
+        assert.equal(await prisma.brickWorkCard.count({ where: { id: quiet.id } }), 1, 'only queued cards are swept');
+        await prisma.brickWorkCard.delete({ where: { id: quiet.id } });
+        await prisma.bot.delete({ where: { id: pB } });
+      }
+
+      // An outcome that can never be delivered is closed, not leased again on every poll.
+      const delivering = await start();
+      await mustPass(model(delivering));
+      await mustPass(end(delivering));
+      const notice = (await poll()).notice!;
+      await prisma.user.update({ where: { id: ownerId }, data: { matrixChatId: '@changed:example.test' } });
+      await mustFail({ op: 'deliver', id: notice.id, claim: notice.claim });
+      const closed = await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: notice.id } });
+      assert(closed.deliveredAt && closed.claim === null, 'an undeliverable fetch closes the outcome');
+      await prisma.user.update({ where: { id: ownerId }, data: { matrixChatId } });
+      const late = await start();
+      await mustPass(model(late));
+      await mustPass(end(late));
+      await prisma.user.update({ where: { id: ownerId }, data: { matrixChatId: '@changed-again:example.test' } });
+      assert.equal((await poll()).notice, null);
+      const dropped = await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: late.id } });
+      assert(dropped.deliveredAt && dropped.claim === null, 'an undeliverable lease closes the outcome');
+      assert.equal((await poll()).notice, null);
+      await prisma.bot.delete({ where: { id: toId } });
+      assert.equal(await prisma.brickWorkCard.count(), 0, 'purge clears all work content');
+      console.log('Work card lifecycle passed on ' + db.kind);
+    } finally {
+      await close();
+    }
+  } finally {
+    await db.stop();
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

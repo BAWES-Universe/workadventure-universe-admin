@@ -40,7 +40,7 @@ export const ITEM_STATES = ['on', 'paused', 'done', 'deleted'] as const;
 export type ItemState = (typeof ITEM_STATES)[number];
 
 /** Times a run that was claimed but never reported is handed out again (with the same run id) before it counts as failed. */
-const MAX_TRIES = 3;
+export const MAX_TRIES = 3;
 const MINUTE = 60 * 1000;
 /** Inside the scheduler only, never a setting: a run this far behind its time is told as late. */
 const LATE_GRACE = 15 * MINUTE;
@@ -744,7 +744,15 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
         JOIN "bots" b ON b."id" = i."bot_id"
         WHERE r."state" = 'claimed' AND r."lease_until" > ${now}
           AND i."owner_id" = ${ownerId} AND i."kind" <> 'reminder' AND b."ai_provider_ref" = ${UNIVERSE_AI_REF}
-          AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
+          AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)}))
+      -- Count a card only after admission. Use the actual route, including an existing fallback
+      -- to Universe AI, and only this attempt's own usage may release its place.
+      + (SELECT count(*) FROM "brick_work_cards" c
+          WHERE c."owner_id" = ${ownerId} AND c."status" = 'claimed' AND c."lease_until" > ${now}
+            AND c."to_route"->>'source' IN ('universe-ai', 'provider')
+            AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = c."id" AND a."bot_id" = c."to_id"
+              AND starts_with(a."report_key", 'w' || c."attempts"::text || '-')
+              AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
   const inFlight = Number(rows[0]?.in_flight ?? 0);
   const used = Number(rows[0]?.counted ?? 0) + inFlight;
   const byTasks = Number(rows[0]?.counted_tasks ?? 0) + inFlight;
