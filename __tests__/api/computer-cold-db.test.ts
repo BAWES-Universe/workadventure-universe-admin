@@ -2463,6 +2463,70 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(await packAway(idle.botId, provider, now)).toBe('packed');
     });
 
+    it('A: the guard only tries the lock the 0.5.8 claim holds: an older packer that finds it taken gets 0 rows at once instead of waiting, and goes through when it is free', async () => {
+      await unprove();
+      const gone = await idleBrick();
+      await deleteIt(gone.botId);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let held!: () => void;
+      const holding = new Promise<void>((resolve) => (held = resolve));
+      // What the 0.5.8 claim does first, in a transaction that stays open
+      const other = prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('cold-first-proof', 0))`;
+        held();
+        await gate;
+      });
+      other.catch(() => undefined);
+      try {
+        await holding;
+        const claim = oldClaim(gone.botId);
+        const outcome = await Promise.race([claim, new Promise<'waited'>((resolve) => setTimeout(() => resolve('waited'), 1500))]);
+        expect(outcome).toBe(0);
+        expect(await row(gone.botId)).toMatchObject({ machine: 'resting' });
+      } finally {
+        release();
+        await other;
+      }
+      expect(await oldClaim(gone.botId)).toBe(1);
+    });
+
+    it('A: the claim of 0.5.8 inside its own transaction, which holds the lock, is not refused by the guard (the lock is the same session\'s)', async () => {
+      await unprove();
+      const gone = await idleBrick(0);
+      const now = new Date();
+      await deleteBrick(gone.botId, gone.personId, now);
+      expect(await packAway(gone.botId, provider, now)).toBe('packed');
+    });
+
+    it('A: a proof whose returnedAt is not a moment proves nothing, here or in the code, and a deleted Brick whose Undo days are over is not claimed', async () => {
+      await prisma.appSetting.update({ where: { key: 'cold-first-proof' }, data: { value: { at: NOW.toISOString(), botId: 'x', returnedAt: 'junk' } } });
+      expect(await coldReturnProven()).toBe(false);
+      const idle = await idleBrick();
+      expect(await oldClaim(idle.botId)).toBe(0);
+      await unprove();
+      const over = await idleBrick();
+      await deleteIt(over.botId);
+      await prisma.bot.update({ where: { id: over.botId }, data: { goneAt: new Date(Date.now() - 1000) } });
+      expect(await oldClaim(over.botId)).toBe(0);
+      await prisma.bot.update({ where: { id: over.botId }, data: { goneAt: new Date(Date.now() + DAY) } });
+      expect(await oldClaim(over.botId)).toBe(1);
+    });
+
+    it('C: the sweep looks at the pending proofs in the order of their keys', async () => {
+      await unprove();
+      const bricks = [await idleBrick(), await idleBrick(), await idleBrick()];
+      for (const brick of bricks) await markerFor(brick.botId, new Date(NOW.getTime() - 60_000));
+      const queried = jest.spyOn(prisma.appSetting, 'findMany');
+      try {
+        await settlePendingProofs();
+        const call = queried.mock.calls.find((args) => JSON.stringify(args[0]?.where ?? {}).includes('cold-proof-pending:'));
+        expect(call?.[0]?.orderBy).toEqual({ key: 'asc' });
+      } finally {
+        queried.mockRestore();
+      }
+    });
+
     it('B: the proof a return leaves belongs to that return: it carries the moment the row says, and the start that makes the computer ready writes the proof from it', async () => {
       const brick = await idleBrick();
       await packAway(brick.botId, provider, NOW);

@@ -272,11 +272,17 @@ async function readGate(tx: Db, ref: ItemRef): Promise<number> {
  * Holds the publication of the subject still until this step commits: the rows an older Orbit changes to end or restore a publication (the artifact's, or the template's and
  * its Brick's) are taken for share, so such a write waits for this step (and, once it has committed, moves the counter and is seen by the next step). A step that decides on the
  * state of a publication and writes the decision (an answer, a new question) takes this FIRST, before the item's own lock: a writer takes the row and then the item's lock, so
- * everyone takes them in that order and none waits for the other for good. Nothing is read or written by it.
+ * everyone takes them in that order and none waits for the other for good (a template: the Brick's row, then the template's, as a Brick's delete does). Nothing is read or written by it.
  */
 async function lockPublication(tx: Db, ref: ItemRef): Promise<void> {
-  if (ref.kind === 'artifact') await tx.$queryRaw`SELECT 1 AS "one" FROM "artifacts" WHERE "id" = ${ref.id} FOR SHARE`;
-  else await tx.$queryRaw`SELECT 1 AS "one" FROM "brick_templates" t JOIN "bots" b ON b."id" = t."bot_id" WHERE t."id" = ${ref.id} FOR SHARE OF t, b`;
+  if (ref.kind === 'artifact') {
+    await tx.$queryRaw`SELECT 1 AS "one" FROM "artifacts" WHERE "id" = ${ref.id} FOR SHARE`;
+    return;
+  }
+  // The Brick's row first, then the template's, in two statements: a Brick's delete (this code's and an older Orbit's) updates the Brick and then the template, and the order of two row locks
+  // taken by one joined statement is the planner's to choose
+  await tx.$queryRaw`SELECT 1 AS "one" FROM "bots" WHERE "id" = (SELECT "bot_id" FROM "brick_templates" WHERE "id" = ${ref.id}) FOR SHARE`;
+  await tx.$queryRaw`SELECT 1 AS "one" FROM "brick_templates" WHERE "id" = ${ref.id} FOR SHARE`;
 }
 
 /** The tick the question the listing asks (or the approval it carries) belongs to: the clock when it was asked, never lower than a release it saw. */

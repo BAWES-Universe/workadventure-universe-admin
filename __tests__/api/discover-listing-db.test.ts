@@ -3353,14 +3353,18 @@ run('Discover listing core, in a real database', () => {
           await tx.artifact.delete({ where: { id } });
         });
       };
-      /** Runs `hook` once, when a release is about to take the rows of the holds it decided on (the first statement of the step that takes hold rows for update). */
-      const beforeTaking = (hook: () => Promise<void>) => {
+      /**
+       * Runs `hook` once, when a release is about to take the rows of the holds it decided on (the first statement of the step that takes hold rows for update), and writes down
+       * the sources of every such statement of the first two transactions it starts (the release and, when it starts again, its second attempt).
+       */
+      const beforeTaking = (hook: () => Promise<void>, taken: unknown[] = []) => {
         const through = real();
-        let wrapped = false;
+        let started = 0;
+        let inHook = false;
         let done = false;
         return jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
-          if (wrapped || typeof fn !== 'function') return through(fn, options);
-          wrapped = true;
+          if (typeof fn !== 'function' || inHook || started >= 2) return through(fn, options);
+          started += 1;
           return through(
             (tx: Record<string, unknown>) =>
               (fn as (client: unknown) => Promise<unknown>)(
@@ -3368,9 +3372,18 @@ run('Discover listing core, in a real database', () => {
                   get(target, key, receiver) {
                     if (key !== '$queryRaw') return Reflect.get(target, key, receiver);
                     return async (...args: unknown[]) => {
-                      if (!done && String((args[0] as TemplateStringsArray | undefined)?.join?.(' ')).includes('FOR UPDATE')) {
-                        done = true;
-                        await hook();
+                      const text = String((args[0] as TemplateStringsArray | undefined)?.join?.(' '));
+                      if (text.includes('discover_holds') && text.includes('FOR UPDATE')) {
+                        taken.push(args[1]);
+                        if (!done) {
+                          done = true;
+                          inHook = true;
+                          try {
+                            await hook();
+                          } finally {
+                            inHook = false;
+                          }
+                        }
                       }
                       return (Reflect.get(target, key, receiver) as (...a: unknown[]) => Promise<unknown>).apply(target, args);
                     };
@@ -3396,7 +3409,8 @@ run('Discover listing core, in a real database', () => {
         expect(heldLast.state).toBe('needs_changes');
         const before = await clock();
         // The release has seen that the page `original` is gone and `middle` is not; `middle` is deleted before it takes the rows
-        const spy = beforeTaking(() => deletePage(middle));
+        const taken: unknown[] = [];
+        const spy = beforeTaking(() => deletePage(middle), taken);
         let released: boolean;
         try {
           released = await releaseHold(heldLast.id, omar.id, at(20));
@@ -3404,6 +3418,11 @@ run('Discover listing core, in a real database', () => {
           spy.mockRestore();
         }
         expect(released).toBe(true);
+        // The step started again with the page it had not taken: the second statement that takes hold rows has both pages' holds, the first only one of them
+        expect(taken).toHaveLength(2);
+        expect(taken[0]).toContain(original);
+        expect(taken[0]).not.toContain(middle);
+        expect(taken[1]).toEqual(expect.arrayContaining([original, middle]));
         // Both pages are gone and both holds are lifted; the answer, the tick and the log are about what was released
         expect(await prisma.discoverHold.count({ where: { sourceId: { in: [original, middle] }, releasedAt: null } })).toBe(0);
         expect(await clock()).toBe(before + 1);
@@ -3671,6 +3690,38 @@ run('Discover listing core, in a real database', () => {
         expect(status).toMatchObject({ on: true, state: 'not_listed', version: 2 });
         // Once nothing moves, the read repairs and says what the listing says
         expect((await discoverStatus(art(id), at(3001))).state).toBe('checking');
+      });
+
+      it('7: an answer for a template and a Brick delete take the Brick\'s row and the template\'s row in the same order, so they never wait for each other in a circle', async () => {
+        const brick = await createBrick({ ownerId: sara.id, name: 'Lock Order Brick', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: 'Keep my lock recipes.', hello: 'Hi' });
+        try {
+          const template = await share(brick.id, sara);
+          await setTemplateDiscover(brick.id, sara.id, { on: true });
+          const asked = (await listing(tpl(template), 1))!;
+          let finish!: () => void;
+          const finished = new Promise<void>((resolve) => (finish = resolve));
+          let up!: (pid: number) => void;
+          const started = new Promise<number>((resolve) => (up = resolve));
+          // A Brick's delete, in the order its code takes the rows: the Brick, then (a moment later) the template it shared
+          const deleting = prisma.$transaction(async (tx) => {
+            await tx.$executeRaw`UPDATE bots SET deleted_at = now(), gone_at = now(), enabled_before_delete = enabled, enabled = false WHERE id = ${brick.id}`;
+            up(await pidOf(tx));
+            await finished;
+            await tx.$executeRaw`UPDATE brick_templates SET picked_at = NULL WHERE id = ${template}`;
+          });
+          deleting.catch(() => undefined);
+          const deleter = await started;
+          const answering = acceptCheckResult({ listingId: asked.id, epoch: asked.epoch, outcome: passes() }, later(10));
+          answering.catch(() => undefined);
+          // The answer waits for the Brick's row, holding nothing the delete needs
+          await until('the answer waits for the delete', async () => (await waitingFor(deleter)).some((query) => query.includes('FOR SHARE')));
+          finish();
+          const settled = await Promise.allSettled([deleting, answering]);
+          expect(settled.map((one) => one.status)).toEqual(['fulfilled', 'fulfilled']);
+          expect((settled[1] as PromiseFulfilledResult<unknown>).value).toEqual({ accepted: false, why: 'stale' });
+        } finally {
+          await dropBricks({ where: { id: brick.id } });
+        }
       });
 
       it('another version published and then this one again, and a title changed and put back', async () => {

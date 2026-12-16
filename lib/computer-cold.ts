@@ -796,7 +796,7 @@ export async function consumePendingProof(tx: Pick<typeof prisma, 'appSetting' |
  */
 export async function settlePendingProofs(): Promise<number> {
   let settled = 0;
-  for (const pending of await prisma.appSetting.findMany({ where: { key: { startsWith: 'cold-proof-pending:' } }, select: { key: true, value: true }, take: 100 })) {
+  for (const pending of await prisma.appSetting.findMany({ where: { key: { startsWith: 'cold-proof-pending:' } }, select: { key: true, value: true }, orderBy: { key: 'asc' }, take: 100 })) {
     const botId = pending.key.slice('cold-proof-pending:'.length);
     try {
       settled += await prisma.$transaction(async (tx) => {
