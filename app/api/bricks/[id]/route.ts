@@ -109,7 +109,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const attempt = (lockRef: string | null) => prisma.$transaction(async (tx) => {
       // A key edit takes its key's row and then the Bricks' rows it moves: the keys holding this Brick's run (and the key it runs on) are taken first, in
       // the same order, so a save here and an edit of its key at the same moment never wait on each other. Only a save that can move it needs them
-      if (movesIt) await lockKeysOfRun(id, tx, lockRef, owner.userId);
+      // A key a model was checked on is taken with them (before the Brick's row, in the same order): a save that moves the Brick onto it compares that key's row at commit, so an edit of that key waits here
+      if (movesIt) await (probed ? lockKeysOfRun(id, tx, lockRef, owner.userId, probed.keyId) : lockKeysOfRun(id, tx, lockRef, owner.userId));
       const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
       if (held.length === 0) return null;
       // A model picked on its own was checked against the key it was on when it was read: when another save moved it since, that model may not be on the key it is on now

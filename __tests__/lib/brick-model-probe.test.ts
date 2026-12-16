@@ -159,6 +159,24 @@ describe('one time budget per pick', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it('also bounds the model list of a Brick whose key kind is not known', async () => {
+    find.mockResolvedValue({ ...key, settings: { kind: 'not-a-kind-we-know' } });
+    let finished = false;
+    (keyModels as jest.Mock).mockImplementationOnce(() => new Promise((resolve) => {
+      setTimeout(() => { finished = true; resolve({ ok: true, listed: true, models: ['sample'], facts: {} }); }, 40_000);
+    }));
+    const pending = pick();
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(await pending).toBe('This key didn’t answer. Try again in a moment.');
+    expect(finished).toBe(false);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('still tells a key of an unknown kind its type is not known when the list comes in time', async () => {
+    find.mockResolvedValue({ ...key, settings: { kind: 'not-a-kind-we-know' } });
+    expect(await pick()).toBe('This key’s type is not known.');
+  });
+
   it('stops before resolving another address if the model list used the remaining time', async () => {
     (keyModels as jest.Mock).mockImplementationOnce(async () => {
       jest.advanceTimersByTime(30_000);

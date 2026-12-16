@@ -366,6 +366,38 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
         expect(clearBotRunsOnNotices).not.toHaveBeenCalled();
       });
 
+      it('takes the key the model was checked on together with the keys it holds, before the Brick\'s row, so an edit of it waits', async () => {
+        checkedOn(row);
+        await save();
+        expect(lockKeysOfRun).toHaveBeenCalledWith(BRICK_ID, expect.objectContaining({ $queryRaw: db.$queryRaw }), 'universe-ai', SARA.id, 'key-1');
+        expect((lockKeysOfRun as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(db.$queryRaw.mock.invocationCallOrder[0]);
+      });
+
+      it('compares only the key row that is its owner\'s own', async () => {
+        checkedOn(row);
+        await save();
+        const read = db.$queryRaw.mock.calls.map(([query]) => query).find((query) => String(query?.sql).includes('bots_ai_providers'));
+        expect(String(read.sql)).toContain('"owner_id"');
+        expect(read.values).toEqual(['key-1', SARA.id]);
+      });
+
+      it('answers 409, not 200 with nothing written, when the key changed between the first try and the one it goes round for', async () => {
+        checkedOn(row);
+        // The first try finds the key as checked, but the Brick has been moved to key-1 by another save: it goes round once more, and by then the key is edited
+        let keyReads = 0;
+        db.$queryRaw.mockImplementation(async (query: { sql?: string }) => {
+          if (String(query?.sql).includes('bots_ai_providers')) {
+            keyReads += 1;
+            return [keyReads === 1 ? row : { ...row, endpoint: 'https://elsewhere.example/v1' }];
+          }
+          return [{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-1', ai_model: null }];
+        });
+        const response = await save();
+        expect(keyReads).toBe(2);
+        expect(response.status).toBe(409);
+        expect(db.bot.update).not.toHaveBeenCalled();
+      });
+
       it('asks about no key when nothing was checked live', async () => {
         expect((await save()).status).toBe(200);
         expect(db.$queryRaw.mock.calls.some(([query]) => String(query?.sql).includes('bots_ai_providers'))).toBe(false);

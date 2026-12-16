@@ -110,10 +110,11 @@ export async function checkBotModel(
   const brickInfo = context.roomId === null ? kindInfo(kind) : null;
   // A Brick pick has one wait for the list, the address check and the chat probes. The list is shared with other callers, so giving up on it
   // only stops waiting: the list itself is left running
+  // (a key whose kind is not known has no label and gets the shorter wait, then the same answer as below)
   let list;
-  if (brickInfo) {
-    const waited = await withinTime(keyModels(key), (brickInfo.group === 'own-computer' ? 120_000 : 30_000) - (Date.now() - startedAt));
-    if (!waited.done) return `${brickInfo.label} didn’t answer. Try again in a moment.`;
+  if (context.roomId === null) {
+    const waited = await withinTime(keyModels(key), (brickInfo?.group === 'own-computer' ? 120_000 : 30_000) - (Date.now() - startedAt));
+    if (!waited.done) return `${brickInfo?.label ?? 'This key'} didn’t answer. Try again in a moment.`;
     list = waited.value;
   } else {
     list = await keyModels(key);

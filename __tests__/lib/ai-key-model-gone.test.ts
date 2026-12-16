@@ -397,8 +397,8 @@ describe('moveBotOffGoneModel, for a Brick', () => {
   it('takes the keys that hold its run, and its own key, before the Brick’s row, and clears the run in the same transaction as the move (CodeRabbit on #1100)', async () => {
     await moveBotOffGoneModel(key, brick.id);
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-    // The key lock names this Brick, the key it runs on and its owner
-    expect(lock.mock.calls[0].slice(1)).toEqual([brick.id, 'key-1', 'maker']);
+    // The key lock names this Brick, the key it runs on, no key a model was checked on (a move off a gone model checks none) and its owner
+    expect(lock.mock.calls[0].slice(1)).toEqual([brick.id, 'key-1', '', 'maker']);
     const move = db.bot.updateMany.mock.invocationCallOrder[0];
     expect(lock.mock.invocationCallOrder[0]).toBeLessThan(move);
     expect(raw.mock.invocationCallOrder[0]).toBeGreaterThan(move);
