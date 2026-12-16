@@ -41,11 +41,16 @@ already ran part of the 0.5.0 work (development, staging): there they run agains
 | `20261119120000_meter_allowance_history` | Writes the allowance saved today into `meter_allowance_changes` (from 1970), and a later-dated one from its day |
 | `20261114120000_visiting_bricks_on_by_default` | Sets `allow_visiting_bricks` on every universe |
 | `20261120090000_archive_deletion_since` | Marks copies already `superseded` as waiting for deletion from the moment of the migration |
+| `20261211100000_discover_listing_core` | Adds `artifacts.copy_ancestors` and, once, **fills it for every copy** (follows `copied_from_id`, at most 101 pages kept); only copies and only that new column are touched, and only while it is empty. Also adds the Discover tables, two indexes on `artifacts`, one on `brick_template_versions`, and the triggers that keep the list on copy and delete |
 | `20261216100000_discover_release_clock` | **Drops** `discover_listings.check_requested_at` (the request time of `20261215220000`), adds the release clock; open Discover approvals and checks start at tick 0 and released holds at tick 1, so an item with a released hold in its history is asked once more. **Rolling deploy:** an environment that runs the earlier Discover code (develop at migration 236) fails every Discover query once this commits, until that code is replaced: deploy the code together with this migration there. Production (232 to 237 in one step) never runs the earlier code |
 
 Three migrations build an index and say so in their own header: `20261119090001` and `20261119090002` use `CREATE INDEX CONCURRENTLY` (one statement each, so
 Prisma runs them outside a transaction and checkouts in flight are never blocked), and `20261119230000_ai_usage_report_key` builds a **non-concurrent** unique
 index on `bots_ai_usage`, which blocks writes to that table while it builds: check the table's size on production first (the release checklist has it).
+
+`20261211100000_discover_listing_core` builds two **non-concurrent** indexes on `artifacts` (`copied_from_id`, and a GIN on `copy_ancestors`) in the same transaction as the backfill above, so it holds an
+exclusive lock on `artifacts` (reads wait too) for the whole migration: about 1.5 s for 300k rows plus about 4-5 s per 100,000 copies (measured on main 232 with 300k artifacts, 100k of them copies: 4.47 s in all, 4.35 s of it blocking `artifacts`). Run
+`SELECT count(*), count(copied_from_id) FROM artifacts;` first and deploy in a quiet window; on a timeout, `prisma migrate resolve --rolled-back 20261211100000_discover_listing_core` and deploy again.
 
 ## One owner for each obligation (old and new versions side by side)
 
