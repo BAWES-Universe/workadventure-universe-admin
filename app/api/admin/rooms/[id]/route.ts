@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { safeWamExists, getWamUrl, getWamPath, ensureWamFile, syncRoomWam, carryOverlayToNewPath, getWamDomain } from '@/lib/map-storage';
+import { safeWamExists, getWamUrl, getWamPath, ensureWamFile, syncRoomWam, carryOverlayToNewPath, getWamDomain, type WamSyncResult } from '@/lib/map-storage';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -485,6 +485,10 @@ export async function PATCH(
     }
     if (templateMapId !== undefined) {
       updateData.templateMapId = templateMapId;
+    } else if (data.mapUrl && existing.templateMapId) {
+      // A map link sent for a room that still has a template (only the API can do this) makes it a custom-map room: the
+      // template would otherwise replace the link on the next save (Opus on Orbit #1116).
+      updateData.templateMapId = null;
     }
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
     
@@ -597,18 +601,24 @@ export async function PATCH(
     // left it (same template, same link): a switch to a custom map that committed meanwhile is never overwritten
     // (Opus on Orbit #1116).
     let refreshedFromTemplate = false;
-    if (existing.templateMapId && data.templateMapId === undefined && data.mapUrl === undefined) {
-      const roomsTemplate = await prisma.roomTemplateMap.findUnique({ where: { id: existing.templateMapId } });
-      if (roomsTemplate?.isActive && roomsTemplate.mapUrl !== room.mapUrl) {
-        const moved = await prisma.room.updateMany({
-          where: { id: room.id, templateMapId: existing.templateMapId, mapUrl: room.mapUrl },
-          data: { mapUrl: roomsTemplate.mapUrl },
-        });
-        if (moved.count === 1) {
-          room = { ...room, mapUrl: roomsTemplate.mapUrl };
-          refreshedFromTemplate = true;
+    try {
+      if (existing.templateMapId && data.templateMapId === undefined && data.mapUrl === undefined) {
+        const roomsTemplate = await prisma.roomTemplateMap.findUnique({ where: { id: existing.templateMapId } });
+        if (roomsTemplate?.isActive && roomsTemplate.mapUrl !== room.mapUrl) {
+          const moved = await prisma.room.updateMany({
+            where: { id: room.id, templateMapId: existing.templateMapId, mapUrl: room.mapUrl },
+            data: { mapUrl: roomsTemplate.mapUrl },
+          });
+          if (moved.count === 1) {
+            room = { ...room, mapUrl: roomsTemplate.mapUrl };
+            refreshedFromTemplate = true;
+          }
         }
       }
+    
+    } catch (refreshError) {
+      // The save is already committed: a refresh that fails is logged, the person is not told the save failed.
+      console.error('Could not refresh the room map link from its template:', refreshError);
     }
     
     // Keep the room's editable layer (its WAM file in map-storage) in line with the saved room.
@@ -641,20 +651,39 @@ export async function PATCH(
           
           const wamPath = getWamPath(domain, room.world.universe.slug, room.world.slug, room.slug);
           const computedWamUrl = getWamUrl(domain, room.world.universe.slug, room.world.slug, room.slug, publicMapStorageUrl);
-          // The map the room has right now: a map change that committed since this save was written must not be undone
-          // in the file by this save (Opus on Orbit #1116).
-          const current = await prisma.room.findUnique({ where: { id: room.id }, select: { mapUrl: true } });
-          const synced = await syncRoomWam({
-            publicMapStorageUrl,
-            apiToken: mapStorageApiToken,
-            playUrl,
-            wamPath,
-            mapUrl: current?.mapUrl || room.mapUrl,
-          });
+          // The room as it is right now: a map change that committed since this save was written must not be undone in the
+          // file by this save, a room deleted or renamed meanwhile gets no file at this address, and a change that lands
+          // while the file is being brought in line is followed until the file and the room agree (Opus on Orbit #1116).
+          const readCurrent = () => prisma.room.findUnique({ where: { id: room.id }, select: { mapUrl: true, slug: true } });
+          const current = await readCurrent();
+          // 'not-needed': the room is gone or has another address by now, its own save looks after the file.
+          let synced: WamSyncResult | 'not-needed' = 'not-needed';
+          if (current && current.slug === room.slug) {
+            let target = current.mapUrl || room.mapUrl;
+            synced = await syncRoomWam({
+              publicMapStorageUrl,
+              apiToken: mapStorageApiToken,
+              playUrl,
+              wamPath,
+              mapUrl: target,
+            });
+            for (let again = 0; again < 3 && synced !== 'skipped'; again++) {
+              const after = await readCurrent();
+              if (!after || after.slug !== room.slug || !after.mapUrl || after.mapUrl === target) break;
+              target = after.mapUrl;
+              synced = await syncRoomWam({
+                publicMapStorageUrl,
+                apiToken: mapStorageApiToken,
+                playUrl,
+                wamPath,
+                mapUrl: target,
+              });
+            }
+          }
           
           if (synced === 'skipped') {
             console.warn(`Map-storage could not say whether ${wamPath} exists; left the room's map file untouched`);
-          } else if (room.wamUrl !== computedWamUrl) {
+          } else if (synced !== 'not-needed' && room.wamUrl !== computedWamUrl) {
             // Update room with wamUrl in database
             const updatedRoom = await prisma.room.update({
               where: { id: room.id },

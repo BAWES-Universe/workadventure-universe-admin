@@ -113,7 +113,7 @@ beforeEach(() => {
     .mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
       if (!where.id) return null;
       // A look at the map link alone (just before the file is synchronised) sees the latest saved row.
-      return select?.mapUrl ? { mapUrl: (lastSaved ?? existing).mapUrl } : existing;
+      return select?.mapUrl ? { mapUrl: (lastSaved ?? existing).mapUrl, slug: (lastSaved ?? existing).slug } : existing;
     });
   // The saved row is the existing row with the sent changes applied, as the database would return it.
   db.room.update.mockReset().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
@@ -442,7 +442,8 @@ describe('a rename and a visit at the same time (GPT review of #1116)', () => {
       // The new name is being committed; a first visit to the new address happens right now. The new address is still
       // reserved, so the visit waits its few short tries and comes in once the rename lets go.
       if (data.slug) visit = visitNewPlace();
-      return { ...existing, ...data };
+      lastSaved = { ...existing, ...data } as typeof existing;
+      return lastSaved;
     });
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
     expect(await visit).toBe('present');
@@ -511,7 +512,8 @@ describe('a rename reserves the new address until the new name is saved (CodeRab
     let lockedWhileSaving: boolean | undefined;
     db.room.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
       if (data.slug) lockedWhileSaving = mockHeldLocks.has(`wam-create:${RENAMED_WAM_PATH}`);
-      return { ...existing, ...data };
+      lastSaved = { ...existing, ...data } as typeof existing;
+      return lastSaved;
     });
     expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200);
     expect(lockedWhileSaving).toBe(true);
@@ -521,8 +523,8 @@ describe('a rename reserves the new address until the new name is saved (CodeRab
   it('a room that lost the race for the name writes nothing: the winner got it while this one waited for the lock', async () => {
     // The first look (before the lock) finds the name free; by the time the lock is held another room has taken it.
     let nameLooks = 0;
-    db.room.findUnique.mockImplementation(async ({ where }: { where: { id?: string; worldId_slug?: unknown } }) => {
-      if (where.id) return existing;
+    db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string; worldId_slug?: unknown }; select?: { mapUrl?: boolean } }) => {
+      if (where.id) return select?.mapUrl ? { mapUrl: (lastSaved ?? existing).mapUrl, slug: (lastSaved ?? existing).slug } : existing;
       nameLooks += 1;
       return nameLooks === 1 ? null : { id: 'room-2', slug: 'lounge-two' };
     });
@@ -538,8 +540,8 @@ describe('a rename reserves the new address until the new name is saved (CodeRab
     storage = fakeMapStorage({ [WAM_PATH]: furnished() });
     global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
     let nameLooks = 0;
-    db.room.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => {
-      if (where.id) return existing;
+    db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
+      if (where.id) return select?.mapUrl ? { mapUrl: (lastSaved ?? existing).mapUrl, slug: (lastSaved ?? existing).slug } : existing;
       nameLooks += 1;
       return nameLooks === 1 ? null : { id: 'room-2' };
     });
@@ -676,8 +678,8 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     db.room.update.mockRejectedValueOnce(new Error('database down'));
     await save({ slug: 'lounge-two', mapUrl: OLD_MAP });
     let looks = 0;
-    db.room.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => {
-      if (where.id) return existing;
+    db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
+      if (where.id) return select?.mapUrl ? { mapUrl: (lastSaved ?? existing).mapUrl, slug: (lastSaved ?? existing).slug } : existing;
       looks += 1;
       return looks === 1 ? null : { id: 'room-3' }; // free at the first look, taken by the time the lock is held
     });
@@ -823,6 +825,53 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     const response = await save({ description: 'Only the words change' });
     expect(response.status).toBe(200);
     expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP)); // the file follows the room as it is now
+  });
+
+  it('a failing template refresh after the save committed does not turn the save into an error (Opus L1 P10 on #1116)', async () => {
+    existing = roomRow({ templateMapId: TEMPLATE_ID });
+    db.roomTemplateMap.findUnique.mockRejectedValue(new Error('database hiccup'));
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const response = await save({ description: 'Saved words' });
+    expect(response.status).toBe(200);
+    expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: { description: 'Saved words' } }));
+    expect(log).toHaveBeenCalled();
+  });
+
+  it('a room deleted or renamed between the save and the file check gets no file at its old address (Opus I2 P9 on #1116)', async () => {
+    storage = fakeMapStorage({}); // no overlay file yet: a check would create one
+    global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
+    db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
+      if (!where.id) return null;
+      return select?.mapUrl ? null : existing; // gone by the time the map link is looked at
+    });
+    expect((await save({ description: 'Words' })).status).toBe(200);
+    expect(storage.writes()).toEqual([]);
+    db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
+      if (!where.id) return null;
+      return select?.mapUrl ? { mapUrl: OLD_MAP, slug: 'renamed-meanwhile' } : existing;
+    });
+    expect((await save({ description: 'Words again' })).status).toBe(200);
+    expect(storage.writes()).toEqual([]);
+  });
+
+  it('a map change that lands while the file is being brought in line is followed until the file and the room agree (Opus I3 on #1116)', async () => {
+    let looks = 0;
+    db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
+      if (!where.id) return null;
+      if (!select?.mapUrl) return existing;
+      looks += 1;
+      return { mapUrl: looks === 1 ? OLD_MAP : NEW_MAP, slug: 'lounge' }; // another save changed the map after the first look
+    });
+    expect((await save({ description: 'Words' })).status).toBe(200);
+    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP)); // the file follows, the items stay
+  });
+
+  it('a map link sent for a room that still has a template makes it a custom-map room, so the template cannot replace it later (Opus I1 on #1116)', async () => {
+    existing = roomRow({ templateMapId: TEMPLATE_ID });
+    db.roomTemplateMap.findUnique.mockResolvedValue({ id: TEMPLATE_ID, isActive: true, mapUrl: OLD_MAP });
+    expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
+    expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: { mapUrl: NEW_MAP, templateMapId: null } }));
+    expect(db.room.updateMany).not.toHaveBeenCalled(); // no template refresh for a map that was sent
   });
 
   it('a template room whose template is gone or switched off keeps its map link and the save still works', async () => {
