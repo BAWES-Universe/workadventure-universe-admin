@@ -894,9 +894,14 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
       looks += 1;
       return { mapUrl: OLD_MAP, slug: looks === 1 ? 'lounge' : 'lounge-renamed' };
     });
+    const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     expect((await save({ description: 'Words' })).status).toBe(200);
     expect(storage.writes()).toEqual([]);
     expect(storage.read(WAM_PATH)?.mapUrl).toBe(NEW_MAP);
+    // Left under the lock: logged as the room having left, not as storage being unsure.
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('gone or has another address'));
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('a save that has to change the file does it under the per-room lock, and a file that already matches needs no lock (GPT on #1116)', async () => {
@@ -936,6 +941,26 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
   it('a map link on a room without a template clears the template id as well, whatever was read before (Opus I2 on #1116)', async () => {
     expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
     expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: { mapUrl: NEW_MAP, templateMapId: null } }));
+  });
+
+  it('a room renamed after the file was already changed is treated as having left: no address update, no error log (Opus Info on #1116)', async () => {
+    existing = roomRow({ wamUrl: null }); // an address update would be attempted for a room that stayed
+    storage.editorEdit(WAM_PATH, (wam) => {
+      wam.mapUrl = 'https://maps.example.test/stale-third.tmj';
+    });
+    let looks = 0;
+    db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
+      if (!where.id) return null;
+      if (!select?.mapUrl) return existing;
+      looks += 1;
+      return { mapUrl: OLD_MAP, slug: looks <= 2 ? 'lounge' : 'lounge-renamed' }; // renamed while the lock was held
+    });
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    jest.spyOn(console, 'info').mockImplementation(() => undefined);
+    expect((await save({ description: 'Words' })).status).toBe(200);
+    expect(storage.read(WAM_PATH)?.mapUrl).toBe(OLD_MAP); // the first round did write
+    expect(db.room.update).toHaveBeenCalledTimes(1); // only the save itself: no address update for a room that left
+    expect(errors).not.toHaveBeenCalled();
   });
 
   it('a map link sent for a room that still has a template makes it a custom-map room, so the template cannot replace it later (Opus I1 on #1116)', async () => {

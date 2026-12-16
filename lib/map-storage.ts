@@ -775,7 +775,7 @@ export async function syncRoomWam(args: {
     let last: string | undefined;
     for (let round = 0; round < 3; round++) {
       const wanted = await wantedNow();
-      if (!wanted) return outcome ?? 'room-left';
+      if (!wanted) return 'room-left'; // the room left while the lock was held (even after a round that wrote): nothing more is done for it
       if (wanted === last) return outcome ?? 'unchanged';
       const done = await alignOnce(wanted);
       if (done === 'skipped') return outcome ?? 'skipped';
