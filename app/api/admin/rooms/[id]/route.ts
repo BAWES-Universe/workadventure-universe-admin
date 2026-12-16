@@ -461,8 +461,12 @@ export async function PATCH(
     }
     // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
     
+    // A name is written only when it really changes. The details form sends the name it read on every save, and writing
+    // that back would move a room that was renamed meanwhile back to its old address without any of the rename checks
+    // (GPT read of Orbit #1116).
+    const isRename = data.slug !== undefined && data.slug !== existing.slug;
     const updateData: any = {};
-    if (data.slug !== undefined) updateData.slug = data.slug;
+    if (isRename) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
     if (mapUrl !== undefined) {
@@ -476,7 +480,6 @@ export async function PATCH(
     // A rename commits only if the room still has the name its items were copied from: a second rename of the same
     // room that got in first leaves this one to fail here (409), not to move the room away from edits made at the other
     // new address (CodeRabbit on Orbit #1116).
-    const isRename = data.slug !== undefined && data.slug !== existing.slug;
     const saveRoom = () => prisma.room.update({
       where: isRename ? { id, slug: existing.slug } : { id },
       data: updateData,

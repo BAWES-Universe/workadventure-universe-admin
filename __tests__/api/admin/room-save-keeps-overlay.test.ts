@@ -701,6 +701,47 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     expect((await create('lounge-two')).status).toBe(201);
   });
 
+  it('a details save that sends the unchanged name does not move a room that was renamed while it waited (GPT read of #1116)', async () => {
+    // The details form sends the name it read on every save. The full form save is paused right before it writes; a
+    // rename A -> B commits, an item is placed at B; then the paused save resumes. The room must stay at B.
+    const row: Record<string, unknown> = { ...existing };
+    db.room.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? { ...row } : null));
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reachedPause: () => void = () => undefined;
+    const paused = new Promise<void>((resolve) => {
+      reachedPause = resolve;
+    });
+    let firstUpdate = true;
+    db.room.update.mockImplementation(async ({ where, data }: { where: { slug?: string }; data: Record<string, unknown> }) => {
+      if (firstUpdate) {
+        firstUpdate = false;
+        reachedPause();
+        await gate;
+      }
+      if (where.slug !== undefined && where.slug !== row.slug) {
+        throw Object.assign(new Error('Record to update not found'), { code: 'P2025' });
+      }
+      Object.assign(row, data);
+      return { ...row };
+    });
+
+    const fullFormSave = save({ slug: 'lounge', name: 'Lounge, new name', description: 'A place to sit', mapUrl: OLD_MAP });
+    await paused;
+    expect((await save({ slug: 'lounge-two', mapUrl: OLD_MAP })).status).toBe(200); // the rename commits meanwhile
+    storage.editorEdit(RENAMED_WAM_PATH, (wam) => {
+      Object.assign(wam.entities, { 'chair-new': { x: 3, y: 3, prefabRef: { collectionName: 'FurnitureCollection', id: 'chair' } } });
+    });
+    release();
+    expect((await fullFormSave).status).toBe(200);
+
+    expect(row.slug).toBe('lounge-two'); // not moved back to the old name
+    expect(row.name).toBe('Lounge, new name'); // the other fields of the form were still saved
+    expect(Object.keys(storage.read(RENAMED_WAM_PATH)?.entities ?? {}).sort()).toEqual(['chair-1', 'chair-new']);
+  });
+
   it('a save that is not a rename still updates by id alone', async () => {
     await save({ description: 'Only the words change' });
     expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'room-1' } }));

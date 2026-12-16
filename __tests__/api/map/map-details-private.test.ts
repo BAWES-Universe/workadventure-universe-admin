@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/map/route';
 import { prisma } from '@/lib/db';
-import { checkWamState, createWamFile } from '@/lib/map-storage';
+import { checkWamState, createWamFile, ensureWamFile } from '@/lib/map-storage';
 import { validateAccessToken } from '@/lib/oidc';
 
 jest.mock('@/lib/db', () => ({
@@ -94,12 +94,14 @@ describe('map details of members-only rooms', () => {
       SECRETS.forEach((secret) => expect(JSON.stringify(json)).not.toContain(secret));
       expect(validateAccessToken).toHaveBeenCalledWith('made-up-token');
       expect(checkWamState).not.toHaveBeenCalled();
+      expect(ensureWamFile).not.toHaveBeenCalled(); // the helper the route really calls (GPT read of #1116)
       expect(createWamFile).not.toHaveBeenCalled();
     });
 
     it('does not look up, create or write a map file for someone who has not signed in', async () => {
       await call();
       expect(checkWamState).not.toHaveBeenCalled();
+      expect(ensureWamFile).not.toHaveBeenCalled(); // the helper the route really calls (GPT read of #1116)
       expect(createWamFile).not.toHaveBeenCalled();
       expect(prisma.room.update).not.toHaveBeenCalled();
     });
