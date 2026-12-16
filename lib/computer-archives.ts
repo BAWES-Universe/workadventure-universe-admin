@@ -221,8 +221,10 @@ export async function archiveBytes(botId: string): Promise<number> {
  * Keeps the newest verified copies and deletes the rest of what this Brick has stored: older verified ones, ones that failed, and ones left half
  * written for long. A copy that is `stored` and not yet proved is the pack-away under way and is left alone (`keepId`). An object that could not
  * be deleted keeps its row as `superseded`, so the next clean-up tries it again.
+ * `createdBefore` limits the clean-up to the copies that were made before that moment: the clean-up after a plain save (dropColdCopiesIfNewer) may replace only the cold copies that existed when that save began, never one
+ * a pack-away made since (which is newer than the save, and may be what a return restores from next).
  */
-export async function pruneArchives(botId: string, keepId: string | null = null, now: Date = new Date(), keepVerified: number = KEEP_VERIFIED): Promise<number> {
+export async function pruneArchives(botId: string, keepId: string | null = null, now: Date = new Date(), keepVerified: number = KEEP_VERIFIED, createdBefore: Date | null = null): Promise<number> {
   const rows = await prisma.computerArchive.findMany({ where: { botId }, orderBy: { generation: 'desc' } });
   const verified = rows.filter((row) => row.state === 'verified');
   const keep = new Set(verified.slice(0, keepVerified).map((row) => row.id));
@@ -237,6 +239,7 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
   const working = !!packing && packing.machine === 'packing' && (packing.packStage === 'claimed' || packing.packStage === 'stored') && !!packing.packClaimedAt && now.getTime() - packing.packClaimedAt.getTime() < LIVE_CLAIM_MS;
   const drop = rows.filter((row) => {
     if (keep.has(row.id)) return false;
+    if (createdBefore && row.createdAt.getTime() >= createdBefore.getTime()) return false;
     // A write whose copy into place was given up on before it answered keeps its row while that copy may still land (see `UNKNOWN_COPY_HOLD_MS`)
     if (row.state === 'failed' && row.failure === UNKNOWN_COPY_FAILURE && now.getTime() - row.createdAt.getTime() <= UNKNOWN_COPY_HOLD_MS) return false;
     if (row.state === 'verified' || row.state === 'superseded' || row.state === 'failed') return true;
@@ -256,6 +259,16 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
       const taken = await prisma.$transaction(async (tx) => {
         await lockColdHold(tx, botId);
         if ((await heldArchiveIds(botId, tx)).includes(row.id)) return -1;
+        // A return that claimed the Brick after this clean-up looked at the computer (the look above is long past when the clean-up was delayed) is reading the copies now. The Brick's row is read here FOR SHARE, in the same
+        // transaction that takes the copy: a return that claims it later waits for this to end and reads the copies as they are then, one that claimed it before is seen as alive and nothing is taken. A row that
+        // somebody else holds (a claim or a stop in the middle of its write) is not waited for (a clean-up is never worth a held transaction): this copy is left for the next clean-up
+        const claim = await tx.$queryRaw<Array<{ machine: string; pack_stage: string | null; pack_claimed_at: Date | null }>>`SELECT "machine", "pack_stage", "pack_claimed_at" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR SHARE SKIP LOCKED`;
+        const returning = claim[0];
+        if (!returning && (await tx.$queryRaw<Array<{ one: number }>>`SELECT 1 AS one FROM "brick_computers" WHERE "bot_id" = ${botId}`).length > 0) return -1;
+        // A clean-up after a plain save is for a computer that is awake with its files (the save just ran): one that went cold, is being packed or is being brought back meanwhile keeps every copy it has (the older one is the
+        // fallback when the newest fails as a copy)
+        if (createdBefore && returning && (returning.machine === 'cold' || returning.machine === 'packing' || returning.machine === 'restoring')) return -1;
+        if (returning && returning.machine === 'restoring' && returning.pack_stage === 'returning' && !!returning.pack_claimed_at && now.getTime() - returning.pack_claimed_at.getTime() < LIVE_CLAIM_MS) return -1;
         return tx.$executeRaw`UPDATE computer_archives SET state = 'superseded', deletion_since = COALESCE(deletion_since, ${now}) WHERE id = ${row.id} AND state = ${row.state}`;
       });
       if (taken !== 1) continue;

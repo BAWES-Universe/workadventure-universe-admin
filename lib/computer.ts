@@ -391,12 +391,14 @@ export async function stopComputerWork(botId: string, why: 'off' | 'deleted', no
  */
 async function saveCopy(botId: string, ref: string, provider: Provider): Promise<boolean> {
   try {
+    // The moment the save began: the cold copies this save can replace are those made before it
+    const began = new Date();
     const copy = await provider.saveFiles(ref);
     await prisma.brickComputer.updateMany({ where: { botId }, data: { filesBytes: BigInt(Math.max(0, Math.trunc(copy.bytes))), filesSavedAt: copy.savedAt } });
     // The copy is kept in our own storage, beside the machine's disk: what is kept is written when its size changes
     await recordKeptBytes({ botId, reason: 'saved', machineBytes: provider.diskBytes?.() ?? null, copyBytes: Math.max(0, Math.trunc(copy.bytes)) });
     // A plain copy newer than the cold-storage ones now exists, so those are not kept (they cost bucket space and say nothing newer)
-    await dropColdCopiesIfNewer(botId);
+    await dropColdCopiesIfNewer(botId, began);
     return true;
   } catch (error) {
     console.error('[Computer] Could not save a copy of the files:', error instanceof Error ? error.message : 'unknown');
@@ -2460,12 +2462,15 @@ async function bringUpMachine(botId: string, provider: Provider, now: Date, kept
     let wrote = false;
     try {
       wrote = replaced ? false : await prisma.$transaction(async (tx) => {
-        const held = await tx.$queryRaw<Array<{ wake_epoch: number; mark_boot_id: string | null }>>`SELECT "wake_epoch", "mark_boot_id" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`;
+        const held = await tx.$queryRaw<Array<{ wake_epoch: number; mark_boot_id: string | null; returned_at: Date | null }>>`SELECT "wake_epoch", "mark_boot_id", "returned_at" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`;
         if (held[0]?.wake_epoch !== mine) return false;
+        // The caller's `now` was taken when this start began: a wake that was taken over and finished after the return that another start made can hold a `now` from BEFORE that return's `returned_at`, and a `lastWorkedAt` older than the
+        // return would say the computer was never made ready (the proof of the return would stay pending). The return's own stamp is read here, after the row lock, and the write is never dated before the return it makes ready.
+        const worked = new Date(Math.max(now.getTime(), held[0]?.returned_at?.getTime() ?? 0));
         await tx.brickComputer.update({
           where: { botId },
           // The fence's mark is saved with the state that says the machine works, and only here (this start still holds the wake ticket); on the same boot the first one stays
-          data: { ...(mark ? markUpdate({ markBootId: held[0].mark_boot_id }, mark) : {}), machine: 'working', lastWorkedAt: now, restClaimedAt: null, restoredFrom: from, olderCopyUsed: older, ...(returnStarted !== null ? { returnMs: Date.now() - returnStarted } : {}) },
+          data: { ...(mark ? markUpdate({ markBootId: held[0].mark_boot_id }, mark) : {}), machine: 'working', lastWorkedAt: worked, restClaimedAt: null, restoredFrom: from, olderCopyUsed: older, ...(returnStarted !== null ? { returnMs: Date.now() - returnStarted } : {}) },
         });
         // The first time a computer has come back from cold storage on its newest copy and been made ready: written once, with this write, by whichever start makes it ready (lib/computer-cold.ts, the first proof)
         await consumePendingProof(tx, botId);
