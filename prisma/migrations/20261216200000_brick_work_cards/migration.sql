@@ -64,9 +64,14 @@ ALTER TABLE "brick_work_cards"
 -- An owner deletion cascades through their bots. A final purge of either
 -- peer removes the record and its accounting references in that transaction.
 -- Creation holds both bot rows until commit. Keep the Bot model unchanged.
+-- A card another transaction holds is skipped, never waited for: that transaction
+-- takes the Brick rows after the card, so waiting here would be a deadlock. The
+-- Orbit claim poll removes a skipped card (sweepOrphans in lib/brick-work-cards.ts).
 CREATE FUNCTION "purge_brick_work_cards"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    DELETE FROM "brick_work_cards" WHERE "from_id" = OLD."id" OR "to_id" = OLD."id";
+    DELETE FROM "brick_work_cards" WHERE "id" IN (
+        SELECT "id" FROM "brick_work_cards" WHERE "from_id" = OLD."id" OR "to_id" = OLD."id"
+        FOR UPDATE SKIP LOCKED);
     RETURN OLD;
 END;
 $$;

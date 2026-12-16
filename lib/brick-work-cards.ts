@@ -273,6 +273,14 @@ async function noticeFor(tx: Tx, row: Card): Promise<WorkNotice | null> {
   return { ...destination, status, answer, reason };
 }
 
+// An outcome nobody can be told any more (the starter lost access, the owner's chat id changed, the Brick
+// became shared) is closed as not delivered. Otherwise it would be leased again on every poll, forever.
+async function undeliverable(tx: Tx, row: Card) {
+  await tx.brickWorkCard.update({ where: { id: row.id }, data: { ...release, deliveredAt: new Date() } });
+  console.warn('[BrickWork] Outcome cannot be delivered');
+  Sentry.captureMessage('Brick handoff outcome undeliverable', { level: 'warning', tags: { area: 'brick-work', reason: 'undeliverable' } });
+}
+
 async function takeNotice(tx: Tx) {
   const now = new Date();
   const [next] = await tx.$queryRaw<{ id: string }[]>`
@@ -281,7 +289,9 @@ async function takeNotice(tx: Tx) {
     ORDER BY updated_at, id LIMIT 1 FOR UPDATE SKIP LOCKED`;
   if (!next) return null;
   const row = await tx.brickWorkCard.update({ where: { id: next.id }, data: await lease(tx, now) });
-  return noticeFor(tx, row);
+  const notice = await noticeFor(tx, row);
+  if (!notice) await undeliverable(tx, row);
+  return notice;
 }
 
 async function receipt(tx: Tx, input: Extract<WorkCommand, { op: 'deliver' | 'delivered' }>) {
@@ -290,17 +300,31 @@ async function receipt(tx: Tx, input: Extract<WorkCommand, { op: 'deliver' | 'de
       !row.leaseUntil || row.leaseUntil <= new Date()) return denied;
   if (input.op === 'deliver') {
     const notice = await noticeFor(tx, row);
+    if (!notice) await undeliverable(tx, row);
     return notice ? { ok: true, notice } : denied;
   }
   await tx.brickWorkCard.update({ where: { id: row.id }, data: { ...release, deliveredAt: new Date(), deliveredEventId: input.eventId } });
   return accepted;
 }
 
+// The delete trigger on bots skips a card another transaction holds: waiting for it, while that transaction
+// waits for the Brick row the delete holds, is a deadlock. A skipped card is removed here on the next poll.
+async function sweepOrphans(tx: Tx) {
+  await tx.$executeRaw`DELETE FROM brick_work_cards WHERE id IN (
+    SELECT c.id FROM brick_work_cards c
+     WHERE NOT EXISTS (SELECT 1 FROM bots b WHERE b.id = c.from_id)
+        OR NOT EXISTS (SELECT 1 FROM bots b WHERE b.id = c.to_id)
+     ORDER BY c.id LIMIT 100 FOR UPDATE OF c SKIP LOCKED)`;
+}
+
 export async function workCardCommand(input: WorkCommand) {
   switch (input.op) {
     case 'ask': case 'list': case 'stop': return prisma.$transaction(tx => origin(tx, input));
     case 'claim': {
-      await prisma.$transaction(tx => sweepWorkActions(tx, new Date()));
+      await prisma.$transaction(async tx => {
+        await sweepWorkActions(tx, new Date());
+        await sweepOrphans(tx);
+      });
       const run = await prisma.$transaction(takeRun);
       const notice = await prisma.$transaction(takeNotice);
       return { ok: true, run, notice };
