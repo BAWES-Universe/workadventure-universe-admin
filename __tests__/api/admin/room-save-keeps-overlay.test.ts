@@ -854,16 +854,61 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     expect(storage.writes()).toEqual([]);
   });
 
-  it('a map change that lands while the file is being brought in line is followed until the file and the room agree (Opus I3 on #1116)', async () => {
+  it('a slow details save cannot roll the playable map back: a map change that finished while it waited is kept (GPT High on #1116)', async () => {
+    // The save looked at the room when it had map A. While it waits for storage, another save switches the room to map B
+    // (database and file). When the slow save goes on, the file already says B: it must stay B.
+    let roomMap = OLD_MAP;
+    db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
+      if (!where.id) return null;
+      return select?.mapUrl ? { mapUrl: roomMap, slug: 'lounge' } : existing;
+    });
+    storage.hooks.beforeRequest = (call) => {
+      if (call.method === 'GET' && call.path === WAM_PATH) {
+        storage.hooks.beforeRequest = undefined;
+        roomMap = NEW_MAP; // the other save commits ...
+        storage.editorEdit(WAM_PATH, (wam) => {
+          wam.mapUrl = NEW_MAP; // ... and brings the file to map B
+        });
+      }
+    };
+    expect((await save({ description: 'Slow words' })).status).toBe(200);
+    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP));
+    expect(storage.writes()).toEqual([]); // nothing was written by the slow save
+  });
+
+  it('a file is only changed while the room still owns its address, asked again once the lock is held (GPT on #1116)', async () => {
+    // The file does not match the map the save saw, so a change is considered; by the time the lock is held the room has
+    // been renamed away from this address (and another room may reuse it): nothing is written there.
+    storage.editorEdit(WAM_PATH, (wam) => {
+      wam.mapUrl = NEW_MAP;
+    });
     let looks = 0;
     db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
       if (!where.id) return null;
       if (!select?.mapUrl) return existing;
       looks += 1;
-      return { mapUrl: looks === 1 ? OLD_MAP : NEW_MAP, slug: 'lounge' }; // another save changed the map after the first look
+      return { mapUrl: OLD_MAP, slug: looks === 1 ? 'lounge' : 'lounge-renamed' };
     });
     expect((await save({ description: 'Words' })).status).toBe(200);
-    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP)); // the file follows, the items stay
+    expect(storage.writes()).toEqual([]);
+    expect(storage.read(WAM_PATH)?.mapUrl).toBe(NEW_MAP);
+  });
+
+  it('a save that has to change the file does it under the per-room lock, and a file that already matches needs no lock (GPT on #1116)', async () => {
+    expect((await save({ description: 'Words' })).status).toBe(200);
+    expect(mockLock).not.toHaveBeenCalled();
+    existing = roomRow({ mapUrl: NEW_MAP });
+    expect((await save({ description: 'More words' })).status).toBe(200);
+    expect(mockLock).toHaveBeenCalledWith(`wam-create:${WAM_PATH}`);
+    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP));
+  });
+
+  it('the address stored on the room is only updated while the room still has the name this save used (GPT on #1116)', async () => {
+    existing = roomRow({ wamUrl: null });
+    expect((await save({ description: 'Words' })).status).toBe(200);
+    expect(db.room.update).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'room-1', slug: 'lounge' }, data: { wamUrl: `${STORAGE_URL}/${WAM_PATH}` } })
+    );
   });
 
   it('a map link sent for a room that still has a template makes it a custom-map room, so the template cannot replace it later (Opus I1 on #1116)', async () => {

@@ -728,29 +728,53 @@ export async function syncRoomWam(args: {
   playUrl: string;
   wamPath: string;
   mapUrl: string;
+  /**
+   * The map link the room has RIGHT NOW, or undefined when the room is gone or no longer owns this address. When given,
+   * every write is made under the per-room lock and decided against this answer, asked once the lock is held: a save that
+   * was slow can never put an older map in the file, or write at an address the room has left (GPT read of Orbit #1116).
+   * Looking at an already matching file still needs no lock.
+   */
+  currentMapUrl?: () => Promise<string | undefined>;
 }): Promise<WamSyncResult> {
-  const { publicMapStorageUrl, apiToken, playUrl, wamPath, mapUrl } = args;
+  const { publicMapStorageUrl, apiToken, playUrl, wamPath, mapUrl, currentMapUrl } = args;
 
-  const alignExisting = async (): Promise<WamSyncResult> => {
+  /** The link the file should have: asked now, under the lock, when the caller can say. */
+  const wantedNow = async (): Promise<string | undefined> => (currentMapUrl ? currentMapUrl() : mapUrl);
+
+  const alignExisting = async (wanted: string): Promise<WamSyncResult> => {
     const current = await readWamMapUrl(publicMapStorageUrl, wamPath, apiToken);
     if (current === undefined) return 'skipped';
-    if (current === mapUrl) return 'unchanged';
-    await patchWamMapUrl(publicMapStorageUrl, wamPath, mapUrl, apiToken);
+    if (current === wanted) return 'unchanged';
+    await patchWamMapUrl(publicMapStorageUrl, wamPath, wanted, apiToken);
     return 'map-swapped';
   };
 
   const state = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
   if (state === 'unknown') return 'skipped';
-  if (state === 'present') return alignExisting();
+  if (state === 'present') {
+    if (!currentMapUrl) return alignExisting(mapUrl);
+    // A file that already matches needs no lock; one that does not is changed under the lock, against the room as it is then.
+    const seen = await readWamMapUrl(publicMapStorageUrl, wamPath, apiToken);
+    if (seen === undefined) return 'skipped';
+    if (seen === mapUrl) return 'unchanged';
+    const swapped = await withWamCreateLock<WamSyncResult>(wamPath, async () => {
+      const wanted = await wantedNow();
+      if (!wanted) return 'skipped'; // the room is gone or has left this address: nothing is written for it
+      return alignExisting(wanted);
+    });
+    return swapped === WAM_ROOM_BUSY ? 'skipped' : swapped;
+  }
 
   const result = await withWamCreateLock<WamSyncResult>(wamPath, async () => {
     // Look again now that nobody else can be creating it: a file that appeared meanwhile is kept.
+    const wanted = await wantedNow();
+    if (!wanted) return 'skipped';
     const justBefore = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
     if (justBefore === 'unknown') return 'skipped';
-    if (justBefore === 'present') return alignExisting();
+    if (justBefore === 'present') return alignExisting(wanted);
 
-    const written = await createWamFile(publicMapStorageUrl, wamPath, mapUrl, apiToken, playUrl);
-    if (written === 'exists') return alignExisting();
+    const written = await createWamFile(publicMapStorageUrl, wamPath, wanted, apiToken, playUrl);
+    if (written === 'exists') return alignExisting(wanted);
     return 'created';
   });
   return result === WAM_ROOM_BUSY ? 'skipped' : result;
