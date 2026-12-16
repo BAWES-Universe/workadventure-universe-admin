@@ -838,6 +838,8 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
   });
 
   it('a room deleted or renamed between the save and the file check gets no file at its old address (Opus I2 P9 on #1116)', async () => {
+    const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     storage = fakeMapStorage({}); // no overlay file yet: a check would create one
     global.fetch = jest.fn(storage.handler) as unknown as typeof fetch;
     db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
@@ -852,6 +854,9 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     });
     expect((await save({ description: 'Words again' })).status).toBe(200);
     expect(storage.writes()).toEqual([]);
+    // The log says the real reason, not that storage could not answer (Opus I1).
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('gone or has another address'));
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('a slow details save cannot roll the playable map back: a map change that finished while it waited is kept (GPT High on #1116)', async () => {
@@ -909,6 +914,28 @@ describe('what a rename that did not finish leaves behind (CodeRabbit on #1116)'
     expect(db.room.update).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: 'room-1', slug: 'lounge' }, data: { wamUrl: `${STORAGE_URL}/${WAM_PATH}` } })
     );
+  });
+
+  it('a save that finds the file wrong and loses the lock race to a newer map follows the room to the newest map (Opus L1 Q1 on #1116)', async () => {
+    // The file is wrong (a third link from an earlier failed swap). This save takes the lock and reads map A; another save
+    // commits map B, finds the lock busy and leaves. Under the lock this save must look again and bring the file to B.
+    storage.editorEdit(WAM_PATH, (wam) => {
+      wam.mapUrl = 'https://maps.example.test/stale-third.tmj';
+    });
+    let looks = 0;
+    db.room.findUnique.mockImplementation(async ({ where, select }: { where: { id?: string }; select?: { mapUrl?: boolean } }) => {
+      if (!where.id) return null;
+      if (!select?.mapUrl) return existing;
+      looks += 1;
+      return { mapUrl: looks <= 2 ? OLD_MAP : NEW_MAP, slug: 'lounge' }; // first look, then the look under the lock, then B
+    });
+    expect((await save({ description: 'Words' })).status).toBe(200);
+    expect(storage.read(WAM_PATH)).toEqual(furnished(NEW_MAP)); // the file ends on B, the items stay
+  });
+
+  it('a map link on a room without a template clears the template id as well, whatever was read before (Opus I2 on #1116)', async () => {
+    expect((await save({ mapUrl: NEW_MAP })).status).toBe(200);
+    expect(db.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: { mapUrl: NEW_MAP, templateMapId: null } }));
   });
 
   it('a map link sent for a room that still has a template makes it a custom-map room, so the template cannot replace it later (Opus I1 on #1116)', async () => {

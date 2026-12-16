@@ -485,9 +485,10 @@ export async function PATCH(
     }
     if (templateMapId !== undefined) {
       updateData.templateMapId = templateMapId;
-    } else if (data.mapUrl && existing.templateMapId) {
-      // A map link sent for a room that still has a template (only the API can do this) makes it a custom-map room: the
-      // template would otherwise replace the link on the next save (Opus on Orbit #1116).
+    } else if (data.mapUrl) {
+      // A map link sent without a template makes it a custom-map room (a room that still has a template can only get here
+      // through the API): the template would otherwise replace the link on the next save. Always written, so the decision
+      // never rests on a read taken without the lock (Opus on Orbit #1116).
       updateData.templateMapId = null;
     }
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
@@ -662,8 +663,8 @@ export async function PATCH(
             if (!now || now.slug !== roomSlug) return undefined; // deleted or renamed meanwhile: its own save looks after the file
             return now.mapUrl || fallbackMapUrl || undefined;
           };
-          // 'not-needed': the room is gone or has another address by now.
-          let synced: WamSyncResult | 'not-needed' = 'not-needed';
+          // 'room-left': the room is gone or has another address by now.
+          let synced: WamSyncResult = 'room-left';
           const firstLook = await currentMapUrl();
           if (firstLook) {
             synced = await syncRoomWam({
@@ -676,9 +677,11 @@ export async function PATCH(
             });
           }
           
-          if (synced === 'skipped') {
+          if (synced === 'room-left') {
+            console.info(`Room ${roomId} is gone or has another address now; left ${wamPath} alone`);
+          } else if (synced === 'skipped') {
             console.warn(`Map-storage could not say whether ${wamPath} exists; left the room's map file untouched`);
-          } else if (synced !== 'not-needed' && room.wamUrl !== computedWamUrl) {
+          } else if (room.wamUrl !== computedWamUrl) {
             // Update room with wamUrl in database
             // Only while the room still has the name this save used: a rename that committed since keeps its own address.
             const updatedRoom = await prisma.room.update({

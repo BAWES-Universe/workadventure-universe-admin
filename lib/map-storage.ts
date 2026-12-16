@@ -395,6 +395,10 @@ const WAM_LOCK_PAUSE_MS = 250;
  * Orbit's pool is small (10), so first visits to ten different rooms with a slow storage could otherwise take every
  * connection and make unrelated queries wait (CodeRabbit on Orbit #1116). Past this many, a request is told "busy" at
  * once, without touching the database, exactly like a busy room.
+ *
+ * Pool arithmetic: a holder keeps ONE connection for its lock transaction and, while it holds the lock, a room save also
+ * asks the database for the room's current map link through the shared client, which takes a second connection for a
+ * moment. So at most 2 connections per holder: 3 holders use at most 6 of the 10, and 4 are always left for everything else.
  */
 export const WAM_LOCK_MAX_HOLDERS = 3;
 let wamLockHolders = 0;
@@ -686,7 +690,8 @@ export type WamSyncResult =
   | 'unchanged' // the file already points at this map: nothing was written
   | 'map-swapped' // same file, new map link, placed items kept
   | 'created' // there was no file: a fresh one was written
-  | 'skipped'; // storage could not say what exists: nothing was written
+  | 'skipped' // storage could not say what exists: nothing was written
+  | 'room-left'; // the room is gone or has another address by now: nothing was written for it
 
 /** The map link inside a stored WAM file, or undefined when storage could not give the file. */
 async function readWamMapUrl(
@@ -749,6 +754,38 @@ export async function syncRoomWam(args: {
     return 'map-swapped';
   };
 
+  /** One pass under the lock: bring the file to `wanted`, creating it when it is missing. */
+  const alignOnce = async (wanted: string): Promise<WamSyncResult> => {
+    // Look at the file now that nobody else can be creating it: a file that appeared meanwhile is kept.
+    const justBefore = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
+    if (justBefore === 'unknown') return 'skipped';
+    if (justBefore === 'present') return alignExisting(wanted);
+    const written = await createWamFile(publicMapStorageUrl, wamPath, wanted, apiToken, playUrl);
+    if (written === 'exists') return alignExisting(wanted);
+    return 'created';
+  };
+
+  /**
+   * Under the lock: align, then ask the room again. A save that committed a newer map while this one was writing could not
+   * take the lock (it was busy) and so left the file to this request: it is followed here, up to 3 rounds (Opus on
+   * Orbit #1116). Only a round that wrote something is followed by another look.
+   */
+  const settle = async (): Promise<WamSyncResult> => {
+    let outcome: WamSyncResult | undefined;
+    let last: string | undefined;
+    for (let round = 0; round < 3; round++) {
+      const wanted = await wantedNow();
+      if (!wanted) return outcome ?? 'room-left';
+      if (wanted === last) return outcome ?? 'unchanged';
+      const done = await alignOnce(wanted);
+      if (done === 'skipped') return outcome ?? 'skipped';
+      outcome = outcome === 'created' || done === 'created' ? 'created' : outcome === 'map-swapped' || done === 'map-swapped' ? 'map-swapped' : done;
+      if (done === 'unchanged') return outcome;
+      last = wanted;
+    }
+    return outcome ?? 'unchanged';
+  };
+
   const state = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
   if (state === 'unknown') return 'skipped';
   if (state === 'present') {
@@ -757,25 +794,8 @@ export async function syncRoomWam(args: {
     const seen = await readWamMapUrl(publicMapStorageUrl, wamPath, apiToken);
     if (seen === undefined) return 'skipped';
     if (seen === mapUrl) return 'unchanged';
-    const swapped = await withWamCreateLock<WamSyncResult>(wamPath, async () => {
-      const wanted = await wantedNow();
-      if (!wanted) return 'skipped'; // the room is gone or has left this address: nothing is written for it
-      return alignExisting(wanted);
-    });
-    return swapped === WAM_ROOM_BUSY ? 'skipped' : swapped;
   }
 
-  const result = await withWamCreateLock<WamSyncResult>(wamPath, async () => {
-    // Look again now that nobody else can be creating it: a file that appeared meanwhile is kept.
-    const wanted = await wantedNow();
-    if (!wanted) return 'skipped';
-    const justBefore = await checkWamState(publicMapStorageUrl, wamPath, apiToken);
-    if (justBefore === 'unknown') return 'skipped';
-    if (justBefore === 'present') return alignExisting(wanted);
-
-    const written = await createWamFile(publicMapStorageUrl, wamPath, wanted, apiToken, playUrl);
-    if (written === 'exists') return alignExisting(wanted);
-    return 'created';
-  });
+  const result = await withWamCreateLock<WamSyncResult>(wamPath, settle);
   return result === WAM_ROOM_BUSY ? 'skipped' : result;
 }
