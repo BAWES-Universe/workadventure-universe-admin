@@ -2022,6 +2022,10 @@ run('cold storage for a Brick’s computer, in a real database', () => {
         spy.mockRestore();
       }
       expect(newer).not.toBe('');
+      // The row says when the save BEGAN as well as when its copy was published, and the start is the earlier
+      const saved = await row(brick.botId);
+      expect(saved.filesSaveBeganAt).not.toBeNull();
+      expect(saved.filesSaveBeganAt!.getTime()).toBeLessThanOrEqual(saved.filesSavedAt!.getTime());
       expect(await prisma.computerArchive.count({ where: { id: older.id } })).toBe(0);
       expect(await prisma.computerArchive.count({ where: { id: newer, state: 'verified' } })).toBe(1);
     });
@@ -2064,8 +2068,8 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       const before = await made(stale.botId);
       const after = await made(fresh.botId);
       // stale: saved plainly AFTER its cold copy; fresh: saved BEFORE the cold copy (the copy is newer than the save, a return may restore from it)
-      await prisma.brickComputer.update({ where: { botId: stale.botId }, data: { machine: 'working', returnedAt: new Date(Date.now() - 60_000), filesSavedAt: new Date(Date.now() + 60_000) } });
-      await prisma.brickComputer.update({ where: { botId: fresh.botId }, data: { machine: 'working', returnedAt: new Date(Date.now() - 60_000), filesSavedAt: new Date(Date.now() - 3600_000) } });
+      await prisma.brickComputer.update({ where: { botId: stale.botId }, data: { machine: 'working', returnedAt: new Date(Date.now() - 60_000), filesSavedAt: new Date(Date.now() + 60_000), filesSaveBeganAt: new Date(Date.now() + 30_000) } });
+      await prisma.brickComputer.update({ where: { botId: fresh.botId }, data: { machine: 'working', returnedAt: new Date(Date.now() - 60_000), filesSavedAt: new Date(Date.now() - 3600_000), filesSaveBeganAt: new Date(Date.now() - 3601_000) } });
       await coldStep(provider, new Date());
       expect(await prisma.computerArchive.count({ where: { id: before.id } })).toBe(0);
       expect(await prisma.computerArchive.count({ where: { id: after.id, state: 'verified' } })).toBe(1);
@@ -2081,7 +2085,7 @@ run('cold storage for a Brick’s computer, in a real database', () => {
         const copy = await storeArchive(brick.botId, new Response('copy').body as ReadableStream<Uint8Array>);
         await markVerified(copy.id, 5);
         copies.set(brick.botId, copy.id);
-        await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'working', returnedAt: new Date(Date.now() - 60_000), filesSavedAt: new Date(Date.now() + 60_000) } });
+        await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'working', returnedAt: new Date(Date.now() - 60_000), filesSavedAt: new Date(Date.now() + 60_000), filesSaveBeganAt: new Date(Date.now() + 30_000) } });
         // Every Brick but the target holds its copy (a return that used an older copy leaves the newer one held)
         if (brick !== target) await prisma.appSetting.create({ data: { key: coldHoldKey(brick.botId), value: { ids: [copy.id], at: new Date().toISOString() } } });
       }
@@ -2090,12 +2094,38 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(await prisma.computerArchive.count({ where: { id: { in: bricks.filter((b) => b !== target).map((b) => copies.get(b.botId)!) }, state: 'verified' } })).toBe(51);
     }, 120_000);
 
+    it('a save that was going while a pack-away made a copy and the Brick came back does not cost that copy in the sweep: only the cold copies made before the save BEGAN go', async () => {
+      const brick = await idleBrick();
+      const made = async () => {
+        const copy = await storeArchive(brick.botId, new Response('copy').body as ReadableStream<Uint8Array>);
+        await markVerified(copy.id, 5);
+        return copy;
+      };
+      const before = await made();
+      const during = await made();
+      const base = Date.now();
+      // S (the save began) < the pack-away's copy < R (the return) < F (the save's copy was published)
+      await prisma.computerArchive.update({ where: { id: before.id }, data: { createdAt: new Date(base - 600_000) } });
+      await prisma.computerArchive.update({ where: { id: during.id }, data: { createdAt: new Date(base - 300_000) } });
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'working', filesSaveBeganAt: new Date(base - 400_000), returnedAt: new Date(base - 200_000), filesSavedAt: new Date(base - 100_000) } });
+      await coldStep(provider, new Date());
+      // That save began before the return: it says nothing of the computer that came back, and neither copy is replaced by it
+      expect(await prisma.computerArchive.count({ where: { id: { in: [before.id, during.id] }, state: 'verified' } })).toBe(2);
+      // A save that began after the return replaces the copies made before it began, and the sweep's reading of it is its start, not when it was published
+      const after = await made();
+      await prisma.computerArchive.update({ where: { id: after.id }, data: { createdAt: new Date(base - 100_000) } });
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { filesSaveBeganAt: new Date(base - 250_000), returnedAt: new Date(base - 280_000) } });
+      await coldStep(provider, new Date());
+      expect(await prisma.computerArchive.count({ where: { id: { in: [before.id, during.id] } } })).toBe(0);
+      expect(await prisma.computerArchive.count({ where: { id: after.id, state: 'verified' } })).toBe(1);
+    });
+
     it('the sweep drops nothing for a Brick that came back from cold storage and has not been saved plainly since: its copies are the ones it came from', async () => {
       const brick = await idleBrick();
       const copy = await storeArchive(brick.botId, new Response('copy').body as ReadableStream<Uint8Array>);
       await markVerified(copy.id, 5);
       // The save stamp is the one the pack-away wrote (before the return)
-      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'working', filesSavedAt: new Date(Date.now() + 60_000), returnedAt: new Date(Date.now() + 120_000) } });
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'working', filesSavedAt: new Date(Date.now() + 60_000), filesSaveBeganAt: new Date(Date.now() + 30_000), returnedAt: new Date(Date.now() + 120_000) } });
       await coldStep(provider, new Date());
       expect(await prisma.computerArchive.count({ where: { id: copy.id, state: 'verified' } })).toBe(1);
     });

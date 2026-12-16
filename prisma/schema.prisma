@@ -3633,6 +3633,8 @@ model BrickComputer {
   // The last saved copy of its home folder: what Files shows when Computer is off, and which day a restore came from
   filesBytes    BigInt    @default(0) @map("files_bytes")
   filesSavedAt  DateTime? @map("files_saved_at")
+  // When the plain save that wrote files_saved_at BEGAN (files_saved_at is when its copy was published): the cold copies it can replace are those made before this moment
+  filesSaveBeganAt DateTime? @map("files_save_began_at")
   restoredFrom  DateTime? @map("restored_from")
   // What was on the computer's home folder when the last job ended (names, sizes, days; newest first), for the Files list. Null until a job has ended.
   filesList     Json?     @map("files_list")
