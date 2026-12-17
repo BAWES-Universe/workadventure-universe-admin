@@ -12,7 +12,7 @@ import { POST as restore } from '@/app/api/artifacts/[id]/restore/route';
 import { POST as promote } from '@/app/api/workbench/outputs/[id]/artifact/route';
 import { getSessionUser } from '@/lib/auth-session';
 import { promoteResult } from '@/lib/owned-results';
-import { artifactHash } from '@/lib/artifact-analytics/identity';
+import { artifactHash, personHash } from '@/lib/artifact-analytics/identity';
 import { addBot, addUser, db } from '../../helpers/artifacts-db';
 
 jest.mock('next/server', () => ({ ...jest.requireActual('next/server'), after: jest.fn() }));
@@ -65,11 +65,11 @@ afterEach(async () => {
   process.env = env;
 });
 
-async function call(route: typeof make | typeof promote, body: object, id = '', intent = 'window', status = 200) {
+async function call(route: typeof make | typeof promote, body: object, id = '', intent = 'window', status = 200, extra: Record<string, string> = {}) {
   const request = new NextRequest('https://orbit.example.test/api/artifacts', {
     method: route === share ? 'PUT' : 'POST',
     body: JSON.stringify(body),
-    headers: { authorization: 'Bearer example-token', 'content-type': 'application/json', ...(intent && { 'x-artifact-intent': intent }) },
+    headers: { authorization: 'Bearer example-token', 'content-type': 'application/json', ...(intent && { 'x-artifact-intent': intent }), ...extra },
   });
   const response = await route(request, { params: Promise.resolve({ id }) });
   const result = await response.json();
@@ -121,7 +121,9 @@ it.each(['no key', 'offline', 'slow', '500', 'ok'])('real handlers keep their an
     ]);
     expect(sent.map((event) => event.distinct_id)).toEqual([
       owner, reader, 'guest', owner, owner, owner, reader, reader, owner, 'guest', owner, owner, owner,
-    ]);
+    ].map((id) => (id === 'guest' ? id : personHash(id))));
+    expect(JSON.stringify(network.mock.calls)).not.toContain(owner);
+    expect(JSON.stringify(network.mock.calls)).not.toContain(reader);
     expect(sent[0].properties).toMatchObject({ kind: 'app', made_by: 'brick', scope: 'chat', artifact_hash: hash, version: 1 });
     expect(sent[1].properties).toMatchObject({ viewer: 'person', surface: 'game', version: 1, artifact_hash: hash });
     expect(sent[2].properties.viewer).toBe('brick');
@@ -171,7 +173,7 @@ it('separates parallel viewers, including guests, and skips lookups, retries, li
   await flush();
   const opens = payloads().slice(1);
   expect(opens.map(({ distinct_id, properties }) => [distinct_id, properties.viewer])).toEqual(
-    expect.arrayContaining([[owner, 'owner'], [reader, 'person'], ['guest', 'guest']]));
+    expect.arrayContaining([[personHash(owner), 'owner'], [personHash(reader), 'person'], ['guest', 'guest']]));
   expect(opens).toHaveLength(3);
   expect(new Set(opens.map((event) => event.properties.opening_id)).size).toBe(3);
   expect(JSON.stringify(opens)).not.toContain('private-guest');
@@ -246,4 +248,18 @@ it('keeps the original version on an unpinned copy even when the new App starts 
   expect(payloads().at(-1).properties).toMatchObject({
     artifact_hash: artifactHash(result.artifact.id), version: 1, source_hash: artifactHash(id), source_version: 2,
   });
+});
+
+it.each([['dnt', '1'], ['sec-gpc', '1']])('sends nothing for a request that carries %s: %s, and still answers it', async (key, value) => {
+  const { artifact: { id } } = await call(make, input, '', 'window', 200, { [key]: value });
+  await call(open, { viewer }, id, 'window', 200, { [key]: value });
+  await call(open, { viewer }, 'missing', 'window', 404, { [key]: value });
+  (promoteResult as jest.Mock).mockResolvedValue({ status: 'made', artifactId: 'new-result', kind: 'markdown' });
+  await call(promote, {}, 'output', '', 201, { [key]: value });
+  await flush();
+  expect(network).not.toHaveBeenCalled();
+  // The same actions without the header are measured, so the silence above is the header's doing.
+  await call(open, { viewer }, id);
+  await flush();
+  expect(network).toHaveBeenCalledTimes(1);
 });

@@ -9,13 +9,13 @@ import { prisma } from '@/lib/db';
 import type { ArtifactEvent } from './events';
 import { checks, type Observation } from './observation';
 import { issueGameRender } from './render';
-import { afterAction, recordArtifact } from './record';
+import { afterAction, optedOut, recordArtifact } from './record';
 
 type Action = 'make' | 'change' | 'read' | 'open' | 'share' | 'publish' | 'unpublish' | 'copy' | 'restore';
 type Answer = { renderToken?: string; artifact: ArtifactView; version?: { number: number }; you?: { owner: boolean } };
 type Input = { viewer?: { person: Person }; version?: number | null; number?: number };
 
-function schedule(events: ArtifactEvent[], userId: string | null, at: number, made?: { artifactId: string; number: number }): void {
+function schedule(events: ArtifactEvent[], userId: string | null, at: number, doNotTrack: boolean, made?: { artifactId: string; number: number }): void {
   if (!events.length) return;
   afterAction(async () => {
     // Creation does not have a prior access check. Read only the Orbit id recorded on this exact version.
@@ -23,17 +23,17 @@ function schedule(events: ArtifactEvent[], userId: string | null, at: number, ma
       const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: made }, select: { askedById: true } });
       userId = row?.askedById ?? null;
     }
-    for (const event of events) await recordArtifact(event, userId, at);
+    for (const event of events) await recordArtifact(event, userId, at, doNotTrack);
   });
 }
 
-function refused(error: unknown) {
+function refused(error: unknown, doNotTrack: boolean) {
   if (!(error instanceof ArtifactError) || error.status !== 404) return;
   const reason = error.code === 'not_found' || error.code === 'kept_private' || error.code === 'version_not_found' ? error.code : 'other';
-  schedule([{ name: 'artifact_open_refused', reason }], null, Date.now());
+  schedule([{ name: 'artifact_open_refused', reason }], null, Date.now(), doNotTrack);
 }
 
-function measured(action: Action, input: Input, result: Answer, { id, before }: Observation): Answer {
+function measured(action: Action, input: Input, result: Answer, { id, before, optedOut: doNotTrack = false }: Observation): Answer {
   const at = Date.now();
   const a = result.artifact;
   const app = { artifactId: a.id, version: result.version?.number ?? a.version };
@@ -43,7 +43,7 @@ function measured(action: Action, input: Input, result: Answer, { id, before }: 
     const brick = action === 'read' || isBotIdentifier(input.viewer?.person.identifier);
     const viewer = brick ? 'brick' : result.you?.owner ? 'owner' : userId ? 'person' : 'guest';
     const openingId = randomUUID();
-    schedule([{ name: 'artifact_opened', ...app, openingId, viewer, surface: 'game' }], brick ? null : userId, at);
+    schedule([{ name: 'artifact_opened', ...app, openingId, viewer, surface: 'game' }], brick ? null : userId, at, doNotTrack);
     if (action === 'open' && input.viewer && !brick && result.you && before) {
       const renderToken = issueGameRender({ ...app, openingId, openedAt: at, person: input.viewer.person, owner: result.you.owner, userId });
       if (renderToken) return { ...result, renderToken };
@@ -78,7 +78,7 @@ function measured(action: Action, input: Input, result: Answer, { id, before }: 
     const removed = before.publishedVersion ?? (before.followsLatest ? before.latestVersion : null);
     if (removed) events.push({ name: 'artifact_unpublished', ...app, version: removed });
   }
-  schedule(events, userId, at, action === 'make' ? { artifactId: a.id, number: app.version } : undefined);
+  schedule(events, userId, at, doNotTrack, action === 'make' ? { artifactId: a.id, number: app.version } : undefined);
   return result;
 }
 
@@ -96,12 +96,12 @@ export function measuredRoute<B extends z.ZodType>(
     return artifactRoute(name, caller, schema, async (input, params, media) => {
       // Polling, list lookups, renewals and retries are not openings.
       if (action === 'open' && intent !== 'window') return run(input, params, media);
-      const observation: Observation = { id: params.id };
+      const observation: Observation = { id: params.id, optedOut: optedOut(request.headers) };
       let result: Answer;
       try {
         result = await checks.run(observation, () => run(input, params, media));
       } catch (error) {
-        if (action === 'open' || action === 'read') refused(error);
+        if (action === 'open' || action === 'read') refused(error, observation.optedOut === true);
         throw error;
       }
       try {

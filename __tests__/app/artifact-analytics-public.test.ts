@@ -48,7 +48,7 @@ it('counts the public page once after the response, independently of metadata an
   expect(recordArtifact).toHaveBeenCalledWith({
     name: 'artifact_opened', surface: 'public', artifactId: id, version: view.version, viewer: 'guest',
     openingId: expect.stringMatching(/^[a-f0-9-]{36}$/),
-  }, null, expect.any(Number));
+  }, null, expect.any(Number), false);
   const [event, , openedAt] = jest.mocked(recordArtifact).mock.calls[0];
   expect(issuePublicRender).toHaveBeenCalledWith({
     artifactId: id, version: view.version, openingId: 'openingId' in event ? event.openingId : null, sessionId: null, openedAt,
@@ -63,7 +63,7 @@ it.each(['Slackbot-LinkExpanding 1.0', 'Twitterbot', 'Discordbot/2.0', 'Telegram
   await flush();
   expect(recordArtifact).toHaveBeenCalledTimes(1);
   expect(issuePublicRender).not.toHaveBeenCalled();
-  expect(recordArtifact).toHaveBeenCalledWith({ name: 'artifact_preview', artifactId: id, version: view.version }, null, expect.any(Number));
+  expect(recordArtifact).toHaveBeenCalledWith({ name: 'artifact_preview', artifactId: id, version: view.version }, null, expect.any(Number), false);
   expect(getSessionData).not.toHaveBeenCalled();
 });
 
@@ -91,7 +91,16 @@ it.each([
   await flush();
   expect(getSessionData).toHaveBeenCalledWith(sessionId);
   expect(issuePublicRender).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
-  expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ name: 'artifact_opened', viewer }), guest || brick ? null : userId, expect.any(Number));
+  expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ name: 'artifact_opened', viewer }), guest || brick ? null : userId, expect.any(Number), false);
+});
+
+it.each([['dnt', '1'], ['sec-gpc', '1']])('passes the visitor\'s %s opt-out on, and ignores a 0', async (key, value) => {
+  incoming.set(key, value);
+  await Page({ params });
+  incoming.set(key, '0');
+  await Page({ params });
+  await flush();
+  expect(jest.mocked(recordArtifact).mock.calls.map((call) => call[3])).toEqual([true, false]);
 });
 
 it('does not treat a cookie or malformed authorization header as a session', async () => {
@@ -100,7 +109,7 @@ it('does not treat a cookie or malformed authorization header as a session', asy
   await Page({ params });
   await flush();
   expect(getSessionData).not.toHaveBeenCalled();
-  expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ viewer: 'guest' }), null, expect.any(Number));
+  expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ viewer: 'guest' }), null, expect.any(Number), false);
 });
 
 it.each(['not_found', 'other'])('reports only %s on an unavailable public link', async (reason) => {
@@ -112,7 +121,7 @@ it.each(['not_found', 'other'])('reports only %s on an unavailable public link',
     expect(issuePublicRender).not.toHaveBeenCalled();
     await flush();
     expect(recordArtifact).toHaveBeenCalledTimes(1);
-    expect(recordArtifact).toHaveBeenCalledWith({ name: 'artifact_open_refused', reason }, null, expect.any(Number));
+    expect(recordArtifact).toHaveBeenCalledWith({ name: 'artifact_open_refused', reason }, null, expect.any(Number), false);
   } finally {
     spy.mockRestore();
   }
