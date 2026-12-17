@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { listTeams, teamMembers, visibleItems } from '@/lib/daily-publishing/access';
+import { teamView } from '@/lib/daily-publishing/read';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -97,5 +98,54 @@ run('Daily publishing checks current access to old events', () => {
       expect(await teamMembers(tx, reader, team)).toBeNull();
       await tx.universeMember.create({ data: { universeId: team, userId: reader } });
     });
+  });
+
+  it('opens the Library revision the receipt recorded when one source version has several', async () => {
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`CREATE TEMP TABLE library_items (
+        id text, universe_id text, source_artifact_id text, withdrawn_at timestamp, maker_name text, kind text
+      ) ON COMMIT DROP`;
+      await tx.$executeRaw`CREATE TEMP TABLE library_item_versions (
+        item_id text, source_version int, number int, title text
+      ) ON COMMIT DROP`;
+      const copy = randomUUID();
+      await tx.$executeRaw`INSERT INTO library_items VALUES (${copy}, ${team}, ${quiz}, NULL, 'Brick', 'app')`;
+      // Revision 1 and 3 were both made from source version 4; revision 2 came from version 5 in between
+      await tx.$executeRaw`INSERT INTO library_item_versions VALUES (${copy}, 4, 1, 'Early'), (${copy}, 5, 2, 'Middle'), (${copy}, 4, 3, 'Back again')`;
+      const ref = { artifactId: quiz, version: 4, teamCopyId: copy };
+      const open = async (teamCopyVersion?: number) => (await visibleItems(tx, [{ ...ref, teamCopyVersion }], { teamId: team, viewerId: reader }))[0];
+      expect(await open(3)).toMatchObject({ version: 3, title: 'Back again' });
+      expect(await open(1)).toMatchObject({ version: 1, title: 'Early' });
+      expect(await open(2)).toBeNull();
+    });
+  });
+
+  it('does not show activity of someone whose access ended while the team view was being read', async () => {
+    const extra = randomUUID();
+    await prisma.user.create({ data: { id: extra, uuid: randomUUID(), name: 'Dana' } });
+    await prisma.universeMember.create({ data: { userId: extra, universeId: team } });
+    // The event read is where another request commits: the viewer's own access ends, then Dana's
+    const racing = (revoke: string) => new Proxy(prisma, {
+      get(target, prop) {
+        if (prop === 'dailyPublication') {
+          return { findMany: async (args: never) => {
+            await prisma.universeMember.deleteMany({ where: { universeId: team, userId: revoke } });
+            return target.dailyPublication.findMany(args);
+          } };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    try {
+      await expect(teamView(racing(reader) as typeof prisma, reader, team, '2026-12-17')).rejects.toMatchObject({ status: 404 });
+      await prisma.universeMember.create({ data: { userId: reader, universeId: team } });
+      const view = await teamView(racing(extra) as typeof prisma, reader, team, '2026-12-17');
+      expect(view.members.map(member => member.id).sort()).toEqual([owner, reader].sort());
+    } finally {
+      await prisma.universeMember.deleteMany({ where: { universeId: team, userId: { in: [extra, reader] } } });
+      await prisma.universeMember.create({ data: { userId: reader, universeId: team } });
+      await prisma.user.delete({ where: { id: extra } });
+    }
   });
 });

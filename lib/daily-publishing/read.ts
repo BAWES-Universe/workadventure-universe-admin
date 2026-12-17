@@ -5,8 +5,8 @@ import { currentWeek, progress, rewards } from './progress';
 
 type Tx = Prisma.TransactionClient;
 type Day = { date: string; items: Item[]; note?: string };
-type Entry = Pick<DailyPublication, 'userId' | 'artifactId' | 'version' | 'localDate' | 'teamCopyId'>;
-const fields = { userId: true, artifactId: true, version: true, localDate: true, teamCopyId: true };
+type Entry = Pick<DailyPublication, 'userId' | 'artifactId' | 'version' | 'localDate' | 'teamCopyId' | 'teamCopyVersion'>;
+const fields = { userId: true, artifactId: true, version: true, localDate: true, teamCopyId: true, teamCopyVersion: true };
 const orderBy: Prisma.DailyPublicationOrderByWithRelationInput[] = [
   { localDate: 'asc' }, { succeededAt: 'asc' }, { requestId: 'asc' },
 ];
@@ -32,7 +32,8 @@ function calendars(events: Entry[], items: (Item | null)[]) {
 
 export async function publicPins(tx: Tx, userId: string) {
   const pins = await tx.dailyProfilePin.findMany({ where: { userId }, orderBy: { artifactId: 'asc' } });
-  const visible = await visibleItems(tx, pins.map(pin => ({ ...pin, teamCopyId: null })), { publicOwnerId: userId });
+  // A pin counts only for the publication it was made for: after a withdrawal and a new publication it is gone until chosen again
+  const visible = await visibleItems(tx, pins.map(pin => ({ ...pin, teamCopyId: null, pinnedAt: pin.publishedAt })), { publicOwnerId: userId });
   return { pins: visible.flatMap((item, i) => item ? [{ ...item, why: pins[i].why }] : []) };
 }
 
@@ -60,8 +61,13 @@ export async function teamView(tx: Tx, viewerId: string, teamId: string, today: 
   });
   const byPerson = calendars(events, await visibleItems(tx, events, { teamId, viewerId }));
   const settings = await rewards(tx);
+  // The roster was read before the activity. Authorize again after reading it: someone whose access ended in between, the
+  // viewer included, is not shown (a later change answers the next request).
+  const current = await teamMembers(tx, viewerId, teamId);
+  if (!current) notFound();
+  const still = new Set(current.map(member => member.id));
   return {
-    teamId, today, members: members.map(member => {
+    teamId, today, members: members.filter(member => still.has(member.id)).map(member => {
       const days = [...(byPerson.get(member.id)?.values() ?? [])];
       return { ...member, ...progress(days.map(day => day.date), today, settings), days };
     }),
@@ -86,11 +92,13 @@ export async function savePin(tx: Tx, userId: string, artifactId: string, versio
   if (why === null) {
     await tx.dailyProfilePin.deleteMany({ where: { userId, artifactId, version } });
   } else {
-    const [available] = await visibleItems(tx, [{ artifactId, version, teamCopyId: null }], { publicOwnerId: userId });
+    const [available] = await visibleItems(tx, [{ artifactId, version, teamCopyId: null }], { publicOwnerId: userId, pinning: true });
     if (!available) notFound();
+    // Taken in the same statement that checked it: a withdrawal after this moment changes publishedAt for good
+    const publishedAt = available.publishedAt ?? null;
     await tx.dailyProfilePin.upsert({
       where: { userId_artifactId: { userId, artifactId } },
-      create: { userId, artifactId, version, why }, update: { version, why },
+      create: { userId, artifactId, version, why, publishedAt }, update: { version, why, publishedAt },
     });
   }
   return publicPins(tx, userId);

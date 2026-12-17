@@ -5291,6 +5291,7 @@ model DailyPublication {
   destination String
   teamId      String? @map("team_id")
   teamCopyId  String? @map("team_copy_id")
+  teamCopyVersion Int? @map("team_copy_version")
   succeededAt DateTime @map("succeeded_at") @db.Timestamptz(3)
   timeZone    String @map("time_zone")
   localDate   String @map("local_date") @db.VarChar(10)
@@ -5322,6 +5323,9 @@ model DailyProfilePin {
   artifactId String @map("artifact_id")
   version Int
   why String
+  // When the owner published the version this pin was made for (artifacts.published_at). A later publication is a new
+  // moment, so a pin never comes back by itself after the page was withdrawn and published again.
+  publishedAt DateTime? @map("published_at")
   publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@id([userId, artifactId])

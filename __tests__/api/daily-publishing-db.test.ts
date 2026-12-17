@@ -62,13 +62,18 @@ run('daily publishing, separate personal and team calendars', () => {
     expect(await record({ ...quiz, succeededAt: afterMidnight })).toEqual(first);
     expect(await prisma.dailyPublication.count({ where: { userId } })).toBe(1);
     await expect(record({ ...quiz, version: 2 })).rejects.toThrow('already used');
-    const library = { ...quiz, teamId, teamCopyId, destination: 'library' as const, requestId: randomUUID(),
+    const library = { ...quiz, teamId, teamCopyId, teamCopyVersion: 1, destination: 'library' as const, requestId: randomUUID(),
       previouslyPublished: true, succeededAt: afterMidnight };
     expect(await record(library)).toMatchObject({
       localDate: tuesday, team: true, teamDayEarned: true, personal: false, dayEarned: false,
     });
     expect(await personalView(prisma, userId, tuesday)).toMatchObject({ doneToday: false });
-    const improved = { ...library, version: 2, previouslyPublished: false, requestId: randomUUID() };
+    // A team receipt names the exact Library revision it committed, and the same request cannot name another one
+    await expect(record({ ...library, teamCopyVersion: undefined } as unknown as PublishEvent)).rejects.toThrow('Invalid daily publication');
+    await expect(record({ ...library, requestId: library.requestId, teamCopyVersion: 2 })).rejects.toThrow('already used');
+    expect(await prisma.dailyPublication.findUnique({ where: { userId_requestId: { userId, requestId: library.requestId } } }))
+      .toMatchObject({ teamCopyVersion: 1 });
+    const improved = { ...library, teamCopyVersion: 2, version: 2, previouslyPublished: false, requestId: randomUUID() };
     await expect(prisma.$transaction(async tx => {
       await recordPublish(tx, improved);
       throw new Error('Publish failed');
@@ -208,6 +213,32 @@ run('daily publishing, separate personal and team calendars', () => {
       expect(await prisma.dailyProfilePin.count({ where: { userId, artifactId: third } })).toBe(0);
     } finally {
       await prisma.artifact.delete({ where: { id: third } });
+    }
+  });
+  it('a pin made for one publication does not come back when the same version is published again', async () => {
+    const page = randomUUID();
+    const firstPublished = new Date('2026-12-14T08:00:00Z');
+    await prisma.artifact.create({ data: {
+      id: page, makerBotId: randomUUID(), ownerId: userId, makerName: 'Brick', title: 'Poster', kind: 'app',
+      latestVersion: 1, openScope: 'link', publishedVersion: 1, publishedTitle: 'Poster', publishedAt: firstPublished,
+      versions: { create: [{ number: 1, title: 'Poster', fileKey: randomUUID(), sizeBytes: 1 }] },
+    } });
+    try {
+      const target = { ...who, artifactId: page, version: 1, why: 'Bolder colours' };
+      expect((await pin(request(target))).status).toBe(200);
+      expect(await (await profile(request({ userId }))).json()).toEqual({ pins: [expect.objectContaining({ artifactId: page })] });
+      // What Unpublish and Publish do to the page, with no daily publishing call in between
+      await prisma.artifact.update({ where: { id: page }, data: { publishedVersion: null, publishedAt: null } });
+      expect(await (await profile(request({ userId }))).json()).toEqual({ pins: [] });
+      await prisma.artifact.update({ where: { id: page }, data: { publishedVersion: 1, publishedAt: new Date('2026-12-15T09:00:00Z') } });
+      expect(await (await profile(request({ userId }))).json()).toEqual({ pins: [] });
+      expect(JSON.stringify(await (await me(request(who))).json())).not.toContain(page + '","version":1,"title":"Poster","kind":"app","makerName":"Brick"}],"teams"');
+      // Choosing it again for the new publication shows it, and the answer carries no internal timestamp
+      const again = await pin(request(target));
+      expect(await again.text()).not.toContain('publishedAt');
+      expect(await (await profile(request({ userId }))).json()).toEqual({ pins: [expect.objectContaining({ artifactId: page })] });
+    } finally {
+      await prisma.artifact.delete({ where: { id: page } });
     }
   });
 });

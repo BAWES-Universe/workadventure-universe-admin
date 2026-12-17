@@ -1,8 +1,10 @@
 import type { Prisma } from '@prisma/client';
 
+// A Library action names the team copy and the exact revision of it that the action committed (library_item_versions.number):
+// the same source version can have more than one revision, and the calendar must open the one that was recorded.
 type Target =
-  | { destination: 'library'; teamId: string; teamCopyId: string }
-  | { destination: 'link' | 'discover'; teamId?: never; teamCopyId?: never };
+  | { destination: 'library'; teamId: string; teamCopyId: string; teamCopyVersion: number }
+  | { destination: 'link' | 'discover'; teamId?: never; teamCopyId?: never; teamCopyVersion?: never };
 
 export type PublishEvent = Target & {
   userId: string;
@@ -41,7 +43,7 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   if (!requestId || !artifactId || !Number.isSafeInteger(version) || version <= 0 ||
       (trigger !== 'person' && trigger !== 'brick_request') ||
       (event.timeZone !== undefined && !validZone(event.timeZone)) ||
-      (destination === 'library' && (!event.teamId || !event.teamCopyId))) {
+      (destination === 'library' && (!event.teamId || !event.teamCopyId || !Number.isSafeInteger(event.teamCopyVersion) || event.teamCopyVersion! <= 0))) {
     throw new Error('Invalid daily publication');
   }
 
@@ -55,6 +57,7 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   if (original) {
     if (original.artifactId !== artifactId || original.version !== version || original.destination !== destination ||
         original.teamId !== (event.teamId ?? null) || original.teamCopyId !== (event.teamCopyId ?? null) ||
+        original.teamCopyVersion !== (event.teamCopyVersion ?? null) ||
         original.action !== action || original.trigger !== trigger) {
       throw new Error('Publication request id already used');
     }
@@ -91,7 +94,7 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
     }
   }
   return tx.dailyPublication.create({ data: {
-    userId, requestId, artifactId, version, trigger, action, destination, teamId, teamCopyId: event.teamCopyId ?? null,
+    userId, requestId, artifactId, version, trigger, action, destination, teamId, teamCopyId: event.teamCopyId ?? null, teamCopyVersion: event.teamCopyVersion ?? null,
     timeZone, localDate, succeededAt, personal, team, dayEarned, teamDayEarned,
   } });
 }

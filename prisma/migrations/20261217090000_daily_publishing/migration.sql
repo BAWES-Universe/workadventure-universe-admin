@@ -18,6 +18,7 @@ CREATE TABLE "daily_publications" (
     "destination" TEXT NOT NULL,
     "team_id" TEXT,
     "team_copy_id" TEXT,
+    "team_copy_version" INTEGER,
     "succeeded_at" TIMESTAMPTZ(3) NOT NULL,
     "time_zone" TEXT NOT NULL,
     "local_date" VARCHAR(10) NOT NULL,
@@ -44,6 +45,7 @@ CREATE TABLE "daily_profile_pins" (
     "artifact_id" TEXT NOT NULL,
     "version" INTEGER NOT NULL,
     "why" TEXT NOT NULL,
+    "published_at" TIMESTAMP(3),
 
     CONSTRAINT "daily_profile_pins_pkey" PRIMARY KEY ("user_id","artifact_id")
 );

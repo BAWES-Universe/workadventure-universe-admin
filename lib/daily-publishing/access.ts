@@ -3,8 +3,11 @@ import { MAX_COPY_DEPTH } from '@/lib/discover';
 
 type Tx = Prisma.TransactionClient;
 type Named = { id: string; name: string };
-type Ref = { artifactId: string; version: number; teamCopyId?: string | null };
-type Scope = { ownerId: string } | { publicOwnerId: string } | { teamId: string; viewerId: string };
+// `teamCopyVersion` is the exact Library revision a team receipt recorded. `pinnedAt` (present, even as null) is the moment of
+// publication a pin was made for: the pin is valid only while the artifact still carries that same moment.
+type Ref = { artifactId: string; version: number; teamCopyId?: string | null; teamCopyVersion?: number | null; pinnedAt?: Date | null };
+// `pinning` also returns when the version was published, for the one caller that stores a pin.
+type Scope = { ownerId: string } | { publicOwnerId: string; pinning?: true } | { teamId: string; viewerId: string };
 
 export type Item = {
   artifactId: string;
@@ -14,6 +17,7 @@ export type Item = {
   makerName: string;
   teamCopyId?: string;
   canPin?: boolean;
+  publishedAt?: Date | null;
 };
 
 // Same read boundary as libraryAccess (#1099). Owner or Universe member, never a
@@ -72,6 +76,7 @@ async function teamItems(tx: Tx, requested: Prisma.Sql, teamId: string, viewerId
     FROM ${requested}
     JOIN library_items l ON l.id = r.copy AND l.source_artifact_id = r.source
     JOIN library_item_versions v ON v.item_id = l.id AND v.source_version = r.version
+      AND (r.copy_version IS NULL OR v.number = r.copy_version)
     WHERE l.universe_id = ${teamId} AND l.withdrawn_at IS NULL
       AND ${member(Prisma.sql`${viewerId}`, Prisma.sql`l.universe_id`)}
     ORDER BY r.idx, v.number`;
@@ -107,8 +112,12 @@ export async function visibleItems(tx: Tx, refs: readonly Ref[], scope: Scope): 
   if (refs.length === 0) return [];
   // Pass only the identifiers in a single parameter. Missing or revoked items
   // leave an empty slot so another day's work cannot shift into their place.
-  const keys = refs.map(({ artifactId, version, teamCopyId }, idx) => ({ idx, source: artifactId, version, copy: teamCopyId }));
-  const requested = Prisma.sql`jsonb_to_recordset(${JSON.stringify(keys)}::jsonb) AS r(idx int, source text, version int, copy text)`;
+  const keys = refs.map((ref, idx) => ({
+    idx, source: ref.artifactId, version: ref.version, copy: ref.teamCopyId, copy_version: ref.teamCopyVersion ?? null,
+    pinned: ref.pinnedAt !== undefined, pinned_at: ref.pinnedAt?.toISOString() ?? null,
+  }));
+  const requested = Prisma.sql`jsonb_to_recordset(${JSON.stringify(keys)}::jsonb)
+    AS r(idx int, source text, version int, copy text, copy_version int, pinned boolean, pinned_at timestamp)`;
   const result: (Item | null)[] = refs.map(() => null);
   if ('teamId' in scope) {
     for (const { idx, ...item } of await teamItems(tx, requested, scope.teamId, scope.viewerId)) result[idx] = item;
@@ -120,16 +129,20 @@ export async function visibleItems(tx: Tx, refs: readonly Ref[], scope: Scope): 
   const ownerId = viewerIsOwner ? scope.ownerId : scope.publicOwnerId;
   const rows = await tx.$queryRaw<Array<Item & { idx: number; canPin: boolean }>>`
     SELECT r.idx, a.id AS "artifactId", v.number AS version, a.kind, a.maker_name AS "makerName",
+           a.published_at AS "publishedAt",
            COALESCE(CASE WHEN v.number = a.published_version THEN a.published_title END, v.title, '') AS title,
            ${pinnable(now)} AS "canPin"
     FROM ${requested}
     JOIN artifacts a ON a.id = r.source
     JOIN artifact_versions v ON v.artifact_id = a.id AND v.number = r.version
     WHERE a.owner_id = ${ownerId} AND (a.expires_at IS NULL OR a.expires_at > ${now})
-      AND (${viewerIsOwner} OR r.copy IS NULL)`;
-  for (const { idx, canPin, ...item } of rows) {
-    if (viewerIsOwner) result[idx] = { ...item, canPin };
-    else if (canPin) result[idx] = item;
+      AND (${viewerIsOwner} OR r.copy IS NULL)
+      AND (NOT r.pinned OR a.published_at IS NOT DISTINCT FROM r.pinned_at)`;
+  const keepPublishedAt = 'pinning' in scope;
+  for (const { idx, canPin, publishedAt, ...item } of rows) {
+    const shown = keepPublishedAt ? { ...item, publishedAt } : item;
+    if (viewerIsOwner) result[idx] = { ...shown, canPin };
+    else if (canPin) result[idx] = shown;
   }
   return result;
 }
