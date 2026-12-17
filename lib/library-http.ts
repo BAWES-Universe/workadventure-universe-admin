@@ -22,6 +22,9 @@ export const libraryListSchema = z
 
 export const libraryAddSchema = z.object({ universeId: id, person: personSchema, artifactId: id, version: versionNumber.nullish(), shelfId: id.nullish() }).strict();
 
+/** The read-only look before Add or Update: the same names as Add, no shelf. */
+export const libraryCheckSchema = z.object({ universeId: id, person: personSchema, artifactId: id, version: versionNumber.nullish() }).strict();
+
 export const libraryItemSchema = z.object({ person: personSchema, version: versionNumber.nullish() }).strict();
 
 /** Update team copy names the version it brings in: the one the person was looking at, never "whatever is latest when the server reads it". */

@@ -589,6 +589,86 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   return { item: viewOf(made.item), version: versionViewOf(made.version), you: rightsOf(access) };
 }
 
+// ---- What can be done with a version: a read-only look ----------------------------------------------------------------
+
+export interface CheckInput {
+  universeId: string;
+  person: Person;
+  /** The person's own artifact. */
+  artifactId: string;
+  /** The exact version they are looking at; the latest when left out (as for Add). */
+  version?: number | null;
+}
+
+/**
+ * What Share may offer for this version before the person confirms: "add" (no team copy of this artifact yet), "update" (their own
+ * team copy exists and this version is not it), or "none" with the plain reason. Read-only: it writes nothing, reads no file and
+ * makes no pass. It asks the same questions Add and Update ask, in the same order, so a button is never offered that the write
+ * would then refuse for a reason known now (a write can still lose a race, and says so). For "update" it names the team copy, so
+ * the person can preview that exact change before confirming. Nothing about another person: no address, no name.
+ */
+export interface LibraryCheck {
+  action: 'add' | 'update' | 'none';
+  /** Why there is nothing to do (the code the write would refuse with). Only with "none". */
+  reason?: string;
+  message?: string;
+  /** The version of the original this answer is about. */
+  version: number;
+  /** The team copy: with "update", and with "none" when it is the person's own current copy. Never for a withdrawn one. */
+  itemId?: string;
+  /** The latest version of that team copy, for the preview. */
+  teamVersion?: number;
+  you: LibraryRights;
+}
+
+export async function checkTeamCopy(input: CheckInput, ctx: Context = defaultContext()): Promise<LibraryCheck> {
+  const { now } = ctx;
+  // Same order as Add: a guest hears this before anything about the Universe, then anyone not in it hears "not found"
+  const who = await resolveUser(input.person);
+  if (!who) throw new ArtifactError('sign_in_required', 403, 'Sign in to add to a team Library.');
+  const access = await libraryAccess(input.universeId, who.id, now);
+  if (!access) throw notFound();
+  const you = rightsOf(access);
+
+  const source = await prisma.artifact.findUnique({ where: { id: input.artifactId } });
+  if (!source || hasExpired(source, now) || source.ownerId !== who.id) throw new ArtifactError('not_found', 404, 'No such artifact.');
+  const number = input.version ?? source.latestVersion;
+  const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number } }, select: { number: true } });
+  if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
+
+  // The team copy, once it is known and may be named (never a withdrawn one)
+  let named: { itemId?: string; teamVersion?: number } = {};
+  try {
+    const item = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } } });
+    if (!item) {
+      // Add's own questions
+      if (!access.add) throw new ArtifactError('add_not_allowed', 403, 'You cannot add to this Library.');
+      if (!(await ownsWholeChain(source, who.id))) {
+        throw new ArtifactError('no_authority', 403, 'Only something you made yourself can be given to a team for good. This one is a copy of someone else’s work.');
+      }
+      await requireAskedByThem(source, number, who.id);
+      if ((await prisma.libraryItem.count({ where: { universeId: input.universeId } })) >= MAX_LIBRARY_ITEMS) {
+        throw new ArtifactError('library_full', 409, `A Library keeps up to ${MAX_LIBRARY_ITEMS.toLocaleString('en-US')} items. Delete some to add more.`);
+      }
+      return { action: 'add', version: number, you };
+    }
+    // Update's own questions. A withdrawn copy is nobody's to update, and its id is not given out here
+    if (item.withdrawnAt) throw new ArtifactError('withdrawn', 409, 'This team copy was withdrawn. Only the owner or an Administrator can restore it.');
+    if (item.addedById !== who.id) throw new ArtifactError('maker_only', 403, 'Only the person who added it can update this team copy.');
+    named = { itemId: item.id, teamVersion: item.latestVersion };
+    if (source.kind !== item.kind) throw new ArtifactError('original_changed_kind', 422, 'The original is not the same kind of thing any more.');
+    await requireAskedByThem(source, number, who.id);
+    const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } }, select: { sourceVersion: true } });
+    if (current?.sourceVersion === number) throw new ArtifactError('already_current', 409, 'The team copy is already this version.');
+    checkVersionRoom(item.latestVersion, (await getServerLimits()).artifacts.versions);
+    return { action: 'update', version: number, ...named, you };
+  } catch (error) {
+    // Only a rule of Add or Update is an answer; a broken database or anything unexpected stays an error, never a quiet "nothing to do"
+    if (error instanceof ArtifactError) return { action: 'none', reason: error.code, message: error.message, version: number, ...named, you };
+    throw error;
+  }
+}
+
 // ---- Open, list, search -------------------------------------------------------------------------------------------
 
 export interface LibraryOpened {

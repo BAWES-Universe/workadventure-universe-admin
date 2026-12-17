@@ -18,6 +18,7 @@ import { servePrivateFile, UNKNOWN_OUTCOME_WAIT_MS, WRITE_ROOM_MS } from '@/lib/
 import { artifactFiles } from '@/lib/artifact-storage';
 import {
   addTeamCopy,
+  checkTeamCopy,
   createShelf,
   deleteShelf,
   deleteTeamCopy,
@@ -49,6 +50,7 @@ import { runLibrarySweep, startLibrarySweep, stopLibrarySweep } from '@/lib/libr
 import { POST as updateRoute } from '@/app/api/library/items/[id]/update/route';
 import { MAX_LIBRARY_ITEMS, MAX_OPEN_PASSES, MAX_SHELF_ITEMS, MAX_SHELVES } from '@/lib/library';
 import { POST as addRoute } from '@/app/api/library/items/route';
+import { POST as checkRoute } from '@/app/api/library/check/route';
 import { POST as openRoute } from '@/app/api/library/items/[id]/open/route';
 import { POST as withdrawRoute } from '@/app/api/library/items/[id]/withdraw/route';
 import { POST as listRoute } from '@/app/api/library/list/route';
@@ -686,6 +688,106 @@ run('the team Library (real database)', () => {
       expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
       expect(store.files.size).toBe(before + 1);
       expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: added.item.id } })).latestVersion).toBe(2);
+    });
+  });
+
+  describe('the read-only check before Add or Update', () => {
+    const check = (who: string, artifactId: string, version?: number | null, universe = 'a') => checkTeamCopy({ universeId: universes[universe], person: personOf(who), artifactId, version }, ctx());
+
+    test('offers Add before there is a team copy, Update (naming the team copy) once there is one and this version is not it, and nothing when it is the current one; it writes nothing', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const rows = async () => [await prisma.libraryItem.count(), await prisma.libraryItemVersion.count(), await prisma.libraryPendingFile.count(), store.files.size];
+      const before = await rows();
+      expect(await check('maker', source.id, 2)).toMatchObject({ action: 'add', version: 2, you: { add: true } });
+      // Latest when left out, as for Add
+      expect(await check('maker', source.id)).toMatchObject({ action: 'add', version: 3 });
+      expect(await rows()).toEqual(before);
+
+      const added = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      const afterAdd = await rows();
+      expect(await check('maker', source.id, 2)).toMatchObject({ action: 'update', version: 2, itemId: added.item.id, teamVersion: 1 });
+      expect(await check('maker', source.id, 1)).toMatchObject({ action: 'none', reason: 'already_current', itemId: added.item.id, teamVersion: 1 });
+      expect(await rows()).toEqual(afterAdd);
+
+      // What it offers is what the write then does
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 2 }, ctx());
+      expect(await check('maker', source.id, 2)).toMatchObject({ action: 'none', reason: 'already_current', teamVersion: 2 });
+      expect(await check('maker', source.id, 3)).toMatchObject({ action: 'update', itemId: added.item.id, teamVersion: 2 });
+      // A version that is not there is the write's own 404
+      expect(await refused(check('maker', source.id, 9))).toBe('version_not_found');
+    });
+
+    test('says why there is nothing to do where Add or Update would refuse: someone else’s work, someone else’s words, a withdrawn copy (not named), another person’s copy', async () => {
+      const someoneElses = await makeArtifact('member');
+      const copy = await makeArtifact('maker', { copiedFromId: someoneElses.id });
+      expect(await check('maker', copy.id)).toMatchObject({ action: 'none', reason: 'no_authority' });
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: copy.id }, ctx()))).toBe('no_authority');
+
+      const asked = await makeArtifact('maker', { versions: 2 });
+      await prisma.artifactVersion.update({ where: { artifactId_number: { artifactId: asked.id, number: 2 } }, data: { askedById: people.member.id } });
+      expect(await check('maker', asked.id, 1)).toMatchObject({ action: 'add' });
+      expect(await check('maker', asked.id, 2)).toMatchObject({ action: 'none', reason: 'no_authority' });
+
+      // Every version of the copy was asked for by them, yet it was copied from another person's artifact: still not theirs to give
+      const theirOrigin = await makeArtifact('member');
+      await prisma.artifactVersion.updateMany({ where: { artifactId: theirOrigin.id }, data: { askedById: people.maker.id } });
+      const askedByThemCopy = await makeArtifact('maker', { copiedFromId: theirOrigin.id });
+      expect(await check('maker', askedByThemCopy.id)).toMatchObject({ action: 'none', reason: 'no_authority' });
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: askedByThemCopy.id }, ctx()))).toBe('no_authority');
+
+      // The team copy exists, and a later version holds someone else's words: Update is refused too, not offered
+      const withWords = await makeArtifact('maker', { versions: 2 });
+      const addedFirst = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: withWords.id, version: 1 }, ctx());
+      await prisma.artifactVersion.update({ where: { artifactId_number: { artifactId: withWords.id, number: 2 } }, data: { askedById: people.member.id } });
+      expect(await check('maker', withWords.id, 2)).toMatchObject({ action: 'none', reason: 'no_authority', itemId: addedFirst.item.id });
+      expect(await refused(updateTeamCopy({ itemId: addedFirst.item.id, person: personOf('maker'), version: 2 }, ctx()))).toBe('no_authority');
+
+      const mine = await makeArtifact('maker', { versions: 2 });
+      const added = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: mine.id, version: 1 }, ctx());
+      await prisma.libraryItem.update({ where: { id: added.item.id }, data: { addedById: people.member.id } });
+      expect(await check('maker', mine.id, 2)).toMatchObject({ action: 'none', reason: 'maker_only' });
+      expect((await check('maker', mine.id, 2)).itemId).toBeUndefined();
+      await prisma.libraryItem.update({ where: { id: added.item.id }, data: { addedById: people.maker.id, withdrawnAt: new Date() } });
+      const withdrawn = await check('maker', mine.id, 2);
+      expect(withdrawn).toMatchObject({ action: 'none', reason: 'withdrawn' });
+      expect(withdrawn.itemId).toBeUndefined();
+      expect(withdrawn.teamVersion).toBeUndefined();
+    });
+
+    test('a guest is told to sign in, anyone outside the Library hears "not found", and an artifact that is not theirs is not there', async () => {
+      const source = await makeArtifact('maker');
+      expect(await refused(check('guest', source.id))).toBe('sign_in_required');
+      expect(await refused(checkTeamCopy({ universeId: universes.a, person: { signedIn: false, identifier: null, name: null }, artifactId: source.id }, ctx()))).toBe('sign_in_required');
+      for (const who of ['outsider', 'worldonly', 'otherowner']) expect(await refused(check(who, source.id))).toBe('not_found');
+      // Another Universe they are in: the same artifact, the same read
+      expect(await refused(check('maker', source.id, null, 'b'))).toBe('allowed');
+      expect(await refused(check('otherowner', source.id, null, 'a'))).toBe('not_found');
+      // Someone else's artifact, an expired one
+      expect(await refused(check('member', source.id))).toBe('not_found');
+      expect(await refused(check('maker', randomUUID()))).toBe('not_found');
+    });
+
+    test('a member who is banned or removed hears "not found" at once, like every other Library read', async () => {
+      const source = await makeArtifact('second');
+      expect(await check('second', source.id)).toMatchObject({ action: 'add' });
+      const world = await prisma.world.findFirstOrThrow({ where: { universeId: universes.a } });
+      const ban = await prisma.ban.create({ data: { userId: people.second.id, isActive: true, worldId: world.id } });
+      try {
+        expect(await refused(check('second', source.id))).toBe('not_found');
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      expect(await check('second', source.id)).toMatchObject({ action: 'add' });
+    });
+
+    test('a database that cannot answer is an error, never a quiet "nothing to do"', async () => {
+      const source = await makeArtifact('maker');
+      const broken = jest.spyOn(prisma.libraryItem, 'findUnique').mockRejectedValueOnce(new Error('connection lost'));
+      try {
+        await expect(check('maker', source.id)).rejects.toThrow('connection lost');
+      } finally {
+        broken.mockRestore();
+      }
     });
   });
 
@@ -1992,6 +2094,21 @@ run('the team Library (real database)', () => {
       expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('member'), name: 'Nope' })).status).toBe(403);
       expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('outsider'), name: 'Nope' })).status).toBe(404);
       expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('owner'), name: `Route ${tag}` })).status).toBe(200);
+    });
+
+    test('the check route: 401 without the token, 400 for a shape that does not fit, and the same answers as the service', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const body = { universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 };
+      expect((await call(checkRoute, body, {}, null)).status).toBe(401);
+      expect((await call(checkRoute, body, {}, 'wrong')).status).toBe(401);
+      expect((await call(checkRoute, { ...body, extra: 1 })).status).toBe(400);
+      expect((await call(checkRoute, { ...body, shelfId: 'x' })).status).toBe(400);
+      expect(await call(checkRoute, body)).toMatchObject({ status: 200, body: { action: 'add', version: 1 } });
+      const added = await call(addRoute, body);
+      const itemId = (added.body.item as { id: string }).id;
+      expect(await call(checkRoute, { ...body, version: 2 })).toMatchObject({ status: 200, body: { action: 'update', itemId, teamVersion: 1 } });
+      expect((await call(checkRoute, { ...body, person: personOf('outsider') })).status).toBe(404);
+      expect((await call(checkRoute, { ...body, person: personOf('guest') })).status).toBe(403);
     });
 
     test('deleting a Universe through its route takes its Library and lists every file for the bucket, which is asked after the rows are gone', async () => {
