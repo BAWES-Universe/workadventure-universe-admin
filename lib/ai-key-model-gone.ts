@@ -8,7 +8,7 @@ import { addNotice } from '@/lib/notices';
 import { moveBotsOffKey } from '@/lib/ai-key-lend';
 import { allowedModels, forgetKeyModels, keyModels, lendModels, modelFactsOf, servedModel, type KeyForModels } from '@/lib/ai-key-model-list';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { clearBrickRefusals, lockKeysOfRun, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
+import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, replaceCheckModelFollowing, type FollowingBrick } from '@/lib/ai-key-refusals';
 
 /**
  * A provider stopped offering the model one bot replies with (#575). That says nothing about the key's other models, so the
@@ -31,18 +31,18 @@ import { clearBrickRefusals, lockKeysOfRun, replaceCheckModelOfKey } from '@/lib
  * than are asked): then the reply's failure counts against the key as before. When asking showed the key itself refused or
  * out of credit, that is returned instead, so the key is marked Down for what really went wrong.
  */
-export function moveBotOffGoneModel(key: KeyForModels & { ownerId: string | null; name: string }, botId: string): Promise<GoneVerdict> {
-  // Replies in flight at once report the same 404: they share one answer, so the provider is asked once, not once each
-  const id = `${key.providerId}|${botId}`;
+export function moveBotOffGoneModel(key: KeyForModels & { ownerId: string | null; name: string }, botId: string, assignment?: number): Promise<GoneVerdict> {
+  // Replies in flight at once report the same 404: they share one answer, so the provider is asked once, not once each (a report of another choice of the Brick's is another decision)
+  const id = `${key.providerId}|${botId}|${assignment ?? ''}`;
   const running = deciding.get(id);
   if (running) return running;
   // Other bots on the key deciding at the same time share what each model answered, so no model is asked twice for them
-  const shared = sharedAnswers(key.providerId);
+  const shared = sharedAnswers(sharedId(key));
   shared.users += 1;
-  const decided = decide(key, botId, shared.asked).finally(() => {
+  const decided = decide(key, botId, shared.asked, assignment).finally(() => {
     deciding.delete(id);
     shared.users -= 1;
-    if (shared.users === 0 && answers.get(key.providerId) === shared) answers.delete(key.providerId);
+    if (shared.users === 0 && answers.get(sharedId(key)) === shared) answers.delete(sharedId(key));
   });
   deciding.set(id, decided);
   return decided;
@@ -66,13 +66,16 @@ const answers = new Map<string, { at: number; users: number; asked: Map<string, 
  * run of refused replies out IN THE SAME transaction: the new choice never sits for a moment with the old one's count, a clean-up that fails
  * leaves the old choice standing (the next report decides again), and no clean-up that comes after the move can take out a refusal the new
  * choice recorded first. The keys that hold the Brick's run, and its own key even with no run on it yet, are taken before its row, the order a
- * key edit and a Brick save take them in. Its choice's number goes up, so a reply that began before it moved is not the new choice's.
+ * key edit and a Brick save take them in. Its choice's number goes up, so a reply that began before it moved is not the new choice's. The move is made only while the
+ * Brick is on the same NUMBER of choice the decision began on: an owner who saved it away and back during the asking (the same key and model again) has made a newer choice.
  */
-async function moveBrick(key: { providerId: string; ownerId: string }, bot: { id: string; aiModel: string | null }, to: { aiProviderRef?: string; aiModel: string | null }): Promise<boolean> {
+async function moveBrick(key: KeyForModels & { ownerId: string }, bot: { id: string; aiModel: string | null; aiAssignmentRev?: number }, to: { aiProviderRef?: string; aiModel: string | null }): Promise<boolean> {
   const moved = await prisma.$transaction(async (tx) => {
     await lockKeysOfRun(bot.id, tx, key.providerId, key.ownerId);
+    // Every answer this decision stands on (the model is gone, the other models answered, none is left) was given to the address, secret and kind the key had when it was read. With the key's row held, it must still have them: an edit meanwhile (a new address, another secret) makes those answers say nothing about the key as it is, and the Brick stays where it is (the next report decides again)
+    if (!(await keyConfigStillCurrent(key, tx))) return false;
     const done = await tx.bot.updateMany({
-      where: { id: bot.id, aiProviderRef: key.providerId, aiModel: bot.aiModel },
+      where: { id: bot.id, aiProviderRef: key.providerId, aiModel: bot.aiModel, ...(bot.aiAssignmentRev !== undefined ? { aiAssignmentRev: bot.aiAssignmentRev } : {}) },
       data: { ...to, aiAssignmentRev: { increment: 1 } },
     });
     if (done.count > 0) await clearBrickRefusals(bot.id, tx);
@@ -81,23 +84,28 @@ async function moveBrick(key: { providerId: string; ownerId: string }, bot: { id
   return moved;
 }
 
-function sharedAnswers(providerId: string) {
-  const held = answers.get(providerId);
+/** What the provider said to a key at one address is not what it says at another: a key edited meanwhile starts its own set of answers. */
+const sharedId = (key: KeyForModels) => `${key.providerId}|${keyConfigOf(key)}`;
+
+function sharedAnswers(id: string) {
+  const held = answers.get(id);
   if (held && Date.now() - held.at < SHARED_ANSWERS_MS) return held;
   const fresh = { at: Date.now(), users: 0, asked: new Map<string, ChatAnswer>() };
-  answers.set(providerId, fresh);
+  answers.set(id, fresh);
   return fresh;
 }
 
-async function decide(key: KeyForModels & { ownerId: string | null; name: string }, botId: string, asked: Map<string, ChatAnswer>): Promise<GoneVerdict> {
+async function decide(key: KeyForModels & { ownerId: string | null; name: string }, botId: string, asked: Map<string, ChatAnswer>, assignment?: number): Promise<GoneVerdict> {
   if (!key.ownerId) return false;
   const bot = await prisma.bot.findUnique({
     where: { id: botId },
-    select: { id: true, name: true, aiModel: true, aiProviderRef: true, room: { select: { world: { select: { universe: { select: { id: true, name: true } } } } } } },
+    select: { id: true, name: true, aiModel: true, aiProviderRef: true, aiAssignmentRev: true, room: { select: { world: { select: { universe: { select: { id: true, name: true } } } } } } },
   });
   if (!bot) return false;
   // The bot left this key while the reply was on its way: the report is about a key it isn't on, so it says nothing here
   if (bot.aiProviderRef !== key.providerId) return true;
+  // The report is about an earlier choice of the Brick's (the owner saved it since): it says nothing about this one
+  if (assignment !== undefined && bot.aiAssignmentRev !== undefined && bot.aiAssignmentRev !== assignment) return true;
   // A Brick (game #1992) stands in no universe: no lend names its models, so all of its owner's key are allowed. Its 404
   // is about its own model like any bot's, and is never the key's failure for the room bots that share the key.
   const universe = bot.room?.world.universe ?? null;
@@ -136,7 +144,14 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
   if (gone === key.model && others.length > 0) {
     // Only a model that answered becomes the check model: else the next health check finds one, as it does for a gone one
     const check = await pick(others);
-    if (check.answered) await replaceCheckModel(key, check.model);
+    if (check.answered) {
+      const followers = await replaceCheckModel(key, check.model);
+      // The new check model is what a Brick with no model of its own replies with: when this one was that Brick, and nobody changed its choice since the decision began, the replacement is its move, and its owner is told as for any other
+      if (!universe && bot.aiModel === null && followers.some((brick) => brick.id === bot.id && brick.was === bot.aiAssignmentRev)) {
+        await tellBrickMoved(key, bot, { label, listed, gone, next: check.model, universe });
+        return true;
+      }
+    }
   }
 
   // A bot is never moved to a model the provider says calls no tools: its replies there would fail the same way
@@ -151,7 +166,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     // A Brick is the only bot where it lives: it alone leaves the key, and its owner, whose key it is, is told
     if (!universe) {
       // Only while the Brick still has the model the 404 was about: one its owner picked in the meantime is a newer choice, not ours to undo
-      if (await moveBrick({ providerId: key.providerId, ownerId: key.ownerId }, bot, { aiProviderRef: UNIVERSE_AI_REF, aiModel: null })) {
+      if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiProviderRef: UNIVERSE_AI_REF, aiModel: null })) {
         try {
           await addNotice({
             userId: key.ownerId,
@@ -198,24 +213,32 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     return found.why === 'busy' || found.why === 'unreachable';
   }
   const next = found.model;
-  if (await moveBrick({ providerId: key.providerId, ownerId: key.ownerId }, bot, { aiModel: next })) {
-    try {
-      await addNotice({
-        userId: key.ownerId,
-        kind: 'ai-key-moved',
-        dedupeKey: `model-gone:${key.providerId}:${bot.id}:${new Date().toISOString()}`,
-        title: `${bot.name} now replies with ${next}`,
-        // A Brick is in no universe, and its own model picker comes with Bricks: neither is named for it
-        body: `${label} ${listed ? 'doesn’t answer with' : 'no longer has'} ${gone}, so ${bot.name}${universe ? ` in ${universe.name}` : ''} moved to ${next} on ${key.name}.${
-          universe ? ' Pick another model for it on its bot page if you like.' : ''
-        }`,
-        href: '/admin/you/ai-keys',
-      });
-    } catch (error) {
-      console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-    }
-  }
+  if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiModel: next })) await tellBrickMoved(key, bot, { label, listed, gone, next, universe });
   return true;
+}
+
+/** Tells the key's owner that a Brick of theirs now replies with another model of the key (a failure to tell is logged, never thrown). */
+async function tellBrickMoved(
+  key: { providerId: string; ownerId: string | null; name: string },
+  bot: { id: string; name: string },
+  moved: { label: string; listed: boolean; gone: string; next: string; universe: { name: string } | null },
+): Promise<void> {
+  if (!key.ownerId) return;
+  try {
+    await addNotice({
+      userId: key.ownerId,
+      kind: 'ai-key-moved',
+      dedupeKey: `model-gone:${key.providerId}:${bot.id}:${new Date().toISOString()}`,
+      title: `${bot.name} now replies with ${moved.next}`,
+      // A Brick is in no universe, and its own model picker comes with Bricks: neither is named for it
+      body: `${moved.label} ${moved.listed ? 'doesn’t answer with' : 'no longer has'} ${moved.gone}, so ${bot.name}${moved.universe ? ` in ${moved.universe.name}` : ''} moved to ${moved.next} on ${key.name}.${
+        moved.universe ? ' Pick another model for it on its bot page if you like.' : ''
+      }`,
+      href: '/admin/you/ai-keys',
+    });
+  } catch (error) {
+    console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
+  }
 }
 
 /**
@@ -238,6 +261,10 @@ async function askAbout(key: KeyForModels, model: string, asked: Map<string, Cha
   }
   const reply = await answer;
   if (reply.ok || reply.reason === 'request') return 'answers';
+  // A refusal on the Responses route (the chat route had answered with the refusal that sent the check there) is the same kind of answer as that chat refusal: the model took the key, and
+  // the reply's failure counts like any other. It is no verdict on the key as a whole and does not prove the model gone, so nothing is marked Down and nothing moves.
+  // ...but busy or not answering there is a moment, the same as on the chat route: nothing is decided, and the next report asks again
+  if (reply.viaResponses && reply.reason !== 'busy' && reply.reason !== 'unreachable') return 'answers';
   if (reply.reason === 'gone') return 'gone';
   // Any other error (a timeout, a conflict) says nothing sure about the model
   return reply.reason === 'rejected' || reply.reason === 'credit' ? reply.reason : 'unsure';
@@ -265,7 +292,7 @@ function answeringPicker(key: KeyForModels, info: AiKeyKindInfo | null, facts: M
 }
 
 /** The key's check model is gone: it moves to `model`, one the provider still lists. */
-async function replaceCheckModel(key: KeyForModels & { ownerId: string | null }, model: string): Promise<void> {
+async function replaceCheckModel(key: KeyForModels & { ownerId: string | null }, model: string): Promise<FollowingBrick[]> {
   const caps = modelFactsOf(key, model);
   // Finding an answering model took a while: settings saved meanwhile are kept
   const saved = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
@@ -273,8 +300,9 @@ async function replaceCheckModel(key: KeyForModels & { ownerId: string | null },
   if (Object.keys(caps).length > 0) settings.caps = caps;
   else delete settings.caps;
   // The key's row and the Bricks that follow its check model change together: their runs on the old model are taken out in the same step
-  const count = await replaceCheckModelOfKey(key, model, { settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null });
+  const { count, followers } = await replaceCheckModelFollowing(key, model, { settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null });
   // Someone changed the model meanwhile: theirs stands
-  if (count === 0) return;
+  if (count === 0) return [];
   forgetKeyModels(key.providerId);
+  return followers;
 }

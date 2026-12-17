@@ -33,6 +33,8 @@ export async function firstAnswering(
   let last: { message: string; reason: ProbeFailure } | null = null;
   let credit: { message: string; reason: ProbeFailure } | null = null;
   let perModel: { message: string; reason: ProbeFailure } | null = null;
+  // A busy or failing Responses route of one model (the chat route had answered the redirect): that model is skipped, and if none answers the search ends on it, so nothing is decided about the key
+  let momentary: { message: string; reason: ProbeFailure } | null = null;
   for (const model of ordered.slice(0, ANSWER_TRIES)) {
     let answer = asked.get(model);
     if (!answer) {
@@ -48,6 +50,10 @@ export async function firstAnswering(
     }
     // A model that went says less than any other failure: "gone" is only the answer when every model asked said so
     if (!last || last.reason === 'gone' || chat.reason !== 'gone') last = chat;
+    if (chat.viaResponses && (chat.reason === 'busy' || chat.reason === 'unreachable')) {
+      momentary ??= chat;
+      continue;
+    }
     // A free model can still answer on a key out of credit, so the search goes on
     if (chat.reason === 'credit') credit ??= chat;
     // A 403 or a server error with a status is given per model (an organization not verified for it, one model's host
@@ -60,6 +66,6 @@ export async function firstAnswering(
     if (chat.reason !== 'gone' && chat.reason !== 'other' && chat.reason !== 'credit' && chat.reason !== 'request') return { ok: false, message: chat.message, reason: chat.reason };
   }
   if (refusedRequest && !credit) return { ok: true, model: refusedRequest };
-  const why = credit ?? perModel ?? last ?? { message: 'No model answered.', reason: 'other' as const };
+  const why = credit ?? momentary ?? perModel ?? last ?? { message: 'No model answered.', reason: 'other' as const };
   return { ok: false, message: why.message, reason: why.reason };
 }

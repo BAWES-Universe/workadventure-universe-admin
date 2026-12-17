@@ -5036,3 +5036,41 @@ model BrickCheckAction {
   @@index([recordId, version])
   @@map("brick_check_actions")
 }
+
+// Apps measurement (#1818). A fact describes an action that already succeeded. As with DiscoverEvent, the ids
+// are historical, independent of live records. No names, URLs, chat details, content or browser identifiers.
+// For an opening, id is the single-use opening id. Keep anonymous loads separate even if a guest signs in later.
+model ArtifactFact {
+  id                  String    @id @default(uuid())
+  artifactId          String    @map("artifact_id")
+  version             Int
+  action              String    @db.VarChar(20)
+  userId              String?   @map("user_id")
+  occurredAt          DateTime  @map("occurred_at")
+  surface             String?   @db.VarChar(20)
+  viewer              String?   @db.VarChar(20)
+  verifiedRenderedAt  DateTime? @map("verified_rendered_at")
+  anonymousRenderedAt DateTime? @map("anonymous_rendered_at")
+  fromScope           String?   @map("from_scope") @db.VarChar(20)
+  toScope             String?   @map("to_scope") @db.VarChar(20)
+  fromChange          String?   @map("from_change") @db.VarChar(20)
+  toChange            String?   @map("to_change") @db.VarChar(20)
+  byOwner             Boolean?  @map("by_owner")
+  sourceId            String?   @map("source_id")
+  sourceVersion       Int?      @map("source_version")
+
+  @@index([artifactId, version, occurredAt])
+  @@index([verifiedRenderedAt, artifactId, version])
+  @@index([sourceId, sourceVersion, occurredAt])
+  @@index([occurredAt])
+  @@index([userId])
+  @@map("artifact_facts")
+}
+
+// No row or no time means unknown. Each verified opening still belongs to its own version in ArtifactFact.
+model ArtifactRender {
+  artifactId                   String    @id @map("artifact_id")
+  lastVerifiedNonOwnerRenderAt DateTime? @map("last_verified_non_owner_render_at")
+
+  @@map("artifact_renders")
+}
