@@ -1,7 +1,8 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { cleanStepLabel } from '@/lib/computer-redact';
-import { cleanEndNote, effectsOf, fileNameOf, filesMadeBy, outwardOf, type ReportEffect } from '@/lib/computer-report';
+import { PREVIOUS_ATTEMPT, previousAttemptId, screenHeldByPerson } from '@/lib/computer-values';
+import { endingFacts, effectsOf, fileNameOf, filesMadeBy, outwardOf, type ReportEffect } from '@/lib/computer-report';
 import { handedPathsOf } from '@/lib/computer-file-cards';
 
 /**
@@ -10,7 +11,7 @@ import { handedPathsOf } from '@/lib/computer-file-cards';
  * the jobs still going said "there was no job" about one that had finished, and spoke of a second job that was never started.
  *
  * What it says is only what the record proves: the state, the step the runner reported (cleaned as the page shows it), the files the job handed over or that appeared while it ran
- * (names only), what it sent, filled in, submitted or paid (where only, never what), and for a job that could not go on the one sentence it gave, cleaned of links and markup. No id, no price, no machine. Reads only: it never makes or wakes anything.
+ * (names only), what it sent, filled in, submitted or paid (where only, never what), and for a job that could not go on the one sentence it gave, cleaned of links and markup. IDs are only for the bot server to reconcile attempts, never for the model. No price or machine. Reads only: it never makes or wakes anything.
  */
 
 /** The most ended jobs told, newest first. */
@@ -21,12 +22,15 @@ export const JOBS_NOW_ENDED_WITHIN_MS = 7 * 24 * 60 * 60 * 1000;
 export const JOBS_NOW_FILES_MAX = 5;
 
 export interface LiveJobNow {
+  id: string;
+  continuesJobId: string | null;
   title: string;
   /** running: it has the computer now. waiting: it waits for the person (`waitingFor`). queued: it has not started, or it is paused (`queuedFor`). */
   status: 'running' | 'waiting' | 'queued';
   queuedFor: string | null;
   waitingFor: string | null;
-  /** Who has the mouse and keyboard: the Brick, or the person who took over. */
+  /** A person can use the screen only once control has finished changing hands. */
+  screenHeldByPerson: boolean;
   control: 'brick' | 'person';
   stepDone: number;
   stepTotal: number | null;
@@ -36,6 +40,8 @@ export interface LiveJobNow {
 }
 
 export interface EndedJobNow {
+  id: string;
+  continuesJobId: string | null;
   title: string;
   status: 'done' | 'failed' | 'stopped';
   /** Why it stopped, in Orbit's words (person, allowance, pool, off, deleted, error, unanswered, rule), or null (a job that finished, or a failure the computer gave). */
@@ -61,12 +67,12 @@ const LIVE = ['running', 'waiting', 'queued'];
 /** The jobs of `personId` on `botId` now: the live ones in the order the line takes them, then the latest few that ended (within a week), newest first. */
 export async function jobsNow(botId: string, personId: string, now: Date = new Date()): Promise<JobsNow> {
   // Both lists from one snapshot: a job that ends between two reads must not show as both working and finished
-  const [liveRows, endedRows] = await prisma.$transaction(
+  const [liveRows, endedRows, computer] = await prisma.$transaction(
     [
       prisma.computerJob.findMany({
         where: { botId, personId, status: { in: LIVE } },
         orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
-        select: { title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true },
+        select: { id: true, continues: PREVIOUS_ATTEMPT, title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true },
       }),
       prisma.computerJob.findMany({
         where: { botId, personId, status: { in: ['done', 'failed', 'stopped'] }, endedAt: { gte: new Date(now.getTime() - JOBS_NOW_ENDED_WITHIN_MS) } },
@@ -74,6 +80,8 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
         take: JOBS_NOW_ENDED_MAX,
         select: {
           id: true,
+          continues: PREVIOUS_ATTEMPT,
+          secondsRun: true,
           title: true,
           status: true,
           endedBy: true,
@@ -88,6 +96,7 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
           effects: { select: { effectKey: true, kind: true, state: true, evidence: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
         },
       }),
+      prisma.brickComputer.findUnique({ where: { botId }, select: { controlState: true } }),
     ],
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
   );
@@ -97,6 +106,9 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
     .map((row, at) => ({ row, at }))
     .sort((a, b) => holding(a.row.status) - holding(b.row.status) || a.at - b.at)
     .map(({ row }) => ({
+      id: row.id,
+      continuesJobId: previousAttemptId(row.continues, botId, personId),
+      screenHeldByPerson: screenHeldByPerson(row, computer?.controlState),
       title: row.title,
       status: row.status as LiveJobNow['status'],
       queuedFor: row.status === 'queued' ? row.queuedFor : null,
@@ -113,6 +125,7 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       ? []
       : await prisma.computerJobFile.findMany({ where: { jobId: { in: endedRows.map((row) => row.id) } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { jobId: true, name: true } });
   const handedPaths = await handedPathsOf(endedRows.map((row) => row.id));
+  const facts = await endingFacts(endedRows);
   const ended: EndedJobNow[] = endedRows.map((row) => {
     const files: string[] = [];
     for (const one of handedRows) {
@@ -124,13 +137,14 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       for (const name of filesMadeBy(row.endFiles, row.startFiles, new Set(handedPaths.get(row.id) ?? []))) if (!files.includes(name)) files.push(name);
     }
     return {
+      id: row.id,
+      continuesJobId: previousAttemptId(row.continues, botId, personId),
       title: row.title,
       status: row.status as EndedJobNow['status'],
       endedBy: row.endedBy,
       endedAt: row.endedAt,
       files: files.slice(0, JOBS_NOW_FILES_MAX),
-      // Only a job that could not go on gives a reason; the person's own Stop needs none
-      why: row.status === 'done' || row.endedBy === 'person' || row.endedBy === 'off' || row.endedBy === 'deleted' ? null : cleanEndNote(row.endNote),
+      why: facts.get(row.id)?.why ?? null,
       wentOut: effectsOf(row),
       outward: outwardOf(row),
     };
