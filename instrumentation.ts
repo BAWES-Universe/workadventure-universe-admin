@@ -1,7 +1,13 @@
 import * as Sentry from "@sentry/nextjs";
 
+let missingAnalyticsKeyLogged = false;
+
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
+    if (!process.env.POSTHOG_API_KEY?.trim() && !missingAnalyticsKeyLogged) {
+      missingAnalyticsKeyLogged = true;
+      console.info("[Apps] POSTHOG_API_KEY is missing. Orbit will keep its own records without sending App events to PostHog.");
+    }
     await import("./sentry.server.config");
     // The Instant credit door opens on the funding books. A failure here leaves it shut (no Instant run starts), never the server down.
     try {
