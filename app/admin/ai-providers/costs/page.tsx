@@ -7,7 +7,7 @@ import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { Context, EntityRow, Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, StatLine } from '../../components/ds';
 import { WokaAvatar } from '../../components/profile-card';
 import styles from '../../components/ds/ds.module.css';
-import { COSTS_MAX_DAYS, amountWords, computerTime, day, didLine, dollars, givenDates, givenPill, goesLines } from '@/lib/costs-words';
+import { COSTS_MAX_DAYS, amountWords, askedForLine, computerTime, day, didLine, dollars, givenDates, givenPill, goesLines } from '@/lib/costs-words';
 import type { CostsReport, Sure } from '@/lib/meter-costs';
 
 /** How sure a figure is: the same quiet pill as Public and Private. */
@@ -166,13 +166,13 @@ export default function CostsPage() {
             <div className="grid min-w-0 gap-0.5">
               {asked.map((person) => (
                 <EntityRow
-                  key={person.personId}
+                  key={`${person.personId}:${person.category ?? 'computer'}`}
                   href={`/admin/users/${person.personId}`}
                   kind="people"
                   chevron
                   leading={<WokaAvatar layers={person.woka} name={person.name} size={40} />}
                   title={person.name}
-                  context={<StatLine items={[askedWhen(person.askedAt), 'Computer time is used up for this month']} />}
+                  context={<StatLine items={[askedWhen(person.askedAt), askedForLine(person.category, person.askedByBrick)]} />}
                 />
               ))}
             </div>
