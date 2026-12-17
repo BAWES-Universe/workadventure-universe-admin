@@ -4889,6 +4889,7 @@ model DecisionLog {
 
   @@index([jobId])
   @@index([slot, createdAt])
+  @@index([slot, subjectRef])
   @@map("decision_logs")
 }
 
@@ -5141,4 +5142,31 @@ model ArtifactRender {
   lastVerifiedNonOwnerRenderAt DateTime? @map("last_verified_non_owner_render_at")
 
   @@map("artifact_renders")
+}
+
+// What Live and watching checks may spend, per slot, and how often a paid answer that was rejected may be asked for again. Both are typed by a super
+// admin and empty until then (no row, or null: no paid check is made and a rejected paid answer is never asked for again). No code holds a number.
+model DecisionSpend {
+  slot              String   @id @db.VarChar(30)
+  limitMicros       BigInt?  @map("limit_micros")
+  committedMicros   BigInt   @default(0) @map("committed_micros")
+  paidRejectRetries Int?     @map("paid_reject_retries")
+  updatedAt         DateTime @default(now()) @map("updated_at")
+
+  @@map("decision_spend")
+}
+
+// One live handover per slot and exact question. No content, titles or credentials.
+// The last claim survives worker retries, job repinning and lost acknowledgments.
+model DecisionReceipt {
+  jobId       String  @id @map("job_id")
+  slot        String  @db.VarChar(30)
+  subjectRef  String  @map("subject_ref") @db.VarChar(120)
+  fingerprint String  @db.VarChar(120)
+  claim       Int
+  verdict     Json
+  applied     Boolean @default(false)
+
+  @@unique([subjectRef, fingerprint, slot])
+  @@map("decision_receipts")
 }
