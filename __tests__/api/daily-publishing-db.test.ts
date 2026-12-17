@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { recordPublish, type PublishEvent } from '@/lib/daily-publishing/record';
 import { repeatPublishing } from '@/lib/daily-publishing/progress';
 import { personalView, teamView } from '@/lib/daily-publishing/read';
+import { BODY_BYTES, NOTE_MAX, WHY_MAX } from '@/lib/daily-publishing/http';
 import { POST as me } from '@/app/api/daily-publishing/me/route';
 import { POST as note } from '@/app/api/daily-publishing/note/route';
 import { POST as pin } from '@/app/api/daily-publishing/pin/route';
@@ -134,5 +135,47 @@ run('daily publishing, separate personal and team calendars', () => {
     expect(results.every(r => r.personal)).toBe(true);
     expect(results.filter(r => r.dayEarned)).toHaveLength(1);
     await expect(record({ ...event(7, '2026-12-18'), trigger: 'scheduled' } as unknown as PublishEvent)).rejects.toThrow();
+  });
+  it('keeps text short and clean, refuses a huge body and writes nothing on a plain read', async () => {
+    const xmin = async () => (await prisma.$queryRaw<{ x: string }[]>`SELECT xmin::text AS x FROM daily_publishers WHERE user_id = ${userId}`)[0].x;
+    expect((await me(request(who))).status).toBe(200);
+    const before = await xmin();
+    expect((await me(request(who))).status).toBe(200);
+    expect((await team(request({ ...who, teamId }))).status).toBe(200);
+    expect(await xmin()).toBe(before);
+    expect((await me(request({ ...who, timeZone: 'UTC' }))).status).toBe(200);
+    expect(await xmin()).not.toBe(before);
+    expect((await me(request(who))).status).toBe(200);
+
+    // Over the size is refused and nothing is stored
+    const stored = async () => (await prisma.dailyLearningNote.findUnique({ where: { userId_localDate: { userId, localDate: tuesday } } }))?.note;
+    expect((await note(request({ ...who, date: tuesday, note: 'x'.repeat(NOTE_MAX + 1) }))).status).toBe(400);
+    expect(await stored()).toBe('I learned about clocks');
+    expect((await note(request({ ...who, date: tuesday, note: 'x'.repeat(NOTE_MAX) }))).status).toBe(200);
+    expect((await note(request({ ...who, date: tuesday, note: 'a'.repeat(BODY_BYTES) }))).status).toBe(413);
+    expect(await stored()).toBe('x'.repeat(NOTE_MAX));
+    // Control characters and direction marks go; a line break stays in a note
+    const saved = await note(request({ ...who, date: tuesday, note: ' a\u0000b\u202Ec\r\nd\u0007 ' }));
+    expect(await saved.json()).toEqual({ date: tuesday, note: 'abc\nd' });
+    expect(await stored()).toBe('abc\nd');
+
+    const second = randomUUID();
+    await prisma.artifact.create({ data: {
+      id: second, makerBotId: randomUUID(), ownerId: userId, makerName: 'Brick', title: 'Guide', kind: 'app',
+      latestVersion: 1, openScope: 'public', publishedVersion: 1, publishedTitle: 'Guide',
+      versions: { create: [{ number: 1, title: 'Guide', fileKey: randomUUID(), sizeBytes: 1 }] },
+    } });
+    try {
+      const target = { ...who, artifactId: second, version: 1 };
+      expect((await pin(request({ ...target, why: 'y'.repeat(WHY_MAX + 1) }))).status).toBe(400);
+      expect(await prisma.dailyProfilePin.count({ where: { userId, artifactId: second } })).toBe(0);
+      const one = await pin(request({ ...target, why: ' two\nlines\u202E here\u0000 ' }));
+      expect(one.status).toBe(200);
+      expect((await prisma.dailyProfilePin.findUnique({ where: { userId_artifactId: { userId, artifactId: second } } }))?.why).toBe('two lines here');
+      expect((await pin(request({ ...target, why: 'y'.repeat(WHY_MAX) }))).status).toBe(200);
+      expect((await pin(request({ ...target, why: null }))).status).toBe(200);
+    } finally {
+      await prisma.artifact.delete({ where: { id: second } });
+    }
   });
 });
