@@ -39,6 +39,7 @@ import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, r
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { reconcileComputers } from '@/lib/computer-reconcile';
 import { bringBackFromCold, coldStep, consumePendingProof, dropColdCopiesIfNewer } from '@/lib/computer-cold';
+import { holdCopiesSkippedBy } from '@/lib/computer-archives';
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
 import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
@@ -412,11 +413,14 @@ async function saveCopy(botId: string, ref: string, provider: Provider): Promise
     // The moment the save began: the cold copies this save can replace are those made before it
     const began = new Date();
     const copy = await provider.saveFiles(ref);
-    await prisma.brickComputer.updateMany({ where: { botId }, data: { filesBytes: BigInt(Math.max(0, Math.trunc(copy.bytes))), filesSavedAt: copy.savedAt, filesSaveBeganAt: began } });
+    // A copy the provider handed back instead of saving (a stopped machine answers with its last one) can be older than this save began: nothing newer than IT exists, so it is the cutoff
+    // (the earlier of the two). A fresh save keeps `began`, as the copy's own time is after it.
+    const cutoff = copy.savedAt.getTime() < began.getTime() ? copy.savedAt : began;
+    await prisma.brickComputer.updateMany({ where: { botId }, data: { filesBytes: BigInt(Math.max(0, Math.trunc(copy.bytes))), filesSavedAt: copy.savedAt, filesSaveBeganAt: cutoff } });
     // The copy is kept in our own storage, beside the machine's disk: what is kept is written when its size changes
     await recordKeptBytes({ botId, reason: 'saved', machineBytes: provider.diskBytes?.() ?? null, copyBytes: Math.max(0, Math.trunc(copy.bytes)) });
     // A plain copy newer than the cold-storage ones now exists, so those are not kept (they cost bucket space and say nothing newer)
-    await dropColdCopiesIfNewer(botId, began);
+    await dropColdCopiesIfNewer(botId, cutoff);
     return true;
   } catch (error) {
     console.error('[Computer] Could not save a copy of the files:', error instanceof Error ? error.message : 'unknown');
@@ -2465,13 +2469,19 @@ async function bringUpMachine(botId: string, provider: Provider, now: Date, kept
     // Back from cold storage on the older copy: the person is told which day their files are from (restoredFrom); the newest copy is no event to tell
     let from: Date | null = restoring ? (row.filesSavedAt ?? now) : cameBack?.olderCopyUsed ? cameBack.from : null;
     let older = cameBack?.olderCopyUsed ?? false;
-    if (!replaced && !restoring && cameBack === null) {
-      // This call restored nothing: a second job that came in while the machine was waking after a return keeps what that return said, as the files on the machine are still those.
+    if (!replaced && cameBack === null) {
+      // This call restored nothing from cold storage: a second job that came in while the machine was waking after a return keeps what that return said, as the files on the machine are still those.
       // It is cleared only when the files were saved after the return finished: the saved-copy date that stood when the return began (the newest copy's, which an older-copy
-      // return leaves in place) is not a save made since.
+      // return leaves in place) is not a save made since. A wake from `broken` (the files come back from the last saved copy) writes its own date and clears the flag whatever the dates say.
       const kept = await prisma.brickComputer.findUniqueOrThrow({ where: { botId }, select: { restoredFrom: true, olderCopyUsed: true, filesSavedAt: true, returnedAt: true } });
       const outOfDate = !!kept.returnedAt && !!kept.filesSavedAt && kept.filesSavedAt.getTime() > kept.returnedAt.getTime();
-      if (!outOfDate) {
+      const clears = restoring || outOfDate;
+      // A return on an older copy that wrote no hold (0.5.7) is remembered by this flag alone: the copies it skipped are held before the flag goes (on this path and on the wake from `broken` alike), or the flag stays when they cannot
+      // be, with the date it goes with (the next start tries again)
+      const skippedHeld = clears && kept.olderCopyUsed && kept.restoredFrom && kept.returnedAt
+        ? await holdCopiesSkippedBy(botId, kept.restoredFrom, kept.returnedAt).then(() => true, (error) => (console.error('[Computer] Could not hold the cold copies a return skipped:', error instanceof Error ? error.message : 'unknown'), false))
+        : true;
+      if (!clears || !skippedHeld) {
         from = kept.restoredFrom;
         older = kept.olderCopyUsed;
       }

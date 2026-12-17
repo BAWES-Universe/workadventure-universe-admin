@@ -1,6 +1,7 @@
 import { artifactKindLabel } from '@/lib/artifact-labels';
 import { markdownDocument } from '@/lib/artifact-public';
 import type { PublicView } from '@/lib/artifact-service';
+import { PublicArtifactRender, type PublicOpening } from '@/components/public-artifact-render';
 import { PagePaymentsBridge } from '@/components/page-payments-bridge';
 import { DocumentFrame } from '@/components/document-frame';
 import { DownloadPill } from '@/components/artifact-download';
@@ -89,10 +90,11 @@ export function ArtifactBox({ view }: { view: PublicView }) {
  * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with only the small "Made with Universe"
  * badge floating in the bottom right corner. The name, maker and version header stays in the game's window.
  */
-export function PublicArtifact({ view, universeUrl, artifactId }: { view: PublicView; universeUrl: string; artifactId?: string }) {
+export function PublicArtifact({ view, universeUrl, artifactId, opening }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening }) {
   return (
     <main data-shared-page className="fixed inset-0 bg-[#0A0814] print:relative print:inset-auto" data-testid="publicArtifact">
       <ArtifactFrame view={view} className="block size-full border-0" />
+      {artifactId && opening ? <PublicArtifactRender artifactId={artifactId} opening={opening} markdown={view.content !== null} /> : null}
       {artifactId && view.url !== null ? <PagePaymentsBridge artifactId={artifactId} version={view.version} /> : null}
       {/* Never on paper: the pills sit over the page only on screen */}
       <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex items-center gap-2 print:hidden">

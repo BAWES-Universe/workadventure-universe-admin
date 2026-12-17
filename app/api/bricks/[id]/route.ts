@@ -7,7 +7,7 @@ import { brickJson, brickOwner } from '@/lib/brick-api';
 import { listBricks } from '@/lib/brick-default';
 import { deleteBrick } from '@/lib/brick-delete';
 import { ownsBrick } from '@/lib/brick';
-import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
+import { checkAiProviderRef, checkBotModel, keyVersionOf, type ProbedKey } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { keepToolCallSetting } from '@/lib/bot-config-helpers';
 import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
@@ -95,7 +95,9 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       if (providerError) return brickJson(request, { error: providerError }, 400);
     }
     const nextRef = change.aiProviderRef !== undefined ? change.aiProviderRef : brick.aiProviderRef;
-    const modelError = await checkBotModel(change.aiModel, { ...home, ref: nextRef ?? null, currentRef: brick.aiProviderRef, currentModel: brick.aiModel });
+    // A live check of the model stands on the key row it read: the save below compares that row again at commit
+    let probed: ProbedKey | undefined;
+    const modelError = await checkBotModel(change.aiModel, { ...home, ref: nextRef ?? null, currentRef: brick.aiProviderRef, currentModel: brick.aiModel }, (key) => { probed = key; });
     if (modelError) return brickJson(request, { error: modelError }, 400);
     const visionError = await checkConfigVision(change.behaviorConfig, { storedConfig: brick.behaviorConfig, ...home, mainRef: nextRef ?? null });
     if (visionError) return brickJson(request, { error: visionError }, 400);
@@ -107,11 +109,18 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const attempt = (lockRef: string | null) => prisma.$transaction(async (tx) => {
       // A key edit takes its key's row and then the Bricks' rows it moves: the keys holding this Brick's run (and the key it runs on) are taken first, in
       // the same order, so a save here and an edit of its key at the same moment never wait on each other. Only a save that can move it needs them
-      if (movesIt) await lockKeysOfRun(id, tx, lockRef, owner.userId);
+      // A key a model was checked on is taken with them (before the Brick's row, in the same order): a save that moves the Brick onto it compares that key's row at commit, so an edit of that key waits here
+      if (movesIt) await (probed ? lockKeysOfRun(id, tx, lockRef, owner.userId, probed.keyId) : lockKeysOfRun(id, tx, lockRef, owner.userId));
       const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
       if (held.length === 0) return null;
       // A model picked on its own was checked against the key it was on when it was read: when another save moved it since, that model may not be on the key it is on now
       if (change.aiModel !== undefined && change.aiProviderRef === undefined && held[0].ai_provider_ref !== brick.aiProviderRef) return { conflict: true as const };
+      // The model was approved by a live check of the key as it was read. The key is read again here, at the commit: when its address, its key or its kind
+      // changed meanwhile (an edit in another tab), that approval is for a key that is no longer there, and the owner is asked to try again
+      if (probed) {
+        const [now] = await tx.$queryRaw<{ endpoint: string | null; api_key_encrypted: string | null; kind: string | null }[]>(Prisma.sql`SELECT "endpoint", "api_key_encrypted", "settings"->>'kind' AS "kind" FROM "bots_ai_providers" WHERE "provider_id" = ${probed.keyId} AND "owner_id" = ${owner.userId}`);
+        if (!now || keyVersionOf({ endpoint: now.endpoint, apiKeyEncrypted: now.api_key_encrypted, kind: now.kind }) !== probed.version) return { keyChanged: true as const };
+      }
       // Another save moved it between the read the key to take came from and the hold: the key rows taken are the old key's, so this goes round once more with the key it is on now
       if (movesIt && held[0].ai_provider_ref !== lockRef) return { again: held[0].ai_provider_ref };
       // Only the keys sent change; the rest of what is saved there stays
@@ -159,8 +168,11 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       if (!movesIt || !lost(error)) throw error;
       return attempt((await prisma.bot.findUnique({ where: { id }, select: { aiProviderRef: true } }))?.aiProviderRef ?? brick.aiProviderRef);
     });
-    if (saved && 'conflict' in saved) return brickJson(request, { error: 'This Brick changed while it was saved. Open it again.' }, 409);
+    // The same words as for a Brick that changed meanwhile: the owner opens it again and picks again
+    const changedWords = 'This Brick changed while it was saved. Open it again.';
+    if (saved && ('conflict' in saved || 'keyChanged' in saved)) return brickJson(request, { error: changedWords }, 409);
     if (saved && 'again' in saved) saved = await attempt(saved.again ?? null);
+    if (saved && 'keyChanged' in saved) return brickJson(request, { error: changedWords }, 409);
     if (saved && ('again' in saved || 'conflict' in saved)) throw new Error('The Brick moved again while it was being saved');
     if (!saved) return brickJson(request, { error: 'Brick not found' }, 404);
     // What it runs on changed: the notices that said where it was are out of date

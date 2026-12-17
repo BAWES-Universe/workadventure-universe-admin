@@ -2,7 +2,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 
 // The database job applies every migration to a throwaway Postgres and runs the tests that need one. The suites that exercise the triggers and the lifecycle the migrations
-// make (Discover's listings and retirement log, cold storage's hold and first-return guards) must be in its command, or a change that breaks them passes CI.
+// make (Discover's listings and retirement log, cold storage's hold and first-return guards, a check's records, history and the owner's actions on them, the Decisions engine's fences and races, the team Library's access rules, shelves and passes) must be in its command, or a change that breaks them passes CI.
 describe('the database tests workflow', () => {
   const command = readFileSync(join(process.cwd(), '.github/workflows/db-tests.yml'), 'utf8')
     .split('\n')
@@ -12,7 +12,13 @@ describe('the database tests workflow', () => {
     expect(command).toBeDefined();
   });
 
-  it.each(['__tests__/api/discover-listing-db.test.ts', '__tests__/api/computer-cold-db.test.ts', '__tests__/api/computer-cold-hold-guard-db.test.ts'])('runs %s', (file) => {
+  it('runs the App facts harness on the real Postgres of the job, not on PGlite', () => {
+    const workflow = readFileSync(join(process.cwd(), '.github/workflows/db-tests.yml'), 'utf8');
+    expect(workflow).toMatch(/CREDIT_BOOKS_PG: postgresql:\/\/postgres:orbit-ci@localhost:5432\/postgres/);
+    expect(workflow.indexOf('CREDIT_BOOKS_PG')).toBeGreaterThan(workflow.indexOf('npx jest --runInBand'));
+  });
+
+  it.each(['__tests__/api/discover-listing-db.test.ts', '__tests__/api/computer-cold-db.test.ts', '__tests__/api/computer-cold-hold-guard-db.test.ts', '__tests__/migrations/artifact-facts.test.ts', '__tests__/api/brick-check-actions-db.test.ts', '__tests__/api/brick-check-context-db.test.ts', '__tests__/api/brick-check-records-db.test.ts', '__tests__/api/brick-items-db.test.ts', '__tests__/api/decisions-store-db.test.ts', '__tests__/api/library-db.test.ts'])('runs %s', (file) => {
     expect(command).toContain(file);
   });
 });

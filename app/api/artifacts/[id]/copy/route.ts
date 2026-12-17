@@ -1,4 +1,5 @@
-import { artifactRoute, openSchema } from '@/lib/artifact-http';
+import { measuredRoute } from '@/lib/artifact-analytics/routes';
+import { openSchema } from '@/lib/artifact-http';
 import { copyArtifact } from '@/lib/artifact-service';
 
 export const runtime = 'nodejs';
@@ -11,6 +12,6 @@ export const runtime = 'nodejs';
  * Auth: ADMIN_API_TOKEN (the game's server). Body: { viewer: { person, inChat, chat }, version? }
  * Response: { artifact, version, you }. A guest gets 403 sign_in_required; someone who may not open the original, 404.
  */
-export const POST = artifactRoute('POST /api/artifacts/:id/copy', 'game', openSchema, (body, params) =>
+export const POST = measuredRoute('copy', 'POST /api/artifacts/:id/copy', 'game', openSchema, (body, params) =>
   copyArtifact(params.id, body.viewer, body.version),
 );

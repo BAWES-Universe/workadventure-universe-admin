@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
@@ -29,30 +30,81 @@ export async function clearBricksRefusals(botIds: string[], db: Pick<typeof pris
  * runs go and their choice's number goes up, so a refusal reported on the old model never counts for the new one. `db` is the transaction
  * that holds the key's row (it just updated it), so this takes no other lock.
  */
-export async function forgetFollowersOfCheckModel(db: Pick<typeof prisma, 'bot' | '$executeRaw'>, key: { providerId: string; ownerId: string | null }): Promise<void> {
-  const following = await db.bot.findMany({ where: { aiProviderRef: key.providerId, roomId: null, aiModel: null, deletedAt: null, ownerId: key.ownerId }, select: { id: true } });
+export async function forgetFollowersOfCheckModel(db: Pick<typeof prisma, 'bot' | '$executeRaw'>, key: { providerId: string; ownerId: string | null }): Promise<FollowingBrick[]> {
+  const following = await db.bot.findMany({ where: { aiProviderRef: key.providerId, roomId: null, aiModel: null, deletedAt: null, ownerId: key.ownerId }, select: { id: true, aiAssignmentRev: true } });
   const ids = following.map((brick) => brick.id);
-  if (ids.length === 0) return;
+  if (ids.length === 0) return [];
   await db.bot.updateMany({ where: { id: { in: ids } }, data: { aiAssignmentRev: { increment: 1 } } });
   await clearBricksRefusals(ids, db, { onlyKey: key.providerId });
+  // The number each Brick's choice had just before this change: a caller that decided on a Brick's choice tells whether that same choice is what moved
+  return following.map((brick) => ({ id: brick.id, was: brick.aiAssignmentRev }));
+}
+
+/** A Brick that followed a key's check model when it was replaced, and the number its choice was on just before. */
+export type FollowingBrick = { id: string; was: number };
+
+/** The key's kind, as its settings name it (a string, or none). */
+const kindOf = (settings: unknown): string | null => {
+  const kind = settings && typeof settings === 'object' && !Array.isArray(settings) ? (settings as { kind?: unknown }).kind : undefined;
+  return typeof kind === 'string' ? kind : null;
+};
+
+/** What a probe of a key was asked with: its address, its secret and its kind. Proof gathered on one of these says nothing about another. */
+export function keyConfigOf(key: { endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown }): string {
+  return createHash('sha256').update(JSON.stringify([key.endpoint ?? null, key.apiKeyEncrypted ?? null, kindOf(key.settings)])).digest('hex');
+}
+
+/**
+ * The rows that are still this key as it was read: its address, secret and kind (the ones a probe, a check or a decision about it was asked with).
+ * Put in the `where` of a write that records what such a probe found, the write takes no row once the key was edited, in the same statement.
+ */
+export function keyConfigWhere(key: { endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown }) {
+  const kind = kindOf(key.settings);
+  return {
+    endpoint: key.endpoint ?? null,
+    apiKeyEncrypted: key.apiKeyEncrypted ?? null,
+    ...(kind !== null ? { settings: { path: ['kind'], equals: kind } } : {}),
+  };
 }
 
 /**
  * A key's check model is replaced by `model` (it went, or another one answered): the key's row, only while it still has the model it was read
- * with, and the Bricks that follow it, all in one transaction (see forgetFollowersOfCheckModel). The number of rows the key's save changed:
- * 0 means someone changed the model meanwhile, and theirs stands.
+ * with AND the address, secret and kind its models were asked with, and the Bricks that follow it, all in one transaction (see forgetFollowersOfCheckModel).
+ * An address edit can keep the same check model after the owner validated it at the NEW address: a replacement found at the old one proves nothing there and must never
+ * become the shared default. The number of rows the key's save changed: 0 means someone changed the model or the configuration meanwhile, and theirs stands.
  */
 export async function replaceCheckModelOfKey(
-  key: { providerId: string; ownerId: string | null; model?: string | null },
+  key: { providerId: string; ownerId: string | null; model?: string | null; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown },
   model: string,
   data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
 ): Promise<number> {
+  return (await replaceCheckModelFollowing(key, model, data)).count;
+}
+
+/** The same, and says which Bricks followed the check model to the new one in that same transaction (none when nothing was saved or the model stayed). */
+export async function replaceCheckModelFollowing(
+  key: { providerId: string; ownerId: string | null; model?: string | null; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown },
+  model: string,
+  data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
+): Promise<{ count: number; followers: FollowingBrick[] }> {
   return prisma.$transaction(async (tx) => {
-    const saved = await tx.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null }, data: { model, ...data } });
+    const saved = await tx.botsAiProvider.updateMany({
+      where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null, ...keyConfigWhere(key) },
+      data: { model, ...data },
+    });
     // A check that leaves the model as it was changes nobody's choice
-    if (saved.count > 0 && (key.model ?? null) !== model) await forgetFollowersOfCheckModel(tx, key);
-    return saved.count;
+    const followers = saved.count > 0 && (key.model ?? null) !== model ? await forgetFollowersOfCheckModel(tx, key) : [];
+    return { count: saved.count, followers };
   });
+}
+
+/**
+ * Whether the key's address, secret and kind are still the ones `key` was read with (a probe, a check or a decision about it stood on those).
+ * A key that is gone is not the same key.
+ */
+export async function keyConfigStillCurrent(key: { providerId: string; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown }, db: Pick<typeof prisma, 'botsAiProvider'> = prisma): Promise<boolean> {
+  const now = await db.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { endpoint: true, apiKeyEncrypted: true, settings: true } });
+  return now !== null && keyConfigOf(now) === keyConfigOf(key);
 }
 
 /** Thrown inside a transaction that took the keys' rows for a Brick that has moved to another key since: the transaction rolls back and goes round with the key it is on now. */
@@ -81,11 +133,12 @@ export async function whileKeyMoves<T>(botId: string, attempt: (lockRef: string 
 }
 
 /**
- * Takes the rows of the keys that hold this Brick's run (and `alsoKey`, the owner's key it runs on now, which may be about to) before the Brick's own
- * row is taken, in key order. A key edit takes its key's row and then its Bricks' rows (it moves them), so everything that holds a Brick's row
- * and then clears its run on a key (a save of the Brick, its purge) takes the key rows first, in the same order: no two of them wait on each other.
+ * Takes the rows of the keys that hold this Brick's run (and `alsoKey`, the owner's key it runs on now, which may be about to; and `checkedKey`, the owner's key a model
+ * was just checked on, which a save that moves the Brick onto it compares at commit) before the Brick's own row is taken, in key order. A key edit takes its key's row
+ * and then its Bricks' rows (it moves them), so everything that holds a Brick's row and then clears its run on a key (a save of the Brick, its purge) takes the key rows
+ * first, in the same order: no two of them wait on each other.
  */
-export async function lockKeysOfRun(botId: string, tx: Pick<typeof prisma, '$queryRaw'>, alsoKey?: string | null, ownerId?: string): Promise<void> {
-  // `alsoKey` is taken only when it is the owner's own (a platform key, or one from before a hand-on, is not theirs to hold)
-  await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE jsonb_exists("refused_bricks", ${botId}) OR ("provider_id" = ${alsoKey ?? ''} AND "owner_id" = ${ownerId ?? ''}) ORDER BY "provider_id" FOR UPDATE`;
+export async function lockKeysOfRun(botId: string, tx: Pick<typeof prisma, '$queryRaw'>, alsoKey?: string | null, ownerId?: string, checkedKey?: string | null): Promise<void> {
+  // `alsoKey` and `checkedKey` are taken only when they are the owner's own (a platform key, or one from before a hand-on, is not theirs to hold)
+  await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE jsonb_exists("refused_bricks", ${botId}) OR (("provider_id" = ${alsoKey ?? ''} OR "provider_id" = ${checkedKey ?? ''}) AND "owner_id" = ${ownerId ?? ''}) ORDER BY "provider_id" FOR UPDATE`;
 }

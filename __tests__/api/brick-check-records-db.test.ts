@@ -54,10 +54,11 @@ async function next(itemId: string, when: Date) {
 const told = (raised: Array<{ source: string; ref: string; state?: string }>) => ({ outcome: 'spoke' as const, result: 'Said it', raised });
 
 run('what a check has already raised, in a real database', () => {
-  afterAll(async () => {
-    await prisma.user.deleteMany({ where: { id: { in: people } } });
-    await prisma.$disconnect();
+  // The claim polls every due check. A previous test's unreported runs must not join the next test's inbox.
+  afterEach(async () => {
+    await prisma.user.deleteMany({ where: { id: { in: people.splice(0) } } });
   });
+  afterAll(() => prisma.$disconnect());
 
   it('hands the next run what the first one told, once its message was delivered, and when that run began looking', async () => {
     const sara = await person('sara');
