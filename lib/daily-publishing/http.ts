@@ -33,7 +33,7 @@ type Viewer = z.infer<typeof who>;
 
 // The Game server resolves a session into person. Never accept an actor id from a browser.
 // The server-to-server wrapper checks the admin bearer token, bounds reads and sets no-store.
-function withViewer({ person, timeZone }: Viewer, read: (tx: Prisma.TransactionClient, userId: string, today: string) => Promise<unknown>) {
+function withViewer({ person, timeZone }: Viewer, read: (tx: Prisma.TransactionClient, userId: string, today: string) => Promise<unknown>, write = false) {
   if (!person.signedIn || !person.identifier) notFound();
   const identifier = person.identifier;
   return prisma.$transaction(async tx => {
@@ -50,6 +50,9 @@ function withViewer({ person, timeZone }: Viewer, read: (tx: Prisma.TransactionC
         where: { userId: user.id }, create: { userId: user.id, timeZone }, update: { timeZone },
       });
     }
+    // A pin or a note is checked against what is published right now, so it waits for a publication that is being recorded
+    // for the same person (recordPublish takes this same row) and then reads what that left behind. A plain read takes no lock.
+    if (write) await tx.$queryRaw`SELECT 1 FROM daily_publishers WHERE user_id = ${user.id} FOR UPDATE`;
     return read(tx, user.id, localDay(new Date(), timeZone));
   });
 }
@@ -59,9 +62,9 @@ export const me = artifactRoute('daily-publishing/me', 'game', who,
 export const team = artifactRoute('daily-publishing/team', 'game', who.extend({ teamId: z.string().min(1) }),
   input => withViewer(input, (tx, id, today) => teamView(tx, id, input.teamId, today)), { bodyBytes: BODY_BYTES });
 export const note = artifactRoute('daily-publishing/note', 'game', who.extend({ date: z.iso.date(), note: z.string().max(NOTE_MAX).transform(cleanNote) }),
-  input => withViewer(input, (tx, id) => saveNote(tx, id, input.date, input.note)), { bodyBytes: BODY_BYTES });
+  input => withViewer(input, (tx, id) => saveNote(tx, id, input.date, input.note), true), { bodyBytes: BODY_BYTES });
 export const pin = artifactRoute('daily-publishing/pin', 'game', who.extend({
   artifactId: z.string().min(1), version: z.int32().positive(), why: z.string().max(WHY_MAX).transform(cleanWhy).nullable(),
-}), input => withViewer(input, (tx, id) => savePin(tx, id, input.artifactId, input.version, input.why)), { bodyBytes: BODY_BYTES });
+}), input => withViewer(input, (tx, id) => savePin(tx, id, input.artifactId, input.version, input.why), true), { bodyBytes: BODY_BYTES });
 export const profile = artifactRoute('daily-publishing/profile', 'game', z.object({ userId: z.string().min(1) }).strict(),
   ({ userId }) => prisma.$transaction(tx => publicPins(tx, userId)), { bodyBytes: BODY_BYTES });

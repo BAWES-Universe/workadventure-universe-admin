@@ -178,4 +178,36 @@ run('daily publishing, separate personal and team calendars', () => {
       await prisma.artifact.delete({ where: { id: second } });
     }
   });
+  it('makes a pin wait for a publication being recorded for the same person, then checks what it left', async () => {
+    const third = randomUUID();
+    await prisma.artifact.create({ data: {
+      id: third, makerBotId: randomUUID(), ownerId: userId, makerName: 'Brick', title: 'Map', kind: 'app',
+      latestVersion: 1, openScope: 'public', publishedVersion: 1, publishedTitle: 'Map',
+      versions: { create: [{ number: 1, title: 'Map', fileKey: randomUUID(), sizeBytes: 1 }] },
+    } });
+    try {
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      let locked!: () => void;
+      const ready = new Promise<void>(resolve => { locked = resolve; });
+      // What recordPublish does for an unpublish: it holds the person's row and then withdraws the page
+      const unpublish = prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT 1 FROM daily_publishers WHERE user_id = ${userId} FOR UPDATE`;
+        await tx.artifact.update({ where: { id: third }, data: { openScope: 'me' } });
+        locked();
+        await hold;
+      });
+      await ready;
+      let answered = false;
+      const racing = pin(request({ ...who, artifactId: third, version: 1, why: 'A map' })).then(r => { answered = true; return r; });
+      await new Promise(resolve => setTimeout(resolve, 600));
+      expect(answered).toBe(false);
+      release();
+      await unpublish;
+      expect((await racing).status).toBe(404);
+      expect(await prisma.dailyProfilePin.count({ where: { userId, artifactId: third } })).toBe(0);
+    } finally {
+      await prisma.artifact.delete({ where: { id: third } });
+    }
+  });
 });
