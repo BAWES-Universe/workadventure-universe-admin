@@ -1,22 +1,62 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { discoverListingSql, holdListing, releaseHold, reviewableListing, reviewHoldSource } from '@/lib/discover';
-import { alertCases } from '@/lib/discover-case-alerts';
+import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
 import type { ReportReason } from '@/lib/discover-case-words';
 import { notFound } from '@/lib/discover-http';
+import { DiscoverError } from '@/lib/discover-shelves';
 
-/** The exact public read predicate and the insert share one snapshot. No count changes the listing. */
+/**
+ * Abuse limits (reporting is open to any member). Industry practice for user-generated content is to cap and
+ * de-duplicate reports so one account cannot flood the moderation queue or its alert channel: a person's repeat
+ * report of the same item adds nothing, and a daily ceiling per person holds even across many items.
+ */
+export const REPORT_LIMITS = {
+  /** Reports one person may open in 24 hours, across all items. */
+  perReporterPerDay: 20,
+  /** Open cases one listing may hold. Past this, an admin already has plenty to act on. */
+  openPerListing: 10,
+};
+const DAY_MS = 24 * 60 * 60_000;
+
+/**
+ * The exact public read predicate and the checks share one snapshot. No count changes the listing.
+ * A second report by the same person on the same listing, or any report on a listing that already has
+ * its share of open cases, answers like a normal report but stores and alerts nothing, so the answer tells
+ * a flooder nothing. Only the per-person daily ceiling is visible, and only to the person who hit it.
+ * A case opened while another is open on the same listing waits out the escalation interval before its
+ * first alert, so one listing never pages twice at once.
+ */
 export async function reportListing(listingId: string, reporterId: string, reason: ReportReason, text?: string) {
   const now = new Date();
-  const [row] = await prisma.$queryRaw<Array<{ number: number }>>`
-    INSERT INTO "discover_cases" ("item_id", "listing_id", "reporter_id", "reason", "text", "next_alert_at")
-    SELECT i."id", l."id", ${reporterId}, ${reason}, ${text || null}, ${now}
-    ${discoverListingSql(now)} AND l."id" = ${listingId}
-      AND EXISTS (SELECT 1 FROM "users" u WHERE u."id" = ${reporterId} AND NOT u."is_guest")
-    RETURNING "number"`;
-  if (!row) throw notFound();
+  const number = await prisma.$transaction(async (tx) => {
+    // Serialize one person's reports and one listing's reports (always in this order), so the checks below cannot be raced.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover-report-by:' + reporterId}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover-report-on:' + listingId}))`;
+    const visible = await tx.$queryRaw<Array<{ one: number }>>`
+      SELECT 1 AS one ${discoverListingSql(now)} AND l."id" = ${listingId}
+        AND EXISTS (SELECT 1 FROM "users" u WHERE u."id" = ${reporterId} AND NOT u."is_guest")`;
+    if (!visible.length) throw notFound();
+    const same = await tx.discoverCase.count({ where: { listingId, reporterId, closedAt: null } });
+    if (same) return null;
+    const today = await tx.discoverCase.count({ where: { reporterId, createdAt: { gt: new Date(now.getTime() - DAY_MS) } } });
+    if (today >= REPORT_LIMITS.perReporterPerDay) {
+      throw new DiscoverError('too_many_reports', 429, 'Too many reports today. Try again tomorrow.');
+    }
+    const open = await tx.discoverCase.count({ where: { listingId, closedAt: null } });
+    if (open >= REPORT_LIMITS.openPerListing) return null;
+    const later = new Date(now.getTime() + ESCALATION_MS);
+    const [row] = await tx.$queryRaw<Array<{ number: number }>>`
+      INSERT INTO "discover_cases" ("item_id", "listing_id", "reporter_id", "reason", "text", "next_alert_at")
+      SELECT i."id", l."id", ${reporterId}, ${reason}, ${text || null}, ${open ? later : now}
+      ${discoverListingSql(now)} AND l."id" = ${listingId}
+      ON CONFLICT ("reporter_id", "listing_id") WHERE "closed_at" IS NULL AND "reporter_id" IS NOT NULL DO NOTHING
+      RETURNING "number"`;
+    if (!row) throw notFound();
+    return row.number;
+  });
   // The case is durable. An alert outage cannot turn a successful report into a second submission.
-  await alertCases(now, row.number).catch(() => undefined);
+  if (number !== null) await alertCases(now, number).catch(() => undefined);
   return { reported: true };
 }
 

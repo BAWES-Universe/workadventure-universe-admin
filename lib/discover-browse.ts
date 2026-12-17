@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import type { ArtifactKind } from '@/lib/artifacts';
 import { discoverListingSql, listOnDiscover, type ItemRef, type ListedItem, type ListOptions } from '@/lib/discover';
 import { notFound } from '@/lib/discover-http';
+import { ANONYMOUS_MAKER } from '@/lib/discover-maker-name';
 import { listShelves } from '@/lib/discover-shelves';
 
 type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
@@ -21,8 +22,8 @@ export async function playerShelves() {
   return { shelves: [{ id: 'new', slug: 'new', label: { en: 'New', ar: 'جديد' }, artifactsOnly: false }, ...shelves] };
 }
 
-// O1 ships before the O2 migration. Use the existing display name until the new
-// relations exist. No cached handle or profile survives an opt-out.
+// O1 ships before the O2 migration. Until the maker tables exist nobody can have opted in,
+// so every maker reads as anonymous. No cached handle or profile survives an opt-out.
 export async function hasMakerTables(db: Reader = prisma): Promise<boolean> {
   const [row] = await db.$queryRaw<{ present: boolean }[]>(Prisma.sql`
     SELECT to_regclass('discover_makers') IS NOT NULL
@@ -31,13 +32,17 @@ export async function hasMakerTables(db: Reader = prisma): Promise<boolean> {
   return row.present;
 }
 
+/**
+ * The name and handle are public only for a maker who turned their maker page on. Everyone else is "A Universe member":
+ * the account name is never shown or searched, and opting out takes the name back at the next read.
+ * `searchName` is null unless opted in, so search never reaches an account name.
+ */
 export function makerFields(makerId: Prisma.Sql, profiles: boolean) {
-  const accountName = Prisma.sql`(SELECT u."name" FROM "users" u WHERE u."id" = ${makerId})`;
+  const optedIn = profiles
+    ? Prisma.sql`(SELECT m."name" FROM "discover_makers" m WHERE m."user_id" = ${makerId} AND m."enabled")`
+    : Prisma.sql`NULL::text`;
   const handle = profiles ? Prisma.sql`(SELECT m."handle" FROM "discover_makers" m WHERE m."user_id" = ${makerId} AND m."enabled")` : Prisma.sql`NULL::text`;
-  const name = profiles
-    ? Prisma.sql`COALESCE((SELECT m."name" FROM "discover_makers" m WHERE m."user_id" = ${makerId} AND m."enabled"), ${accountName})`
-    : accountName;
-  return { name, handle };
+  return { name: Prisma.sql`COALESCE(${optedIn}, ${ANONYMOUS_MAKER}::text)`, handle, searchName: optedIn };
 }
 
 const makerId = Prisma.sql`COALESCE(a."owner_id", t."maker_id")`;
@@ -89,7 +94,7 @@ export async function discoverPage(options: ListOptions & { search?: string; for
     : options.format === 'brick_template'
     ? Prisma.sql`AND t."id" IS NOT NULL`
     : Prisma.sql`AND a."kind" = ${options.format}`;
-  const filter = Prisma.sql`${searchClause(options.search?.trim(), profile.name)}
+  const filter = Prisma.sql`${searchClause(options.search?.trim(), profile.searchName)}
     ${picks ? Prisma.sql`AND t."picked_at" IS NOT NULL` : Prisma.empty} ${format}`;
   const page = await listOnDiscover({ ...options, shelf: picks ? 'new' : options.shelf }, new Date(), filter);
   if (!page.items.length) return { items: [], next: page.next };

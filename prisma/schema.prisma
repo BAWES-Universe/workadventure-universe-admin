@@ -5065,5 +5065,6 @@ model DiscoverCase {
   @@index([nextAlertAt, number])
   @@index([itemId, heldAt])
   @@index([closedAt, number])
+  @@index([reporterId, createdAt])
   @@map("discover_cases")
 }

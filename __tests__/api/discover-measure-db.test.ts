@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-import { recordFact } from '@/lib/artifact-analytics/facts';
+import { recordFact, RETENTION_DAYS, sweepFacts } from '@/lib/artifact-analytics/facts';
 import { artifactEventSchema } from '@/lib/artifact-analytics/events';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -37,5 +37,27 @@ run('Discover counts on the migrated artifact facts table', () => {
     const input = { ...base, action: 'open', kind: 'artifact' };
     expect(artifactEventSchema.parse({ ...input, title: 'Meetup', text: 'note', search: 'arcade', maker: 'Sara' })).toEqual(input);
     expect(artifactEventSchema.safeParse({ ...input, action: 'play' }).success).toBe(false);
+  });
+  it('sweeps every old opening and impression, including the new Discover ones, and keeps the rest', async () => {
+    const old = randomUUID();
+    const ago = new Date(Date.now() - (RETENTION_DAYS + 5) * 86_400_000);
+    const gone = ['open', 'impression', 'template_impression', 'discover_open', 'template_open'];
+    const kept = ['star', 'template_star', 'template_use', 'copy', 'publish'];
+    try {
+      for (const action of [...gone, ...kept]) {
+        const opening = action === 'open';
+        await pool.query(
+          'INSERT INTO artifact_facts (id, action, artifact_id, version, occurred_at, surface, viewer) VALUES ($1, $2, $3, 1, $4, $5, $6)',
+          [randomUUID(), action, old, ago, opening ? 'game' : null, opening ? 'guest' : null],
+        );
+      }
+      // A recent row of each kind is never touched.
+      await pool.query("INSERT INTO artifact_facts (id, action, artifact_id, version, occurred_at) VALUES ($1, 'impression', $2, 1, now())", [randomUUID(), old]);
+      await sweepFacts();
+      const left = (await pool.query('SELECT action FROM artifact_facts WHERE artifact_id = $1 ORDER BY action', [old])).rows;
+      expect(left.map((row) => row.action)).toEqual([...kept, 'impression'].sort());
+    } finally {
+      await pool.query('DELETE FROM artifact_facts WHERE artifact_id = $1', [old]);
+    }
   });
 });

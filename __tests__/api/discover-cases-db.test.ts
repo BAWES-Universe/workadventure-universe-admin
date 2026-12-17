@@ -12,6 +12,7 @@ import { readArtifactDiscover } from '@/lib/artifact-service';
 import { createBrick } from '@/lib/brick-create';
 import { lookAtTemplate, shareTemplate, setTemplateDiscover, type ShareChoices } from '@/lib/brick-templates';
 import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
+import { handleCase, REPORT_LIMITS } from '@/lib/discover-cases';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@sentry/nextjs', () => ({
@@ -98,7 +99,7 @@ db('Pages on Discover private cases', () => {
   afterAll(async () => {
     if (before === undefined) delete process.env.SUPER_ADMINS;
     else process.env.SUPER_ADMINS = before;
-    await prisma.discoverCase.deleteMany({ where: { itemId: { in: items } } });
+    await prisma.discoverCase.deleteMany({ where: { OR: [{ itemId: { in: items } }, { reporterId: { in: people } }] } });
     await prisma.user.deleteMany({ where: { id: { in: people } } });
     await prisma.discoverEvent.deleteMany({ where: { itemId: { in: items } } });
     await prisma.discoverGate.deleteMany({ where: { subjectId: { in: sources } } });
@@ -258,5 +259,77 @@ db('Pages on Discover private cases', () => {
     } finally {
       await prisma.bot.deleteMany({ where: { id: brick.id } });
     }
+  });
+  it('keeps one open report per person and listing, and a closed case frees the slot', async () => {
+    const { listingId } = await page();
+    const tapper = await person('Tapper');
+    const sendFrom = (user: SessionUser, reason = 'scam') => report(game({ listingId, reason, text: note }, user));
+    const pair = await Promise.all([sendFrom(tapper), sendFrom(tapper, 'other')]);
+    for (const response of pair) expect(await response.json()).toEqual({ reported: true });
+    expect((await (await sendFrom(tapper, 'harassment')).json())).toEqual({ reported: true });
+    const open = await prisma.discoverCase.findMany({ where: { listingId, reporterId: tapper.id } });
+    expect(open).toHaveLength(1);
+    expect(warn).toHaveBeenCalledTimes(1); // a repeat tap never pages again
+    // The database itself refuses a second open case, whatever the application does.
+    await expect(prisma.discoverCase.create({ data: { itemId: open[0].itemId, listingId, reporterId: tapper.id, reason: 'scam' } })).rejects.toMatchObject({ code: 'P2002' });
+    expect((await change(open[0].number, 'close')).status).toBe(200);
+    expect(await (await sendFrom(tapper)).json()).toEqual({ reported: true });
+    expect(await prisma.discoverCase.count({ where: { listingId, reporterId: tapper.id } })).toBe(2);
+  });
+
+  it('caps open cases per listing without telling anyone, and pages once per listing at a time', async () => {
+    const { listingId } = await page();
+    const crowd: SessionUser[] = [];
+    for (let index = 0; index < REPORT_LIMITS.openPerListing + 2; index++) crowd.push(await person('Crowd' + index));
+    for (const user of crowd) expect(await (await report(game({ listingId, reason: 'other' }, user))).json()).toEqual({ reported: true });
+    const cases = await prisma.discoverCase.findMany({ where: { listingId }, orderBy: { number: 'asc' } });
+    expect(cases).toHaveLength(REPORT_LIMITS.openPerListing);
+    expect(warn).toHaveBeenCalledTimes(1); // only the first case pages at once
+    // The first case paged and so waits out its interval. Each later one is not due until then either.
+    for (const row of cases) expect(row.nextAlertAt!.getTime()).toBeGreaterThan(Date.now() + ESCALATION_MS - 120_000);
+    // Handling the first case does not lose the others: each still pages once its own interval passes unacknowledged.
+    expect((await change(cases[0].number, 'close')).status).toBe(200);
+    const due = new Date(Date.now() + ESCALATION_MS + 1000);
+    expect(await alertCases(due, cases[1].number)).toBe(1);
+    // A closed case frees a place for a new reporter.
+    expect(await (await report(game({ listingId, reason: 'other' }, crowd[crowd.length - 1]))).json()).toEqual({ reported: true });
+    expect(await prisma.discoverCase.count({ where: { listingId, closedAt: null } })).toBe(REPORT_LIMITS.openPerListing);
+  });
+
+  it('limits one person to a day’s worth of reports across items, and tells only that person', async () => {
+    const first = await page();
+    const second = await page();
+    const gone = await page();
+    const busy = await person('Busy');
+    expect(await (await report(game({ listingId: first.listingId, reason: 'scam' }, busy))).json()).toEqual({ reported: true });
+    const filler = Array.from({ length: REPORT_LIMITS.perReporterPerDay - 1 }, (_, index) => ({
+      itemId: 'filler-item-' + id + index, listingId: 'filler-listing-' + id + index, reporterId: busy.id, reason: 'other',
+    }));
+    await prisma.discoverCase.createMany({ data: filler });
+    const refused = await report(game({ listingId: second.listingId, reason: 'scam' }, busy));
+    expect(refused.status).toBe(429);
+    expect(await refused.json()).toEqual({ error: 'too_many_reports', message: 'Too many reports today. Try again tomorrow.' });
+    expect(await prisma.discoverCase.count({ where: { listingId: second.listingId } })).toBe(0);
+    // A repeat of a report that is already open is still just "reported": the tap that did not need the limit does not meet it.
+    expect(await (await report(game({ listingId: first.listingId, reason: 'scam' }, busy))).json()).toEqual({ reported: true });
+    // The answer for a page that is not on Discover never depends on the limit.
+    await prisma.artifact.update({ where: { id: gone.ref.id }, data: { publishedVersion: null } });
+    expect((await report(game({ listingId: gone.listingId, reason: 'scam' }, busy))).status).toBe(404);
+    // Another person is not affected, and the day moves on.
+    expect(await (await report(game({ listingId: second.listingId, reason: 'scam' }, omar))).json()).toEqual({ reported: true });
+    await prisma.discoverCase.updateMany({ where: { reporterId: busy.id }, data: { createdAt: new Date(Date.now() - 25 * 3_600_000) } });
+    expect(await (await report(game({ listingId: second.listingId, reason: 'scam' }, busy))).json()).toEqual({ reported: true });
+  });
+
+  it('refuses a close or release from a tab that read the case before another admin changed it', async () => {
+    const { listingId } = await page();
+    const { number } = await send(listingId);
+    expect((await change(number, 'hold')).status).toBe(200);
+    // This admin read the case before the hold above landed.
+    const spy = jest.spyOn(prisma.discoverCase, 'findFirst').mockResolvedValueOnce({ listingId, heldAt: null } as never);
+    await expect(handleCase(number, 'close', null, huda.id)).rejects.toMatchObject({ status: 404 });
+    spy.mockRestore();
+    expect(await read(number)).toMatchObject({ closedAt: null, heldAt: expect.any(Date) });
+    expect((await change(number, 'close')).status).toBe(200);
   });
 });

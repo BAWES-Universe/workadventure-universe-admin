@@ -53,10 +53,20 @@ describe('Discover transport', () => {
     expect(tracesSamplerAt(1)({ normalizedRequest: { url: path }, inheritOrSampleWith: () => 1 })).toBe(0);
   });
 
-  it('keeps every schema statement within the 5 s Discover lock window', () => {
-    const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261217110000_discover_browse/migration.sql'), 'utf8').replace(/--.*$/gm, '').trim();
-    expect(sql.startsWith("SET lock_timeout = '5s';")).toBe(true);
-    expect(sql.endsWith('RESET lock_timeout;')).toBe(true);
-    expect(sql.match(/\b(?:SET|RESET)\b/gi)).toHaveLength(2);
+  it('keeps every schema statement within the 5 s Discover lock window, and no lock rides along a table scan', () => {
+    const body = (name: string) => readFileSync(join(process.cwd(), 'prisma/migrations', name, 'migration.sql'), 'utf8').replace(/--.*$/gm, '').trim();
+    for (const name of ['20261217110000_discover_browse', '20261217111000_discover_facts_actions', '20261217112000_discover_facts_actions_validate']) {
+      const sql = body(name);
+      expect(sql.startsWith("SET lock_timeout = '5s';")).toBe(true);
+      expect(sql.endsWith('RESET lock_timeout;')).toBe(true);
+      expect(sql.match(/\b(?:SET|RESET)\b/gi)).toHaveLength(2);
+    }
+    // The constraint swap is a catalog change only, and the scan runs alone, where it blocks no writer.
+    const swap = body('20261217111000_discover_facts_actions');
+    expect(swap).toContain('NOT VALID');
+    expect(swap).not.toMatch(/VALIDATE/i);
+    expect(body('20261217110000_discover_browse')).not.toMatch(/artifact_facts|VALIDATE/i);
+    expect(body('20261217112000_discover_facts_actions_validate').replace(/SET lock_timeout = '5s';|RESET lock_timeout;/g, '').trim())
+      .toBe('ALTER TABLE "artifact_facts" VALIDATE CONSTRAINT "artifact_facts_action";');
   });
 });

@@ -383,6 +383,8 @@ the statements it sends keep working against the new columns, which are all null
 242. `20261216150000_computer_files_save_began_at`
 243. `20261217010000_artifact_facts`
 244. `20261217110000_discover_browse`
+245. `20261217111000_discover_facts_actions`
+246. `20261217112000_discover_facts_actions_validate`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

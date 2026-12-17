@@ -1,4 +1,5 @@
 -- Private saves, reports and measurements. Every DDL statement is bounded.
+-- The artifact_facts action list changes in the next two migrations, so no lock taken here is held through a table scan.
 SET lock_timeout = '5s';
 
 CREATE TABLE "artifact_stars" (
@@ -51,12 +52,10 @@ CREATE TABLE "discover_cases" (
 CREATE INDEX "discover_cases_next_alert_at_number_idx" ON "discover_cases" ("next_alert_at", "number");
 CREATE INDEX "discover_cases_item_id_held_at_idx" ON "discover_cases" ("item_id", "held_at");
 CREATE INDEX "discover_cases_closed_at_number_idx" ON "discover_cases" ("closed_at", "number");
-
--- Extend the action vocabulary only. Existing rows already satisfy this superset.
-ALTER TABLE "artifact_facts" DROP CONSTRAINT "artifact_facts_action",
-    ADD CONSTRAINT "artifact_facts_action" CHECK ("action" IN
-        ('open', 'share', 'publish', 'unpublish', 'copy', 'star', 'template_star', 'template_use',
-         'impression', 'template_impression', 'discover_open', 'template_open')) NOT VALID;
-ALTER TABLE "artifact_facts" VALIDATE CONSTRAINT "artifact_facts_action";
+-- One open report per person and listing, whatever the application does. A closed case frees the slot.
+CREATE UNIQUE INDEX "discover_cases_open_reporter_listing_key" ON "discover_cases" ("reporter_id", "listing_id")
+    WHERE "closed_at" IS NULL AND "reporter_id" IS NOT NULL;
+-- The per-person daily limit counts a reporter's recent cases.
+CREATE INDEX "discover_cases_reporter_id_created_at_idx" ON "discover_cases" ("reporter_id", "created_at");
 
 RESET lock_timeout;
