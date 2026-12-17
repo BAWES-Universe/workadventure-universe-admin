@@ -219,6 +219,21 @@ describe('POST /api/me/ai-keys with no model picked (#575)', () => {
     expect(chat.mock.calls[1][0].timeoutMs).toBe(15_000);
   });
 
+  it('gives each model one clock for its chat request and the Responses request that may follow it (CodeRabbit on #1129)', async () => {
+    models.mockResolvedValue({ ok: true, models: ['a', 'b'], facts: {} });
+    let now = 2_000_000;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    chat.mockImplementation(async () => {
+      now += 10_000;
+      return { ok: false, reason: 'gone', message: 'That model isn’t there.' };
+    });
+    await post({ kind: 'lmstudio', address: 'https://lm.example.com' });
+    clock.mockRestore();
+    // Each model's probe starts its own clock where the model starts, so no request of it runs past the wait it was given
+    expect(chat.mock.calls[0][0].startedAt).toBe(2_000_000);
+    expect(chat.mock.calls[1][0].startedAt).toBe(2_010_000);
+  });
+
   it('keeps a model that only refused the tiny request when a later try is cut off by the time budget', async () => {
     models.mockResolvedValue({ ok: true, models: ['a', 'b', 'c'], facts: {} });
     let now = 1_000_000;

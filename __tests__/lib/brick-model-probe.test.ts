@@ -5,6 +5,7 @@ import { checkPublicHttpsUrl, safeRequest } from '@/lib/ai-key-fetch';
 import { keyModels, noToolsWords } from '@/lib/ai-key-model-list';
 import { decryptApiKey } from '@/lib/encryption';
 import { allowKeyAttempt, probeChat } from '@/lib/ai-key-models';
+import { firstAnswering } from '@/lib/ai-key-answering';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findUnique: jest.fn() } } }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn() }));
@@ -337,9 +338,18 @@ describe('a refusal on the Responses route is no verdict on the key or on the mo
     expect(await asked(answer)).toMatchObject({ reason: 'other' });
   });
 
-  it('a busy or failing provider still reads the same on both routes', async () => {
-    expect(await asked(reply(429))).toMatchObject({ reason: 'busy' });
-    expect(await asked(reply(503))).toMatchObject({ reason: 'unreachable' });
+  it('a busy or failing Responses route stops no search: it is one model’s answer, so the next model is asked (CodeRabbit on #1129)', async () => {
+    expect(await asked(reply(429))).toMatchObject({ ok: false, reason: 'other', viaResponses: true, message: expect.stringContaining('busy') });
+    expect(await asked(reply(529))).toMatchObject({ reason: 'other', viaResponses: true });
+    expect(await asked(reply(503))).toMatchObject({ reason: 'other', viaResponses: true, message: expect.stringContaining('Try again') });
+  });
+
+  it('a search for a replacement model goes on to the next model after a throttled Responses route', async () => {
+    post.mockReset()
+      .mockResolvedValueOnce(chatRefusal).mockResolvedValueOnce(reply(429))
+      .mockResolvedValueOnce(reply(200));
+    const found = await firstAnswering({ kind: 'openai', apiKey: 'fixture', withTool: true }, ['first', 'second'], undefined);
+    expect(found).toEqual({ ok: true, model: 'second' });
   });
 
   it('the same answers on the chat route itself are still verdicts', async () => {

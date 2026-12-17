@@ -323,7 +323,7 @@ export function withinTime<T>(work: Promise<T>, ms: number): Promise<{ done: tru
  * `noList`: the provider has no model list, so its words must not say it lists its models. `withTool`: the reply offers one
  * tool, as a bot's reply always does, since a provider can refuse a model only when tools come with the call. `status`: the
  * HTTP status when the provider answered with an error (absent when nobody answered in time). `timeoutMs`: waits no longer
- * than this for each request, when it is shorter than the provider's usual wait. `startedAt`: only a Brick pick passes it, and then
+ * than this for each request, when it is shorter than the provider's usual wait. `startedAt`: a Brick pick and Add key's search pass it, and then
  * the address check and every request share ONE clock that began there, so the comparison cannot restart it. Without it (the key
  * health check, Add key and Edit key) each request has its own full wait, as it always had: a slow but timely refusal that asks
  * for a retry (Alibaba's thinking mode, the Responses redirect) still leaves the retry a full wait.
@@ -383,10 +383,17 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
   // The answer of the Responses route says what THAT route does with this model and key, and the key was accepted on the chat route just before (it answered the refusal that sent us here).
   // A refusal there (401/403, out of credit, no such model, a bad request) is never a verdict on the key as a whole or on the model's existence: key-wide Down and moving Bricks off
   // a model go by those verdicts. Only a busy provider or a failing one is read the same on either route. The owner still hears what was said.
-  if (redirected && result.status !== 429 && result.status !== 529 && result.status < 500) {
+  if (redirected) {
+    // Busy or failing there is that route's moment, not the provider's for every model: a replacement search goes on to its next model (as it did after the chat route's own refusal),
+    // and the owner is told to try again
+    const busy = result.status === 429 || result.status === 529;
     return {
       ok: false, reason: 'other', status: result.status, viaResponses: true,
-      message: `${info.label} answered a check of ${input.model} on the route that model needs with an error (${result.status}). Check the model, or the access this key has to it.`,
+      message: busy
+        ? `${info.label} is busy right now. Try again in a moment.`
+        : result.status >= 500
+          ? `${info.label} didn’t answer. Try again in a moment.`
+          : `${info.label} answered a check of ${input.model} on the route that model needs with an error (${result.status}). Check the model, or the access this key has to it.`,
     };
   }
   if (keyRefused(info, result.status, result.body)) return { ok: false, reason: 'rejected', status: result.status, message: `${info.label} didn’t accept this key.` };

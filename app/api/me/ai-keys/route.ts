@@ -121,7 +121,8 @@ export async function POST(request: NextRequest) {
       // The model becomes the model of every bot with none of its own, and bots always offer tools, so it is asked with a
       // tool, as a bot asks (#575); a typed model too, since a bot on it would offer them the same (#706)
       const target = { kind: info.kind, address: input.address, region, apiKey, model: candidate, ...(noList ? { noList } : {}) };
-      const chat = await probeChat({ ...target, withTool: true, ...(index > 0 ? { timeoutMs: left } : {}) });
+      // One clock for the model: its chat request and the Responses request that may follow it share the wait given to it, so the search budget holds for them together
+      const chat = await probeChat({ ...target, withTool: true, startedAt: Date.now(), ...(index > 0 ? { timeoutMs: left } : {}) });
       if (chat.ok) {
         model = candidate;
         break;
