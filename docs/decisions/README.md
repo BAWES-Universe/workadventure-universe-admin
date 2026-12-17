@@ -47,6 +47,41 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 5. The new route keeps failing after a delivered hand-over: the listing keeps the earlier verdict; the job ends failed with no verdict.
 6. A listing write in the same transaction as `engine.verifyHandOver(committed, decisionStoreFor(tx))` blocks a concurrent promote until it ends, and a false check writes nothing.
 
+### Which listings the gate accepts, and how the engine's queue relates to the listing core's check fields
+
+Words first, because "On Discover" is used for two things. The **item** setting "On Discover" (`discover_items.on_discover`) is what the
+gate's scope `on-discover` means: the maker asked for it and the publication allows it. The **listing** state `on_discover` (in
+`lib/discover.ts`, `LISTING_STATES`) is narrower: the version has passed and is shown. A version that needs a check is on the item that is On
+Discover, but its listing is in `checking`, and it is not shown until a verdict lands. The gate contract above is about the item setting, so
+the states the gate accepts are pinned here:
+
+| Listing state | `load` live | `load` shadow | `recheck.eligible` | Why |
+| --- | --- | --- | --- | --- |
+| `checking`, due (`check_queued_at <= now`), item still allowed and not held | yes | yes | yes | This is the open question the engine answers. The same test as `listChecking` (`stillEligibleSql`, `notHeldSql`, not stale) |
+| `on_discover` | no | yes (watching only) | no | Already answered. Only a Candidate may look at it, and its answer is logged, never handed on |
+| `needs_changes`, `cant_verify`, `off` | no | no | no | A settled verdict, a version that waits for a person or a new version, or a version that is not offered. Nothing here is ever read |
+| any state, item under a hold | no | no | `held: true` | No model answer clears a hold |
+
+Everything else the gate refuses is the refusals above (`team_library`, `private`, `gone`, `not_authorized`).
+
+How the two queues relate (nothing here is wired yet, `denyAllGate` still is):
+
+- The listing core owns the **question**: a listing in `checking` with an `epoch`, a `check_queued_at` (when it may be asked: now for a new
+  version, later for one that keeps coming back, `recheckDelayMs`) and `asked_gen`/`gate_gen` (what it was asked at). It is read with
+  `listChecking()`. The core never calls a model.
+- The engine owns the **work**: one `decision_jobs` row per live `(slot, subjectRef, fingerprint)` (a Candidate's watching job also per
+  Candidate), with its own claim, retries and growing wait after a failure. Whatever drains `listChecking()` (the next piece) calls
+  `engine.enqueue` with a `subjectRef` that names the listing, and a fingerprint that covers the version, the shown title and the epoch, so
+  a new epoch is a new job and an old one goes stale. The engine's wait for retries is the engine's; `check_queued_at` stays the core's and
+  is not moved by the engine.
+- The answer goes back through the core only: `commit` maps the verdict to `acceptCheckResult({ listingId, epoch, outcome })` (eligible to a
+  `pass`, not_listed to `needs_changes` with a fixed reason, and "could not verify" to `cant_verify`, which `recheckListing` later asks
+  again under a new epoch). The core accepts it only for the open question (same epoch, still `checking`, still allowed) and drops anything
+  else as stale. So the engine's claim makes a hand-over idempotent and ordered, and the core's epoch decides whether the answer still
+  belongs to a question that is open; both must hold.
+- A job whose listing left `checking` (unpublished, a new version, a hold, a new epoch) is stale: its fingerprint no longer matches on
+  `recheck`, and nothing is written.
+
 In production `denyAllGate` is wired, so the engine reads nothing (and its hand-over refuses) until the listing work (brief 3) replaces it.
 
 ## What the engine will not do
