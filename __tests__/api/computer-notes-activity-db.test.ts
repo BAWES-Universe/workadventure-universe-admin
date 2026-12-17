@@ -396,6 +396,27 @@ run('notes to a running job, Activity, and Brick’s door (computers full plan, 
       expect((await stepsOf(jobId)).map((step) => step.label)).toEqual(['Owner step']);
     });
 
+    it('says whether the step in hand has no browser page (game #2170): a background step says so, a later browser step clears it, a report that does not say leaves it unsaid; CONTROL: a worker that was replaced changes nothing', async () => {
+      const { sara, jobId, epoch } = await running('a-background');
+      const said = async () => {
+        const activity = await jobActivity(sara.brickId, sara.id, jobId);
+        return activity.ok ? activity.job : undefined;
+      };
+      // Nothing said yet: the answer carries no `background`, so Watch keeps showing the screen
+      await reportProgressAs(jobId, { stepDone: 1, label: 'Opening the site' }, { epoch });
+      expect(await said()).not.toHaveProperty('background');
+      await reportProgressAs(jobId, { stepDone: 2, label: 'Running commands', background: true }, { epoch });
+      expect(await said()).toMatchObject({ status: 'running', background: true });
+      // A worker that was replaced never changes what the owner said
+      await reportProgressAs(jobId, { stepDone: 2, label: 'Old worker step', background: false }, { epoch: epoch + 5 });
+      expect(await said()).toMatchObject({ background: true });
+      await reportProgressAs(jobId, { stepDone: 3, label: 'Checking the page', background: false }, { epoch });
+      expect(await said()).toMatchObject({ background: false });
+      // An older runner reports a step without saying: the earlier answer is not kept for it
+      await reportProgressAs(jobId, { stepDone: 4, label: 'Another step' }, { epoch });
+      expect(await said()).not.toHaveProperty('background');
+    });
+
     it('a job that is over takes no new step, and keeps the ones it has', async () => {
       const { jobId, epoch } = await running('a-over');
       await reportProgressAs(jobId, { stepDone: 1, label: 'Step one' }, { epoch });

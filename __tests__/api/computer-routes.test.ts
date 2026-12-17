@@ -886,6 +886,13 @@ describe('the bot server’s calls', () => {
     lib.settleEffectAs.mockResolvedValue({ ok: true, superseded: false });
     await jobAction(asBot('/x', { body: { action: 'progress', stepDone: 2, stepTotal: 5, label: 'Your visa form' } }), jobParams);
     expect(lib.reportProgressAs).toHaveBeenCalledWith(JOB, { stepDone: 2, stepTotal: 5, label: 'Your visa form' }, { epoch: undefined });
+    // Game #2170: whether the step has no browser page rides with the report; anything but a boolean is refused
+    await jobAction(asBot('/x', { body: { action: 'progress', stepDone: 3, label: 'Running commands', background: true } }), jobParams);
+    expect(lib.reportProgressAs).toHaveBeenLastCalledWith(JOB, { stepDone: 3, stepTotal: undefined, label: 'Running commands', background: true }, { epoch: undefined });
+    lib.reportProgressAs.mockClear();
+    const refused = await jobAction(asBot('/x', { body: { action: 'progress', stepDone: 3, label: 'x', background: 'yes' } }), jobParams);
+    expect(refused.status).toBe(400);
+    expect(lib.reportProgressAs).not.toHaveBeenCalled();
     expect(await (await jobAction(asBot('/x', { body: { action: 'renew' } }), jobParams)).json()).toEqual({ ok: false, reason: 'allowance' });
     await jobAction(asBot('/x', { body: { action: 'handover', waitingFor: 'details', ready: { what: 'Your details', where: 'visa-portal.example' } } }), jobParams);
     expect(lib.requestHandoverAs).toHaveBeenCalledWith(JOB, 'details', expect.any(Date), { what: 'Your details', where: 'visa-portal.example' }, { epoch: undefined, generation: undefined, responseId: undefined });

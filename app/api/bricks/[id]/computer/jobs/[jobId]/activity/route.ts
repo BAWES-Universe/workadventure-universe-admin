@@ -8,7 +8,7 @@ export const OPTIONS = optionsFor;
 
 /**
  * GET /api/bricks/:id/computer/jobs/:jobId/activity
- * Activity, beside Watch and Files: the steps the job has done so far, oldest first, as `{ job: { id, title, status }, steps: [{ seq, label, at }] }`.
+ * Activity, beside Watch and Files: the steps the job has done so far, oldest first, as `{ job: { id, title, status, background? }, steps: [{ seq, label, at }] }`. `background` (game #2170) is present only when the runner said whether the step in hand has no browser page to show.
  * Labels are cleaned the same way as the bar's step (never a secret). Only the owner's own Brick and a job of it: anything else is 404, the same as a job
  * that does not exist. Reads only; it never wakes the computer.
  */
