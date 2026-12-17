@@ -362,7 +362,8 @@ it('keeps the requesting Brick and the category together on the person’s page'
   const at = new Date().toISOString();
   answer(usage({ appsAsked: { at, askedByBrick: 'Lilac' }, asked: { at, askedByBrick: 'Peach' } }));
   render(<ExtraUsage userId="sara" name="Sara" />);
-  expect(await screen.findByText(/Instant Apps credit is used up · Asked by Lilac for you/)).toBeTruthy();
-  expect(screen.getByText(/Computer time is used up for this month · Asked by Peach for you/)).toBeTruthy();
+  // The reader is the Universe team, so the line ends at the Brick's name (never "for you")
+  expect(await screen.findByText(/Instant Apps credit is used up · Asked by Lilac$/)).toBeTruthy();
+  expect(screen.getByText(/Computer time is used up for this month · Asked by Peach$/)).toBeTruthy();
   expect(screen.queryByText('On the usual allowance, like every member.')).toBeNull();
 });

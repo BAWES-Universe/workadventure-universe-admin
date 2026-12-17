@@ -278,7 +278,9 @@ it('separates Apps from computer requests and names the asking Brick only on its
   answer(report({ asked: [{ ...row, category: 'apps', askedByBrick: 'Lilac' }, { ...row, category: 'computer' }] }));
   render(<CostsPage />);
   const panel = await screen.findByTestId('costs-asked');
-  expect(panel.textContent).toContain('Instant Apps credit is used up · Asked by Lilac for you');
+  expect(panel.textContent).toContain('Instant Apps credit is used up · Asked by Lilac');
+  // The reader is the Universe team, so the line never says the request was made "for you"
+  expect(panel.textContent).not.toContain('for you');
   expect(panel.textContent).toContain('Computer time is used up for this month');
   expect(panel.textContent?.match(/Asked by/g)).toHaveLength(1);
 });

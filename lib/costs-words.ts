@@ -66,8 +66,8 @@ export function goesLines(row: CostsReport['goes'][number]): string[] {
   return lines;
 }
 
-/** Only a request made by a Brick has the extra phrase. */
+/** Only a request made by a Brick has the extra phrase. Read by the Universe team, so it names the Brick and never says "for you". */
 export function askedForLine(category: 'apps' | 'computer' | undefined, brick?: string): string {
   const used = category === 'apps' ? 'Instant Apps credit is used up' : 'Computer time is used up for this month';
-  return brick ? `${used} · Asked by ${brick} for you` : used;
+  return brick ? `${used} · Asked by ${brick}` : used;
 }

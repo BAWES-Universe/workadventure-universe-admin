@@ -237,4 +237,23 @@ run('Brick usage in Orbit', () => {
     session.mockResolvedValue(null);
     expect((await get(brick)).status).toBe(401);
   });
+
+  it('does not count another owner’s connection when saying whether the Brick already has Apps', async () => {
+    const get = () => apps(new NextRequest(`http://localhost/api/test?userId=${owner.uuid}`), context(brick));
+    const url = 'https://example.test/apps';
+    const entry = await prisma.appCatalogEntry.create({ data: { name: 'Elsewhere', key: `elsewhere-${tag}`, blurb: 'Test', serverUrl: url, enabled: true } });
+    // Everything on offer was already offered to the owner, so the answer rests on the Apps this Brick already has
+    const offered = (await (await get()).json()).apps as { key: string }[];
+    await prisma.brickOffer.createMany({ data: offered.map((app) => ({ userId: owner.id, topic: topicKey(`app ${app.key}`)! })), skipDuplicates: true });
+    await prisma.botMcpServer.updateMany({ where: { botId: brick }, data: { enabled: false } });
+    expect(await (await get()).json()).toEqual({ apps: [], hasApps: false });
+    // A working connection granted to this Brick that now belongs to someone else is not the owner's App
+    const connection = await prisma.appConnection.create({ data: { name: 'Elsewhere', ownerId: owner.id, source: 'listed', serverUrl: url, catalogKey: entry.key } });
+    const grant = await prisma.botMcpServer.create({ data: { name: 'Elsewhere', botId: brick, serverUrl: url, connectionId: connection.id } });
+    expect(await (await get()).json()).toEqual({ apps: [], hasApps: true });
+    await prisma.appConnection.update({ where: { id: connection.id }, data: { ownerId: visitor.id } });
+    expect(await (await get()).json()).toEqual({ apps: [], hasApps: false });
+    await prisma.botMcpServer.delete({ where: { id: grant.id } });
+    await prisma.appConnection.delete({ where: { id: connection.id } });
+  });
 });
