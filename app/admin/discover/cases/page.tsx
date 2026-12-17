@@ -1,0 +1,140 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useIsSuperAdmin } from '@/app/admin/admin-bootstrap-context';
+import { PageHeader } from '@/app/admin/components/ds';
+import { useReplacePage } from '@/app/admin/orbit-frame-context';
+import { Button } from '@/components/ui/button';
+import { authenticatedFetch } from '@/lib/client-auth';
+import { caseWords } from '@/lib/discover-case-words';
+import type { CaseAction, openCases } from '@/lib/discover-cases';
+
+type StoredQueue = Awaited<ReturnType<typeof openCases>>;
+type Row = Omit<StoredQueue['cases'][number], 'createdAt' | 'reviewAt'> & { createdAt: string; reviewAt: string | null };
+type Queue = { cases: Row[]; next: number | null };
+type Request = { before?: number; action?: CaseAction; row?: Row; sourceId?: string };
+const url = '/api/admin/discover/cases';
+const listen = (fn: () => void) => {
+  window.addEventListener('languagechange', fn);
+  return () => window.removeEventListener('languagechange', fn);
+};
+
+export default function DiscoverCasesPage() {
+  return useIsSuperAdmin() ? <CaseList /> : null;
+}
+
+function CaseList() {
+  const ar = useSyncExternalStore(listen, () => navigator.language.startsWith('ar'), () => false);
+  const lang = ar ? 'ar' : 'en';
+  const words = caseWords[lang];
+  const replace = useReplacePage();
+  const [queue, setQueue] = useState<Queue | null>(null);
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [source, setSource] = useState<Row['source']>(null);
+  const latest = useRef(0);
+
+  const run = useCallback(async ({ before, action, row, sourceId }: Request = {}) => {
+    const token = ++latest.current;
+    const check = (response: Response) => {
+      if (token !== latest.current) return false;
+      if (response.status === 401 || response.status === 403) {
+        setQueue(null);
+        replace('/admin');
+        return false;
+      }
+      if (!response.ok) throw new Error('cases');
+      return true;
+    };
+    try {
+      // Only the separately opened source can release its own hold. Acting on the copy never does.
+      if (sourceId) {
+        const path = '/api/admin/discover/listings/' + encodeURIComponent(sourceId) + '/hold';
+        if (!check(await authenticatedFetch(path, { method: 'DELETE' }))) return;
+      }
+      if (row && action) {
+        const body = JSON.stringify({ action, number: row.number, reviewAt: row.reviewAt });
+        if (!check(await authenticatedFetch(url, { method: 'PATCH', body }))) return;
+      }
+      const response = await authenticatedFetch(before ? url + '?before=' + before : url, { cache: 'no-store' });
+      if (!check(response)) return;
+      const page: Queue = await response.json();
+      if (token === latest.current) {
+        setFailed(false);
+        setQueue((prior) => before && prior ? { ...page, cases: [...prior.cases, ...page.cases] } : page);
+      }
+    } catch {
+      if (token === latest.current) {
+        setQueue(null);
+        setFailed(true);
+      }
+    } finally {
+      if (token === latest.current) {
+        setSource(null);
+        setPending(false);
+      }
+    }
+  }, [replace]);
+
+  useEffect(() => {
+    const requests = latest;
+    void run();
+    return () => { requests.current++; };
+  }, [run]);
+
+  function request(input: Request = {}) {
+    setPending(true);
+    void run(input);
+  }
+
+  return (
+    <section lang={lang} dir={ar ? 'rtl' : 'ltr'} className="grid min-w-0 gap-4" aria-busy={pending}>
+      <PageHeader title={words.title} />
+      {source ? (
+        <article className="grid gap-3 rounded-xl border bg-card p-4 ph-no-capture" data-sentry-block>
+          <p className="text-muted-foreground">{words.held}</p>
+          <h2 className="font-semibold [overflow-wrap:anywhere]"><bdi>{source.shownTitle}</bdi> · <bdi>{source.id}</bdi></h2>
+          <div className="flex flex-wrap gap-2">
+            <Button disabled={pending} onClick={() => request({ sourceId: source.id })}>{words.release}</Button>
+            <Button variant="outline" disabled={pending} onClick={() => setSource(null)}>{words.close}</Button>
+          </div>
+        </article>
+      ) : failed ? (
+        <div role="alert">
+          <p>{words.failed}</p>
+          <Button variant="outline" disabled={pending} onClick={() => request()}>{words.retry}</Button>
+        </div>
+      ) : !queue ? (
+        <p role="status">{words.loading}</p>
+      ) : queue.cases.length === 0 ? (
+        <p role="status">{words.empty}</p>
+      ) : (
+        queue.cases.map((row) => (
+          <article key={row.number} className="grid min-w-0 gap-2 rounded-xl border bg-card p-4 text-sm [overflow-wrap:anywhere] ph-no-capture" data-sentry-block>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="font-semibold"><bdi>#{row.number}</bdi> · <bdi>{row.title ?? row.itemId}</bdi></h2>
+              <time className="text-muted-foreground" dateTime={new Date(row.createdAt).toISOString()}>{new Date(row.createdAt).toLocaleString(lang)}</time>
+            </div>
+            {row.reviewAt && <strong>{words.review} · {new Date(row.reviewAt).toLocaleString(lang)}</strong>}
+            {row.reason !== 'review' && <p>{words[row.reason]}</p>}
+            {row.text && <p dir="auto" className="whitespace-pre-wrap">{row.text}</p>}
+            {row.reporterId && <p className="text-muted-foreground">{words.reporter} <bdi>{row.reporterId}</bdi></p>}
+            <div className="flex flex-wrap gap-2">
+              {row.source ? (
+                <Button variant="outline" disabled={pending} onClick={() => setSource(row.source)}>
+                  <bdi>{row.source.shownTitle}</bdi>
+                </Button>
+              ) : row.title !== null && (
+                <Button disabled={pending} onClick={() => request({ action: row.held ? 'release' : 'hold', row })}>
+                  {row.held ? words.release : words.hold}
+                </Button>
+              )}
+              <Button variant="outline" disabled={pending} onClick={() => request({ action: 'close', row })}>{words.close}</Button>
+            </div>
+          </article>
+        ))
+      )}
+      {!source && queue?.next && <Button variant="outline" disabled={pending} onClick={() => request({ before: queue.next ?? undefined })}>{words.more}</Button>}
+    </section>
+  );
+}

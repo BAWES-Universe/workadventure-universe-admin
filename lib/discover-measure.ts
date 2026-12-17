@@ -1,0 +1,24 @@
+import { afterAction, optedOut, recordArtifact } from './artifact-analytics/record';
+
+type Subject = { kind: 'artifact' | 'brick_template'; subjectId: string; version: number };
+type Privacy = Pick<Headers, 'get'>;
+
+// Every value comes from a resolved card or committed write. Keep names, query text, target URLs,
+// request objects and copy contents out of both the analytics payload and the deferred closure.
+function queue(action: 'impression' | 'open' | 'star' | 'made', { kind, subjectId, version }: Subject, userId: string | null, headers: Privacy) {
+  const at = Date.now();
+  const privateVisit = optedOut(headers);
+  afterAction(() => recordArtifact({ name: 'discover_activity', action, kind, artifactId: subjectId, version }, userId, at, privateVisit));
+}
+
+export function recordDiscovery(action: 'impression' | 'open', subject: Subject, userId: string | null, headers: Privacy) {
+  queue(action, subject, userId, headers);
+}
+
+export function recordStar(subject: Subject, userId: string, headers: Privacy) {
+  queue('star', subject, userId, headers);
+}
+
+export function recordTemplateUse(subjectId: string, version: number, userId: string, headers: Privacy) {
+  queue('made', { kind: 'brick_template', subjectId, version }, userId, headers);
+}

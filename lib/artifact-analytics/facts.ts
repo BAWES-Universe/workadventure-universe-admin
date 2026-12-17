@@ -91,7 +91,8 @@ export async function sweepFacts(): Promise<number> {
     const count = await run(
       `DELETE FROM artifact_facts WHERE id IN (
          SELECT id FROM artifact_facts
-         WHERE action = 'open' AND verified_rendered_at IS NULL AND anonymous_rendered_at IS NULL
+         WHERE action IN ('open', 'impression', 'template_impression', 'discover_open', 'template_open')
+           AND verified_rendered_at IS NULL AND anonymous_rendered_at IS NULL
            AND occurred_at < (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - make_interval(days => $1::int)
          ORDER BY occurred_at LIMIT $2::int)`,
       [RETENTION_DAYS, SWEEP_BATCH],
@@ -125,6 +126,33 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
   const at = new Date(occurredAt).toISOString();
   const base = [event.artifactId, event.version, userId, at];
   switch (event.name) {
+    case 'discover_activity': {
+      const template = event.kind === 'brick_template';
+      if (event.action === 'made' && !template) return;
+      // Completions are emitted only after successful server-side writes. Copies already have
+      // their own source and version below. A tile selection never advances a render clock.
+      if (event.action === 'star' || event.action === 'made') {
+        if (!userId) return;
+        const action = event.action === 'made' ? 'template_use' : template ? 'template_star' : 'star';
+        await write(
+          `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [randomUUID(), action, ...base], undefined, via,
+        );
+        return;
+      }
+      const action = event.action === 'open' ? (template ? 'template_open' : 'discover_open') : (template ? 'template_impression' : 'impression');
+      sweepSometimes();
+      await write(
+        `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at)
+         SELECT $1::text, $6::text, $2::text, $3::int, $4::text, $5::timestamp
+           WHERE (SELECT count(*) FROM artifact_facts
+                   WHERE artifact_id = $2 AND version = $3 AND action = $6
+                     AND occurred_at > $5::timestamp - interval '1 minute' AND occurred_at <= $5::timestamp) < $7::int`,
+        [randomUUID(), ...base, action, OPEN_ROWS_PER_MINUTE], lockOf(event.artifactId, event.version), via,
+      );
+      return;
+    }
     case 'artifact_opened': {
       const person = event.viewer === 'guest' || event.viewer === 'brick' ? null : userId;
       sweepSometimes();
@@ -159,7 +187,7 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
       await write(
         `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at, source_id, source_version)
            VALUES ($1, 'copy', $2, $3, $4, $5, $6, $7)`,
-        [randomUUID(), ...base, event.sourceId, event.source_version ?? null],
+        [randomUUID(), ...base, event.sourceId, event.source_version ?? null], undefined, via,
       );
   }
 }

@@ -18,7 +18,7 @@ describe('the database tests workflow', () => {
     expect(workflow.indexOf('CREDIT_BOOKS_PG')).toBeGreaterThan(workflow.indexOf('npx jest --runInBand'));
   });
 
-  it.each(['__tests__/api/discover-listing-db.test.ts', '__tests__/api/computer-cold-db.test.ts', '__tests__/api/computer-cold-hold-guard-db.test.ts', '__tests__/migrations/artifact-facts.test.ts'])('runs %s', (file) => {
+  it.each(['__tests__/api/discover-listing-db.test.ts', '__tests__/api/computer-cold-db.test.ts', '__tests__/api/computer-cold-hold-guard-db.test.ts', '__tests__/migrations/artifact-facts.test.ts', '__tests__/api/discover-browse-db.test.ts', '__tests__/api/discover-cases-db.test.ts', '__tests__/api/discover-measure-db.test.ts'])('runs %s', (file) => {
     expect(command).toContain(file);
   });
 });

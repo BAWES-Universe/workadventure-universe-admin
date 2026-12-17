@@ -40,6 +40,12 @@ export async function register() {
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    try {
+      const { startDiscoverCaseAlerts } = await import("./lib/discover-case-alerts");
+      startDiscoverCaseAlerts();
+    } catch {
+      console.error("[Discover] Could not start case alerts.");
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");
