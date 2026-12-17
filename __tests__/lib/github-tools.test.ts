@@ -533,3 +533,71 @@ describe('asking GitHub', () => {
     expect(await gitHubRequest('t', '/user', {}, no)).not.toHaveProperty('rateLimited');
   });
 });
+
+describe('CodeRabbit on the 0.5.7 release: what a workflow check pinned is read again right before the change', () => {
+  const TIP = 'a'.repeat(40);
+  const NEW_TIP = 'b'.repeat(40);
+
+  it('Make a branch is not made when another branch became the default after the check (the name is read again, not only the tip)', async () => {
+    const github = fakeGitHub([
+      ['GET', '/repos/o/r', 200, { default_branch: 'trunk' }],
+      ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: TIP } }],
+      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/x' }],
+    ]);
+    const result = await runGitHubTool('t', 'github_create_branch', { repo: 'o/r', branch: 'x', from: 'main' }, github.impl, { pins: { from: TIP, defaultTip: { ref: 'main', tip: TIP } } });
+    expect(result.isError).toBe(true);
+    expect(github.calls.some((call) => call.method === 'POST')).toBe(false);
+  });
+
+  it('Make a branch is made when neither the default branch nor its tip moved, and not when the tip moved', async () => {
+    const same = fakeGitHub([
+      ['GET', '/repos/o/r', 200, { default_branch: 'main' }],
+      ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: TIP } }],
+      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/x' }],
+    ]);
+    expect((await runGitHubTool('t', 'github_create_branch', { repo: 'o/r', branch: 'x', from: 'main' }, same.impl, { pins: { from: TIP, defaultTip: { ref: 'main', tip: TIP } } })).isError).toBe(false);
+    const moved = fakeGitHub([
+      ['GET', '/repos/o/r', 200, { default_branch: 'main' }],
+      ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: NEW_TIP } }],
+      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/x' }],
+    ]);
+    expect((await runGitHubTool('t', 'github_create_branch', { repo: 'o/r', branch: 'x', from: 'main' }, moved.impl, { pins: { from: TIP, defaultTip: { ref: 'main', tip: TIP } } })).isError).toBe(true);
+    expect(moved.calls.some((call) => call.method === 'POST')).toBe(false);
+  });
+
+  it('Merge a pull request is not made when the pull request was pointed at another branch after the check, even if the branch it was judged on did not move', async () => {
+    const github = fakeGitHub([
+      ['GET', '/repos/o/r/pulls/7', 200, { base: { ref: 'release' } }],
+      ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: TIP } }],
+      ['PUT', '/repos/o/r/pulls/7/merge', 200, { merged: true, sha: 'm' }],
+    ]);
+    const result = await runGitHubTool('t', 'github_merge_pull_request', { repo: 'o/r', number: 7 }, github.impl, { pins: { head: NEW_TIP, base: { ref: 'main', tip: TIP } } });
+    expect(result.isError).toBe(true);
+    expect(github.calls.some((call) => call.method === 'PUT')).toBe(false);
+    // The same pull request on the branch it was judged on, with that branch where it was: merged, and only the head that was read
+    const fine = fakeGitHub([
+      ['GET', '/repos/o/r/pulls/7', 200, { base: { ref: 'main' } }],
+      ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: TIP } }],
+      ['PUT', '/repos/o/r/pulls/7/merge', 200, { merged: true, sha: 'm' }],
+    ]);
+    expect((await runGitHubTool('t', 'github_merge_pull_request', { repo: 'o/r', number: 7 }, fine.impl, { pins: { head: NEW_TIP, base: { ref: 'main', tip: TIP } } })).isError).toBe(false);
+    expect(fine.calls.find((call) => call.method === 'PUT')?.body).toMatchObject({ sha: NEW_TIP });
+  });
+
+  it('a token GitHub turned away still counts when the other of two reads sent together never arrived (a timeout): the refused key is forgotten', async () => {
+    const turnedAway = (failing: string) =>
+      (async (url: string) => {
+        if (url.includes(failing)) throw new Error('timeout');
+        return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
+      }) as unknown as typeof fetch;
+    const ci = await runGitHubTool('ghu_x', 'github_ci_status', { repo: 'acme/tools', ref: 'main' }, turnedAway('/status'));
+    expect(ci).toMatchObject({ isError: true, unauthorized: true });
+    const ciOther = await runGitHubTool('ghu_x', 'github_ci_status', { repo: 'acme/tools', ref: 'main' }, turnedAway('/check-runs'));
+    expect(ciOther).toMatchObject({ isError: true, unauthorized: true });
+    // With no 401 anywhere, a read that never arrived fails the tool as it always did
+    const noAnswer = (async () => {
+      throw new Error('timeout');
+    }) as unknown as typeof fetch;
+    expect((await runGitHubTool('ghu_x', 'github_ci_status', { repo: 'acme/tools', ref: 'main' }, noAnswer)).unauthorized).not.toBe(true);
+  });
+});

@@ -501,7 +501,10 @@ run('Connect GitHub for Bricks, in a real database', () => {
     expect((await dropRepoKey(request('/api/me/apps/github/repo-key', { method: 'DELETE', body: { repo: 'ACME/tools' } }))).status).toBe(200);
     expect(await prisma.gitHubRepoKey.count({ where: { connectionId: id } })).toBe(0);
     pretendGitHub(github);
-    await saveRepoKey(request('/api/me/apps/github/repo-key', { method: 'POST', body: { repo: 'acme/tools', key: 'github_pat_tools' } }));
+    // The second save really is saved (a Disconnect that finds no key proves nothing), and is the only key kept
+    const again = await saveRepoKey(request('/api/me/apps/github/repo-key', { method: 'POST', body: { repo: 'acme/tools', key: 'github_pat_tools' } }));
+    expect(again.status).toBe(200);
+    expect(await prisma.gitHubRepoKey.count({ where: { connectionId: id } })).toBe(1);
     pretendGitHub({ 'DELETE https://api.github.com/applications/Iv1.client/grant': { status: 204 } });
     expect((await disconnectApp(request(`/api/me/apps/${id}`, { method: 'DELETE' }), params({ connectionId: id }))).status).toBe(204);
     expect(await prisma.gitHubRepoKey.count({ where: { connectionId: id } })).toBe(0);

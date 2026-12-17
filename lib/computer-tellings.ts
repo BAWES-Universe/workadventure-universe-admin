@@ -67,7 +67,16 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
   const seen: string[] = [];
   for (let page = 0; page < 20 && out.length < cap; page++) {
     const open = await prisma.computerJobTelling.findMany({
-      where: { toldAt: null, undeliverableAt: null, staleAt: null, job: { bot: { deletedAt: null } }, ...(kinds ? { kind: { in: [...kinds] } } : {}), ...(seen.length > 0 ? { id: { notIn: seen } } : {}) },
+      where: {
+        toldAt: null,
+        undeliverableAt: null,
+        staleAt: null,
+        job: { bot: { deletedAt: null } },
+        // A `screen_back` whose computer is still going back is neither offered nor made stale: it is left out BEFORE the page is taken, so a crowd of them never fills every page and hides a newer telling
+        NOT: { kind: 'screen_back', job: { bot: { computer: { is: { controlState: 'returning' } } } } },
+        ...(kinds ? { kind: { in: [...kinds] } } : {}),
+        ...(seen.length > 0 ? { id: { notIn: seen } } : {}),
+      },
       orderBy: [{ createdAt: 'asc' }, { jobId: 'asc' }, { seq: 'asc' }],
       take: cap,
       include: { job: { select: { status: true, queuedFor: true, pausedWhy: true, pausedAt: true, control: true, stretchStarted: true, bot: { select: { computer: { select: { controlState: true } } } } } } },
@@ -76,7 +85,9 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
     for (const one of open) {
       if (out.length >= cap) break;
       seen.push(one.id);
-      const newer = await prisma.computerJobTelling.count({ where: { jobId: one.jobId, seq: { gt: one.seq } } });
+      // A newer telling replaces this one when it is of the older kinds (each says the state of the job as it was) or of the same kind. `reminder` and `screen_back` say something of their
+      // own and replace nothing else: a reminder written while a `carried_on` waited unsaid would otherwise make it stale for good, though the job is still on the machine
+      const newer = await prisma.computerJobTelling.count({ where: { jobId: one.jobId, seq: { gt: one.seq }, OR: [{ kind: { notIn: ['reminder', 'screen_back'] } }, { kind: one.kind }] } });
       const job = one.job;
       // `screen_back` is written when the hand back begins and is true once the job is Brick's again: while the computer is still going back (`returning`) it is neither offered nor made stale (the sweep finishes a return whose leader died)
       if (one.kind === 'screen_back' && job.bot?.computer?.controlState === 'returning') continue;

@@ -27,7 +27,7 @@ jest.mock('@/lib/github/access', () => {
 
 import { gzipSync } from 'zlib';
 import { gitHubTokenRefused } from '@/lib/github/connection';
-import { MAX_PUSH_BYTES, readCapped, readEncoding, readPushCommands, readRelayPath, refusedPush, relayGit } from '@/lib/github/git-relay';
+import { MAX_PUSH_BYTES, readCapped, refusedOverwrite, readEncoding, readPushCommands, readRelayPath, refusedPush, relayGit } from '@/lib/github/git-relay';
 
 const PASS = { jobId: 'j', generation: 0, botId: 'b', connectionId: 'c', ownerId: 'o', readOnly: false, stops: { read: null, push: null, branch: null, pullRequest: null }, workflows: 'rightAway' as 'rightAway' | 'asksFirst' | 'off', brick: 'Builder' };
 
@@ -487,6 +487,20 @@ const hasHttpBackend = (() => {
         upstream.impl = realImpl;
       }
     });
+  });
+});
+
+describe('a push too big to check against the branch', () => {
+  it('tells the Brick to push in smaller pieces, never to push a new branch (a new branch would be too big to check as well)', async () => {
+    const update = { oldId: 'a'.repeat(40), newId: 'b'.repeat(40), ref: 'refs/heads/feature' };
+    const big = Buffer.alloc(32 * 1024 * 1024 + 1);
+    const why = await refusedOverwrite([update], big, null, 0, async () => true);
+    expect(why).toContain('too big to check against the branch (refs/heads/feature)');
+    expect(why).toContain('push it in smaller pieces');
+    expect(why).not.toContain('push to a new branch instead');
+    // Other reasons keep the advice they always gave
+    const unreadable = await refusedOverwrite([update], Buffer.from('not a pack'), null, 0, async () => true);
+    expect(unreadable).toContain('push to a new branch instead');
   });
 });
 

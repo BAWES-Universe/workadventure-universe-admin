@@ -134,13 +134,15 @@ describe('recordReply: a missing model is about one bot (#575)', () => {
 
 describe('checkAndRecord: a new check model (#575)', () => {
   const followers = prisma.bot.findMany as jest.Mock;
-  const rawRun = prisma.$executeRaw as jest.Mock;
+  const rawRun = jest.fn();
+  const followersRev = jest.fn();
   beforeEach(() => {
+    followersRev.mockReset();
     followers.mockReset();
     followers.mockResolvedValue([]);
     rawRun.mockReset();
     (prisma.$transaction as jest.Mock).mockReset();
-    (prisma.$transaction as jest.Mock).mockImplementation(async (work: (tx: unknown) => unknown) => work({ botsAiProvider: db, bot: { findMany: followers }, $executeRaw: rawRun }));
+    (prisma.$transaction as jest.Mock).mockImplementation(async (work: (tx: unknown) => unknown) => work({ botsAiProvider: db, bot: { findMany: followers, updateMany: followersRev }, $executeRaw: rawRun }));
   });
 
   it('clears the refusal runs of Bricks that follow the owner’s model when the check model is replaced, in the same transaction, and no others', async () => {
@@ -152,6 +154,10 @@ describe('checkAndRecord: a new check model (#575)', () => {
     expect(followers).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'owner' }, select: { id: true } });
     expect(rawRun).toHaveBeenCalledTimes(1);
     expect(rawRun.mock.calls[0].slice(1)).toEqual([['b1', 'b2'], 'key-1', ['b1', 'b2']]);
+    // Same transaction: the followers' assignment revision moves with the new check model, so a late report of the old one is dropped
+    expect(followersRev).toHaveBeenCalledWith({ where: { id: { in: ['b1', 'b2'] } }, data: { aiAssignmentRev: { increment: 1 } } });
+    // Nothing ran outside the transaction
+    expect((prisma.$executeRaw as jest.Mock)).not.toHaveBeenCalled();
   });
 
   it('clears nothing when the save did not take (the model was changed meanwhile)', async () => {
@@ -162,6 +168,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
     followers.mockResolvedValue([{ id: 'b1' }]);
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
     expect(rawRun).not.toHaveBeenCalled();
+    expect(followersRev).not.toHaveBeenCalled();
   });
 
   it('saves the model that answered in place of the gone one, with what the provider says about it', async () => {
@@ -465,13 +472,19 @@ describe('recordReply', () => {
     it('a reply that works for a Brick that was never refused changes nothing', async () => {
       db.findFirst.mockResolvedValue(row({ refusedBricks: { 'bot-1': 3 } }));
       await recordReply('key-1', { ok: true }, 'bot-9', 'm-key');
-      expect(raw).not.toHaveBeenCalled();
+      // The success path always takes the key's lock (no unlocked pre-check), but the write is guarded: it matches nothing for a Brick with no run
+      expect(raw).toHaveBeenCalledTimes(1);
+      expect(sqlOf()).toContain('jsonb_exists_any("refused_bricks"');
+      expect(raw.mock.calls[0].slice(1)).toEqual([['bot-9'], 'key-1', ['bot-9']]);
+      expect(db.updateMany).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
     });
 
     it('a working reply with no run changes nothing', async () => {
       db.findFirst.mockResolvedValue(row());
       await recordReply('key-1', { ok: true }, 'bot-1', 'm-key');
-      expect(raw).not.toHaveBeenCalled();
+      expect(raw).toHaveBeenCalledTimes(1);
+      expect(sqlOf()).toContain('jsonb_exists_any("refused_bricks"');
       expect(db.updateMany).not.toHaveBeenCalled();
     });
 

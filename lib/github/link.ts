@@ -60,15 +60,21 @@ async function firstTime(input: { botId: string; ownerId: string; connectionId: 
  * card for the person (lib/github/access.ts). Never throws: when it cannot tell, the Brick is told so.
  */
 async function explainRefusal(
-  input: { connectionId: string; repo: unknown; token: string | null; usedRepoKey: boolean; status: 403 | 404; changedNothing: boolean; unreadableKey?: boolean },
+  input: { connectionId: string; repo: unknown; token: string | null; usedRepoKey: boolean; status: 403 | 404; changedNothing: boolean; unreadableKey?: boolean; forFork?: boolean },
   fetchImpl: FetchLike,
 ): Promise<{ words: string; card?: GitHubAccessCard }> {
   try {
     const repo = cleanRepo(input.repo);
     if (!repo) return { words: UNKNOWN_WORDS };
+    // A saved key that can't be read: the card to save a new one or remove it needs nothing from GitHub, only the repository's name, so
+    // it is there even when GitHub can't be asked
+    if (input.unreadableKey) {
+      const card: GitHubAccessCard = { repo, account: repo.split('/')[0], accountType: 'Organization', case: 'key_refused', yours: false, partly: false };
+      return { words: accessWords(card, { changedNothing: input.changedNothing, unreadableKey: true }), card };
+    }
     const kind = await connectionKind(input.connectionId);
     const found = await accessCase({ repo, token: input.token, login: input.usedRepoKey ? null : kind.login, ownKey: kind.ownKey && !input.usedRepoKey, usedRepoKey: input.usedRepoKey, status: input.status }, fetchImpl);
-    if (found.kind === 'card') return { words: accessWords(found.card, { changedNothing: input.changedNothing, unreadableKey: input.unreadableKey }), card: found.card };
+    if (found.kind === 'card') return { words: accessWords(found.card, { changedNothing: input.changedNothing, forFork: input.forFork }), card: found.card };
     return { words: found.kind === 'reachable' ? REACHABLE_WORDS : UNKNOWN_WORDS };
   } catch (error) {
     console.error('[GitHub] Could not look at a refusal:', error instanceof Error ? error.message : 'unknown');
@@ -84,6 +90,12 @@ export interface WorkflowCheckAnswer {
   ask: boolean;
   /** Nothing may run: the words the Brick reads (Off, a key, or Universe couldn't be sure). */
   stop?: string;
+  /**
+   * Universe could not finish the check (the sign-in is due or needs Reconnect, or GitHub could not be read just now). Present only as `true`, never as
+   * `false`, and only together with `ask: false`: a bot server that does not know this field reads the answer exactly as before, and one that
+   * finds it missing reads the check as done. The card may say the check could not finish; the call itself checks again and asks if it must.
+   */
+  unchecked?: true;
 }
 
 /**
@@ -160,14 +172,15 @@ async function checkCall(
   if (verdict.setting === 'off') return answer({ ask: false, stop: offWords([verdict], input.botName, 'GitHub') });
   if (!WORKFLOW_TOOLS.has(input.name)) return answer({ ask: false });
   const repo = repoOfCall(input.name, args);
-  const token = await tokenForRepo(input.connectionId, repo, fetchImpl);
-  // No token now: the call itself says why (and shows its card), so nothing is added here
-  if (token.status !== 'ok') return answer({ ask: false });
+  // Only looking: a sign-in that is due for renewal is never renewed here (GitHub turns the old one off, and nothing was approved yet)
+  const token = await tokenForRepo(input.connectionId, repo, fetchImpl, { renew: false });
+  // No token now (or none without a renewal): the call itself says why (and shows its card) and classifies the change again, so the card gets no extra line, but it can say the check did not finish
+  if (token.status !== 'ok') return answer({ ask: false, unchecked: true });
   const plan = await workflowPlan({ token: token.token, usesKey: token.repoKey === true, name: input.name, args, judge: input.judge, brick: input.botName, repo, approved: async () => null }, fetchImpl);
   if ('stop' in plan) {
     // Asks first with no card yet: that is the card's to ask. A read that failed is the call's own answer, said when it runs
     if (plan.why === 'ask') return answer({ ask: true });
-    if (plan.why === 'failed') return answer({ ask: false });
+    if (plan.why === 'failed') return answer({ ask: false, unchecked: true });
     return answer({ ask: false, stop: plan.stop.text });
   }
   return answer({ ask: plan.ask });
@@ -234,9 +247,9 @@ export async function linkGitHub(
       // The key saved for this repository can't be read any more: nothing runs (not even with the sign-in in its place), and the person
       // gets the key card to save a new one or remove it. Nothing is kept, so the same call may be asked again once it is fixed
       if (token.status === 'key_unreadable') {
-        const signIn = await gitHubToken(input.connectionId, fetchImpl);
+        // The card needs only the repository's name (explainRefusal), so the sign-in is not looked up: that could wait for a renewal for nothing
         const why = await explainRefusal(
-          { connectionId: input.connectionId, repo, token: signIn.status === 'ok' ? signIn.token : null, usedRepoKey: true, status: 403, changedNothing: true, unreadableKey: true },
+          { connectionId: input.connectionId, repo, token: null, usedRepoKey: true, status: 403, changedNothing: true, unreadableKey: true },
           fetchImpl,
         );
         const text = why.card ? why.words : `Universe can no longer read the key the person saved for ${cleanRepo(repo)}, so nothing was sent to GitHub. Tell them in one short line that it has to be saved again, or removed to use their GitHub sign-in.`;
@@ -280,7 +293,13 @@ export async function linkGitHub(
       const result =
         'stop' in plan
           ? plan.stop
-          : await runGitHubTool(token.token, params.name, args, fetchImpl, { ...(handStartedRerun ? { handStartedRerun } : {}), ...(newBranchStop ? { newBranchStop } : {}), pins: plan.pins });
+          : await runGitHubTool(token.token, params.name, args, fetchImpl, {
+              ...(handStartedRerun ? { handStartedRerun } : {}),
+              ...(newBranchStop ? { newBranchStop } : {}),
+              pins: plan.pins,
+              // A workflow change was let through by a card: its approval is looked at once more right before the branch moves
+              ...(plan.ask ? { stillApproved: async () => !!(await approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args))?.coversWorkflows } : {}),
+            });
       // Certain that nothing changed on GitHub (only looked, answered or not, or GitHub turned the change down): the call is let
       // go, so the same call may be asked again. A change GitHub made or may have made stays asked, so it is never made twice.
       if (result.changedNothing) await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
@@ -303,7 +322,7 @@ export async function linkGitHub(
       const about = repo ?? (params.name === 'github_fork_repo' ? args.repo : undefined);
       if (result.isError && result.denied && cleanRepo(about)) {
         const why = await explainRefusal(
-          { connectionId: input.connectionId, repo: about, token: token.token, usedRepoKey: token.repoKey === true, status: result.denied, changedNothing: result.changedNothing === true },
+          { connectionId: input.connectionId, repo: about, token: token.token, usedRepoKey: token.repoKey === true, status: result.denied, changedNothing: result.changedNothing === true, forFork: params.name === 'github_fork_repo' },
           fetchImpl,
         );
         return {

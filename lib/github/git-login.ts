@@ -63,7 +63,9 @@ export async function jobGitAccess(jobId: string): Promise<GitAccess | null> {
   });
   if (!grant?.connection) return null;
   const auth = readGitHubAuth(grant.connection);
-  if (!auth?.accessToken) return null;
+  // No sign-in token is asked for here: when GitHub turned the sign-in down (401) the owner's name stays (committerOf) and a key saved for
+  // one repository still works. Which token a call runs with, and whether the owner has to reconnect, is decided per repository (tokenForRepo)
+  if (!auth) return null;
   const who = committerOf(auth);
   if (!who) return null;
   const judge = await gitHubJudgeFor(job.botId, grant.connection.id);

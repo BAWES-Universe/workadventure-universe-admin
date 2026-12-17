@@ -26,6 +26,14 @@ export async function register() {
     } catch (error) {
       console.error("[CodeJob] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // What a Discover hold, release or an older Orbit running beside this one left half done is finished by this timer, so no listing waits for
+    // somebody to read the check queue. A failure here never takes the server down.
+    try {
+      const { startDiscoverSweep } = await import("./lib/discover-sweep");
+      startDiscoverSweep();
+    } catch (error) {
+      console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");

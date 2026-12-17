@@ -21,12 +21,14 @@ import { names } from './key-text';
 /** The Universe AI choice as a Brick's ref (lib/universe-ai.ts; that file reads the database, so it is not imported here). */
 const UNIVERSE_AI = 'universe-ai';
 
-/** "The model refused the last 3 replies. Pick another model, or let this Brick use Universe AI. Nothing moves unless you press." */
+/**
+ * One Brick: "The model refused the last 3 replies. Pick another model, or let this Brick use Universe AI. Nothing moves unless you press."
+ * Several Bricks each have their own run (and may be on different models), so no one count is told for them: "Replies for A and B keep being refused."
+ */
 export function refusingText(key: Pick<AiKeySummary, 'refusedReplies' | 'bricks'>): string {
-  const last = `The model refused the last ${Math.min(key.refusedReplies, 99)} replies.`;
-  if (key.bricks.length === 0) return `${last} Nothing moves by itself: pick another model for the bots on this key.`;
-  const who = key.bricks.length === 1 ? 'this Brick' : names(key.bricks.map((brick) => brick.name));
-  return `${last} Pick another model, or let ${who} use Universe AI. Nothing moves unless you press.`;
+  if (key.bricks.length === 0) return `The model refused the last ${Math.min(key.refusedReplies, 99)} replies. Nothing moves by itself: pick another model for the bots on this key.`;
+  if (key.bricks.length === 1) return `The model refused the last ${Math.min(key.refusedReplies, 99)} replies. Pick another model, or let this Brick use Universe AI. Nothing moves unless you press.`;
+  return `Replies for ${names(key.bricks.map((brick) => brick.name))} keep being refused. Pick another model for each, or let any of them use Universe AI. Nothing moves unless you press.`;
 }
 
 type Brick = AiKeySummary['bricks'][number];

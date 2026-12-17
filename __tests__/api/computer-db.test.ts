@@ -44,6 +44,7 @@ import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/compute
 import { pauseJob } from '@/lib/computer-job-controls';
 import { controlInternals } from '@/lib/computer';
 import { setPowerTimingForTests } from '@/lib/computer-power';
+import { FILES_LIST_COMMAND } from '@/lib/computer-files';
 import {
   computerView,
   continueWindDown,
@@ -470,7 +471,7 @@ run('a Brick’s computer, in a real database', () => {
     it('lists what is on the computer when the last job ends, for the Files list, and keeps the last list when a later listing fails', async () => {
       const sara = await person('sara');
       await giveComputer(sara.brickId, sara.id);
-      provider.execAnswer = (command) => (command === 'universe-files' ? { stdout: '12\t1794679965.5\tvisa/form.pdf\n3\t1794679000\tnotes.txt\n' } : {});
+      provider.execAnswer = (command) => (command === FILES_LIST_COMMAND ? { stdout: '12\t1794679965.5\tvisa/form.pdf\n3\t1794679000\tnotes.txt\n' } : {});
       const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
       if (!job.ok) throw new Error('no');
       expect((await computerView(sara.brickId, sara.id))?.files.list).toBeNull();

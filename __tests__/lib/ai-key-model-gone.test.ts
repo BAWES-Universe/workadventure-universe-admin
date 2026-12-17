@@ -9,7 +9,14 @@ import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 /** A provider drops the model one bot uses (#575): that bot moves, the key stays Working. */
 
 jest.mock('@/lib/db', () => ({
-  prisma: { $executeRaw: jest.fn(async () => 1), bot: { findUnique: jest.fn(), updateMany: jest.fn() }, aiKeyLend: { findUnique: jest.fn() }, botsAiProvider: { findUnique: jest.fn(), updateMany: jest.fn() } },
+  prisma: {
+    $executeRaw: jest.fn(async () => 1),
+    $queryRaw: jest.fn(),
+    $transaction: jest.fn(),
+    bot: { findUnique: jest.fn(), findMany: jest.fn(), updateMany: jest.fn() },
+    aiKeyLend: { findUnique: jest.fn() },
+    botsAiProvider: { findUnique: jest.fn(), updateMany: jest.fn() },
+  },
 }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
@@ -18,7 +25,8 @@ jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-mo
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn() }));
 
 const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
-const db = prisma as unknown as { bot: Record<'findUnique' | 'updateMany', jest.Mock>; aiKeyLend: Record<'findUnique', jest.Mock>; botsAiProvider: Record<'findUnique' | 'updateMany', jest.Mock> };
+const lock = (prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw;
+const db = prisma as unknown as { bot: Record<'findUnique' | 'findMany' | 'updateMany', jest.Mock>; aiKeyLend: Record<'findUnique', jest.Mock>; botsAiProvider: Record<'findUnique' | 'updateMany', jest.Mock> };
 const list = keyModels as jest.Mock;
 const notice = addNotice as jest.Mock;
 const chat = probeChat as jest.Mock;
@@ -32,6 +40,9 @@ let guide = base;
 
 beforeEach(() => {
   jest.resetAllMocks();
+  // A transaction here runs on the same mocks: what it does is asserted on them (the order of the key lock, the move and the clear is checked in a test of its own)
+  (prisma.$transaction as unknown as jest.Mock).mockImplementation(async (run: (tx: unknown) => Promise<unknown>) => run(prisma));
+  db.bot.findMany.mockResolvedValue([]);
   guide = { ...base, id: `bot-${++botCount}` };
   db.bot.findUnique.mockResolvedValue(guide);
   db.bot.updateMany.mockResolvedValue({ count: 1 });
@@ -49,7 +60,7 @@ describe('moveBotOffGoneModel', () => {
     list.mockResolvedValue({ ok: true, models: ['anthropic/claude-haiku-5-5', 'deepseek/deepseek-v4-flash', 'openai/gpt-5-mini'], facts: {}, listed: true });
     expect(await moveBotOffGoneModel(key, 'b1')).toBe(true);
     expect(list).toHaveBeenCalledWith(key, { fresh: true });
-    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: guide.id, aiProviderRef: 'key-1', aiModel: 'meta-llama/llama-4-maverick' }, data: { aiModel: 'anthropic/claude-haiku-5-5' } });
+    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: guide.id, aiProviderRef: 'key-1', aiModel: 'meta-llama/llama-4-maverick' }, data: { aiModel: 'anthropic/claude-haiku-5-5', aiAssignmentRev: { increment: 1 } } });
     expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'maker', kind: 'ai-key-moved', title: 'Guide now replies with anthropic/claude-haiku-5-5' });
     expect(notice.mock.calls[0][0].body).toBe('OpenRouter no longer has meta-llama/llama-4-maverick, so Guide in Sandbox Universe moved to anthropic/claude-haiku-5-5 on My OpenRouter. Pick another model for it on its bot page if you like.');
     // The key's check model is still there: the key is not touched
@@ -59,14 +70,14 @@ describe('moveBotOffGoneModel', () => {
   it('keeps to the lend: the first model it allows that the provider still lists', async () => {
     db.aiKeyLend.findUnique.mockResolvedValue({ models: ['meta-llama/llama-4-maverick', 'openai/gpt-5-mini'] });
     await moveBotOffGoneModel(key, 'b1');
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'openai/gpt-5-mini' } }));
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'openai/gpt-5-mini', aiAssignmentRev: { increment: 1 } } }));
   });
 
   it('checks the model the reply was really asked of: the lend’s first when the bot’s own isn’t allowed there', async () => {
     db.bot.findUnique.mockResolvedValue({ ...guide, aiModel: 'openai/gpt-5-mini' });
     db.aiKeyLend.findUnique.mockResolvedValue({ models: ['x-ai/grok-old', 'deepseek/deepseek-v4-flash'] });
     expect(await moveBotOffGoneModel(key, 'b1')).toBe(true);
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'deepseek/deepseek-v4-flash' } }));
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'deepseek/deepseek-v4-flash', aiAssignmentRev: { increment: 1 } } }));
   });
 
   it('moves the bots there to Universe AI when the lend allows nothing the provider still lists', async () => {
@@ -103,12 +114,18 @@ describe('moveBotOffGoneModel', () => {
   it('gives the key a new check model when the one that went was it', async () => {
     db.bot.findUnique.mockResolvedValue({ ...guide, aiModel: null });
     list.mockResolvedValue({ ok: true, models: ['deepseek/deepseek-v4-flash', 'qwen/qwen3-235b'], facts: {}, listed: true });
+    // Two Bricks follow the key's check model (no model of their own): their runs on the old one go in the same step, and their choice has a new number
+    db.bot.findMany.mockResolvedValue([{ id: 'follower-1' }, { id: 'follower-2' }]);
     await moveBotOffGoneModel(key, 'b1');
     expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({
       where: { providerId: 'key-1', ownerId: { not: null }, model: 'openai/gpt-5-mini' },
       data: { model: 'deepseek/deepseek-v4-flash', settings: { kind: 'openrouter' }, supportsVision: null },
     });
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'deepseek/deepseek-v4-flash' } }));
+    expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'maker' }, select: { id: true } });
+    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: { in: ['follower-1', 'follower-2'] } }, data: { aiAssignmentRev: { increment: 1 } } });
+    const cleared = raw.mock.calls.find((call) => call[0].join('?').includes('"provider_id" = ?'));
+    expect(cleared?.slice(1)).toEqual([['follower-1', 'follower-2'], 'key-1', ['follower-1', 'follower-2']]);
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'deepseek/deepseek-v4-flash', aiAssignmentRev: { increment: 1 } } }));
   });
 
   it('prefers the provider’s suggested model when it lists it (DeepSeek)', async () => {
@@ -116,7 +133,7 @@ describe('moveBotOffGoneModel', () => {
     db.bot.findUnique.mockResolvedValue({ ...guide, aiModel: 'deepseek-v3' });
     list.mockResolvedValue({ ok: true, models: ['deepseek-chat', 'deepseek-v4-flash'], facts: {}, listed: true });
     await moveBotOffGoneModel(deepseek, 'b1');
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'deepseek-v4-flash' } }));
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'deepseek-v4-flash', aiAssignmentRev: { increment: 1 } } }));
   });
 
   it('can’t decide, and leaves it to the usual count, when the list fails or the provider has none', async () => {
@@ -135,7 +152,7 @@ describe('moveBotOffGoneModel', () => {
     // The failing model is asked once more, never again after that
     expect(chat.mock.calls.filter((call) => call[0].model === 'openai/gpt-5-mini')).toHaveLength(1);
     expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ model: 'qwen/qwen3-235b' }) }));
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'qwen/qwen3-235b' } }));
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'qwen/qwen3-235b', aiAssignmentRev: { increment: 1 } } }));
   });
 
   it('never moves a bot while the provider is busy, and decides again on the next report', async () => {
@@ -147,7 +164,7 @@ describe('moveBotOffGoneModel', () => {
     chat.mockResolvedValueOnce(gone404).mockResolvedValue({ ok: true });
     expect(await moveBotOffGoneModel(key, guide.id)).toBe(true);
     expect(list).toHaveBeenCalled();
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'anthropic/claude-haiku-5-5' } }));
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'anthropic/claude-haiku-5-5', aiAssignmentRev: { increment: 1 } } }));
   });
 
   it('leaves it to the key’s own rules when the provider refuses the key while other models are asked', async () => {
@@ -161,7 +178,7 @@ describe('moveBotOffGoneModel', () => {
   it('moves a bot off its own model when the provider still lists it but won’t answer with it, keeping the key Working', async () => {
     list.mockResolvedValue({ ok: true, models: ['meta-llama/llama-4-maverick', 'openai/gpt-5-mini'], facts: {}, listed: true });
     expect(await moveBotOffGoneModel(key, guide.id)).toBe(true);
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'openai/gpt-5-mini' } }));
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'openai/gpt-5-mini', aiAssignmentRev: { increment: 1 } } }));
     expect(chat.mock.calls.map((call) => call[0].model)).toEqual(['meta-llama/llama-4-maverick', 'openai/gpt-5-mini']);
     expect(notice.mock.calls[0][0].body).toBe('OpenRouter doesn’t answer with meta-llama/llama-4-maverick, so Guide in Sandbox Universe moved to openai/gpt-5-mini on My OpenRouter. Pick another model for it on its bot page if you like.');
   });
@@ -180,7 +197,7 @@ describe('moveBotOffGoneModel', () => {
     // Later the provider says it has no such model either: the bot moves off that one too
     chat.mockResolvedValueOnce(gone404);
     expect(await moveBotOffGoneModel(key, 'b7')).toBe(true);
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'openai/gpt-5-mini' } }));
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'openai/gpt-5-mini', aiAssignmentRev: { increment: 1 } } }));
   });
   it('skips a listed model that doesn’t chat (an embedding model), for the bot and the check model alike, asking each once', async () => {
     db.bot.findUnique.mockResolvedValue({ ...guide, aiModel: null });
@@ -188,7 +205,7 @@ describe('moveBotOffGoneModel', () => {
     chat.mockImplementation(async ({ model }: { model: string }) => (model === 'all-minilm' ? { ok: false, reason: 'other', message: 'not a chat model' } : { ok: true }));
     await moveBotOffGoneModel(key, 'b1');
     expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ model: 'qwen/qwen3-235b' }) }));
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'qwen/qwen3-235b' } }));
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'qwen/qwen3-235b', aiAssignmentRev: { increment: 1 } } }));
     expect(chat.mock.calls.map((call) => call[0].model)).toEqual(['openai/gpt-5-mini', 'all-minilm', 'qwen/qwen3-235b']);
     expect(chat).toHaveBeenCalledWith(expect.objectContaining({ kind: 'openrouter', address: 'https://openrouter.ai/api/v1', apiKey: 'sk-or-v1-abcdef1234' }));
   });
@@ -275,7 +292,7 @@ describe('moveBotOffGoneModel', () => {
     chat.mockReset().mockResolvedValue({ ok: true });
     expect(await moveBotOffGoneModel(toolless, guide.id)).toBe(true);
     expect(chat.mock.calls.map((call) => call[0].model)).toEqual(['openai/gpt-5-mini']);
-    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'openai/gpt-5-mini' } }));
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'openai/gpt-5-mini', aiAssignmentRev: { increment: 1 } } }));
   });
 
   it('asks the provider once for replies in flight at once that report the same 404', async () => {
@@ -368,7 +385,7 @@ describe('moveBotOffGoneModel, for a Brick', () => {
   it('moves the Brick to the first model the key still has, reading no lend, and tells its owner without naming a universe', async () => {
     expect(await moveBotOffGoneModel(key, brick.id)).toBe(true);
     expect(db.aiKeyLend.findUnique).not.toHaveBeenCalled();
-    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: brick.id, aiProviderRef: 'key-1', aiModel: 'meta-llama/llama-4-maverick' }, data: { aiModel: 'deepseek/deepseek-v4-flash' } });
+    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: brick.id, aiProviderRef: 'key-1', aiModel: 'meta-llama/llama-4-maverick' }, data: { aiModel: 'deepseek/deepseek-v4-flash', aiAssignmentRev: { increment: 1 } } });
     expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'maker', kind: 'ai-key-moved', title: 'Brick now replies with deepseek/deepseek-v4-flash', href: '/admin/you/ai-keys' });
     expect(notice.mock.calls[0][0].body).toBe('OpenRouter no longer has meta-llama/llama-4-maverick, so Brick moved to deepseek/deepseek-v4-flash on My OpenRouter.');
     // The run of refusals it had on the model it left is gone with it
@@ -377,11 +394,21 @@ describe('moveBotOffGoneModel, for a Brick', () => {
     expect(raw.mock.calls[0].slice(1)).toContain(brick.id);
   });
 
-  it('a failed cleanup of its refusals never undoes the move or the notice', async () => {
+  it('takes the keys that hold its run, and its own key, before the Brick’s row, and clears the run in the same transaction as the move (CodeRabbit on #1100)', async () => {
+    await moveBotOffGoneModel(key, brick.id);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    // The key lock names this Brick, the key it runs on and its owner
+    expect(lock.mock.calls[0].slice(1)).toEqual([brick.id, 'key-1', 'maker']);
+    const move = db.bot.updateMany.mock.invocationCallOrder[0];
+    expect(lock.mock.invocationCallOrder[0]).toBeLessThan(move);
+    expect(raw.mock.invocationCallOrder[0]).toBeGreaterThan(move);
+  });
+
+  it('a cleanup of its refusals that fails leaves the old choice: nothing is told, and the next report decides again', async () => {
     raw.mockRejectedValueOnce(new Error('db down'));
-    expect(await moveBotOffGoneModel(key, brick.id)).toBe(true);
-    expect(db.bot.updateMany).toHaveBeenCalled();
-    expect(notice).toHaveBeenCalledTimes(1);
+    // The transaction ended with the error (it rolls back the move on a real database), so the Brick is still on the old model
+    await expect(moveBotOffGoneModel(key, brick.id)).rejects.toThrow('db down');
+    expect(notice).not.toHaveBeenCalled();
   });
 
   it('counts the failure like any other when its model answers once asked again, so one 404 never marks the key Down', async () => {
@@ -404,7 +431,7 @@ describe('moveBotOffGoneModel, for a Brick', () => {
     expect(await moveBotOffGoneModel(key, brick.id)).toBe(true);
     // Nobody else leaves the key: a Brick shares its home with no other bot
     expect(moveBotsOffKey).not.toHaveBeenCalled();
-    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: brick.id, aiProviderRef: 'key-1', aiModel: brick.aiModel }, data: { aiProviderRef: 'universe-ai', aiModel: null } });
+    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: brick.id, aiProviderRef: 'key-1', aiModel: brick.aiModel }, data: { aiProviderRef: 'universe-ai', aiModel: null, aiAssignmentRev: { increment: 1 } } });
     expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'maker', kind: 'ai-key-moved', title: 'Brick moved to Universe AI', href: '/admin/you/ai-keys' });
     expect(notice.mock.calls[0][0].body).toBe('OpenRouter no longer has a model Brick can reply with on My OpenRouter, so Brick now replies on Universe AI.');
     expect(notice.mock.calls[0][0].dedupeKey).toMatch(new RegExp(`^models-gone:key-1:brick:${brick.id}:`));
