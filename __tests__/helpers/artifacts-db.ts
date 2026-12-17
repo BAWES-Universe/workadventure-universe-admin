@@ -103,6 +103,8 @@ function matches(row: Row, where: Row): boolean {
     }
     // A moment is the same moment, as in the real database, whichever object holds it
     if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
+    // A column the row does not carry is null, as in the database
+    if (expected === null) return row[key] === null || row[key] === undefined;
     return row[key] === expected;
   });
 }
@@ -223,6 +225,8 @@ const client: Row = {
       return { count: rows.length };
     },
   },
+  // The team Library's passes (lib/library-service.ts): the artifact tests make none, so an address that is no artifact pass is looked for here and not found
+  libraryPass: { findUnique: async () => null },
   artifactPass: {
     create: async ({ data }: Row) => {
       if (db.passes.some((pass) => pass.tokenHash === data.tokenHash)) throw new Error('unique violation');
@@ -255,6 +259,8 @@ const client: Row = {
       return { count: before - db.retired.length };
     },
   },
+  // The Library's own list of files whose write may not land: only the team Library writes it, and its tests use a real database
+  libraryPendingFile: { createMany: async () => ({ count: 0 }), findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
   // Holding a row is all the service asks of a query written out by hand
   $queryRaw: async () => [],
   // The advisory lock Discover takes before it moves a listing, and "no Discover setting for this artifact": nothing to move

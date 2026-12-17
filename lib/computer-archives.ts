@@ -262,12 +262,19 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
         // A return that claimed the Brick after this clean-up looked at the computer (the look above is long past when the clean-up was delayed) is reading the copies now. The Brick's row is read here FOR SHARE, in the same
         // transaction that takes the copy: a return that claims it later waits for this to end and reads the copies as they are then, one that claimed it before is seen as alive and nothing is taken. A row that
         // somebody else holds (a claim or a stop in the middle of its write) is not waited for (a clean-up is never worth a held transaction): this copy is left for the next clean-up
-        const claim = await tx.$queryRaw<Array<{ machine: string; pack_stage: string | null; pack_claimed_at: Date | null }>>`SELECT "machine", "pack_stage", "pack_claimed_at" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR SHARE SKIP LOCKED`;
+        const claim = await tx.$queryRaw<Array<{ machine: string; pack_stage: string | null; pack_claimed_at: Date | null; older_copy_used: boolean; restored_from: Date | null; returned_at: Date | null; files_save_began_at: Date | null }>>`SELECT "machine", "pack_stage", "pack_claimed_at", "older_copy_used", "restored_from", "returned_at", "files_save_began_at" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR SHARE SKIP LOCKED`;
         const returning = claim[0];
         if (!returning && (await tx.$queryRaw<Array<{ one: number }>>`SELECT 1 AS one FROM "brick_computers" WHERE "bot_id" = ${botId}`).length > 0) return -1;
         // A clean-up after a plain save is for a computer that is awake with its files (the save just ran): one that went cold, is being packed or is being brought back meanwhile keeps every copy it has (the older one is the
         // fallback when the newest fails as a copy)
         if (createdBefore && returning && (returning.machine === 'cold' || returning.machine === 'packing' || returning.machine === 'restoring')) return -1;
+        // The plain save that lets this clean-up take a cold copy must still be the computer's last word under THIS claim (the look that chose the Brick, or the save itself, is long past when a clean-up was delayed): a pack-away that kept
+        // the older copy as the second one and a return on it since means no plain save stands (the save began before that return, so the computer has files only that copy has). Nothing is taken then; a later save asks again
+        if (createdBefore && returning && !(returning.files_save_began_at && returning.returned_at && returning.files_save_began_at.getTime() > returning.returned_at.getTime() && returning.files_save_began_at.getTime() >= createdBefore.getTime())) return -1;
+        // A computer that came back from an OLDER copy lacks the files of the newer copies that return skipped (made after the copy it was restored from, no later than the return), whether or not a hold was written for them (an Orbit
+        // from before the holds, 0.5.7, brings a computer back on the second copy and writes none): a plain save made since holds the computer as it is, so it does not replace them. The copy the computer was restored from, and
+        // the ones before it, are on the computer already and go as always
+        if (returning && row.state === 'verified' && returning.older_copy_used && returning.restored_from && returning.returned_at && row.createdAt.getTime() > returning.restored_from.getTime() && row.createdAt.getTime() <= returning.returned_at.getTime()) return -1;
         if (returning && returning.machine === 'restoring' && returning.pack_stage === 'returning' && !!returning.pack_claimed_at && now.getTime() - returning.pack_claimed_at.getTime() < LIVE_CLAIM_MS) return -1;
         return tx.$executeRaw`UPDATE computer_archives SET state = 'superseded', deletion_since = COALESCE(deletion_since, ${now}) WHERE id = ${row.id} AND state = ${row.state}`;
       });
@@ -322,6 +329,21 @@ export async function holdArchives(botId: string, ids: string[], db: Pick<typeof
   if (next.length === 0) return;
   const value = { ids: next, at: new Date().toISOString() };
   await db.appSetting.upsert({ where: { key: coldHoldKey(botId) }, create: { key: coldHoldKey(botId), value }, update: { value } });
+}
+
+/**
+ * Holds the copies that a return on an OLDER copy skipped, for a return that wrote no hold (an Orbit from before the holds, 0.5.7: it sets `older_copy_used` and `restored_from`, nothing else). The copies skipped are the verified ones
+ * made after the copy the computer was restored from and no later than the return itself (a cold copy made after the return is of the computer as it was then, not a skipped one). Nothing is written when there are none.
+ * Called before the flag that says the return was on an older copy is cleared, so what the flag stood for is not lost with it. Throws when the hold cannot be written.
+ */
+export async function holdCopiesSkippedBy(botId: string, restoredFrom: Date, returnedAt: Date, db?: Pick<typeof prisma, 'appSetting' | 'computerArchive' | '$executeRaw'>): Promise<void> {
+  // One transaction (the caller's, or its own): the hold lock is kept from the look at the copies to the write, so what is read, merged and written is one step against every other writer of this Brick's hold
+  if (!db) return prisma.$transaction((tx) => holdCopiesSkippedBy(botId, restoredFrom, returnedAt, tx));
+  // The hold lock first, then the look: the copies are chosen as they are while nobody else writes or deletes under this Brick's hold (a lock taken after the look would leave a clean-up between the two)
+  await lockColdHold(db, botId);
+  const skipped = await db.computerArchive.findMany({ where: { botId, state: 'verified', createdAt: { gt: restoredFrom, lte: returnedAt } }, select: { id: true } });
+  if (skipped.length === 0) return;
+  await holdArchives(botId, skipped.map((row) => row.id), db);
 }
 
 /** A return restored this copy (its files are on the computer now): it is let go, and so is any held copy that is no longer a stored copy. The row goes when nothing is held. */
