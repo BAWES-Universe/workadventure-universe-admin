@@ -50,7 +50,7 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 7. A text-only version passes on the Discover check alone; a version with images stays `checking` after an eligible Discover verdict until the Picture check has passed, also when no Picture route is live; a refusal from either applies at once.
 8. A check that gave up (job `failed`, no verdict) makes the listing `cant_verify` for its current epoch, and only the consumer of failed jobs does it; a job that failed with a settled verdict never does.
 9. A pass that was applied and then re-decided under a higher claim replaces the applied verdict (same epoch, same job); a replay with a higher claim and the same verdict changes nothing and writes no second log row; a different epoch is refused.
-10. A Candidate's watching job on an `on_discover` listing finishes its check and logs its answer; a live job on that listing is stale.
+10. A Candidate's watching job on an `on_discover` listing finishes its check and logs its answer; a live job on that listing is stale, except one asking again for a verdict this engine wrote for the same fingerprint (a promote or roll back: see "Replacing an applied verdict"), which is let through.
 
 ### Which listings the gate accepts, and how the engine's queue relates to the listing core's check fields
 
@@ -61,7 +61,7 @@ Discover, but its listing is in `checking`, and it is not shown until a verdict 
 the states the gate accepts are pinned here:
 
 `load` and `recheck` are both asked with the purpose of the job (`live` or `shadow`), and answer the same way for the same purpose: a Candidate's
-watching job that was allowed to read a version is not made stale by the re-check just before it logs its answer, and a live job is.
+watching job that was allowed to read a version is not made stale by the re-check just before it logs its answer, and a live job is (unless it is the replacement case in the table below).
 
 | Listing state | `load` / `recheck.eligible` live | `load` / `recheck.eligible` shadow | Why |
 | --- | --- | --- | --- |
@@ -107,7 +107,7 @@ How the two queues relate (nothing here is wired yet, `denyAllGate` still is):
      a new epoch). A job that ended `failed` WITH a settled verdict is a hand-over that gave up: that is not `cant_verify`; asking for the version again
      (`engine.enqueue`) hands the same verdict over again without asking the route.
   4. **Replacing an applied verdict** (next section).
-- A job whose listing left `checking` (unpublished, a new version, a hold, a new epoch) is stale: its fingerprint no longer matches on
+- A job whose listing left `checking` (unpublished, a new version, a hold, a new epoch) is stale, except a job asking again for an engine-written verdict of the same fingerprint (the replacement path above): its fingerprint no longer matches on
   `recheck`, and nothing is written.
 
 #### Replacing an applied verdict
