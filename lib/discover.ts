@@ -1381,6 +1381,21 @@ function staleSql(): Prisma.Sql {
   return Prisma.sql`(l."state" IN ('on_discover', 'checking') AND ${reachedSql(Prisma.sql`h."released_at" IS NOT NULL AND COALESCE(h."released_gen", 1) > COALESCE(l."asked_gen", 0)`, false)})`;
 }
 
+/** Shared read guard for listings, card hydration and collection entries. Add projections, never loosen these checks. */
+export function discoverListingSql(now: Date): Prisma.Sql {
+  return Prisma.sql`
+    FROM "discover_listings" l
+    JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover"
+    LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
+    LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
+    LEFT JOIN "bots" b ON b."id" = t."bot_id"
+    LEFT JOIN "discover_shelves" sh ON sh."id" = ${CHOSEN_SHELF_SQL} AND sh."retired_at" IS NULL
+    WHERE l."state" = 'on_discover' AND l."listed_at" IS NOT NULL
+      AND ${stillEligibleSql(now)}
+      AND ${notHeldSql()}
+      AND NOT ${staleSql()}`;
+}
+
 /**
  * What is On Discover, newest first, for New or for one shelf. The item is read AGAIN here: a listing is shown only while its version is the
  * published one, the setting is on, and the item is open (an artifact: owned by a person, open by link or Public, its version there, not run
@@ -1393,16 +1408,7 @@ export async function listOnDiscover(options: ListOptions, now: Date = new Date(
   const after = options.after ? Prisma.sql`AND (l."listed_at", l."id") < (${options.after.listedAt}, ${options.after.listingId})` : Prisma.empty;
   const rows = await prisma.$queryRaw<Array<{ listing_id: string; artifact_id: string | null; brick_template_id: string | null; version_number: number; listed_at: Date; shelf_id: string | null }>>(Prisma.sql`
     SELECT l."id" AS listing_id, i."artifact_id", i."brick_template_id", l."version_number", l."listed_at", sh."id" AS shelf_id
-    FROM "discover_listings" l
-    JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover"
-    LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
-    LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
-    LEFT JOIN "bots" b ON b."id" = t."bot_id"
-    LEFT JOIN "discover_shelves" sh ON sh."id" = ${CHOSEN_SHELF_SQL} AND sh."retired_at" IS NULL
-    WHERE l."state" = 'on_discover' AND l."listed_at" IS NOT NULL
-      AND ${stillEligibleSql(now)}
-      AND ${notHeldSql()}
-      AND NOT ${staleSql()}
+    ${discoverListingSql(now)}
       ${onShelf}
       ${after}
     ORDER BY l."listed_at" DESC, l."id" DESC
