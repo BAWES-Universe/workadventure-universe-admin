@@ -1,9 +1,9 @@
 -- The team Library of a Universe: team copies of one exact version of an artifact, their versions, shelves and member openings.
 --
 -- The whole file runs inside a 5 s lock limit, set first and cleared last (as migrations 233 to 242 do): the foreign keys lock `universes` and
--- `users` (SHARE ROW EXCLUSIVE: nothing can write to them while the lock is held), and the new column of `artifact_retired_files` needs its
--- ACCESS EXCLUSIVE lock. Without the limit, one long transaction on any of those tables makes the deploy wait with no end while every write to
--- `users` (sign-in, profile) queues behind it. When a lock cannot be had in 5 s the file is undone as a whole and nothing is left half done:
+-- `users` (SHARE ROW EXCLUSIVE: nothing can write to them while the lock is held). Without the limit, one long transaction on either of them
+-- makes the deploy wait with no end while every write to `users` (sign-in, profile) queues behind it. No existing table is altered: the shared
+-- list of old files (artifact_retired_files) only gets a trigger's inserts, never a new column, so an older Orbit reads it exactly as before. When a lock cannot be had in 5 s the file is undone as a whole and nothing is left half done:
 -- `prisma migrate resolve --rolled-back 20261217070000_team_library`, then deploy again in a quieter moment.
 SET lock_timeout = '5s';
 
@@ -40,6 +40,7 @@ CREATE TABLE "library_item_versions" (
     "file_key" VARCHAR(255) NOT NULL,
     "size_bytes" INTEGER NOT NULL,
     "media" JSONB NOT NULL DEFAULT '[]',
+    "media_keys" TEXT[] DEFAULT ARRAY[]::TEXT[],
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "library_item_versions_pkey" PRIMARY KEY ("id")
@@ -91,6 +92,12 @@ CREATE UNIQUE INDEX "library_items_universe_id_source_artifact_id_key" ON "libra
 
 -- CreateIndex
 CREATE INDEX "library_item_versions_added_by_id_idx" ON "library_item_versions"("added_by_id");
+
+-- CreateIndex
+CREATE INDEX "library_item_versions_file_key_idx" ON "library_item_versions"("file_key");
+
+-- CreateIndex
+CREATE INDEX "library_item_versions_media_keys_idx" ON "library_item_versions" USING GIN ("media_keys");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "library_item_versions_item_id_number_key" ON "library_item_versions"("item_id", "number");
@@ -146,19 +153,37 @@ ALTER TABLE "library_passes" ADD CONSTRAINT "library_passes_item_id_fkey" FOREIG
 -- AddForeignKey
 ALTER TABLE "library_passes" ADD CONSTRAINT "library_passes_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
--- A team copy's files leave the bucket through the same list the "Just you" files use (artifact_retired_files), which a restart
--- never forgets: whatever removes a version row, a delete, a cascade from the item or from the whole Universe, lists its page and
--- its media here in the same statement, so no file is left behind by a race or by a bucket that was down.
--- Files whose write may or may not have landed (the connection dropped as it ended) are listed too, but not to be removed before
--- not_before, and never if a team copy's version names them by then. A file that is listed because its version row went has none.
-ALTER TABLE "artifact_retired_files" ADD COLUMN "not_before" TIMESTAMP(3);
+-- Files whose write may or may not have landed (a team copy is added or updated: its page and media are written to the bucket BEFORE the
+-- database row, and the connection can drop as the row commits). Each such file is listed here before it is written, with the time before
+-- which it is left alone (an hour: far past any commit still in flight); a write that lands deletes its rows, and a pass that finds one that
+-- is due leaves any file a team copy's version names and removes the rest. A separate table, never the shared list below: an Orbit from
+-- before this one reads that list and removes whatever is in it, and must never be able to remove the page of a committed team copy.
+-- CreateTable
+CREATE TABLE "library_pending_files" (
+    "key" VARCHAR(255) NOT NULL,
+    "not_before" TIMESTAMP(3) NOT NULL,
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
+    CONSTRAINT "library_pending_files_pkey" PRIMARY KEY ("key")
+);
+
+-- CreateIndex
+CREATE INDEX "library_pending_files_not_before_idx" ON "library_pending_files"("not_before");
+
+-- A deleted team copy's files leave the bucket through the same list the "Just you" files use (artifact_retired_files), which a restart
+-- never forgets: whatever removes a version row, a delete, a cascade from the item or from the whole Universe, lists its page and
+-- its media here in the same statement, so no file is left behind by a race or by a bucket that was down. The key of a version is never
+-- used by another one, so a listed key is one nobody names any more.
 CREATE FUNCTION "library_retire_version_files"() RETURNS trigger AS $$
 BEGIN
-  INSERT INTO "artifact_retired_files" ("key") VALUES (OLD."file_key") ON CONFLICT ("key") DO UPDATE SET "not_before" = NULL;
+  INSERT INTO "artifact_retired_files" ("key") VALUES (OLD."file_key") ON CONFLICT ("key") DO NOTHING;
   INSERT INTO "artifact_retired_files" ("key")
-    SELECT DISTINCT entry ->> 'key' FROM jsonb_array_elements(OLD."media") AS entry WHERE entry ->> 'key' IS NOT NULL
-    ON CONFLICT ("key") DO UPDATE SET "not_before" = NULL;
+    SELECT DISTINCT listed FROM (
+      SELECT unnest(OLD."media_keys") AS listed
+      UNION ALL
+      SELECT entry ->> 'key' FROM jsonb_array_elements(OLD."media") AS entry
+    ) AS keys WHERE listed IS NOT NULL
+    ON CONFLICT ("key") DO NOTHING;
   RETURN OLD;
 END;
 $$ LANGUAGE plpgsql;

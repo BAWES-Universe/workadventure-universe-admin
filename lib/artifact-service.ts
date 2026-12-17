@@ -480,11 +480,15 @@ const failureCode = (error: unknown): string => (typeof (error as { code?: unkno
  * Anything after the write (reading it back, clearing old artifacts) must stay outside, or an error there would delete
  * the files of a version that is already committed.
  *
- * `committed` is for a caller whose write can land while its answer is lost (the connection drops as it ends): it asks the
- * database whether the files are named by a row now. If they are, the write landed and the files stay; if the database cannot
- * say, they stay too (a file nobody names costs a little room in the bucket, at an address nobody was given). Only when the
- * database says they are not named, or the files never got as far as the write, are they removed, and a removal the bucket
- * refuses is then listed (artifact_retired_files) to be tried again, because nothing will ever name them.
+ * `committed` is for a caller whose write can land while its answer is lost (the connection drops as it ends) and whose files are
+ * a team's: nothing may ever take them away on a guess, and nothing may leave them behind either. So every file is listed
+ * (library_pending_files, with the time before which it is left alone) BEFORE the first byte is written, and the write that lands
+ * deletes the rows with the version it creates. A process that dies anywhere in between leaves the rows, and the pass that removes
+ * old files finds them once their time is up and removes the files that no version names. When the answer to the write is lost,
+ * `committed` asks the database whether a row names the page now: if so the files stay, and if the database cannot say they stay
+ * too (the rows will be looked at again); only when it says they are not named, or the files never got as far as the write, are they
+ * removed. This list is not the shared one (artifact_retired_files): an Orbit from before the Library empties that one without asking
+ * what a team copy names.
  */
 export async function storing<T>(
   files: ArtifactFiles,
@@ -496,7 +500,13 @@ export async function storing<T>(
   options: { committed?: (error: unknown) => Promise<boolean> } = {},
 ): Promise<T> {
   const keys = [fileKey, ...media.files.map((file) => file.key)];
+  const team = options.committed !== undefined;
+  // Written down first: if this cannot be, nothing has been stored and nothing is left behind
+  if (team) await prisma.libraryPendingFile.createMany({ data: keys.map((key) => ({ key, notBefore: new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS) })), skipDuplicates: true });
+  // A row left behind costs nothing: the pass that removes old files finds a file a version names and drops the row
+  const unlist = () => (team ? prisma.libraryPendingFile.deleteMany({ where: { key: { in: keys } } }).then(() => undefined, (listing: unknown) => console.error('Could not clear the list of a team copy’s new files:', fileTag(fileKey), failureCode(listing))) : Promise.resolve());
   let writing = false;
+  let done: T;
   try {
     // Every write settles before anything is cleared: one that lands after the clean-up would stay in the bucket for good
     const stored = await Promise.allSettled([
@@ -507,39 +517,37 @@ export async function storing<T>(
     const failed = stored.find((result): result is PromiseRejectedResult => result.status === 'rejected');
     if (failed) throw failed.reason;
     writing = true;
-    return await write();
+    done = await write();
   } catch (error) {
     let neverNamed = !writing;
     if (writing && options.committed) {
       let landed: boolean | null = null;
-      let asked = false;
       try {
         landed = await options.committed(error);
-        asked = true;
       } catch {
+        // Nobody can tell yet: the files stay, and their rows (written before anything was stored) bring them back to be looked at after
+        // UNKNOWN_OUTCOME_WAIT_MS, when a write that was going to land has landed
         console.error('Could not tell whether a write landed, so its files are kept for now:', fileTag(fileKey));
       }
-      if (!asked) {
-        // Nobody can tell yet. The files stay, and are listed to be looked at again after UNKNOWN_OUTCOME_WAIT_MS: by then a write
-        // that was going to land has landed, and the pass that removes them leaves alone any that a row names (see retireFiles), so
-        // a copy that did land never loses its files and one that did not stops costing room in the bucket
-        const after = new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS);
-        await prisma.artifactRetiredFile
-          .createMany({ data: keys.map((key) => ({ key, notBefore: after })), skipDuplicates: true })
-          .catch((listing: unknown) => console.error('Could not list files whose write may or may not have landed:', fileTag(fileKey), failureCode(listing)));
-      }
+      if (landed === true) await unlist();
       // The write landed, or nobody can tell: the files stay
       if (landed !== false) throw error;
       neverNamed = true;
     }
+    let removed = true;
     await files.remove(keys).catch(async () => {
-      if (!neverNamed) return;
+      removed = false;
+      // A team's files stay listed (above); the others are listed now, because nothing will ever name them
+      if (!neverNamed || team) return;
       await prisma.artifactRetiredFile
         .createMany({ data: keys.map((key) => ({ key })), skipDuplicates: true })
         .catch((listing: unknown) => console.error('Could not list files that no write names:', fileTag(fileKey), failureCode(listing)));
     });
+    if (removed) await unlist();
     throw error;
   }
+  await unlist();
+  return done;
 }
 
 /** Every file of these versions in the bucket: the page and the media beside it. */
@@ -1297,40 +1305,45 @@ const RETIRE_BATCH = 500;
 export const UNKNOWN_OUTCOME_WAIT_MS = 60 * 60_000;
 const RETIRE_MAX_BATCHES = 8;
 
-/** Which of these keys a team copy's version names, as its page or as one of its media. */
+/** Which of these keys a team copy's version names, as its page or as one of its media (both by index: file_key, and the GIN list media_keys). */
 async function namedByTeamCopies(keys: string[]): Promise<Set<string>> {
   const library = keys.filter((key) => key.startsWith('library/'));
   if (library.length === 0) return new Set();
   const rows = await prisma.$queryRaw<{ key: string }[]>`
-    SELECT file_key AS key FROM library_item_versions WHERE file_key = ANY(${library})
+    SELECT file_key AS key FROM library_item_versions WHERE file_key = ANY(${library}::text[])
     UNION
-    SELECT file->>'key' AS key FROM library_item_versions, jsonb_array_elements(media) AS file WHERE file->>'key' = ANY(${library})`;
+    SELECT file AS key FROM library_item_versions, unnest(media_keys) AS file WHERE media_keys && ${library}::text[] AND file = ANY(${library}::text[])`;
   return new Set(rows.map((row) => row.key));
 }
 
 /**
- * Removes the files whose addresses were handed out before their artifact became "Just you", and those of deleted team copies (the
- * database lists them as the version rows go, library_retire_version_files). They are listed in the
- * database, not in memory, so a restart never forgets one: a file stays listed until the bucket has removed it.
+ * Removes the files whose addresses were handed out before their artifact became "Just you", those of deleted team copies (the
+ * database lists them as the version rows go, library_retire_version_files) and those of team copies whose write never landed
+ * (library_pending_files, once their time is up and only when no version names them). They are listed in the database, not in
+ * memory, so a restart never forgets one: a file stays listed until the bucket has removed it.
  */
 export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_BATCHES): Promise<void> {
   for (let batch = 0; batch < maxBatches; batch++) {
-    // Only what is due: a file listed for later (a write whose outcome was unknown) waits for its time
-    const rows = await prisma.artifactRetiredFile.findMany({ where: { OR: [{ notBefore: null }, { notBefore: { lte: ctx.now } }] }, orderBy: { createdAt: 'asc' }, take: RETIRE_BATCH });
-    if (rows.length === 0) return;
-    const listed = rows.map((row) => row.key);
-    // A file that a team copy's version names is not removed, whatever listed it: its write did land after all
-    const named = await namedByTeamCopies(listed);
-    const keys = listed.filter((key) => !named.has(key));
+    const rows = await prisma.artifactRetiredFile.findMany({ orderBy: { createdAt: 'asc' }, take: RETIRE_BATCH });
+    // A file that a team copy's version names is not removed, whatever listed it (and its row is left alone: only what the bucket let go of is forgotten)
+    const named = await namedByTeamCopies(rows.map((row) => row.key));
+    const keys = rows.map((row) => row.key).filter((key) => !named.has(key));
+    const pending = await prisma.libraryPendingFile.findMany({ where: { notBefore: { lte: ctx.now } }, orderBy: { notBefore: 'asc' }, take: RETIRE_BATCH });
+    const pendingNamed = await namedByTeamCopies(pending.map((row) => row.key));
+    const pendingKeys = pending.map((row) => row.key).filter((key) => !pendingNamed.has(key));
+    if (rows.length === 0 && pending.length === 0) return;
     try {
-      if (keys.length > 0) await ctx.files.remove(keys);
+      const gone = [...keys, ...pendingKeys];
+      if (gone.length > 0) await ctx.files.remove(gone);
     } catch (error) {
       // Never the bucket's own words: it names the first file it refused, and a deleted team copy's key is the public address of its file
-      console.error('Could not remove the old files of a private artifact, will try again:', failureCode(error), `${keys.length} file(s)`);
+      console.error('Could not remove the old files of a private artifact, will try again:', failureCode(error), `${keys.length + pendingKeys.length} file(s)`);
       return;
     }
-    await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: listed } } });
-    if (rows.length < RETIRE_BATCH) return;
+    if (keys.length > 0) await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: keys } } });
+    // Removed, or named by a version after all (its write landed): either way there is nothing left to wait for
+    if (pending.length > 0) await prisma.libraryPendingFile.deleteMany({ where: { key: { in: pending.map((row) => row.key) } } });
+    if (rows.length < RETIRE_BATCH && pending.length < RETIRE_BATCH) return;
   }
 }
 

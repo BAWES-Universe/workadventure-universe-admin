@@ -24,6 +24,9 @@ export const libraryAddSchema = z.object({ universeId: id, person: personSchema,
 
 export const libraryItemSchema = z.object({ person: personSchema, version: versionNumber.nullish() }).strict();
 
+/** Update team copy names the version it brings in: the one the person was looking at, never "whatever is latest when the server reads it". */
+export const libraryUpdateSchema = z.object({ person: personSchema, version: versionNumber }).strict();
+
 export const libraryPersonSchema = z.object({ person: personSchema }).strict();
 
 export const libraryShelvesSchema = z.object({ universeId: id, person: personSchema }).strict();

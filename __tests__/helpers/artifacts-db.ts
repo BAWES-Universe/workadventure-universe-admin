@@ -259,6 +259,8 @@ const client: Row = {
       return { count: before - db.retired.length };
     },
   },
+  // The Library's own list of files whose write may not land: only the team Library writes it, and its tests use a real database
+  libraryPendingFile: { createMany: async () => ({ count: 0 }), findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
   // Holding a row is all the service asks of a query written out by hand
   $queryRaw: async () => [],
   // The advisory lock Discover takes before it moves a listing, and "no Discover setting for this artifact": nothing to move

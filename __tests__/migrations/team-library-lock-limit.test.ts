@@ -2,7 +2,8 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 
 /**
- * The team Library migration locks `users` and `universes` (its foreign keys) and `artifact_retired_files` (a new column) in one transaction.
+ * The team Library migration locks `users` and `universes` (its foreign keys) in one transaction. It changes no existing table: the shared list
+ * of old files only receives a trigger's inserts (an older Orbit reads it as before).
  * Without a lock limit a long transaction on any of them makes the deploy wait with no end while every write to `users` queues behind it
  * (measured by the Opus read of #1099: 15 s with `UPDATE users` blocked). Migrations 233 to 242 set `lock_timeout = '5s'` around such statements,
  * and so must this one: set before the first statement, cleared after the last (after the last foreign key and the trigger), and never
@@ -59,7 +60,6 @@ describe('the team Library migration (245) lock limit', () => {
     // After the last foreign key, which locks the tables it points at, and after the trigger
     expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.lastIndexOf('ADD CONSTRAINT'));
     expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.indexOf('CREATE TRIGGER'));
-    expect(sql.lastIndexOf('RESET lock_timeout;')).toBeGreaterThan(sql.indexOf('ALTER TABLE "artifact_retired_files"'));
   });
 
   it('never changes the limit in between', () => {
@@ -67,13 +67,19 @@ describe('the team Library migration (245) lock limit', () => {
     expect(middle.filter(changesLimit)).toEqual([]);
   });
 
-  it('has every locking statement inside the limit (the foreign keys to users and universes, the column of artifact_retired_files, the trigger)', () => {
+  it('has every locking statement inside the limit (the foreign keys to users and universes, the Library’s own list of files, the trigger)', () => {
     expect(withoutLimit(sql)).toEqual([]);
     const locking = statementsOf(sql).filter(takesLock);
     expect(locking.some((statement) => statement.includes('REFERENCES "users"'))).toBe(true);
     expect(locking.some((statement) => statement.includes('REFERENCES "universes"'))).toBe(true);
-    expect(locking.some((statement) => statement.includes('ALTER TABLE "artifact_retired_files" ADD COLUMN "not_before"'))).toBe(true);
+    expect(locking.some((statement) => statement.startsWith('CREATE TABLE "library_pending_files"'))).toBe(true);
     expect(locking.some((statement) => statement.startsWith('CREATE TRIGGER'))).toBe(true);
+  });
+
+  it('alters no table that already exists (the shared list of old files gets no column: an older Orbit must read it as before)', () => {
+    const alters = statementsOf(sql).filter((statement) => /^ALTER TABLE/i.test(statement) && !/^ALTER TABLE "library_[a-z_]+" ADD CONSTRAINT/.test(statement));
+    expect(alters).toEqual([]);
+    expect(sql).not.toMatch(/ALTER TABLE "artifact_retired_files"/);
   });
 
   it('tells the deployer how to roll it back', () => {

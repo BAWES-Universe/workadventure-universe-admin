@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { clearOffered } from '@/lib/ownership-offer-ends';
 import { retireLibraryFiles } from '@/lib/library-service';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { wokaLayersFor } from '@/lib/woka-avatar';
@@ -371,7 +372,18 @@ export async function DELETE(
     
     // A waiting ownership offer goes with the universe; the card that offered it to someone goes too
     const pendingOffer = await prisma.ownershipOffer.findUnique({ where: { universeId: id }, select: { id: true, toUserId: true } });
-    await deleteWithHiddenBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: { id } }));
+    // An owner's own session deletes only while it is STILL the owner, in the very statement that deletes (the check above can be a moment old:
+    // an ownership offer accepted since then would otherwise let this request delete the successor's Universe, with its team Library and every
+    // version in it). Super admins and the admin token may delete any.
+    const mustStillOwn = userId !== null && !isAdminToken && !isSuperAdminSession;
+    try {
+      await deleteWithHiddenBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }));
+    } catch (error) {
+      if (mustStillOwn && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+      }
+      throw error;
+    }
     // Its team Library went with it, and the database listed the files of every team copy for removal as the rows went: take them out
     // of the bucket now (never a reason to fail the deletion; whatever the bucket does not remove stays listed for the next pass)
     await retireLibraryFiles();

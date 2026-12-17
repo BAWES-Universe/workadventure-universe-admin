@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles } from '@/lib/artifact-storage';
 import { getServerLimits } from '@/lib/bot-limits';
+import { MAX_COPY_DEPTH } from '@/lib/discover';
 import {
   ArtifactError,
   MAX_NAME_LENGTH,
@@ -354,8 +355,8 @@ async function ownsWholeChain(source: { id: string; ownerId: string | null; copi
   for (let hops = 0; current; hops++) {
     if (current.ownerId !== userId) return false;
     if (current.copiedFromId === null) return true;
-    // A cycle, or a chain longer than anyone makes: not proven
-    if (hops >= 10 || seen.has(current.copiedFromId)) return false;
+    // A cycle, or a chain longer than the one Universe follows everywhere else (MAX_COPY_DEPTH): not proven
+    if (hops >= MAX_COPY_DEPTH || seen.has(current.copiedFromId)) return false;
     seen.add(current.copiedFromId);
     current = await prisma.artifact.findUnique({ where: { id: current.copiedFromId }, select: { ownerId: true, copiedFromId: true } });
   }
@@ -402,7 +403,7 @@ async function requireAskedByThem(source: { id: string; copiedFromId: string | n
   const seen = new Set<string>([source.id]);
   let next = source.copiedFromId;
   for (let hops = 0; next; hops++) {
-    if (hops >= 10 || seen.has(next)) throw refuse();
+    if (hops >= MAX_COPY_DEPTH || seen.has(next)) throw refuse();
     seen.add(next);
     const ancestor: { id: string; copiedFromId: string | null } | null = await prisma.artifact.findUnique({ where: { id: next }, select: { id: true, copiedFromId: true } });
     // An origin that is gone cannot be shown to be yours (ownsWholeChain says the same)
@@ -497,6 +498,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
                 fileKey,
                 sizeBytes: row.sizeBytes,
                 media: media.files as unknown as Prisma.InputJsonValue,
+                mediaKeys: media.files.map((file) => file.key),
               },
             },
             ...(input.shelfId ? { shelfItems: { create: { shelfId: input.shelfId, position } } } : {}),
@@ -522,8 +524,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
 export interface UpdateInput {
   itemId: string;
   person: Person;
-  /** The version of the personal artifact to bring in; its latest when left out. */
-  version?: number | null;
+  /** The version of the personal artifact to bring in: always the one the person chose, never "whatever is latest when the server looks". */
+  version: number;
 }
 
 /**
@@ -541,8 +543,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
     throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
   }
   if (source.kind !== item.kind) throw new ArtifactError('original_changed_kind', 422, 'The original is not the same kind of thing any more.');
-  const sourceVersion = input.version ?? source.latestVersion;
-  const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
+  const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: input.version } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
   const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } }, select: { sourceVersion: true } });
@@ -574,6 +575,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           fileKey,
           sizeBytes: row.sizeBytes,
           media: media.files as unknown as Prisma.InputJsonValue,
+          mediaKeys: media.files.map((file) => file.key),
         },
       });
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
@@ -637,6 +639,10 @@ export async function openTeamCopy(itemId: string, person: Person, version?: num
     const expiresAt = new Date(now.getTime() + libraryPassLifeMs());
     try {
       await prisma.$transaction(async (tx) => {
+        // Two openings by the same person of the same item take turns: each one counts the passes the other has already made before it
+        // keeps the newest few, so a crowd of reloads never leaves more than MAX_OPEN_PASSES addresses valid. (Taken before the item's
+        // row below; nothing takes them the other way round.)
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`library-pass:${item.id}:${who.id}`}, 0))`;
         // The item's row is held (shared) while its pass is made, and a withdrawal writes that row before it clears the passes: so a
         // pass is either made before the withdrawal and cleared by it, or sees the item withdrawn and is not made
         const [held] = await tx.$queryRaw<{ withdrawn: boolean }[]>`SELECT (withdrawn_at IS NOT NULL) AS withdrawn FROM library_items WHERE id = ${item.id} FOR SHARE`;
@@ -763,18 +769,27 @@ export async function readTeamCopyForBrick(input: { itemId: string; person: Pers
 export async function withdrawTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView }> {
   const { item, who, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
-  await prisma.$transaction([
-    prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { withdrawnAt: ctx.now, withdrawnById: who.id } }),
-    prisma.libraryPass.deleteMany({ where: { itemId: item.id } }),
-  ]);
-  return { item: viewOf(await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE })) };
+  // The answer is read in the transaction that wrote it: a restore, or a delete, that comes a moment later changes what the item is,
+  // not what this withdrawal did
+  const left = await prisma.$transaction(async (tx) => {
+    await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { withdrawnAt: ctx.now, withdrawnById: who.id } });
+    await tx.libraryPass.deleteMany({ where: { itemId: item.id } });
+    return tx.libraryItem.findUnique({ where: { id: item.id }, include: ITEM_INCLUDE });
+  });
+  // Deleted before this began: it is not there to withdraw
+  if (!left) throw notFound();
+  return { item: viewOf(left) };
 }
 
 export async function restoreTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView }> {
   const { item, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
-  await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: { not: null } }, data: { withdrawnAt: null, withdrawnById: null } });
-  return { item: viewOf(await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE })) };
+  const left = await prisma.$transaction(async (tx) => {
+    await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: { not: null } }, data: { withdrawnAt: null, withdrawnById: null } });
+    return tx.libraryItem.findUnique({ where: { id: item.id }, include: ITEM_INCLUDE });
+  });
+  if (!left) throw notFound();
+  return { item: viewOf(left) };
 }
 
 /** Removes a team copy for good, with all its versions and files. The personal artifact it was copied from is not touched. */
@@ -1020,9 +1035,14 @@ export async function serveLibraryFile(request: PrivateFileRequest, ctx: Context
       'Content-Type': fileTypeOf(kind).contentType,
       'Content-Security-Policy': kind === 'svg' ? drawingPolicy() : pagePolicy(passFolderAddress(request.token, number)),
     };
+    // A pass nobody has used yet is claimed only once the page has been read: a storage failure here leaves it unclaimed, so the same address
+    // works again when storage is back (the cookie that the claim hands out would never have reached the browser). One already claimed needs
+    // its cookie first, and nothing is read for a request that does not have it.
+    const fresh = pass.redeemedAt === null;
+    const early = fresh ? await files.get(row.fileKey) : null;
     const cookie = await tieToBrowser(pass, request, tokenHash, now, libraryPassStore);
     if (cookie) headers['Set-Cookie'] = cookie;
-    return { status: 200, headers, body: await files.get(row.fileKey) };
+    return { status: 200, headers, body: early ?? (await files.get(row.fileKey)) };
   }
 
   const media = mediaOf(row).find((file) => file.name === request.name);

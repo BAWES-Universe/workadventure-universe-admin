@@ -333,11 +333,21 @@ model ArtifactPass {
 model ArtifactRetiredFile {
   key       String    @id @db.VarChar(255)
   createdAt DateTime  @default(now()) @map("created_at")
-  /// Not to be removed before this time (a team copy's files whose write may or may not have landed); null = due now.
-  notBefore DateTime? @map("not_before")
 
   @@index([createdAt])
   @@map("artifact_retired_files")
+}
+
+/// Files of a team copy whose write may or may not land (they are written to the bucket before the database row): listed BEFORE they are
+/// written, deleted by the write that lands, removed after notBefore when no version names them. Never the list above, which an older Orbit
+/// empties without asking what a team copy names.
+model LibraryPendingFile {
+  key       String   @id @db.VarChar(255)
+  notBefore DateTime @map("not_before")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([notBefore])
+  @@map("library_pending_files")
 }
 
 // The team Library of a Universe: copies of one exact version of an artifact that its members share with each other. A team
@@ -391,6 +401,8 @@ model LibraryItemVersion {
   fileKey       String   @map("file_key") @db.VarChar(255)
   sizeBytes     Int      @map("size_bytes")
   media         Json     @default("[]")
+  // The keys of `media` as a list the database can look up (which version names this file?): always written with `media`, from the same files
+  mediaKeys     String[] @default([]) @map("media_keys")
   createdAt     DateTime @default(now()) @map("created_at")
 
   item    LibraryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
@@ -398,6 +410,8 @@ model LibraryItemVersion {
 
   @@unique([itemId, number])
   @@index([addedById])
+  @@index([fileKey])
+  @@index([mediaKeys], type: Gin)
   @@map("library_item_versions")
 }
 
