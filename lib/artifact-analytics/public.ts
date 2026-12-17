@@ -5,7 +5,7 @@ import { getSessionData } from '@/lib/auth-token';
 import { isSessionId } from '@/lib/session-store';
 import { isBotIdentifier } from '@/lib/bot-visitor';
 import { prisma } from '@/lib/db';
-import { afterAction, recordArtifact } from './record';
+import { afterAction, optedOut, recordArtifact } from './record';
 
 type Outcome = number | 'gone' | 'broken';
 
@@ -46,16 +46,17 @@ export async function measurePublicPage(artifactId: string, outcome: Outcome) {
     const authorization = request.get('authorization');
     const bearer = authorization?.startsWith('Bearer ') ? authorization.slice('Bearer '.length).trim() : '';
     const sessionId = isSessionId(bearer) ? bearer : null;
+    const doNotTrack = optedOut(request);
     const openedAt = Date.now();
     const openingId = randomUUID();
     afterAction(async () => {
       if (typeof outcome !== 'number') {
-        await recordArtifact({ name: 'artifact_open_refused', reason: outcome === 'gone' ? 'not_found' : 'other' }, null, openedAt);
+        await recordArtifact({ name: 'artifact_open_refused', reason: outcome === 'gone' ? 'not_found' : 'other' }, null, openedAt, doNotTrack);
       } else if (kind === 'preview') {
-        await recordArtifact({ name: 'artifact_preview', artifactId, version: outcome }, null, openedAt);
+        await recordArtifact({ name: 'artifact_preview', artifactId, version: outcome }, null, openedAt, doNotTrack);
       } else {
         const { viewer, userId } = await publicViewer(artifactId, sessionId);
-        await recordArtifact({ name: 'artifact_opened', surface: 'public', artifactId, version: outcome, viewer, openingId }, userId, openedAt);
+        await recordArtifact({ name: 'artifact_opened', surface: 'public', artifactId, version: outcome, viewer, openingId }, userId, openedAt, doNotTrack);
       }
     });
   } catch {

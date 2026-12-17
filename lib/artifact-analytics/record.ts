@@ -16,6 +16,11 @@ export function afterAction(work: () => Promise<void>): void {
   }
 }
 
-export async function recordArtifact(event: ArtifactEvent, userId: string | null, occurredAt: number): Promise<void> {
-  captureArtifact(event, userId, occurredAt);
+/** The browser's own request not to be tracked: Do Not Track, or Global Privacy Control. Both are honoured by sending nothing to PostHog. */
+export function optedOut(request: Pick<Headers, 'get'>): boolean {
+  return request.get('dnt')?.trim() === '1' || request.get('sec-gpc')?.trim() === '1';
+}
+
+export async function recordArtifact(event: ArtifactEvent, userId: string | null, occurredAt: number, doNotTrack = false): Promise<void> {
+  captureArtifact(event, userId, occurredAt, doNotTrack);
 }

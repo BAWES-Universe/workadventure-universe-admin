@@ -16,6 +16,8 @@ interface Before {
 
 export interface Observation {
   id: string;
+  /** The request carried Do Not Track or Global Privacy Control: nothing is sent to PostHog for it. */
+  optedOut?: boolean;
   before?: Before;
 }
 

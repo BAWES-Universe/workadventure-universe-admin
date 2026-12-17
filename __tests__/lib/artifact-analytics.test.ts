@@ -1,6 +1,6 @@
 import { createHmac, hkdfSync, randomUUID } from 'node:crypto';
 import { artifactEventSchema, captureArtifact, type ArtifactEvent } from '@/lib/artifact-analytics/events';
-import { artifactHash } from '@/lib/artifact-analytics/identity';
+import { artifactHash, personHash } from '@/lib/artifact-analytics/identity';
 import { enqueueExport } from '@/lib/artifact-analytics/transport';
 
 const app = { artifactId: randomUUID(), version: 4 };
@@ -9,6 +9,7 @@ const opening = { ...app, surface: 'game', viewer: 'person', openingId: randomUU
 const sourceId = randomUUID();
 const secret = 'ab'.repeat(32);
 const hash = (id: string) => createHmac('sha256', Buffer.from(hkdfSync('sha256', Buffer.from(secret, 'hex'), '', 'artifact-analytics/v1', 32))).update(id).digest('hex');
+const person = (id: string) => createHmac('sha256', Buffer.from(hkdfSync('sha256', Buffer.from(secret, 'hex'), '', 'artifact-analytics-user/v1', 32))).update(id).digest('hex');
 const common = { artifact_hash: hash(app.artifactId), version: 4 };
 const view = { ...common, surface: 'game', viewer: 'person', opening_id: opening.openingId };
 const sharing = { from_scope: 'chat', to_scope: 'link', from_change: 'owner', to_change: 'openers', by_owner: true } as const;
@@ -21,17 +22,17 @@ const canaries = {
 
 // Independent of the implementation. Even adding an OPTIONAL field to just one event must break this test.
 const examples: [ArtifactEvent, object, string][] = [
-  [{ name: 'artifact_made', ...app, kind: 'app', made_by: 'copy', scope: 'me' }, { ...common, kind: 'app', made_by: 'copy', scope: 'me' }, userId],
-  [{ name: 'artifact_version', ...app }, common, userId],
-  [{ name: 'artifact_opened', ...opening }, view, userId],
-  [{ name: 'artifact_rendered', ...opening }, view, userId],
+  [{ name: 'artifact_made', ...app, kind: 'app', made_by: 'copy', scope: 'me' }, { ...common, kind: 'app', made_by: 'copy', scope: 'me' }, person(userId)],
+  [{ name: 'artifact_version', ...app }, common, person(userId)],
+  [{ name: 'artifact_opened', ...opening }, view, person(userId)],
+  [{ name: 'artifact_rendered', ...opening }, view, person(userId)],
   [{ name: 'artifact_preview', ...app }, common, 'guest'],
   [{ name: 'artifact_open_refused', reason: 'kept_private' }, { reason: 'kept_private' }, 'guest'],
-  [{ name: 'artifact_sharing_changed', ...app, ...sharing }, { ...common, ...sharing }, userId],
-  [{ name: 'artifact_published', ...app }, common, userId],
-  [{ name: 'artifact_unpublished', ...app }, common, userId],
-  [{ name: 'artifact_copy_completed', ...app, sourceId, source_version: 2 }, { ...common, source_hash: hash(sourceId), source_version: 2 }, userId],
-  [{ name: 'artifact_restored', ...app, from_version: 1 }, { ...common, from_version: 1 }, userId],
+  [{ name: 'artifact_sharing_changed', ...app, ...sharing }, { ...common, ...sharing }, person(userId)],
+  [{ name: 'artifact_published', ...app }, common, person(userId)],
+  [{ name: 'artifact_unpublished', ...app }, common, person(userId)],
+  [{ name: 'artifact_copy_completed', ...app, sourceId, source_version: 2 }, { ...common, source_hash: hash(sourceId), source_version: 2 }, person(userId)],
+  [{ name: 'artifact_restored', ...app, from_version: 1 }, { ...common, from_version: 1 }, person(userId)],
 ];
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 const env = process.env;
@@ -98,6 +99,23 @@ it('never identifies guests or Bricks, even when passed a signed-in id', async (
   captureArtifact({ ...app, name: 'artifact_version' }, null);
   await turn();
   expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).distinct_id)).toEqual(['guest', 'guest', 'guest']);
+});
+
+it('sends a keyed digest of the person, never the Orbit user id, and honours Do Not Track', async () => {
+  captureArtifact({ ...app, name: 'artifact_version' }, userId, 946684800000);
+  captureArtifact({ ...app, name: 'artifact_version' }, userId, 946684800000, true);
+  await turn();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  const [url, options] = fetchMock.mock.calls[0];
+  const sent = JSON.parse(String(options?.body));
+  expect(sent.distinct_id).toBe(person(userId));
+  expect(sent.distinct_id).toMatch(/^[0-9a-f]{64}$/);
+  expect(JSON.stringify([url, options])).not.toContain(userId);
+  expect(personHash(userId)).toBe(person(userId));
+  // Its own key: never the same value as the App hash for the same string, and it changes when Orbit's key does.
+  expect(personHash(userId)).not.toBe(artifactHash(userId));
+  process.env.ENCRYPTION_KEY = 'cd'.repeat(32);
+  expect(personHash(userId)).not.toBe(person(userId));
 });
 
 it('uses a stable, purpose-specific HMAC with no collisions in the test set', () => {

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ARTIFACT_KINDS, CHANGE_SCOPES, OPEN_SCOPES } from '@/lib/artifacts';
-import { artifactHash } from './identity';
+import { artifactHash, personHash } from './identity';
 import { enqueueExport } from './transport';
 
 const version = z.int().positive();
@@ -66,9 +66,13 @@ function send(url: string, body: string): void {
   });
 }
 
-/** After the action is decided. userId is User.id from Orbit, never a game identifier, email or guest id. */
-export function captureArtifact(event: ArtifactEvent, userId: string | null, occurredAt: number = Date.now()): void {
+/**
+ * After the action is decided. userId is User.id from Orbit, never a game identifier, email or guest id. It never leaves Orbit:
+ * PostHog gets personHash(userId). optedOut (Do Not Track or Global Privacy Control on the request) sends nothing at all.
+ */
+export function captureArtifact(event: ArtifactEvent, userId: string | null, occurredAt: number = Date.now(), optedOut = false): void {
   try {
+    if (optedOut) return;
     const key = process.env.POSTHOG_API_KEY?.trim();
     if (!key) return;
     const parsed = artifactEventSchema.safeParse(event);
@@ -76,9 +80,10 @@ export function captureArtifact(event: ArtifactEvent, userId: string | null, occ
     const input = parsed.data;
     const anonymous = input.name === 'artifact_preview' || input.name === 'artifact_open_refused'
       || ('viewer' in input && (input.viewer === 'guest' || input.viewer === 'brick'));
-    const distinctId = anonymous || userId === null ? 'guest' : z.uuid().parse(userId);
-    if ('artifactId' in input && (input.artifactId === distinctId
-      || ('sourceId' in input && input.sourceId === distinctId)
+    const person = anonymous || userId === null ? null : z.uuid().parse(userId);
+    const distinctId = person === null ? 'guest' : personHash(person);
+    if ('artifactId' in input && (input.artifactId === person
+      || ('sourceId' in input && input.sourceId === person)
       || ('openingId' in input && input.openingId === input.artifactId))) return;
     const capture = fields(input);
     send(endpoint(), JSON.stringify({
