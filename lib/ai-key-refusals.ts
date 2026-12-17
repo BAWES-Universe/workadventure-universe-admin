@@ -55,6 +55,19 @@ export function keyConfigOf(key: { endpoint: string | null; apiKeyEncrypted: str
 }
 
 /**
+ * The rows that are still this key as it was read: its address, secret and kind (the ones a probe, a check or a decision about it was asked with).
+ * Put in the `where` of a write that records what such a probe found, the write takes no row once the key was edited, in the same statement.
+ */
+export function keyConfigWhere(key: { endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown }) {
+  const kind = kindOf(key.settings);
+  return {
+    endpoint: key.endpoint ?? null,
+    apiKeyEncrypted: key.apiKeyEncrypted ?? null,
+    ...(kind !== null ? { settings: { path: ['kind'], equals: kind } } : {}),
+  };
+}
+
+/**
  * A key's check model is replaced by `model` (it went, or another one answered): the key's row, only while it still has the model it was read
  * with AND the address, secret and kind its models were asked with, and the Bricks that follow it, all in one transaction (see forgetFollowersOfCheckModel).
  * An address edit can keep the same check model after the owner validated it at the NEW address: a replacement found at the old one proves nothing there and must never
@@ -74,14 +87,9 @@ export async function replaceCheckModelFollowing(
   model: string,
   data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
 ): Promise<{ count: number; followers: FollowingBrick[] }> {
-  const kind = kindOf(key.settings);
   return prisma.$transaction(async (tx) => {
     const saved = await tx.botsAiProvider.updateMany({
-      where: {
-        providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null,
-        endpoint: key.endpoint ?? null, apiKeyEncrypted: key.apiKeyEncrypted ?? null,
-        ...(kind !== null ? { settings: { path: ['kind'], equals: kind } } : {}),
-      },
+      where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null, ...keyConfigWhere(key) },
       data: { model, ...data },
     });
     // A check that leaves the model as it was changes nobody's choice

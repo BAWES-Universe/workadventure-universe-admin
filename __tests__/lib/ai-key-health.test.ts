@@ -22,11 +22,18 @@ const hosted: KeyRow = {
   settings: { kind: 'deepseek' }, downSince: null, ifDown: 'universe-ai', healthCheckedAt: null,
 };
 const own: KeyRow = { ...hosted, providerId: 'key-2', name: 'My LM Studio', endpoint: 'https://lm.example.com', apiKeyEncrypted: null, settings: { kind: 'lmstudio' } };
+/** What a write on the key as it was checked is limited to: its row, and the address, secret and kind it was checked with */
+const checked = (key: KeyRow) => ({ providerId: key.providerId, endpoint: key.endpoint, apiKeyEncrypted: key.apiKeyEncrypted, settings: { path: ['kind'], equals: (key.settings as { kind: string }).kind } });
 const downNow = (key: KeyRow, over: Partial<KeyRow> = {}): KeyRow => ({ ...key, downSince: new Date('2026-10-19T12:00:00Z'), ...over });
 
 beforeEach(() => {
   for (const fn of [...Object.values(db), notice, clear, probe, chat]) fn.mockReset();
   db.updateMany.mockResolvedValue({ count: 1 });
+  // The key as it is saved now: the one each test checked, unless a test says it was edited meanwhile
+  db.findUnique.mockImplementation(async ({ where }: { where: { providerId: string } }) => {
+    const now = where.providerId === own.providerId ? own : hosted;
+    return { endpoint: now.endpoint, apiKeyEncrypted: now.apiKeyEncrypted, settings: now.settings };
+  });
   notice.mockResolvedValue(true);
 });
 
@@ -34,7 +41,7 @@ describe('markDown', () => {
   it('flips a Working key once and tells its owner once, in the hosted wording', async () => {
     const at = new Date('2026-10-19T12:00:00Z');
     expect(await markDown(hosted, 'stopped', at)).toBe(true);
-    expect(db.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-1', ownerId: { not: null }, downSince: null }, data: expect.objectContaining({ downSince: at, downReason: 'stopped' }) });
+    expect(db.updateMany).toHaveBeenCalledWith({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null }, data: expect.objectContaining({ downSince: at, downReason: 'stopped' }) });
     expect(notice).toHaveBeenCalledTimes(1);
     expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'owner', kind: 'ai-key-down', dedupeKey: `down:key-1:${at.toISOString()}`, title: 'My DeepSeek is down', badge: 'Down', href: '/admin/you/ai-keys' });
     expect(notice.mock.calls[0][0].body).toBe('DeepSeek stopped answering. Bots on it reply on Universe AI until it’s back. Universe checks again, at most every 5 minutes, whenever a bot needs it, and switches back as soon as the key answers.');
@@ -179,6 +186,55 @@ describe('checkAndRecord: a new check model (#575)', () => {
     expect(followersRev).not.toHaveBeenCalled();
   });
 
+  // Opus on d655e699 (Low): a check of an OLD address that ends after Edit key saved a working new one must not mark the new one Down (or Working) either
+  describe('a check that ends after the key was edited', () => {
+    const edited = (over: Record<string, unknown>) => db.findUnique.mockResolvedValue({ endpoint: hosted.endpoint, apiKeyEncrypted: hosted.apiKeyEncrypted, settings: hosted.settings, ...over });
+
+    it.each([
+      ['address', { endpoint: 'https://new.example.com' }],
+      ['secret', { apiKeyEncrypted: 'enc:sk-new' }],
+      ['kind', { settings: { kind: 'openai' } }],
+    ])('a failed check of the old %s marks nothing Down and tells the owner nothing', async (_what, over) => {
+      probe.mockResolvedValue({ ok: false, reason: 'unreachable', message: 'DeepSeek didn’t answer.' });
+      edited(over);
+      expect(await checkAndRecord(hosted)).toEqual({ ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED });
+      expect(db.updateMany).not.toHaveBeenCalled();
+      expect(notice).not.toHaveBeenCalled();
+    });
+
+    it('a passing check of the old address does not bring the new one Working, and clears no notice', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash'], facts: {} });
+      chat.mockResolvedValue({ ok: true });
+      edited({ endpoint: 'https://new.example.com' });
+      expect(await checkAndRecord(downNow(hosted, { model: 'deepseek-v4-flash' }))).toEqual({ ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED });
+      expect(db.updateMany).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+    });
+
+    it('a busy answer of the old address does not even move the new one’s check time', async () => {
+      probe.mockResolvedValue({ ok: false, reason: 'busy', message: 'busy' });
+      await checkAndRecord(hosted);
+      expect(db.updateMany).toHaveBeenCalledWith({ where: checked(hosted), data: { healthCheckedAt: expect.any(Date) } });
+    });
+
+    it('the writes themselves are limited to the key as it was checked, for an edit that lands after the read', async () => {
+      probe.mockResolvedValue({ ok: false, reason: 'unreachable', message: 'DeepSeek didn’t answer.' });
+      await checkAndRecord(hosted);
+      expect(db.updateMany.mock.calls[0][0].where).toEqual({ ...checked(hosted), ownerId: { not: null }, downSince: null });
+      db.updateMany.mockClear();
+      probe.mockResolvedValue({ ok: true, models: [], facts: {} });
+      chat.mockResolvedValue({ ok: true });
+      await checkAndRecord(downNow(hosted));
+      expect(db.updateMany.mock.calls[0][0].where).toEqual({ ...checked(hosted), ownerId: { not: null }, downSince: { not: null } });
+      expect(db.updateMany.mock.calls[1][0].where).toEqual(checked(hosted));
+    });
+
+    it('Edit key’s own markWorking, which has just saved the new configuration, carries none', async () => {
+      await markWorking({ providerId: 'key-1', ownerId: 'owner' });
+      expect(db.updateMany.mock.calls[0][0].where).toEqual({ providerId: 'key-1', ownerId: { not: null }, downSince: { not: null } });
+    });
+  });
+
   // CodeRabbit on d5bc1e40 (Major): 0 rows saved because the address, secret or kind changed is no "someone else's model stands": the answer was about the old key
   describe.each([
     ['address', { endpoint: 'https://other.example.com' }],
@@ -195,8 +251,8 @@ describe('checkAndRecord: a new check model (#575)', () => {
       db.findUnique.mockResolvedValue(now());
       const result = await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash', downSince: new Date() });
       expect(result).toEqual({ ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED });
-      // The only write tried was the check model's own (it took no row); neither Working nor a checked time was written
-      expect(db.updateMany).toHaveBeenCalledTimes(1);
+      // Nothing was written: not the check model, not Working, not a checked time
+      expect(db.updateMany).not.toHaveBeenCalled();
       expect(db.update).not.toHaveBeenCalled();
       expect(notice).not.toHaveBeenCalled();
     });
@@ -301,7 +357,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-chat'], facts: {} });
     chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
     chat.mockResolvedValueOnce({ ok: true });
-    db.findUnique.mockResolvedValue({ settings: { kind: 'deepseek', label: 'Work' } });
+    db.findUnique.mockResolvedValue({ endpoint: hosted.endpoint, apiKeyEncrypted: hosted.apiKeyEncrypted, settings: { kind: 'deepseek', label: 'Work' } });
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
     expect(db.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ model: 'deepseek-chat', settings: { kind: 'deepseek', label: 'Work' } }) }));
   });
@@ -651,7 +707,7 @@ describe('checkKey and checkAndRecord', () => {
     expect(notice).not.toHaveBeenCalled();
     expect(clear).not.toHaveBeenCalled();
     expect(db.updateMany).toHaveBeenCalledTimes(1);
-    expect(db.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-2' }, data: { healthCheckedAt: expect.any(Date) } });
+    expect(db.updateMany).toHaveBeenCalledWith({ where: checked(own), data: { healthCheckedAt: expect.any(Date) } });
   });
 
   describe('a key that went Down on failed replies', () => {
@@ -797,12 +853,12 @@ describe('checkKey and checkAndRecord', () => {
       db.updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValue({ count: 1 });
       chat.mockResolvedValue({ ok: false, reason: 'other', message: 'chat failed' });
       await checkAndRecord(downNow(withModel(hosted), { downReason: 'errors' }));
-      expect(db.updateMany).toHaveBeenLastCalledWith({ where: { providerId: 'key-1' }, data: { healthCheckedAt: expect.any(Date) } });
+      expect(db.updateMany).toHaveBeenLastCalledWith({ where: checked(hosted), data: { healthCheckedAt: expect.any(Date) } });
       db.updateMany.mockReset();
       db.updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValue({ count: 1 });
       chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
       await checkAndRecord(downNow(withModel(hosted), { downReason: 'errors' }));
-      expect(db.updateMany).toHaveBeenLastCalledWith({ where: { providerId: 'key-1' }, data: { healthCheckedAt: expect.any(Date), downReason: 'model' } });
+      expect(db.updateMany).toHaveBeenLastCalledWith({ where: checked(hosted), data: { healthCheckedAt: expect.any(Date), downReason: 'model' } });
     });
   });
 
@@ -823,7 +879,7 @@ describe('checkKey and checkAndRecord', () => {
     db.updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValue({ count: 1 });
     await checkAndRecord(downNow(own));
     expect(notice).not.toHaveBeenCalled();
-    expect(db.updateMany).toHaveBeenLastCalledWith({ where: { providerId: 'key-2' }, data: { healthCheckedAt: expect.any(Date) } });
+    expect(db.updateMany).toHaveBeenLastCalledWith({ where: checked(own), data: { healthCheckedAt: expect.any(Date) } });
   });
 
   it('a failed check never rewrites why a Down key went Down, so a key Down on failed replies keeps needing a chat reply', async () => {
@@ -833,14 +889,14 @@ describe('checkKey and checkAndRecord', () => {
     const key = downNow(hosted, { downReason: 'errors', model: 'deepseek-v4-flash' });
     await checkAndRecord(key);
     // The first write is the (refused) attempt to mark it Down; what lands afterwards is only the check time
-    expect(db.updateMany).toHaveBeenLastCalledWith({ where: { providerId: 'key-1' }, data: { healthCheckedAt: expect.any(Date) } });
+    expect(db.updateMany).toHaveBeenLastCalledWith({ where: checked(hosted), data: { healthCheckedAt: expect.any(Date) } });
   });
 
   it('a rejection on a Down key does change why', async () => {
     probe.mockResolvedValue({ ok: false, message: 'no', reason: 'rejected' });
     db.updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValue({ count: 1 });
     await checkAndRecord(downNow(hosted, { downReason: 'errors', model: 'm' }));
-    expect(db.updateMany).toHaveBeenLastCalledWith({ where: { providerId: 'key-1' }, data: { healthCheckedAt: expect.any(Date), downReason: 'rejected' } });
+    expect(db.updateMany).toHaveBeenLastCalledWith({ where: checked(hosted), data: { healthCheckedAt: expect.any(Date), downReason: 'rejected' } });
   });
 });
 

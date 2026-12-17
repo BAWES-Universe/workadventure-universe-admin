@@ -123,7 +123,8 @@ async function tellOwner(key: KeyRow, since: Date, reason: DownReason) {
 /** Marks a Working key Down, once: only the call that flips it writes the notice. Returns true if it flipped. */
 export async function markDown(key: KeyRow, reason: DownReason, now = new Date()): Promise<boolean> {
   const flipped = await prisma.botsAiProvider.updateMany({
-    where: { providerId: key.providerId, ownerId: { not: null }, downSince: null },
+    // Only the key as it was read (its address, secret and kind): a check or a reply about an address that was edited since says nothing about the new one
+    where: { providerId: key.providerId, ownerId: { not: null }, downSince: null, ...keyConfigWhere(key) },
     data: { downSince: now, downReason: reason, failedReplies: 0, healthCheckedAt: now },
   });
   if (flipped.count === 0) return false;
@@ -136,7 +137,7 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
 }
 
-import { clearBricksRefusals, keyConfigStillCurrent, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
+import { clearBricksRefusals, keyConfigStillCurrent, keyConfigWhere, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
 export { clearBrickRefusals, clearBricksRefusals } from '@/lib/ai-key-refusals';
 
 /** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
@@ -192,9 +193,10 @@ async function stillOnThisChoice(tx: Pick<typeof prisma, '$queryRaw'>, providerI
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */
-export async function markWorking(key: Pick<KeyRow, 'providerId' | 'ownerId'>, now = new Date()): Promise<boolean> {
+export async function markWorking(key: Pick<KeyRow, 'providerId' | 'ownerId'> & Partial<Pick<KeyRow, 'endpoint' | 'apiKeyEncrypted' | 'settings'>>, now = new Date()): Promise<boolean> {
   const flipped = await prisma.botsAiProvider.updateMany({
-    where: { providerId: key.providerId, ownerId: { not: null }, downSince: { not: null } },
+    // A key that carries the configuration it was checked with is marked Working only while it still has it (Edit key, which has just saved the new one, carries none)
+    where: { providerId: key.providerId, ownerId: { not: null }, downSince: { not: null }, ...(key.endpoint !== undefined && key.apiKeyEncrypted !== undefined ? keyConfigWhere({ endpoint: key.endpoint, apiKeyEncrypted: key.apiKeyEncrypted, settings: key.settings }) : {}) },
     data: { downSince: null, downReason: null, failedReplies: 0, healthCheckedAt: now },
   });
   if (flipped.count === 0) return false;
@@ -282,21 +284,24 @@ const KEY_SELECT = {
 /** Checks the key now and updates its state: Working if it answers, Down if not. Used by Check now and the 5-minute recheck. */
 export async function checkAndRecord(key: KeyRow): Promise<KeyCheck> {
   const result = await checkKey(key);
+  // Every write below is on the key as it was checked (its address, secret and kind): an edit that lands meanwhile is never marked Down or Working for what the OLD address said
+  const asChecked = { providerId: key.providerId, ...keyConfigWhere(key) };
   if ('busy' in result) {
     // Neither Working nor Down is proven: keep the state, and look again at the next due check
-    await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId }, data: { healthCheckedAt: new Date() } });
+    await prisma.botsAiProvider.updateMany({ where: asChecked, data: { healthCheckedAt: new Date() } });
     return result;
   }
+  // The key's address, secret or kind changed while it was checked (or the key was removed): what the provider said about the old one is no word on the new one, so nothing is recorded and the person checks again
+  if (!(await keyConfigStillCurrent(key))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
   if (result.ok) {
     // The new check model is saved first: a save that fails leaves a Down key Down, so the next due check tries again
-    // The key's address, secret or kind changed while it was checked: what the provider said about the old one is no word on the new one, so nothing is recorded and the person checks again
     if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
     await markWorking(key);
-    await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId }, data: { healthCheckedAt: new Date() } });
+    await prisma.botsAiProvider.updateMany({ where: asChecked, data: { healthCheckedAt: new Date() } });
   } else if (!(await markDown(key, result.reason))) {
     // Already Down: a plainer "stopped" never replaces a better explanation, but a rejection, no credit or a missing model does.
     await prisma.botsAiProvider.updateMany({
-      where: { providerId: key.providerId },
+      where: asChecked,
       data: result.reason === 'stopped' || result.reason === 'errors' ? { healthCheckedAt: new Date() } : { healthCheckedAt: new Date(), downReason: result.reason },
     });
   }
