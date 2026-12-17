@@ -1328,7 +1328,10 @@ model BrickCheckRecord {
   settlement   String   @default("open") @db.VarChar(8)
   settledAt    DateTime? @map("settled_at")
   remindAt     DateTime? @map("remind_at")
+  // The newest action on this version, an Undo included: the value a request names, so one that was made before an Undo can never
+  // be accepted after it. null until the first action. `undoId` is the action an Undo would undo (null when there is none).
   lastActionId String?  @map("last_action_id")
+  undoId       String?  @map("undo_id")
   toldIndex    Int?     @map("told_index")
   actions      BrickCheckAction[]
 
@@ -5025,6 +5028,8 @@ model BrickCheckAction {
   previousAt       DateTime? @map("previous_at")
   previousRemindAt DateTime? @map("previous_remind_at")
   undoneAt         DateTime? @map("undone_at")
+  // The delivery (run) the owner acted on: a later re-delivery of the same record changes the record's told run, never this.
+  runId            String?   @map("run_id")
 
   record BrickCheckRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
 

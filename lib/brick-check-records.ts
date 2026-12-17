@@ -113,7 +113,7 @@ export async function grantedEntries(tx: Tx, botId: string, list: Raised) {
 const uniqueOf = (raised: Raised): Raised => [...new Map(raisedSchema.parse(raised).map((one) => [`${one.source}\u0000${one.ref}`, one])).values()];
 
 // Undo is tied to the version and cannot restore a consumed reminder or an earlier version's decision.
-const reopened = (at: Date) => ({ settlement: 'open', settledAt: at, remindAt: null, lastActionId: null });
+const reopened = (at: Date) => ({ settlement: 'open', settledAt: at, remindAt: null, lastActionId: null, undoId: null });
 
 /**
  * One thing: seen at `now`, and told at `toldAt` when given. Chronological, so a write that arrives late (a run handed out again, a lapse
@@ -228,7 +228,8 @@ export async function historyOf(run: { itemId: string; runId: string }, db: Tx |
     }),
   ]);
   const copy = delivered?.deliveredReport;
-  const text = delivered?.result ?? (copy && typeof copy === 'object' && !Array.isArray(copy) && typeof copy.result === 'string' ? copy.result : null);
+  // What was delivered comes first: the finish report's result can differ from the text that was sent.
+  const text = (copy && typeof copy === 'object' && !Array.isArray(copy) && typeof copy.result === 'string' ? copy.result : null) ?? delivered?.result ?? null;
   return {
     lastRun: last?.finishedAt ? {
       at: last.finishedAt.toISOString(),

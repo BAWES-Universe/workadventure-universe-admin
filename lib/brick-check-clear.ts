@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { raisedSchema, recordTold } from '@/lib/brick-check-records';
 
 type Tx = Prisma.TransactionClient;
 
@@ -27,6 +28,18 @@ async function clearLocked(tx: Tx, ids: string[], source?: string) {
         AND delivered_report->'raised' @> jsonb_build_array(jsonb_build_object('source', ${source}::text))`;
     ids = affected.map((row) => row.id);
     if (ids.length === 0) return;
+    // The cutoff below stops any report that began earlier from writing again, the late recovery of a delivered message included. A message
+    // that went out with several Apps' items whose own record was never written (that write is separate from the delivery mark) would lose the other
+    // Apps' items for good, so they are told here, in this transaction. This App's own are removed with the rest right after.
+    const flying = await tx.brickItemRun.findMany({
+      where: { itemId: { in: ids }, state: 'claimed', deliveredEventId: { not: null }, deliveredAt: { not: null } },
+      select: { id: true, itemId: true, deliveredAt: true, deliveredReport: true, item: { select: { ownerId: true, botId: true } } },
+    });
+    for (const run of flying) {
+      const copy = run.deliveredReport;
+      const raised = raisedSchema.parse(copy && typeof copy === 'object' && !Array.isArray(copy) ? copy.raised : null);
+      if (raised.length > 0) await recordTold(tx, { id: run.id, itemId: run.itemId, ownerId: run.item.ownerId, botId: run.item.botId }, raised, run.deliveredAt!);
+    }
   }
   const now = new Date();
   const itemId = { in: ids };
@@ -64,7 +77,7 @@ export async function clearCheckReferences(tx: Tx, itemId: string, source?: stri
 export async function clearOwnerCheckReferences(tx: Tx, botId: string, ownerId: string) {
   const checks = await tx.$queryRaw<{ id: string }[]>`
     SELECT id FROM brick_items WHERE bot_id = ${botId} AND owner_id = ${ownerId}
-    AND kind <> 'reminder' ORDER BY id FOR UPDATE`;
+    AND kind <> 'reminder' ORDER BY (parent_id IS NOT NULL), id FOR UPDATE`;
   await clearLocked(tx, checks.map((row) => row.id));
 }
 
@@ -72,7 +85,7 @@ export async function clearOwnerCheckReferences(tx: Tx, botId: string, ownerId: 
 export async function clearAppCheckReferences(tx: Tx, grants: { id: string; botId: string }[]) {
   for (const grant of [...grants].sort((a, b) => a.botId.localeCompare(b.botId))) {
     const checks = await tx.$queryRaw<{ id: string }[]>`
-      SELECT id FROM brick_items WHERE bot_id = ${grant.botId} AND kind <> 'reminder' ORDER BY id FOR UPDATE`;
+      SELECT id FROM brick_items WHERE bot_id = ${grant.botId} AND kind <> 'reminder' ORDER BY (parent_id IS NOT NULL), id FOR UPDATE`;
     await clearLocked(tx, checks.map((row) => row.id), grant.id);
   }
 }

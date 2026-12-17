@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { taskConversationKey } from '@/lib/bot-actions';
 import { clearCheckReferences, dropOldItemReminders } from '@/lib/brick-check-clear';
 import { hiddenCheckResult, MAX_HANDED_RECORDS, MAX_RECORDS_PER_CHECK } from '@/lib/brick-check-records';
-import { holdOwnBrick, lockedItem } from '@/lib/brick-items';
+import { goalIsOn, holdOwnBrick, lockedItem } from '@/lib/brick-items';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { prisma } from '@/lib/db';
 
@@ -52,7 +52,7 @@ function view(row: BrickCheckRecord, run: Delivery) {
   return {
     id: row.id, version: row.version, toldRunId: run.id, toldEventId: run.deliveredEventId, toldAt: row.toldAt.toISOString(),
     index, settlement: row.settlement, since: (row.settledAt ?? row.toldAt).toISOString(),
-    remindAt: row.remindAt?.toISOString() ?? null, canUndo: row.lastActionId !== null, lastActionId: row.lastActionId,
+    remindAt: row.remindAt?.toISOString() ?? null, canUndo: row.undoId !== null, lastActionId: row.lastActionId,
   };
 }
 
@@ -110,7 +110,7 @@ export async function deliveredChecks(botId: string, person: string, lookup: { e
   const pending = new Set(waiting.map((row) => row.conversationKey));
   const messages = runs.map((run) => {
     const remembered = !run.item.recordsClearedAt || run.claimedAt > run.item.recordsClearedAt;
-    const fallback = run.result ?? reportOf(run).result;
+    const fallback = reportOf(run).result ?? run.result;
     return {
       runId: run.id, itemId: run.itemId, words: hiddenCheckResult(run.item.words), kind: run.item.kind,
       deliveredEventId: run.deliveredEventId!, deliveredAt: run.deliveredAt!.toISOString(),
@@ -154,24 +154,27 @@ export async function changeCheckRecord(actor: Actor, itemId: string, input: z.i
     const at = new Date();
     const remindAt = input.remindAt ? new Date(input.remindAt) : null;
     if (remindAt && !(remindAt > at)) return { ok: false, status: 400, error: 'Choose a future date and time' } as const;
+    // A reminder is only ever delivered while the goal this check belongs to is on, so one for a finished or paused goal is refused, never saved and left due.
+    if (input.action === 'remind' && item.parentId && !(await goalIsOn(tx, item.parentId))) return stale;
 
-    // Actions form a stack per version. Undo itself is audited, and restores both the old time and the previous Undo target.
-    const undo = input.action === 'undo' && row.lastActionId
-      ? await tx.brickCheckAction.findFirst({ where: { id: row.lastActionId, recordId: row.id, version: row.version, undoneAt: null } })
+    // Actions form a stack per version (`undoId` is its top). Undo itself is audited and restores both the old time and the previous Undo target.
+    // `lastActionId` is the newest action of any kind, an Undo too, so a request made before an Undo is stale after it.
+    const undo = input.action === 'undo' && row.undoId
+      ? await tx.brickCheckAction.findFirst({ where: { id: row.undoId, recordId: row.id, version: row.version, undoneAt: null } })
       : null;
     if (input.action === 'undo' && !undo) return stale;
     if (undo) await tx.brickCheckAction.update({ where: { id: undo.id }, data: { undoneAt: at } });
     const saved = await tx.brickCheckAction.create({
       data: {
-        recordId: row.id, version: row.version, actorId: ownerId, via, action: input.action, at, remindAt,
-        previousId: row.lastActionId, previous: row.settlement, previousAt: row.settledAt, previousRemindAt: row.remindAt,
+        recordId: row.id, version: row.version, actorId: ownerId, via, action: input.action, at, remindAt, runId: run.id,
+        previousId: row.undoId, previous: row.settlement, previousAt: row.settledAt, previousRemindAt: row.remindAt,
       },
     });
     const changed = await tx.brickCheckRecord.update({
       where: { id: row.id },
       data: undo
-        ? { settlement: undo.previous, settledAt: undo.previousAt, remindAt: undo.previousRemindAt, lastActionId: undo.previousId }
-        : { settlement: input.action, settledAt: at, remindAt, lastActionId: saved.id },
+        ? { settlement: undo.previous, settledAt: undo.previousAt, remindAt: undo.previousRemindAt, undoId: undo.previousId, lastActionId: saved.id }
+        : { settlement: input.action, settledAt: at, remindAt, undoId: saved.id, lastActionId: saved.id },
     });
     await dropOldItemReminders(tx, itemId, at, row.remindAt);
     return { ok: true, record: view(changed, run)! } as const;

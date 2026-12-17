@@ -375,7 +375,7 @@ async function moveChecks(tx: Tx, goalId: string, from: ItemState[], data: Prism
 }
 
 /** Whether the goal a check belongs to is on. */
-async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
+export async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
   return (await tx.brickItem.findUnique({ where: { id: goalId }, select: { state: true } }))?.state === 'on';
 }
 
@@ -882,6 +882,7 @@ async function claimItemReminders(out: ClaimedRun[], now: Date, lease: Date, lim
     JOIN "brick_check_records" r ON r."item_id" = i."id" AND r."owner_id" = i."owner_id" AND r."bot_id" = i."bot_id"
     WHERE r."settlement" = 'remind' AND r."remind_at" <= ${now} AND i."kind" <> 'reminder'
       AND (i."state" = 'on' OR (i."state" = 'done' AND r."settled_at" >= i."done_at"))
+      AND (i."parent_id" IS NULL OR EXISTS (SELECT 1 FROM "brick_items" g WHERE g."id" = i."parent_id" AND g."state" = 'on'))
       AND b."enabled" AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
       AND NOT EXISTS (SELECT 1 FROM "brick_item_runs" running WHERE running."item_id" = i."id" AND running."state" = 'claimed')
       ${ofKinds}
@@ -1441,7 +1442,9 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     const oneOffSent = !run.manual && kind !== 'goal' && cadence?.type === 'once' && (report.state === 'done' || report.state === 'failed');
     // A watch speaks only when its condition is met, says so once, then moves to Done (Reopen starts it again)
     const watchSpoke = kind === 'watch' && report.state === 'done' && report.outcome === 'spoke';
-    const goalReached = kind === 'goal' && report.state === 'done' && report.reached === true;
+    // A read that began before the owner's Forget or an App's disconnect did not see everything the next one will: its "reached" never closes the goal (checkRun
+    // already told it the check had changed). The run itself stays on record.
+    const goalReached = kind === 'goal' && report.state === 'done' && report.reached === true && !(item.recordsClearedAt && run.claimedAt <= item.recordsClearedAt);
     // A goal that is not sure, or whose date has passed, asks its person once. One question is open at a time, owed until the bot server
     // confirms it (markAsked) and asked again by a later run only while it is unconfirmed; the same question is never asked again once the
     // person answered "keep going", and later checks add none while one is open (one need is one message).

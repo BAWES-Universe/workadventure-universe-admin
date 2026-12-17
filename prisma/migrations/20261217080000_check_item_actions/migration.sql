@@ -9,7 +9,8 @@ ALTER TABLE "brick_check_records"
     ADD COLUMN "settled_at" TIMESTAMP(3),
     ADD COLUMN "remind_at" TIMESTAMP(3),
     ADD COLUMN "told_index" INTEGER,
-    ADD COLUMN "last_action_id" TEXT;
+    ADD COLUMN "last_action_id" TEXT,
+    ADD COLUMN "undo_id" TEXT;
 
 CREATE INDEX "brick_check_records_remind_at_item_id_idx" ON "brick_check_records"("remind_at", "item_id");
 
@@ -27,6 +28,7 @@ CREATE TABLE "brick_check_actions" (
     "previous_at" TIMESTAMP(3),
     "previous_remind_at" TIMESTAMP(3),
     "undone_at" TIMESTAMP(3),
+    "run_id" TEXT,
     CONSTRAINT "brick_check_actions_pkey" PRIMARY KEY ("id"),
     CONSTRAINT "brick_check_actions_record_id_fkey" FOREIGN KEY ("record_id") REFERENCES "brick_check_records"("id") ON DELETE CASCADE ON UPDATE CASCADE
 );

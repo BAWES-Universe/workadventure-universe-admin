@@ -20,13 +20,14 @@ const said = { outcome: 'spoke' as const, result: 'Payment failed.', raised: [in
 const done = { attempt: 1, state: 'done' as const, complete: true };
 const people: string[] = [];
 
-async function check(kind: 'watch' | 'schedule' = 'schedule') {
+async function check(kind: 'watch' | 'schedule' | 'goal' = 'schedule') {
   const uuid = randomUUID();
   const user = await prisma.user.create({ data: { uuid, email: `${uuid}@example.test`, name: 'Dana' } });
   people.push(user.id);
   const botId = (await ensureDefaultBrick(user.id)).brick!.id;
   const created = await createItem(botId, {
     userId: uuid, kind, words: 'Check payment status', condition: kind === 'watch' ? 'Something changed' : null,
+    ...(kind === 'goal' ? { outcome: 'Every invoice is paid' } : {}),
     cadence: { type: 'every', minutes: 60 }, timeZone: 'Asia/Kuwait',
   }, at(0));
   if (!created.ok) throw new Error(created.error);
@@ -258,6 +259,23 @@ suite('check context and delivery', () => {
     expect(third.checkpoint).toEqual({ told: [], lastCompleteAt: null });
     expect(third.history).toEqual({ lastRun: null, lastMessage: null });
     expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: second.runId } })).deliveredReport).toBeNull();
+  });
+
+  it('the last message is the text that was sent, not the finish report\'s line', async () => {
+    const { first, runs } = await check();
+    await markDelivered(first.runId, 'event-1', at(61), said);
+    await finishRun(first.runId, { ...done, ...said, result: 'A different finish line' }, at(62));
+    const [second] = await runs(120);
+    expect(second.history?.lastMessage).toEqual({ at: at(61).toISOString(), result: said.result });
+  });
+
+  it('a goal read that began before Forget cannot close the goal, but its run stays on record', async () => {
+    const { first, itemId } = await check('goal');
+    await prisma.brickItem.update({ where: { id: itemId }, data: { recordsClearedAt: at(61) } });
+    expect(await checkRun(first.runId, 1, at(62))).toEqual({ ok: false, reason: 'changed' });
+    await finishRun(first.runId, { ...done, outcome: 'quiet', result: 'Everything is paid', reached: true }, at(63));
+    expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } })).toMatchObject({ state: 'on', doneAt: null });
+    expect(await prisma.brickItemRun.findUniqueOrThrow({ where: { id: first.runId } })).toMatchObject({ state: 'done', result: 'Everything is paid' });
   });
 
   it('a delivered failure keeps the message copy even when the report has no result', async () => {

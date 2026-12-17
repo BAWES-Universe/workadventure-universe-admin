@@ -14,7 +14,7 @@ import { createConnection, disconnect, grantToBrick, removeGrant } from '@/lib/a
 import { forgetMyEverything } from '@/lib/bot-memory-person';
 import { createBrick } from '@/lib/brick-create';
 import { MAX_HANDED_RECORDS } from '@/lib/brick-check-records';
-import { markDelivered, finishRun, type DeliveredReport } from '@/lib/brick-items';
+import { claimDueRuns, markDelivered, finishRun, type DeliveredReport } from '@/lib/brick-items';
 import { prisma } from '@/lib/db';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -139,12 +139,17 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect(done.settlement).toBe('done');
     const undo = { ...target, lastActionId: done.lastActionId, action: 'undo' };
     const restored = (await (await tap(request(undo), ctx)).json()).record;
-    expect(restored).toEqual(got);
+    // The value a request names advances on Undo too, so nothing made before it is accepted after it
+    expect(restored.lastActionId).not.toBe(got.lastActionId);
+    expect(restored).toEqual({ ...got, lastActionId: restored.lastActionId });
     expect((await tap(request(undo), ctx)).status).toBe(409);
-    expect((await (await tap(request({ ...undo, lastActionId: got.lastActionId }), ctx)).json()).record).toEqual(first);
+    const undone = (await (await tap(request({ ...undo, lastActionId: restored.lastActionId }), ctx)).json()).record;
+    expect(undone).toEqual({ ...first, lastActionId: undone.lastActionId });
     expect((await tap(request({ ...choice, action: 'undo' }), ctx)).status).toBe(409);
     const log = await prisma.brickCheckAction.findMany({ where: { recordId: first.id } });
     expect(log).toHaveLength(4);
+    // Each action names the delivery it was made on
+    expect(log.every((row) => row.runId === target.runId)).toBe(true);
     expect(log.every((row) => row.actorId === owner.id && row.version === 1)).toBe(true);
     expect(log.map((row) => [row.via, row.action])).toEqual(expect.arrayContaining([['tap', 'got_it'], ['words', 'done'], ['tap', 'undo']]));
     expect(log.filter((row) => row.undoneAt)).toHaveLength(2);
@@ -178,6 +183,54 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect(waiting).toMatch(/SELECT[\s\S]*brick_items[\s\S]*FOR UPDATE/i);
   });
 
+  it.each(['all', 'disconnect'] as const)('%s locks a goal before its checks, so a goal that finishes at the same moment cannot deadlock with it', async (action) => {
+    const who = await person();
+    const app = await createConnection(who.id, { name: 'Parcel', serverUrl: 'https://example.test', authType: 'none', source: 'link' });
+    await grantToBrick(who.id, app.id, who.botId);
+    // The check's id sorts before its goal's: ordering by id alone would take the check first, the opposite of a goal finishing
+    const [checkId, goalId] = [randomUUID(), randomUUID()].sort();
+    const base = { botId: who.botId, ownerId: who.id, timeZone: 'Asia/Kuwait', cadence: { type: 'daily', time: '09:00' } };
+    await prisma.brickItem.create({ data: { ...base, id: goalId, kind: 'goal', words: 'Settle invoices' } });
+    await prisma.brickItem.create({ data: { ...base, id: checkId, kind: 'schedule', words: 'My inbox', parentId: goalId } });
+    const write = {
+      all: () => forgetMyEverything(who.botId, { userId: who.id, refs: [who.uuid] }).then(() => true),
+      disconnect: () => disconnect(who.id, app.id),
+    };
+    let pending: Promise<boolean> | undefined;
+    await prisma.$transaction(async (tx) => {
+      const [{ locker }] = await tx.$queryRaw<{ locker: number }[]>`SELECT pg_backend_pid() AS locker FROM brick_items WHERE id = ${goalId} FOR UPDATE`;
+      let finished = false;
+      pending = write[action]().finally(() => { finished = true; });
+      while (!finished) {
+        const blocked = await prisma.$queryRaw<{ query: string }[]>`SELECT query FROM pg_stat_activity WHERE ${locker} = ANY(pg_blocking_pids(pid))`;
+        if (blocked.length) break;
+      }
+      // The goal finishing now takes its checks next
+      await tx.$queryRaw`SELECT id FROM brick_items WHERE id = ${checkId} FOR UPDATE`;
+    });
+    expect(await pending).toBe(true);
+  });
+
+  it('disconnecting one App tells the other App\'s items of a message whose records were never written', async () => {
+    const who = await person();
+    const app = await createConnection(who.id, { name: 'Parcel', serverUrl: 'https://example.test', authType: 'none', source: 'link' });
+    const grant = await grantToBrick(who.id, app.id, who.botId);
+    const { id: itemId } = await item(who);
+    const { id: runId } = await prisma.brickItemRun.create({ data: occurrence(itemId, earlier(0)) });
+    // Delivered, in flight, and the separate record write never happened
+    await prisma.brickItemRun.update({
+      where: { id: runId },
+      data: { deliveredEventId: '$' + randomUUID(), deliveredAt: earlier(1), deliveredReport: { outcome: 'spoke', result: 'Two parcels', raised: [{ source: grant!.id, ref: 'parcel-1' }, { source: 'mail', ref: 'mail-2' }] } },
+    });
+    expect(await prisma.brickCheckRecord.count({ where: { itemId } })).toBe(0);
+    expect(await disconnect(who.id, app.id)).toBe(true);
+    const kept = await prisma.brickCheckRecord.findMany({ where: { itemId } });
+    expect(kept).toEqual([expect.objectContaining({ source: 'mail', ref: 'mail-2', toldRunId: runId, toldIndex: 1, toldState: 'seen' })]);
+    // The run's own late report cannot add anything: the cutoff stands
+    await finishRun(runId, { attempt: 1, state: 'done', outcome: 'spoke', raised: [{ source: grant!.id, ref: 'parcel-1' }] });
+    expect(await prisma.brickCheckRecord.count({ where: { itemId } })).toBe(1);
+  });
+
   it('makes a concurrent action choose one winner under the item lock', async () => {
     const { ctx, choice } = await sample(owner);
     const replies = await Promise.all(['got_it', 'done'].map((action) => tap(request({ ...choice, action }), ctx)));
@@ -198,7 +251,41 @@ run('owner check items, actions and on-demand delivery history', () => {
     const done = (await (await tap(request({ ...choice, action: 'done', lastActionId: picked.lastActionId }), ctx)).json()).record;
     expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: waiting.id } })).state).toBe('dropped');
     const undone = await tap(request({ ...choice, action: 'undo', lastActionId: done.lastActionId }), ctx);
-    expect((await undone.json()).record).toEqual(picked);
+    expect((await undone.json()).record).toEqual({ ...picked, lastActionId: expect.any(String) });
+  });
+
+  it('refuses a request made before an Undo even when Undo restores the value it named', async () => {
+    const { ctx, choice, target, itemId } = await sample(owner);
+    const delayed = { ...target, userId: owner.uuid, lastActionId: null, action: 'done' };
+    const done = (await (await tap(request({ ...choice, action: 'done' }), ctx)).json()).record;
+    const undone = (await (await tap(request({ ...choice, lastActionId: done.lastActionId, action: 'undo' }), ctx)).json()).record;
+    expect(undone).toMatchObject({ settlement: 'open', canUndo: false });
+    expect((await say(request(delayed, true), ctx)).status).toBe(409);
+    expect(await prisma.brickCheckRecord.findFirstOrThrow({ where: { itemId, id: target.recordId } })).toMatchObject({ settlement: 'open' });
+    expect(await prisma.brickCheckAction.count({ where: { recordId: target.recordId } })).toBe(2);
+  });
+
+  it('refuses a reminder for a check whose goal is over and never lets one fill the scheduler\'s page', async () => {
+    const stuck = await sample(owner);
+    const goal = await prisma.brickItem.create({
+      data: { botId: owner.botId, ownerId: owner.id, kind: 'goal', words: 'Settle invoices', timeZone: 'Asia/Kuwait', cadence: { type: 'daily', time: '09:00' } },
+    });
+    await prisma.brickItem.update({ where: { id: stuck.itemId }, data: { parentId: goal.id } });
+    await prisma.brickItem.update({ where: { id: goal.id }, data: { state: 'done', doneAt: new Date() } });
+    expect((await tap(request({ ...stuck.choice, action: 'remind', remindAt: later() }), stuck.ctx)).status).toBe(409);
+    expect(await prisma.brickCheckRecord.count({ where: { itemId: stuck.itemId, settlement: 'remind' } })).toBe(0);
+    // A reminder saved while the goal was on and due before another check's stays unspendable, and must not take the only slot of the page
+    await prisma.brickItem.update({ where: { id: goal.id }, data: { state: 'on', doneAt: null } });
+    expect((await tap(request({ ...stuck.choice, action: 'remind', remindAt: later() }), stuck.ctx)).status).toBe(200);
+    await prisma.brickItem.update({ where: { id: goal.id }, data: { state: 'done', doneAt: new Date() } });
+    const ready = await sample(owner);
+    expect((await tap(request({ ...ready.choice, action: 'remind', remindAt: later() }), ready.ctx)).status).toBe(200);
+    await prisma.brickCheckRecord.updateMany({ where: { itemId: stuck.itemId, settlement: 'remind' }, data: { remindAt: new Date(Date.now() + 1000) } });
+    await prisma.brickCheckRecord.updateMany({ where: { itemId: ready.itemId, settlement: 'remind' }, data: { remindAt: new Date(Date.now() + 2000) } });
+    // The deliveries above are over: only the reminders are waiting
+    await prisma.brickItemRun.updateMany({ where: { itemId: { in: [stuck.itemId, ready.itemId] } }, data: { state: 'done', finishedAt: new Date() } });
+    const claimed = (await claimDueRuns(new Date(Date.now() + 60_000), 1)).filter((run) => run.itemReminder);
+    expect(claimed.map((run) => run.itemId)).toEqual([ready.itemId]);
   });
 
   it('gives the chat Brick only the newest page of real deliveries, plus exact replies even beyond that page', async () => {
@@ -229,7 +316,10 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect(messages.some((one: { runId: string }) => one.runId === runId)).toBe(false);
     expect(JSON.stringify(messages)).not.toMatch(/Private fallback|Never sent|item-77/);
     expect((await (await list(exact)).json()).messages).toEqual([expect.objectContaining({ runId, current: false, pendingApproval: true })]);
-    await prisma.brickItemRun.update({ where: { id: runId }, data: { result: 'test_' + 'Aa3sample' } });
+    // What was delivered is what comes back, not the finish report's text
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { result: 'A different finish line' } });
+    expect((await (await list(`&runId=${runId}`)).json()).messages[0].result).toBe(message.result);
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { deliveredReport: { ...message, result: 'test_' + 'Aa3sample' } } });
     expect((await (await list(`&runId=${runId}`)).json()).messages[0].result).toBe('[hidden]');
   });
 
