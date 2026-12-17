@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { NextRequest } from 'next/server';
 import { z } from 'zod';
+import { optedOut } from '@/lib/artifact-analytics/record';
 import { receiveRender } from '@/lib/artifact-analytics/render';
 import { viewerSchema } from '@/lib/artifact-http';
 import { getSessionId } from '@/lib/auth-token';
@@ -42,7 +43,7 @@ async function report(request: NextRequest, id: string): Promise<void> {
     const provided = Buffer.from(auth.replace(/^Bearer\s+/i, '').trim());
     if (expected.length === provided.length && timingSafeEqual(expected, provided)) {
       const parsed = gameReceipt.safeParse(await bodyOf(request));
-      if (parsed.success) await receiveRender(id, parsed.data.renderToken, { surface: 'game', person: parsed.data.viewer.person });
+      if (parsed.success) await receiveRender(id, parsed.data.renderToken, { surface: 'game', person: parsed.data.viewer.person }, optedOut(request.headers));
       return;
     }
   }
@@ -56,7 +57,7 @@ async function report(request: NextRequest, id: string): Promise<void> {
   const sessionId = getSessionId(request);
   if (auth && !sessionId) return;
   const parsed = receipt.safeParse(await bodyOf(request));
-  if (parsed.success) await receiveRender(id, parsed.data.renderToken, { surface: 'public', sessionId });
+  if (parsed.success) await receiveRender(id, parsed.data.renderToken, { surface: 'public', sessionId }, optedOut(request.headers));
 }
 
 /** The host never waits for this. The answer reveals nothing about an App, its viewer or a previous report. */

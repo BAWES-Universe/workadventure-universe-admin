@@ -1,17 +1,18 @@
-// Run the same SQL as production, with every migration applied to disposable, local Postgres (PGlite).
+// Run the same SQL as production, with every migration applied to a disposable Postgres: PGlite by default, or the real server in CREDIT_BOOKS_PG (the database tests workflow sets it).
 // PGlite loads modules dynamically, so Jest starts this file as a separate process.
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { NextRequest } from 'next/server';
-import { acceptRender, type Opening } from '@/lib/artifact-analytics/facts';
+import { acceptRender, eraseFactsOfPerson, sweepFacts, ANONYMOUS_RENDERS_PER_MINUTE, OPEN_ROWS_PER_MINUTE, RETENTION_DAYS, type Opening } from '@/lib/artifact-analytics/facts';
 import { recordArtifact } from '@/lib/artifact-analytics/record';
 import { startTestDatabase } from './credit-books-db';
 
 const shared = globalThis as typeof globalThis & { artifactFactsPool?: Pool; prisma?: PrismaClient };
 const app = { artifactId: 'app', version: 1 };
-const openedAt = Date.parse('2026-12-01T10:00:00Z');
+// Two hours ago, to the second: a time that stays recent for the retention sweep, and outside the windows the volume limits look at.
+const openedAt = Math.floor(Date.now() / 1000) * 1000 - 2 * 3_600_000;
 const opening = (values: Partial<Opening> = {}): Opening => ({
   ...app, openingId: randomUUID(), openedAt, surface: 'game', viewer: 'person', userId: 'reader', ...values,
 });
@@ -49,6 +50,56 @@ async function routeProof(pool: Pool) {
   await pool.query(`UPDATE artifacts SET published_version = 1, published_title = title, published_at = now() WHERE id = 'other';
     UPDATE users SET email = 'reviewer@example.test' WHERE id = 'visitor';`);
   return { owner: await report('maker-uuid'), reviewer: await report('visitor-uuid'), reader: await report('reader-uuid') };
+}
+
+// Volume limits, retention and erasure, with openings made now (the limits look at the last minutes and hour).
+async function volumeLimits(pool: Pool) {
+  const now = () => Math.floor(Date.now() / 1000) * 1000;
+  const rows = async (where: string, ...values: unknown[]) => Number((await pool.query(`SELECT count(*)::int AS n FROM artifact_facts WHERE ${where}`, values)).rows[0].n);
+  // Page loads: a flood of guest openings writes at most OPEN_ROWS_PER_MINUTE rows for one App version in a minute, and the next minute is open again.
+  const at = now() - 10 * 60_000;
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 30; i++) await recordOpen(opening({ viewer: 'guest', userId: null, surface: 'public', artifactId: 'other', openedAt: at }));
+  const flooded = await rows("artifact_id = 'other' AND occurred_at = $1", new Date(at).toISOString());
+  await recordOpen(opening({ viewer: 'guest', userId: null, surface: 'public', artifactId: 'other', openedAt: at + 120_000 }));
+  const nextMinute = await rows("artifact_id = 'other' AND occurred_at = $1", new Date(at + 120_000).toISOString());
+  // Another App is not slowed by it.
+  await recordOpen(opening({ viewer: 'guest', userId: null, surface: 'public', openedAt: at }));
+  const otherApp = await rows("artifact_id = 'app' AND occurred_at = $1", new Date(at).toISOString());
+
+  // Guests' verified renders: ANONYMOUS_RENDERS_PER_MINUTE per App version in a minute, then refused.
+  const anonymous: boolean[] = [];
+  for (let i = 0; i < ANONYMOUS_RENDERS_PER_MINUTE + 5; i++) {
+    anonymous.push(await acceptRender(opening({ viewer: 'guest', userId: null, surface: 'public', artifactId: 'other', version: 1, openedAt: now() - 1000 })));
+  }
+  const guestRenders = await rows("anonymous_rendered_at IS NOT NULL AND artifact_id = 'other'");
+
+  // One account, one verified render per App version per hour, even from new openings. Another account, another App version, an old render: each admitted.
+  await pool.query("INSERT INTO users (id, uuid, is_guest, updated_at) VALUES ('extra', 'extra-uuid', false, now()), ('extra2', 'extra2-uuid', false, now())");
+  const fresh = () => opening({ artifactId: 'other', version: 1, openedAt: now() - 1000, userId: 'extra', surface: 'public' });
+  const first = await acceptRender(fresh());
+  const again = await acceptRender(fresh());
+  const otherPerson = await acceptRender({ ...fresh(), userId: 'extra2' });
+  await pool.query("UPDATE artifact_facts SET verified_rendered_at = verified_rendered_at - interval '2 hours' WHERE user_id = 'extra' AND artifact_id = 'other' AND occurred_at > now() - interval '1 hour'");
+  const afterAnHour = await acceptRender(fresh());
+  const account = { first, again, otherPerson, afterAnHour };
+
+  // Retention: an opening that never rendered goes after RETENTION_DAYS; a rendered one, a share and a copy stay.
+  const old = `now() - interval '${RETENTION_DAYS + 5} days'`;
+  const [stale, rendered] = [randomUUID(), randomUUID()];
+  await pool.query(`INSERT INTO artifact_facts (id, action, artifact_id, version, occurred_at, surface, viewer) VALUES ($1, 'open', 'other', 1, ${old}, 'public', 'guest')`, [stale]);
+  await pool.query(`INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at, surface, viewer, verified_rendered_at) VALUES ($1, 'open', 'other', 1, 'extra2', ${old}, 'game', 'person', ${old})`, [rendered]);
+  await pool.query(`INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at, from_scope, to_scope, from_change, to_change, by_owner) VALUES ($1, 'share', 'other', 1, 'maker', ${old}, 'me', 'link', 'owner', 'owner', true)`, [randomUUID()]);
+  const before = await rows('occurred_at < now() - interval \'30 days\'');
+  const swept = await sweepFacts();
+  const left = await rows('occurred_at < now() - interval \'30 days\'');
+  const kept = await rows('id = $1', rendered);
+  const retention = { before, swept, left, kept, staleLeft: await rows('id = $1', stale) };
+
+  // Erasure: every fact that names the account, and only those.
+  const named = await rows("user_id = 'extra2'");
+  const erased = await eraseFactsOfPerson('extra2');
+  const erasure = { named, erased, left: await rows("user_id = 'extra2'"), others: await rows("user_id = 'extra'") };
+  return { flooded, nextMinute, otherApp, anonymous, guestRenders, account, retention, erasure };
 }
 
 async function scenarios(pool: Pool) {
@@ -127,6 +178,8 @@ async function scenarios(pool: Pool) {
 
   const route = await routeProof(pool);
 
+  const limits = await volumeLimits(pool);
+
   // A failure in either half of the write can never leave the other committed.
   await pool.query('DROP TABLE artifact_renders');
   const unavailable = await acceptRender(opening());
@@ -134,13 +187,12 @@ async function scenarios(pool: Pool) {
   await pool.query('DROP TABLE artifact_facts');
   await recordArtifact({ name: 'artifact_published', ...app }, 'maker', openedAt);
 
-  return { route, apart, guestClock, withoutData, actions, excluded, anonymous, guestFact, mismatches, before, accepted, after, retry, afterRetry, beforeWrite, firstOnly, anotherVersion, both, retained, unavailable, afterFailure };
+  return { limits, route, apart, guestClock, withoutData, actions, excluded, anonymous, guestFact, mismatches, before, accepted, after, retry, afterRetry, beforeWrite, firstOnly, anotherVersion, both, retained, unavailable, afterFailure };
 }
 
 export type FactReport = Awaited<ReturnType<typeof scenarios>>;
 
 async function main() {
-  delete process.env.CREDIT_BOOKS_PG;
   delete process.env.POSTHOG_API_KEY;
   const database = await startTestDatabase();
   try {

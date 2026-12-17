@@ -34,6 +34,22 @@ A super admin with an Orbit bearer session can POST a JSON object containing exa
 
 Use `POSTHOG_API_KEY` and `POSTHOG_HOST` (legacy `POSTHOG_URL`, then the EU ingestion host). No key produces one startup notice and no network traffic. Next schedules work after deciding the answer. The exporter processes one request at a time and drops new samples at capacity. It never retries or follows redirects. Its bound follows [OpenTelemetry's log queue](https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/sdk.md#batching-processor). Its timeout uses [PostHog's short remote request budget](https://github.com/PostHog/posthog-js/blob/main/packages/core/src/posthog-core-stateless.ts#L507-L511). A crash, a full queue or an unavailable service can lose a sample. Opening, sharing and publishing do not wait for delivery.
 
+## Limits on what a page load can write
+
+Anyone can load `/a/:id` and be handed a receipt, so the numbers behind guests can be inflated by a script. Guest counts show that a client followed the protocol, not that a person looked, and nothing that ranks should rest on them: count distinct accounts. Orbit bounds what a script can store, in the database, so every process shares the one budget (constants in [facts.ts](../../lib/artifact-analytics/facts.ts)):
+
+- At most 120 opening rows per App version in any one minute. The surplus is not stored (PostHog still counts the opening).
+- At most 60 verified guest renders per App version in any one minute.
+- One verified render per account per App version per hour, even from new openings. A second render by the same account adds nothing to "how many different people saw this", and each one would move the App's last verified render time.
+- An opening that never rendered is deleted after 30 days (an hourly, bounded sweep run by whichever process writes). It can no longer become evidence, because its receipt lives 10 minutes. Rendered openings, shares, publications and copies are the record and stay.
+- The receipt budget (512 per 5 seconds per process) keeps 256 of them for receipts that are not anonymous, and gives anonymous ones 256 in all and 32 per App. A script minting guest receipts can use up only the guests' share of one App.
+
+`eraseFactsOfPerson(userId)` deletes every fact that names an Orbit account. Account deletion must call it, and ask PostHog to delete the person whose `distinct_id` is `HMAC(userId)` (see `personHash`). Orbit has no account deletion today, so nothing calls it yet.
+
+## Do Not Track
+
+A request that carries `DNT: 1` or `Sec-GPC: 1` sends nothing to PostHog: the public page, the receipt and every route that sees the browser's own headers. The facts above are Orbit's own first-party records (they decide whether a render counts), so they are still kept. The game's calls reach Orbit from the game server, which does not forward the browser's headers today, so the game surface cannot see the setting until the game forwards it.
+
 ## Popular Apps by version
 
 These are read-only HogQL examples for internal use. Replace the two illustrative UTC dates with the start and exclusive end of the period. Count each account once across the entire period for one App version, even if it opened on several days or surfaces. A new version starts with no evidence. This query describes the versions people saw and does not determine whether an App may be listed.

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { FactReport } from '../helpers/run-artifact-facts';
-import { acceptRender, recordFact } from '@/lib/artifact-analytics/facts';
+import { acceptRender, recordFact, ANONYMOUS_RENDERS_PER_MINUTE, OPEN_ROWS_PER_MINUTE } from '@/lib/artifact-analytics/facts';
 
 describe('Apps on a migrated database with no PostHog key', () => {
   let report: FactReport;
@@ -66,6 +66,32 @@ describe('Apps on a migrated database with no PostHog key', () => {
     expect(report.both).toEqual([{ version: 1, renders: 2, people: 1, days: 2 }, { version: 2, renders: 1, people: 1, days: 1 }]);
   });
 
+  it('writes at most one minute\'s budget of opening rows per App version, however many pages are loaded, and not for other Apps', () => {
+    expect(report.limits.flooded).toBe(OPEN_ROWS_PER_MINUTE);
+    expect(report.limits.nextMinute).toBe(1);
+    expect(report.limits.otherApp).toBe(1);
+  });
+
+  it('accepts a guest\'s verified render only up to the minute\'s budget for the App version', () => {
+    expect(report.limits.anonymous.filter(Boolean)).toHaveLength(ANONYMOUS_RENDERS_PER_MINUTE);
+    expect(report.limits.anonymous.slice(ANONYMOUS_RENDERS_PER_MINUTE)).toEqual([false, false, false, false, false]);
+    expect(report.limits.guestRenders).toBe(ANONYMOUS_RENDERS_PER_MINUTE);
+  });
+
+  it('accepts one verified render per account per App version per hour, and a different account or a later hour again', () => {
+    expect(report.limits.account).toEqual({ first: true, again: false, otherPerson: true, afterAnHour: true });
+  });
+
+  it('deletes openings that never rendered after the retention period, and nothing that is a record', () => {
+    expect(report.limits.retention).toEqual({ before: 3, swept: 1, left: 2, kept: 1, staleLeft: 0 });
+  });
+
+  it('erases every fact that names an account, and only those', () => {
+    expect(report.limits.erasure.named).toBeGreaterThan(0);
+    expect(report.limits.erasure).toMatchObject({ erased: report.limits.erasure.named, left: 0 });
+    expect(report.limits.erasure.others).toBeGreaterThan(0);
+  });
+
   it('cannot wind the clock backwards or save only half the receipt when a table is unavailable', () => {
     expect(report.retained).toBe(true);
     expect(report.unavailable).toBe(false);
@@ -79,6 +105,9 @@ it('keeps every schema statement within the Orbit migration lock deadline', () =
   expect(sql.startsWith("SET lock_timeout = '5s';")).toBe(true);
   expect(sql.endsWith('RESET lock_timeout;')).toBe(true);
   expect(sql.match(/\b(?:SET|RESET)\b/gi)).toHaveLength(2);
+  // The retention sweep and the erasure of one account read by time and by account.
+  expect(sql).toContain('CREATE INDEX "artifact_facts_occurred_at_idx" ON "artifact_facts"("occurred_at")');
+  expect(sql).toContain('CREATE INDEX "artifact_facts_user_id_idx" ON "artifact_facts"("user_id")');
 });
 
 it('drops when the isolated writer is full and never retries a failed write', async () => {
@@ -93,6 +122,23 @@ it('drops when the isolated writer is full and never retries a failed write', as
     pool.waitingCount--;
     await publish();
     expect(query).toHaveBeenCalledTimes(1);
+  } finally {
+    delete target.artifactFactsPool;
+  }
+});
+
+it('looks for old unrendered openings at most once an hour, in this process', async () => {
+  const target = globalThis as typeof globalThis & { artifactFactsPool?: unknown };
+  const query = jest.fn().mockResolvedValue({ rowCount: 0 });
+  target.artifactFactsPool = { query, waitingCount: 0, totalCount: 0, idleCount: 0 };
+  const open = (n: number) => recordFact({ name: 'artifact_opened', artifactId: 'app', version: 1, openingId: `0000000${n}-0000-4000-8000-000000000000`, surface: 'public', viewer: 'guest' }, null, Date.now());
+  try {
+    await open(1);
+    await open(2);
+    await open(3);
+    const deletes = query.mock.calls.filter(([sql]) => String(sql).startsWith('DELETE FROM artifact_facts'));
+    expect(deletes.length).toBeLessThanOrEqual(1);
+    expect(query.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO artifact_facts'))).toHaveLength(3);
   } finally {
     delete target.artifactFactsPool;
   }

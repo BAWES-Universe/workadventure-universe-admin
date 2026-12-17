@@ -1,5 +1,5 @@
--- New tables only. Orbit's migration lock budget is enforced by
--- __tests__/api/discover-listing-db.test.ts (statementsWithoutTimeout).
+-- New tables only. The lock budget (SET at the start, RESET at the end) is checked by
+-- __tests__/migrations/artifact-facts.test.ts.
 SET lock_timeout = '5s';
 
 -- CreateTable
@@ -56,5 +56,11 @@ CREATE INDEX "artifact_facts_verified_rendered_at_artifact_id_version_idx" ON "a
 
 -- CreateIndex
 CREATE INDEX "artifact_facts_source_id_source_version_occurred_at_idx" ON "artifact_facts"("source_id", "source_version", "occurred_at");
+
+-- CreateIndex (the retention sweep reads by time; erasing a person reads by account)
+CREATE INDEX "artifact_facts_occurred_at_idx" ON "artifact_facts"("occurred_at");
+
+-- CreateIndex
+CREATE INDEX "artifact_facts_user_id_idx" ON "artifact_facts"("user_id");
 
 RESET lock_timeout;

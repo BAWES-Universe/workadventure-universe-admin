@@ -17,12 +17,31 @@ export interface Opening {
 // https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/sdk.md#batching-processor
 // https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/protocol/exporter.md#configuration-options
 const MAX_PENDING = 2048;
+
+// Volume limits. Opening a page (/a/:id, or a window in the game) is something anyone can script, so what it can write is bounded, in the
+// database, so every Orbit process shares the one budget. These bound rows; they are not rate limits on the page, which always opens.
+//  - OPEN_ROWS_PER_MINUTE: opening rows, per App version, in any one minute. The surplus is simply not stored (PostHog still counts the open).
+//  - ANONYMOUS_RENDERS_PER_MINUTE: guest renders, per App version, in any one minute. A guest has no identity to limit, so the App is the key.
+//  - One verified render per account per App version per hour: more of them from the same account says nothing new about
+//    how many different people saw the App, and each one would move the App's "last verified render" time.
+//  - RETENTION: an opening that never rendered can never become evidence (its receipt lives 10 minutes), so it is deleted after RETENTION_DAYS.
+export const OPEN_ROWS_PER_MINUTE = 120;
+export const ANONYMOUS_RENDERS_PER_MINUTE = 60;
+export const RETENTION_DAYS = 30;
+const SWEEP_EVERY_MS = 60 * 60_000;
+const SWEEP_BATCH = 1000;
+const SWEEP_MAX_BATCHES = 20;
+let nextSweepAt = 0;
 const DEADLINE_MS = 10_000;
 const shared = globalThis as typeof globalThis & { artifactFactsPool?: Pool };
 
 async function write(sql: string, values: unknown[]): Promise<boolean> {
+  return (await run(sql, values)) === 1;
+}
+
+async function run(sql: string, values: unknown[]): Promise<number | null> {
   try {
-    if (!process.env.DATABASE_URL) return false;
+    if (!process.env.DATABASE_URL) return null;
     const pool = shared.artifactFactsPool ??= new Pool({
       connectionString: process.env.DATABASE_URL,
       max: 1,
@@ -33,12 +52,50 @@ async function write(sql: string, values: unknown[]): Promise<boolean> {
     }).on('error', () => {
       // pg removes disconnected idle clients. Never forward driver errors, which can contain private values.
     });
-    if (pool.waitingCount + pool.totalCount - pool.idleCount >= MAX_PENDING) return false;
-    return (await pool.query(sql, values)).rowCount === 1;
+    if (pool.waitingCount + pool.totalCount - pool.idleCount >= MAX_PENDING) return null;
+    return (await pool.query(sql, values)).rowCount;
   } catch {
     // No retry or fallback onto Orbit's request pool, even on an older database during a rollout.
-    return false;
+    return null;
   }
+}
+
+/**
+ * Deletes openings that never rendered and are older than RETENTION_DAYS, a bounded number per call. Rendered openings, shares, publications
+ * and copies are the record and are kept. Returns how many were deleted.
+ */
+export async function sweepFacts(): Promise<number> {
+  let deleted = 0;
+  for (let batch = 0; batch < SWEEP_MAX_BATCHES; batch++) {
+    const count = await run(
+      `DELETE FROM artifact_facts WHERE id IN (
+         SELECT id FROM artifact_facts
+         WHERE action = 'open' AND verified_rendered_at IS NULL AND anonymous_rendered_at IS NULL
+           AND occurred_at < (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - make_interval(days => $1::int)
+         ORDER BY occurred_at LIMIT $2::int)`,
+      [RETENTION_DAYS, SWEEP_BATCH],
+    );
+    if (!count) break;
+    deleted += count;
+    if (count < SWEEP_BATCH) break;
+  }
+  return deleted;
+}
+
+/**
+ * Erasure for one person: every fact that names their Orbit account. Account deletion must call this (and ask PostHog to delete the person
+ * whose distinct_id is personHash(userId)). Rows are deleted, not blanked: a verified render without its account is no longer a verified render.
+ * Returns how many facts were deleted, or null when the database could not be reached, so a caller can retry.
+ */
+export async function eraseFactsOfPerson(userId: string): Promise<number | null> {
+  return run('DELETE FROM artifact_facts WHERE user_id = $1', [userId]);
+}
+
+function sweepSometimes(): void {
+  const now = Date.now();
+  if (now < nextSweepAt) return;
+  nextSweepAt = now + SWEEP_EVERY_MS;
+  void sweepFacts().catch(() => undefined);
 }
 
 /** Called after the response. The viewer is always the Orbit account, never a guest identifier or a Brick id. */
@@ -49,10 +106,15 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
   switch (event.name) {
     case 'artifact_opened': {
       const person = event.viewer === 'guest' || event.viewer === 'brick' ? null : userId;
+      sweepSometimes();
       await write(
         `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at, surface, viewer)
-           VALUES ($1, 'open', $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING`,
-        [event.openingId, event.artifactId, event.version, person, at, event.surface, event.viewer],
+           SELECT $1::text, 'open', $2::text, $3::int, $4::text, $5::timestamp, $6::text, $7::text
+           WHERE (SELECT count(*) FROM artifact_facts
+                  WHERE artifact_id = $2 AND version = $3 AND action = 'open'
+                    AND occurred_at > $5::timestamp - interval '1 minute' AND occurred_at <= $5::timestamp) < $8::int
+           ON CONFLICT (id) DO NOTHING`,
+        [event.openingId, event.artifactId, event.version, person, at, event.surface, event.viewer, OPEN_ROWS_PER_MINUTE],
       );
       return;
     }
@@ -100,6 +162,19 @@ export async function acceptRender(opening: Opening): Promise<boolean> {
          AND ($4::text IS NULL OR (
            a.owner_id IS DISTINCT FROM $4 AND EXISTS (SELECT 1 FROM users WHERE id = $4 AND NOT is_guest)
          ))
+         -- A receipt lives 10 minutes, so a render in the last minute or hour belongs to an opening at most 11 or 70 minutes old.
+         -- Searching only that part of the (artifact, version, time) index keeps this cheap however many rows the App has.
+         AND ($4::text IS NOT NULL OR (
+           SELECT count(*) FROM artifact_facts g
+           WHERE g.artifact_id = $2 AND g.version = $3 AND g.occurred_at > CURRENT_TIMESTAMP AT TIME ZONE 'UTC' - interval '11 minutes'
+             AND g.anonymous_rendered_at > CURRENT_TIMESTAMP AT TIME ZONE 'UTC' - interval '1 minute'
+         ) < $8::int)
+         AND ($4::text IS NULL OR NOT EXISTS (
+           SELECT 1 FROM artifact_facts p
+           WHERE p.artifact_id = $2 AND p.version = $3 AND p.user_id = $4
+             AND p.occurred_at > CURRENT_TIMESTAMP AT TIME ZONE 'UTC' - interval '70 minutes'
+             AND p.verified_rendered_at > CURRENT_TIMESTAMP AT TIME ZONE 'UTC' - interval '1 hour'
+         ))
        ON CONFLICT (id) DO UPDATE SET
          verified_rendered_at = EXCLUDED.verified_rendered_at,
          anonymous_rendered_at = EXCLUDED.anonymous_rendered_at
@@ -115,6 +190,6 @@ export async function acceptRender(opening: Opening): Promise<boolean> {
          GREATEST(r.last_verified_non_owner_render_at, EXCLUDED.last_verified_non_owner_render_at)
      )
      SELECT artifact_id FROM accepted`,
-    [opening.openingId, opening.artifactId, opening.version, opening.userId, new Date(opening.openedAt).toISOString(), opening.surface, opening.viewer],
+    [opening.openingId, opening.artifactId, opening.version, opening.userId, new Date(opening.openedAt).toISOString(), opening.surface, opening.viewer, ANONYMOUS_RENDERS_PER_MINUTE],
   );
 }

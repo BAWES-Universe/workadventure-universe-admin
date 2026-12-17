@@ -18,7 +18,9 @@ On the first commit, 631 tests passed. On the combined tree, 717 passed. Each se
 
 ### Database concurrency
 
-In addition to the PGlite test, a disposable PostgreSQL 19 instance applied all 242 migrations. Prisma's schema comparison found no difference. Each race held a table lock until separate database sessions were waiting in `pg_locks`, then released them together. The last time matched the maximum verified time. Repeating the same receipt afterwards never won.
+The database tests run on PGlite by default and, in the [database tests workflow](../../.github/workflows/db-tests.yml), on the job's real Postgres (`CREDIT_BOOKS_PG`), so the same assertions are checked on both.
+
+In addition to the PGlite test, a disposable PostgreSQL 19 instance applied all 243 migrations. Prisma's schema comparison found no difference. Each race held a table lock until separate database sessions were waiting in `pg_locks`, then released them together. The last time matched the maximum verified time. Repeating the same receipt afterwards never won.
 
 | Scenario | Concurrent operations | Accepted receipts | Verified rows | Anonymous rows | Per-App time rows |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -27,7 +29,7 @@ In addition to the PGlite test, a disposable PostgreSQL 19 instance applied all 
 | Opening insert racing the receipts | 9 | 1 | 1 | 0 | 1 |
 | Guest | 8 | 1 | 0 | 1 | 0 |
 | Owner | 8 | 0 | 0 | 0 | 0 |
-| Different opening ids | 8 | 8 | 8 | 0 | 1 |
+| Different opening ids (run before the one-per-account-per-hour limit below; today one is accepted) | 8 | 8 | 8 | 0 | 1 |
 
 ### Browser and query limits
 

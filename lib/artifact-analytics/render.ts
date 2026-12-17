@@ -59,24 +59,47 @@ export function issuePublicRender(open: Opening & { sessionId: string | null }):
 
 // Admit at most one OpenTelemetry batch per interval per process before session or database work.
 // https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#L1167-L1174
+// Anyone can fetch /a/:id and be handed a receipt, so anonymous receipts are self-issued. They have their own, smaller share of the batch
+// (and a smaller one still for each App), so a flood of them can use up only that share: receipts from a game (an Orbit service token) or a
+// signed-in session always keep room, and a flood on one App cannot crowd out guests of another.
 const BATCH = 512;
+const ANONYMOUS_BATCH = 256;
+const ANONYMOUS_PER_APP = 32;
 const INTERVAL_MS = 5_000;
-const recent = new Map<string, number>();
+interface Slot { until: number; anonymous: boolean; artifactId: string }
+const recent = new Map<string, Slot>();
+const anonymousPerApp = new Map<string, number>();
+let anonymousTotal = 0;
+
+function release(slot: Slot) {
+  if (!slot.anonymous) return;
+  anonymousTotal--;
+  const left = (anonymousPerApp.get(slot.artifactId) ?? 1) - 1;
+  if (left > 0) anonymousPerApp.set(slot.artifactId, left);
+  else anonymousPerApp.delete(slot.artifactId);
+}
 
 function admit(open: Opening, host: Host, now: number): boolean {
   // Expirations are in insertion order. Never allocate keys for unverified requests.
-  for (const [key, until] of recent) {
-    if (until > now) break;
+  for (const [key, slot] of recent) {
+    if (slot.until > now) break;
     recent.delete(key);
+    release(slot);
   }
   if (recent.size >= BATCH) return false;
+  const anonymous = host.surface === 'public' && host.sessionId === null;
+  if (anonymous && (anonymousTotal >= ANONYMOUS_BATCH || (anonymousPerApp.get(open.artifactId) ?? 0) >= ANONYMOUS_PER_APP)) return false;
   // One report for this viewer and version in the interval. A public guest has no identity beyond this opening.
   const viewer = host.surface === 'game' ? host.person.identifier : host.sessionId;
   const key = createHmac('sha256', derivedKey('orbit/app-render-rate/v1'))
     .update(JSON.stringify([host.surface, viewer ?? open.openingId, open.artifactId, open.version]))
     .digest('hex');
   if (recent.has(key)) return false;
-  recent.set(key, now + INTERVAL_MS);
+  recent.set(key, { until: now + INTERVAL_MS, anonymous, artifactId: open.artifactId });
+  if (anonymous) {
+    anonymousTotal++;
+    anonymousPerApp.set(open.artifactId, (anonymousPerApp.get(open.artifactId) ?? 0) + 1);
+  }
   return true;
 }
 
@@ -95,7 +118,7 @@ async function accountOf(host: Host) {
 }
 
 /** The host supplies its current credentials anew. Only Orbit's single successful claim emits an event. */
-export async function receiveRender(artifactId: string, token: string, host: Host): Promise<void> {
+export async function receiveRender(artifactId: string, token: string, host: Host, doNotTrack = false): Promise<void> {
   const parts = /^([0-9a-f-]{36})\.([1-9]\d*)\.([1-9]\d*)\.([a-zA-Z0-9_-]{43})(?:\.([a-zA-Z0-9_-]{43}))?$/.exec(token);
   if (!parts || (host.surface === 'game') !== Boolean(parts[5])) return;
   const open = { artifactId, openingId: parts[1], version: Number(parts[2]), openedAt: Number(parts[3]) };
@@ -113,5 +136,5 @@ export async function receiveRender(artifactId: string, token: string, host: Hos
   const surface = host.surface;
   // The database also checks ownership and version, and rejects replays across workers or restarts.
   if (!(await acceptRender({ ...open, surface, viewer, userId }))) return;
-  captureArtifact({ name: 'artifact_rendered', artifactId, openingId: open.openingId, version: open.version, viewer, surface }, userId);
+  captureArtifact({ name: 'artifact_rendered', artifactId, openingId: open.openingId, version: open.version, viewer, surface }, userId, Date.now(), doNotTrack);
 }

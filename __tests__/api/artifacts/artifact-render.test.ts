@@ -67,7 +67,7 @@ it('binds a real account, App, version and opening to a game report and sends on
   expect(captured).toHaveBeenCalledWith({
     name: 'artifact_rendered', artifactId: open.artifactId, version: open.version,
     openingId: open.openingId, surface: 'game', viewer: 'person',
-  }, user.id);
+  }, user.id, expect.any(Number), false);
 });
 
 it('does not issue a receipt to the owner', () => {
@@ -116,7 +116,7 @@ it('binds an anonymous game viewer without looking up or recording their identif
   await send(open.artifactId, { renderToken, viewer: { ...viewer, person } });
   expect(account).not.toHaveBeenCalled();
   expect(accepted).toHaveBeenCalledWith({ ...open, surface: 'game', viewer: 'guest', userId: null });
-  expect(captured).toHaveBeenCalledWith(expect.objectContaining({ viewer: 'guest' }), null);
+  expect(captured).toHaveBeenCalledWith(expect.objectContaining({ viewer: 'guest' }), null, expect.any(Number), false);
 });
 
 it('never uses guest credentials to verify a signed-in receipt or vice versa', async () => {
@@ -232,7 +232,7 @@ it('keeps guest public reports anonymous and refuses a cross-surface substitutio
   await send(open.artifactId, body, { origin: 'null', 'sec-fetch-site': 'same-origin' });
   expect(accepted).toHaveBeenCalledWith({ ...open, surface: 'public', viewer: 'guest', userId: null });
   expect(current).not.toHaveBeenCalled();
-  expect(captured).toHaveBeenCalledWith(expect.objectContaining({ surface: 'public', viewer: 'guest' }), null);
+  expect(captured).toHaveBeenCalledWith(expect.objectContaining({ surface: 'public', viewer: 'guest' }), null, expect.any(Number), false);
 });
 
 it('refuses foreign, opaque or unproven origins, incorrect credentials, and client-supplied public viewers', async () => {
@@ -286,13 +286,51 @@ it('keeps a database outage indistinguishable and does not export an unrecorded 
 
 it('bounds the anonymous stream too and recovers space after an interval', async () => {
   const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 20_000);
-  for (let i = 0; i <= 512; i++) {
+  for (let i = 0; i <= 256; i++) {
     const open = opening();
     await send(open.artifactId, page(open), browser);
   }
-  expect(accepted).toHaveBeenCalledTimes(512);
+  expect(accepted).toHaveBeenCalledTimes(256);
   clock.mockReturnValue(Date.now() + 5000);
   const next = opening();
   await send(next.artifactId, page(next), browser);
-  expect(accepted).toHaveBeenCalledTimes(513);
+  expect(accepted).toHaveBeenCalledTimes(257);
+});
+
+it('keeps self-issued guest tokens from using up the room of other receipts, or of other Apps', async () => {
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+  // One App's guests: at most 32 in an interval, however many tokens a script mints.
+  const flooded = opening();
+  for (let i = 0; i < 100; i++) await send(flooded.artifactId, page({ ...flooded, openingId: randomUUID() }), browser);
+  expect(accepted).toHaveBeenCalledTimes(32);
+  // Guests of other Apps fill the rest of the guests' share (256 in all) and no more.
+  for (let i = 0; i < 300; i++) {
+    const other = opening();
+    await send(other.artifactId, page(other), browser);
+  }
+  expect(accepted).toHaveBeenCalledTimes(256);
+  accepted.mockClear();
+  // A game receipt and a signed-in public receipt still get through while the guests' share is spent.
+  const played = opening();
+  await send(played.artifactId, game(played));
+  expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ surface: 'game', openingId: played.openingId }));
+  const { sessionId } = await sessionStore.createSession({ userId: user.id, uuid: user.uuid, email: user.email, name: null, tags: [] });
+  const seen = opening();
+  await send(seen.artifactId, page(seen, sessionId), { ...browser, authorization: `Bearer ${sessionId}` });
+  expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ surface: 'public', viewer: 'person', openingId: seen.openingId }));
+  expect(accepted).toHaveBeenCalledTimes(2);
+  // The next interval hands every share back.
+  clock.mockReturnValue(Date.now() + 5000);
+  await send(flooded.artifactId, page({ ...flooded, openingId: randomUUID() }), browser);
+  expect(accepted).toHaveBeenCalledTimes(3);
+});
+
+it.each([['dnt', '1'], ['sec-gpc', '1']])('sends the visitor\'s %s opt-out on to the export, on both surfaces', async (key, value) => {
+  const played = opening();
+  await send(played.artifactId, game(played), { ...service, [key]: value });
+  const seen = opening();
+  await send(seen.artifactId, page(seen), { ...browser, [key]: value });
+  const normal = opening();
+  await send(normal.artifactId, game(normal));
+  expect(captured.mock.calls.map((call) => call[3])).toEqual([true, true, false]);
 });

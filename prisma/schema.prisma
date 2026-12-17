@@ -5019,6 +5019,8 @@ model ArtifactFact {
   @@index([artifactId, version, occurredAt])
   @@index([verifiedRenderedAt, artifactId, version])
   @@index([sourceId, sourceVersion, occurredAt])
+  @@index([occurredAt])
+  @@index([userId])
   @@map("artifact_facts")
 }
 

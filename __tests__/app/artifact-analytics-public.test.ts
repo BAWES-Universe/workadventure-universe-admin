@@ -140,7 +140,7 @@ it.each(['sec-fetch-dest', 'sec-fetch-mode'])('records an ordinary visit without
   incoming.delete(key);
   expect((await Page({ params })).props.opening).toBeUndefined();
   await flush();
-  expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ name: 'artifact_opened' }), null, expect.any(Number));
+  expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ name: 'artifact_opened' }), null, expect.any(Number), false);
   expect(issuePublicRender).not.toHaveBeenCalled();
 });
 
