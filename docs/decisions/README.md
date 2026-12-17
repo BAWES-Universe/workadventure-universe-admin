@@ -71,7 +71,7 @@ Live route would see. This entry stays in the consent and data record until a pe
 
 ## Merge order
 
-This PR carries a migration (`20261210200000_decisions_check_engine`). Merge it last among the Orbit PRs for the release, or regenerate
+This PR carries a migration (`20261217060000_decisions_check_engine`). Merge it last among the Orbit PRs for the release, or regenerate
 `prisma/migration-manifest.json` and `docs/RELEASE-0.5.0-MIGRATIONS.md` with `node scripts/migration-manifest.mjs --write` after the
 others.
 

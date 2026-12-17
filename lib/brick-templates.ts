@@ -5,6 +5,8 @@ import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { readCadence, type Cadence } from '@/lib/brick-item-time';
 import { blocksSharing, findInText, type Finding } from '@/lib/brick-template-secrets';
+import { discoverStatus, reachFromHold, reconcileDiscover, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { isNeedsChangesReason } from '@/lib/discover-reasons';
 
 /**
  * Sharing a Brick as a template (game #2008, Brick 17), Orbit's half.
@@ -336,7 +338,7 @@ export async function shareTemplate(botId: string, ownerId: string, request: z.i
     if (!existing) {
       const made = await tx.brickTemplate.create({ data: { botId, makerId: ownerId, audience: choices.audience, choices: saved } });
       await tx.brickTemplateVersion.create({ data: versionData(made.id, 1, content, look.contentHash) });
-      return { ok: true as const };
+      return { ok: true as const, held: null };
     }
     const current = await tx.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: existing.id, number: existing.currentVersion } }, select: { contentHash: true } });
     const same = current?.contentHash === look.contentHash;
@@ -353,9 +355,16 @@ export async function shareTemplate(botId: string, ownerId: string, request: z.i
         ...(!same || choices.audience !== 'everyone' || existing.stoppedAt ? { pickedAt: null, pickedById: null } : {}),
       },
     });
-    return { ok: true as const };
+    // D13 (Discover): a new version, a narrower audience or a template that was stopped moves its listing in this same step
+    await reconcileDiscover(tx, { kind: 'brick_template', id: existing.id });
+    // A new version while Universe's hold is on this template holds that content too (reconcileDiscover wrote the row above, in this step, and the row
+    // outlives a release): the templates that already have it are brought in line below, and the sweep finds them if that fails
+    const hold = same ? null : (await tx.discoverItem.findUnique({ where: { brickTemplateId: existing.id }, select: { universeHold: true } }))?.universeHold;
+    return { ok: true as const, held: hold && isNeedsChangesReason(hold) ? { id: existing.id, contentHash: look.contentHash } : null };
   });
   if (!done.ok) return done;
+  // In steps of their own, after this one (never two item locks at once). Not a reason to refuse the share: the sweep finishes what fails here
+  if (done.held) await reachFromHold(done.held.contentHash, done.held.id).catch((error) => console.error('Could not reach the templates with the held content:', error instanceof Error ? error.message : 'unknown'));
   return { ok: true, template: (await readMakerTemplate(botId, ownerId))! };
 }
 
@@ -384,6 +393,37 @@ export async function stopSharing(botId: string, ownerId: string): Promise<Maker
   if (!bot || !ownsBrick(bot, ownerId)) return null;
   const template = await prisma.brickTemplate.findUnique({ where: { botId }, select: { id: true, stoppedAt: true } });
   if (!template) return null;
-  if (!template.stoppedAt) await prisma.brickTemplate.update({ where: { id: template.id }, data: { stoppedAt: new Date(), pickedAt: null, pickedById: null } });
+  if (!template.stoppedAt) {
+    await prisma.$transaction(async (tx) => {
+      // The lock a Pick and a new share take: a Pick being made lands before this stop (which clears it) or finds the template stopped
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${botId}`}))`;
+      await tx.brickTemplate.update({ where: { id: template.id }, data: { stoppedAt: new Date(), pickedAt: null, pickedById: null } });
+      // Stopping beats every pending Discover check: its listing is off in the same step
+      await reconcileDiscover(tx, { kind: 'brick_template', id: template.id });
+    });
+  }
   return readMakerTemplate(botId, ownerId);
+}
+
+
+/**
+ * "On Discover" and the shelf of a Brick's template, for the Brick's owner (Discover listing core). The template must have been shared
+ * first: only the version shared now, with everyone, is ever a candidate. Null when the Brick is not theirs or was never shared.
+ */
+export async function setTemplateDiscover(botId: string, ownerId: string, input: DiscoverInput): Promise<DiscoverStatus | null> {
+  const found = await ownedTemplate(botId, ownerId);
+  if (!found) return null;
+  return setOnDiscover({ kind: 'brick_template', id: found.id }, input, ownerId);
+}
+
+/** Where a Brick's template stands on Discover, for its owner only. */
+export async function readTemplateDiscover(botId: string, ownerId: string): Promise<DiscoverStatus | null> {
+  const found = await ownedTemplate(botId, ownerId);
+  return found ? discoverStatus({ kind: 'brick_template', id: found.id }) : null;
+}
+
+async function ownedTemplate(botId: string, ownerId: string): Promise<{ id: string } | null> {
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  if (!bot || !ownsBrick(bot, ownerId)) return null;
+  return prisma.brickTemplate.findUnique({ where: { botId }, select: { id: true } });
 }

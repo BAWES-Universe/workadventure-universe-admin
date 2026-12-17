@@ -6,6 +6,7 @@ const stored = new Map<string, Buffer>();
 // The signal each copy into place was sent with (a copy that is not bounded could land after the row that names it was taken)
 const copySignals: Array<AbortSignal | undefined> = [];
 const deleteSignals: Array<AbortSignal | undefined> = [];
+const getSignals: Array<AbortSignal | undefined> = [];
 // Bodies a test hands out for a key to read (a download that is still coming)
 const openBodies = new Map<string, Readable>();
 let abortCalled = false;
@@ -16,6 +17,7 @@ let purged = false;
 const writes = new Map<string, { botId: string; expiresAt: Date }>();
 let failDeletes = false;
 let copyTimesOut = false;
+let failGet: false | 'unavailable' | 'bucket' = false;
 jest.mock('@/lib/db', () => ({
   prisma: {
     brickPurge: { count: async () => (purged ? 1 : 0) },
@@ -36,6 +38,7 @@ jest.mock('@/lib/artifact-storage', () => ({
     s3: {
       send: async (command: { input: { Key: string; CopySource?: string } }, options?: { abortSignal?: AbortSignal }) => {
         const kind = command.constructor.name;
+        if (kind === 'GetObjectCommand') getSignals.push(options?.abortSignal);
         if (kind === 'CopyObjectCommand') {
           if (failCopy) throw new Error('bucket could not copy');
           copySignals.push(options?.abortSignal);
@@ -50,6 +53,8 @@ jest.mock('@/lib/artifact-storage', () => ({
           const page = keys.slice(0, 2);
           return { Contents: page.map((Key) => ({ Key, LastModified: new Date('2026-11-14T12:00:00Z') })), IsTruncated: keys.length > 2, NextContinuationToken: page[page.length - 1] };
         }
+        if (kind === 'GetObjectCommand' && failGet === 'bucket') throw Object.assign(new Error('The specified bucket does not exist'), { name: 'NoSuchBucket', $metadata: { httpStatusCode: 404 } });
+        if (kind === 'GetObjectCommand' && failGet) throw Object.assign(new Error('Service Unavailable'), { name: 'ServiceUnavailable', $metadata: { httpStatusCode: 503 } });
         if (kind === 'GetObjectCommand' && openBodies.has(command.input.Key)) {
           return { Body: openBodies.get(command.input.Key), ContentLength: 1000 };
         }
@@ -86,7 +91,7 @@ jest.mock('@aws-sdk/lib-storage', () => ({
   },
 }));
 
-import { COPY_OVERHEAD, CopyOutcomeUnknown, deleteSavedCopy, listSealed, openSavedCopy, openSealedStream, savedCopyKey, savedCopyOf, storeSavedCopy } from '@/lib/agent37/saved-copies';
+import { COPY_OVERHEAD, CopyOutcomeUnknown, SavedCopyMissing, deleteSavedCopy, listSealed, openSavedCopy, openSealedStream, savedCopyKey, savedCopyOf, storeSavedCopy } from '@/lib/agent37/saved-copies';
 
 const webStream = (...parts: Buffer[]) => Readable.toWeb(Readable.from(parts)) as unknown as ReadableStream<Uint8Array>;
 
@@ -97,6 +102,7 @@ beforeEach(() => {
   stored.clear();
   copySignals.length = 0;
   deleteSignals.length = 0;
+  getSignals.length = 0;
   abortCalled = false;
   failUpload = false;
   failCopy = false;
@@ -104,6 +110,48 @@ beforeEach(() => {
   writes.clear();
   failDeletes = false;
   copyTimesOut = false;
+  failGet = false;
+});
+
+describe('opening a stored copy', () => {
+  it('says the copy is missing only when the bucket says the object is not there; any other failure is thrown as it is', async () => {
+    await expect(openSealedStream('computer-cold/bot-1/none')).rejects.toBeInstanceOf(SavedCopyMissing);
+    failGet = 'unavailable';
+    const error = await openSealedStream('computer-cold/bot-1/none').catch((caught) => caught);
+    expect(error).not.toBeInstanceOf(SavedCopyMissing);
+    expect(error).toMatchObject({ name: 'ServiceUnavailable' });
+  });
+
+  it('does not take a missing bucket for a missing copy: the bucket answers 404 for both, and an older copy would not be there either', async () => {
+    failGet = 'bucket';
+    const error = await openSealedStream('computer-cold/bot-1/none').catch((caught) => caught);
+    expect(error).not.toBeInstanceOf(SavedCopyMissing);
+    expect(error).toMatchObject({ name: 'NoSuchBucket' });
+  });
+});
+
+describe('opening a stored copy: the request and the response are let go', () => {
+  it('sends the signal it was given with the request, so a caller that gives up on the answer ends the request (and its socket)', async () => {
+    const give = new AbortController();
+    await openSealedStream('computer-cold/bot-1/none', give.signal).catch(() => undefined);
+    expect(getSignals).toEqual([give.signal]);
+    await openSealedStream('computer-cold/bot-1/none').catch(() => undefined);
+    expect(getSignals[1]).toBeUndefined();
+  });
+
+  it('lets go of the response when the bucket answered but the copy cannot be opened (no key to open it with)', async () => {
+    const body = new Readable({ read() {} });
+    openBodies.set('computer-cold/bot-1/x', body);
+    const key = process.env.ENCRYPTION_KEY;
+    delete process.env.ENCRYPTION_KEY;
+    try {
+      await expect(openSealedStream('computer-cold/bot-1/x')).rejects.toThrow('ENCRYPTION_KEY');
+    } finally {
+      process.env.ENCRYPTION_KEY = key;
+      openBodies.delete('computer-cold/bot-1/x');
+    }
+    expect(body.destroyed).toBe(true);
+  });
 });
 
 describe('the saved copy of a Brick computer’s files', () => {

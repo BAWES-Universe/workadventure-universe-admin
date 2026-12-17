@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
@@ -81,11 +82,24 @@ export function startOfMonth(now = new Date()): Date {
 
 /** The caller's own keys, oldest first, each with what it spent this month. */
 export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
-  const rows = await prisma.botsAiProvider.findMany({
-    where: { ownerId },
-    orderBy: { createdAt: 'asc' },
-    select: { providerId: true, name: true, model: true, endpoint: true, apiKeyLast4: true, settings: true, createdAt: true, downSince: true, downReason: true, refusedBricks: true, ifDown: true, replyLimits: true },
-  });
+  // The keys (with each Brick's run of refused replies) and the owner's Bricks (with the model each is on) are read in ONE repeatable-read snapshot: a
+  // model saved between two separate reads would show the new model with the count the save just cleared (a statement of its own is not enough)
+  const [rows, ownBricks] = await prisma.$transaction(
+    [
+      prisma.botsAiProvider.findMany({
+        where: { ownerId },
+        orderBy: { createdAt: 'asc' },
+        select: { providerId: true, name: true, model: true, endpoint: true, apiKeyLast4: true, settings: true, createdAt: true, downSince: true, downReason: true, refusedBricks: true, ifDown: true, replyLimits: true },
+      }),
+      // The owner's Bricks have no room, so the lends below never list them
+      prisma.bot.findMany({
+        where: { ownerId, aiProviderRef: { not: null }, deletedAt: null },
+        orderBy: { name: 'asc' },
+        select: { id: true, name: true, aiProviderRef: true, aiModel: true },
+      }),
+    ],
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
   if (rows.length === 0) return [];
   const usage = await prisma.botsAiUsage.groupBy({
     by: ['providerId'],
@@ -96,7 +110,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
 
   // Where each key is lent, and which bots run on it there (a bot is on a key when its ref is the key's id)
   const ids = rows.map((row) => row.providerId);
-  const [lends, bots, perBot, bricks] = await Promise.all([
+  const [lends, bots, perBot] = await Promise.all([
     prisma.aiKeyLend.findMany({
       where: { providerId: { in: ids } },
       orderBy: { lentAt: 'asc' },
@@ -112,13 +126,9 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       where: { providerId: { in: ids }, error: false, timestamp: { gte: startOfMonth() } },
       _sum: { apiCalls: true },
     }),
-    // The owner's Bricks have no room, so the lends above never list them
-    prisma.bot.findMany({
-      where: { ownerId, aiProviderRef: { in: ids }, deletedAt: null },
-      orderBy: { name: 'asc' },
-      select: { id: true, name: true, aiProviderRef: true, aiModel: true },
-    }),
   ]);
+  const keyIds = new Set(ids);
+  const bricks = ownBricks.filter((brick) => brick.aiProviderRef !== null && keyIds.has(brick.aiProviderRef));
   const repliesOf = new Map(perBot.map((entry) => [`${entry.providerId}:${entry.botId}`, Number(entry._sum.apiCalls ?? 0)]));
   return rows.map((row) => {
     const settings = (row.settings ?? {}) as { kind?: unknown; modelCount?: unknown };

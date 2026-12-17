@@ -3,7 +3,7 @@ import type { Readable } from 'node:stream';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { derivedKey } from '@/lib/encryption';
-import { CopyOutcomeUnknown, deleteSealed, listSealed, openSealedStream, storeSealed, type Sealed } from '@/lib/agent37/saved-copies';
+import { CopyOutcomeUnknown, SavedCopyMissing, deleteSealed, listSealed, openSealedStream, storeSealed, type Sealed } from '@/lib/agent37/saved-copies';
 
 /**
  * The versioned copies of a Brick computer's home folder that cold storage keeps (lib/computer-cold.ts).
@@ -48,7 +48,8 @@ export const DOWNLOAD_LIFE_MS = 45 * 60 * 1000;
 export interface ArchiveStore {
   /** `mayPublish` is asked right before the copy goes in place; a no answer publishes nothing and fails the write. */
   put(finalKey: string, stagingKey: string, archive: ReadableStream<Uint8Array>, mayPublish?: () => Promise<boolean>): Promise<Sealed>;
-  open(key: string): Promise<{ stream: Readable; bytes: number }>;
+  /** `signal` ends the request when the caller gives up on its answer. */
+  open(key: string, signal?: AbortSignal): Promise<{ stream: Readable; bytes: number }>;
   remove(keys: string[]): Promise<void>;
   /** The objects under a prefix and when each was last written, up to `max`, in key order, after `startAfter` when it is given. */
   list(prefix: string, max: number, startAfter?: string): Promise<Array<{ key: string; modifiedAt: Date }>>;
@@ -220,12 +221,16 @@ export async function archiveBytes(botId: string): Promise<number> {
  * Keeps the newest verified copies and deletes the rest of what this Brick has stored: older verified ones, ones that failed, and ones left half
  * written for long. A copy that is `stored` and not yet proved is the pack-away under way and is left alone (`keepId`). An object that could not
  * be deleted keeps its row as `superseded`, so the next clean-up tries it again.
+ * `createdBefore` limits the clean-up to the copies that were made before that moment: the clean-up after a plain save (dropColdCopiesIfNewer) may replace only the cold copies that existed when that save began, never one
+ * a pack-away made since (which is newer than the save, and may be what a return restores from next).
  */
-export async function pruneArchives(botId: string, keepId: string | null = null, now: Date = new Date(), keepVerified: number = KEEP_VERIFIED): Promise<number> {
+export async function pruneArchives(botId: string, keepId: string | null = null, now: Date = new Date(), keepVerified: number = KEEP_VERIFIED, createdBefore: Date | null = null): Promise<number> {
   const rows = await prisma.computerArchive.findMany({ where: { botId }, orderBy: { generation: 'desc' } });
   const verified = rows.filter((row) => row.state === 'verified');
   const keep = new Set(verified.slice(0, keepVerified).map((row) => row.id));
   if (keepId) keep.add(keepId);
+  // A copy held after a return on an older one has files the computer lacks: no clean-up takes it, on top of the newest ones kept
+  for (const id of await heldArchiveIds(botId)) keep.add(id);
   // A pack-away that is still saying it is alive owns the copy it is writing or proving, however long that takes (another server's sweep comes here too)
   const packing = await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true, packStage: true, packClaimedAt: true } });
   // A return that is still saying it is alive is reading one of these copies right now: none is deleted under it, whoever asks (a save on a machine
@@ -234,6 +239,7 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
   const working = !!packing && packing.machine === 'packing' && (packing.packStage === 'claimed' || packing.packStage === 'stored') && !!packing.packClaimedAt && now.getTime() - packing.packClaimedAt.getTime() < LIVE_CLAIM_MS;
   const drop = rows.filter((row) => {
     if (keep.has(row.id)) return false;
+    if (createdBefore && row.createdAt.getTime() >= createdBefore.getTime()) return false;
     // A write whose copy into place was given up on before it answered keeps its row while that copy may still land (see `UNKNOWN_COPY_HOLD_MS`)
     if (row.state === 'failed' && row.failure === UNKNOWN_COPY_FAILURE && now.getTime() - row.createdAt.getTime() <= UNKNOWN_COPY_HOLD_MS) return false;
     if (row.state === 'verified' || row.state === 'superseded' || row.state === 'failed') return true;
@@ -248,8 +254,23 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
     // A run that stops half way leaves it `superseded`, which every later clean-up deletes
     if (row.state !== 'superseded') {
       // The time it has waited is the database's own at this moment (COALESCE inside the same guarded statement), never the one read earlier: a purge that wrote
-      // down its first failure after this prune read the row keeps its earlier time
-      const taken = await prisma.$executeRaw`UPDATE computer_archives SET state = 'superseded', deletion_since = COALESCE(deletion_since, ${now}) WHERE id = ${row.id} AND state = ${row.state}`;
+      // down its first failure after this prune read the row keeps its earlier time. The copy is taken under the Brick's hold lock and only if it is not held AT THIS MOMENT: a return that held it after
+      // this clean-up looked at the copies wrote its hold under the same lock, so it is seen here (a stale look at the hold is not enough)
+      const taken = await prisma.$transaction(async (tx) => {
+        await lockColdHold(tx, botId);
+        if ((await heldArchiveIds(botId, tx)).includes(row.id)) return -1;
+        // A return that claimed the Brick after this clean-up looked at the computer (the look above is long past when the clean-up was delayed) is reading the copies now. The Brick's row is read here FOR SHARE, in the same
+        // transaction that takes the copy: a return that claims it later waits for this to end and reads the copies as they are then, one that claimed it before is seen as alive and nothing is taken. A row that
+        // somebody else holds (a claim or a stop in the middle of its write) is not waited for (a clean-up is never worth a held transaction): this copy is left for the next clean-up
+        const claim = await tx.$queryRaw<Array<{ machine: string; pack_stage: string | null; pack_claimed_at: Date | null }>>`SELECT "machine", "pack_stage", "pack_claimed_at" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR SHARE SKIP LOCKED`;
+        const returning = claim[0];
+        if (!returning && (await tx.$queryRaw<Array<{ one: number }>>`SELECT 1 AS one FROM "brick_computers" WHERE "bot_id" = ${botId}`).length > 0) return -1;
+        // A clean-up after a plain save is for a computer that is awake with its files (the save just ran): one that went cold, is being packed or is being brought back meanwhile keeps every copy it has (the older one is the
+        // fallback when the newest fails as a copy)
+        if (createdBefore && returning && (returning.machine === 'cold' || returning.machine === 'packing' || returning.machine === 'restoring')) return -1;
+        if (returning && returning.machine === 'restoring' && returning.pack_stage === 'returning' && !!returning.pack_claimed_at && now.getTime() - returning.pack_claimed_at.getTime() < LIVE_CLAIM_MS) return -1;
+        return tx.$executeRaw`UPDATE computer_archives SET state = 'superseded', deletion_since = COALESCE(deletion_since, ${now}) WHERE id = ${row.id} AND state = ${row.state}`;
+      });
       if (taken !== 1) continue;
     }
     try {
@@ -267,6 +288,59 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
 }
 
 /**
+ * The hold on a Brick's cold copies. A return that had to use an OLDER copy leaves the newer ones it skipped holding files the computer lacks: they are HELD, in a row of the settings table of their
+ * own (no schema of its own), as a list of copy ids. A held copy is never deleted by a clean-up (`pruneArchives`, so neither a plain save nor a second pack-away takes it). It is let go when a return
+ * restores that very copy, when it is no longer a stored copy, or when the Brick's copies are deleted.
+ */
+// The key, the shape of its value ({ ids: [...] }) and the lock key (lockColdHold) are also read by the trigger computer_archives_keep_held (migration 20261216120000_cold_hold_guard), which
+// keeps an older Orbit from deleting a held copy: change them together.
+export const coldHoldKey = (botId: string): string => `cold-hold:${botId}`;
+
+/** The ids of the copies held for this Brick. */
+export async function heldArchiveIds(botId: string, db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<string[]> {
+  const found = await db.appSetting.findUnique({ where: { key: coldHoldKey(botId) }, select: { value: true } });
+  const ids = (found?.value as { ids?: unknown } | null)?.ids;
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+}
+
+/**
+ * Takes the lock that orders a hold's write and a clean-up's deletion for one Brick (held until the transaction ends): whoever holds it reads the hold as it is NOW, and nobody writes it or deletes
+ * under it meanwhile. A clean-up reads the hold only under it, so a hold written after the clean-up looked at the copies is still seen before a copy is taken.
+ */
+export async function lockColdHold(tx: Pick<typeof prisma, '$executeRaw'>, botId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${coldHoldKey(botId)}, 0))`;
+}
+
+/**
+ * Holds these copies as well as the ones already held, inside the caller's transaction (the return writes it with the computer's move to `waking`, so a return that was taken over commits neither).
+ * Only copies that are still stored are held: a copy a clean-up already took is gone, and holding its id would hold nothing. Throws when it cannot be written.
+ */
+export async function holdArchives(botId: string, ids: string[], db: Pick<typeof prisma, 'appSetting' | 'computerArchive' | '$executeRaw'> = prisma): Promise<void> {
+  await lockColdHold(db, botId);
+  const stored = new Set((await db.computerArchive.findMany({ where: { botId, id: { in: ids }, state: 'verified' }, select: { id: true } })).map((row) => row.id));
+  const next = Array.from(new Set([...(await heldArchiveIds(botId, db)), ...ids.filter((id) => stored.has(id))]));
+  if (next.length === 0) return;
+  const value = { ids: next, at: new Date().toISOString() };
+  await db.appSetting.upsert({ where: { key: coldHoldKey(botId) }, create: { key: coldHoldKey(botId), value }, update: { value } });
+}
+
+/** A return restored this copy (its files are on the computer now): it is let go, and so is any held copy that is no longer a stored copy. The row goes when nothing is held. */
+export async function releaseHeld(botId: string, restoredId: string): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    await lockColdHold(tx, botId);
+    const held = await heldArchiveIds(botId, tx);
+    if (held.length === 0) return;
+    const stored = new Set((await tx.computerArchive.findMany({ where: { botId, id: { in: held }, state: 'verified' }, select: { id: true } })).map((row) => row.id));
+    const left = held.filter((id) => id !== restoredId && stored.has(id));
+    if (left.length === 0) await tx.appSetting.deleteMany({ where: { key: coldHoldKey(botId) } });
+    else if (left.length !== held.length) await tx.appSetting.update({ where: { key: coldHoldKey(botId) }, data: { value: { ids: left, at: new Date().toISOString() } } });
+  });
+}
+
+/** The key of the proof a return on the newest copy leaves for the start that makes the computer ready (see `lib/computer-cold.ts`, the first proof). */
+export const coldProofPendingKey = (botId: string): string => `cold-proof-pending:${botId}`;
+
+/**
  * Deletes every copy of this Brick for good (the Brick was deleted). Throws when one cannot be deleted, so the Brick is kept for the next try.
  * A copy that is still being written (its row is `staging` and younger than a write can last) is not taken: that row is the durable record that a
  * writer is still out. The writer settles it itself (the purge marker, written first, makes it give up and say so in its row, and take its objects out),
@@ -280,7 +354,10 @@ export async function deleteAllArchives(botId: string, now: Date = new Date()): 
     if (row.state === 'failed' && row.failure === UNKNOWN_COPY_FAILURE && age <= UNKNOWN_COPY_HOLD_MS) return false;
     return true;
   });
-  if (rows.length === 0) return;
+  if (rows.length === 0) {
+    await prisma.appSetting.deleteMany({ where: { key: { in: [coldHoldKey(botId), coldProofPendingKey(botId)] } } });
+    return;
+  }
   try {
     await store.remove(rows.flatMap((row) => [row.objectKey, `${row.objectKey}.new`]));
   } catch (error) {
@@ -295,6 +372,8 @@ export async function deleteAllArchives(botId: string, now: Date = new Date()): 
     const page = rows.slice(at, at + 200);
     await prisma.computerArchive.deleteMany({ where: { OR: page.map((row) => ({ id: row.id, state: row.state })) } });
   }
+  // Nothing is held any more once every copy is gone
+  if (!(await prisma.computerArchive.count({ where: { botId } }))) await prisma.appSetting.deleteMany({ where: { key: { in: [coldHoldKey(botId), coldProofPendingKey(botId)] } } });
 }
 
 let strayPassMax = 20_000;
@@ -422,6 +501,43 @@ export async function removeBrickObjects(botId: string, now: Date = new Date()):
 /** Opens a stored copy decrypted, as a stream, for the download route. */
 export function openArchive(row: Pick<ArchiveRow, 'objectKey'>): Promise<{ stream: Readable; bytes: number }> {
   return store.open(row.objectKey);
+}
+
+/** How long the bucket is given to answer `archiveObjectGone`: it runs while a return holds its claim, so an answer that never comes must not hold the return for ever. */
+const OBJECT_PROBE_MS = 10_000;
+let objectProbeMs = OBJECT_PROBE_MS;
+
+/** For tests: how long the bucket is given to answer the probe (null: the real limit). */
+export function setObjectProbeLimitForTests(ms: number | null): void {
+  objectProbeMs = ms ?? OBJECT_PROBE_MS;
+}
+
+/**
+ * Whether the bucket says a stored copy's object is NOT THERE (and nothing else): true only for that answer, false when the object is there, for any other trouble (the bucket cannot be read, a wrong bucket or key), and when the
+ * bucket does not answer in time: those say nothing about the copy. Asked by a return whose download failed with a 500, which an Orbit that does not know the 404 answers for a missing object (see `wayFailed` in computer-cold.ts).
+ * The answer is bounded: the return that asks holds its claim (the sweep takes a return over only when it stops saying it is alive), and the bucket is most likely to be slow just when a 500 came. An opening that finishes late is let go.
+ */
+export async function archiveObjectGone(row: Pick<ArchiveRow, 'objectKey'>): Promise<boolean> {
+  // The request is ended when the wait is given up and when the check is over (a hung request does not keep its socket)
+  const request = new AbortController();
+  const opening = Promise.resolve().then(() => store.open(row.objectKey, request.signal));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'late'>((resolve) => {
+    timer = setTimeout(() => resolve('late'), objectProbeMs);
+  });
+  try {
+    const first = await Promise.race([opening.then((opened) => ({ opened }), (error: unknown) => ({ error })), late]);
+    if (first === 'late') {
+      opening.then((opened) => opened.stream.destroy(), () => undefined);
+      return false;
+    }
+    if ('error' in first) return first.error instanceof SavedCopyMissing;
+    first.opened.stream.destroy();
+    return false;
+  } finally {
+    clearTimeout(timer);
+    request.abort();
+  }
 }
 
 // ---------- The address a computer restores from ----------

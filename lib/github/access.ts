@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { gitHubRequest, type FetchLike } from '@/lib/github/api';
 import { getGitHubApp, GITHUB_WEB, installUrl, type GitHubApp } from '@/lib/github/app';
-import { GITHUB_CATALOG_KEY, gitHubToken, gitHubTokenRefused, isGitHubConnection, readGitHubAuth, waitingRequests, type TokenOutcome } from '@/lib/github/connection';
+import { GITHUB_CATALOG_KEY, gitHubToken, gitHubTokenRefused, isGitHubConnection, readGitHubAuth, readWaitingRequests, type TokenOutcome } from '@/lib/github/connection';
 export { listRepoKeys } from '@/lib/github/connection';
 
 /**
@@ -120,8 +120,10 @@ interface Seen {
   yours: boolean;
 }
 
-async function accountOf(token: string | null, owner: string, login: string | null, fetchImpl: FetchLike): Promise<Seen | null> {
+/** The account named by a repository: what GitHub said, `missing` when GitHub says there is none (404), null when it could not say. */
+async function accountOf(token: string | null, owner: string, login: string | null, fetchImpl: FetchLike): Promise<Seen | 'missing' | null> {
   const answer = await gitHubRequest<AccountRow>(token, `/users/${encodeURIComponent(owner)}`, {}, fetchImpl).catch(() => null);
+  if (answer?.status === 404) return 'missing';
   if (!answer?.ok || typeof answer.data.login !== 'string') return null;
   const accountType = answer.data.type === 'Organization' ? 'Organization' : 'User';
   return {
@@ -220,7 +222,7 @@ export async function accessCase(
   const unknown: AccessFinding = { kind: 'unknown' };
   if (!repo || !app) return unknown;
   const seen = await accountOf(input.token, repo.split('/')[0], input.login, fetchImpl);
-  if (!seen) return unknown;
+  if (!seen || seen === 'missing') return unknown;
   const card = (kind: AccessCase, partly = false): AccessFinding => ({
     kind: 'card',
     card: { repo: `${seen.account}/${repo.split('/')[1]}`, account: seen.account, accountType: seen.accountType, case: kind, yours: seen.yours, partly },
@@ -272,7 +274,7 @@ interface KeptLook {
   at: number;
   seen: Seen;
   /** Universe's place there, what the sign-in sees, and whether the person's own request waits: read only when no key is saved. */
-  rest?: { place: Place | null; sight: Sight | null; asked: boolean };
+  rest?: { place: Place | null; sight: Sight | null; /** null: the person's requests could not all be read, so whether theirs waits is not known. */ asked: boolean | null };
 }
 const kept = new Map<string, KeptLook>();
 
@@ -311,7 +313,11 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
   const auth = readGitHubAuth(connection);
   const token = await gitHubToken(connection.id, fetchImpl);
   const signIn = token.status === 'ok' ? token.token : null;
+  // The token, who it belongs to and whether it is a key of their own are taken from the one sign-in the token came from (also after a
+  // renewal): a sign-in replaced meanwhile never lends its name, or its key flag, to another one's token
   const login = token.status === 'ok' ? token.login : auth?.login ?? null;
+  const githubId = token.status === 'ok' ? token.githubId : auth?.githubId;
+  const ownKey = token.status === 'ok' ? token.ownKey === true : !!auth?.ownKey;
   // The saved key first: it decides what the card says, and Remove needs its id even when GitHub can't be asked
   const saved = await savedKey(connection.id, repo);
   const hasKey = saved.status !== 'none';
@@ -321,12 +327,15 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
   const lookId = `${ownerId}|${repoKeyOf(repo)}|${who}`;
   const now = Date.now();
   const before = keptLook(lookId, now);
-  const seen = before?.seen ?? (await accountOf(signIn, repo.split('/')[0], login, fetchImpl));
+  const found = before?.seen ?? (await accountOf(signIn, repo.split('/')[0], login, fetchImpl));
+  // GitHub knows no such account: not found, unless a key is saved for it (Remove must still work)
+  if (found === 'missing' && saved.status === 'none') return null;
+  const seen = found === 'missing' ? null : found;
   if (!seen) {
-    if (saved.status === 'none') return null;
-    // GitHub can't say whose account it is just now: the key's state and its id are still told, with no pages to open
+    // GitHub can't say whose account it is just now: the key's state and its id are still told, with no pages to open. With no key,
+    // that is "unknown" (try again), never "not found"
     return {
-      state: saved.status === 'ok' ? 'key' : 'key_unreadable',
+      state: saved.status === 'ok' ? 'key' : saved.status === 'unreadable' ? 'key_unreadable' : 'unknown',
       repo,
       account: repo.split('/')[0],
       accountType: 'Organization',
@@ -357,19 +366,19 @@ export async function lookAtAccess(ownerId: string, rawRepo: unknown, fetchImpl:
   // key's state, so it never says "in" for a sign-in the retry would not use. Removing the key hands the repository back to the sign-in
   if (saved.status === 'unreadable') return { ...base, partly: false, state: 'key_unreadable' };
   if (saved.status === 'ok') return { ...base, partly: false, state: 'key' };
-  if (auth?.ownKey) {
+  if (ownKey) {
     const may = await canChange(signIn, repo, fetchImpl);
     return { ...base, partly: false, state: may === null ? 'unknown' : may ? 'in' : 'read_only' };
   }
   // Only the person's own sign-in is asked (their installations, then the repository): the App is never asked about a repository or
   // an account, so this tells no one about a repository they can't see
-  const rest = look.rest ?? (await readRest(signIn, repo, seen, app, auth?.githubId, fetchImpl));
-  // Only an answer is kept: a look GitHub could not give is asked again next time
-  if (rest.place !== null && !(rest.place === 'in' && rest.sight === null)) look.rest = rest;
+  const rest = look.rest ?? (await readRest(signIn, repo, seen, app, githubId, fetchImpl));
+  // Only an answer is kept: a look GitHub could not give (also the person's own requests, when they could not all be read) is asked again next time
+  if (rest.place !== null && !(rest.place === 'in' && rest.sight === null) && rest.asked !== null) look.rest = rest;
   const { place, sight, asked } = rest;
   if (sight === 'push') return { ...base, partly: false, state: 'in' };
   if (sight === 'read') return { ...base, partly: false, state: 'read_only' };
-  if (place === null || (place === 'in' && sight === null)) return { ...base, partly: false, state: 'unknown' };
+  if (place === null || (place === 'in' && sight === null) || asked === null) return { ...base, partly: false, state: 'unknown' };
   return { ...base, partly: place === 'partly', state: asked ? 'waiting' : 'not_let_in' };
 }
 
@@ -377,9 +386,11 @@ async function readRest(signIn: string | null, repo: string, seen: Seen, app: Gi
   const place = await placeFor(signIn, repo, fetchImpl);
   const sight = place === 'in' ? await seenBy(signIn, repo, fetchImpl) : null;
   if (place === null || place === 'in') return { place, sight, asked: false };
-  // Their own requests to owners, read as the App: only requests this person made
-  const waiting = await waitingRequests(app, githubId, [], fetchImpl);
-  return { place, sight, asked: waiting.some((one) => one.account.toLowerCase() === seen.account.toLowerCase()) };
+  // Their own requests to owners, read as the App (only requests this person made), page by page until theirs for this account is found.
+  // A page that could not be read is "not known", never "none waiting"
+  const { waiting, settled } = await readWaitingRequests(app, githubId, [], fetchImpl, seen.account);
+  const asked = waiting.some((one) => one.account.toLowerCase() === seen.account.toLowerCase());
+  return { place, sight, asked: asked || settled ? asked : null };
 }
 
 /* ------------------------------------------------------------------ keys for one repository */
@@ -498,12 +509,12 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
 /** `keyCipher`: the stored value the key was read from, so a refusal of it removes that very key and never one saved since. */
 export type RepoTokenOutcome = (TokenOutcome & { repoKey?: boolean; keyCipher?: string }) | { status: 'key_unreadable' };
 
-export async function tokenForRepo(connectionId: string, repo: unknown, fetchImpl: FetchLike = fetch): Promise<RepoTokenOutcome> {
+export async function tokenForRepo(connectionId: string, repo: unknown, fetchImpl: FetchLike = fetch, options: { renew?: boolean } = {}): Promise<RepoTokenOutcome> {
   const saved = await savedKey(connectionId, repo);
   if (saved.status === 'ok') return { status: 'ok', token: saved.key, login: null, repoKey: true, keyCipher: saved.cipher };
   // A key is saved but can't be read: nothing runs with the sign-in in its place (the person chose the key for this repository)
   if (saved.status === 'unreadable') return { status: 'key_unreadable' };
-  return gitHubToken(connectionId, fetchImpl);
+  return gitHubToken(connectionId, fetchImpl, options);
 }
 
 /**
@@ -550,7 +561,10 @@ export async function dropRepoKey(connectionId: string, rawRepo: unknown, keyId?
   if (keyIdOf(row.keyCipher) !== keyId) return 'changed';
   // By the very stored value: a key saved between the read and the delete is kept
   const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo), keyCipher: row.keyCipher } });
-  return gone.count > 0 ? 'removed' : 'changed';
+  if (gone.count > 0) return 'removed';
+  // Nothing deleted: another Remove got there first (no key is left), or a newer key took its place (it stays)
+  const left = await prisma.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(repo) } }, select: { id: true } });
+  return left ? 'changed' : 'none';
 }
 
 /**
@@ -584,7 +598,7 @@ export async function repoKeyRefused(connectionId: string, rawRepo: unknown, ref
  * `changedNothing` is the tool's own word that nothing happened on GitHub: only then does the Brick say so and simply try the same again.
  * When an earlier step may have gone through (Commit files makes the files before GitHub refuses the branch), it checks GitHub first.
  */
-export function accessWords(card: GitHubAccessCard, result: { changedNothing: boolean; unreadableKey?: boolean } = { changedNothing: true }): string {
+export function accessWords(card: GitHubAccessCard, result: { changedNothing: boolean; unreadableKey?: boolean; forFork?: boolean } = { changedNothing: true }): string {
   const name = card.repo.split('/')[1];
   const tail = 'Universe shows the person a card with the way in, so do not name settings pages, GitHub errors or codes. Keep the work you were doing in this chat, and do not ask for it again.';
   const nothing = result.changedNothing ? 'Nothing was changed. ' : `Part of it may already have been done on GitHub (the tool's answer above says what). `;
@@ -599,7 +613,11 @@ export function accessWords(card: GitHubAccessCard, result: { changedNothing: bo
       }
       return `It was tried with the key the person saved for ${card.repo}, and that key does not have the rights for it, or it ran out. ${nothing}Tell them in one short line that the key for ${name} can't do this, and that the card lets them make a new one, or remove it and use their GitHub sign-in. ${again('Once they say it is done')} ${tail}`;
     default:
-      return `Universe is not let into ${card.repo} yet${card.partly ? ` (it is in ${card.account}, but ${name} is not ticked)` : ''}. ${nothing}Tell them in one short line that you can't reach ${name} yet and that their changes are safe with you. ${card.yours ? 'It is their own account, so they can let Universe in themselves from the card.' : `The card lets them let Universe in, or ask the owners of ${card.account} if they are not one; it also offers a key for just this repository.`} ${again('When they say it is in (or the chat says so)')} ${tail}`;
+      // Make my own copy always runs with the person's sign-in (a key saved for one repository never makes a copy), so a key is no way in here
+      if (result.forFork) {
+        return `Universe is not let into ${card.repo} yet, and making a copy of it needs that: Make my own copy always runs with the person's GitHub sign-in, never with a key saved for one repository. ${nothing}Tell them in one short line that you can't copy ${name} yet. ${card.yours ? 'It is their own account, so they can let Universe in themselves from the card.' : `The card lets them let Universe in, or ask the owners of ${card.account} if they are not one; do not suggest a key for it.`} ${again('When they say it is in (or the chat says so)')} ${tail}`;
+      }
+      return `Universe is not let into ${card.repo} yet${card.partly ? ` (it is in ${card.account}, but ${name} is not ticked)` : ''}. ${nothing}Tell them in one short line that you can't reach ${name} yet and that their changes are safe with you. ${card.yours ? 'It is their own account, so they can let Universe in themselves from the card.' : `The card lets them let Universe in, or ask the owners of ${card.account} if they are not one${card.accountType === 'Organization' ? '; it also offers a key for just this repository' : ' (that is another person\'s own account, so the card offers no key for it)'}.`} ${again('When they say it is in (or the chat says so)')} ${tail}`;
   }
 }
 

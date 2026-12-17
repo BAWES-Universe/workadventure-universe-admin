@@ -855,8 +855,13 @@ export class Agent37ComputerProvider implements ComputerProvider {
     const settings = JSON.stringify({ url: source.url, token: source.token, sha256: source.sha256 });
     const restored = await this.client.exec(ref, `python3 ${COLD_SCRIPT} restore <<'RESTORE_JSON'\n${settings}\nRESTORE_JSON`, { timeoutMs: 20 * 60_000 });
     if (!/(^|\n)restored=1\b/.test(restored.stdout)) {
-      const reason = /restored=0 reason=([a-z0-9_]+)/.exec(restored.stdout)?.[1] ?? `exit_${restored.exitCode}`;
-      return { ok: false, reason, ms: this.now() - started };
+      // The failure line itself, with each field read whole (a space or the end of the line after it): `phase=peek-extra` or `note=cf_1010.extra` is not a phase or a note
+      const failure = restored.stdout.split('\n').map((line) => line.trim()).find((line) => line.startsWith('restored=0 ')) ?? '';
+      const field = (name: string, pattern: string) => new RegExp(`(?:^| )${name}=(${pattern})(?= |$)`).exec(failure)?.[1];
+      const reason = field('reason', '[a-z0-9_]+') ?? `exit_${restored.exitCode}`;
+      const phase = field('phase', 'peek|unpack|compare');
+      const note = field('note', 'cf_\\d{4}');
+      return { ok: false, reason, ms: this.now() - started, ...(phase ? { phase } : {}), ...(note ? { note } : {}) };
     }
     // The list of what prepack copied goes to finish from here, never from the home folder (null for a copy that has none: finish then puts nothing back outside the home folder)
     const outside = readOutsideManifest(source.outside);

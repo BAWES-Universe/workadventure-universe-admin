@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { agentCannotRun, providerFor, fenceMachine, finishJobUnder, settleTurnHold, underTurnHold, wakeIfStopped } from '@/lib/computer';
@@ -5,13 +6,16 @@ import { hasFinishIntent, hasPoolCutoff, lockRelayReach, recordRelayUnreachable 
 import { epochMatches, lockJob, lockJobRow, type EpochSaid } from '@/lib/computer-owner';
 import { mintJobToken, revokeJobTokens, revokeToken } from '@/lib/computer-token';
 import { agentMayAct } from '@/lib/computer-control';
-import { jobTagOf } from '@/lib/computer-values';
+import { isOver, jobTagOf } from '@/lib/computer-values';
 import { withoutTags } from '@/lib/computer-turn-tags';
 import { powerTiming } from '@/lib/computer-power';
 import { Agent37Error, TurnNotSent } from '@/lib/agent37/client';
 import type { TurnEvent } from '@/lib/agent37/turn-events';
 import { gitLoginCommand, jobGitAccess, NO_GIT_COMMAND, relayBase } from '@/lib/github/git-login';
 import { carriedOnFrom } from '@/lib/computer-continue';
+import { getServerLimitsOrThrow } from '@/lib/bot-limits';
+import { checkFileById, copiedPath, copyCommand, failureOfExit, judgeSnapshotFile, linkOk, removeCommand, type CopyFailure, type SnapshotFile } from '@/lib/computer-job-files';
+import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 
 /**
  * The broker (build handoff v2, section 5): how the bot server's runner reaches a computer without ever holding Agent37's key.
@@ -172,6 +176,10 @@ async function prepareClaimed(jobId: string, address: string, now: Date, claim: 
   // A prepare that was held up past its claim (a stopped process, a database that did not answer) finds another one has it now: it changes no key and
   // writes nothing, and the caller asks again. The keys end only while the claim is still this one's, in the very statement that checks it
   if (!(await holdsPrepareClaim(jobId, claim))) return { ok: false, reason: 'preparing' };
+  // Any copy folder of Orbit's that no job still going owns is taken off BEFORE any key is made (a restore from a saved copy of the disk can bring back the folder of a job that ended after the copy was taken: its row says `removed`, the
+  // machine says otherwise). Before the key, so that a machine that does not confirm it costs no key: the earlier keys of this job are still the ones in use (making this one would have ended them), and the runner simply asks again. A short time of its own.
+  // The Brick is the one this very prepare read the job of: there is no second look that could fail and skip the sweep
+  if (!(await sweepStrayInputs(live.job.botId, live.provider, live.job.ref, 5_000).catch(() => false))) return { ok: false, reason: 'failed' };
   // Only for the job as it stands now: a take-over after the look above gets no key. The key is made ONLY while this owner owns the job and this prepare still holds the claim (decided in the key's own transaction); the
   // older keys of this owner end with it, in the same commit (never another owner's)
   const minted = await mintJobToken(jobId, 'model', now, { generation: live.job.generation }, { epoch, prepareClaim: claim });
@@ -244,6 +252,9 @@ async function prepareClaimed(jobId: string, address: string, now: Date, claim: 
     await endOwnKey(jobId, minted.token, now, claim, ownerEpoch);
     return { ok: false, reason: 'failed' };
   }
+  // Copies of chat files that an earlier job of this Brick left here (one stopped while it was paused, its computer resting, could not take them off) are taken off before this job works on the machine: no job
+  // reads another job's file. Best effort, a short time of its own, never an answer for this prepare
+  await sweepLeftoverInputs(live.job.botId, live.provider, live.job.ref, jobId, 5_000).catch(() => false);
   // The person may have taken over while the key was being written: the key is then of an older control number (it is refused), and the
   // runner is told the job is not its to act on
   const after = await liveJob(jobId, { epoch });
@@ -775,4 +786,290 @@ export async function reattachJobTurn(jobId: string, signal?: AbortSignal, owner
     console.error('[Computer] Could not reconnect to a turn:', error instanceof Error ? error.message : 'unknown');
     return { ok: false, reason: 'failed' };
   }
+}
+
+// ---------- Chat files onto the computer (file reading, step 5) ----------
+
+export type Brought =
+  /**
+   * `ready`: the copies that are on the computer (name, and where from the home folder). `pending`: the files still to copy: the runner makes a link for each from `store` and asks again with the links.
+   * `copying`: the names of files whose copy is running right now (a copy is claimed by one request only: asking again without links tells how it is going, and never starts a second copy).
+   */
+  | { ok: true; ready: Array<{ name: string; path: string }>; pending: Array<{ id: string; name: string; bytes: number; store: { bucket: string; fileId: string } | { url: string } | null }>; copying: string[]; cleanup?: 'incomplete' }
+  /** A file could not be put on the computer: the job cannot go on as asked. `file` is its name (for the person's words), `why` says which kind of trouble. Nothing else of the file is told. */
+  | { ok: false; reason: 'file_failed'; file: string; why: CopyFailure }
+  | NotLive;
+
+/** The chat file's row, read in the same statement as the copy and its job (see `judgeSnapshotFile`): a file removed, or no longer the person's, after the file's own look is seen by the statement that gates the path. */
+const SNAPSHOT_FILE = Prisma.sql`bf."id" AS "fid", bf."number" AS "fnumber", bf."bot_id" AS "fbot", bf."owner_id" AS "fowner", bf."source" AS "fsource", bf."name" AS "fname", bf."size_bytes" AS "fbytes", bf."bucket" AS "fbucket", bf."file_id" AS "ffileid", bf."url" AS "furl", bf."chat_kind" AS "fchat", bf."expires_at" AS "fexpires", bf."created_at" AS "fcreated"`;
+
+/** One copy may take the machine this long (the command stops itself earlier: 200 s of download). */
+export const COPY_MS = 240_000;
+/** A copy claimed longer ago than this is taken for lost (its request died): the file is asked for again. */
+const COPY_STALE_MS = COPY_MS + 60_000;
+
+/**
+ * The runner asks, before it readies the machine for the first turn (and again when it takes a job up after a pause), for the chat files this job was started with:
+ *  - without `links`: which files are still to copy (with where each is kept, so the bot server can make a fresh link), which copies are on the machine, and which are being copied now. Every copy that is
+ *    on the machine is looked at AGAIN against Orbit's own record: a file the person removed, or that is no longer theirs, is taken off the machine and answered `file_failed`;
+ *  - with `links` (one per file row, made by the bot server a moment before): Orbit claims each file for ONE copy, checks it again against its own records (still the person's own file, still there, same size rules),
+ *    has the computer download it into the job's own folder, checks the size is the recorded one, and keeps the row's state. A copy that fails stops here: the runner ends the job and names the file.
+ *    A file another request is copying already is not copied twice: it is answered under `copying`.
+ * Only a job Brick holds, for the runner that owns it (the same rule as `prepareJob`). The link is only ever in the one command that fetches it.
+ */
+export async function bringJobFiles(jobId: string, input: { epoch?: number | null; links?: Record<string, string> }, now: Date = new Date()): Promise<Brought> {
+  const live = await liveJob(jobId, { epoch: input.epoch ?? undefined });
+  if (!live.ok) return live;
+  const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { botId: true, personId: true } });
+  if (!job) return { ok: false, reason: 'not_found' };
+  // Copies a job left on this Brick's computer when it ended while the machine could not be reached: only jobs that are over, only their own folders (also taken at the end of any job, see `removeJobInputs`)
+  let incomplete = false;
+  if (input.links === undefined) incomplete = await sweepLeftoverInputs(job.botId, live.provider, live.job.ref, jobId);
+  // A copy whose request died (it was claimed long ago and never finished) is asked for again
+  await prisma.computerJobInput.updateMany({ where: { jobId, state: 'copying', copyingAt: { lt: new Date(now.getTime() - COPY_STALE_MS) } }, data: { state: 'pending', copyingAt: null, claimId: null } });
+  const rows = await prisma.computerJobInput.findMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } }, orderBy: { createdAt: 'asc' } });
+  // A copy that failed before (its answer was lost, or the runner asks again) is answered as it was: the file was never copied, and nothing says it was
+  const failedBefore = rows.find((row) => row.state === 'failed');
+  if (failedBefore) return { ok: false, reason: 'file_failed', file: failedBefore.name, why: (failedBefore.failWhy as CopyFailure | null) ?? 'machine' };
+  const markFailed = async (id: string, from: string[], why: CopyFailure) => prisma.computerJobInput.updateMany({ where: { id, state: { in: from } }, data: { state: 'failed', failWhy: why, copyingAt: null, claimId: null } });
+  // Every copy already on the machine is still the person's own file, and still there: a file removed (or forgotten) since is taken off the machine and the job cannot go on with it
+  const copiedRows = rows.filter((candidate) => candidate.state === 'copied');
+  for (const row of copiedRows) {
+    const checked = await checkFileById(job.botId, job.personId, row.botFileId, now);
+    if (!checked.ok) {
+      const why: CopyFailure = checked.reason === 'file_gone' ? 'gone' : 'not_yours';
+      // Marked failed BEFORE the folder is taken off: a request that is about to give this copy's path sees the copy is not good any more, and never a path whose folder is being removed (a removal that did not happen leaves the `failed` row for the sweep)
+      await markFailed(row.id, ['copied'], why);
+      await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
+      return { ok: false, reason: 'file_failed', file: row.name, why };
+    }
+  }
+  // Decided in ONE statement, as for a fresh copy: every copy named is still on the list of a job that is Brick's, running, under the control number this ask began with and the owner it was looked at under. A take-over and a hand
+  // back while the files were looked at (same owner, another control number) is no "same hands": the copies stay on the machine, and a fresh ask gives their paths
+  const copiesStillGood = async (ids: string[]): Promise<Extract<Brought, { ok: false }> | null> => {
+    const again = await liveJob(jobId, { epoch: input.epoch ?? undefined });
+    if (!again.ok) return again;
+    const limits = (await getServerLimitsOrThrow()).files;
+    // The finish intent, the computer's own control and the chat file are read in the same statement as the copies and their job: a finish the runner committed to, a take-over that began (the computer's row moves before the job's) or a file removed after the look above is no job (or file) to give a path for
+    const held = await prisma.$queryRaw<Array<SnapshotFile & { inputId: string; inputName: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>(Prisma.sql`
+      SELECT i."id" AS "inputId", i."name" AS "inputName", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
+        (f."job_id" IS NOT NULL) AS "finishing", COALESCE(c."control_state", 'agent') AS "machine", ${SNAPSHOT_FILE}
+      FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id"
+      LEFT JOIN "computer_finish_intents" f ON f."job_id" = j."id"
+      LEFT JOIN "brick_computers" c ON c."bot_id" = j."bot_id"
+      LEFT JOIN "bot_files" bf ON bf."id" = i."bot_file_id"
+      WHERE i."job_id" = ${jobId} AND i."state" = 'copied' AND i."id" IN (${Prisma.join(ids)})`);
+    if (held.length !== ids.length) return { ok: false, reason: 'not_running' };
+    if (held[0].epoch !== again.job.ownerEpoch) return { ok: false, reason: 'superseded' };
+    if (held[0].status !== 'running' || held[0].control !== 'brick' || held[0].generation !== live.job.generation) return { ok: false, reason: 'not_running' };
+    if (held[0].finishing) return { ok: false, reason: 'finish_pending' };
+    if (held[0].machine !== 'agent') return { ok: false, reason: 'person_has_it' };
+    for (const row of held) {
+      const file = judgeSnapshotFile(row, job.botId, job.personId, new Date(), limits);
+      if (!file.ok) {
+        const why: CopyFailure = file.reason === 'file_gone' ? 'gone' : 'not_yours';
+        // Marked failed BEFORE the folder is taken off (as for a copy found removed at the start): a removal that did not happen leaves the `failed` row for the sweep
+        await prisma.computerJobInput.updateMany({ where: { id: row.inputId, state: 'copied' }, data: { state: 'failed', failWhy: why, copyingAt: null, claimId: null } });
+        await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
+        return { ok: false, reason: 'file_failed', file: row.inputName, why };
+      }
+    }
+    return null;
+  };
+  // The job and its copies are looked at again AFTER the checks of the files (they wait on the chat's records): a job that ended meanwhile (its end took its folder off) never answers with a path that is gone
+  if (copiedRows.length > 0) {
+    const changed = await copiesStillGood(copiedRows.map((row) => row.id));
+    if (changed) return changed;
+  }
+  const ready: Array<{ name: string; path: string }> = copiedRows.map((row) => ({ name: row.name, path: copiedPath(jobId, row.name) }));
+  const copying: string[] = rows.filter((row) => row.state === 'copying').map((row) => row.name);
+  const pending: Extract<Brought, { ok: true }>['pending'] = [];
+  // The job is over: whatever a copy put on the machine is taken off. True only when the machine says the folder is gone (see `removeCommand`)
+  const takeOff = async (): Promise<boolean> => (await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null))?.exitCode === 0;
+  const overNow = async (): Promise<boolean> => {
+    const row_ = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { status: true } });
+    return !row_ || isOver(row_.status);
+  };
+  // Who has the keyboard now. A person who took the computer (or a worker that took the job up) while a copy ran: the take-over fence may have ended the copy's own shell and its download, and that is nothing the FILE did.
+  // Null: the job is still Brick's, in the same hands as when this ask began. Otherwise the answer to give (the job is not this runner's to act on)
+  const handsChanged = async (): Promise<NotLive | null> => {
+    const now_ = await liveJob(jobId, { epoch: input.epoch ?? undefined });
+    if (!now_.ok) return now_;
+    return now_.job.generation !== live.job.generation ? { ok: false, reason: 'not_running' } : null;
+  };
+  for (const row of rows.filter((candidate) => candidate.state === 'pending')) {
+    // The file is looked at again here, from Orbit's own record: removed since, or no longer this person's, it is not copied
+    const checked = await checkFileById(job.botId, job.personId, row.botFileId, now);
+    if (!checked.ok) {
+      const why: CopyFailure = checked.reason === 'file_gone' ? 'gone' : 'not_yours';
+      await markFailed(row.id, ['pending'], why);
+      return { ok: false, reason: 'file_failed', file: row.name, why };
+    }
+    const link = input.links?.[row.id];
+    if (input.links === undefined) {
+      pending.push({ id: row.id, name: row.name, bytes: row.bytes, store: checked.file.store });
+      continue;
+    }
+    // Where the row stands now, for a request that does not own it: copied is ready, failed is the failure, anything else is a copy under way (told as such; the next ask finds it done)
+    const standing = async (): Promise<Brought | null> => {
+      const now_ = await prisma.computerJobInput.findUnique({ where: { id: row.id }, select: { state: true, failWhy: true } });
+      if (now_?.state === 'copied') {
+        // Another request's copy is given as a path only while the file is still the person's own and still there, as for a copy found at the start (this ask's own look came before that copy was made)
+        const stillTheirs = await checkFileById(job.botId, job.personId, row.botFileId, new Date());
+        if (!stillTheirs.ok) {
+          const why: CopyFailure = stillTheirs.reason === 'file_gone' ? 'gone' : 'not_yours';
+          await markFailed(row.id, ['copied'], why);
+          await takeOff();
+          return { ok: false, reason: 'file_failed', file: row.name, why };
+        }
+        // ...and only for a job that is still in the same hands as when this ask began (the copy stays for a fresh ask), decided after the file's look
+        const changed = await copiesStillGood([row.id]);
+        if (changed) return changed;
+        ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
+      } else if (now_?.state === 'failed') return { ok: false, reason: 'file_failed', file: row.name, why: (now_.failWhy as CopyFailure | null) ?? 'machine' };
+      else copying.push(row.name);
+      return null;
+    };
+    if (!linkOk(link)) {
+      // A bad link fails a row that is still `pending` and nothing else: a copy another request began is its own to settle
+      const failed = await markFailed(row.id, ['pending'], 'link');
+      if (failed.count > 0) return { ok: false, reason: 'file_failed', file: row.name, why: 'link' };
+      const other = await standing();
+      if (other) return other;
+      continue;
+    }
+    // ONE request copies a file: whoever claims the row (pending -> copying) runs the copy; another that asks while it runs is told it is being copied, and never starts a second one
+    const claimId = randomUUID();
+    const claimed = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'copying', copyingAt: new Date(), claimId } });
+    if (claimed.count === 0) {
+      copying.push(row.name);
+      continue;
+    }
+    // Only the request that holds the claim says how the copy went: one that comes back after its claim went stale (and the file was asked for again) settles nothing
+    const settle = async (data: Prisma.ComputerJobInputUpdateManyMutationInput, to: string) => prisma.computerJobInput.updateMany({ where: { id: row.id, state: to, claimId }, data: { ...data, claimId: null, copyingAt: null } });
+    // The hands may have changed since this ask began (the person took the computer while the file was looked at): nothing is sent to the machine, and the file is still to be copied once the job is Brick's again
+    // A look that cannot be made (the database did not answer) is no "same hands": nothing is sent, the claim is let go, and the ask fails so the runner asks again
+    let early: NotLive | null;
+    try {
+      early = await handsChanged();
+    } catch (error) {
+      await settle({ state: 'pending' }, 'copying').catch(() => null);
+      throw error;
+    }
+    if (early) {
+      await settle({ state: 'pending' }, 'copying');
+      return early;
+    }
+    // A copy that did not finish because the hands changed is not a failure of the file: it goes back to `pending` (its part file is the copy command's own, taken off when the job ends), so the same job asks for it again
+    // when Brick holds the keyboard. A job that is over is the old way (nothing is kept for it)
+    const interrupted = async (): Promise<NotLive | null> => {
+      if (await overNow().catch(() => false)) return null;
+      // A look that cannot be made (the database did not answer) is no "same hands": a take-over may be what ended the copy. The claim is let go (back to `pending`, so the same job asks again) and the ask fails, so the
+      // runner asks again; a download failure is only written when the look CONFIRMS the hands are the same
+      let changed: NotLive | null;
+      try {
+        changed = await handsChanged();
+      } catch (error) {
+        await settle({ state: 'pending' }, 'copying').catch(() => null);
+        throw error;
+      }
+      if (!changed) return null;
+      await settle({ state: 'pending' }, 'copying');
+      return changed;
+    };
+    let code: number;
+    try {
+      // The recorded size is the one the person's file had when they said yes: a copy of another size is not used
+      const answer = await live.provider.exec(live.job.ref, copyCommand(jobId, row.name, link, row.bytes), { timeoutMs: COPY_MS });
+      code = answer.exitCode;
+    } catch {
+      // The answer was lost: the command may still have run (and put the file there) after the job's own end took its folder off
+      if (await overNow().catch(() => false)) {
+        // The copy command may still run on the machine AFTER this removal (its reply was lost, and nothing cancels it): the row is never `removed` here, whatever the removal said. `copied` keeps it on the sweep's list,
+        // so a later removal (after the copy's own time is over) takes whatever landed. Only this request's claim is touched
+        await takeOff();
+        await prisma.computerJobInput.updateMany({ where: { id: row.id, claimId, state: { in: ['pending', 'copying', 'copied', 'failed', 'removed'] } }, data: { state: 'copied', copyingAt: null, claimId: null } }).catch(() => null);
+        return { ok: false, reason: 'not_running' };
+      }
+      const taken = await interrupted();
+      if (taken) return taken;
+      const lost = await settle({ state: 'failed', failWhy: 'machine' }, 'copying');
+      if (lost.count > 0) return { ok: false, reason: 'file_failed', file: row.name, why: 'machine' };
+      const other = await standing();
+      if (other) return other;
+      continue;
+    }
+    if (code !== 0) {
+      // The job ended while the copy ran (exit 7 is the copy seeing its own end; the end's cleanup may have marked the row removed already): the answer is that it is not running, never "being copied"
+      if (await overNow().catch(() => false)) return { ok: false, reason: 'not_running' };
+      const taken = await interrupted();
+      if (taken) return taken;
+      const why = failureOfExit(code);
+      const done = await settle({ state: 'failed', failWhy: why }, 'copying');
+      if (done.count > 0) return { ok: false, reason: 'file_failed', file: row.name, why };
+      const other = await standing();
+      if (other) return other;
+      continue;
+    }
+    const marked = await settle({ state: 'copied', copiedAt: new Date(), failWhy: null }, 'copying');
+    if (marked.count === 0) {
+      // Not this request's row any more: the job ended (its end marked the copies removed), or the claim went stale and another request has the file. A job that is over has its folder taken off (marked removed only
+      // when the machine says it is gone, else the row stays for the next sweep); a job that is still going keeps whatever is there, and the request that holds the row says how it went
+      if (await overNow().catch(() => false)) {
+        // The job's own end may have marked this row removed before the copy landed: a removal that did not happen puts it back on the list (`copied`), so the next sweep takes the file
+        const gone = await takeOff();
+        await prisma.computerJobInput.updateMany({ where: { id: row.id, state: { in: ['pending', 'copying', 'copied', 'failed', 'removed'] } }, data: { state: gone ? 'removed' : 'copied', copyingAt: null, claimId: null } }).catch(() => null);
+        return { ok: false, reason: 'not_running' };
+      }
+      const other = await standing();
+      if (other) return other;
+      continue;
+    }
+    // The file is looked at once more, AFTER the copy and BEFORE the last look at the job (so the job is the last thing seen before its path is given): one the person removed (or that stopped being theirs) while it was copied is not handed to the runner. The job cannot go on with it,
+    // so the job's folder is taken off as for a copy found removed (a removal that did not happen leaves the row for the sweep: it is `failed`, and every end takes `failed` rows' folder off)
+    const after = await checkFileById(job.botId, job.personId, row.botFileId, new Date());
+    if (!after.ok) {
+      const why: CopyFailure = after.reason === 'file_gone' ? 'gone' : 'not_yours';
+      await markFailed(row.id, ['copied'], why);
+      await takeOff();
+      return { ok: false, reason: 'file_failed', file: row.name, why };
+    }
+    // The job ended while this copy ran, or it is no longer Brick's to act on
+    const still = await liveJob(jobId, { epoch: input.epoch ?? undefined });
+    if (!still.ok) {
+      // Taken off again ONLY when the job is over. A job that is live but changed hands (another worker took it up, the person took the computer, its end is being completed) keeps its file and its `copied` row: the worker
+      // that carries on is told where the file is, and looks again that it is still there. A removal that did not happen leaves the row `copied`: the next sweep takes it
+      if (await overNow().catch(() => false)) {
+        if (await takeOff()) await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'copied' }, data: { state: 'removed' } }).catch(() => null);
+        return { ok: false, reason: 'not_running' };
+      }
+      return still;
+    }
+    // The row is still this copy's (the job's end marks it removed together with taking its folder off, and a copy found gone is marked failed BEFORE its folder is taken off), AND the job is still the one looked at above (Brick's, running, under the same
+    // control number and owner), decided in ONE statement (one snapshot of the row and its job: no hand-over or removal can fall between the two reads): a path is given only for a copy that is still on the list of a job that has not changed hands
+    // The finish intent, the computer's own control and the chat file are part of the same snapshot (a finish committed to, a take-over that began or a file removed after the looks above gives no path)
+    const finalLimits = (await getServerLimitsOrThrow()).files;
+    const [current] = await prisma.$queryRaw<Array<SnapshotFile & { state: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>`
+      SELECT i."state" AS "state", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
+        (f."job_id" IS NOT NULL) AS "finishing", COALESCE(c."control_state", 'agent') AS "machine", ${SNAPSHOT_FILE}
+      FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id"
+      LEFT JOIN "computer_finish_intents" f ON f."job_id" = j."id"
+      LEFT JOIN "brick_computers" c ON c."bot_id" = j."bot_id"
+      LEFT JOIN "bot_files" bf ON bf."id" = i."bot_file_id"
+      WHERE i."id" = ${row.id}`;
+    if (!current || current.state !== 'copied') return { ok: false, reason: 'not_running' };
+    if (current.epoch !== still.job.ownerEpoch) return { ok: false, reason: 'superseded' };
+    if (current.status !== 'running' || current.control !== 'brick' || current.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
+    if (current.finishing) return { ok: false, reason: 'finish_pending' };
+    if (current.machine !== 'agent') return { ok: false, reason: 'person_has_it' };
+    const lastLook = judgeSnapshotFile(current, job.botId, job.personId, new Date(), finalLimits);
+    if (!lastLook.ok) {
+      const why: CopyFailure = lastLook.reason === 'file_gone' ? 'gone' : 'not_yours';
+      await markFailed(row.id, ['copied'], why);
+      await takeOff();
+      return { ok: false, reason: 'file_failed', file: row.name, why };
+    }
+    ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
+  }
+  return { ok: true, ready, pending, copying, ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };
 }

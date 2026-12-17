@@ -8,7 +8,8 @@ import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { stopComputerWork } from '@/lib/computer';
 import { purgeBrick, sweepPurges } from '@/lib/brick-purge';
 import { listBricks, listDeletedBricks, type BrickCard, type DeletedBrickCard } from '@/lib/brick-default';
-import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
+import { clearBrickRefusals, KeyMoved, lockKeysOfRun, whileKeyMoves } from '@/lib/ai-key-refusals';
+import { reconcileDiscover } from '@/lib/discover';
 
 /**
  * Deleting a Brick, with Undo (game #1996).
@@ -43,17 +44,25 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export async function deleteBrick(brickId: string, ownerId: string, now: Date = new Date()): Promise<DeletedBrickCard | null> {
   const { undoDays } = await getBrickLimits();
   const goneAt = new Date(now.getTime() + undoDays * DAY_MS);
-  const deletedNow = await prisma.$transaction(async (tx) => {
+  // The key it runs on is taken with the keys that hold its run, even when it has no run on it yet: a first refusal that holds the key's row and waits
+  // for the Brick's row, against this holding the Brick's row and waiting for the key's, would end one of the two as a deadlock (a 500). A Brick that
+  // moved to another key meanwhile goes round again with that key (as a Brick save does)
+  const deletedNow = await whileKeyMoves(brickId, (lockRef) => prisma.$transaction(async (tx) => {
     // The keys holding this Brick's run are taken before its row, the order a key edit and a Brick save take them in
-    await lockKeysOfRun(brickId, tx);
+    await lockKeysOfRun(brickId, tx, lockRef, ownerId);
+    // The lock a Pick and a new share of its template take: a Pick that is being made lands before this delete (which then clears it) or finds the
+    // Brick deleted, and never survives it
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${brickId}`}))`;
     // One statement: the switch as it was is kept and turned off together with the mark, so a tap on the switch at the
     // same moment can't leave a deleted Brick on, or have Undo bring back the wrong state
-    const marked = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+    const marked = await tx.$queryRaw<{ id: string; ai_provider_ref: string | null }[]>(Prisma.sql`
       UPDATE "bots"
       SET "deleted_at" = ${now}, "gone_at" = ${goneAt}, "enabled_before_delete" = "enabled", "enabled" = false,
           "updated_by_id" = ${ownerId}, "updated_at" = ${now}
       WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "deleted_at" IS NULL
-      RETURNING "id"`);
+      RETURNING "id", "ai_provider_ref"`);
+    // The key it is on moved between the read the keys to take came from and this hold: this is undone, and goes round once more with the key it is on now
+    if (marked.length > 0 && marked[0].ai_provider_ref !== lockRef) throw new KeyMoved(marked[0].ai_provider_ref);
     if (marked.length > 0) {
       await endAllApprovals(tx, brickId, now);
       // It stands nowhere while it waits (game #2005): its home and its visit are withdrawn with everything else, and Undo brings back neither
@@ -63,9 +72,16 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
       await pauseItemsOfDeletedBrick(tx, brickId);
       // Its run of refused replies goes with it: Undo gives the Brick back to a key that has not refused it since
       await clearBrickRefusals(brickId, tx);
+      // A Brick that waits deleted is not on Discover: its template's listing is off in the same step (Undo checks it again)
+      const template = await tx.brickTemplate.findUnique({ where: { botId: brickId }, select: { id: true } });
+      if (template) {
+        // And it is no longer picked: Undo gives the Brick back, not its place among the picks
+        await tx.brickTemplate.update({ where: { id: template.id }, data: { pickedAt: null, pickedById: null } });
+        await reconcileDiscover(tx, { kind: 'brick_template', id: template.id }, { now });
+      }
     }
     return marked.length > 0;
-  });
+  }));
   // Its tools' sign-in cards on Orbit home go too: nobody manages a deleted Brick (it never throws)
   if (deletedNow) await syncToolSignInNotices(brickId);
   // Its computer's work stops at once too (game #2000): jobs end, the screen goes, files are saved and kept. Undo never restarts a job
@@ -79,11 +95,19 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
  * Brick, back already.
  */
 export async function undoBrickDelete(brickId: string, ownerId: string, now: Date = new Date()): Promise<BrickCard | null> {
-  await prisma.$executeRaw(Prisma.sql`
-    UPDATE "bots"
-    SET "enabled" = COALESCE("enabled_before_delete", true), "deleted_at" = NULL, "gone_at" = NULL, "enabled_before_delete" = NULL,
-        "updated_by_id" = ${ownerId}, "updated_at" = ${now}
-    WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "deleted_at" IS NOT NULL AND "gone_at" > ${now}`);
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${brickId}`}))`;
+    const back = await tx.$executeRaw(Prisma.sql`
+      UPDATE "bots"
+      SET "enabled" = COALESCE("enabled_before_delete", true), "deleted_at" = NULL, "gone_at" = NULL, "enabled_before_delete" = NULL,
+          "updated_by_id" = ${ownerId}, "updated_at" = ${now}
+      WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "deleted_at" IS NOT NULL AND "gone_at" > ${now}`);
+    if (back > 0) {
+      // Its template (if it was on Discover) is a candidate again: a new check, never the old listing back
+      const template = await tx.brickTemplate.findUnique({ where: { botId: brickId }, select: { id: true } });
+      if (template) await reconcileDiscover(tx, { kind: 'brick_template', id: template.id }, { now });
+    }
+  });
   return (await listBricks(ownerId)).find((card) => card.id === brickId) ?? null;
 }
 
