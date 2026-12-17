@@ -525,14 +525,18 @@ describe('moveBotOffGoneModel, for a Brick', () => {
 
   // CodeRabbit on d5bc1e40 (Minor): the new default model is the Brick's new model too, so its owner is told, and only when it was this decision's Brick that moved
   describe('a Brick that follows the check model (no model of its own) when the check model is the one that went', () => {
+    // The decision reads the Brick once (on `rev`); every read after it is the live row (see `rows`)
     const following = (rev: number) => {
-      db.bot.findUnique.mockResolvedValue({ ...brick, aiModel: null, aiAssignmentRev: rev });
+      db.bot.findUnique.mockReset().mockResolvedValueOnce({ ...brick, aiModel: null, aiAssignmentRev: rev });
       return rev;
     };
     // The numbers a real database keeps: the default's replacement raises every follower's, and a move made on the number read before it finds none
-    const rows = (current: number) => {
+    const rows = (current: number, leftTheKey = false) => {
       let number = current;
+      const left = leftTheKey;
       db.bot.findMany.mockImplementation(async () => [{ id: brick.id, aiAssignmentRev: number }]);
+      // The row as it stands when it is read again before the notice
+      db.bot.findUnique.mockImplementation(async () => ({ ...brick, aiModel: null, aiAssignmentRev: number, aiProviderRef: left ? 'universe-ai' : 'key-1' }));
       db.bot.updateMany.mockImplementation(async ({ where, data }: { where: { id: string | { in: string[] }; aiAssignmentRev?: number }; data: unknown }) => {
         if (typeof where.id !== 'string') {
           number += 1;
@@ -551,6 +555,44 @@ describe('moveBotOffGoneModel, for a Brick', () => {
       expect(notice.mock.calls[0][0].body).toBe('OpenRouter doesn’t answer with openai/gpt-5-mini, so Brick moved to deepseek/deepseek-v4-flash on My OpenRouter.');
       // Only the follower bump wrote to the Brick: it was not given a model of its own
       expect(db.bot.updateMany.mock.calls.every(([call]) => typeof call.where.id !== 'string')).toBe(true);
+    });
+
+    // CodeRabbit on cd179a92: a revocation moves the Brick off the key between the follower bump and the notice, and the notice would say it replies with the new model
+    it('tells nobody when the Brick left the key (the owner revoked it) after the replacement raised its choice number', async () => {
+      following(5);
+      rows(5, true);
+      await moveBotOffGoneModel(key, brick.id);
+      expect(notice).not.toHaveBeenCalled();
+    });
+
+    it('tells nobody when the Brick got a model of its own after the replacement', async () => {
+      following(5);
+      rows(5);
+      const live = db.bot.findUnique.getMockImplementation()!;
+      db.bot.findUnique.mockImplementation(async (...args: unknown[]) => ({ ...(await live(...args)), aiModel: 'anthropic/claude-haiku-5-5' }));
+      await moveBotOffGoneModel(key, brick.id);
+      expect(notice).not.toHaveBeenCalled();
+    });
+
+    it('tells nobody when the Brick’s choice number moved again after the replacement raised it (an edit, a move or a revocation)', async () => {
+      following(5);
+      rows(5);
+      const live = db.bot.findUnique.getMockImplementation()!;
+      db.bot.findUnique.mockImplementation(async (...args: unknown[]) => {
+        const now = await live(...args);
+        return { ...now, aiAssignmentRev: now.aiAssignmentRev + 1 };
+      });
+      await moveBotOffGoneModel(key, brick.id);
+      expect(notice).not.toHaveBeenCalled();
+    });
+
+    it('reads the Brick again right before it tells the owner', async () => {
+      following(5);
+      rows(5);
+      await moveBotOffGoneModel(key, brick.id);
+      // The decision's read, then the one before the notice (the bump had just made the number 6)
+      expect(db.bot.findUnique).toHaveBeenCalledTimes(2);
+      expect(notice).toHaveBeenCalledTimes(1);
     });
 
     it('tells nobody when the owner changed the Brick’s choice while the replacement was found (the move was not the Brick’s)', async () => {
