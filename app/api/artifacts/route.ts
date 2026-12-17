@@ -1,4 +1,5 @@
-import { artifactRoute, makeSchema } from '@/lib/artifact-http';
+import { measuredRoute } from '@/lib/artifact-analytics/routes';
+import { makeSchema } from '@/lib/artifact-http';
 import { makeArtifact } from '@/lib/artifact-service';
 
 export const runtime = 'nodejs';
@@ -19,4 +20,4 @@ export const runtime = 'nodejs';
  * The same checks as /api/bots/:id/access come first: a person who cannot chat with the bot (or message it, in a
  * direct chat) gets 403. A guest's artifact is kept for a day.
  */
-export const POST = artifactRoute('POST /api/artifacts', 'bot', makeSchema, (body, _params, media) => makeArtifact({ ...body, media }), { media: true });
+export const POST = measuredRoute('make', 'POST /api/artifacts', 'bot', makeSchema, (body, _params, media) => makeArtifact({ ...body, media }), { media: true });
