@@ -1,11 +1,11 @@
-# Orbit 0.5.0: the migrations this release ships
+# Orbit 0.5.x: the migrations the current release line ships
 
-`prisma/migration-manifest.json` is the exact list of migration directories that deploy with 0.5.0. This page explains it. The list below is written from
+`prisma/migration-manifest.json` is the exact list of migration directories that deploy with the current release line: 0.5.0 and every migration added for the releases after it (the file keeps its 0.5.0 name; the newest migrations, for 0.5.7, are at the end of the list). This page explains it. The list below is written from
 the directory by `node scripts/migration-manifest.mjs --write`, and `__tests__/migrations/release-manifest.test.ts` fails when the directory, the manifest
 or this list drift apart, so what a reviewer reads is what `prisma migrate deploy` runs.
 
 - **Production today (v0.3.44):** 77 migrations (`baseline` in the manifest).
-- **0.5.0 ships:** the baseline plus every migration after it, in the list at the end of this page. Prisma applies the ones a database has not run, in name order.
+- **The current release line (0.5.0 through 0.5.7) ships:** the baseline plus every migration after it, in the list at the end of this page (the list is the inventory for whichever release is being cut; production's own list is its recorded migrations). Prisma applies the ones a database has not run, in name order.
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
@@ -41,10 +41,38 @@ already ran part of the 0.5.0 work (development, staging): there they run agains
 | `20261119120000_meter_allowance_history` | Writes the allowance saved today into `meter_allowance_changes` (from 1970), and a later-dated one from its day |
 | `20261114120000_visiting_bricks_on_by_default` | Sets `allow_visiting_bricks` on every universe |
 | `20261120090000_archive_deletion_since` | Marks copies already `superseded` as waiting for deletion from the moment of the migration |
+| `20261211100000_discover_listing_core` | Adds `artifacts.copy_ancestors` and, once, **fills it for every copy** (follows `copied_from_id`, at most 101 pages kept); only copies and only that new column are touched, and only while it is empty. Also adds the Discover tables, two indexes on `artifacts`, one on `brick_template_versions`, and the triggers that keep the list on copy and delete |
+| `20261216100000_discover_release_clock` | **Drops** `discover_listings.check_requested_at` (the request time of `20261215220000`), adds the release clock; open Discover approvals and checks start at tick 0 and released holds at tick 1, so an item with a released hold in its history is asked once more. **Rolling deploy:** an environment that runs the earlier Discover code (develop at migration 236) fails every Discover query once this commits, until that code is replaced: deploy the code together with this migration there. Production (232 to 237 in one step) never runs the earlier code |
+| `20261216110000_discover_gates` | Adds `discover_listings.gate_gen` (every existing listing gets 0, so today's approvals stay valid), the table `discover_gates`, and three row-level triggers (`artifacts`, `brick_templates`, `bots`; each runs only for an update that ends or changes a publication). No column of those three tables changes and nothing is backfilled; `CREATE TRIGGER` waits briefly for writers of its table (5 s limit; on a timeout `prisma migrate resolve --rolled-back 20261216110000_discover_gates` and deploy again) |
+| `20261216130000_cold_first_return_guard` | One `BEFORE UPDATE OF machine` trigger on `brick_computers`; no column or row changes (see the paragraph below the table) |
+| `20261216140000_discover_retirement_events` | Two statement-level `AFTER DELETE` triggers (on `discover_listings` and `discover_items`) that write the retirement lines of the Discover log; no column or row changes (see the paragraph below the table) |
+| `20261216150000_computer_files_save_began_at` | Adds one nullable column `brick_computers.files_save_began_at` (no default, no rewrite, no row changes); a save written by an older Orbit leaves it empty (see the paragraph below the table) |
 
 Three migrations build an index and say so in their own header: `20261119090001` and `20261119090002` use `CREATE INDEX CONCURRENTLY` (one statement each, so
 Prisma runs them outside a transaction and checkouts in flight are never blocked), and `20261119230000_ai_usage_report_key` builds a **non-concurrent** unique
 index on `bots_ai_usage`, which blocks writes to that table while it builds: check the table's size on production first (the release checklist has it).
+
+`20261211100000_discover_listing_core` builds two **non-concurrent** indexes on `artifacts` (`copied_from_id`, and a GIN on `copy_ancestors`) in the same transaction as the backfill above, so it holds an
+exclusive lock on `artifacts` (reads wait too) for the whole migration: about 1.5 s for 300k rows plus about 4-5 s per 100,000 copies (measured on main 232 with 300k artifacts, 100k of them copies: 4.47 s in all, 4.35 s of it blocking `artifacts`). Run
+`SELECT count(*), count(copied_from_id) FROM artifacts;` first and deploy in a quiet window; on a timeout, `prisma migrate resolve --rolled-back 20261211100000_discover_listing_core` and deploy again.
+
+`20261216120000_cold_hold_guard` adds one `BEFORE UPDATE OF state` trigger on `computer_archives` (no rows change): an Orbit that does not know about cold-copy holds (0.5.7 and before, in a rolling deploy or after a rollback) takes a copy for deletion with one `UPDATE ... SET state = 'superseded'`, and for a held copy that statement now answers 0 rows and changes nothing. `CREATE TRIGGER` waits briefly for writers of the table (5 s limit; on a timeout `prisma migrate resolve --rolled-back 20261216120000_cold_hold_guard` and deploy again). If the hold key (`coldHoldKey`) is renamed or moved, the trigger must move with it.
+
+`20261216130000_cold_first_return_guard` adds one `BEFORE UPDATE OF machine` trigger on `brick_computers` (no rows change): the step every packer takes first (the row moves to `packing`). Until a computer has come back from cold storage on its newest copy and been made ready (the row `cold-first-proof` in `app_settings`, with the return it belongs to in `returnedAt`), the step goes through only for a deleted Brick's computer and only while no other computer is `packing`, `cold` or `restoring`; for anything else it answers 0 rows and changes nothing, so an Orbit that does not know the rule (0.5.7 and before, beside 0.5.8 or after a rollback) cannot pack idle computers early. After the proof it lets everything through. The guard only tries the advisory lock (the 0.5.8 claim holds it while it updates the row): an older packer that finds it taken gets 0 rows and tries again on its next tick. The proof must carry a `returnedAt` that is a moment. **Before deploying 0.5.8, read**: `SELECT count(*) FROM brick_computers WHERE machine IN ('cold','packing','restoring');` and `SELECT value FROM app_settings WHERE key='cold-first-proof';`. When computers are already cold, packing or restoring and the proof is missing (or has no `returnedAt`), no new packing happens, by 0.5.7 or 0.5.8, until the first proven return: that is the rule working, not a fault. A proof row without `returnedAt` (written by an earlier build of this release, dev only) does not count: the next real return writes it again. `CREATE TRIGGER` waits briefly for writers of the table (5 s limit; on a timeout `prisma migrate resolve --rolled-back 20261216130000_cold_first_return_guard` and deploy again). If the proof row, its key or the lock key (`cold-first-proof`) is renamed, the trigger must move with it.
+
+`20261216140000_discover_retirement_events` adds two `AFTER DELETE` statement triggers (no rows change): when a page is deleted by an Orbit that does not know Discover (0.5.7 and before, beside 0.5.8 in a rolling deploy or after a rollback), the database cascades the item and its listings away, and nothing was written to the Discover log. The triggers write what 0.5.8's own delete writes: an "off, unavailable" line for every listing that was not off, and the "setting deleted" line for an item that has none yet. 0.5.8 itself now sets each listing off before it deletes the item and writes the item's line first, so the triggers find nothing left to say and each line is written once. Rolling forward later can therefore read the end of every listing from the log, whichever Orbit deleted the page. The migration sets a 5 s lock limit before `CREATE TRIGGER` (which waits briefly for writers of the two tables); on a timeout `prisma migrate resolve --rolled-back 20261216140000_discover_retirement_events` and deploy again. Nothing else in the release reads these lines for a decision, so a missing line is an audit gap only, never a listed page.
+
+`20261216150000_computer_files_save_began_at` adds one nullable column (`brick_computers.files_save_began_at`, metadata-only on PostgreSQL 11 and later, no rewrite) that holds the moment a files save BEGAN. The cold sweep drops the cold copies a later plain save made redundant by comparing each copy's creation time with that moment, not with the time the save was published (`files_saved_at`): a copy made while the save was still going is not older than the save and is kept. A save written by an older Orbit leaves the column empty, and the sweep drops nothing for a Brick whose column is empty (the safe side: a copy is kept, never lost).
+
+**The 5 s lock timeout of migrations 233 to 242.** Every migration from `20261211100000_discover_listing_core` (233) to `20261216150000_computer_files_save_began_at` (242), 234-237 included (`artifacts_copy_needs_source`, `discover_holds_released_at`, `discover_check_requested_at`, `discover_release_clock`), sets `lock_timeout = '5s'` around the statements that take a lock. When one of them cannot get its lock in 5 s (a long transaction on `artifacts`, `brick_computers` or the table it changes), the deploy fails before it changes anything it cannot undo: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment.
+
+**What covers a copy made while its parent is being deleted (old and new Orbit side by side).** A copy that an older Orbit inserts without a `copy_ancestors` list is refused by the `BEFORE INSERT` trigger `artifacts_copy_needs_source` when its source page is gone (error 23503) and, when the source still exists, locks the source `FOR SHARE`, so a delete of the source waits for it or is waited for. The `AFTER DELETE` trigger `artifacts_keep_copy_ancestors` then repairs the list of every heir that is present. A hold on a page's work follows the copy through that list; when a copy in the middle of a chain has no Discover item of its own, deleting it still passes every hold that reaches it on under its own id (so a copy that is committed later, naming it as its parent, still meets the hold). Limit that remains: a copy that an older Orbit commits **after** its parent AND the whole chain above it is gone (the insert is refused by the first trigger) never exists, so nothing is left to hold; a copy committed before the delete is found by the delete. Nothing else is open.
+
+**A versioned pick and a rollback or rolling deploy.** A Pick names the version the admin looked at, in the path: `PUT /api/admin/brick-templates/:id/pick/:version`. An Orbit from before this rule (0.5.7) has no such route and answers 404; its handler for `PUT .../pick` ignores a body and picks whatever is shared at that moment, so a versioned pick must never be sent to it. 0.5.8 answers `PUT .../pick` with 400 (`version_in_path`) and picks nothing, with or without a body. `DELETE .../pick` (take it off the picks) is unchanged and works against both. Rollout order: Orbit 0.5.8 is fully rolled out (no 0.5.7 container left) before a game client that sends the versioned pick is released; the game must send `PUT .../pick/:version` only. During the rolling window a pick made from a 0.5.8 game against a 0.5.7 Orbit gets a 404 and the admin tries again, never a pick of a different version.
+
+**Rolling back across the cold-copy holds.** 0.5.8 can keep a cold copy that is not one of a Brick's newest two (a hold, row `cold-hold:<botId>` in `app_settings`) and tries it when both newer copies fail to restore; a 0.5.7 restore selects only the newest two. The guard above keeps the held copy's files, but 0.5.7 cannot recover from them. Before rolling back, list the Bricks that have a hold: `SELECT key FROM app_settings WHERE key LIKE 'cold-hold:%'`. Roll forward (or restore those Bricks by hand from the held copy) instead of retrying them on 0.5.7. A pending first-return proof (`cold-proof-pending:<botId>`) left by an interrupted return is harmless on rollback: 0.5.8 counts it only when the Brick's last return is the one it was written with.
+
+**Restoring from cold storage while old and new Orbit run together (the deploy window, about two minutes with one container).** 0.5.8's download route answers 404 for a copy whose object is gone from the bucket, and a return then tries the older copy; the route of 0.5.7 answers 500 for the same thing, and a 500 is otherwise read as "the way to the copy failed" (the newest copy is kept, nothing older is tried). A download that a 0.5.7 container serves to a 0.5.8 return would therefore leave the Brick cold with a usable second copy untried. The return does not trust the number: on a 500 it asks the bucket itself (`archiveObjectGone`, `lib/computer-archives.ts`) whether the object is there, and only the bucket's own "not there" turns the 500 into a failure of the copy, so the older copy is tried. The question is given 10 seconds; no answer in that time counts as "not gone" (the way failed), so a bucket that hangs cannot hold the return's claim; the request itself is ended with an abort signal, so it keeps no socket either. A bucket that cannot be read, or an object that is there, leaves the 500 a failure of the way, so an outage never marks a copy bad. The reverse mix (a 0.5.8 route answering a 0.5.7 return) needs nothing: the older return already treats a 404 as a failure of the copy. A return that finds the bucket unreadable in that window ends as it always did (the Brick stays cold; the next job tries the newest copy again).
 
 ## One owner for each obligation (old and new versions side by side)
 
@@ -307,4 +335,36 @@ the statements it sends keep working against the new columns, which are all null
 217. `20261206130000_brick_input_sockets`
 218. `20261206150000_brick_check_records`
 219. `20261207060000_computer_job_outward_step_backfill`
+220. `20261208190000_key_refused_replies`
+221. `20261208220000_artifact_publish_states`
+222. `20261209110000_github_repo_keys`
+223. `20261209193000_brick_report_note_title`
+224. `20261209220000_bot_action_covers_workflows`
+225. `20261210010000_brick_human_ready_at`
+226. `20261210020000_brick_made_by_brick`
+227. `20261210160000_computer_job_inputs`
+228. `20261210170000_computer_job_input_claim`
+229. `20261210180000_file_reviews`
+230. `20261210190000_file_review_item_key`
+231. `20261211020000_file_review_item_legacy_key`
+232. `20261211080000_bot_ai_assignment_rev`
+233. `20261211100000_discover_listing_core`
+234. `20261215180000_artifacts_copy_needs_source`
+235. `20261215200000_discover_holds_released_at`
+236. `20261215220000_discover_check_requested_at`
+237. `20261216100000_discover_release_clock`
+238. `20261216110000_discover_gates`
+239. `20261216120000_cold_hold_guard`
+240. `20261216130000_cold_first_return_guard`
+241. `20261216140000_discover_retirement_events`
+242. `20261216150000_computer_files_save_began_at`
 <!-- migrations:end -->
+
+### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
+
+An earlier head of that migration (`1befb20d`, only ever on the open PR #1094) also added `copying_at`. The file is back to its first form, and `20261210170000_computer_job_input_claim` adds `copying_at` and `claim_id` with `IF NOT EXISTS`, so every database reaches the same schema. `migrate deploy` (dev, production, CI) checks no schema drift and never resets; at most it warns that an applied migration file was modified, which is a checksum warning and not drift. A local database that applied the earlier head meets the same change in `npm run db:migrate` (`migrate dev`), which treats a modified applied migration as a reason to offer a reset. Do not reset it: keep the data by writing the file's current checksum on its row, then migrate as usual:
+
+```sql
+UPDATE "_prisma_migrations" SET "checksum" = '51e9db0d79f1c607fc3952ed8f74cf4a03791c6b14021b7f77826d9e9ab57438' WHERE "migration_name" = '20261210160000_computer_job_inputs';
+```
+

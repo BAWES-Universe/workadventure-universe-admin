@@ -12,7 +12,7 @@ import { probeChat, probeModels, allowKeyAttempt } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => {
-  const prisma: Record<string, unknown> = { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() }, bot: { updateMany: jest.fn() }, aiKeyLend: { findMany: jest.fn() }, $queryRaw: jest.fn() };
+  const prisma: Record<string, unknown> = { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() }, bot: { updateMany: jest.fn(), findMany: jest.fn() }, $executeRaw: jest.fn(), aiKeyLend: { findMany: jest.fn() }, $queryRaw: jest.fn() };
   prisma.$transaction = jest.fn((run: (tx: unknown) => unknown) => run(prisma));
   return { prisma };
 });
@@ -27,7 +27,7 @@ jest.mock('@/lib/ai-key-models', () => ({
   allowKeyAttempt: jest.fn(() => true),
 }));
 
-const db = prisma as unknown as { botsAiProvider: Record<'findFirst' | 'findUnique' | 'updateMany', jest.Mock>; bot: { updateMany: jest.Mock }; aiKeyLend: { findMany: jest.Mock } };
+const db = prisma as unknown as { botsAiProvider: Record<'findFirst' | 'findUnique' | 'updateMany', jest.Mock>; bot: { updateMany: jest.Mock; findMany: jest.Mock }; aiKeyLend: { findMany: jest.Mock } };
 const alice = { id: 'maker', uuid: 'uuid-a', email: 'a@example.com', name: 'A', tags: [], isSuperAdmin: false };
 
 const lmStudio = {
@@ -48,6 +48,7 @@ beforeEach(() => {
   db.botsAiProvider.findFirst.mockReset().mockResolvedValue(lmStudio);
   db.botsAiProvider.updateMany.mockResolvedValue({ count: 1 });
   db.aiKeyLend.findMany.mockResolvedValue([]);
+  db.bot.findMany.mockResolvedValue([]);
   (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['qwen3-8b', 'llama-3.1-8b'], facts: {} });
   (probeChat as jest.Mock).mockResolvedValue({ ok: true });
 });
@@ -202,8 +203,44 @@ describe('editSavedKey', () => {
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
     await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-    expect(db.bot.updateMany).toHaveBeenCalledTimes(1);
-    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-2', aiModel: 'gpt-4o-mini' }, data: { aiModel: 'gpt-4.1' } });
+    // The move, then the revision bump of the Bricks it moved (none found here)
+    expect(db.bot.updateMany).toHaveBeenCalledTimes(2);
+    expect(db.bot.updateMany).toHaveBeenNthCalledWith(1, { where: { aiProviderRef: 'key-2', aiModel: 'gpt-4o-mini' }, data: { aiModel: 'gpt-4.1' } });
+  });
+
+  it('takes the moved Bricks\' runs of refusals out in the same transaction: the new model starts clean, a room bot never has one', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue(openai);
+    db.bot.findMany.mockResolvedValue([{ id: 'brick-a' }, { id: 'brick-b' }]);
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
+    await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
+    // The Bricks (no room) that were on the old model, or have none of their own and follow the key's, are found first, under the key's lock, then moved
+    expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-2', roomId: null, OR: [{ aiModel: 'gpt-4o-mini' }, { aiModel: null }] }, select: { id: true } });
+    expect(db.bot.findMany.mock.invocationCallOrder[0]).toBeLessThan(db.bot.updateMany.mock.invocationCallOrder[0]);
+    // The moved Bricks' choice has a new number, so a report of a reply sent on the old model is dropped
+    expect(db.bot.updateMany).toHaveBeenNthCalledWith(2, { where: { id: { in: ['brick-a', 'brick-b'] } }, data: { aiAssignmentRev: { increment: 1 } } });
+    const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
+    // Inside the transaction: this key's own row only (the one already locked), so two edits on two keys never wait on each other
+    expect(raw).toHaveBeenCalledTimes(1);
+    expect(raw.mock.calls[0][0].join('?')).toContain('"refused_bricks" - ?::text[] WHERE "provider_id" = ?');
+    expect(raw.mock.calls[0].slice(1)).toEqual([['brick-a', 'brick-b'], 'key-2', ['brick-a', 'brick-b']]);
+    // Nothing is swept on the other keys afterwards: a Brick's run is only ever on the key it runs on, and a late sweep could take out a refusal its new key recorded
+    expect(raw.mock.calls.some((call) => call[0].join('?').includes('"provider_id" <> ?'))).toBe(false);
+  });
+
+  it('a failed clear inside the save undoes the whole save: the model and the runs never part ways', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue(openai);
+    db.bot.findMany.mockResolvedValue([{ id: 'brick-a' }]);
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
+    const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
+    raw.mockRejectedValueOnce(new Error('db down'));
+    await expect(editSavedKey('maker', 'key-2', { model: 'gpt-4.1' })).rejects.toThrow('db down');
+  });
+
+  it('clears nothing when no Brick was on the old model', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue(openai);
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
+    await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
+    expect((prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw).not.toHaveBeenCalled();
   });
 
   it('locks the key’s row before reading its model, so two saves at the same moment run one after the other', async () => {
@@ -238,8 +275,8 @@ describe('editSavedKey', () => {
     db.botsAiProvider.findFirst.mockResolvedValueOnce(openai).mockResolvedValueOnce({ model: 'gpt-4o' });
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1'], facts: {} });
     await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
-    expect(db.bot.updateMany).toHaveBeenCalledTimes(1);
-    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-2', aiModel: 'gpt-4o' }, data: { aiModel: 'gpt-4.1' } });
+    expect(db.bot.updateMany).toHaveBeenCalledTimes(2);
+    expect(db.bot.updateMany).toHaveBeenNthCalledWith(1, { where: { aiProviderRef: 'key-2', aiModel: 'gpt-4o' }, data: { aiModel: 'gpt-4.1' } });
   });
 
   it('leaves the bots of a universe whose lend does not allow the new model on the old one', async () => {

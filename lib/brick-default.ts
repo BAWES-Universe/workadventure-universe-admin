@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { createBrick } from '@/lib/brick-create';
+import { createBrick, MADE_BY_SELECT } from '@/lib/brick-create';
 
 /**
  * The Brick every signed-in person gets (game #1995): one Brick, on Universe AI, made once per account.
@@ -37,6 +37,11 @@ export interface BrickCard {
    * the game shows its own fixed hello.
    */
   hello: string | null;
+  /**
+   * The Brick of this same person that made it, when they asked for it in their chat with that Brick (its hello shows
+   * "Made by"). Null for every other Brick, and when the maker has been deleted or is not this person's Brick any more.
+   */
+  madeBy: { id: string; name: string } | null;
   createdAt: string;
 }
 
@@ -57,9 +62,29 @@ export type BrickRow = {
   enabled: boolean;
   hello: string | null;
   createdAt: Date;
+  ownerId: string | null;
+  /** The Brick that made this one (see BrickCard.madeBy), with what it takes to tell whether it still counts. Absent reads as none. */
+  madeByBrick?: { id: string; name: string; ownerId: string | null; roomId: string | null; deletedAt: Date | null; goneAt: Date | null } | null;
 };
 
-export const CARD_SELECT = { id: true, name: true, description: true, characterTextureId: true, enabled: true, hello: true, createdAt: true } as const;
+export const CARD_SELECT = {
+  id: true,
+  name: true,
+  description: true,
+  characterTextureId: true,
+  enabled: true,
+  hello: true,
+  createdAt: true,
+  ownerId: true,
+  madeByBrick: MADE_BY_SELECT,
+} as const;
+
+/** The maker, when it is still a live Brick of the same person: never a deleted one (or one with a day it goes), and never somebody else's. */
+export function madeByOf(bot: BrickRow): { id: string; name: string } | null {
+  const maker = bot.madeByBrick;
+  if (!maker || maker.deletedAt !== null || maker.goneAt !== null || maker.roomId !== null || !bot.ownerId || maker.ownerId !== bot.ownerId) return null;
+  return { id: maker.id, name: maker.name };
+}
 
 export function toCard(bot: BrickRow, isDefault: boolean): BrickCard {
   return {
@@ -70,6 +95,7 @@ export function toCard(bot: BrickRow, isDefault: boolean): BrickCard {
     enabled: bot.enabled,
     isDefault,
     hello: bot.hello,
+    madeBy: madeByOf(bot),
     createdAt: bot.createdAt.toISOString(),
   };
 }

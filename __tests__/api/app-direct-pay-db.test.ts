@@ -90,7 +90,7 @@ async function connectGateway(ownerId = sara): Promise<{ id: string; serverId: s
 
 async function makeArtifact(over: { ownerId?: string; kind?: string; openScope?: string } = {}): Promise<string> {
   const row = await prisma.artifact.create({
-    data: { ownerId: over.ownerId ?? sara, makerBotId: brick, makerName: 'Brick', title: 'Shop', kind: over.kind ?? 'app', openScope: over.openScope ?? 'link', chatKind: 'dm', chatRef: `chat-${tag}` },
+    data: { ownerId: over.ownerId ?? sara, makerBotId: brick, makerName: 'Brick', title: 'Shop', kind: over.kind ?? 'app', openScope: over.openScope ?? 'link', followsLatest: (over.openScope ?? 'link') === 'link', chatKind: 'dm', chatRef: `chat-${tag}` },
   });
   artifacts.push(row.id);
   return row.id;

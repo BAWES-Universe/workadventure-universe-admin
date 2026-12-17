@@ -7,7 +7,7 @@ import { PUT as share } from '@/app/api/artifacts/[id]/share/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { resetPruneClock } from '@/lib/artifact-service';
-import { addBot, addUser, db, fakePrisma } from '../../helpers/artifacts-db';
+import { addBot, addUser, db, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
@@ -52,6 +52,8 @@ async function makePage(extra: { who?: Who; chat?: object; bot?: string; title?:
 async function shareIt(id: string, sharing: object, chat: object = NEARBY) {
   const res = await call(share, { viewer: { person: person('owner'), inChat: true, chat }, ...sharing }, { id, method: 'PUT', token: ADMIN_TOKEN });
   expect(res.status).toBe(200);
+  // These tests are about who reaches what is shared by link, as links worked before Publish had a first step: they show the latest
+  if ((sharing as { openScope?: string }).openScope === 'link') legacyLink(id);
 }
 
 /** The owner asks the bot, in the nearby chat, with other people there or alone. */

@@ -52,7 +52,16 @@ run('Universe’s GitHub as an App’s actions, in a real database', () => {
   });
 
   it('keeps GitHub’s list under its own key, apart from the provider’s GitHub App', () => {
-    expect(GITHUB_ACTIONS.map((action) => action.slug)).toEqual(GITHUB_TOOLS.map((tool) => tool.name));
+    // Every tool, and Change workflow files (a choice, not a tool) right before Run a workflow
+    const tools = GITHUB_TOOLS.map((tool) => tool.name);
+    const at = tools.indexOf('github_run_workflow');
+    expect(GITHUB_ACTIONS.map((action) => action.slug)).toEqual([...tools.slice(0, at), 'github_change_workflows', ...tools.slice(at)]);
+    expect(GITHUB_ACTIONS.find((action) => action.slug === 'github_change_workflows')).toMatchObject({
+      title: 'Change workflow files',
+      description: "Adds, changes or deletes a GitHub Actions workflow. It can run with this repository's secrets.",
+      heading: 'changesThings',
+      startsOn: 'asksFirst',
+    });
     expect(actionsKeyOf({ source: 'github', providerToolkit: null })).toBe(GITHUB_ACTIONS_KEY);
     expect(actionsKeyOf({ source: 'ready_made', providerToolkit: 'github' })).toBe('github');
     expect(ownActionList('github')).toBeNull();
@@ -63,7 +72,7 @@ run('Universe’s GitHub as an App’s actions, in a real database', () => {
     const sara = await withGitHub('sara');
     const tools = await readServerTools(sara.brickId, sara.serverId, { appActions: true });
     expect(tools.kind).toBe('appActions');
-    expect(tools.tools.map((tool) => tool.name).sort()).toEqual(GITHUB_TOOLS.map((tool) => tool.name).sort());
+    expect(tools.tools.map((tool) => tool.name).sort()).toEqual(GITHUB_ACTIONS.map((action) => action.slug).sort());
     // Sorted by Universe, so nobody has to confirm them
     expect(tools.state).toBe('confirmed');
     expect(tools.tools.every((tool) => tool.confirmedBy?.name === null)).toBe(true);
@@ -71,7 +80,8 @@ run('Universe’s GitHub as an App’s actions, in a real database', () => {
     expect(byName.get('github_read_file')).toMatchObject({ title: 'Read a file', heading: 'looksUp', setting: null });
     expect(byName.get('github_write_files')).toMatchObject({ title: 'Commit files', heading: 'changesThings', setting: null });
     expect(byName.get('github_run_workflow')).toMatchObject({ title: 'Run a workflow', heading: 'changesThings', setting: 'asksFirst' });
-    expect(tools.tools.filter((tool) => tool.setting !== null).map((tool) => tool.name)).toEqual(['github_run_workflow']);
+    expect(byName.get('github_change_workflows')).toMatchObject({ title: 'Change workflow files', heading: 'changesThings', setting: 'asksFirst' });
+    expect(tools.tools.filter((tool) => tool.setting !== null).map((tool) => tool.name).sort()).toEqual(['github_change_workflows', 'github_run_workflow']);
     // The list itself: Universe's words, never the sorter's
     const saved = await prisma.appAction.findMany({ where: { toolkit: GITHUB_ACTIONS_KEY }, select: { slug: true, title: true, heading: true, source: true } });
     expect(saved).toHaveLength(GITHUB_ACTIONS.length);
@@ -81,6 +91,38 @@ run('Universe’s GitHub as an App’s actions, in a real database', () => {
     const judge = await gitHubJudgeFor(sara.brickId, sara.connectionId);
     expect(judge?.judge('github_run_workflow').setting).toBe('asksFirst');
     expect(judge?.judge('github_write_files').setting).toBe('rightAway');
+    expect(judge?.judge('github_change_workflows').setting).toBe('asksFirst');
+  });
+
+  it('judges Change workflow files Asks first for a Brick that never had it (every Brick before 9 Dec), never its heading’s Right away', async () => {
+    // Brought over before the row existed: its saved rows have no Change workflow files, and the person set Commit files Right away
+    const sara = await withGitHub('sara');
+    const first = await readServerTools(sara.brickId, sara.serverId, { appActions: true });
+    const writeId = first.tools.find((tool) => tool.name === 'github_write_files')!.id;
+    await setToolSetting(sara.brickId, sara.serverId, writeId, 'rightAway');
+    await prisma.botMcpTool.deleteMany({ where: { serverId: sara.serverId, name: 'github_change_workflows' } });
+    const judge = (await gitHubJudgeFor(sara.brickId, sara.connectionId))!;
+    expect(judge.judge('github_write_files').setting).toBe('rightAway');
+    expect(judge.judge('github_change_workflows')).toMatchObject({ title: 'Change workflow files', setting: 'asksFirst' });
+
+    // Not brought over at all yet (judged from the grant's headings and old rows): the same
+    const tom = await withGitHub('tom');
+    await syncCatalog(tom.brickId, tom.serverId, { tools: [{ name: 'github_write_files', fingerprint: 'f-write', suggestedHeading: 'changesThings', suggestionSource: 'server' }] });
+    expect((await gitHubJudgeFor(tom.brickId, tom.connectionId))!.judge('github_change_workflows').setting).toBe('asksFirst');
+
+    // Never looser than its heading: Changes things set Off keeps it Off
+    await prisma.botMcpServer.update({ where: { id: tom.serverId }, data: { changeSetting: 'off' } });
+    expect((await gitHubJudgeFor(tom.brickId, tom.connectionId))!.judge('github_change_workflows').setting).toBe('off');
+  });
+
+  it('lets the person set Change workflow files Right away or Off for themselves', async () => {
+    const sara = await withGitHub('sara');
+    const first = await readServerTools(sara.brickId, sara.serverId, { appActions: true });
+    const id = first.tools.find((tool) => tool.name === 'github_change_workflows')!.id;
+    await setToolSetting(sara.brickId, sara.serverId, id, 'rightAway');
+    expect((await gitHubJudgeFor(sara.brickId, sara.connectionId))!.judge('github_change_workflows').setting).toBe('rightAway');
+    await setToolSetting(sara.brickId, sara.serverId, id, 'off');
+    expect((await gitHubJudgeFor(sara.brickId, sara.connectionId))!.judge('github_change_workflows').setting).toBe('off');
   });
 
   it('keeps a person’s choice when the grant is read again, and Run a workflow on Right away once they say so', async () => {

@@ -10,11 +10,13 @@ import { prisma } from '@/lib/db';
  *  - `can_carry_on`: "“<title>” can carry on now. Want me to?" Once per pause, when more time arrived but something about the job changed while it waited, so it does not carry on by itself.
  *  - `back_in_line` (GPT round 6, finding 5): "“<title>” is back in line. It carries on by itself when its turn comes." Once per pause, when more arrived and the pause is over but the job is queued behind another
  *    job or every computer is busy. `carried_on` then comes only in the write that sets the job running (never while it waits in line).
+ *  - `screen_back` (8 Dec): "You closed my screen, so I took it back and carried on with “<title>”. Tap Take over any time." Once per automatic hand back (the person left the screen and it did not come back in time).
+ *  - `reminder` (8 Dec): "“<title>” is still waiting for you." Once per wait, halfway through the wait a super admin set for a job nobody has answered.
  * The person's own Pause, Resume, Cancel and Stop are never told back to them (they just did it). Orbit never speaks in a chat: the bot server reads these with the reports
  * (it must say it understands the kinds) and says each one; no number and no price is ever in them.
  */
 
-export const TELLING_KINDS = ['paused', 'carried_on', 'can_carry_on', 'back_in_line'] as const;
+export const TELLING_KINDS = ['paused', 'carried_on', 'can_carry_on', 'back_in_line', 'screen_back', 'reminder'] as const;
 export type TellingKind = (typeof TELLING_KINDS)[number];
 
 /** Writes one thing to tell, in the caller's transaction (which holds the job's row lock: the sequence is read and written under it). */
@@ -58,30 +60,65 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
   // The kinds the caller understands are chosen BEFORE the limit is applied: an older telling of a kind it does not accept would otherwise take the only place of a newer one it does, and it can never
   // be acknowledged by this caller, so it would take that place at every poll (CodeRabbit N11 on #1025). A newer telling of ANY kind still makes an older one stale (below)
   if (kinds && kinds.length === 0) return [];
-  const open = await prisma.computerJobTelling.findMany({
-    where: { toldAt: null, undeliverableAt: null, staleAt: null, job: { bot: { deletedAt: null } }, ...(kinds ? { kind: { in: [...kinds] } } : {}) },
-    orderBy: [{ createdAt: 'asc' }, { jobId: 'asc' }, { seq: 'asc' }],
-    take: Math.max(1, Math.min(limit, 200)),
-    include: { job: { select: { status: true, queuedFor: true, pausedWhy: true, pausedAt: true } } },
-  });
+  const cap = Math.max(1, Math.min(limit, 200));
   const out: Telling[] = [];
-  for (const one of open) {
-    const newer = await prisma.computerJobTelling.count({ where: { jobId: one.jobId, seq: { gt: one.seq } } });
-    const job = one.job;
-    const ended = job.status === 'done' || job.status === 'stopped' || job.status === 'failed';
-    const limitPaused = job.status === 'queued' && job.queuedFor === 'paused' && (job.pausedWhy === 'allowance' || job.pausedWhy === 'rule');
-    // `back_in_line` is true while the job waits in line (not paused); `carried_on` while it is not paused again; the others while the month or a limit still holds it
-    const inLine = job.status === 'queued' && job.queuedFor !== 'paused';
-    // `carried_on` is untrue for EVERY pause, not only the month's or a limit's: a person who pauses the job again after it went back in line makes no newer telling, and "I'm carrying on" must not be said of a job they just paused (CodeRabbit on #1025)
-    const pausedNow = job.status === 'queued' && job.queuedFor === 'paused';
-    // ...and it is told only of a job that is running or waiting: one back in line (a person's manual restart into a busy queue, a start that did not take) is not carrying on yet (CodeRabbit on #1025, 57)
-    const onTheMachine = job.status === 'running' || job.status === 'waiting';
-    const stillTrue = !ended && newer === 0 && (one.kind === 'carried_on' ? onTheMachine && !pausedNow : one.kind === 'back_in_line' ? inLine : limitPaused && !!job.pausedAt && job.pausedAt.getTime() <= one.createdAt.getTime());
-    if (!stillTrue) {
-      await prisma.computerJobTelling.updateMany({ where: { id: one.id, toldAt: null, undeliverableAt: null, staleAt: null }, data: { staleAt: now } });
-      continue;
-    }
-    out.push({ jobId: one.jobId, seq: one.seq, kind: one.kind as TellingKind, why: one.why === 'allowance' || one.why === 'rule' ? one.why : null, heldScreen: one.heldScreen, createdAt: one.createdAt });
+  // Rows that were looked at and left pending (a `screen_back` held back while its computer returns) take no place of the batch: the next page is read past them, so a newer telling that can be said is never
+  // kept behind them (CodeRabbit on #1085). Rows made stale are gone from the query by themselves, so each page is "the unseen ones" and no offset is used
+  const seen: string[] = [];
+  for (let page = 0; page < 20 && out.length < cap; page++) {
+    const open = await prisma.computerJobTelling.findMany({
+      where: {
+        toldAt: null,
+        undeliverableAt: null,
+        staleAt: null,
+        job: { bot: { deletedAt: null } },
+        // A `screen_back` whose computer is still going back is neither offered nor made stale: it is left out BEFORE the page is taken, so a crowd of them never fills every page and hides a newer telling
+        NOT: { kind: 'screen_back', job: { bot: { computer: { is: { controlState: 'returning' } } } } },
+        ...(kinds ? { kind: { in: [...kinds] } } : {}),
+        ...(seen.length > 0 ? { id: { notIn: seen } } : {}),
+      },
+      orderBy: [{ createdAt: 'asc' }, { jobId: 'asc' }, { seq: 'asc' }],
+      take: cap,
+      include: { job: { select: { status: true, queuedFor: true, pausedWhy: true, pausedAt: true, control: true, stretchStarted: true, bot: { select: { computer: { select: { controlState: true } } } } } } },
+    });
+    if (open.length === 0) break;
+    for (const one of open) {
+      if (out.length >= cap) break;
+      seen.push(one.id);
+      // A newer telling replaces this one when it is of the older kinds (each says the state of the job as it was) or of the same kind. `reminder` and `screen_back` say something of their
+      // own and replace nothing else: a reminder written while a `carried_on` waited unsaid would otherwise make it stale for good, though the job is still on the machine
+      const newer = await prisma.computerJobTelling.count({ where: { jobId: one.jobId, seq: { gt: one.seq }, OR: [{ kind: { notIn: ['reminder', 'screen_back'] } }, { kind: one.kind }] } });
+      const job = one.job;
+      // `screen_back` is written when the hand back begins and is true once the job is Brick's again: while the computer is still going back (`returning`) it is neither offered nor made stale (the sweep finishes a return whose leader died)
+      if (one.kind === 'screen_back' && job.bot?.computer?.controlState === 'returning') continue;
+      const ended = job.status === 'done' || job.status === 'stopped' || job.status === 'failed';
+      const limitPaused = job.status === 'queued' && job.queuedFor === 'paused' && (job.pausedWhy === 'allowance' || job.pausedWhy === 'rule');
+      // `back_in_line` is true while the job waits in line (not paused); `carried_on` while it is not paused again; the others while the month or a limit still holds it
+      const inLine = job.status === 'queued' && job.queuedFor !== 'paused';
+      // `carried_on` is untrue for EVERY pause, not only the month's or a limit's: a person who pauses the job again after it went back in line makes no newer telling, and "I'm carrying on" must not be said of a job they just paused (CodeRabbit on #1025)
+      const pausedNow = job.status === 'queued' && job.queuedFor === 'paused';
+      // ...and it is told only of a job that is running or waiting: one back in line (a person's manual restart into a busy queue, a start that did not take) is not carrying on yet (CodeRabbit on #1025, 57)
+      const onTheMachine = job.status === 'running' || job.status === 'waiting';
+      // `screen_back` is true while Brick has the job again (it carried on): never said while the screen is the person's again or the job is paused. `reminder` is true while the job still waits, and Brick's to wait for (the person has not answered, nobody took it over since), and only for the wait it was written in: one not yet said when that wait was answered and a new one began is stale, so two never land close together
+      const stillTrue =
+        !ended &&
+        newer === 0 &&
+        (one.kind === 'carried_on'
+          ? onTheMachine && !pausedNow
+          : one.kind === 'back_in_line'
+          ? inLine
+          : one.kind === 'screen_back'
+          ? onTheMachine && !pausedNow && job.control === 'brick'
+          : one.kind === 'reminder'
+          ? job.status === 'waiting' && job.control === 'brick' && !!job.stretchStarted && one.createdAt.getTime() >= job.stretchStarted.getTime()
+          : limitPaused && !!job.pausedAt && job.pausedAt.getTime() <= one.createdAt.getTime());
+      if (!stillTrue) {
+        await prisma.computerJobTelling.updateMany({ where: { id: one.id, toldAt: null, undeliverableAt: null, staleAt: null }, data: { staleAt: now } });
+        continue;
+      }
+      out.push({ jobId: one.jobId, seq: one.seq, kind: one.kind as TellingKind, why: one.why === 'allowance' || one.why === 'rule' ? one.why : null, heldScreen: one.heldScreen, createdAt: one.createdAt });
+      }
+    if (open.length < cap) break;
   }
   return out;
 }

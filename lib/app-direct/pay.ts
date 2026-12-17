@@ -1108,10 +1108,12 @@ export async function orderForArtifact(orderId: string, artifactId: string, deps
 
 /** A page anyone with the link may open (shared by link, or Public): the public page's checkout is only for it, and only while it is there. */
 export async function isOpenByLink(artifactId: string): Promise<boolean> {
-  const artifact = await prisma.artifact.findUnique({ where: { id: artifactId }, select: { openScope: true, publishedVersion: true, expiresAt: true } });
+  const artifact = await prisma.artifact.findUnique({ where: { id: artifactId }, select: { openScope: true, publishedVersion: true, followsLatest: true, expiresAt: true } });
   if (!artifact || (artifact.expiresAt && artifact.expiresAt.getTime() <= Date.now())) return false;
-  // Public with nothing published is not there for a visitor (game #2115): nobody pays on a page they cannot see
-  if (!(artifact.openScope === 'link' || (artifact.openScope === 'public' && artifact.publishedVersion !== null))) return false;
+  // Public with nothing published is not there for a visitor (game #2115), nor is a page shared by link that was never published or was
+  // unpublished (Publish round 2), unless it is an older one whose link shows every change: nobody pays on a page they cannot see
+  const visible = artifact.publishedVersion !== null || (artifact.openScope === 'link' && artifact.followsLatest);
+  if (!((artifact.openScope === 'link' || artifact.openScope === 'public') && visible)) return false;
   // Nor on a page whose published version is gone: the visitor is told it is not there, so nothing is charged for it
   return !(await publishedVersionGone(artifactId, artifact.publishedVersion));
 }

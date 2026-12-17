@@ -74,9 +74,7 @@ export function ArtifactBox({ view }: { view: PublicView }) {
         </span>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-[17px] font-semibold leading-snug [font-family:var(--font-space-grotesk),system-ui,sans-serif]">{view.title}</h1>
-          <p className="truncate text-[13px] text-[#b3acc7]">
-            By {view.makerName} · Version {view.version}
-          </p>
+          <p className="truncate text-[13px] text-[#b3acc7]">By {view.makerName}</p>
         </div>
       </header>
       {/* On paper the box is just the document: no border, corners, clipping or tint, so nothing of the document can be cut */}

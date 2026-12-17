@@ -9,7 +9,7 @@ import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { getSessionUser } from '@/lib/auth-session';
 import { ARTIFACT_PAGE_SIZE, resetPruneClock } from '@/lib/artifact-service';
-import { addBot, addUser, db } from '../../helpers/artifacts-db';
+import { addBot, addUser, db, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
@@ -102,6 +102,8 @@ describe('artifact lists for people (#1474)', () => {
       await makeOne(person('friend'), NEARBY, "Friend's");
       await makeOne(guest, NEARBY, "Guest's");
       expect((await call(share, { viewer: { person: person('owner'), inChat: false }, openScope: 'link' }, ADMIN_TOKEN, shared.id, 'PUT')).status).toBe(200);
+      // Shared by link before Publish had a first step, so it is listed for people outside; one not published yet is not (see artifact-publish)
+      legacyLink(shared.id);
       const inBubble = await listFor(person('friend'), NEARBY, true);
       expect(titles(inBubble).sort()).toEqual(["Friend's", "Guest's", "Owner's", 'Shared']);
       // Each row says whether it is theirs, so the game names the owner of the others

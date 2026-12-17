@@ -8,7 +8,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -30,6 +30,7 @@ import { deleteBrick } from '@/lib/brick-delete';
 import { prepareJob } from '@/lib/computer-broker';
 import { mintJobToken, verifyJobToken } from '@/lib/computer-token';
 import { jobGitAccess } from '@/lib/github/git-login';
+import { WORKFLOW_WORDS } from '@/lib/github/workflow-change';
 import { checkGitKey, recheckGitKey, UPLOAD_GRACE_SECONDS } from '@/lib/github/git-relay';
 import { GET as gitGet, POST as gitPost } from '@/app/api/git/[...path]/route';
 import { POST as openPull } from '@/app/api/computer/github/pull/route';
@@ -57,6 +58,8 @@ let port = 0;
 let server: http.Server;
 /** What "GitHub" was asked: the address and the sign-in it was given. */
 let seen: { url: string; authorization: string | undefined }[] = [];
+/** Called on each API read of a branch's tip, before it is answered (a test may move the branch there). */
+let onTipRead: ((branch: string) => void | Promise<unknown>) | null = null;
 /** The pull requests "GitHub" was asked to open. */
 let pulls: Record<string, unknown>[] = [];
 
@@ -100,6 +103,34 @@ function pretendGitHub(root: string) {
       return new Response(JSON.stringify({ status }), { status: 200 });
     }
     if (parsed.host === 'api.github.com' && parsed.pathname === '/repos/acme/tools' && (init.method ?? 'GET') === 'GET') return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+    // GitHub's git data reads (the push's workflow check), played by git itself over the bare repository
+    const data = /^\/repos\/([^/]+\/[^/]+)\/git\/(?:ref\/heads\/(.+)|trees\/([0-9a-f]{40})|commits\/([0-9a-f]{40}))$/.exec(parsed.pathname);
+    if (parsed.host === 'api.github.com' && data && (init.method ?? 'GET') === 'GET') {
+      const dir = join(root, `${data[1]}.git`);
+      const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      const read = (...args: string[]) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+      if (data[2]) {
+        await onTipRead?.(data[2]);
+        const tip = read('rev-parse', '--verify', '-q', `refs/heads/${data[2]}`);
+        return tip.status === 0 ? reply(200, { object: { sha: tip.stdout.trim() } }) : reply(404, { message: 'Not Found' });
+      }
+      const id = data[3] ?? data[4];
+      const type = read('cat-file', '-t', id);
+      if (data[3]) {
+        if (type.status !== 0 || type.stdout.trim() !== 'tree') return reply(404, { message: 'Not Found' });
+        const tree = read('ls-tree', id)
+          .stdout.split('\n')
+          .filter(Boolean)
+          .map((line) => {
+            const [meta, name] = line.split('\t');
+            const [mode, kind, sha] = meta.split(' ');
+            return { path: name, mode, type: kind, sha };
+          });
+        return reply(200, { sha: id, truncated: false, tree });
+      }
+      if (type.status !== 0 || type.stdout.trim() !== 'commit') return reply(404, { message: 'Not Found' });
+      return reply(200, { sha: id, tree: { sha: read('rev-parse', `${id}^{tree}`).stdout.trim() } });
+    }
     if (parsed.host === 'api.github.com' && parsed.pathname === '/repos/acme/tools/pulls' && init.method === 'POST') {
       pulls.push(JSON.parse(String(init.body)));
       return new Response(JSON.stringify({ number: 3, html_url: 'https://github.com/acme/tools/pull/3' }), { status: 201 });
@@ -327,6 +358,68 @@ const hasBranch = (name: string) => branches().split('\n').some((line) => line.r
     }
   });
 
+  it('pushes code as before under the default Change workflow files (Asks first), but turns down a push that changes a workflow: a computer can’t ask', async () => {
+    const sara = await saraWithGitHub();
+    const jobId = await running(sara);
+    const home = mkdtempSync(join(tmpdir(), 'brick-home-'));
+    try {
+      await readyComputer(jobId, home);
+      const clone = join(home, 'tools');
+      expect((await git(home, home, 'clone', '-q', 'https://github.com/acme/tools', clone)).status).toBe(0);
+      writeFileSync(join(clone, 'code.txt'), 'code\n');
+      expect((await git(clone, home, 'add', '.')).status).toBe(0);
+      expect((await git(clone, home, 'commit', '-qm', 'code only')).status).toBe(0);
+      expect((await git(clone, home, 'push', '-q', 'origin', 'HEAD:refs/heads/code')).status).toBe(0);
+      // The push really carried the code commit
+      expect(spawnSync('git', ['cat-file', '-e', 'refs/heads/code:code.txt'], { cwd: bare() }).status).toBe(0);
+      mkdirSync(join(clone, '.github', 'workflows'), { recursive: true });
+      writeFileSync(join(clone, '.github', 'workflows', 'ci.yml'), 'on: push\n');
+      await git(clone, home, 'add', '.');
+      await git(clone, home, 'commit', '-qm', 'adds a workflow');
+      const pushed = await git(clone, home, 'push', 'origin', 'HEAD:refs/heads/ci');
+      expect(pushed.status).not.toBe(0);
+      expect(pushed.stderr).toContain("A computer can't ask you first, and this push changes a workflow. Nothing was pushed.");
+      expect(spawnSync('git', ['rev-parse', '--verify', '-q', 'refs/heads/ci'], { cwd: bare() }).status).not.toBe(0);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('turns down a new branch when the default branch it was compared with moves before the push goes, and git says why', async () => {
+    const sara = await saraWithGitHub();
+    const jobId = await running(sara);
+    const home = mkdtempSync(join(tmpdir(), 'brick-home-'));
+    try {
+      await readyComputer(jobId, home);
+      const clone = join(home, 'tools');
+      expect((await git(home, home, 'clone', '-q', 'https://github.com/acme/tools', clone)).status).toBe(0);
+      writeFileSync(join(clone, 'late.txt'), 'late\n');
+      expect((await git(clone, home, 'add', '.')).status).toBe(0);
+      expect((await git(clone, home, 'commit', '-qm', 'code only')).status).toBe(0);
+      // Someone moves main after the check read it (its second read is the one right before the push goes)
+      let mainReads = 0;
+      onTipRead = (branch) => {
+        if (branch !== 'main') return;
+        mainReads += 1;
+        if (mainReads !== 2) return;
+        const next = execFileSync('git', ['commit-tree', 'main^{tree}', '-p', 'main', '-m', 'someone else'], {
+          cwd: bare(),
+          encoding: 'utf8',
+          env: { ...process.env, GIT_AUTHOR_NAME: 'Someone', GIT_AUTHOR_EMAIL: 'someone@example.com', GIT_COMMITTER_NAME: 'Someone', GIT_COMMITTER_EMAIL: 'someone@example.com' },
+        }).trim();
+        execFileSync('git', ['update-ref', 'refs/heads/main', next], { cwd: bare() });
+      };
+      const pushed = await git(clone, home, 'push', 'origin', 'HEAD:refs/heads/late');
+      expect(mainReads).toBe(2);
+      expect(pushed.status).not.toBe(0);
+      expect(pushed.stderr).toContain(WORKFLOW_WORDS.moved);
+      expect(spawnSync('git', ['rev-parse', '--verify', '-q', 'refs/heads/late'], { cwd: bare() }).status).not.toBe(0);
+    } finally {
+      onTipRead = null;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('a job that is only to look clones and fetches, and its pushes are turned down before git packs anything', async () => {
     const sara = await saraWithGitHub();
     const jobId = await running(sara, false);
@@ -373,6 +466,24 @@ const hasBranch = (name: string) => branches().split('\n').some((line) => line.r
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it('a cleared GitHub sign-in token does not take the git login away: the owner\'s name stays and a key saved for one repository is still looked at (CodeRabbit, the Major)', async () => {
+    const sara = await saraWithGitHub();
+    const jobId = await running(sara);
+    const cleared = { provider: 'github', accessToken: '', login: 'sara-gh', githubId: 501, reconnectRequired: 'GitHub asked for a new sign-in' };
+    await prisma.appConnection.update({ where: { id: sara.connectionId }, data: { authConfig: encryptApiKey(JSON.stringify(cleared)) } });
+    // Before the fix this was null here: the missing token rejected the whole job before any saved repository key was checked
+    expect(await jobGitAccess(jobId)).toMatchObject({ connectionId: sara.connectionId, name: 'sara-gh', email: '501+sara-gh@users.noreply.github.com' });
+    const home = mkdtempSync(join(tmpdir(), 'brick-home-'));
+    try {
+      expect(await readyComputer(jobId, home).then((ready) => ready.done)).toMatchObject({ git: true });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+    // A connection with no sign-in at all (nothing was ever saved) still gives none
+    await prisma.appConnection.update({ where: { id: sara.connectionId }, data: { authConfig: null } });
+    expect(await jobGitAccess(jobId)).toBeNull();
   });
 
   it('stops the moment the person takes the computer, GitHub is taken from the Brick, or the job ends; a model key is no git key', async () => {
@@ -531,6 +642,29 @@ const hasBranch = (name: string) => branches().split('\n').some((line) => line.r
     expect(seen.length).toBe(asked);
     expect(hasBranch('after')).toBe(false);
     expect(pulls).toHaveLength(1);
+  });
+
+  it('a push stops when the person takes the computer while the default branch is read the last time: the job is read again after GitHub', async () => {
+    const sara = await saraWithGitHub();
+    const jobId = await running(sara);
+    const minted = await mintJobToken(jobId, 'git', NOW);
+    if (!minted.ok) throw new Error('no key');
+    const tip = mainTip();
+    let mainReads = 0;
+    onTipRead = async (branch) => {
+      if (branch !== 'main') return;
+      mainReads += 1;
+      // The second read of main is the one right before the push would go
+      if (mainReads === 2) await takeOver(sara.brickId, sara.id, NOW);
+    };
+    try {
+      const pushed = await receivePost(basic(minted.token), newBranchPush('refs/heads/taken', tip));
+      expect(mainReads).toBe(2);
+      expect(pushed.status).not.toBe(200);
+      expect(hasBranch('taken')).toBe(false);
+    } finally {
+      onTipRead = null;
+    }
   });
 
   it('a key made before a hand-back is dead after it, and the one made for the job after is good: nothing from the earlier control works', async () => {

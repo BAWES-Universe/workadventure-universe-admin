@@ -4,10 +4,11 @@ import { prisma } from '@/lib/db';
 import { ORBIT_SOURCE, OWN_KEY_CALL_MARK, RELAY_UNREACHABLE, hasOwnKeyCall } from '@/lib/computer-faults';
 import { UNREACHABLE_WORDS, appLabel } from '@/lib/task-receipt-words';
 import { isSearchToolkit } from '@/lib/search-apps';
+import { hasMachineDetail, hasSecretShape } from '@/lib/computer-redact';
 import { readFilesList } from '@/lib/computer-files';
-import { refundStatesFor } from '@/lib/computer-refunds';
+import { refundStatesFor, type RefundState } from '@/lib/computer-refunds';
 import { markLateTold, tagLateBatch } from '@/lib/instant/executor';
-import { outwardWait, silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
+import { outwardWait, screenHeldByPerson, silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
 import { HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { TELLING_KINDS, keepTellingTold, tellingsToTell, type TellingKind } from '@/lib/computer-tellings';
 import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, madeInJob, type Card } from '@/lib/computer-file-cards';
@@ -31,8 +32,9 @@ export type ReportKind = 'done' | 'failed' | 'needs' | 'unanswered' | 'month' | 
  * Kinds a reader must say it understands before it is sent one (a reader that does not, an older game, is never sent them). `paused`, `carried_on` and `can_carry_on` are about a job the person's month or a limit
  * paused (lib/computer-tellings): each said once, under its own number (`seq`), confirmed by that number.
  */
-export type OptInKind = 'late' | TellingKind;
-export const OPT_IN_KINDS: readonly OptInKind[] = ['late', ...TELLING_KINDS];
+export type OptInKind = 'late' | 'screen_yours' | TellingKind;
+/** `screen_yours` is no kind of report: a reader that says it understands it is also told a wait whose screen is already the person's (`screenYours`), and says what to do on that screen. An older reader keeps today's behaviour: it is told a wait only while Brick holds the screen. */
+export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', ...TELLING_KINDS];
 
 export interface ReportEffect {
   kind: string;
@@ -92,6 +94,8 @@ export interface Report {
   holdReleased?: true;
   /** `paused` only: what paused it, the person's month of computer time (`allowance`) or a spending limit they set (`rule`). Never a number or a price. */
   pausedWhy?: 'allowance' | 'rule';
+  /** Only on `needs`, and only when it is so: the person already holds the screen (they took over before they were told, or it was theirs when the wait began), so there is nothing to take over: Brick says what to do on the screen they have. */
+  screenYours?: true;
   /** Only on `paused`, and only when it is so: the month or the limit was reached while the person held the screen, so it was taken back (Brick says the held-screen line, and asks before it carries on). */
   heldScreen?: true;
 }
@@ -260,11 +264,53 @@ export function filesMadeBy(end: unknown, start: unknown, skip: ReadonlySet<stri
  * Whether the minutes of this try stay off the person's month, from the books: the job's computer-time event is written against nobody and marked as
  * given back, or no minutes were counted at all. A try whose time still counts for the person is never said to be given back.
  */
-async function givenBackIn(jobId: string, seconds: number): Promise<boolean> {
-  const event = await prisma.meterEvent.findUnique({ where: { eventId: `computer:${jobId}:time` }, select: { personId: true, detail: true } });
+async function givenBackIn(jobId: string, seconds: number, db: Pick<Prisma.TransactionClient, 'meterEvent'> = prisma): Promise<boolean> {
+  const event = await db.meterEvent.findUnique({ where: { eventId: `computer:${jobId}:time` }, select: { personId: true, detail: true } });
   if (!event) return seconds === 0;
   const detail = event.detail && typeof event.detail === 'object' && !Array.isArray(event.detail) ? (event.detail as Record<string, unknown>) : {};
   return event.personId === null && detail.givenBack === true;
+}
+
+// Older rows can carry machine output. Omit the whole note instead of quoting fragments.
+function plainFailureNote(note: string | null): string | null {
+  if (!note || hasSecretShape(note)) return null;
+  const clean = cleanEndNote(note);
+  if (!clean || hasSecretShape(clean) || hasMachineDetail(note) || hasMachineDetail(clean)) return null;
+  return clean;
+}
+
+type EndingRow = Pick<JobWithEffects, 'id' | 'status' | 'endedBy' | 'secondsRun' | 'endNote'>;
+type EndingFacts = { why: string | null; givenBack: boolean; pendingRefund: number };
+
+/** One projection of each ending for both the immediate notice and later status reads. Never mark a report told from a status lookup. */
+export async function endingFacts(ended: readonly EndingRow[]): Promise<Map<string, EndingFacts>> {
+  // What a failed try drew from credit and is still owed back (one read for the page): said with the report, never promised as made while the books have not acknowledged it
+  // Every job told as `failed` (a failed try, and one our own pool cut off, which stays `stopped` but is reported as failed too and can owe a refund as well)
+  const failedIds = ended.filter((job) => kindOfEnding(job.status, job.endedBy) === 'failed').map((job) => job.id);
+  // The refund state, the give-back decision and the time event are three books that one ending changes one after another (it settles a hold, publishes its time event, a late
+  // look at the relay resolves the decision and detaches the event, and the refund follows). They are read in ONE snapshot, so a report never joins a refund state from before
+  // with a decision from after and says "you weren't charged" while credit is still owed back.
+  const read = async (db: Prisma.TransactionClient | null) => {
+    const owedBack = db ? await refundStatesFor(failedIds, db) : new Map<string, RefundState>();
+    // A job Orbit gave back because its computer could not reach our own model service says that, in the words a receipt uses, rather than the computer's own sentence about a model that never answered
+    const unreachable = new Set(!db ? [] : (await db.computerGiveBackDecision.findMany({ where: { jobId: { in: failedIds }, state: 'given', reason: RELAY_UNREACHABLE }, select: { jobId: true } })).map((one) => one.jobId));
+    const facts = new Map<string, EndingFacts>();
+    for (const job of ended) {
+      const kind = kindOfEnding(job.status, job.endedBy);
+      const givenBack = kind === 'failed' && db ? await givenBackIn(job.id, job.secondsRun, db) : false;
+      // A credit still owed back is said only for a job that IS being given back: one that was refused (the person's, or over the bound) keeps its credit, so nothing is owed to it
+      const pendingRefund = kind === 'failed' && givenBack ? (owedBack.get(job.id)?.pendingMicros ?? 0) : 0;
+      const why = kind === 'failed' && givenBack && pendingRefund === 0 && unreachable.has(job.id)
+        ? UNREACHABLE_WORDS
+        : kind === 'failed' || kind === 'rule' ? plainFailureNote(job.endNote) : null;
+      facts.set(job.id, { why, givenBack, pendingRefund });
+    }
+    return facts;
+  };
+  // Nothing failed on our side: no book is read at all
+  if (failedIds.length === 0) return read(null);
+  const facts = await prisma.$transaction((tx) => read(tx), { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  return facts;
 }
 
 const originOf = (job: { originKind: string | null; originRef: string | null }): Report['origin'] => (job.originKind === 'dm' && job.originRef ? { kind: 'dm', ref: job.originRef } : null);
@@ -565,13 +611,31 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
     take: size,
     include: { effects: EFFECTS },
   });
-  const waiting = await prisma.computerJob.findMany({
-    // Only while it is Brick's to say: a person who already took over does not need to be told to
-    where: { status: 'waiting', control: 'brick', waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null } },
+  const waitingRead = await prisma.computerJob.findMany({
+    // Told whoever holds the screen (8 Dec) to a reader that says it knows `screen_yours`: a person who took over before they heard of the wait is still told once, and so is one whose screen was already theirs
+    // (the phone notice is what brings them back). An older reader would say "Tap Take over" to a person who has the screen, so it is told a wait only while it is Brick's, as before
+    where: { status: 'waiting', ...(options.accepts?.includes('screen_yours') ? {} : { control: 'brick' as const }), waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null },
+      // A take over whose check is still running is left out BEFORE the batch is filled (see `checking` below): older waits in a check must not keep a newer wait that can be told out of it
+      // ...and so is a person-held wait whose computer is on its way back to Brick (`returning`): it is cleared by that return, and told now it would say "Tap Take over" about a wait that is ending
+      NOT: [
+        { control: 'person', bot: { computer: { is: { controlState: 'fencing', controlLeaseUntil: { not: null, gt: new Date() }, OR: [{ takeOverCheck: null }, { takeOverCheck: { not: 'blocked' } }] } } } },
+        { control: 'person', bot: { computer: { is: { controlState: 'returning' } } } },
+      ],
+    },
     orderBy: [{ stretchStarted: 'asc' }, { id: 'asc' }],
     take: size,
-    include: { effects: EFFECTS },
+    // The computer's state comes with the wait: "the screen is yours" is only true once the take over's fence was proved (`human_ready`); a take over that is blocked (`fencing`) refuses input
+    include: { effects: EFFECTS, bot: { select: { computer: { select: { controlState: true, controlLeaseUntil: true, takeOverCheck: true } } } } },
   });
+  // A take over whose check is still running (the job is already the person's, the computer is `fencing` under a live lease and the check has not said `blocked`) is held back for a moment: told now, it
+  // would go out without "the screen is yours" and say "Tap Take over" to someone who has just tapped it, and a wait is told only once. It is offered once the check is over (`human_ready`), or
+  // blocked (the person is to be asked), or the lease lapsed
+  const checking = (job: (typeof waitingRead)[number]): boolean => {
+    const computer = job.bot?.computer;
+    return job.control === 'person' && computer?.controlState === 'fencing' && !!computer.controlLeaseUntil && computer.controlLeaseUntil.getTime() > Date.now() && computer.takeOverCheck !== 'blocked';
+  };
+  const waiting = waitingRead.filter((job) => !checking(job));
+  const screenIsPersons = new Set(waiting.filter((job) => screenHeldByPerson(job, job.bot?.computer?.controlState)).map((job) => job.id));
   const jobs = [...ended, ...waiting];
   // The follow-up for an App that went out after all is offered only to a reader that said it understands it (an older game never sees the kind)
   const late = [...(options.accepts?.includes('late') ? await lateReportsSafely(size, now) : []), ...(await tellingReportsSafely(size, now, options.accepts ?? []))];
@@ -582,12 +646,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
   // Every file a job handed over is not "left on the computer": the ones the chat already took, and the ones the person has deleted since, as much as the ones still to send
   const handedPaths = await handedPathsOf(ended.filter((job) => job.status === 'done').map((job) => job.id));
 
-  // What a failed try drew from credit and is still owed back (one read for the page): said with the report, never promised as made while the books have not acknowledged it
-  // Every job told as `failed` (a failed try, and one our own pool cut off, which stays `stopped` but is reported as failed too and can owe a refund as well)
-  const failedIds = ended.filter((job) => kindOfEnding(job.status, job.endedBy) === 'failed').map((job) => job.id);
-  const owedBack = await refundStatesFor(failedIds);
-  // A job Orbit gave back because its computer could not reach our own model service says that, in the words a receipt uses, rather than the computer's own sentence about a model that never answered
-  const unreachable = new Set(failedIds.length === 0 ? [] : (await prisma.computerGiveBackDecision.findMany({ where: { jobId: { in: failedIds }, state: 'given', reason: RELAY_UNREACHABLE }, select: { jobId: true } })).map((one) => one.jobId));
+  const facts = await endingFacts(ended);
   const reports: Report[] = [];
   for (const job of ended) {
     const kind = kindOfEnding(job.status, job.endedBy);
@@ -596,9 +655,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       await prisma.computerJob.updateMany({ where: { id: job.id, endToldAt: null }, data: { endToldAt: new Date() } });
       continue;
     }
-    const givenBack = kind === 'failed' ? await givenBackIn(job.id, job.secondsRun) : false;
-    // A credit still owed back is said only for a job that IS being given back: one that was refused (the person's, or over the bound) keeps its credit, so nothing is owed to it
-    const pendingRefund = kind === 'failed' && givenBack ? (owedBack.get(job.id)?.pendingMicros ?? 0) : 0;
+    const { givenBack, pendingRefund, why } = facts.get(job.id)!;
     reports.push({
       key: `computer-told:${job.id}:${kind}`,
       jobId: job.id,
@@ -613,7 +670,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       waitingFor: null,
       ready: null,
       waitedFor: kind === 'unanswered' ? (job.endWaitingFor as WaitingFor | null) : null,
-      why: kind === 'failed' && givenBack && pendingRefund === 0 && unreachable.has(job.id) ? UNREACHABLE_WORDS : kind === 'failed' || kind === 'rule' ? job.endNote : null,
+      why,
       effects: effectsOf(job),
       outward: outwardOf(job),
       files: kind === 'done' && job.writes ? filesMadeBy(job.endFiles, job.startFiles, new Set(handedPaths.get(job.id) ?? [])) : [],
@@ -643,6 +700,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       files: [],
       handed: [],
       givenBack: false,
+      ...(screenIsPersons.has(job.id) ? { screenYours: true as const } : {}),
     });
   }
   return [...reports, ...late];

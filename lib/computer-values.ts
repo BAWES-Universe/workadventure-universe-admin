@@ -15,6 +15,17 @@ export type MachineState = (typeof MACHINE_STATES)[number];
 export const JOB_STATUSES = ['queued', 'running', 'waiting', 'done', 'stopped', 'failed'] as const;
 export type JobStatus = (typeof JOB_STATUSES)[number];
 
+// Read the link, never a title match, and only return the previous attempt in this same scope.
+export const PREVIOUS_ATTEMPT = { select: { id: true, botId: true, personId: true } } as const;
+export function previousAttemptId(previous: { id: string; botId: string; personId: string } | null, botId: string, personId: string): string | null {
+  return previous?.botId === botId && previous.personId === personId ? previous.id : null;
+}
+
+// During fencing and hand-back the job can already say 'person' while the screen accepts no input.
+// Display only. Input authorization still checks the actual control generation.
+export const screenHeldByPerson = (job: { status: string; control: string }, state: string | undefined): boolean =>
+  job.status === 'waiting' && job.control === 'person' && state === 'human_ready';
+
 /** Why a job that is not running yet is queued. `allowance` is the one that leads to "Ask for more"; the others are "wait in line". */
 export const QUEUED_FOR = ['turn', 'allowance', 'busy', 'pool', 'paused'] as const;
 /** Why a job is paused: the owner's own Pause; the month's computer time ran out (`allowance`) or a spending limit the person set was reached (`rule`): those two carry on by itself when more arrives. */
@@ -133,7 +144,7 @@ export const jobTagOf = (jobId: string): string => `${JOB_TAG_PREFIX}${jobId}]${
  * a start with 429 (or any other non-200 status) for a refusal, so a 429 a caller sees on a start did not come from Orbit: an intermediary (a proxy, a gateway) said it, and the start's outcome is NOT known: look it up by its key.
  * A start that fails is 400 (the input is not valid), 401 (not the bot server) or 500 (Orbit could not do it): never with an `ok` field.
  */
-export const START_REFUSALS = ['not_owner', 'off', 'not_open', 'broken_start', 'no_run', 'paused', 'cheaper_route', 'not_set', 'rule', 'expired', 'cannot_continue', 'retired', 'stale_consent', 'retired_by_game'] as const;
+export const START_REFUSALS = ['not_owner', 'off', 'not_open', 'broken_start', 'no_run', 'paused', 'cheaper_route', 'not_set', 'rule', 'expired', 'cannot_continue', 'retired', 'stale_consent', 'retired_by_game', 'file_gone', 'file_not_yours', 'file_too_big', 'file_not_dm'] as const;
 
 /**
  * How long one command on a machine may take: waiting for the machine's own lock, stopping the browser, moving a profile, starting the browser

@@ -175,6 +175,15 @@ describe('saving a request', () => {
     await failsWith(createRequest('nope', input(), T0), 404, 'bot_not_found');
   });
 
+  it('keeps whether the card also asked about changing a workflow, never offers to remember it, and never joins it with a card that did not', async () => {
+    const plain = await createRequest(BOT, input({ proposalKey: 'wf-plain' }), T0);
+    expect(plain.action.coversWorkflows).toBe(false);
+    const asked = await createRequest(BOT, input({ proposalKey: 'wf-1', rememberScope: null, coversWorkflows: true }), T0);
+    expect(asked.action.coversWorkflows).toBe(true);
+    await failsWith(createRequest(BOT, input({ proposalKey: 'wf-1', rememberScope: null }), at(1)), 409, 'proposal_key_reused');
+    await failsWith(createRequest(BOT, input({ proposalKey: 'wf-2', coversWorkflows: true, rememberScope: { fixed: {}, varies: ['title'] } }), T0), 400, 'remember_not_allowed');
+  });
+
   it('never offers to remember a delete or a send', async () => {
     await failsWith(
       createRequest(BOT, input({ heading: 'deletesOrSends', toolName: 'send_email', rememberScope: { fixed: {}, varies: ['body'] } }), T0),

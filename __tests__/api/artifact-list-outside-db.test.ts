@@ -38,6 +38,8 @@ run('the outside list of a chat, in a real database', () => {
           title: `Page ${i}`,
           kind: 'page',
           openScope: 'link',
+          // An older page whose link shows every change (never published): listed for people outside by its change time
+          followsLatest: !published,
           chatKind: chat.kind,
           chatRef: chat.ref,
           latestVersion: published ? 2 : 1,

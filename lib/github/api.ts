@@ -7,6 +7,20 @@ export interface GitHubAnswer<T = unknown> {
   data: T;
   /** Set when GitHub sent the person somewhere else (a log's download address). */
   location: string | null;
+  /**
+   * GitHub is limiting how often it is asked (429, or a 403 that says so: no requests left this hour, a Retry-After, or its secondary
+   * limit). Not a no about the token or the repository: ask again later.
+   */
+  rateLimited?: boolean;
+}
+
+/** Whether an answer is GitHub's rate limit rather than a refusal (GitHub REST, "Troubleshooting": 403 or 429 with these signs). */
+export function isRateLimited(status: number, headers: Pick<Headers, 'get'>, data: unknown): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  if (headers.get('x-ratelimit-remaining') === '0' || headers.get('retry-after')) return true;
+  const message = typeof data === 'object' && data && typeof (data as { message?: unknown }).message === 'string' ? (data as { message: string }).message : typeof data === 'string' ? data : '';
+  return /rate limit/i.test(message);
 }
 
 export const GITHUB_TIMEOUT_MS = 20_000;
@@ -24,6 +38,10 @@ export async function gitHubRequest<T = unknown>(
   fetchImpl: FetchLike = fetch,
 ): Promise<GitHubAnswer<T>> {
   if (!path.startsWith('/')) throw new Error('A GitHub path starts with /');
+  // The address is asked exactly as given: a `.` or `..` segment (or one written %2e) would move it to another repository once the
+  // address is read, while the token chosen for this one goes along
+  const asked = path.split('?')[0];
+  if (new URL(`${GITHUB_API}${path}`).pathname !== asked) throw new Error('A GitHub path may not step out of itself');
   const headers: Record<string, string> = {
     Accept: init.accept ?? 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
@@ -48,7 +66,13 @@ export async function gitHubRequest<T = unknown>(
       data = text;
     }
   }
-  return { status: response.status, ok: response.status >= 200 && response.status < 300, data: data as T, location: response.headers.get('location') };
+  return {
+    status: response.status,
+    ok: response.status >= 200 && response.status < 300,
+    data: data as T,
+    location: response.headers.get('location'),
+    ...(isRateLimited(response.status, response.headers, data) ? { rateLimited: true } : {}),
+  };
 }
 
 /** GitHub's own message in an error answer, short. */

@@ -210,7 +210,9 @@ export function transformBrickToServerFormat(
     | 'maxSteps'
     | 'deletedAt'
   >,
-  isDefault: boolean
+  isDefault: boolean,
+  /** The owner's WorkAdventure uuid (what a chat names a person by); `ownerId` is Orbit's own id for them. */
+  ownerUuid?: string | null
 ) {
   const config = bot.behaviorConfig;
   const stored: Record<string, unknown> = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
@@ -218,7 +220,7 @@ export function transformBrickToServerFormat(
   return {
     botId: bot.id,
     name: bot.name,
-    brick: { ownerId: bot.ownerId, isDefault, deleted: bot.deletedAt !== null },
+    brick: { ownerId: bot.ownerId, ...(ownerUuid ? { ownerUuid } : {}), isDefault, deleted: bot.deletedAt !== null },
     roomUrl: null,
     worldUrl: null,
     universeUrl: null,

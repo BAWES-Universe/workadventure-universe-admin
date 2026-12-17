@@ -23,6 +23,7 @@ import { BRICK_HAS_NO_ROOM } from '@/lib/brick';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { clearBotRunsOnNotices } from '@/lib/notices';
+import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
@@ -53,6 +54,7 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/ai-provider-ref', () => ({ checkAiProviderRef: jest.fn(async () => null), checkBotModel: jest.fn(async () => null) }));
 jest.mock('@/lib/bot-vision', () => ({ ...jest.requireActual('@/lib/bot-vision'), checkConfigVision: jest.fn(async () => null), dropOthersVisionKey: jest.fn(async () => null) }));
 jest.mock('@/lib/notices', () => ({ ...jest.requireActual('@/lib/notices'), clearBotRunsOnNotices: jest.fn(async () => undefined) }));
+jest.mock('@/lib/ai-key-refusals', () => ({ ...jest.requireActual('@/lib/ai-key-refusals'), clearBrickRefusals: jest.fn(async () => undefined), lockKeysOfRun: jest.fn(async () => undefined) }));
 
 const db = prisma as unknown as { bot: Record<'findUnique' | 'update', jest.Mock>; user: Record<'findUnique', jest.Mock>; userPreference: Record<'findUnique', jest.Mock>; $queryRaw: jest.Mock; $transaction: jest.Mock };
 const session = getSessionUser as jest.Mock;
@@ -126,7 +128,7 @@ beforeEach(() => {
   db.bot.findUnique.mockResolvedValue(brick);
   db.bot.update.mockResolvedValue(brick);
   // The Brick's row held for the write: what the config holds there is read again under the hold
-  db.$queryRaw.mockImplementation(async () => [{ behavior_config: brick.behaviorConfig }]);
+  db.$queryRaw.mockImplementation(async () => [{ behavior_config: brick.behaviorConfig, ai_provider_ref: brick.aiProviderRef, ai_model: brick.aiModel }]);
   db.$transaction.mockImplementation(async (work: (tx: unknown) => unknown) => work({ $queryRaw: db.$queryRaw, bot: { update: db.bot.update } }));
   ensure.mockResolvedValue({ brick: card, made: true, deleted: false });
   list.mockResolvedValue([card]);
@@ -307,15 +309,17 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       expect(response.status).toBe(200);
       expect(checkAiProviderRef).toHaveBeenCalledWith('key-1', 'universe-ai', home);
       expect(checkBotModel).toHaveBeenCalledWith(undefined, { ...home, ref: 'key-1', currentRef: 'universe-ai', currentModel: null });
-      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', aiModel: null, updatedById: SARA.id } });
+      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', aiModel: null, aiAssignmentRev: { increment: 1 }, updatedById: SARA.id } });
       // Inside the transaction, so on the transaction's own connection (never a second one while that is held)
       expect(dropOthersVisionKey).toHaveBeenCalledWith(brick.behaviorConfig, SARA.id, expect.objectContaining({ $queryRaw: db.$queryRaw }));
       expect(clearBotRunsOnNotices).toHaveBeenCalledWith(BRICK_ID);
+      // Its old run of refused replies belonged to the old choice: cleared inside the save, on the transaction's own connection
+      expect(clearBrickRefusals).toHaveBeenCalledWith(BRICK_ID, expect.objectContaining({ $queryRaw: db.$queryRaw }));
     });
 
     it('saves a model picked on the key, and writes nothing when the key is not its owner’s', async () => {
       await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1', aiModel: 'm-2' } }), params());
-      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', aiModel: 'm-2', updatedById: SARA.id } });
+      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', aiModel: 'm-2', aiAssignmentRev: { increment: 1 }, updatedById: SARA.id } });
       db.bot.update.mockClear();
       (checkAiProviderRef as jest.Mock).mockResolvedValueOnce('AI provider "key-9" does not exist');
       const refused = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-9' } }), params());
@@ -326,9 +330,84 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       expect(db.bot.update).not.toHaveBeenCalled();
     });
 
+    it('a new model alone also starts its refusals clean, inside the save', async () => {
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(response.status).toBe(200);
+      expect(clearBrickRefusals).toHaveBeenCalledWith(BRICK_ID, expect.anything());
+    });
+
+    it('a cleanup that fails rolls the whole save back, so a retry still sees the old choice and clears it again', async () => {
+      // The transaction mock lets the error out as the real one does (it rolls back and rethrows)
+      (clearBrickRefusals as jest.Mock).mockRejectedValueOnce(new Error('db down'));
+      const failed = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(failed.status).toBe(500);
+      expect(clearBotRunsOnNotices).not.toHaveBeenCalled();
+      const retry = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(retry.status).toBe(200);
+      expect(clearBrickRefusals).toHaveBeenCalledTimes(2);
+    });
+
+    it('takes the keys holding its run before the Brick\'s own row, only when the save can move it', async () => {
+      await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(lockKeysOfRun).toHaveBeenCalledWith(BRICK_ID, expect.objectContaining({ $queryRaw: db.$queryRaw }), 'universe-ai', SARA.id);
+      expect((lockKeysOfRun as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(db.$queryRaw.mock.invocationCallOrder[0]);
+      (lockKeysOfRun as jest.Mock).mockClear();
+      await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { name: 'Helper' } }), params());
+      expect(lockKeysOfRun).not.toHaveBeenCalled();
+    });
+
+    it('decides the model reset from the key held under the lock: a save that finds it already moved writes no reset and clears nothing', async () => {
+      // Another save moved it to key-1 a moment ago; this one (read before that) also sends key-1
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-1', ai_model: 'm-9' }]);
+      await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1' } }), params());
+      expect(db.bot.update).toHaveBeenLastCalledWith({ where: { id: BRICK_ID }, data: { aiProviderRef: 'key-1', updatedById: SARA.id } });
+      expect(clearBrickRefusals).not.toHaveBeenCalled();
+      expect(dropOthersVisionKey).not.toHaveBeenCalled();
+    });
+
+    it('a model picked on its own is refused with a 409 when another save moved the Brick to another key since the model was checked, and writes nothing', async () => {
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-2', ai_model: null }]);
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(response.status).toBe(409);
+      expect(db.bot.update).not.toHaveBeenCalled();
+      expect(clearBrickRefusals).not.toHaveBeenCalled();
+    });
+
+    it('goes round once more with the key it is on now when another save moved it between the read and the hold', async () => {
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-2', ai_model: null }]);
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1' } }), params());
+      expect(response.status).toBe(200);
+      // First with the key read before ('universe-ai'), then with the key held ('key-2'); the save is written once
+      expect((lockKeysOfRun as jest.Mock).mock.calls.map((call) => call[2])).toEqual(['universe-ai', 'key-2']);
+      expect(db.bot.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('goes round once more when the database ends the save as the loser of a deadlock, and not for any other error', async () => {
+      (lockKeysOfRun as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('Raw query failed. Code: `40P01`. Message: `deadlock detected`'), { code: 'P2010' }));
+      db.bot.findUnique.mockResolvedValue({ ...brick, aiProviderRef: 'key-2' });
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-2', ai_model: null }]);
+      expect((await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params())).status).toBe(200);
+      expect(lockKeysOfRun).toHaveBeenCalledTimes(2);
+      (lockKeysOfRun as jest.Mock).mockClear();
+      db.bot.findUnique.mockResolvedValue(brick);
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: brick.aiProviderRef, ai_model: null }]);
+      (lockKeysOfRun as jest.Mock).mockRejectedValueOnce(new Error('connection lost'));
+      expect((await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params())).status).toBe(500);
+      expect(lockKeysOfRun).toHaveBeenCalledTimes(1);
+    });
+
+    it('compares with the model and key held under the lock, not the copy read before it', async () => {
+      // Another save already put this model on it a moment ago: nothing moved now, so nothing is cleared
+      db.$queryRaw.mockResolvedValue([{ behavior_config: brick.behaviorConfig, ai_provider_ref: brick.aiProviderRef, ai_model: 'm-3' }]);
+      await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiModel: 'm-3' } }), params());
+      expect(clearBrickRefusals).not.toHaveBeenCalled();
+      expect(clearBotRunsOnNotices).not.toHaveBeenCalled();
+    });
+
     it('does not touch what it runs on, or its notices, when a save says nothing about it', async () => {
       await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { name: 'Helper' } }), params());
       expect(clearBotRunsOnNotices).not.toHaveBeenCalled();
+      expect(clearBrickRefusals).not.toHaveBeenCalled();
       expect(checkAiProviderRef).not.toHaveBeenCalled();
     });
   });
@@ -420,6 +499,7 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
     ['a key', { aiProviderRef: 'key-1' }],
     ['a voice', { voiceEnabled: true }],
     ['a switch', { enabled: false }],
+    ['a maker', { madeByBrickId: 'brick-of-omar' }],
   ])('refuses a Brick that names %s, and makes nothing', async (_what, extra) => {
     const response = await makeMine(request('/api/bricks', SARA, { method: 'POST', body: { name: 'Recipe Brick', ...extra } }));
     expect(response.status).toBe(400);
@@ -684,6 +764,19 @@ describe('GET /api/bots/configuration/:id: a Brick, as the bot server reads it',
       expect(response.status).toBe(404);
       expect(await response.json()).toEqual({ error: BRICK_HAS_NO_ROOM });
     }
+  });
+
+  it('names its owner by the WorkAdventure uuid too, so the bot server can tell who is talking to it (key-refused card)', async () => {
+    db.user.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => (where.id === SARA.id ? { uuid: 'wa-uuid-sara', isGuest: false } : { isGuest: false }));
+    const body = await (await configuration('token')).json();
+    expect(body.brick).toEqual({ ownerId: SARA.id, ownerUuid: 'wa-uuid-sara', isDefault: true, deleted: false });
+  });
+
+  it('answers without the uuid when it cannot be read: the configuration never waits on it', async () => {
+    db.user.findUnique.mockRejectedValue(new Error('db down'));
+    const response = await configuration('token');
+    expect(response.status).toBe(200);
+    expect((await response.json()).brick).toEqual({ ownerId: SARA.id, isDefault: true, deleted: false });
   });
 
   it('answers its owner the same way, and tells its owner why when the shape was not asked for', async () => {

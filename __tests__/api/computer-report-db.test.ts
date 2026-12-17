@@ -407,7 +407,7 @@ run('Brick tells the person how a computer job went, in a real database', () => 
     expect((await prisma.computerJob.findUniqueOrThrow({ where: { id } })).endClosedAt).toEqual(expect.any(Date));
   });
 
-  it('does not tell a wait the person already took over, and tells nothing of a job that is over for a wait it never told', async () => {
+  it('does not tell a wait the person already took over to a reader that does not know `screen_yours`, and tells nothing of a job that is over for a wait it never told', async () => {
     const sara = await person('sara');
     const id = await started(sara);
     await requestHandover(id, 'upload', minutes(1));
@@ -415,6 +415,18 @@ run('Brick tells the person how a computer job went, in a real database', () => 
     expect(await mine([id])).toEqual([]);
     await finishJob(id, 'done', minutes(8));
     expect((await mine([id])).map((report) => report.kind)).toEqual(['done']);
+  });
+
+  it('tells that wait once to a reader that knows `screen_yours` (8 Dec: the phone notice is what brings the person back), saying the screen is theirs', async () => {
+    const sara = await person('sara');
+    const id = await started(sara);
+    await requestHandover(id, 'upload', minutes(1));
+    await takeOver(sara.brickId, sara.id, minutes(2));
+    const told = (await reportsToTell(200, new Date(), { accepts: ['screen_yours'] })).filter((report) => report.jobId === id);
+    expect(told.map((report) => report.kind)).toEqual(['needs']);
+    expect(told[0]).toMatchObject({ waitingFor: 'upload', screenYours: true });
+    await keepReportTold(id, 'needs', told[0].seq);
+    expect((await reportsToTell(200, new Date(), { accepts: ['screen_yours'] })).filter((report) => report.jobId === id)).toEqual([]);
   });
 
   it('offers a person with no chat with no chat id, so the bot server can say it cannot, and offers nothing of a deleted Brick', async () => {

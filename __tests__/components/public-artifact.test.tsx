@@ -38,7 +38,9 @@ describe('the public artifact page', () => {
   it('keeps the header and the locked box for the owner in Orbit', () => {
     const html = renderToStaticMarkup(<ArtifactBox view={app} />);
     expect(html).toContain('publicArtifactHeader');
-    expect(html).toContain('By Scout · Version 2');
+    expect(html).toContain('By Scout');
+    // No version numbers in a header (Publish round 2): people have no clue what they mean
+    expect(html).not.toContain('Version 2');
     expect(html).toContain('src="https://artifacts.example/a/v2.html"');
   });
 

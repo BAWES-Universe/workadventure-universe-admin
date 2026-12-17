@@ -10,6 +10,7 @@ import { GET } from '@/app/api/bots/[id]/ai-credentials/route';
 import { GET as providerCredentials } from '@/app/api/bots/ai-providers/[providerId]/credentials/route';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
 import { checkKeyForBot } from '@/lib/ai-key-pay';
+import { recheckIfDue } from '@/lib/ai-key-health';
 import { addNotice } from '@/lib/notices';
 import { requireServiceToken } from '@/lib/service-tokens';
 
@@ -33,6 +34,7 @@ jest.mock('@/lib/db', () => ({
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 jest.mock('@/lib/ai-key-pay', () => ({ ...jest.requireActual('@/lib/ai-key-pay'), checkKeyForBot: jest.fn() }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn() }));
+jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), recheckIfDue: jest.fn(async (key: unknown) => key) }));
 
 const bot = prisma.bot as unknown as Record<'findUnique' | 'updateMany', jest.Mock>;
 const provider = prisma.botsAiProvider as unknown as Record<'findUnique' | 'findFirst', jest.Mock>;
@@ -143,6 +145,38 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     expect(body).toMatchObject({ source: 'own-key', maxTokens: 64000, limits: { replyTokens: 64000, waitSeconds: 120, steps: 30 } });
   });
 
+  it('serves the number the Brick has AFTER a recheck brought its key back, read together with the key (never the older number with the recovered model)', async () => {
+    const back = { ...ownKey, model: 'm-new', downSince: null };
+    // The bot as first loaded (number 6) and as it is once the recheck moved the check model it follows (number 7)
+    bot.findUnique.mockResolvedValueOnce(botOn('key-1', { aiAssignmentRev: 6, aiModel: null })).mockResolvedValueOnce({ aiProviderRef: 'key-1', aiModel: null, aiAssignmentRev: 7 });
+    provider.findUnique.mockResolvedValueOnce({ ...ownKey, model: 'm-old' }).mockResolvedValueOnce(back);
+    (recheckIfDue as jest.Mock).mockResolvedValueOnce({ ...back });
+    verdict.mockResolvedValue({ ok: true });
+    expect(await (await ask()).json()).toMatchObject({ source: 'own-key', model: 'm-new', assignment: 7 });
+  });
+
+  it('keeps the number it loaded when the Brick moved to another key while the recheck ran (its report is then dropped as old)', async () => {
+    const back = { ...ownKey, model: 'm-new', downSince: null };
+    bot.findUnique.mockResolvedValueOnce(botOn('key-1', { aiAssignmentRev: 6, aiModel: null })).mockResolvedValueOnce({ aiProviderRef: 'key-2', aiModel: 'x', aiAssignmentRev: 9 });
+    provider.findUnique.mockResolvedValueOnce({ ...ownKey, model: 'm-old' }).mockResolvedValueOnce(back);
+    (recheckIfDue as jest.Mock).mockResolvedValueOnce({ ...back });
+    verdict.mockResolvedValue({ ok: true });
+    expect(await (await ask()).json()).toMatchObject({ source: 'own-key', assignment: 6 });
+  });
+
+  it('serves the number of the Brick\'s choice with a personal key, so a report of the reply can name it back; Universe AI\'s answer carries none', async () => {
+    bot.findUnique.mockResolvedValue(botOn('key-1', { aiAssignmentRev: 6 }));
+    provider.findUnique.mockResolvedValue(ownKey);
+    verdict.mockResolvedValue({ ok: true });
+    expect(await (await ask()).json()).toMatchObject({ source: 'own-key', assignment: 6 });
+    settings.findUnique.mockResolvedValue(null);
+    bot.findUnique.mockResolvedValue(botOn('universe-ai', { aiAssignmentRev: 6 }));
+    provider.findFirst.mockResolvedValue(deepseek);
+    expect(await (await ask()).json()).not.toHaveProperty('assignment');
+    // The choice is read with the bot, so the number and the key it names are one reading
+    expect((bot.findUnique.mock.calls[0][0] as { select: Record<string, unknown> }).select).toMatchObject({ aiAssignmentRev: true });
+  });
+
   it('says Universe AI is unavailable (503) when no provider is enabled', async () => {
     bot.findUnique.mockResolvedValue(botOn('universe-ai'));
     provider.findFirst.mockResolvedValue(null);
@@ -207,7 +241,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     verdict.mockResolvedValue({ ok: false, reason });
     bot.updateMany.mockResolvedValue({ count: 1 });
     const body = await (await ask()).json();
-    expect(bot.updateMany).toHaveBeenCalledWith({ where: { id: 'b1', aiProviderRef: 'key-1' }, data: { aiProviderRef: 'universe-ai', aiModel: null } });
+    expect(bot.updateMany).toHaveBeenCalledWith({ where: { id: 'b1', aiProviderRef: 'key-1' }, data: { aiProviderRef: 'universe-ai', aiModel: null, aiAssignmentRev: { increment: 1 } } });
     expect(addNotice).toHaveBeenCalledTimes(1);
     const notice = (addNotice as jest.Mock).mock.calls[0][0];
     expect(notice).toMatchObject({ userId: 'universe-owner', kind: 'ai-key-moved', dedupeKey: expect.stringMatching(/^moved:key-1:b1:\d{4}-/), title: 'Sam moved to Universe AI', href: '/admin/universes/uni-1' });
@@ -277,7 +311,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     provider.findFirst.mockResolvedValue(deepseek);
     bot.updateMany.mockResolvedValue({ count: 1 });
     const body = await (await ask()).json();
-    expect(bot.updateMany).toHaveBeenCalledWith({ where: { id: 'b1', aiProviderRef: 'key-1' }, data: { aiProviderRef: 'universe-ai', aiModel: null } });
+    expect(bot.updateMany).toHaveBeenCalledWith({ where: { id: 'b1', aiProviderRef: 'key-1' }, data: { aiProviderRef: 'universe-ai', aiModel: null, aiAssignmentRev: { increment: 1 } } });
     expect(addNotice).toHaveBeenCalledTimes(1);
     expect((addNotice as jest.Mock).mock.calls[0][0]).toMatchObject({ userId: 'universe-owner', title: 'Sam moved to Universe AI', body: expect.stringMatching(/was removed/) });
     expect(body).toMatchObject({ providerId: 'deepseek-flash', source: 'universe-ai', movedFromKey: 'key-1' });
