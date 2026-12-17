@@ -40,6 +40,13 @@ export async function register() {
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Decisions have their own clock. A delayed or unavailable check cannot delay publishing or the repair sweep.
+    try {
+      const { startDecisionRunner } = await import("./lib/decisions/runner");
+      startDecisionRunner();
+    } catch {
+      console.warn("[Decisions] runner_start_failed");
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");

@@ -2,12 +2,14 @@ import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/admin/decisions/route';
 import { POST } from '@/app/api/admin/decisions/[slot]/route';
 import { DecisionConfigError } from '@/lib/decisions/config';
+import { listDecisionProviders } from '@/lib/decisions/provider';
 import { decisionConfig } from '@/lib/decisions';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => ({ id: 'admin-1', email: 'admin@bawes.net' })) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: jest.fn(() => true) }));
+jest.mock('@/lib/decisions/provider', () => ({ listDecisionProviders: jest.fn(async () => [{ id: 'prov-a', name: 'Alpha', routes: [] }]) }));
 jest.mock('@/lib/decisions', () => ({
   decisionConfig: { views: jest.fn(), view: jest.fn(), save: jest.fn(), validate: jest.fn(), promote: jest.fn(), rollback: jest.fn() },
 }));
@@ -31,13 +33,18 @@ describe('/api/admin/decisions', () => {
     (getSessionUser as jest.Mock).mockResolvedValue(null);
     expect((await post('discover-check', { action: 'rollback' })).status).toBe(403);
     expect(config.rollback).not.toHaveBeenCalled();
+    expect(listDecisionProviders).not.toHaveBeenCalled();
   });
 
   it('lists both slots', async () => {
     config.views.mockResolvedValue([{ slot: 'discover-check' }, { slot: 'picture-check' }]);
     const response = await GET(new NextRequest('http://localhost:3333/api/admin/decisions'));
     expect(response.status).toBe(200);
-    expect((await response.json()).slots).toHaveLength(2);
+    const data = await response.json();
+    expect(data.slots).toHaveLength(2);
+    expect(data.providers).toEqual([{ id: 'prov-a', name: 'Alpha', routes: [] }]);
+    expect(config.views).toHaveBeenCalledWith(data.providers);
+    expect(response.headers.get('Cache-Control')).toContain('no-store');
   });
 
   it('reading while the settings keep moving is a plain 409 with its code, not a server error', async () => {
@@ -60,17 +67,36 @@ describe('/api/admin/decisions', () => {
     expect(config.promote).not.toHaveBeenCalled();
   });
 
+  it('requires a positive exact spending limit on every validation and refuses arbitrary request fields', async () => {
+    for (const spendingLimit of [undefined, null, '', 1, '0', '0.000000', '-1', '1e3', '0.0000001', '9999999999999999']) {
+      expect((await post('discover-check', { action: 'validate', revisionId: 'rev-1', spendingLimit })).status).toBe(400);
+    }
+    expect((await post('discover-check', { action: 'validate', revisionId: 'rev-1', spendingLimit: '1', fixture: true })).status).toBe(400);
+    expect(config.validate).not.toHaveBeenCalled();
+    expect((await post('discover-check', { action: 'rollback' })).status).toBe(400);
+    expect(config.rollback).not.toHaveBeenCalled();
+  });
+
+  it('rejects cross-origin and non-JSON requests before a paid action', async () => {
+    const validate = async (headers: Record<string, string>) => POST(new NextRequest('http://localhost:3333/api/admin/decisions/discover-check', {
+      method: 'POST', headers, body: JSON.stringify({ action: 'validate', revisionId: 'rev-1', spendingLimit: '1' }),
+    }), { params: Promise.resolve({ slot: 'discover-check' }) });
+    expect((await validate({ origin: 'https://alien.example.test', 'content-type': 'application/json' })).status).toBe(403);
+    expect((await validate({ 'content-type': 'text/plain' })).status).toBe(415);
+    expect(config.validate).not.toHaveBeenCalled();
+  });
+
   it('saves, validates, promotes and rolls back as the signed-in super admin', async () => {
     expect((await post('discover-check', { action: 'save', providerId: 'prov-a', protocol: 'decision', model: 'm', policyVersion: 'p1', fallback: null })).status).toBe(200);
     expect(config.save).toHaveBeenCalledWith('discover-check', { providerId: 'prov-a', protocol: 'decision', model: 'm', policyVersion: 'p1', fallback: null }, 'admin-1');
-    await post('discover-check', { action: 'validate', revisionId: 'rev-1' });
-    expect(config.validate).toHaveBeenCalledWith('discover-check', 'rev-1', 'admin-1');
+    await post('discover-check', { action: 'validate', revisionId: 'rev-1', spendingLimit: '0.000001' });
+    expect(config.validate).toHaveBeenCalledWith('discover-check', 'rev-1', 'admin-1', '0.000001');
     await post('picture-check', { action: 'promote', evidence: 'held-out report 12', revisionId: 'rev-7' });
     expect(config.promote).toHaveBeenCalledWith('picture-check', 'held-out report 12', 'admin-1', 'rev-7');
-    await post('discover-check', { action: 'rollback', note: 'misses the bar' });
-    expect(config.rollback).toHaveBeenCalledWith('discover-check', 'misses the bar', 'admin-1');
-    await post('discover-check', { action: 'rollback' });
-    expect(config.rollback).toHaveBeenLastCalledWith('discover-check', null, 'admin-1');
+    await post('discover-check', { action: 'rollback', revisionId: 'rev-2', note: 'misses the bar' });
+    expect(config.rollback).toHaveBeenCalledWith('discover-check', 'misses the bar', 'admin-1', 'rev-2');
+    await post('discover-check', { action: 'rollback', revisionId: 'rev-3' });
+    expect(config.rollback).toHaveBeenLastCalledWith('discover-check', null, 'admin-1', 'rev-3');
   });
 
   it('says why a change was refused, and hides anything unexpected', async () => {
@@ -80,7 +106,7 @@ describe('/api/admin/decisions', () => {
     expect(await refused.json()).toEqual({ error: 'There is no Candidate to promote.', code: 'no_candidate' });
     const spy = jest.spyOn(console, 'error').mockImplementation();
     config.rollback.mockRejectedValueOnce(new Error('secret connection string'));
-    const broken = await post('discover-check', { action: 'rollback' });
+    const broken = await post('discover-check', { action: 'rollback', revisionId: 'rev-3' });
     expect(broken.status).toBe(500);
     expect(JSON.stringify(await broken.json())).not.toContain('secret');
     expect(JSON.stringify(spy.mock.calls)).not.toContain('secret');

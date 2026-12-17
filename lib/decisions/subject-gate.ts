@@ -1,3 +1,9 @@
+import { prisma } from '@/lib/db';
+import { inspectSubject, readSubject } from './content';
+import { StaleHandover } from './outcome';
+import { commitReceipt, seenClaim } from './receipt';
+import { decisionStoreFor } from './store-prisma';
+import type { DecisionStore } from './store';
 import type { DecisionSlotId, DecisionSubject, Verdict } from '@/lib/decisions/types';
 
 /**
@@ -59,7 +65,7 @@ export interface SubjectGate {
   commit(committed: CommittedVerdict): Promise<void>;
 }
 
-/** What runs until the listing core wires the real gate: nothing is On Discover as far as the engine can tell, so nothing is read. */
+/** Refusing fixture for isolated engine tests. Production uses createDiscoverGate below. */
 export const denyAllGate: SubjectGate = {
   async load() {
     return { ok: false, reason: 'not_on_discover' };
@@ -73,3 +79,24 @@ export const denyAllGate: SubjectGate = {
     throw new Error('deny_all_gate');
   },
 };
+
+export function createDiscoverGate(verifyHandOver: (answer: CommittedVerdict, store: DecisionStore) => Promise<boolean>): SubjectGate {
+  return {
+    load: (ref, purpose) => readSubject(prisma, ref, purpose),
+    recheck: (ref, purpose) => inspectSubject(prisma, ref, purpose),
+    async commit(committed) {
+      // An acknowledged duplicate must still succeed after the item leaves Discover. This fast path
+      // never writes. Re-read the receipt under lock for every possible change.
+      if (await seenClaim(prisma, committed)) return;
+      // No object reads, HTTP or provider calls while a promotion is blocked. The immutable
+      // evidence supplies the required formats. Prove the fingerprint again inside the fence.
+      const fresh = await readSubject(prisma, committed.subjectRef, 'live');
+      if (!fresh.ok || fresh.subject.fingerprint !== committed.fingerprint) throw new StaleHandover();
+      await prisma.$transaction(async tx => {
+        const store = decisionStoreFor(tx);
+        if (!(await verifyHandOver(committed, store))) throw new Error('lost_decision_claim');
+        await commitReceipt(tx, committed, fresh.subject.contains);
+      });
+    },
+  };
+}

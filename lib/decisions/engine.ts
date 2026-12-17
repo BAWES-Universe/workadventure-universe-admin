@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { AdapterError, CHECK_TIMEOUT_MS, buildAdapter, failureResult, runAdapter } from '@/lib/decisions/adapters';
-import { decideVerdict, heldVerdict } from '@/lib/decisions/outcome';
+import { decideVerdict, heldVerdict, StaleHandover } from '@/lib/decisions/outcome';
 import type { CommittedVerdict, SubjectGate } from '@/lib/decisions/subject-gate';
 import type { DecisionStore } from '@/lib/decisions/store';
 import type { DecisionInput, DecisionSlotId, DecisionSubject, JobMode, JobRecord, Modality, NormalizedResult, ProviderRef, RevisionRecord, Usage, Verdict } from '@/lib/decisions/types';
@@ -93,7 +93,7 @@ export function addUsage(first: Usage, second: Usage | null): Usage {
 }
 
 /** A call to the listing side that gives up after a deadline, so one that hangs never outlasts the lease. */
-async function withDeadline<T>(call: () => Promise<T>, ms: number): Promise<T> {
+export async function withDeadline<T>(call: () => Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([call(), new Promise<never>((_, reject) => void (timer = setTimeout(() => reject(new AdapterError('gate_timeout', true)), ms)))]);
@@ -115,7 +115,7 @@ export function createEngine(deps: EngineDeps) {
    * Puts a version in line. A repeat of the same version and mode is the same job (retries are deduplicated). Counting the open
    * jobs and adding one happen under the slot's job lock, so concurrent callers can never go past the bound, a revived job included.
    */
-  async function enqueue(slot: DecisionSlotId, subjectRef: string, fingerprint: string, mode: JobMode = 'live'): Promise<EnqueueResult> {
+  async function enqueue(slot: DecisionSlotId, subjectRef: string, fingerprint: string, mode: JobMode = 'live', options?: { automatic: boolean }): Promise<EnqueueResult> {
     if (!subjectRef || !fingerprint || subjectRef.length > MAX_REF_CHARS || fingerprint.length > MAX_REF_CHARS) return { status: 'refused', reason: 'bad_subject' };
     return store.transaction(async (tx): Promise<EnqueueResult> => {
       await tx.lockSlotJobs(slot);
@@ -128,6 +128,9 @@ export function createEngine(deps: EngineDeps) {
       const existing = await tx.findJobByKey(dedupeKey);
       if (existing) {
         if (existing.status !== 'failed' && existing.status !== 'stale') return { status: 'deduplicated', job: existing };
+        // A background poll must not reset exhausted attempts while the failed-job consumer in another process is
+        // about to record cant_verify. A new epoch, a different route and a settled hand-over can all make progress.
+        if (options?.automatic && existing.status === 'failed' && !existing.verdict && existing.revisionId === revisionId) return { status: 'deduplicated', job: existing };
         // Asked for again after it ended without a verdict: it starts over under today's route, and holds room in the queue again
         if ((await tx.countOpenJobs(slot)) >= maxOpen) return { status: 'refused', reason: 'queue_full' };
         // A verdict already settled for this very route (a hand-over that gave up) is kept and handed over again: the route is not asked a second time
@@ -177,11 +180,11 @@ export function createEngine(deps: EngineDeps) {
     }
   }
 
-  async function callRoute(revision: Pick<RevisionRecord, 'providerId' | 'protocol' | 'model'>, input: DecisionInput): Promise<NormalizedResult> {
+  async function callRoute(revision: Pick<RevisionRecord, 'providerId' | 'protocol' | 'model' | 'validation'>, input: DecisionInput, fallback = false): Promise<NormalizedResult> {
     const provider: ProviderRef | null = await store.getUniverseAiProvider(revision.providerId);
     const route = { provider: provider?.name ?? 'unknown', model: revision.model };
     if (!provider) return failureResult(new AdapterError('provider_unavailable', true), route, 0);
-    const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol });
+    const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, fallback });
     if (!adapter) return failureResult(new AdapterError('no_adapter', false), route, 0);
     return runAdapter(adapter, input, route, timeoutMs);
   }
@@ -199,6 +202,7 @@ export function createEngine(deps: EngineDeps) {
     required: requiredFor(job.slot, subject.contains),
     policyVersion: revision.policyVersion,
     shelves: subject.shelves,
+    ...(subject.shelfNames ? { shelfNames: subject.shelfNames.map(({ id, labelEn, labelAr }) => ({ id, labelEn, labelAr })) } : {}),
   });
 
   /** One row in the decision log. A failure to write it is logged by code and never stops the decision. */
@@ -230,7 +234,7 @@ export function createEngine(deps: EngineDeps) {
     const claim = job.claim;
     const move = (patch: Parameters<DecisionStore['updateJob']>[1]) => store.updateJob(job.id, patch, ['running'], claim);
     const dropAsStale = async (revisionId: string | null, reasonCode: string, result?: NormalizedResult | null): Promise<RunOutcome> => {
-      if (!(await move({ status: 'stale' }))) return { kind: 'dropped', jobId: job.id };
+      if (!(await move({ status: 'stale', verdict: null }))) return { kind: 'dropped', jobId: job.id };
       await record(job, revisionId, { verdict: 'stale', reasonCode, result });
       return { kind: 'stale', jobId: job.id, reasonCode };
     };
@@ -295,7 +299,7 @@ export function createEngine(deps: EngineDeps) {
       const input = toInput(job, revision, subject);
       primary = await callRoute(revision, input);
       if (primary.status === 'unsure' && revision.fallback && !subject.held) {
-        fallback = await callRoute({ providerId: revision.fallback.providerId, protocol: revision.fallback.protocol, model: revision.fallback.model }, input);
+        fallback = await callRoute({ providerId: revision.fallback.providerId, protocol: revision.fallback.protocol, model: revision.fallback.model, validation: revision.validation }, input, true);
       }
     }
 
@@ -352,7 +356,8 @@ export function createEngine(deps: EngineDeps) {
     if (verdict !== kept && !(await move({ verdict }))) return { kind: 'dropped', jobId: job.id };
     try {
       await withDeadline(() => Promise.resolve(gate.commit({ jobId: job.id, claim, revisionId: revision.id, slot: job.slot, subjectRef: job.subjectRef, fingerprint: job.fingerprint, verdict })), gateMs);
-    } catch {
+    } catch (error) {
+      if (error instanceof StaleHandover) return dropAsStale(revision.id, 'subject_changed');
       // The listing side could not take it. The verdict stays on the job and only the hand-over is tried again, a few times, never the route
       logger.warn('commit_failed', { jobId: job.id, slot: job.slot });
       return retryLater(revision.id, 'commit_failed', true, deciding, usage, usedFallback, verdict);

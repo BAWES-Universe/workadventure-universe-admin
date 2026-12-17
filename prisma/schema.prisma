@@ -5142,3 +5142,18 @@ model ArtifactRender {
 
   @@map("artifact_renders")
 }
+
+// One live handover per slot and exact question. No content, titles or credentials.
+// The last claim survives worker retries, job repinning and lost acknowledgments.
+model DecisionReceipt {
+  jobId       String  @id @map("job_id")
+  slot        String  @db.VarChar(30)
+  subjectRef  String  @map("subject_ref") @db.VarChar(120)
+  fingerprint String  @db.VarChar(120)
+  claim       Int
+  verdict     Json
+  applied     Boolean @default(false)
+
+  @@unique([subjectRef, fingerprint, slot])
+  @@map("decision_receipts")
+}

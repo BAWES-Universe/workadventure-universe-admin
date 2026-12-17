@@ -69,6 +69,7 @@ export const NAV_ITEMS: NavItem[] = [
   { href: '/admin/brick-reports', label: 'Brick reports', icon: Inbox, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/ai-providers', label: 'Universe AI', icon: Sparkles, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/ai-providers/usage', label: 'AI usage', icon: BarChart3, requiresSuperAdmin: true, group: 'admin' },
+  { href: '/admin/decisions', label: 'Decisions', icon: Sparkles, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/bots/database', label: 'Bot database', icon: Database, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/bots/mcp-servers', label: 'Apps', icon: Server, requiresSuperAdmin: true, group: 'admin' },
   // The one-time setup of Universe's GitHub App (game #2041): done once and forgotten, so it is only in the menu, never on home

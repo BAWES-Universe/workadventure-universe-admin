@@ -43,6 +43,7 @@ export interface DecisionInput {
   policyVersion: string;
   /** The shelves a choice may name, by their stable ids. */
   shelves: string[];
+  shelfNames?: Array<{ id: string; labelEn: string; labelAr: string }>;
 }
 
 /** What a gate hands the engine for one version: the content, and everything the verdict rules need to know about it. */
@@ -56,6 +57,7 @@ export interface DecisionSubject {
   /** What the version contains, so a format with images, audio or video is never approved on text alone. */
   contains: Modality[];
   shelves: string[];
+  shelfNames?: Array<{ id: string; labelEn: string; labelAr: string }>;
   /** The version is under a hold: no model answer can ever clear it. */
   held: boolean;
 }
@@ -134,6 +136,9 @@ export interface RevisionRecord {
 }
 
 export interface ValidationReport {
+  /** The one-run authorization and actual charges, never reused as the next run’s limit. */
+  limitMicros?: number;
+  measuredUsage?: Usage;
   passed: boolean;
   at: string;
   /** One line per test: name, ok, a short code. No content. */
