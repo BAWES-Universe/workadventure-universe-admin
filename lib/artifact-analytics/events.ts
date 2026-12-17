@@ -50,9 +50,15 @@ function fields({ name: event, ...input }: ArtifactEvent) {
 
 // PostHog's single-event capture endpoint and regional ingest hosts.
 // https://github.com/PostHog/posthog.com/blob/master/contents/docs/api/capture.mdx#single-event
-function endpoint(): string {
+// The key and the person's digest travel in the body, so only https is ever used. Anything else sends nothing, never a fallback host.
+function endpoint(): string | null {
   const configured = process.env.POSTHOG_HOST?.trim() || process.env.POSTHOG_URL?.trim() || 'https://eu.i.posthog.com';
   const host = configured.replace(/\/+$/, '').replace(/^https:\/\/(eu|us)\.posthog\.com$/, 'https://$1.i.posthog.com');
+  try {
+    if (new URL(host).protocol !== 'https:') return null;
+  } catch {
+    return null;
+  }
   return `${host}/i/v0/e/`;
 }
 
@@ -85,8 +91,10 @@ export function captureArtifact(event: ArtifactEvent, userId: string | null, occ
     if ('artifactId' in input && (input.artifactId === person
       || ('sourceId' in input && input.sourceId === person)
       || ('openingId' in input && input.openingId === input.artifactId))) return;
+    const url = endpoint();
+    if (!url) return;
     const capture = fields(input);
-    send(endpoint(), JSON.stringify({
+    send(url, JSON.stringify({
       api_key: key,
       event: capture.event,
       distinct_id: distinctId,

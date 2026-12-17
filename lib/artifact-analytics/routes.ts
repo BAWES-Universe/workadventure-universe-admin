@@ -33,7 +33,7 @@ function refused(error: unknown, doNotTrack: boolean) {
   schedule([{ name: 'artifact_open_refused', reason }], null, Date.now(), doNotTrack);
 }
 
-function measured(action: Action, input: Input, result: Answer, { id, before, optedOut: doNotTrack = false }: Observation): Answer {
+function measured(action: Action, input: Input, result: Answer, { id, before, committed, optedOut: doNotTrack = false }: Observation): Answer {
   const at = Date.now();
   const a = result.artifact;
   const app = { artifactId: a.id, version: result.version?.number ?? a.version };
@@ -65,18 +65,17 @@ function measured(action: Action, input: Input, result: Answer, { id, before, op
   } else if (action === 'change' || action === 'restore') {
     events.push({ name: 'artifact_version', ...app });
     if (action === 'restore' && input.number) events.push({ name: 'artifact_restored', ...app, from_version: input.number });
-  } else if (action === 'share' && before) {
-    if ((before.openScope !== a.openScope || before.changeScope !== a.changeScope) &&
-        isOneOf(OPEN_SCOPES, before.openScope) && isOneOf(OPEN_SCOPES, a.openScope) &&
-        isOneOf(CHANGE_SCOPES, before.changeScope) && isOneOf(CHANGE_SCOPES, a.changeScope)) {
-      events.push({ name: 'artifact_sharing_changed', ...app, from_scope: before.openScope, to_scope: a.openScope,
-        from_change: before.changeScope, to_change: a.changeScope, by_owner: before.owner });
+  } else if (action === 'share' && committed?.kind === 'share') {
+    const { fromScope, toScope, fromChange, toChange, version } = committed;
+    if ((fromScope !== toScope || fromChange !== toChange) &&
+        isOneOf(OPEN_SCOPES, fromScope) && isOneOf(OPEN_SCOPES, toScope) && isOneOf(CHANGE_SCOPES, fromChange) && isOneOf(CHANGE_SCOPES, toChange)) {
+      events.push({ name: 'artifact_sharing_changed', artifactId: a.id, version, from_scope: fromScope, to_scope: toScope,
+        from_change: fromChange, to_change: toChange, by_owner: before?.owner ?? true });
     }
-  } else if (action === 'publish' && a.published) {
-    events.push({ name: 'artifact_published', ...app, version: a.published.version });
-  } else if (action === 'unpublish' && before && !a.published) {
-    const removed = before.publishedVersion ?? (before.followsLatest ? before.latestVersion : null);
-    if (removed) events.push({ name: 'artifact_unpublished', ...app, version: removed });
+  } else if (action === 'publish' && committed?.kind === 'publish') {
+    events.push({ name: 'artifact_published', artifactId: a.id, version: committed.version });
+  } else if (action === 'unpublish' && committed?.kind === 'unpublish') {
+    events.push({ name: 'artifact_unpublished', artifactId: a.id, version: committed.version });
   }
   schedule(events, userId, at, doNotTrack, action === 'make' ? { artifactId: a.id, number: app.version } : undefined);
   return result;

@@ -13,6 +13,9 @@ import { POST as promote } from '@/app/api/workbench/outputs/[id]/artifact/route
 import { getSessionUser } from '@/lib/auth-session';
 import { promoteResult } from '@/lib/owned-results';
 import { artifactHash, personHash } from '@/lib/artifact-analytics/identity';
+import { observeCommit } from '@/lib/artifact-analytics/observation';
+import { measuredRoute } from '@/lib/artifact-analytics/routes';
+import { publishSchema, shareSchema, viewerOnlySchema } from '@/lib/artifact-http';
 import { addBot, addUser, db } from '../../helpers/artifacts-db';
 
 jest.mock('next/server', () => ({ ...jest.requireActual('next/server'), after: jest.fn() }));
@@ -262,4 +265,46 @@ it.each([['dnt', '1'], ['sec-gpc', '1']])('sends nothing for a request that carr
   await call(open, { viewer }, id);
   await flush();
   expect(network).toHaveBeenCalledTimes(1);
+});
+
+// What a request records is what it wrote, even when the App is read again after another request changed it.
+describe('describes the transition this request committed, not the reloaded App', () => {
+  const shown = (published: number | null, openScope = 'link') => ({
+    artifact: { id: 'racing-app', kind: 'app', openScope, changeScope: 'owner', version: 3, published: published ? { version: published } : null, copiedFromId: null },
+  });
+  const fire = async (route: ReturnType<typeof measuredRoute>, body: object) => {
+    const response = await route(new NextRequest('https://orbit.example.test/api/artifacts/racing-app/x', {
+      method: 'POST', body: JSON.stringify(body),
+      headers: { authorization: 'Bearer example-token', 'content-type': 'application/json' },
+    }), { params: Promise.resolve({ id: 'racing-app' }) });
+    expect(response.status).toBe(200);
+    await flush();
+  };
+
+  it('publish records the version this request published even if another publish landed before the reload', async () => {
+    await fire(measuredRoute('publish', 'test', 'game', publishSchema, async (_, params) => {
+      observeCommit(params.id, { kind: 'publish', version: 2 });
+      return shown(3) as never;
+    }), { viewer, version: 2 });
+    expect(payloads().map((event) => [event.event, event.properties.version])).toEqual([['artifact_published', 2]]);
+  });
+
+  it('records a withdrawal even if the page was published again before the reload, and nothing when nothing was written', async () => {
+    const unpublish = (commit: boolean) => measuredRoute('unpublish', 'test', 'game', viewerOnlySchema, async (_, params) => {
+      if (commit) observeCommit(params.id, { kind: 'unpublish', version: 2 });
+      return shown(commit ? 3 : null) as never;
+    });
+    await fire(unpublish(true), { viewer });
+    await fire(unpublish(false), { viewer });
+    expect(payloads().map((event) => [event.event, event.properties.version])).toEqual([['artifact_unpublished', 2]]);
+  });
+
+  it('records the sharing change this request made even if it was reversed before the reload', async () => {
+    await fire(measuredRoute('share', 'test', 'game', shareSchema, async (_, params) => {
+      observeCommit(params.id, { kind: 'share', version: 3, fromScope: 'chat', toScope: 'link', fromChange: 'owner', toChange: 'owner' });
+      return shown(null, 'chat') as never;
+    }), { viewer, openScope: 'link' });
+    expect(payloads()).toHaveLength(1);
+    expect(payloads()[0].properties).toMatchObject({ from_scope: 'chat', to_scope: 'link', by_owner: true, version: 3 });
+  });
 });
