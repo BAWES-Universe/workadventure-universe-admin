@@ -328,6 +328,24 @@ it('keeps self-issued public receipts, with or without an invented session, from
   expect(accepted).toHaveBeenCalledTimes(2);
 });
 
+it('keeps invented sessions across many Apps from taking the game receipts\' room, however many there are', async () => {
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000);
+  // 600 receipts, each for its own App and its own session id that does not exist: past the public share (256), and past the whole batch (512)
+  for (let i = 0; i < 600; i++) {
+    const invented = `orb_sess_v2_${i.toString(16).padStart(4, '0').repeat(16)}`;
+    const open = opening();
+    await send(open.artifactId, page(open, invented), { ...browser, authorization: `Bearer ${invented}` });
+  }
+  expect(accepted).not.toHaveBeenCalled();
+  const played = opening();
+  await send(played.artifactId, game(played));
+  expect(accepted).toHaveBeenCalledTimes(1);
+  expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ surface: 'game', openingId: played.openingId }));
+  // Leave the shared budget as found: a later interval frees every slot taken above
+  clock.mockReturnValue(Date.now() + 10_000);
+  await send(played.artifactId, game({ ...played, openingId: randomUUID() }, user.id));
+});
+
 it.each([['dnt', '1'], ['sec-gpc', '1']])('sends the visitor\'s %s opt-out on to the export, on both surfaces', async (key, value) => {
   const played = opening();
   await send(played.artifactId, game(played), { ...service, [key]: value });
