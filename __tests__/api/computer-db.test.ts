@@ -1416,10 +1416,78 @@ run('a Brick’s computer, in a real database', () => {
       expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false, restoredFrom: null });
       expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
       // So a clean-up after the next plain save leaves it, and takes the others (the copies it used and from before it, and the one made after the return: a plain save replaces those)
-      await dropColdCopiesIfNewer(sara.brickId, at(60_000));
+      const saveBegan = at(60_000);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSaveBeganAt: saveBegan } });
+      await dropColdCopiesIfNewer(sara.brickId, saveBegan);
       const left = (await prisma.computerArchive.findMany({ where: { botId: sara.brickId }, select: { id: true } })).map((row) => row.id);
       expect(left).toEqual([skipped]);
       expect([before, used, after]).not.toContain(skipped);
+    });
+  });
+
+  // CodeRabbit on cd179a92 (Major): the wake from `broken` writes the files' date and clears the flag too, so it holds the skipped copies first
+  describe('a broken computer that 0.5.7 had brought back on an older copy', () => {
+    const brokenOnOlder = async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!a.ok) throw new Error('no');
+      await finishJob(a.job.id, 'done', minutes(1));
+      const at = (ms: number) => new Date(Date.now() + ms);
+      const copy = async (generation: number, createdAt: Date) =>
+        (await prisma.computerArchive.create({ data: { botId: sara.brickId, generation, state: 'verified', objectKey: `computer-cold/${sara.brickId}/${generation}.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: createdAt, createdAt } })).id;
+      const usedAt = at(-2 * 3_600_000);
+      const used = await copy(1, usedAt);
+      const skipped = await copy(2, at(-90 * 60_000));
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { olderCopyUsed: true, restoredFrom: usedAt, returnedAt: at(-60 * 60_000) } });
+      // A later failed start marks the computer broken without touching what the return wrote
+      provider.failNext.wake = true;
+      expect(await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(2))).toEqual({ ok: false, reason: 'broken_start' });
+      expect((await computerView(sara.brickId, sara.id))?.machine).toBe('broken');
+      // The saved copy's date stands as the return left it (the newest copy's, from before the return): no save since, so only the wake from broken clears the flag
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSavedAt: at(-100 * 60_000) } });
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: true });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([]);
+      return { sara, used, skipped, usedAt };
+    };
+
+    it('holds the skipped copy before the wake clears the flag, so a plain save after it does not take it', async () => {
+      const { sara, used, skipped } = await brokenOnOlder();
+      const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
+      expect(again.ok).toBe(true);
+      // The wake from broken says which day its files are from (the last saved copy's) and no longer says the return was on an older copy
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
+      const saveBegan = new Date(Date.now() + 60_000);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSaveBeganAt: saveBegan } });
+      await dropColdCopiesIfNewer(sara.brickId, saveBegan);
+      const left = (await prisma.computerArchive.findMany({ where: { botId: sara.brickId }, select: { id: true } })).map((row) => row.id);
+      expect(left).toEqual([skipped]);
+      expect(left).not.toContain(used);
+    });
+
+    it('keeps the flag and the date of the older copy together when the hold cannot be written, and the next wake holds and clears', async () => {
+      const { sara, skipped, usedAt } = await brokenOnOlder();
+      type Tx = { appSetting: { upsert: unknown } };
+      const through = prisma.$transaction.bind(prisma) as unknown as (fn: (tx: Tx) => Promise<unknown>) => Promise<unknown>;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: (tx: Tx) => Promise<unknown>) => through((tx) => fn(new Proxy(tx, {
+        get: (target, key, receiver) => (key === 'appSetting' ? new Proxy(target.appSetting, { get: (inner, name, innerReceiver) => (name === 'upsert' ? () => Promise.reject(new Error('the database is busy')) : Reflect.get(inner, name, innerReceiver)) }) : Reflect.get(target, key, receiver)),
+      })))) as never);
+      let c;
+      try {
+        c = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
+        if (!c.ok) throw new Error('no');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: true, restoredFrom: usedAt });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([]);
+      // The next start that clears it (a stop and a start after a save) holds first
+      await finishJob(c.job.id, 'done', minutes(4));
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSavedAt: new Date(Date.now() - 500) } });
+      expect((await startJob({ botId: sara.brickId, personId: sara.id, title: 'D' }, minutes(6))).ok).toBe(true);
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
     });
   });
 
