@@ -40,6 +40,14 @@ export async function register() {
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // The files of deleted team copies and Universes (and of team copies whose write never landed) leave the bucket by this timer, not only
+    // when somebody next deletes something. A failure here never takes the server down.
+    try {
+      const { startLibrarySweep } = await import("./lib/library-sweep");
+      startLibrarySweep();
+    } catch (error) {
+      console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");
