@@ -507,6 +507,13 @@ run('goals and tasks, in a real database', () => {
     expect(await markDelivered(first.runId, '$event-9', undefined, { outcome: 'waiting', result: 'Other' })).toEqual({ ok: true, eventId: '$event-9', first: false });
     const again = (await claimDueRuns(at(HOUR + 20 * MIN))).filter((one) => one.runId === first.runId);
     expect(again).toMatchObject([{ attempt: 2, deliveredEventId: '$event-9', deliveredReport: report }]);
+    // What the run saw and left out, and whether it looked at everything, come back with it
+    const full = await set(await person('hessa-report'));
+    const [third] = (await claimDueRuns(at(HOUR + 15 * MIN))).filter((one) => one.itemId === full.id);
+    const whole = { outcome: 'spoke' as const, result: 'A payment failed.', held: [{ source: 'legacy', ref: 'inv_00044', state: 'failed' }], complete: true };
+    await markDelivered(third.runId, '$event-11', at(HOUR + 16 * MIN), whole);
+    const wholeBack = (await claimDueRuns(at(HOUR + 40 * MIN))).filter((one) => one.runId === third.runId);
+    expect(wholeBack).toMatchObject([{ deliveredEventId: '$event-11', deliveredReport: { complete: true, held: [{ ref: 'inv_00044', state: 'failed' }] } }]);
     // A delivery kept without one (a reminder) hands back none
     const plain = await set(await person('noura-report'));
     const [second] = (await claimDueRuns(at(HOUR + 21 * MIN))).filter((one) => one.itemId === plain.id);

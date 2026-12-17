@@ -1484,7 +1484,13 @@ export async function markDelivered(runId: string, eventId: string, now: Date = 
     const item = await lockedItem(tx, { id: found.itemId });
     if (!item) return false;
     const carried = report && (item.kind === 'reminder' || canKeep(item, found)) ? deliveredReportSchema.parse(report) : undefined;
-    const copy = carried?.raised ? { ...carried, raised: await grantedEntries(tx, item.botId, carried.raised) } : carried;
+    const copy = carried
+      ? {
+          ...carried,
+          ...(carried.raised ? { raised: await grantedEntries(tx, item.botId, carried.raised) } : {}),
+          ...(carried.held ? { held: await grantedEntries(tx, item.botId, carried.held) } : {}),
+        }
+      : carried;
     const { count } = await tx.brickItemRun.updateMany({
       where: { id: runId, deliveredEventId: null },
       data: { deliveredEventId: eventId, deliveredAt: now, ...(copy ? { deliveredReport: copy } : {}) },
@@ -1559,6 +1565,9 @@ export const deliveredReportSchema = z
     reached: z.boolean().optional(),
     /** What the delivered message carried, by the source's ids: these are the things the person was told. */
     raised: raisedSchema.optional(),
+    /** What the run saw and left out because its person was already told that very state, and whether it looked at everything: a run handed out again after a restart reports them whole. */
+    held: raisedSchema.optional(),
+    complete: z.boolean().optional(),
   })
   .strict();
 export type DeliveredReport = z.infer<typeof deliveredReportSchema>;
