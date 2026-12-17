@@ -1,4 +1,5 @@
-import { artifactRoute, publishSchema } from '@/lib/artifact-http';
+import { measuredRoute } from '@/lib/artifact-analytics/routes';
+import { publishSchema } from '@/lib/artifact-http';
 import { publishArtifact } from '@/lib/artifact-service';
 
 export const runtime = 'nodejs';
@@ -15,6 +16,6 @@ export const runtime = 'nodejs';
  * Response: { artifact } with `published: { version, at }`. Only the owner: someone else who can open it gets 403, someone
  * who cannot gets 404. 409 not_shared: it is "Just you" or only for its chat, so there is nothing to publish to.
  */
-export const POST = artifactRoute('POST /api/artifacts/:id/publish', 'game', publishSchema, (body, params) =>
+export const POST = measuredRoute('publish', 'POST /api/artifacts/:id/publish', 'game', publishSchema, (body, params) =>
   publishArtifact(params.id, body.viewer, body),
 );

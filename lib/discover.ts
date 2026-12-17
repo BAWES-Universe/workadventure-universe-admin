@@ -877,8 +877,9 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
   const listing = item.listings.find((one) => one.versionNumber === candidate!.version);
   // A hold that reaches the item in the SAME snapshot decides what is said, whatever the stored listing says yet (the repair above, or the step that fans a hold out to a copy, may not have written it), whatever counter the
   // listing carries (a legacy writer may have ended and restored the publication again since) and even when the version has no listing at all (a legacy writer published a new version after the repair): the lists and the
-  // queue already leave a held item out, so it is "needs changes" with the hold's reason, never "Checking" for a check nobody will be asked, and never "not listed" without the reason. A listing that is off says "off" as before.
-  if (hold && (!listing || listing.state !== 'off')) return { itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf };
+  // queue already leave a held item out, so it is "needs changes" with the hold's reason, never "Checking" for a check nobody will be asked, and never "not listed" without the reason. A listing that is off from an earlier time (a version
+  // that was published before, then ended, and published again by a legacy writer) is no exception: what it says is the old state, and the maker is told why the item is held.
+  if (hold) return { itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf };
   // Only a listing that is there says where it stands; a version with none (and no hold) is simply not listed (never "Checking" with nothing queued)
   if (!listing) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
   // The listing and the counter come from one snapshot: a listing made under another counter than the publication has now (its publication was ended and restored by something that did not tell
@@ -953,6 +954,14 @@ export async function reconcileMissingBatch(limit = 100, now: Date = new Date(),
         AND NOT ${bannedSql(Prisma.sql`t."maker_id"`, now)}
         AND NOT EXISTS (SELECT 1 FROM "discover_listings" l WHERE l."item_id" = i."id" AND l."version_number" = t."current_version" AND l."state" <> 'off'
           AND l."shown_title" = (SELECT tv."name" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = t."current_version")))
+      -- A maker banned from everywhere, and a listing that is off but keeps the verdict of another title than the one published now (a legacy writer renamed the page during the ban): the
+      -- deferral forgets the verdict, so the old title coming back is asked again. It queues nothing (a ban starts no check), and the row stops matching once the verdict is gone. (Pages only: the name of a shared
+      -- template version never changes, so its title cannot differ from its listing's)
+      OR EXISTS (SELECT 1 FROM "discover_listings" l WHERE l."item_id" = i."id" AND l."state" = 'off' AND l."held_reason" IS NOT NULL AND ${notHeldSql()} AND (
+        (a."id" IS NOT NULL AND a."owner_id" IS NOT NULL AND a."open_scope" IN ('link', 'public') AND a."published_version" = l."version_number"
+          AND (a."expires_at" IS NULL OR a."expires_at" > ${now})
+          AND EXISTS (SELECT 1 FROM "artifact_versions" v WHERE v."artifact_id" = a."id" AND v."number" = l."version_number")
+          AND l."shown_title" <> COALESCE(a."published_title", a."title") AND ${bannedSql(Prisma.sql`a."owner_id"`, now)})))
       -- A listing that is not off and no longer matches the item. The test can be NULL (an older Orbit cleared published_version: a comparison with
       -- NULL is not false), and NOT NULL is not true: "is not true" catches both. A ban is not part of it (structurallyEligibleSql): it hides
       -- the item in the lists and the queue, and a listing that was approved stays approved for when the ban ends

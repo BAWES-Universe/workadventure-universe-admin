@@ -322,6 +322,27 @@ run('a key\'s refused replies, in a real database', () => {
     await lockKeysOfRun(brick.id, prisma, mine, sara.id);
   });
 
+  it('takes the key a model was checked on too, so an edit of it that is already running makes the save wait', async () => {
+    const sara = await person('sara');
+    const current = await keyOf(sara.id);
+    const checked = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Moving' });
+    let release!: () => void;
+    const mayRelease = new Promise<void>((resolve) => { release = resolve; });
+    let held!: () => void;
+    const isHeld = new Promise<void>((resolve) => { held = resolve; });
+    const edit = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${checked} FOR UPDATE`;
+      held();
+      await mayRelease;
+    });
+    await isHeld;
+    const save = prisma.$transaction(async (tx) => { await lockKeysOfRun(brick.id, tx, current, sara.id, checked); });
+    await waitUntilBlockedOnLock();
+    release();
+    await expect(Promise.all([edit, save])).resolves.toBeDefined();
+  });
+
   it('is taken out with the Brick when it is deleted, so Undo gives it back to a key that has not refused it since', async () => {
     const sara = await person('sara');
     const key = await keyOf(sara.id);

@@ -12,7 +12,13 @@ describe('the database tests workflow', () => {
     expect(command).toBeDefined();
   });
 
-  it.each(['__tests__/api/discover-listing-db.test.ts', '__tests__/api/computer-cold-db.test.ts', '__tests__/api/computer-cold-hold-guard-db.test.ts', '__tests__/api/decisions-store-db.test.ts'])('runs %s', (file) => {
+  it('runs the App facts harness on the real Postgres of the job, not on PGlite', () => {
+    const workflow = readFileSync(join(process.cwd(), '.github/workflows/db-tests.yml'), 'utf8');
+    expect(workflow).toMatch(/CREDIT_BOOKS_PG: postgresql:\/\/postgres:orbit-ci@localhost:5432\/postgres/);
+    expect(workflow.indexOf('CREDIT_BOOKS_PG')).toBeGreaterThan(workflow.indexOf('npx jest --runInBand'));
+  });
+
+  it.each(['__tests__/api/discover-listing-db.test.ts', '__tests__/api/computer-cold-db.test.ts', '__tests__/api/computer-cold-hold-guard-db.test.ts', '__tests__/migrations/artifact-facts.test.ts', '__tests__/api/decisions-store-db.test.ts'])('runs %s', (file) => {
     expect(command).toContain(file);
   });
 });
