@@ -4,7 +4,7 @@ import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles } from '@/lib/artifact-storage';
-import { getServerLimits } from '@/lib/bot-limits';
+import { getServerLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
 import {
   ArtifactError,
@@ -530,6 +530,11 @@ export interface UpdateInput {
   person: Person;
   /** The version of the personal artifact to bring in: always the one the person chose, never "whatever is latest when the server looks". */
   version: number;
+  /**
+   * The latest version of the team copy that the person was shown (the check answers it as `teamVersion`). When it is named, the
+   * update is made only if that is still the latest, so what is confirmed is the exact change that was previewed.
+   */
+  teamVersion?: number | null;
 }
 
 /**
@@ -542,6 +547,9 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const { item, who, access } = await loadForMember(input.itemId, input.person, now);
   if (item.withdrawnAt) throw notFound();
   if (item.addedById !== who.id) throw new ArtifactError('maker_only', 403, 'Only the person who added it can update this team copy.');
+  if (input.teamVersion != null && input.teamVersion !== item.latestVersion) {
+    throw new ArtifactError('stale_version', 409, 'The team copy has changed since you looked; look again and update from that.', { teamVersion: item.latestVersion });
+  }
   const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
   if (!source || hasExpired(source, now) || source.ownerId !== who.id) {
     throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
@@ -662,7 +670,8 @@ export async function checkTeamCopy(input: CheckInput, ctx: Context = defaultCon
     await requireAskedByThem(source, number, who.id);
     const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } }, select: { sourceVersion: true } });
     if (current?.sourceVersion === number) throw new ArtifactError('already_current', 409, 'The team copy is already this version.');
-    checkVersionRoom(item.latestVersion, (await getServerLimits()).artifacts.versions);
+    // A settings read that fails is an error, not "no limit": the write would then refuse what this offered
+    checkVersionRoom(item.latestVersion, (await getServerLimitsOrThrow()).artifacts.versions);
     return { action: 'update', version: number, ...named, you };
   } catch (error) {
     // Only a rule of Add or Update is an answer; a broken database or anything unexpected stays an error, never a quiet "nothing to do"

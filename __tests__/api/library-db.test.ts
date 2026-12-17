@@ -664,6 +664,23 @@ run('the team Library (real database)', () => {
       expect((await updateLatest({ itemId: added.item.id, person: personOf('maker') }, ctx())).version.sourceVersion).toBe(3);
     });
 
+    test('a preview is confirmed only if it is still the latest: the team version that was shown is checked, and nothing is written when it moved', async () => {
+      const source = await makeArtifact('maker', { versions: 4 });
+      const added = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      const shown = await checkTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 2 }, ctx());
+      expect(shown).toMatchObject({ action: 'update', teamVersion: 1 });
+      // Another session moves the team copy on before the first one confirms
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 3, teamVersion: 1 }, ctx());
+      const before = [await prisma.libraryItemVersion.count({ where: { itemId: added.item.id } }), store.files.size];
+      await expect(updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 2, teamVersion: shown.teamVersion }, ctx())).rejects.toMatchObject({ code: 'stale_version', status: 409, extra: { teamVersion: 2 } });
+      expect([await prisma.libraryItemVersion.count({ where: { itemId: added.item.id } }), store.files.size]).toEqual(before);
+      // Shown again, it goes through; and a call that names none keeps working as before
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 4, teamVersion: 2 }, ctx());
+      expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: added.item.id } })).latestVersion).toBe(3);
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 2 }, ctx());
+      expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: added.item.id } })).latestVersion).toBe(4);
+    });
+
     test('only the person who gave it, from their own artifact; not an organizer, not another member', async () => {
       const source = await makeArtifact('maker', { versions: 2 });
       const added = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
@@ -796,6 +813,18 @@ run('the team Library (real database)', () => {
       } finally {
         count.mockRestore();
       }
+    });
+
+    test('a settings read that fails is an error too, not "no version limit": Update is not offered on the recommended values', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      const broken = jest.spyOn(prisma.appSetting, 'findUnique').mockRejectedValueOnce(new Error('settings unreadable'));
+      try {
+        await expect(check('maker', source.id, 2)).rejects.toThrow('settings unreadable');
+      } finally {
+        broken.mockRestore();
+      }
+      expect(await check('maker', source.id, 2)).toMatchObject({ action: 'update' });
     });
 
     test('a database that cannot answer is an error, never a quiet "nothing to do"', async () => {
@@ -2125,6 +2154,10 @@ run('the team Library (real database)', () => {
       const added = await call(addRoute, body);
       const itemId = (added.body.item as { id: string }).id;
       expect(await call(checkRoute, { ...body, version: 2 })).toMatchObject({ status: 200, body: { action: 'update', itemId, teamVersion: 1 } });
+      // Update names the team version it was shown: still the latest it goes through, moved it is a 409 and nothing is written
+      expect(await call(updateRoute, { person: personOf('maker'), version: 2, teamVersion: 5 }, { id: itemId })).toMatchObject({ status: 409, body: { error: 'stale_version' } });
+      expect((await call(updateRoute, { person: personOf('maker'), version: 2, teamVersion: 'x' }, { id: itemId })).status).toBe(400);
+      expect(await call(updateRoute, { person: personOf('maker'), version: 2, teamVersion: 1 }, { id: itemId })).toMatchObject({ status: 200 });
       expect((await call(checkRoute, { ...body, person: personOf('outsider') })).status).toBe(404);
       expect((await call(checkRoute, { ...body, person: personOf('guest') })).status).toBe(403);
     });
