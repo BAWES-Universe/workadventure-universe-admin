@@ -7,6 +7,8 @@
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/computer-cold-db.test.ts
  */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { NextRequest } from 'next/server';
@@ -251,6 +253,42 @@ run('cold storage for a Brick’s computer, in a real database', () => {
         expect((await coldStep(provider, NOW)).packed).toBe(0);
         expect(provider.calls.some((call) => call.name === 'prepack')).toBe(false);
         expect(await row(brick.botId)).toMatchObject({ machine: 'resting', providerRef: brick.ref });
+      });
+
+      it('the documented way to reopen idle packing (docs/RELEASE-0.5.0-MIGRATIONS.md, after a rollback to 0.5.7) works as written: the proof is written for the Brick named, the database guard lets idle computers move to packing, and a proof that already counts is never replaced', async () => {
+        const doc = readFileSync(join(process.cwd(), 'docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
+        const block = doc.slice(doc.indexOf('<!-- reopen-idle-packing:start -->'), doc.indexOf('<!-- reopen-idle-packing:end -->'));
+        const sql = block.match(/```sql\n([\s\S]*?)\n```/)?.[1];
+        expect(sql).toContain("'<bot id>'");
+        const reopen = (botId: string) => prisma.$executeRawUnsafe(sql!.replace('<bot id>', botId));
+        await unprove();
+        const returned = await idleBrick();
+        const other = await idleBrick();
+        // Guard closed: the move to packing answers 0 rows, as for the 0.5.7 packer
+        const pack = (botId: string) => prisma.$executeRaw`UPDATE brick_computers SET machine = 'packing' WHERE bot_id = ${botId} AND machine = 'resting'`;
+        expect(await pack(other.botId)).toBe(0);
+        // A Brick that never came back (no returned_at) writes nothing
+        await prisma.brickComputer.update({ where: { botId: returned.botId }, data: { returnedAt: null } });
+        await reopen(returned.botId);
+        expect(await coldReturnProven()).toBe(false);
+        // The one that came back: one row, with its own return moment, read the same way by the code and by the database
+        const back = new Date(Date.now() - 3_600_000);
+        await prisma.brickComputer.update({ where: { botId: returned.botId }, data: { returnedAt: back } });
+        await reopen(returned.botId);
+        expect(await coldReturnProven()).toBe(true);
+        expect((await prisma.$queryRaw<Array<{ ok: boolean }>>`SELECT cold_first_return_proved() AS ok`)[0].ok).toBe(true);
+        const written = await prisma.appSetting.findUniqueOrThrow({ where: { key: 'cold-first-proof' } });
+        expect(written.value).toMatchObject({ botId: returned.botId, returnedAt: back.toISOString() });
+        expect(await pack(other.botId)).toBe(1);
+        // A second run for another Brick does not replace a proof that counts
+        await prisma.brickComputer.update({ where: { botId: other.botId }, data: { returnedAt: new Date() } });
+        await reopen(other.botId);
+        expect((await prisma.appSetting.findUniqueOrThrow({ where: { key: 'cold-first-proof' } })).value).toMatchObject({ botId: returned.botId });
+        // A row that has no moment (a leftover) is fixed by it
+        await prisma.appSetting.update({ where: { key: 'cold-first-proof' }, data: { value: { at: 'x', botId: 'old' } } });
+        expect(await coldReturnProven()).toBe(false);
+        await reopen(returned.botId);
+        expect(await coldReturnProven()).toBe(true);
       });
 
       it('packs a deleted Brick\'s computer all the same, but only ONE computer is packed or cold until the first return has worked: the next sweeps leave the others alone', async () => {
@@ -2028,6 +2066,34 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(saved.filesSaveBeganAt!.getTime()).toBeLessThanOrEqual(saved.filesSavedAt!.getTime());
       expect(await prisma.computerArchive.count({ where: { id: older.id } })).toBe(0);
       expect(await prisma.computerArchive.count({ where: { id: newer, state: 'verified' } })).toBe(1);
+    });
+
+    it('a save that hands back a copy older than itself (a stopped machine answers with its last one) cuts off at THAT copy: a cold copy made after it stays, one made before it goes', async () => {
+      const brick = await idleBrick();
+      const older = await storeArchive(brick.botId, new Response('older').body as ReadableStream<Uint8Array>);
+      await markVerified(older.id, 5);
+      const newer = await storeArchive(brick.botId, new Response('newer').body as ReadableStream<Uint8Array>);
+      await markVerified(newer.id, 5);
+      const reusedAt = new Date(Date.now() - 20_000);
+      await prisma.computerArchive.update({ where: { id: older.id }, data: { createdAt: new Date(reusedAt.getTime() - 60_000) } });
+      await prisma.computerArchive.update({ where: { id: newer.id }, data: { createdAt: new Date(reusedAt.getTime() + 5_000) } });
+      await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { returnedAt: new Date(Date.now() - 600_000), machine: 'working' } });
+      // The provider has nothing new to save: it returns the copy it made earlier
+      const spy = jest.spyOn(provider, 'saveFiles').mockImplementation(async () => ({ bytes: 10, savedAt: reusedAt }));
+      try {
+        const { stopComputerWork } = await import('@/lib/computer');
+        await stopComputerWork(brick.botId, 'off');
+      } finally {
+        spy.mockRestore();
+      }
+      const saved = await row(brick.botId);
+      // The row says the save's cutoff is the reused copy's moment, not the later moment this save began
+      expect(saved.filesSaveBeganAt!.getTime()).toBe(reusedAt.getTime());
+      expect(await prisma.computerArchive.count({ where: { id: older.id } })).toBe(0);
+      expect(await prisma.computerArchive.count({ where: { id: newer.id, state: 'verified' } })).toBe(1);
+      // The sweep reads the same cutoff, so it does not take the newer copy either
+      await coldStep(provider, new Date());
+      expect(await prisma.computerArchive.count({ where: { id: newer.id, state: 'verified' } })).toBe(1);
     });
 
     it('a clean-up after a plain save that reaches the copies after the Brick went cold keeps every copy: the older one is the fallback when the newest fails as a copy', async () => {
