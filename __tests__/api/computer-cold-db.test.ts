@@ -255,40 +255,51 @@ run('cold storage for a Brick’s computer, in a real database', () => {
         expect(await row(brick.botId)).toMatchObject({ machine: 'resting', providerRef: brick.ref });
       });
 
-      it('the documented way to reopen idle packing (docs/RELEASE-0.5.0-MIGRATIONS.md, after a rollback to 0.5.7) works as written: the proof is written for the Brick named, the database guard lets idle computers move to packing, and a proof that already counts is never replaced', async () => {
+      it('the documented way to reopen idle packing (docs/RELEASE-0.5.0-MIGRATIONS.md, after a rollback to 0.5.7) works as written, in any session time zone: the proof is written for the Brick named, only for a return the sweep would settle, the database guard lets idle computers move to packing, and a proof that already counts is never replaced', async () => {
         const doc = readFileSync(join(process.cwd(), 'docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
         const block = doc.slice(doc.indexOf('<!-- reopen-idle-packing:start -->'), doc.indexOf('<!-- reopen-idle-packing:end -->'));
         const sql = block.match(/```sql\n([\s\S]*?)\n```/)?.[1];
         expect(sql).toContain("'<bot id>'");
-        const reopen = (botId: string) => prisma.$executeRawUnsafe(sql!.replace('<bot id>', botId));
+        // Run the way an operator's session may be set: not in UTC
+        const reopen = (botId: string, zone = 'Asia/Kolkata') =>
+          prisma.$transaction(async (tx) => {
+            await tx.$executeRawUnsafe(`SET LOCAL TIME ZONE '${zone}'`);
+            return tx.$executeRawUnsafe(sql!.replace('<bot id>', botId));
+          });
         await unprove();
         const returned = await idleBrick();
         const other = await idleBrick();
+        const back = new Date(Date.now() - 3_600_000);
+        const worked = new Date(Date.now() - 1_800_000);
         // Guard closed: the move to packing answers 0 rows, as for the 0.5.7 packer
         const pack = (botId: string) => prisma.$executeRaw`UPDATE brick_computers SET machine = 'packing' WHERE bot_id = ${botId} AND machine = 'resting'`;
         expect(await pack(other.botId)).toBe(0);
-        // A Brick that never came back (no returned_at) writes nothing
-        await prisma.brickComputer.update({ where: { botId: returned.botId }, data: { returnedAt: null } });
-        await reopen(returned.botId);
-        expect(await coldReturnProven()).toBe(false);
-        // The one that came back: one row, with its own return moment, read the same way by the code and by the database
-        const back = new Date(Date.now() - 3_600_000);
-        await prisma.brickComputer.update({ where: { botId: returned.botId }, data: { returnedAt: back } });
+        // Nothing is written for a return the sweep would not settle: none at all, one on an older copy, one the computer has not worked after, one of a computer that is not ready
+        for (const data of [{ returnedAt: null }, { returnedAt: back, olderCopyUsed: true, lastWorkedAt: worked }, { returnedAt: back, olderCopyUsed: false, lastWorkedAt: new Date(back.getTime() - 60_000) }, { returnedAt: back, olderCopyUsed: false, lastWorkedAt: null }, { returnedAt: back, olderCopyUsed: false, lastWorkedAt: worked, machine: 'cold' as const }]) {
+          await prisma.brickComputer.update({ where: { botId: returned.botId }, data });
+          await reopen(returned.botId);
+          expect(await coldReturnProven()).toBe(false);
+        }
+        // The one that came back, ready: one row, with its own return moment (not shifted by the session's zone), read the same way by the code and by the database
+        await prisma.brickComputer.update({ where: { botId: returned.botId }, data: { returnedAt: back, olderCopyUsed: false, lastWorkedAt: worked, machine: 'resting' } });
         await reopen(returned.botId);
         expect(await coldReturnProven()).toBe(true);
         expect((await prisma.$queryRaw<Array<{ ok: boolean }>>`SELECT cold_first_return_proved() AS ok`)[0].ok).toBe(true);
         const written = await prisma.appSetting.findUniqueOrThrow({ where: { key: 'cold-first-proof' } });
         expect(written.value).toMatchObject({ botId: returned.botId, returnedAt: back.toISOString() });
+        expect(new Date((written.value as { at: string }).at).getTime()).toBeGreaterThan(Date.now() - 60_000);
+        expect(new Date((written.value as { at: string }).at).getTime()).toBeLessThanOrEqual(Date.now());
         expect(await pack(other.botId)).toBe(1);
         // A second run for another Brick does not replace a proof that counts
-        await prisma.brickComputer.update({ where: { botId: other.botId }, data: { returnedAt: new Date() } });
-        await reopen(other.botId);
+        await prisma.brickComputer.update({ where: { botId: other.botId }, data: { returnedAt: new Date(Date.now() - 7_200_000), olderCopyUsed: false, lastWorkedAt: new Date(), machine: 'resting' } });
+        await reopen(other.botId, 'America/New_York');
         expect((await prisma.appSetting.findUniqueOrThrow({ where: { key: 'cold-first-proof' } })).value).toMatchObject({ botId: returned.botId });
         // A row that has no moment (a leftover) is fixed by it
         await prisma.appSetting.update({ where: { key: 'cold-first-proof' }, data: { value: { at: 'x', botId: 'old' } } });
         expect(await coldReturnProven()).toBe(false);
-        await reopen(returned.botId);
+        await reopen(returned.botId, 'America/New_York');
         expect(await coldReturnProven()).toBe(true);
+        expect((await prisma.appSetting.findUniqueOrThrow({ where: { key: 'cold-first-proof' } })).value).toMatchObject({ returnedAt: back.toISOString() });
       });
 
       it('packs a deleted Brick\'s computer all the same, but only ONE computer is packed or cold until the first return has worked: the next sweeps leave the others alone', async () => {

@@ -2856,7 +2856,8 @@ run('Discover listing core, in a real database', () => {
       // `$tag$` inside an identifier is not a delimiter, whatever the letters before it are (PostgreSQL reads é$tag$ as ONE identifier, like e$tag$): what follows stays visible in both cases
       for (const name of ['e$tag$', 'é$tag$', '日本$tag$', 'e1$tag$']) expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nSELECT 1 AS ${name};\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
       // and a real dollar quote after such a name (a space between) still hides its body, with a non-ASCII tag too
-      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nSELECT 1 AS é$tag$ , $é$ RESET lock_timeout; $é$;\n${alter}`)).toEqual([]);
+      // (the RESET stands at the START of a statement inside the body, so only the tag being read as a delimiter hides it)
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nSELECT 1 AS é$tag$ , $é$ x;\nRESET lock_timeout;\n$é$;\n${alter}`)).toEqual([]);
       // a `--` or `/*` inside a string opens no comment
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE a IS 'a -- b /* c';\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
       // tagged dollar quotes are bodies too, and a `$$` inside one with another tag is part of it

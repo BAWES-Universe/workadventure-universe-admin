@@ -70,14 +70,16 @@ There is no code change that opens it from 0.5.7's side, and none was made on 0.
 INSERT INTO "app_settings" ("key", "value", "updated_at")
 SELECT 'cold-first-proof',
        jsonb_build_object('at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'botId', c."bot_id", 'archive', NULL,
-                          'returnedAt', to_char(c."returned_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+                          'returnedAt', to_char(c."returned_at", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
        now()
 FROM "brick_computers" c
 WHERE c."bot_id" = '<bot id>' AND c."returned_at" IS NOT NULL
+  AND NOT c."older_copy_used"
+  AND c."machine" IN ('working', 'resting', 'stopped') AND c."last_worked_at" >= c."returned_at"
 ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now() WHERE NOT "cold_first_return_proved"();
 ```
 <!-- reopen-idle-packing:end -->
-   It inserts one row (or fixes a row that has no `returnedAt`) and nothing else; run `SELECT "cold_first_return_proved"();` afterwards, it answers `true`. A Brick id with no `returned_at` writes nothing. With the proof in place the guard lets every move through, and packing follows the idle-days Limit and the other 0.5.8 rules again.
+   It inserts one row (or fixes a row that has no `returnedAt`) and nothing else, whatever the session's time zone (`returned_at` is stored in UTC without a zone, and is written out as it is). It checks what the 0.5.8 sweep checks before it settles a proof: the Brick has a `returned_at`, that return did not use an older copy (`older_copy_used` is false), and the computer worked after it (`last_worked_at` is not before `returned_at`, and it is working, resting or stopped). A Brick that fails any of them writes nothing. What the SQL cannot check is that the return really used the NEWEST copy of a Brick that 0.5.7 returned (a return an older Orbit made on an older copy sets `older_copy_used` only if that Orbit knew to, and nothing else records which copy a return used), so the operator confirms that by hand (the Brick's newest verified copy is the one its files came from) before running it. Run `SELECT "cold_first_return_proved"();` afterwards, it answers `true`. With the proof in place the guard lets every move through, and packing follows the idle-days Limit and the other 0.5.8 rules again.
 
 `20261216140000_discover_retirement_events` adds two `AFTER DELETE` statement triggers (no rows change): when a page is deleted by an Orbit that does not know Discover (0.5.7 and before, beside 0.5.8 in a rolling deploy or after a rollback), the database cascades the item and its listings away, and nothing was written to the Discover log. The triggers write what 0.5.8's own delete writes: an "off, unavailable" line for every listing that was not off, and the "setting deleted" line for an item that has none yet. 0.5.8 itself now sets each listing off before it deletes the item and writes the item's line first, so the triggers find nothing left to say and each line is written once. Rolling forward later can therefore read the end of every listing from the log, whichever Orbit deleted the page. The migration sets a 5 s lock limit before `CREATE TRIGGER` (which waits briefly for writers of the two tables); on a timeout `prisma migrate resolve --rolled-back 20261216140000_discover_retirement_events` and deploy again. Nothing else in the release reads these lines for a decision, so a missing line is an audit gap only, never a listed page.
 
