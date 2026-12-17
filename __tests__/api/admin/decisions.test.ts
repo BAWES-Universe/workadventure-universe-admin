@@ -54,7 +54,10 @@ describe('/api/admin/decisions', () => {
     expect((await post('discover-check', { action: 'switch-off' })).status).toBe(400);
     expect((await post('discover-check', { action: 'save', providerId: 'p', protocol: 'carrier-pigeon', model: 'm', policyVersion: 'p1' })).status).toBe(400);
     expect((await post('discover-check', { action: 'promote' })).status).toBe(400); // a promotion needs its evidence
-    expect((await post('discover-check', { action: 'promote', evidence: '  ' })).status).toBe(400);
+    expect((await post('discover-check', { action: 'promote', evidence: '  ', revisionId: 'rev-1' })).status).toBe(400);
+    expect((await post('discover-check', { action: 'promote', evidence: 'held-out report 12' })).status).toBe(400); // and the Candidate the evidence was written for
+    expect((await post('discover-check', { action: 'promote', evidence: 'x', revisionId: '' })).status).toBe(400);
+    expect(config.promote).not.toHaveBeenCalled();
   });
 
   it('saves, validates, promotes and rolls back as the signed-in super admin', async () => {
@@ -62,8 +65,8 @@ describe('/api/admin/decisions', () => {
     expect(config.save).toHaveBeenCalledWith('discover-check', { providerId: 'prov-a', protocol: 'decision', model: 'm', policyVersion: 'p1', fallback: null }, 'admin-1');
     await post('discover-check', { action: 'validate', revisionId: 'rev-1' });
     expect(config.validate).toHaveBeenCalledWith('discover-check', 'rev-1', 'admin-1');
-    await post('picture-check', { action: 'promote', evidence: 'held-out report 12' });
-    expect(config.promote).toHaveBeenCalledWith('picture-check', 'held-out report 12', 'admin-1');
+    await post('picture-check', { action: 'promote', evidence: 'held-out report 12', revisionId: 'rev-7' });
+    expect(config.promote).toHaveBeenCalledWith('picture-check', 'held-out report 12', 'admin-1', 'rev-7');
     await post('discover-check', { action: 'rollback', note: 'misses the bar' });
     expect(config.rollback).toHaveBeenCalledWith('discover-check', 'misses the bar', 'admin-1');
     await post('discover-check', { action: 'rollback' });
@@ -72,7 +75,7 @@ describe('/api/admin/decisions', () => {
 
   it('says why a change was refused, and hides anything unexpected', async () => {
     config.promote.mockRejectedValueOnce(new DecisionConfigError('no_candidate', 409, 'There is no Candidate to promote.'));
-    const refused = await post('discover-check', { action: 'promote', evidence: 'x' });
+    const refused = await post('discover-check', { action: 'promote', evidence: 'x', revisionId: 'rev-1' });
     expect(refused.status).toBe(409);
     expect(await refused.json()).toEqual({ error: 'There is no Candidate to promote.', code: 'no_candidate' });
     const spy = jest.spyOn(console, 'error').mockImplementation();

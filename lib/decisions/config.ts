@@ -40,7 +40,8 @@ export const SAVE_BODY = z
   .strict();
 export type SaveBody = z.infer<typeof SAVE_BODY>;
 
-export const PROMOTE_BODY = z.object({ evidence: z.string().trim().min(1).max(500) }).strict();
+/** The evidence line belongs to the Candidate the caller read: `revisionId` is that Candidate, and a promote of any other one is refused. */
+export const PROMOTE_BODY = z.object({ evidence: z.string().trim().min(1).max(500), revisionId: z.string().min(1).max(100) }).strict();
 
 /** A setting that has been Validating longer than this is taken to have died with its request. Longer than the slowest route test (two probes, two routes, 20 s each). */
 export const VALIDATION_LEASE_MS = 5 * 60_000;
@@ -220,11 +221,15 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
     return result.revision;
   }
 
-  /** The validated Candidate becomes Live; what was Live is kept for Roll back. Needs its validation to have passed and a line of evidence. */
-  async function promote(slot: DecisionSlotId, evidence: string, actorId: string): Promise<SlotView> {
+  /** The validated Candidate becomes Live; what was Live is kept for Roll back. Needs its validation to have passed and a line of evidence.
+   *  `expectedRevisionId` is the Candidate the person reviewed when they wrote the evidence: if another admin replaced the Candidate in between, this fails with
+   *  `candidate_changed` rather than make a different revision Live under the first person's note. The API always passes it; it is optional here only for callers that
+   *  just saved the Candidate themselves. */
+  async function promote(slot: DecisionSlotId, evidence: string, actorId: string, expectedRevisionId?: string): Promise<SlotView> {
     const changed = await store.transaction(async (tx) => {
       const record = await tx.getSlot(slot);
       if (!record.candidateRevisionId) return fail('no_candidate', 409, 'There is no Candidate to promote.');
+      if (expectedRevisionId !== undefined && record.candidateRevisionId !== expectedRevisionId) return fail('candidate_changed', 409, 'The Candidate was replaced after you looked. Look at the new one and promote again.');
       const candidate = await tx.getRevision(record.candidateRevisionId);
       if (!candidate || candidate.state !== 'candidate' || !candidate.validation?.passed) return fail('not_validated', 409, 'Only a Candidate that passed its route tests can go Live.');
       if (!hasAdapter(candidate.protocol) || (candidate.fallback && !hasAdapter(candidate.fallback.protocol))) return fail('no_adapter', 409, 'This server cannot speak that route yet.');
@@ -235,7 +240,7 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
       );
       if (!moved) return fail('changed', 409, 'The settings changed. Look again and promote again.');
       if (!(await tx.updateRevision(candidate.id, { state: 'live' }, 'candidate')) || (record.liveRevisionId && !(await tx.updateRevision(record.liveRevisionId, { state: 'retired' }, 'live')))) return fail('changed', 409, 'The settings changed. Look again and promote again.');
-      await tx.addEvent({ slot, revisionId: candidate.id, action: 'promote', actorId, evidence: { note: evidence, validation: candidate.validation, replaced: record.liveRevisionId } });
+      await tx.addEvent({ slot, revisionId: candidate.id, action: 'promote', actorId, evidence: { note: evidence, reviewedRevisionId: candidate.id, validation: candidate.validation, replaced: record.liveRevisionId } });
       return { replacedLive: record.liveRevisionId, promoted: candidate.id };
     });
     // The watching jobs of the Candidate that just went live have nothing left to watch

@@ -194,3 +194,26 @@ describe('CR2: only the slots that apply to the version are combined', () => {
     expect(combineSlotVerdicts(['text'], { 'discover-check': undefined, 'picture-check': refused })).toMatchObject({ kind: 'wait', reasonCode: 'discover_check_missing' });
   });
 });
+
+describe('CR2: a promotion is bound to the Candidate the evidence was written for', () => {
+  it('refuses when another admin replaced the Candidate after the first one looked', async () => {
+    const world = await live();
+    const reviewed = await candidateB(world);
+    const replacement = await world.config.save('discover-check', { providerId: 'prov-a', protocol: 'structured-chat', model: 'model-c', policyVersion: 'p3' }, 'admin-b');
+    await world.config.validate('discover-check', replacement.id, 'admin-b');
+    await expect(world.config.promote('discover-check', 'held-out report for B', 'admin-a', reviewed.id)).rejects.toMatchObject({ code: 'candidate_changed', status: 409 });
+    const slot = await world.store.getSlot('discover-check');
+    expect(slot.candidateRevisionId).toBe(replacement.id);
+    expect(slot.liveRevisionId).not.toBe(replacement.id);
+    expect((await world.store.listEvents('discover-check', 50)).some((event) => event.action === 'promote' && event.revisionId === replacement.id)).toBe(false);
+  });
+
+  it('promotes the reviewed Candidate and records which revision the evidence was for', async () => {
+    const world = await live();
+    const reviewed = await candidateB(world);
+    await world.config.promote('discover-check', 'held-out report for B', 'admin-a', reviewed.id);
+    expect((await world.store.getSlot('discover-check')).liveRevisionId).toBe(reviewed.id);
+    const event = (await world.store.listEvents('discover-check', 50)).find((item) => item.action === 'promote' && item.revisionId === reviewed.id);
+    expect(event?.evidence).toMatchObject({ note: 'held-out report for B', reviewedRevisionId: reviewed.id });
+  });
+});
