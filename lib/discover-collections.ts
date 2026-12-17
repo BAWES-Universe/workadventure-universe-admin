@@ -7,6 +7,9 @@ import { choice, entry, key, listed, missing, privateItems, type Choice, type Se
 // One atomic, ordered selection fits one full listOnDiscover page. This is also
 // GitHub REST's standard maximum page size (github/docs, using-pagination-in-the-rest-api).
 export const COLLECTION_SIZE = 100;
+// A member's own collections are bounded so "mine" and a maker page stay one page of the same size.
+// Curated collections belong to Universe and are not counted.
+export const MAX_COLLECTIONS = 100;
 const ref = { kind: z.enum(['artifact', 'brick_template']), subjectId: id };
 const version = z.int32().positive();
 const edits = z.discriminatedUnion('action', [
@@ -140,6 +143,11 @@ async function choose(tx: Tx, row: DiscoverCollection, command: Extract<Edit, { 
 async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, command: Edit) {
   const result = async (row: Collection) => ({ collection: (await hydrate(tx, [row], { viewer }))[0] });
   if (command.action === 'create') {
+    if (!admin) {
+      // Serialize one member's creations, so two requests at the limit cannot both pass the count.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-collections'), hashtext(${ownerId}))`;
+      if (await tx.discoverCollection.count({ where: { ownerId, curated: false } }) >= MAX_COLLECTIONS) throw new GalleryError('too_many');
+    }
     const data = { ownerId, curated: admin, title: command.title, intro: command.intro ?? '' };
     return result(await tx.discoverCollection.create({ data, include }));
   }

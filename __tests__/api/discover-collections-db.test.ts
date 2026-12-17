@@ -9,7 +9,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { acceptCheckResult, reconcileDiscover, setOnDiscover, type ItemRef } from '@/lib/discover';
 import { createBrick } from '@/lib/brick-create';
-import { acceptCollectionCheck, collectionCheckSubject, COLLECTION_SIZE } from '@/lib/discover-collections';
+import { acceptCollectionCheck, collectionCheckSubject, COLLECTION_SIZE, MAX_COLLECTIONS } from '@/lib/discover-collections';
 import { handle } from '@/lib/discover-makers';
 import { POST as collectionRoute } from '@/app/api/collections/route';
 import { POST as makerRoute } from '@/app/api/makers/route';
@@ -357,6 +357,145 @@ run('Discover collections and makers', () => {
     await prisma.user.delete({ where: { id: person.id } });
     expect(await prisma.discoverMaker.findUnique({ where: { userId: person.id } })).toBeNull();
     expect(await prisma.discoverCollection.findUnique({ where: { id } })).toBeNull();
+  });
+  it('hides a banned maker’s page and a banned owner’s public collections, and brings them back when the ban ends', async () => {
+    const author = await makePerson('Banu');
+    const artifactId = await page(author);
+    const id = await createFor(author);
+    await answer(collection({ action: 'add', id, ...ref(artifactId) }, author));
+    await answer(collection({ action: 'publish', id }, author));
+    expect(await pass(id, await revision(id))).toBe(true);
+    const name = 'banu-' + tag;
+    await answer(maker({ action: 'save', handle: name, name: 'Banu', enabled: true }, author));
+    const get = { action: 'get', handle: name };
+    expect((await answer(maker(get, null))).maker.collections).toHaveLength(1);
+    expect((await live(id)).entries).toHaveLength(1);
+    const ban = await prisma.ban.create({ data: { userId: author.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+    try {
+      await answer(maker(get, null), 404);
+      await answer(maker({ action: 'visit', userId: author.uuid }, null), 404);
+      await answer(maker({ action: 'preview' }, author), 404);
+      await answer(collection({ action: 'get', id }, null), 404);
+      expect((await answer(collection({ action: 'curated' }, null))).collections.some((row: { id: string }) => row.id === id)).toBe(false);
+    } finally {
+      await prisma.ban.delete({ where: { id: ban.id } });
+    }
+    expect((await answer(maker(get, null))).maker.name).toBe('Banu');
+    expect((await live(id)).entries).toHaveLength(1);
+  });
+
+  it('serves a pin only while it is the published version the maker still has open', async () => {
+    const author = await makePerson('Pinner');
+    const artifactId = await page(author);
+    const name = 'pinner-' + tag;
+    await answer(maker({ action: 'save', handle: name, name: 'Pinner', enabled: true }, author));
+    process.env.ADMIN_API_URL = 'https://orbit.example.test';
+    const pin = { artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: null };
+    jest.spyOn(global, 'fetch').mockImplementation(async () => Response.json({ pins: [pin] }));
+    try {
+      const get = { action: 'get', handle: name };
+      expect((await answer(maker(get, null))).maker.pin).toEqual(pin);
+      await publish(artifactId, 2); // the pin names version 1, which is no longer the published one
+      expect((await answer(maker(get, null))).maker.pin).toBeNull();
+      await publish(artifactId, 1);
+      expect((await answer(maker(get, null))).maker.pin).toEqual(pin);
+      const stranger = await makePerson('Stranger');
+      await prisma.artifact.update({ where: { id: artifactId }, data: { ownerId: stranger.id } });
+      expect((await answer(maker(get, null))).maker.pin).toBeNull();
+    } finally {
+      delete process.env.ADMIN_API_URL;
+    }
+  });
+
+  it('credits a Brick template only when the same maker shared it', async () => {
+    const author = await makePerson('Credit'), other = await makePerson('Bystander');
+    const brick = await createBrick({ ownerId: other.id, name: 'Other live Brick', description: 'Quiz', characterTextureId: 'brick-red', chatInstructions: 'Private text', hello: 'Hi' });
+    bots.push(brick.id);
+    const template = await prisma.brickTemplate.create({ data: { makerId: other.id, botId: brick.id, versions: { create: { number: 1, name: 'Their recipe', contentHash: randomUUID() } } } });
+    subjects.push(template.id);
+    await list({ kind: 'brick_template', id: template.id }, other);
+    const artifactId = await page(author, true, brick.id); // made with a Brick that is somebody else's
+    const name = 'credit-' + tag;
+    await answer(maker({ action: 'save', handle: name, name: 'Credit', enabled: true }, author));
+    const { maker: visitor } = await answer(maker({ action: 'get', handle: name }, null));
+    expect(visitor.items).toEqual([expect.objectContaining({ subjectId: artifactId, brickName: null })]);
+    expect(JSON.stringify(visitor)).not.toContain('Their recipe');
+  });
+
+  it('leaves out work of an account that is a guest, in every public and curated read', async () => {
+    const wanderer = await makePerson('Wanderer');
+    const artifactId = await page(wanderer);
+    const user = { ...sara, isSuperAdmin: true, tags: [] };
+    jest.mocked(getSessionUser).mockResolvedValue(user);
+    const candidates = async () => (await answer(admin({ action: 'candidates' }))).items.map((item: { subjectId: string }) => item.subjectId);
+    expect(await candidates()).toContain(artifactId);
+    await prisma.user.update({ where: { id: wanderer.id }, data: { isGuest: true } });
+    expect(await candidates()).not.toContain(artifactId);
+  });
+
+  it('shows a maker’s name and handle only while their maker page is on, never the account name', async () => {
+    const author = await makePerson('Private Account Name');
+    const artifactId = await page(author);
+    const id = await createFor(author);
+    await answer(collection({ action: 'add', id, ...ref(artifactId) }, author));
+    await answer(collection({ action: 'publish', id }, author));
+    expect(await pass(id, await revision(id))).toBe(true);
+    const name = 'shown-' + tag;
+    const entry = async () => (await live(id)).entries[0];
+    expect(await entry()).toMatchObject({ makerName: 'A Universe member', makerHandle: null });
+    expect(JSON.stringify(await live(id))).not.toContain('Private Account Name');
+    await answer(maker({ action: 'save', handle: name, name: 'Chosen Name', enabled: true }, author));
+    expect(await entry()).toMatchObject({ makerName: 'Chosen Name', makerHandle: name });
+    await answer(maker({ action: 'disable' }, author));
+    expect(await entry()).toMatchObject({ makerName: 'A Universe member', makerHandle: null });
+    expect(JSON.stringify(await live(id))).not.toContain('Private Account Name');
+  });
+
+  it('checks the opt-in before doing any work for the page, and again after the slow reads', async () => {
+    const author = await makePerson('Optout');
+    await page(author);
+    const name = 'optout-' + tag;
+    await answer(maker({ action: 'save', handle: name, name: 'Optout', enabled: false }, author));
+    process.env.ADMIN_API_URL = 'https://orbit.example.test';
+    const get = { action: 'get', handle: name };
+    const fetcher = jest.spyOn(global, 'fetch').mockImplementation(async () => Response.json({ pins: [] }));
+    try {
+      // Not opted in: no request for the pin is even made.
+      await answer(maker(get, null), 404);
+      expect(fetcher).not.toHaveBeenCalled();
+      // Opted in, then out while the pin read is in flight: the page is not served.
+      await answer(maker({ action: 'save', handle: name, name: 'Optout', enabled: true }, author));
+      fetcher.mockImplementation(async () => {
+        await prisma.discoverMaker.update({ where: { userId: author.id }, data: { enabled: false } });
+        return Response.json({ pins: [] });
+      });
+      await answer(maker(get, null), 404);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      delete process.env.ADMIN_API_URL;
+    }
+  });
+
+  it('limits how many collections one member can make, but not another member or a curator', async () => {
+    const maker1 = await makePerson('Collector');
+    await prisma.discoverCollection.createMany({ data: Array.from({ length: MAX_COLLECTIONS }, (_, index) => ({ id: randomUUID(), ownerId: maker1.id, title: 'Set ' + index })) });
+    await answer(collection({ action: 'create', title: 'One too many' }, maker1), 409);
+    expect(await prisma.discoverCollection.count({ where: { ownerId: maker1.id } })).toBe(MAX_COLLECTIONS);
+    const first = await prisma.discoverCollection.findFirstOrThrow({ where: { ownerId: maker1.id } });
+    await answer(collection({ action: 'delete', id: first.id }, maker1));
+    const race = await Promise.all([collection({ action: 'create', title: 'A' }, maker1), collection({ action: 'create', title: 'B' }, maker1)]);
+    expect(race.map(response => response.status).sort()).toEqual([200, 409]);
+    expect(await prisma.discoverCollection.count({ where: { ownerId: maker1.id } })).toBe(MAX_COLLECTIONS);
+    await createFor(omar);
+    // Curated rows belong to Universe: they never use up a member's places ...
+    const curator = await makePerson('Curator');
+    await prisma.discoverCollection.createMany({ data: Array.from({ length: MAX_COLLECTIONS }, (_, index) => ({ id: randomUUID(), ownerId: curator.id, title: 'Curated ' + index, curated: true })) });
+    await createFor(curator);
+    // ... and a curator whose own collections are full can still curate.
+    await prisma.discoverCollection.createMany({ data: Array.from({ length: MAX_COLLECTIONS }, (_, index) => ({ id: randomUUID(), ownerId: sara.id, title: 'Mine ' + index })) });
+    await answer(collection({ action: 'create', title: 'One too many' }, sara), 409);
+    jest.mocked(getSessionUser).mockResolvedValue({ ...sara, isSuperAdmin: true, tags: [] });
+    expect((await answer(admin({ action: 'create', title: 'Another curated row' }))).collection.curated).toBe(true);
   });
 });
 

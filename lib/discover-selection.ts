@@ -1,6 +1,7 @@
 import { Prisma, type DiscoverCollectionEntry } from '@prisma/client';
 import { canOpen, linkFollowsLatest, seesPublishedOnly } from '@/lib/artifacts';
 import { discoverListingSql, type ItemRef } from '@/lib/discover';
+import { ANONYMOUS_MAKER } from '@/lib/discover-maker-name';
 import type { Tx, Viewer } from '@/lib/discover-gallery';
 
 export type Ref = { kind: ItemRef['kind']; subjectId: string };
@@ -47,7 +48,7 @@ export async function listed(tx: Tx, request: { refs: Choice[] | Ref[] } | { mak
     : 'maker' in request ? Prisma.sql`AND COALESCE(a.owner_id, t.maker_id) = ${request.maker}` : Prisma.empty;
   return tx.$queryRaw<Selection[]>`
     SELECT d.kind, d."subjectId", d."listingId", d.epoch, d.version, d.title, d."artifactKind", d."ownerId",
-           COALESCE(m.name, u.name) AS "makerName", m.handle AS "makerHandle",
+           COALESCE(m.name, ${ANONYMOUS_MAKER}::text) AS "makerName", m.handle AS "makerHandle",
            CASE WHEN d.kind = 'brick_template' THEN d.title ELSE credit.name END AS "brickName"
       FROM (
         SELECT CASE WHEN a.id IS NOT NULL THEN 'artifact' ELSE 'brick_template' END AS kind,
