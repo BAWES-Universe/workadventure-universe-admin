@@ -17,6 +17,7 @@ import {
   coldProofPendingKey,
   heldArchiveIds,
   holdArchives,
+  holdCopiesSkippedBy,
   releaseHeld,
   removeStrayCopies,
   STORAGE_DELETION_ALERT_MS,
@@ -477,25 +478,32 @@ async function runPack(botId: string, provider: Cold, claimId: string): Promise<
         if ((await provider.confirmRemoved(ref)) !== 'gone') throw new ColdError('The provider still lists the computer', 'busy');
       });
       const now = new Date();
-      const cold = await prisma.brickComputer.updateMany({
-        where: { botId, machine: 'packing', packStage: 'removing', packClaimId: claimId },
-        data: {
-          machine: 'cold',
-          providerRef: null,
-          packedAt: now,
-          packStage: null,
-          packClaimedAt: null,
-          packClaimId: null,
-          packArchiveId: null,
-          packPrevious: null,
-          packFailures: 0,
-          packTriedAt: null,
-          restClaimedAt: null,
-          restoredFrom: null,
-          olderCopyUsed: false,
-          filesBytes: BigInt(archive.bytes),
-          filesSavedAt: archive.createdAt,
-        },
+      // A computer that an Orbit from before the holds (0.5.7) brought back on an older copy carries the only record of the copies that return skipped: the flag and the date written below clear it. The copy this pack made is of
+      // the computer as it was restored (it lacks the skipped copies' files), so the skipped ones are held in the same transaction as the cold write, and a hold that cannot be written keeps the write back ("busy": the flag and
+      // the date stay, the sweep finishes the pack). The hold is taken before the Brick's row is written, the order a clean-up and a return use
+      const cold = await prisma.$transaction(async (tx) => {
+        const was = await tx.brickComputer.findUnique({ where: { botId }, select: { olderCopyUsed: true, restoredFrom: true, returnedAt: true } });
+        if (was?.olderCopyUsed && was.restoredFrom && was.returnedAt) await holdCopiesSkippedBy(botId, was.restoredFrom, was.returnedAt, tx);
+        return tx.brickComputer.updateMany({
+          where: { botId, machine: 'packing', packStage: 'removing', packClaimId: claimId },
+          data: {
+            machine: 'cold',
+            providerRef: null,
+            packedAt: now,
+            packStage: null,
+            packClaimedAt: null,
+            packClaimId: null,
+            packArchiveId: null,
+            packPrevious: null,
+            packFailures: 0,
+            packTriedAt: null,
+            restClaimedAt: null,
+            restoredFrom: null,
+            olderCopyUsed: false,
+            filesBytes: BigInt(archive.bytes),
+            filesSavedAt: archive.createdAt,
+          },
+        });
       });
       // The claim was taken over while the computer was being removed: the holder of it finishes (every step above is the same again)
       if (cold.count !== 1) return 'busy';
@@ -999,7 +1007,7 @@ export async function coldStep(provider: ComputerProvider | null, now: Date = ne
     // before the return is of the computer as it was before, and a return with no save since has nothing to replace) has no use for the cold copies made before that save began. The moment is the save's START (`files_save_began_at`),
     // never the time its copy was published: a pack-away that ran while the save was going made a copy the save knows nothing of. Copies that are held are not looked for (a Brick whose only old copies are held would fill every
     // sweep), nor are the copies a return on an older copy skipped (pruneArchives leaves them, hold or none: an Orbit from before the holds writes none), and the order is by Brick, so the same fifty are not the only ones looked at
-    const saved = await prisma.$queryRaw<Array<{ bot_id: string; files_save_began_at: Date }>>(Prisma.sql`SELECT DISTINCT c."bot_id", c."files_save_began_at" FROM "computer_archives" a JOIN "brick_computers" c ON c."bot_id" = a."bot_id" WHERE a."state" = 'verified' AND c."machine" IN ('working', 'resting', 'stopped') AND c."returned_at" IS NOT NULL AND c."files_save_began_at" IS NOT NULL AND c."files_save_began_at" > c."returned_at" AND a."created_at" < c."files_save_began_at" AND NOT EXISTS (SELECT 1 FROM "app_settings" h WHERE h."key" = 'cold-hold:' || a."bot_id" AND h."value" -> 'ids' @> to_jsonb(a."id")) AND NOT (c."older_copy_used" AND a."created_at" > c."restored_from" AND a."created_at" <= c."returned_at") ORDER BY c."bot_id" LIMIT 50`);
+    const saved = await prisma.$queryRaw<Array<{ bot_id: string; files_save_began_at: Date }>>(Prisma.sql`SELECT DISTINCT c."bot_id", c."files_save_began_at" FROM "computer_archives" a JOIN "brick_computers" c ON c."bot_id" = a."bot_id" WHERE a."state" = 'verified' AND c."machine" IN ('working', 'resting', 'stopped') AND c."returned_at" IS NOT NULL AND c."files_save_began_at" IS NOT NULL AND c."files_save_began_at" > c."returned_at" AND a."created_at" < c."files_save_began_at" AND NOT EXISTS (SELECT 1 FROM "app_settings" h WHERE h."key" = 'cold-hold:' || a."bot_id" AND h."value" -> 'ids' @> to_jsonb(a."id")) AND NOT (c."older_copy_used" AND COALESCE(a."created_at" > c."restored_from" AND a."created_at" <= c."returned_at", false)) ORDER BY c."bot_id" LIMIT 50`);
     for (const one of saved) await dropColdCopiesIfNewer(one.bot_id, one.files_save_began_at);
     // Copies of a Brick that no longer has a computer record were left by a pack-away that met its Brick's purge: a Brick that is gone keeps nothing
     const orphans = await prisma.$queryRaw<Array<{ bot_id: string }>>(Prisma.sql`SELECT DISTINCT a."bot_id" FROM "computer_archives" a WHERE NOT EXISTS (SELECT 1 FROM "brick_computers" c WHERE c."bot_id" = a."bot_id") LIMIT 50`);

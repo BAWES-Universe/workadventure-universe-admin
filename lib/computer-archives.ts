@@ -271,7 +271,7 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
         // A computer that came back from an OLDER copy lacks the files of the newer copies that return skipped (made after the copy it was restored from, no later than the return), whether or not a hold was written for them (an Orbit
         // from before the holds, 0.5.7, brings a computer back on the second copy and writes none): a plain save made since holds the computer as it is, so it does not replace them. The copy the computer was restored from, and
         // the ones before it, are on the computer already and go as always
-        if (createdBefore && returning && returning.older_copy_used && returning.restored_from && returning.returned_at && row.createdAt.getTime() > returning.restored_from.getTime() && row.createdAt.getTime() <= returning.returned_at.getTime()) return -1;
+        if (returning && returning.older_copy_used && returning.restored_from && returning.returned_at && row.createdAt.getTime() > returning.restored_from.getTime() && row.createdAt.getTime() <= returning.returned_at.getTime()) return -1;
         if (returning && returning.machine === 'restoring' && returning.pack_stage === 'returning' && !!returning.pack_claimed_at && now.getTime() - returning.pack_claimed_at.getTime() < LIVE_CLAIM_MS) return -1;
         return tx.$executeRaw`UPDATE computer_archives SET state = 'superseded', deletion_since = COALESCE(deletion_since, ${now}) WHERE id = ${row.id} AND state = ${row.state}`;
       });
@@ -333,10 +333,12 @@ export async function holdArchives(botId: string, ids: string[], db: Pick<typeof
  * made after the copy the computer was restored from and no later than the return itself (a cold copy made after the return is of the computer as it was then, not a skipped one). Nothing is written when there are none.
  * Called before the flag that says the return was on an older copy is cleared, so what the flag stood for is not lost with it. Throws when the hold cannot be written.
  */
-export async function holdCopiesSkippedBy(botId: string, restoredFrom: Date, returnedAt: Date): Promise<void> {
-  const skipped = await prisma.computerArchive.findMany({ where: { botId, state: 'verified', createdAt: { gt: restoredFrom, lte: returnedAt } }, select: { id: true } });
+export async function holdCopiesSkippedBy(botId: string, restoredFrom: Date, returnedAt: Date, db?: Pick<typeof prisma, 'appSetting' | 'computerArchive' | '$executeRaw'>): Promise<void> {
+  // One transaction (the caller's, or its own): the hold lock is kept from the look at the copies to the write, so what is read, merged and written is one step against every other writer of this Brick's hold
+  if (!db) return prisma.$transaction((tx) => holdCopiesSkippedBy(botId, restoredFrom, returnedAt, tx));
+  const skipped = await db.computerArchive.findMany({ where: { botId, state: 'verified', createdAt: { gt: restoredFrom, lte: returnedAt } }, select: { id: true } });
   if (skipped.length === 0) return;
-  await holdArchives(botId, skipped.map((row) => row.id));
+  await holdArchives(botId, skipped.map((row) => row.id), db);
 }
 
 /** A return restored this copy (its files are on the computer now): it is let go, and so is any held copy that is no longer a stored copy. The row goes when nothing is held. */

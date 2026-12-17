@@ -1435,7 +1435,12 @@ run('a Brick’s computer, in a real database', () => {
       await prisma.computerArchive.create({ data: { botId: sara.brickId, generation: 1, state: 'verified', objectKey: `computer-cold/${sara.brickId}/1.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: usedAt, createdAt: usedAt } });
       const skipped = (await prisma.computerArchive.create({ data: { botId: sara.brickId, generation: 2, state: 'verified', objectKey: `computer-cold/${sara.brickId}/2.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: at(-90 * 60_000), createdAt: at(-90 * 60_000) } })).id;
       await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { olderCopyUsed: true, restoredFrom: usedAt, returnedAt: at(-60 * 60_000), filesSavedAt: at(-1000) } });
-      const spy = jest.spyOn(prisma.appSetting, 'upsert').mockRejectedValue(new Error('the database is busy'));
+      // The hold is written inside a transaction: its client answers a write of the hold with an error
+      type Tx = { appSetting: { upsert: unknown } };
+      const through = prisma.$transaction.bind(prisma) as unknown as (fn: (tx: Tx) => Promise<unknown>) => Promise<unknown>;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: (tx: Tx) => Promise<unknown>) => through((tx) => fn(new Proxy(tx, {
+        get: (target, key, receiver) => (key === 'appSetting' ? new Proxy(target.appSetting, { get: (inner, name, innerReceiver) => (name === 'upsert' ? () => Promise.reject(new Error('the database is busy')) : Reflect.get(inner, name, innerReceiver)) }) : Reflect.get(target, key, receiver)),
+      })))) as never);
       let b;
       try {
         b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(3));

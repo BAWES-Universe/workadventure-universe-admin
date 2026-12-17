@@ -2145,6 +2145,120 @@ run('cold storage for a Brick’s computer, in a real database', () => {
         const ids = mine.get(target.botId)!;
         expect(await left(ids)).toEqual([ids[1]]);
       }, 120_000);
+
+      /** Verified copies made at absolute times, oldest first. */
+      const copiesAt = async (botId: string, times: Date[]) => {
+        const ids: string[] = [];
+        for (const at of times) {
+          const copy = await storeArchive(botId, new Response(`copy ${at.getTime()}`).body as ReadableStream<Uint8Array>);
+          await markVerified(copy.id, 5);
+          await prisma.computerArchive.update({ where: { id: copy.id }, data: { createdAt: at } });
+          ids.push(copy.id);
+        }
+        return ids;
+      };
+
+      it('the window is exact: a copy made at the very moment of the copy the computer was restored from is not skipped, one a millisecond later is; a copy made at the return is skipped, one a millisecond after it is not', async () => {
+        const brick = await idleBrick();
+        const restoredFrom = ago(2 * 3_600_000);
+        const returnedAt = ago(60 * 60_000);
+        const ids = await copiesAt(brick.botId, [restoredFrom, new Date(restoredFrom.getTime() + 1), returnedAt, new Date(returnedAt.getTime() + 1)]);
+        await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'working', returnedAt, olderCopyUsed: true, restoredFrom, filesSavedAt: new Date(Date.now() + 60_000), filesSaveBeganAt: new Date(Date.now() + 30_000) } });
+        const { dropColdCopiesIfNewer } = await import('@/lib/computer-cold');
+        await dropColdCopiesIfNewer(brick.botId, new Date(Date.now() + 30_000));
+        expect(await left(ids)).toEqual([ids[1], ids[2]].sort());
+      });
+
+      it('a computer marked as returned on an older copy with no date for it protects nothing, in the clean-up and in the sweep alike (the sweep looks at it and drops what a plain save replaced)', async () => {
+        const { brick, ids } = await returnedOnOlder(true);
+        await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { restoredFrom: null } });
+        const { dropColdCopiesIfNewer } = await import('@/lib/computer-cold');
+        await dropColdCopiesIfNewer(brick.botId, new Date(Date.now() + 30_000));
+        expect(await left(ids)).toEqual([]);
+        const again = await returnedOnOlder(true);
+        await prisma.brickComputer.update({ where: { botId: again.brick.botId }, data: { restoredFrom: null } });
+        await coldStep(provider, new Date());
+        expect(await left(again.ids)).toEqual([]);
+      });
+
+      it('a clean-up that is not after a plain save (the count of copies kept) leaves the skipped copy too, however many newer copies there are', async () => {
+        const brick = await idleBrick();
+        const times = [5, 4, 3, 2, 1.5].map((hours) => ago(hours * 3_600_000));
+        const ids = await copiesAt(brick.botId, times);
+        await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { machine: 'working', returnedAt: ago(60 * 60_000), olderCopyUsed: true, restoredFrom: times[1] } });
+        await pruneArchives(brick.botId, null, new Date());
+        // The two newest stay as always, the skipped one before them stays for the flag
+        expect(await left(ids)).toEqual([ids[2], ids[3], ids[4]].sort());
+      });
+
+      it('the hold of the skipped copies is written inside one transaction (the hold lock is kept from the look at the copies to the write)', async () => {
+        const brick = await idleBrick();
+        const restoredFrom = ago(3 * 3_600_000);
+        const [, skipped] = await copiesAt(brick.botId, [restoredFrom, ago(90 * 60_000)]);
+        const through = jest.spyOn(prisma, '$transaction');
+        try {
+          const { holdCopiesSkippedBy } = await import('@/lib/computer-archives');
+          await holdCopiesSkippedBy(brick.botId, restoredFrom, ago(60 * 60_000));
+          expect(through).toHaveBeenCalledTimes(1);
+        } finally {
+          through.mockRestore();
+        }
+        expect(await heldArchiveIds(brick.botId)).toEqual([skipped]);
+      });
+
+      describe('a pack-away by this Orbit of a computer an Orbit from before the holds brought back on an older copy', () => {
+        const idleReturnedOnOlder = async () => {
+          const brick = await idleBrick();
+          const restoredFrom = ago(3 * 3_600_000);
+          const [used, skipped] = await copiesAt(brick.botId, [restoredFrom, ago(90 * 60_000)]);
+          await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { returnedAt: ago(60 * 60_000), olderCopyUsed: true, restoredFrom } });
+          return { brick, used, skipped };
+        };
+
+        it('holds the skipped copy with the cold write, so no clean-up after the computer comes back deletes it', async () => {
+          const { brick, used, skipped } = await idleReturnedOnOlder();
+          expect(await packAway(brick.botId, provider, NOW)).toBe('packed');
+          expect(await row(brick.botId)).toMatchObject({ machine: 'cold', olderCopyUsed: false, restoredFrom: null });
+          expect(await heldArchiveIds(brick.botId)).toEqual([skipped]);
+          // It comes back on the newest copy (the one this pack made), and a plain save follows
+          const started = await startJob({ botId: brick.botId, personId: brick.personId, title: 'Wake up' }, NOW);
+          expect(started.ok).toBe(true);
+          const { dropColdCopiesIfNewer } = await import('@/lib/computer-cold');
+          await dropColdCopiesIfNewer(brick.botId, new Date(Date.now() + 60_000));
+          expect(await left([used, skipped])).toEqual([skipped]);
+          await pruneArchives(brick.botId, null, new Date());
+          expect(await left([skipped])).toEqual([skipped]);
+        });
+
+        it('keeps the cold write back when the hold cannot be written: the flag and the date stay, and the pack finishes when the hold can', async () => {
+          const { brick, skipped } = await idleReturnedOnOlder();
+          // The hold is written inside the cold write's transaction: its client answers every write of the hold with an error
+          type Tx = { appSetting: { upsert: unknown } };
+          const through = prisma.$transaction.bind(prisma) as unknown as (fn: (tx: Tx) => Promise<unknown>) => Promise<unknown>;
+          const failing = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: (tx: Tx) => Promise<unknown>) => through((tx) => fn(new Proxy(tx, {
+            get: (target, key, receiver) => (key === 'appSetting' ? new Proxy(target.appSetting, { get: (inner, name, innerReceiver) => (name === 'upsert' ? () => Promise.reject(new Error('settings table is down')) : Reflect.get(inner, name, innerReceiver)) }) : Reflect.get(target, key, receiver)),
+          })))) as never);
+          try {
+            expect(await packAway(brick.botId, provider, NOW)).toBe('busy');
+          } finally {
+            failing.mockRestore();
+          }
+          expect(await row(brick.botId)).toMatchObject({ machine: 'packing', packStage: 'removing', olderCopyUsed: true });
+          expect((await row(brick.botId)).restoredFrom).not.toBeNull();
+          expect(await heldArchiveIds(brick.botId)).toEqual([]);
+          await prisma.brickComputer.update({ where: { botId: brick.botId }, data: { packClaimedAt: new Date(NOW.getTime() - STUCK_MS - 60_000) } });
+          expect((await coldStep(provider, NOW)).resumed).toBe(1);
+          expect(await row(brick.botId)).toMatchObject({ machine: 'cold', olderCopyUsed: false, restoredFrom: null });
+          expect(await heldArchiveIds(brick.botId)).toEqual([skipped]);
+        });
+
+        it('writes no hold for a computer that did not come back on an older copy', async () => {
+          const brick = await idleBrick();
+          await copiesAt(brick.botId, [ago(3 * 3_600_000), ago(90 * 60_000)]);
+          expect(await packAway(brick.botId, provider, NOW)).toBe('packed');
+          expect(await prisma.appSetting.count({ where: { key: coldHoldKey(brick.botId) } })).toBe(0);
+        });
+      });
     });
 
     it('a save that hands back a copy older than itself (a stopped machine answers with its last one) cuts off at THAT copy: a cold copy made after it stays, one made before it goes', async () => {
