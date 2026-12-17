@@ -97,9 +97,16 @@ describe('recordReply: a missing model is about one bot (#575)', () => {
     db.findFirst.mockResolvedValue({ ...hosted, model: 'deepseek-v4-flash', failedReplies: 0 });
     (moveBotOffGoneModel as jest.Mock).mockResolvedValue(true);
     await recordReply('key-1', { ok: false, status: 404 }, 'b1');
-    expect(moveBotOffGoneModel).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'key-1' }), 'b1');
+    expect(moveBotOffGoneModel).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'key-1' }), 'b1', undefined);
     expect(db.updateMany).not.toHaveBeenCalled();
     expect(notice).not.toHaveBeenCalled();
+  });
+
+  it('hands the report’s number of the Brick’s choice to the decision, so a move is made only on that choice (CodeRabbit on #1129)', async () => {
+    db.findFirst.mockResolvedValue({ ...hosted, model: 'deepseek-v4-flash', failedReplies: 0 });
+    (moveBotOffGoneModel as jest.Mock).mockResolvedValue(true);
+    await recordReply('key-1', { ok: false, status: 404 }, 'b1', 'deepseek-v4-flash', 5);
+    expect(moveBotOffGoneModel).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'key-1' }), 'b1', 5);
   });
 
   it('marks the key Down for its model as before when that can’t be decided', async () => {

@@ -363,7 +363,7 @@ export async function recordReply(
     return;
   }
   if (verdict.down) {
-    const decided = verdict.down === 'model' && botId ? await moveBotOffGoneModel(key, botId) : false;
+    const decided = verdict.down === 'model' && botId ? await moveBotOffGoneModel(key, botId, assignment) : false;
     if (decided === true) return;
     // Asking again can show the key itself was refused or ran out of credit: it is Down for that, not for a model. A
     // model that answers when asked again counts the failure as any other, below.

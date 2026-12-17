@@ -228,6 +228,7 @@ it('keeps the second failure when a plain check or a Responses check is refused'
   post.mockResolvedValueOnce(reply(400)).mockResolvedValueOnce(reply(429));
   expect(await pick()).toContain('busy');
   post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(401));
+  // The owner is told what OpenAI said, but it is no verdict on the key (see the Responses-only refusals below)
   expect(await pick()).toContain('didn’t accept');
   expect(post).toHaveBeenCalledTimes(4);
 });
@@ -303,5 +304,45 @@ describe('the key a live check stood on', () => {
     find.mockResolvedValue({ ...key, settings: { ...key.settings, modelFacts: { sample: { tools: false } } } });
     await checkBotModel('sample', context, probed);
     expect(probed).not.toHaveBeenCalled();
+  });
+});
+
+// CodeRabbit on #1129: the answer of the Responses route is that route's answer. The key was accepted on the chat route (it answered the refusal that sent the probe there).
+describe('a refusal on the Responses route is no verdict on the key or on the model’s existence', () => {
+  const chatRefusal = reply(400, redirect);
+  const asked = (answer: ReturnType<typeof reply>, extra = {}) => {
+    post.mockReset().mockResolvedValueOnce(chatRefusal).mockResolvedValueOnce(answer);
+    return probeChat({ kind: 'openai', apiKey: 'fixture', model: 'sample', withTool: true, ...extra });
+  };
+
+  it.each([401, 403])('a %s there is not a rejected key', async status => {
+    const answer = await asked(reply(status, 'project not allowed'));
+    expect(answer).toMatchObject({ ok: false, reason: 'other', status });
+    expect(post.mock.calls[1][0].url.pathname).toBe('/v1/responses');
+  });
+
+  it('a 404 there does not prove the model is gone', async () => {
+    expect(await asked(reply(404, 'not found'))).toMatchObject({ ok: false, reason: 'other', status: 404 });
+  });
+
+  it.each([
+    ['model refused', reply(400, 'The model `sample` does not exist or you do not have access to it.')],
+    ['out of credit', reply(402, 'billing')],
+    ['a bad request', reply(422, 'invalid')],
+  ])('%s there is none of key, credit or gone either', async (_name, answer) => {
+    expect((await asked(answer)).ok).toBe(false);
+    expect(await asked(answer)).toMatchObject({ reason: 'other' });
+  });
+
+  it('a busy or failing provider still reads the same on both routes', async () => {
+    expect(await asked(reply(429))).toMatchObject({ reason: 'busy' });
+    expect(await asked(reply(503))).toMatchObject({ reason: 'unreachable' });
+  });
+
+  it('the same answers on the chat route itself are still verdicts', async () => {
+    post.mockReset().mockResolvedValueOnce(reply(403, 'no'));
+    expect(await probeChat({ kind: 'openai', apiKey: 'fixture', model: 'sample', withTool: true })).toMatchObject({ reason: 'rejected' });
+    post.mockReset().mockResolvedValueOnce(reply(404, 'not found'));
+    expect(await probeChat({ kind: 'openai', apiKey: 'fixture', model: 'sample', withTool: true })).toMatchObject({ reason: 'gone' });
   });
 });

@@ -380,6 +380,17 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
   if (!redirected && result.ok && result.status === 400 && /enable_thinking/i.test(result.body)) result = await ask({ enable_thinking: false });
   if (!result.ok) return unreachable;
   if (result.status >= 200 && result.status < 300) return { ok: true };
+  // The answer of the Responses route says what THAT route does with this model and key, and the key was accepted on the chat route just before (it answered the refusal that sent us here).
+  // A refusal there (401/403, out of credit, no such model, a bad request) is never a verdict on the key as a whole or on the model's existence: key-wide Down and moving Bricks off
+  // a model go by those verdicts. Only a busy provider or a failing one is read the same on either route. The owner still hears what was said.
+  if (redirected && result.status !== 429 && result.status !== 529 && result.status < 500) {
+    return {
+      ok: false, reason: 'other', status: result.status,
+      message: keyRefused(info, result.status, result.body)
+        ? `${info.label} didn’t accept this key.`
+        : `${info.label} ${input.noList ? 'answered' : 'lists its models'}, but a chat call to ${input.model} failed (${result.status}). Check the model.`,
+    };
+  }
   if (keyRefused(info, result.status, result.body)) return { ok: false, reason: 'rejected', status: result.status, message: `${info.label} didn’t accept this key.` };
   if (result.status === 429 || result.status === 529) return { ok: false, reason: 'busy', status: result.status, message: `${info.label} is busy right now. Try again in a moment.` };
   // Claude says "out of credit" and "spend limit reached" as a plain 400; other providers' 400s are about the request
@@ -391,7 +402,7 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
   }
   return {
     ok: false,
-    reason: result.status >= 500 ? 'unreachable' : !redirected && [400, 413, 422].includes(result.status) ? 'request' : 'other',
+    reason: result.status >= 500 ? 'unreachable' : [400, 413, 422].includes(result.status) ? 'request' : 'other',
     status: result.status,
     message: `${info.label} ${input.noList ? 'answered' : 'lists its models'}, but a chat call to ${input.model} failed (${result.status}). Check the model.`,
   };
