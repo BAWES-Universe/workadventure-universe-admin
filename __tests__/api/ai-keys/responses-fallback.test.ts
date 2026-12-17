@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { editSavedKey } from '@/lib/ai-key-edit';
 import { loadModels, probeModels } from '@/lib/ai-key-models';
 import { checkPublicHttpsUrl, safeRequest } from '@/lib/ai-key-fetch';
+import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 
 /**
  * CodeRabbit on #1129 (ebfe8171), with the REAL probe: a model the chat route sends to /v1/responses ("use function tools on /v1/responses") must not lose the tiny-request
@@ -46,6 +47,9 @@ const provider = (plain: (model: string) => unknown, responses: (model: string) 
 
 beforeEach(() => {
   jest.resetAllMocks();
+  // resetAllMocks takes the encryption stand-ins' behaviour away too: put it back, so the keys the requests carry are the fixture's
+  (encryptApiKey as jest.Mock).mockImplementation((key: string) => `enc(${key})`);
+  (decryptApiKey as jest.Mock).mockImplementation((value: string) => value.replace('enc:', ''));
   (getSessionUser as jest.Mock).mockResolvedValue(alice);
   (checkPublicHttpsUrl as jest.Mock).mockImplementation(async (address: string) => ({ url: new URL(address), addresses: ['checked'] }));
   (prisma.$transaction as unknown as jest.Mock).mockImplementation(async (run: (tx: unknown) => Promise<unknown>) => run(prisma));
@@ -65,6 +69,10 @@ describe('Add key: a model that refuses the tiny request on its Responses route'
     const response = await post({ kind: 'openai', apiKey: 'sk-abcdef4f2a' });
     expect(response.status).toBe(201);
     expect(db.botsAiProvider.create.mock.calls[0][0].data.model).toBe('gpt-big');
+    // The chat request and the Responses request both carried the key that was typed, and what was saved is its encrypted form
+    expect(send.mock.calls.some(([target]) => target.url.pathname.endsWith('/responses'))).toBe(true);
+    for (const [, options] of send.mock.calls) expect(options.headers.Authorization).toBe('Bearer sk-abcdef4f2a');
+    expect(db.botsAiProvider.create.mock.calls[0][0].data.apiKeyEncrypted).toBe('enc(sk-abcdef4f2a)');
   });
 
   it('says it cannot call tools, as before, when its plain request answers', async () => {
@@ -113,6 +121,9 @@ describe('Edit key: a model that refuses the tiny request on its Responses route
     provider(() => reply(400, 'max_tokens is too small'), () => reply(400, 'max_output_tokens is too small'));
     expect(await editSavedKey('maker', 'key-2', { model: 'gpt-big' })).toMatchObject({ ok: true, model: 'gpt-big' });
     expect(db.botsAiProvider.updateMany).toHaveBeenCalledTimes(1);
+    // Every request, the Responses one included, carried the saved key, decrypted
+    expect(send.mock.calls.some(([target]) => target.url.pathname.endsWith('/responses'))).toBe(true);
+    for (const [, options] of send.mock.calls) expect(options.headers.Authorization).toBe('Bearer sk-secret');
   });
 
   it('still says it cannot call tools when its plain request answers', async () => {

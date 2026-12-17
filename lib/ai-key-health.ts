@@ -136,7 +136,7 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
 }
 
-import { clearBricksRefusals, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
+import { clearBricksRefusals, keyConfigStillCurrent, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
 export { clearBrickRefusals, clearBricksRefusals } from '@/lib/ai-key-refusals';
 
 /** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
@@ -289,7 +289,8 @@ export async function checkAndRecord(key: KeyRow): Promise<KeyCheck> {
   }
   if (result.ok) {
     // The new check model is saved first: a save that fails leaves a Down key Down, so the next due check tries again
-    if (result.checkModel) await saveCheckModel(key, result.checkModel, result.facts ?? {});
+    // The key's address, secret or kind changed while it was checked: what the provider said about the old one is no word on the new one, so nothing is recorded and the person checks again
+    if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
     await markWorking(key);
     await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId }, data: { healthCheckedAt: new Date() } });
   } else if (!(await markDown(key, result.reason))) {
@@ -302,8 +303,14 @@ export async function checkAndRecord(key: KeyRow): Promise<KeyCheck> {
   return result;
 }
 
-/** The key's check model went and another one answered: it is saved with what the provider says about it (#575). */
-async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Promise<void> {
+/** Said (the key is left as it is) when it was edited while it was being checked. */
+export const KEY_CHANGED_WHILE_CHECKED = 'The key was changed while it was being checked. Check it again.';
+
+/**
+ * The key's check model went and another one answered: it is saved with what the provider says about it (#575). False when the key's address,
+ * secret or kind changed while it was checked: the answer was about the old ones, nothing was saved, and the check must not be recorded.
+ */
+async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Promise<boolean> {
   const caps = cleanFacts(facts);
   // The check took a while: settings saved meanwhile (a new label, say) are kept
   const saved = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
@@ -313,9 +320,10 @@ async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Pr
   // The key's row and the Bricks that follow its check model change together (lib/ai-key-refusals.ts): the refusals they had on the old model are not the
   // new one's, and are taken out in the same step. Bricks on a model of their own keep theirs, and so does a check that leaves the model as it was
   const count = await replaceCheckModelOfKey(key, model, { settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null });
-  // Someone changed the model meanwhile: theirs stands
-  if (count === 0) return;
+  // Nothing saved: the key's configuration changed meanwhile (the check says nothing about the new one), or someone changed the model (theirs stands)
+  if (count === 0) return await keyConfigStillCurrent(key);
   forgetKeyModels(key.providerId);
+  return true;
 }
 
 /**

@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
-import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, type KeyRow } from '@/lib/ai-key-health';
+import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, type KeyRow } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
@@ -158,7 +158,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
     chat.mockResolvedValueOnce({ ok: true });
     followers.mockResolvedValue([{ id: 'b1' }, { id: 'b2' }]);
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
-    expect(followers).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'owner' }, select: { id: true } });
+    expect(followers).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'owner' }, select: { id: true, aiAssignmentRev: true } });
     expect(rawRun).toHaveBeenCalledTimes(1);
     expect(rawRun.mock.calls[0].slice(1)).toEqual([['b1', 'b2'], 'key-1', ['b1', 'b2']]);
     // Same transaction: the followers' assignment revision moves with the new check model, so a late report of the old one is dropped
@@ -172,10 +172,34 @@ describe('checkAndRecord: a new check model (#575)', () => {
     chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
     chat.mockResolvedValueOnce({ ok: true });
     db.updateMany.mockResolvedValue({ count: 0 });
+    db.findUnique.mockResolvedValue({ endpoint: hosted.endpoint, apiKeyEncrypted: hosted.apiKeyEncrypted, settings: hosted.settings });
     followers.mockResolvedValue([{ id: 'b1' }]);
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
     expect(rawRun).not.toHaveBeenCalled();
     expect(followersRev).not.toHaveBeenCalled();
+  });
+
+  // CodeRabbit on d5bc1e40 (Major): 0 rows saved because the address, secret or kind changed is no "someone else's model stands": the answer was about the old key
+  describe.each([
+    ['address', { endpoint: 'https://other.example.com' }],
+    ['secret', { apiKeyEncrypted: 'enc:new-secret' }],
+    ['kind', { settings: { kind: 'openai' } }],
+    ['row gone', null],
+  ])('a key whose %s changed while it was checked', (_what, changed) => {
+    const now = () => (changed === null ? null : { endpoint: hosted.endpoint, apiKeyEncrypted: hosted.apiKeyEncrypted, settings: hosted.settings, ...changed });
+    it('records nothing (no Working, no cleared Down notice, no checked time) and says to check again', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['deepseek-chat'], facts: {} });
+      chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
+      chat.mockResolvedValueOnce({ ok: true });
+      db.updateMany.mockResolvedValue({ count: 0 });
+      db.findUnique.mockResolvedValue(now());
+      const result = await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash', downSince: new Date() });
+      expect(result).toEqual({ ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED });
+      // The only write tried was the check model's own (it took no row); neither Working nor a checked time was written
+      expect(db.updateMany).toHaveBeenCalledTimes(1);
+      expect(db.update).not.toHaveBeenCalled();
+      expect(notice).not.toHaveBeenCalled();
+    });
   });
 
   it('saves the model that answered in place of the gone one, with what the provider says about it', async () => {

@@ -30,13 +30,18 @@ export async function clearBricksRefusals(botIds: string[], db: Pick<typeof pris
  * runs go and their choice's number goes up, so a refusal reported on the old model never counts for the new one. `db` is the transaction
  * that holds the key's row (it just updated it), so this takes no other lock.
  */
-export async function forgetFollowersOfCheckModel(db: Pick<typeof prisma, 'bot' | '$executeRaw'>, key: { providerId: string; ownerId: string | null }): Promise<void> {
-  const following = await db.bot.findMany({ where: { aiProviderRef: key.providerId, roomId: null, aiModel: null, deletedAt: null, ownerId: key.ownerId }, select: { id: true } });
+export async function forgetFollowersOfCheckModel(db: Pick<typeof prisma, 'bot' | '$executeRaw'>, key: { providerId: string; ownerId: string | null }): Promise<FollowingBrick[]> {
+  const following = await db.bot.findMany({ where: { aiProviderRef: key.providerId, roomId: null, aiModel: null, deletedAt: null, ownerId: key.ownerId }, select: { id: true, aiAssignmentRev: true } });
   const ids = following.map((brick) => brick.id);
-  if (ids.length === 0) return;
+  if (ids.length === 0) return [];
   await db.bot.updateMany({ where: { id: { in: ids } }, data: { aiAssignmentRev: { increment: 1 } } });
   await clearBricksRefusals(ids, db, { onlyKey: key.providerId });
+  // The number each Brick's choice had just before this change: a caller that decided on a Brick's choice tells whether that same choice is what moved
+  return following.map((brick) => ({ id: brick.id, was: brick.aiAssignmentRev }));
 }
+
+/** A Brick that followed a key's check model when it was replaced, and the number its choice was on just before. */
+export type FollowingBrick = { id: string; was: number };
 
 /** The key's kind, as its settings name it (a string, or none). */
 const kindOf = (settings: unknown): string | null => {
@@ -60,6 +65,15 @@ export async function replaceCheckModelOfKey(
   model: string,
   data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
 ): Promise<number> {
+  return (await replaceCheckModelFollowing(key, model, data)).count;
+}
+
+/** The same, and says which Bricks followed the check model to the new one in that same transaction (none when nothing was saved or the model stayed). */
+export async function replaceCheckModelFollowing(
+  key: { providerId: string; ownerId: string | null; model?: string | null; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown },
+  model: string,
+  data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
+): Promise<{ count: number; followers: FollowingBrick[] }> {
   const kind = kindOf(key.settings);
   return prisma.$transaction(async (tx) => {
     const saved = await tx.botsAiProvider.updateMany({
@@ -71,9 +85,18 @@ export async function replaceCheckModelOfKey(
       data: { model, ...data },
     });
     // A check that leaves the model as it was changes nobody's choice
-    if (saved.count > 0 && (key.model ?? null) !== model) await forgetFollowersOfCheckModel(tx, key);
-    return saved.count;
+    const followers = saved.count > 0 && (key.model ?? null) !== model ? await forgetFollowersOfCheckModel(tx, key) : [];
+    return { count: saved.count, followers };
   });
+}
+
+/**
+ * Whether the key's address, secret and kind are still the ones `key` was read with (a probe, a check or a decision about it stood on those).
+ * A key that is gone is not the same key.
+ */
+export async function keyConfigStillCurrent(key: { providerId: string; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown }, db: Pick<typeof prisma, 'botsAiProvider'> = prisma): Promise<boolean> {
+  const now = await db.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { endpoint: true, apiKeyEncrypted: true, settings: true } });
+  return now !== null && keyConfigOf(now) === keyConfigOf(key);
 }
 
 /** Thrown inside a transaction that took the keys' rows for a Brick that has moved to another key since: the transaction rolls back and goes round with the key it is on now. */

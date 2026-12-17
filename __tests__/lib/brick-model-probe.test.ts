@@ -255,9 +255,30 @@ it('keeps key checks within their existing gate and handles unreadable keys', as
   expect(post).not.toHaveBeenCalled();
 });
 
-it('does not downgrade or report a tool-less model when Responses itself refuses the probe', async () => {
-  post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(400, 'invalid request'));
+it('does not report a tool-less model when Responses refuses the tiny request and the plain request is refused too: the listed model is kept (as Add key and Edit key do)', async () => {
+  post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(400, 'invalid request')).mockResolvedValueOnce(reply(400, 'max_tokens too small'));
+  expect(await pick()).toBeNull();
+  expect(post).toHaveBeenCalledTimes(3);
+  expect(post.mock.calls[1][0].url.pathname).toBe('/v1/responses');
+  expect(post.mock.calls[2][0].url.pathname).toBe('/v1/chat/completions');
+  expect(post.mock.calls[2][1].body.tools).toBeUndefined();
+});
+
+it('asks the plain comparison after a refused Responses request, and a plain reply there is the no-tools answer, not a verdict on the key', async () => {
+  post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(422, 'invalid request')).mockResolvedValueOnce(reply(200));
+  expect(await pick()).toBe(noToolsWords('sample'));
+  expect(post).toHaveBeenCalledTimes(3);
+});
+
+it('a model with no list behind it still needs a real reply after a refused Responses request', async () => {
+  (keyModels as jest.Mock).mockResolvedValue({ ok: true, listed: false, models: ['sample'], facts: {} });
+  post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(400, 'invalid request')).mockResolvedValueOnce(reply(400, 'max_tokens too small'));
   expect(await pick()).toContain('error (400)');
+});
+
+it('a rejected key on the Responses route is still the answer, never the plain comparison', async () => {
+  post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(401));
+  expect(await pick()).toContain('error (401)');
   expect(post).toHaveBeenCalledTimes(2);
 });
 
