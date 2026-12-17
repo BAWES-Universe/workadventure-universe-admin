@@ -72,3 +72,27 @@ describe('a Responses-only answer after the chat route’s refusal', () => {
     expect(db.bot.updateMany).toHaveBeenCalled();
   });
 });
+
+describe('a throttled or failing Responses route on the replacement model (Opus on c73c5d86)', () => {
+  // The Brick's model is gone (404 on the chat route); the replacement answers the chat route's "use /v1/responses" refusal and then the Responses route fails
+  const replacementFails = (status: number) =>
+    post.mockImplementation(async (target: { url: URL }, options: { body: { model?: string } }) => {
+      if (options.body.model === 'sample') return reply(404, 'The model `sample` does not exist');
+      return target.url.pathname.endsWith('/responses') ? reply(status) : reply(400, redirect);
+    });
+
+  it.each([429, 529, 503])('a %s there decides nothing: the key stays up, the Brick stays, the next report asks again', async status => {
+    replacementFails(status);
+    expect(await moveBotOffGoneModel(key, `brick-${count}`)).toBe(true);
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    expect(addNotice).not.toHaveBeenCalled();
+  });
+
+  it.each([429, 503])('the Brick’s own model answering a %s on its Responses route is no verdict either: nothing is decided', async status => {
+    post.mockImplementation(async (target: { url: URL }) => (target.url.pathname.endsWith('/responses') ? reply(status) : reply(400, redirect)));
+    const verdict = await moveBotOffGoneModel(key, `brick-${count}`);
+    // not 'rejected' or 'credit' (Down), and not a move
+    expect(verdict).toBe(true);
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+  });
+});

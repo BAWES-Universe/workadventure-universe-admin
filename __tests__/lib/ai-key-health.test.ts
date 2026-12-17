@@ -218,6 +218,17 @@ describe('checkAndRecord: a new check model (#575)', () => {
     expect(await checkKey(downNow({ ...hosted, model: 'deepseek-v4-flash' }))).toMatchObject({ ok: false, reason: 'rejected' });
   });
 
+  it('a busy or failing Responses route on every replacement is the provider’s moment: busy, or stopped for a server error, never a key verdict (Opus on c73c5d86)', async () => {
+    probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'model-a', 'model-b'], facts: {} });
+    chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
+    chat.mockResolvedValue({ ok: false, reason: 'busy', status: 429, viaResponses: true, message: 'busy' });
+    expect(await checkKey(downNow({ ...hosted, model: 'deepseek-v4-flash' }))).toMatchObject({ ok: false, busy: true });
+    chat.mockReset();
+    chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
+    chat.mockResolvedValue({ ok: false, reason: 'other', status: 404, viaResponses: true, message: 'answered with an error' });
+    expect(await checkKey(downNow({ ...hosted, model: 'deepseek-v4-flash' }))).toMatchObject({ ok: false, reason: 'stopped' });
+  });
+
   it('still stops at a 401: the key itself was refused', async () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'model-a', 'model-b'], facts: {} });
     chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });

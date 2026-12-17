@@ -338,10 +338,10 @@ describe('a refusal on the Responses route is no verdict on the key or on the mo
     expect(await asked(answer)).toMatchObject({ reason: 'other' });
   });
 
-  it('a busy or failing Responses route stops no search: it is one model’s answer, so the next model is asked (CodeRabbit on #1129)', async () => {
-    expect(await asked(reply(429))).toMatchObject({ ok: false, reason: 'other', viaResponses: true, message: expect.stringContaining('busy') });
-    expect(await asked(reply(529))).toMatchObject({ reason: 'other', viaResponses: true });
-    expect(await asked(reply(503))).toMatchObject({ reason: 'other', viaResponses: true, message: expect.stringContaining('Try again') });
+  it('a busy or failing Responses route keeps its reason (busy, unreachable) and says whose moment it was (Opus on c73c5d86)', async () => {
+    expect(await asked(reply(429))).toMatchObject({ ok: false, reason: 'busy', status: 429, viaResponses: true, message: expect.stringContaining('busy') });
+    expect(await asked(reply(529))).toMatchObject({ reason: 'busy', status: 529, viaResponses: true });
+    expect(await asked(reply(503))).toMatchObject({ reason: 'unreachable', status: 503, viaResponses: true, message: expect.stringContaining('Try again') });
   });
 
   it('a search for a replacement model goes on to the next model after a throttled Responses route', async () => {
@@ -350,6 +350,26 @@ describe('a refusal on the Responses route is no verdict on the key or on the mo
       .mockResolvedValueOnce(reply(200));
     const found = await firstAnswering({ kind: 'openai', apiKey: 'fixture', withTool: true }, ['first', 'second'], undefined);
     expect(found).toEqual({ ok: true, model: 'second' });
+  });
+
+  it.each([[429, 'busy'], [529, 'busy'], [503, 'unreachable']])('a search that finds no model to answer ends on a Responses %s (%s), never on "other"', async (status, reason) => {
+    post.mockReset().mockImplementation(async (target: { url: URL }) => (target.url.pathname.endsWith('/responses') ? reply(status) : chatRefusal));
+    expect(await firstAnswering({ kind: 'openai', apiKey: 'fixture', withTool: true }, ['first', 'second'], undefined)).toMatchObject({ ok: false, reason });
+    // ...and both models were asked: one throttled model stops nothing
+    expect(post.mock.calls.filter(([target]) => target.url.pathname.endsWith('/responses'))).toHaveLength(2);
+  });
+
+  it('a throttled Responses route after another model’s 403 still ends the search as busy: whether that model would have answered is not known', async () => {
+    post.mockReset()
+      .mockResolvedValueOnce(reply(403, 'organization not verified'))
+      .mockResolvedValueOnce(chatRefusal).mockResolvedValueOnce(reply(429));
+    expect(await firstAnswering({ kind: 'openai', apiKey: 'fixture', withTool: true }, ['first', 'second'], undefined)).toMatchObject({ ok: false, reason: 'busy' });
+  });
+
+  it('a chat-route busy answer still ends the search at once (the provider is busy for every model)', async () => {
+    post.mockReset().mockResolvedValue(reply(429));
+    expect(await firstAnswering({ kind: 'openai', apiKey: 'fixture', withTool: true }, ['first', 'second'], undefined)).toMatchObject({ ok: false, reason: 'busy' });
+    expect(post).toHaveBeenCalledTimes(1);
   });
 
   it('the same answers on the chat route itself are still verdicts', async () => {

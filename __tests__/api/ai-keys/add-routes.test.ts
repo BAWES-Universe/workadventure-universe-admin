@@ -437,6 +437,18 @@ describe('POST /api/me/ai-keys with no model picked (#575)', () => {
     expect(provider.create).not.toHaveBeenCalled();
   });
 
+  it('a model that was only throttled on its Responses route also stops an earlier tiny-request refusal from being saved (Opus on c73c5d86)', async () => {
+    models.mockResolvedValue({ ok: true, models: ['a', 'b'], facts: {} });
+    chat
+      .mockResolvedValueOnce({ ok: false, reason: 'request', message: 'a chat call to a failed (400).' })
+      .mockResolvedValueOnce({ ok: false, reason: 'request', message: 'a chat call to a failed (400).' })
+      .mockResolvedValueOnce({ ok: false, reason: 'busy', status: 429, viaResponses: true, message: 'OpenAI is busy right now. Try again in a moment.' });
+    const response = await post({ kind: 'openai', apiKey: 'sk-abcdef4f2a' });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'OpenAI is busy right now. Try again in a moment.' });
+    expect(provider.create).not.toHaveBeenCalled();
+  });
+
   it('saves nothing, and says out of credit, when the only other model refused just the tiny request', async () => {
     models.mockResolvedValue({ ok: true, models: ['a', 'b'], facts: {} });
     chat
