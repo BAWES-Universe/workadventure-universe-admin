@@ -913,7 +913,14 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     });
     // Becoming "Just you" is more than a word in a column: its files move first (see makeJustYou)
     if (data.openScope === 'me' && !isJustYou(artifact)) {
-      await makeJustYou(artifact, data.changeScope, ctx);
+      try {
+        await makeJustYou(artifact, data.changeScope, ctx);
+      } catch (error) {
+        // Only who may ask for changes or the published version moved between the read and the write: read it again, as the other ways of
+        // sharing do. A new version or another sharing in that moment keeps the answer it always had (409, asked again by the person)
+        if (error instanceof ArtifactError && error.code === 'stale_scope') continue;
+        throw error;
+      }
       wrote();
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
@@ -923,7 +930,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       try {
         await moveFiles(artifact, ctx, data);
       } catch (error) {
-        if (error instanceof ArtifactError && error.code === 'stale_version') continue;
+        if (error instanceof ArtifactError && (error.code === 'stale_version' || error.code === 'stale_scope')) continue;
         // The change was made; only the removal of the old files was refused, and they stay listed for the next tidy-up
         if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
       }
@@ -979,7 +986,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
           await tx.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
         });
       } catch (error) {
-        if (error instanceof ArtifactError && error.code === 'stale_version') continue;
+        if (error instanceof ArtifactError && (error.code === 'stale_version' || error.code === 'stale_scope')) continue;
         // It is published: only the removal of the old files was refused, and they stay listed for the next tidy-up
         if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
       }
@@ -1039,7 +1046,7 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     try {
       await moveFiles(artifact, ctx, { publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, updatedAt: artifact.updatedAt });
     } catch (error) {
-      if (error instanceof ArtifactError && error.code === 'stale_version') continue;
+      if (error instanceof ArtifactError && (error.code === 'stale_version' || error.code === 'stale_scope')) continue;
       // It is unpublished: only the removal of the old files was refused. They stay listed and every tidy-up tries again (and so does
       // asking again, above), so the owner is not told it failed
       if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
@@ -1152,7 +1159,13 @@ async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.Artif
         where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
         data,
       });
-      if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
+      if (moved.count !== 1) {
+        // Nothing but who may ask for changes or the published version differs from what was read: the caller may simply read again
+        const otherwiseSame = await tx.artifact.count({
+          where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
+        });
+        throw new ArtifactError(otherwiseSame === 1 ? 'stale_scope' : 'stale_version', 409, 'It changed at the same moment; try again.');
+      }
       if (inStep) await inStep(tx);
       // Whatever `data` changed (unpublishing, "Just you", sharing another way, publishing over an older link) moves its Discover listing in the same step
       await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now: ctx.now });
