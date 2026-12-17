@@ -153,6 +153,18 @@ it('honors host before legacy URL and uses the regional ingest host by default',
   ]);
 });
 
+it.each(['http://collector.example', 'ftp://collector.example', 'collector.example', '//collector.example', 'javascript:alert(1)'])(
+  'sends the key and the person digest nowhere but over https: %s sends nothing', async (host) => {
+    process.env.POSTHOG_HOST = host;
+    captureArtifact({ ...app, name: 'artifact_published' }, userId);
+    delete process.env.POSTHOG_HOST;
+    process.env.POSTHOG_URL = host;
+    captureArtifact({ ...app, name: 'artifact_published' }, userId);
+    await turn();
+    expect(fetchMock).not.toHaveBeenCalled();
+  },
+);
+
 it('never retries a timeout, unreachable host or 500 and sends the next event after the deadline', async () => {
   const controller = new AbortController();
   const timeout = jest.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(controller.signal);

@@ -2,8 +2,9 @@
 /**
  * Dev only. Run with node scripts/dev-artifact-measurement.mjs using the dev
  * ADMIN_API_TOKEN as DEV_ADMIN_API_TOKEN and a test Brick's id as DEV_ARTIFACT_BOT_ID.
- * The two accounts below must already exist on dev. The owner needs nearby chat
- * access to the Brick. No model call, browser, PostHog API access or real chat.
+ * The two accounts below must already exist on dev. The owner (apps-owner@example.test) must OWN
+ * the test Brick: nearby chat access is not enough, creating an App through a Brick
+ * with no room is refused (HTTP 403) for anyone else. No model call, browser, PostHog API access or real chat.
  */
 import { randomUUID } from 'node:crypto';
 import https from 'node:https';

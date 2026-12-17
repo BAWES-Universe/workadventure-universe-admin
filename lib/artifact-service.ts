@@ -6,6 +6,7 @@ import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -905,9 +906,15 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       data.changeScope = input.changeScope;
     }
     if (Object.keys(data).length === 0) throw new ArtifactError('nothing_to_change', 422, 'Send who can open it, who can ask for changes, or both.');
+    // What this request wrote, as read with the write's own condition (the write below lands only on the openScope read here)
+    const wrote = () => observeCommit(artifact.id, {
+      kind: 'share', version: artifact.latestVersion, fromScope: artifact.openScope, toScope: data.openScope ?? artifact.openScope,
+      fromChange: artifact.changeScope, toChange: data.changeScope ?? artifact.changeScope,
+    });
     // Becoming "Just you" is more than a word in a column: its files move first (see makeJustYou)
     if (data.openScope === 'me' && !isJustYou(artifact)) {
       await makeJustYou(artifact, data.changeScope, ctx);
+      wrote();
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
     // An older link that showed every change handed out direct file addresses to everyone with it. Sharing another way ends that, so
@@ -920,6 +927,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
         // The change was made; only the removal of the old files was refused, and they stay listed for the next tidy-up
         if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
       }
+      wrote();
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
     // Only for who could open it when it was read. Its owner may have opened it to others from another window in this
@@ -932,6 +940,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       return written;
     });
     if (count !== 1) continue;
+    wrote();
     // "Just you" asked for again: it is not called done while the bucket still holds a file from before (see makeJustYou)
     if (data.openScope === 'me') await closeOldAddresses(artifact.id, ctx);
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
@@ -974,6 +983,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
         // It is published: only the removal of the old files was refused, and they stay listed for the next tidy-up
         if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
       }
+      observeCommit(artifact.id, { kind: 'publish', version: row.number });
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
     // Only while it is still shared the way it was read: its owner may have made it "Just you" from another window in this
@@ -993,6 +1003,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
       return true;
     });
     if (!landed) continue;
+    observeCommit(artifact.id, { kind: 'publish', version: row.number });
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
   }
   throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
@@ -1033,6 +1044,8 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
       // asking again, above), so the owner is not told it failed
       if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
     }
+    // Past the no-op check above, so either a version was published or the link showed every change (its latest)
+    observeCommit(artifact.id, { kind: 'unpublish', version: artifact.publishedVersion ?? artifact.latestVersion });
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
   }
   throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');

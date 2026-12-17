@@ -14,8 +14,18 @@ interface Before {
   followsLatest?: boolean;
 }
 
+/**
+ * What this request itself wrote, noted by the service at the moment its write succeeded. Reading the App again afterwards can show another
+ * request's later change (a second publish, a reversal), so a sharing, publication or withdrawal is described from this, never from the reload.
+ */
+export type Commit =
+  | { kind: 'share'; version: number; fromScope: string; toScope: string; fromChange: string; toChange: string }
+  | { kind: 'publish'; version: number }
+  | { kind: 'unpublish'; version: number };
+
 export interface Observation {
   id: string;
+  committed?: Commit;
   /** The request carried Do Not Track or Global Privacy Control: nothing is sent to PostHog for it. */
   optedOut?: boolean;
   before?: Before;
@@ -36,4 +46,10 @@ export function observeCheck(app: ArtifactRules & { id?: string; latestVersion?:
     publishedVersion: app.publishedVersion,
     followsLatest: app.followsLatest,
   };
+}
+
+/** Called by the service right after its own write lands. Nothing is noted for a request that wrote nothing. */
+export function observeCommit(id: string, commit: Commit) {
+  const scope = checks.getStore();
+  if (scope && scope.id === id) scope.committed = commit;
 }
