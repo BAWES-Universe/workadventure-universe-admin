@@ -297,32 +297,35 @@ it('bounds the anonymous stream too and recovers space after an interval', async
   expect(accepted).toHaveBeenCalledTimes(257);
 });
 
-it('keeps self-issued guest tokens from using up the room of other receipts, or of other Apps', async () => {
+it('keeps self-issued public receipts, with or without an invented session, from using up the room of game receipts or of other Apps', async () => {
   const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
-  // One App's guests: at most 32 in an interval, however many tokens a script mints.
+  // One App's public receipts: at most 32 in an interval, however many tokens a script mints, and a session id it made up changes nothing.
   const flooded = opening();
-  for (let i = 0; i < 100; i++) await send(flooded.artifactId, page({ ...flooded, openingId: randomUUID() }), browser);
-  expect(accepted).toHaveBeenCalledTimes(32);
-  // Guests of other Apps fill the rest of the guests' share (256 in all) and no more.
+  for (let i = 0; i < 100; i++) {
+    const invented = i % 2 ? `orb_sess_v2_${i.toString(16).padStart(2, '0').repeat(32)}` : null;
+    await send(flooded.artifactId, page({ ...flooded, openingId: randomUUID() }, invented), { ...browser, ...(invented && { authorization: `Bearer ${invented}` }) });
+  }
+  expect(account.mock.calls.length + current.mock.calls.length).toBeLessThanOrEqual(32);
+  const forgedAccepted = accepted.mock.calls.length;
+  expect(forgedAccepted).toBeLessThanOrEqual(32);
+  accepted.mockClear();
+  // Public receipts of other Apps fill the rest of the public share (256 in all) and no more.
   for (let i = 0; i < 300; i++) {
     const other = opening();
     await send(other.artifactId, page(other), browser);
   }
-  expect(accepted).toHaveBeenCalledTimes(256);
+  // The 32 the flooded App was allowed (invented sessions included) are part of the 256.
+  expect(accepted.mock.calls.length).toBe(256 - 32);
   accepted.mockClear();
-  // A game receipt and a signed-in public receipt still get through while the guests' share is spent.
+  // A game receipt still gets through while the public share is spent.
   const played = opening();
   await send(played.artifactId, game(played));
   expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ surface: 'game', openingId: played.openingId }));
-  const { sessionId } = await sessionStore.createSession({ userId: user.id, uuid: user.uuid, email: user.email, name: null, tags: [] });
-  const seen = opening();
-  await send(seen.artifactId, page(seen, sessionId), { ...browser, authorization: `Bearer ${sessionId}` });
-  expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ surface: 'public', viewer: 'person', openingId: seen.openingId }));
-  expect(accepted).toHaveBeenCalledTimes(2);
+  expect(accepted).toHaveBeenCalledTimes(1);
   // The next interval hands every share back.
   clock.mockReturnValue(Date.now() + 5000);
   await send(flooded.artifactId, page({ ...flooded, openingId: randomUUID() }), browser);
-  expect(accepted).toHaveBeenCalledTimes(3);
+  expect(accepted).toHaveBeenCalledTimes(2);
 });
 
 it.each([['dnt', '1'], ['sec-gpc', '1']])('sends the visitor\'s %s opt-out on to the export, on both surfaces', async (key, value) => {

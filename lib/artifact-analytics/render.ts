@@ -59,9 +59,10 @@ export function issuePublicRender(open: Opening & { sessionId: string | null }):
 
 // Admit at most one OpenTelemetry batch per interval per process before session or database work.
 // https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#L1167-L1174
-// Anyone can fetch /a/:id and be handed a receipt, so anonymous receipts are self-issued. They have their own, smaller share of the batch
-// (and a smaller one still for each App), so a flood of them can use up only that share: receipts from a game (an Orbit service token) or a
-// signed-in session always keep room, and a flood on one App cannot crowd out guests of another.
+// Anyone can fetch /a/:id and be handed a receipt, for a session id they invented too: a public receipt names its session before anything
+// has checked it, so every public receipt, with a session or without, is the unauthenticated kind. They have their own, smaller share of the
+// batch (and a smaller one still for each App), so a flood of them can use up only that share. Receipts from a game, which carry an Orbit
+// service token that has been checked, always keep room, and a flood on one App cannot crowd out the public receipts of another.
 const BATCH = 512;
 const ANONYMOUS_BATCH = 256;
 const ANONYMOUS_PER_APP = 32;
@@ -87,7 +88,7 @@ function admit(open: Opening, host: Host, now: number): boolean {
     release(slot);
   }
   if (recent.size >= BATCH) return false;
-  const anonymous = host.surface === 'public' && host.sessionId === null;
+  const anonymous = host.surface === 'public';
   if (anonymous && (anonymousTotal >= ANONYMOUS_BATCH || (anonymousPerApp.get(open.artifactId) ?? 0) >= ANONYMOUS_PER_APP)) return false;
   // One report for this viewer and version in the interval. A public guest has no identity beyond this opening.
   const viewer = host.surface === 'game' ? host.person.identifier : host.sessionId;

@@ -17,10 +17,18 @@ const paint = () => {
   for (const task of tasks) task(0);
 };
 const settle = () => { paint(); paint(); };
+// What the frame's current document says its address is: the one asked for, an address it moved to, or unreadable (another origin).
+let where: string | 'unreadable' = url;
 const mount = (markdown = false, opening = receipt) => {
   const app = markdown ? { ...view, kind: 'markdown' as const, content: '# Hi', url: null } : view;
   const { container, unmount } = render(<PublicArtifact view={app} artifactId="demo" opening={opening} universeUrl="https://universe.example.test" />);
   const frame = container.querySelector('iframe')!;
+  if (!markdown) {
+    Object.defineProperty(frame, 'contentWindow', {
+      configurable: true,
+      get: () => ({ get location() { if (where === 'unreadable') throw new DOMException('Blocked a frame', 'SecurityError'); return { href: where }; } }),
+    });
+  }
   return { container, frame, unmount };
 };
 let navigation: string;
@@ -32,6 +40,7 @@ beforeEach(() => {
   global.fetch = sent.mockReset().mockResolvedValue({});
   resources.mockReset().mockReturnValue([entry]);
   navigation = 'navigate';
+  where = url;
   activationStart = 0;
   visible = 'visible';
   ready = 'interactive';
@@ -90,7 +99,15 @@ it.each([
   resources.mockReturnValue(values);
   const { frame } = mount();
   fireEvent.load(frame);
-  window.dispatchEvent(new MessageEvent('message', { source: frame.contentWindow, data: { rendered: true, artifactHeight: 100 } }));
+  window.dispatchEvent(new MessageEvent('message', { data: { rendered: true, artifactHeight: 100 } }));
+  settle();
+  expect(sent).not.toHaveBeenCalled();
+});
+
+it.each([['replaced itself before its first load', url + 'replacement'], ['moved to another origin', 'unreadable']])('never counts a frame that %s, although the original address answered 200', (_, current) => {
+  where = current;
+  const { frame } = mount();
+  fireEvent.load(frame);
   settle();
   expect(sent).not.toHaveBeenCalled();
 });

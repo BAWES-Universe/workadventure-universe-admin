@@ -36,15 +36,17 @@ Use `POSTHOG_API_KEY` and `POSTHOG_HOST` (legacy `POSTHOG_URL`, then the EU inge
 
 ## Limits on what a page load can write
 
-Anyone can load `/a/:id` and be handed a receipt, so the numbers behind guests can be inflated by a script. Guest counts show that a client followed the protocol, not that a person looked, and nothing that ranks should rest on them: count distinct accounts. Orbit bounds what a script can store, in the database, so every process shares the one budget (constants in [facts.ts](../../lib/artifact-analytics/facts.ts)):
+Anyone can load `/a/:id` and be handed a receipt, so the numbers behind guests can be inflated by a script. Guest counts show that a client followed the protocol, not that a person looked, and nothing that ranks should rest on them: count distinct accounts. Orbit bounds what a script can store, in the database, so every process shares the one budget (constants in [facts.ts](../../lib/artifact-analytics/facts.ts)): A signed-in viewer's receipt is self-reported in the same way: the page issues it before the browser checks the frame, and Orbit verifies the receipt and the account, not that the frame was drawn. What stands between a script and the numbers is the account (a real, non-guest one is needed) and the one-per-hour limit below.
 
-- At most 120 opening rows per App version in any one minute. The surplus is not stored (PostHog still counts the opening).
+- At most 120 opening rows per App version in any one minute, whether a page load or a receipt for an opening that was never stored would write the row (a receipt for a stored opening only updates it). The surplus is not stored (PostHog still counts the opening).
 - At most 60 verified guest renders per App version in any one minute.
 - One verified render per account per App version per hour, even from new openings. A second render by the same account adds nothing to "how many different people saw this", and each one would move the App's last verified render time.
 - An opening that never rendered is deleted after 30 days (an hourly, bounded sweep run by whichever process writes). It can no longer become evidence, because its receipt lives 10 minutes. Rendered openings, shares, publications and copies are the record and stay.
-- The receipt budget (512 per 5 seconds per process) keeps 256 of them for receipts that are not anonymous, and gives anonymous ones 256 in all and 32 per App. A script minting guest receipts can use up only the guests' share of one App.
+- The receipt budget (512 per 5 seconds per process) keeps 256 of them for game receipts, whose Orbit service token has been checked. Every public receipt, with a session id or without, is unauthenticated until Orbit looks the session up, so it shares the other 256 and gets 32 per App. A script minting public receipts, or inventing sessions, can use up only the public share of one App.
 
 `eraseFactsOfPerson(userId)` deletes every fact that names an Orbit account. Account deletion must call it, and ask PostHog to delete the person whose `distinct_id` is `HMAC(userId)` (see `personHash`). Orbit has no account deletion today, so nothing calls it yet.
+
+The limits are enforced in the database. Each write that spends a limit runs in one transaction that first takes a transaction-level advisory lock for its App version (`pg_advisory_xact_lock`), so two Orbit workers cannot both read a budget as unspent before either has written. A single statement is not enough at PostgreSQL's default isolation level.
 
 ## Do Not Track
 
@@ -115,6 +117,6 @@ A single statement handles either arrival order. A verified receipt may reach Or
 
 ### Coverage limits
 
-The parent checks a visible draw and positive load evidence. A public Markdown document uses its existing policy-pinned layout measurement. The game checks the rendered document or a decoded SVG image with an HTTP success for that load. A frame's load callback alone fires on errors too. A URL frame needs one matching browser resource entry with a successful status. Chromium can hide that status for cross-origin HTML and SVG frames, including successful responses from the separate files host. Such visits remain opens with unknown render status. This can materially undercount Apps. Do not interpret an unmatched opening as a failed page or compare formats without checking coverage.
+The parent checks a visible draw and positive load evidence. A public Markdown document uses its existing policy-pinned layout measurement. The game checks the rendered document or a decoded SVG image with an HTTP success for that load. A frame's load callback alone fires on errors too. A URL frame needs one matching browser resource entry with a successful status, and its current document must still be the address that was asked for: an App that replaces itself before its first load makes the replacement fire that load, so it is not counted (nor is a frame that moved to another origin). A server redirect also fails this check and is not counted. Chromium can hide that status for cross-origin HTML and SVG frames, including successful responses from the separate files host. Such visits remain opens with unknown render status. This can materially undercount Apps. Do not interpret an unmatched opening as a failed page or compare formats without checking coverage.
 
 [The database tests](../../__tests__/migrations/artifact-facts.test.ts) run the migrations on disposable PGlite and check both write orders, ownership, missing evidence and distinct people across multiple days. The [endpoint tests](../../__tests__/api/artifacts/artifact-render.test.ts) and [public host tests](../../__tests__/components/public-artifact-render.test.tsx) cover the trust boundary and exclusions.

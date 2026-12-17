@@ -72,6 +72,10 @@ describe('Apps on a migrated database with no PostHog key', () => {
     expect(report.limits.otherApp).toBe(1);
   });
 
+  it('holds a receipt that would create an opening row to the opening budget, and still updates a stored one', () => {
+    expect(report.limits.receiptCap).toEqual({ created: false, stored: true, rows: OPEN_ROWS_PER_MINUTE });
+  });
+
   it('accepts a guest\'s verified render only up to the minute\'s budget for the App version', () => {
     expect(report.limits.anonymous.filter(Boolean)).toHaveLength(ANONYMOUS_RENDERS_PER_MINUTE);
     expect(report.limits.anonymous.slice(ANONYMOUS_RENDERS_PER_MINUTE)).toEqual([false, false, false, false, false]);
@@ -80,6 +84,12 @@ describe('Apps on a migrated database with no PostHog key', () => {
 
   it('accepts one verified render per account per App version per hour, and a different account or a later hour again', () => {
     expect(report.limits.account).toEqual({ first: true, again: false, otherPerson: true, afterAnHour: true });
+  });
+
+  it('holds every shared limit across separate workers racing at once (real Postgres only)', () => {
+    // PGlite has one session, so there is nothing to race: the database tests workflow runs this on a real server.
+    if (!report.limits.race) return;
+    expect(report.limits.race).toEqual({ verified: 1, guests: ANONYMOUS_RENDERS_PER_MINUTE, rows: OPEN_ROWS_PER_MINUTE });
   });
 
   it('deletes openings that never rendered after the retention period, and nothing that is a record', () => {
@@ -130,7 +140,9 @@ it('drops when the isolated writer is full and never retries a failed write', as
 it('looks for old unrendered openings at most once an hour, in this process', async () => {
   const target = globalThis as typeof globalThis & { artifactFactsPool?: unknown };
   const query = jest.fn().mockResolvedValue({ rowCount: 0 });
-  target.artifactFactsPool = { query, waitingCount: 0, totalCount: 0, idleCount: 0 };
+  // An opening is written in a transaction that takes the App version's lock first
+  const connect = jest.fn().mockResolvedValue({ query, release: jest.fn() });
+  target.artifactFactsPool = { query, connect, waitingCount: 0, totalCount: 0, idleCount: 0 };
   const open = (n: number) => recordFact({ name: 'artifact_opened', artifactId: 'app', version: 1, openingId: `0000000${n}-0000-4000-8000-000000000000`, surface: 'public', viewer: 'guest' }, null, Date.now());
   try {
     await open(1);

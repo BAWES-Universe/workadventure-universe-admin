@@ -35,14 +35,19 @@ let nextSweepAt = 0;
 const DEADLINE_MS = 10_000;
 const shared = globalThis as typeof globalThis & { artifactFactsPool?: Pool };
 
-async function write(sql: string, values: unknown[]): Promise<boolean> {
-  return (await run(sql, values)) === 1;
+async function write(sql: string, values: unknown[], lockKey?: string, via?: Pool): Promise<boolean> {
+  return (await run(sql, values, lockKey, via)) === 1;
 }
 
-async function run(sql: string, values: unknown[]): Promise<number | null> {
+/**
+ * lockKey makes a quota check and the write that spends it one step across every Orbit worker: both run in one transaction that first takes
+ * a transaction-level advisory lock on the key. A check and a write in one statement are not enough at READ COMMITTED, because two workers
+ * each read before either one's insert is visible. Writes with no quota need no key. via is only for tests that stand in for other workers.
+ */
+async function run(sql: string, values: unknown[], lockKey?: string, via?: Pool): Promise<number | null> {
   try {
-    if (!process.env.DATABASE_URL) return null;
-    const pool = shared.artifactFactsPool ??= new Pool({
+    if (!process.env.DATABASE_URL && !via) return null;
+    const pool = via ?? (shared.artifactFactsPool ??= new Pool({
       connectionString: process.env.DATABASE_URL,
       max: 1,
       connectionTimeoutMillis: DEADLINE_MS,
@@ -51,14 +56,30 @@ async function run(sql: string, values: unknown[]): Promise<number | null> {
       allowExitOnIdle: true,
     }).on('error', () => {
       // pg removes disconnected idle clients. Never forward driver errors, which can contain private values.
-    });
+    }));
     if (pool.waitingCount + pool.totalCount - pool.idleCount >= MAX_PENDING) return null;
-    return (await pool.query(sql, values)).rowCount;
+    if (lockKey === undefined) return (await pool.query(sql, values)).rowCount;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [lockKey]);
+      const { rowCount } = await client.query(sql, values);
+      await client.query('COMMIT');
+      return rowCount;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
   } catch {
     // No retry or fallback onto Orbit's request pool, even on an older database during a rollout.
     return null;
   }
 }
+
+// One lock per App version: every quota below is per App version (or narrower), so one key covers them all.
+const lockOf = (artifactId: string, version: number) => `artifact-facts:${artifactId}:${version}`;
 
 /**
  * Deletes openings that never rendered and are older than RETENTION_DAYS, a bounded number per call. Rendered openings, shares, publications
@@ -99,7 +120,7 @@ function sweepSometimes(): void {
 }
 
 /** Called after the response. The viewer is always the Orbit account, never a guest identifier or a Brick id. */
-export async function recordFact(event: ArtifactEvent, userId: string | null, occurredAt: number): Promise<void> {
+export async function recordFact(event: ArtifactEvent, userId: string | null, occurredAt: number, via?: Pool): Promise<void> {
   if (!('artifactId' in event)) return;
   const at = new Date(occurredAt).toISOString();
   const base = [event.artifactId, event.version, userId, at];
@@ -115,6 +136,7 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
                     AND occurred_at > $5::timestamp - interval '1 minute' AND occurred_at <= $5::timestamp) < $8::int
            ON CONFLICT (id) DO NOTHING`,
         [event.openingId, event.artifactId, event.version, person, at, event.surface, event.viewer, OPEN_ROWS_PER_MINUTE],
+        lockOf(event.artifactId, event.version), via,
       );
       return;
     }
@@ -147,7 +169,7 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
  * Both use the same primary key. Only the first matching receipt can fill an empty render time. The same statement
  * checks the live version and account, and moves the per-App time forward only for a signed-in non-owner.
  */
-export async function acceptRender(opening: Opening): Promise<boolean> {
+export async function acceptRender(opening: Opening, via?: Pool): Promise<boolean> {
   const guest = opening.viewer === 'guest' && opening.userId === null;
   if (!guest && !(opening.viewer === 'person' && opening.userId)) return false;
   return write(
@@ -164,6 +186,13 @@ export async function acceptRender(opening: Opening): Promise<boolean> {
          ))
          -- A receipt lives 10 minutes, so a render in the last minute or hour belongs to an opening at most 11 or 70 minutes old.
          -- Searching only that part of the (artifact, version, time) index keeps this cheap however many rows the App has.
+         -- A row this receipt creates (its opening was never stored) counts against the same opening budget as any other opening row.
+         -- An opening row that exists is only updated, whatever the budget.
+         AND (EXISTS (SELECT 1 FROM artifact_facts e WHERE e.id = $1) OR (
+           SELECT count(*) FROM artifact_facts o
+           WHERE o.artifact_id = $2 AND o.version = $3 AND o.action = 'open'
+             AND o.occurred_at > $5::timestamp - interval '1 minute' AND o.occurred_at <= $5::timestamp
+         ) < $9::int)
          AND ($4::text IS NOT NULL OR (
            SELECT count(*) FROM artifact_facts g
            WHERE g.artifact_id = $2 AND g.version = $3 AND g.occurred_at > CURRENT_TIMESTAMP AT TIME ZONE 'UTC' - interval '11 minutes'
@@ -190,6 +219,7 @@ export async function acceptRender(opening: Opening): Promise<boolean> {
          GREATEST(r.last_verified_non_owner_render_at, EXCLUDED.last_verified_non_owner_render_at)
      )
      SELECT artifact_id FROM accepted`,
-    [opening.openingId, opening.artifactId, opening.version, opening.userId, new Date(opening.openedAt).toISOString(), opening.surface, opening.viewer, ANONYMOUS_RENDERS_PER_MINUTE],
+    [opening.openingId, opening.artifactId, opening.version, opening.userId, new Date(opening.openedAt).toISOString(), opening.surface, opening.viewer, ANONYMOUS_RENDERS_PER_MINUTE, OPEN_ROWS_PER_MINUTE],
+    lockOf(opening.artifactId, opening.version), via,
   );
 }

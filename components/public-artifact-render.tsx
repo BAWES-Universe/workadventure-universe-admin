@@ -25,6 +25,14 @@ function succeeded(frame: HTMLIFrameElement, markdown: boolean): boolean {
     return frame.hasAttribute('srcdoc') && !!frame.style.getPropertyValue('--document-height');
   }
   if (!frame.src) return false;
+  // Only for the document that was asked for. An App that replaced itself before its first load makes the replacement fire that load, and the
+  // original's 200 entry would still be there. A same-origin frame (the only one whose status is readable) shows its current address; a frame
+  // that moved to another origin throws, which is also "not the document that was asked for".
+  try {
+    if (frame.contentWindow?.location.href !== frame.src) return false;
+  } catch {
+    return false;
+  }
   const files = (performance.getEntriesByName(frame.src, 'resource') as PerformanceResourceTiming[])
     .filter((entry) => entry.name === frame.src && entry.initiatorType === 'iframe');
   return files.length === 1 && files[0].responseStatus === 200;

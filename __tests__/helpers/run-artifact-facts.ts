@@ -1,11 +1,11 @@
 // Run the same SQL as production, with every migration applied to a disposable Postgres: PGlite by default, or the real server in CREDIT_BOOKS_PG (the database tests workflow sets it).
 // PGlite loads modules dynamically, so Jest starts this file as a separate process.
 import { randomUUID } from 'node:crypto';
-import type { Pool } from 'pg';
+import { Pool } from 'pg';
 import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { NextRequest } from 'next/server';
-import { acceptRender, eraseFactsOfPerson, sweepFacts, ANONYMOUS_RENDERS_PER_MINUTE, OPEN_ROWS_PER_MINUTE, RETENTION_DAYS, type Opening } from '@/lib/artifact-analytics/facts';
+import { acceptRender, eraseFactsOfPerson, recordFact, sweepFacts, ANONYMOUS_RENDERS_PER_MINUTE, OPEN_ROWS_PER_MINUTE, RETENTION_DAYS, type Opening } from '@/lib/artifact-analytics/facts';
 import { recordArtifact } from '@/lib/artifact-analytics/record';
 import { startTestDatabase } from './credit-books-db';
 
@@ -53,7 +53,7 @@ async function routeProof(pool: Pool) {
 }
 
 // Volume limits, retention and erasure, with openings made now (the limits look at the last minutes and hour).
-async function volumeLimits(pool: Pool) {
+async function volumeLimits(pool: Pool, workers: { url: string } | null) {
   const now = () => Math.floor(Date.now() / 1000) * 1000;
   const rows = async (where: string, ...values: unknown[]) => Number((await pool.query(`SELECT count(*)::int AS n FROM artifact_facts WHERE ${where}`, values)).rows[0].n);
   // Page loads: a flood of guest openings writes at most OPEN_ROWS_PER_MINUTE rows for one App version in a minute, and the next minute is open again.
@@ -65,6 +65,17 @@ async function volumeLimits(pool: Pool) {
   // Another App is not slowed by it.
   await recordOpen(opening({ viewer: 'guest', userId: null, surface: 'public', openedAt: at }));
   const otherApp = await rows("artifact_id = 'app' AND occurred_at = $1", new Date(at).toISOString());
+
+  // A receipt that would CREATE an opening row is held to the same budget; one whose opening row is stored is only updated, whatever the budget.
+  const longAgo = now() - 3 * 3_600_000;
+  const guestOpen = (values: Partial<Opening> = {}) => opening({ viewer: 'guest', userId: null, surface: 'public', version: 2, openedAt: longAgo, ...values });
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 30; i++) await recordOpen(guestOpen());
+  const storedId = (await pool.query("SELECT id FROM artifact_facts WHERE artifact_id = 'app' AND version = 2 AND occurred_at = $1 LIMIT 1", [new Date(longAgo).toISOString()])).rows[0].id;
+  const receiptCap = {
+    created: await acceptRender(guestOpen()),
+    stored: await acceptRender(guestOpen({ openingId: storedId })),
+    rows: await rows("artifact_id = 'app' AND version = 2 AND occurred_at = $1", new Date(longAgo).toISOString()),
+  };
 
   // Guests' verified renders: ANONYMOUS_RENDERS_PER_MINUTE per App version in a minute, then refused.
   const anonymous: boolean[] = [];
@@ -99,10 +110,38 @@ async function volumeLimits(pool: Pool) {
   const named = await rows("user_id = 'extra2'");
   const erased = await eraseFactsOfPerson('extra2');
   const erasure = { named, erased, left: await rows("user_id = 'extra2'"), others: await rows("user_id = 'extra'") };
-  return { flooded, nextMinute, otherApp, anonymous, guestRenders, account, retention, erasure };
+  return { flooded, nextMinute, otherApp, receiptCap, anonymous, guestRenders, account, retention, erasure, race: workers ? await races(pool, workers.url) : null };
 }
 
-async function scenarios(pool: Pool) {
+// Separate Orbit workers, each with its own connection, all at once. The shared limits must hold across them: a check and the write
+// that spends it cannot be read by two workers before either has written. PGlite has one session, so this runs on a real Postgres only.
+async function races(pool: Pool, url: string) {
+  await pool.query(`
+    INSERT INTO artifacts (id, owner_id, maker_bot_id, maker_name, title, kind, open_scope, latest_version, updated_at)
+    VALUES ('raced-a', 'maker', 'builder', 'Builder', 'Race', 'app', 'link', 1, now()), ('raced-b', 'maker', 'builder', 'Builder', 'Race', 'app', 'link', 1, now());
+    INSERT INTO artifact_versions (id, artifact_id, number, file_key, size_bytes) VALUES ('ra1', 'raced-a', 1, 'ra', 1), ('rb1', 'raced-b', 1, 'rb', 1);
+    INSERT INTO users (id, uuid, is_guest, updated_at) VALUES ('racer', 'racer-uuid', false, now());`);
+  const workers = Array.from({ length: 8 }, () => new Pool({ connectionString: url, max: 1 }));
+  const at = Math.floor(Date.now() / 1000) * 1000 - 1000;
+  const spread = <T,>(count: number, work: (worker: Pool, index: number) => Promise<T>) =>
+    Promise.all(Array.from({ length: count }, (_, index) => work(workers[index % workers.length], index)));
+  try {
+    // One account, eight new openings of one App version at once: one verified render.
+    const person = await spread(8, (worker) => acceptRender(opening({ artifactId: 'raced-a', userId: 'racer', surface: 'public', openedAt: at }), worker));
+    // Ninety guests at once: the guests' budget, no more.
+    const guests = await spread(ANONYMOUS_RENDERS_PER_MINUTE + 30, (worker) => acceptRender(opening({ artifactId: 'raced-b', viewer: 'guest', userId: null, surface: 'public', openedAt: at }), worker));
+    // A flood of page loads at once: the opening budget, no more (the guests above are inside it).
+    await spread(OPEN_ROWS_PER_MINUTE + 60, (worker) => recordFact({
+      name: 'artifact_opened', artifactId: 'raced-b', version: 1, openingId: randomUUID(), surface: 'public', viewer: 'guest',
+    }, null, at, worker));
+    const rows = Number((await pool.query("SELECT count(*)::int AS n FROM artifact_facts WHERE artifact_id = 'raced-b' AND action = 'open'")).rows[0].n);
+    return { verified: person.filter(Boolean).length, guests: guests.filter(Boolean).length, rows };
+  } finally {
+    await Promise.all(workers.map((worker) => worker.end()));
+  }
+}
+
+async function scenarios(pool: Pool, workers: { url: string } | null = null) {
   await pool.query(`
     INSERT INTO users (id, uuid, is_guest, updated_at)
     VALUES ('maker', 'maker-uuid', false, now()), ('reader', 'reader-uuid', false, now()),
@@ -178,7 +217,7 @@ async function scenarios(pool: Pool) {
 
   const route = await routeProof(pool);
 
-  const limits = await volumeLimits(pool);
+  const limits = await volumeLimits(pool, workers);
 
   // A failure in either half of the write can never leave the other committed.
   await pool.query('DROP TABLE artifact_renders');
@@ -199,7 +238,7 @@ async function main() {
     process.env.DATABASE_URL = database.url;
     await recordArtifact({ name: 'artifact_published', ...app }, 'maker', openedAt);
     if (!shared.artifactFactsPool) throw new Error('No facts connection');
-    console.log(JSON.stringify(await scenarios(shared.artifactFactsPool)));
+    console.log(JSON.stringify(await scenarios(shared.artifactFactsPool, database.kind === 'postgres' ? { url: database.url } : null)));
   } finally {
     await shared.prisma?.$disconnect();
     await shared.artifactFactsPool?.end();
