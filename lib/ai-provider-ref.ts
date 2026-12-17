@@ -1,3 +1,7 @@
+import { createHash } from 'crypto';
+import { decryptApiKey } from '@/lib/encryption';
+import { allowKeyAttempt, probeChat, withinTime } from '@/lib/ai-key-models';
+import { kindInfo } from '@/lib/ai-key-kinds';
 import { prisma } from '@/lib/db';
 import { KEY_FOR_BOT_TEXT, checkKeyForBot, type BotForKey } from '@/lib/ai-key-pay';
 import { canCallTools, keyModels, modelFactsOf, noToolsWords } from '@/lib/ai-key-model-list';
@@ -58,16 +62,35 @@ export async function checkAiProviderRef(
 }
 
 /**
+ * What a live check of a Brick's model stood on: the key row it read and used. The save compares this with the key row it commits against, so a key
+ * edited meanwhile (its address moved in another tab, its key or kind swapped) never lets an approval for the old one stand.
+ */
+export interface ProbedKey {
+  keyId: string;
+  /** A one-way digest of the address, the sealed key and the kind: nothing secret is kept, and any change to one of them changes it. */
+  version: string;
+}
+
+/** The same digest for the columns a check reads, whether they come from the row read for the check or from the row read again at the save. */
+export function keyVersionOf(key: { endpoint: string | null; apiKeyEncrypted: string | null; kind: unknown }): string {
+  return createHash('sha256').update(JSON.stringify([key.endpoint ?? null, key.apiKeyEncrypted ?? null, typeof key.kind === 'string' ? key.kind : null])).digest('hex');
+}
+
+const settingsKind = (settings: unknown): unknown => (settings && typeof settings === 'object' && 'kind' in settings ? (settings as { kind: unknown }).kind : undefined);
+
+/**
  * A bot's own model on a person's key (#575), checked when a bot is saved with `aiModel`. Leaving it out, null (the key's
  * check model) and the model the bot already has on the same key are fine. Otherwise the bot must be on a person's key,
  * the person saving must own that key (the same rule as putting the bot on the key), and the model
  * must be one the key's provider lists, says can call tools, and the lend to the bot's universe allows.
  *
- * Returns an error message for the caller to send as a 400, or null when the model is acceptable.
+ * Returns an error message for the caller to send as a 400, or null when the model is acceptable. `onProbed` is told which key row a live
+ * check of a Brick's model stood on (see ProbedKey), for the save to compare at commit.
  */
 export async function checkBotModel(
   model: string | null | undefined,
-  context: BotContext & { ref: string | null; currentRef: string | null; currentModel: string | null }
+  context: BotContext & { ref: string | null; currentRef: string | null; currentModel: string | null },
+  onProbed?: (probed: ProbedKey) => void
 ): Promise<string | null> {
   if (model === undefined || model === null) return null;
   if (context.ref === context.currentRef && model === context.currentModel) return null;
@@ -82,12 +105,45 @@ export async function checkBotModel(
   const verdict = await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot: botOf(context) });
   if (!verdict.ok) return KEY_FOR_BOT_TEXT[verdict.reason];
   if (verdict.lendModels && !verdict.lendModels.includes(model)) return 'That model isn’t allowed in this universe. Pick one the key allows here.';
-  const list = await keyModels(key);
+  const startedAt = Date.now();
+  const kind = settingsKind(key.settings);
+  const brickInfo = context.roomId === null ? kindInfo(kind) : null;
+  // A Brick pick has one wait for the list, the address check and the chat probes. The list is shared with other callers, so giving up on it
+  // only stops waiting: the list itself is left running
+  // (a key whose kind is not known has no label and gets the shorter wait, then the same answer as below)
+  let list;
+  if (context.roomId === null) {
+    const waited = await withinTime(keyModels(key), (brickInfo?.group === 'own-computer' ? 120_000 : 30_000) - (Date.now() - startedAt));
+    if (!waited.done) return `${brickInfo?.label ?? 'This key'} didn’t answer. Try again in a moment.`;
+    list = waited.value;
+  } else {
+    list = await keyModels(key);
+  }
   if (!list.ok) return list.message;
   if (!list.models.includes(model)) return 'That model isn’t on this key’s list. Pick one it has.';
-  // Every bot reply offers tools, so a model the provider says calls none would never reply (#706)
   if (!canCallTools(modelFactsOf(key, model))) return noToolsWords(model);
-  return null;
+  // Only a changed pick for a personal Brick. Room bots still use the list and lend checks above.
+  if (context.roomId !== null) return null;
+  if (!allowKeyAttempt(context.actorId)) return 'Too many tries. Wait a minute and try again.';
+  const info = brickInfo;
+  if (!info) return 'This key’s type is not known.';
+  let apiKey: string | undefined;
+  try {
+    apiKey = key.apiKeyEncrypted ? decryptApiKey(key.apiKeyEncrypted) : undefined;
+  } catch {
+    return 'The saved key can’t be read. Add it again.';
+  }
+  // The check stands on this row as it was read: the save refuses to commit if the key is not the same by then
+  onProbed?.({ keyId: key.providerId, version: keyVersionOf({ endpoint: key.endpoint, apiKeyEncrypted: key.apiKeyEncrypted, kind }) });
+  const target = { startedAt, kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, ...(!list.listed ? { noList: true } : {}) };
+  const chat = await probeChat({ ...target, withTool: true });
+  if (chat.ok) return null;
+  if (chat.reason !== 'request') return chat.message;
+  // As in Edit key, a plain reply distinguishes a tool refusal from rejection of the tiny probe itself.
+  const plain = await probeChat(target);
+  if (plain.ok) return noToolsWords(model);
+  if (plain.reason !== 'request') return plain.message;
+  return list.listed ? null : chat.message;
 }
 
 /** Someone else's key: its model is its owner's to pick, as the key is theirs to put a bot on. */

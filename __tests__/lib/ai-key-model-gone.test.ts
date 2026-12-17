@@ -118,7 +118,7 @@ describe('moveBotOffGoneModel', () => {
     db.bot.findMany.mockResolvedValue([{ id: 'follower-1' }, { id: 'follower-2' }]);
     await moveBotOffGoneModel(key, 'b1');
     expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({
-      where: { providerId: 'key-1', ownerId: { not: null }, model: 'openai/gpt-5-mini' },
+      where: expect.objectContaining({ providerId: 'key-1', ownerId: { not: null }, model: 'openai/gpt-5-mini', endpoint: 'https://openrouter.ai/api/v1', apiKeyEncrypted: 'enc', settings: { path: ['kind'], equals: 'openrouter' } }),
       data: { model: 'deepseek/deepseek-v4-flash', settings: { kind: 'openrouter' }, supportsVision: null },
     });
     expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'maker' }, select: { id: true } });
@@ -397,8 +397,8 @@ describe('moveBotOffGoneModel, for a Brick', () => {
   it('takes the keys that hold its run, and its own key, before the Brick’s row, and clears the run in the same transaction as the move (CodeRabbit on #1100)', async () => {
     await moveBotOffGoneModel(key, brick.id);
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-    // The key lock names this Brick, the key it runs on and its owner
-    expect(lock.mock.calls[0].slice(1)).toEqual([brick.id, 'key-1', 'maker']);
+    // The key lock names this Brick, the key it runs on, no key a model was checked on (a move off a gone model checks none) and its owner
+    expect(lock.mock.calls[0].slice(1)).toEqual([brick.id, 'key-1', '', 'maker']);
     const move = db.bot.updateMany.mock.invocationCallOrder[0];
     expect(lock.mock.invocationCallOrder[0]).toBeLessThan(move);
     expect(raw.mock.invocationCallOrder[0]).toBeGreaterThan(move);
@@ -438,6 +438,46 @@ describe('moveBotOffGoneModel, for a Brick', () => {
     // It leaves the key, so its run of refusals on the key goes too
     expect(raw).toHaveBeenCalledTimes(1);
     expect(raw.mock.calls[0].slice(1)).toContain(brick.id);
+  });
+
+  describe('a newer choice of the Brick’s (CodeRabbit on #1129: the move is made on the number of choice it began on)', () => {
+    it('moves only while the Brick is on the same number of choice the decision read, so a save away and back during the asking leaves the newer choice alone', async () => {
+      db.bot.findUnique.mockResolvedValue({ ...brick, aiAssignmentRev: 7 });
+      // The owner saved the Brick away and back while the replacement was asked: the model and key are the same again, the number is not
+      db.bot.updateMany.mockImplementation(async ({ where }: { where: { aiAssignmentRev?: number } }) => ({ count: where.aiAssignmentRev === 9 ? 1 : 0 }));
+      expect(await moveBotOffGoneModel(key, brick.id)).toBe(true);
+      expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ aiAssignmentRev: 7 }) }));
+      expect(notice).not.toHaveBeenCalled();
+      expect(raw).not.toHaveBeenCalled();
+    });
+
+    it('does the same when the Brick goes to Universe AI', async () => {
+      chat.mockReset().mockResolvedValue(gone404);
+      db.bot.findUnique.mockResolvedValue({ ...brick, aiAssignmentRev: 7 });
+      await moveBotOffGoneModel(key, brick.id);
+      expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ aiAssignmentRev: 7 }), data: expect.objectContaining({ aiProviderRef: 'universe-ai' }) }));
+    });
+
+    it('decides nothing for a report of an earlier choice: the provider is not asked and nothing moves', async () => {
+      db.bot.findUnique.mockResolvedValue({ ...brick, aiAssignmentRev: 8 });
+      expect(await moveBotOffGoneModel(key, brick.id, 7)).toBe(true);
+      expect(chat).not.toHaveBeenCalled();
+      expect(db.bot.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('still decides a report of the choice it is on', async () => {
+      db.bot.findUnique.mockResolvedValue({ ...brick, aiAssignmentRev: 8 });
+      expect(await moveBotOffGoneModel(key, brick.id, 8)).toBe(true);
+      expect(db.bot.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not share one decision between reports of two different choices of the same Brick', async () => {
+      db.bot.findUnique.mockResolvedValue({ ...brick, aiAssignmentRev: 8 });
+      const [older, newer] = await Promise.all([moveBotOffGoneModel(key, brick.id, 7), moveBotOffGoneModel(key, brick.id, 8)]);
+      expect([older, newer]).toEqual([true, true]);
+      // the older report was dropped as stale, the newer one decided on its own
+      expect(db.bot.updateMany).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('tells nobody when the Brick had already left the key', async () => {

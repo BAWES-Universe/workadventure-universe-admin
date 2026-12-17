@@ -2853,6 +2853,11 @@ run('Discover listing core, in a real database', () => {
       // (The doubled quote: 'it''s' reads as two strings that touch, which hide the same text, so this case does not tell the `''` rule from its absence; it is kept for the reading of the statement, not as proof of the rule)
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE a IS 'it''s a $$ note; RESET lock_timeout;';\n${alter}`)).toEqual([]);
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE "a$$" IS 'x';\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
+      // `$tag$` inside an identifier is not a delimiter, whatever the letters before it are (PostgreSQL reads é$tag$ as ONE identifier, like e$tag$): what follows stays visible in both cases
+      for (const name of ['e$tag$', 'é$tag$', '日本$tag$', 'e1$tag$']) expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nSELECT 1 AS ${name};\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
+      // and a real dollar quote after such a name (a space between) still hides its body, with a non-ASCII tag too
+      // (the RESET stands at the START of a statement inside the body, so only the tag being read as a delimiter hides it)
+      expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nSELECT 1 AS é$tag$ , $é$ x;\nRESET lock_timeout;\n$é$;\n${alter}`)).toEqual([]);
       // a `--` or `/*` inside a string opens no comment
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCOMMENT ON TABLE a IS 'a -- b /* c';\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
       // tagged dollar quotes are bodies too, and a `$$` inside one with another tag is part of it
@@ -3787,6 +3792,40 @@ run('Discover listing core, in a real database', () => {
         expect(await listing(art(same.id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'cover_mismatch', heldReason: 'cover_mismatch', epoch: same.answered.epoch });
       });
 
+      it('5: the sweep clears the verdict of an off listing whose page was renamed during the ban, without asking anything; a page whose title did not change keeps its verdict', async () => {
+        const held = async () => {
+          const id = await artifact(sara);
+          await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+          await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+          const asked = (await listing(art(id), 2))!;
+          expect(await acceptCheckResult({ listingId: asked.id, epoch: asked.epoch, outcome: { kind: 'needs_changes', reason: 'cover_mismatch' } }, answerTime(asked))).toMatchObject({ accepted: true });
+          return { id, asked, title: (await prisma.artifact.findUniqueOrThrow({ where: { id } })).publishedTitle! };
+        };
+        const renamed = await held();
+        const same = await held();
+        // Both go off with their verdict kept (the page was unpublished and published again by an older Orbit, nothing reconciled in between)
+        for (const one of [renamed, same]) {
+          await oldUnpublish(one.id);
+          await prisma.$transaction((tx) => reconcileDiscover(tx, art(one.id), { now: at(3100) }));
+          expect(await listing(art(one.id), 2)).toMatchObject({ state: 'off', heldReason: 'cover_mismatch' });
+        }
+        await whileBanned(sara, async () => {
+          await oldPublish(renamed.id, 2, 'Renamed during the ban');
+          await oldPublish(same.id, 2, same.title);
+          // Only the sweep runs (no write path of this Orbit touched either page)
+          await reconcileMissing(500, at(3101));
+          expect(await listing(art(renamed.id), 2)).toMatchObject({ state: 'off', heldReason: null });
+          expect(await listing(art(same.id), 2)).toMatchObject({ state: 'off', heldReason: 'cover_mismatch' });
+          // The old title comes back before the ban ends: the old verdict does not come back with it
+          await oldPublish(renamed.id, 2, renamed.title);
+          await reconcileMissing(500, at(3102));
+          expect(await listing(art(renamed.id), 2)).toMatchObject({ state: 'off', heldReason: null });
+        });
+        await reconcileMissing(500, at(3103));
+        expect(await listing(art(renamed.id), 2)).toMatchObject({ state: 'checking', epoch: renamed.asked.epoch + 1 });
+        expect(await listing(art(same.id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'cover_mismatch' });
+      });
+
       it('5: a hold that Universe puts on a banned maker\'s interrupted approval before the sweep has seen it is applied: the listing is held as "needs changes", not taken off for the ban', async () => {
         const { id } = await approved();
         const interrupted = (await listing(art(id), 2))!;
@@ -3968,9 +4007,14 @@ run('Discover listing core, in a real database', () => {
         expect((await lines(quiet.item.id)).off).toHaveLength(0);
       });
 
+      it('a person made for one test is registered with the suite the moment it exists, so a setup that fails after it still has the person removed', async () => {
+        const person = await scratchPerson('registered');
+        expect(users).toContain(person.id);
+      });
+
       it('the suite\'s clean-up removes the lines a delete writes while it deletes: the events of an item go AFTER its page and its person', async () => {
-        const lonely = await prisma.user.create({ data: { uuid: `lonely-${tag}`, email: `lonely-${tag}@example.test`, name: 'lonely' } });
-        const person: Person = { id: lonely.id, uuid: lonely.uuid, email: lonely.email! };
+        const person = await scratchPerson('lonely');
+        const lonely = { id: person.id };
         const id = await artifact(person);
         await setArtifactDiscover(id, viewer(person), { on: true }, ctx());
         await publishArtifact(id, viewer(person), { version: 2 }, ctx());
@@ -4066,13 +4110,19 @@ run('Discover listing core, in a real database', () => {
         }
       });
 
-      it('7: a status read whose last snapshot has a live hold and a version with no listing says "needs changes" with the hold\'s reason; with no hold it says "not listed" and no reason', async () => {
-        for (const withHold of [true, false]) {
+      it('7: a status read whose last snapshot has a live hold says "needs changes" with the hold\'s reason for a version with no listing AND for one with an old listing that is off; with no hold and no listing it says "not listed" and no reason', async () => {
+        // `earlier`: version 3 was published (and listed) before, then another version took its place, so its listing is off when an older Orbit publishes it again
+        for (const { withHold, earlier } of [{ withHold: true, earlier: false }, { withHold: false, earlier: false }, { withHold: true, earlier: true }]) {
           const original = await artifact(sara);
           await listed(original, sara);
           const copy = await copyOf(omar, original);
           await listed(copy, omar);
           const title = (await prisma.artifact.findUniqueOrThrow({ where: { id: copy } })).publishedTitle!;
+          if (earlier) {
+            await publishArtifact(copy, viewer(omar), { version: 3 }, ctx(at(2990)));
+            await publishArtifact(copy, viewer(omar), { version: 2 }, ctx(at(2991)));
+            expect(await listing(art(copy), 3)).toMatchObject({ state: 'off' });
+          }
           await oldEndAndRestore(copy, title);
           const through = real();
           let reads = 0;
@@ -4097,7 +4147,8 @@ run('Discover listing core, in a real database', () => {
               spy.mockRestore();
             }
             expect(reads).toBe(2);
-            expect(await listing(art(copy), 3)).toBeFalsy();
+            if (earlier) expect(await listing(art(copy), 3)).toMatchObject({ state: 'off' });
+            else expect(await listing(art(copy), 3)).toBeFalsy();
             if (withHold) expect(status).toMatchObject({ on: true, state: 'needs_changes', version: 3, reason: expect.objectContaining({ code: 'policy' }) });
             else expect(status).toMatchObject({ on: true, state: 'not_listed', version: 3, reason: null });
           } finally {
@@ -4263,7 +4314,8 @@ const call = (method: string, url: string, body?: unknown) =>
  */
 /** The dollar-quote delimiter that starts at `at` (`$$` or `$tag$`), read whole, or null when there is none. */
 function openingTag(sql: string, at: number): string | null {
-  const found = /\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/y;
+  // A tag follows the rules of an identifier without the `$`: letters (every non-ASCII character counts as one), digits and `_`, not starting with a digit
+  const found = /\$(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*)?\$/y;
   found.lastIndex = at;
   return found.exec(sql)?.[0] ?? null;
 }
@@ -4313,7 +4365,7 @@ function statementsWithoutTimeout(sql: string): string[] {
       stop = Math.min(stop + 1, sql.length);
       masked += harmless(sql.slice(at, stop));
       at = stop;
-    } else if (sql[at] === '$' && openingTag(sql, at) !== null && !/[A-Za-z0-9_$]/.test(sql[at - 1] ?? ' ')) {
+    } else if (sql[at] === '$' && openingTag(sql, at) !== null && !/[A-Za-z0-9_$\u0080-\uFFFF]/.test(sql[at - 1] ?? ' ')) {
       // A dollar-quoted body ($$ ... $$, $fn$ ... $fn$) ends at the same tag; the whole delimiter is read, whatever its length (PostgreSQL keeps 63 characters of a tag name, and a slice of the text would cut the closing `$` off)
       const tag = openingTag(sql, at)!;
       const end = sql.indexOf(tag, at + tag.length);
@@ -4344,6 +4396,13 @@ function statementsWithoutTimeout(sql: string): string[] {
     }
   }
   return found;
+}
+
+/** A person made for one test only. It is registered with the suite BEFORE anything else can fail, so the suite's clean-up removes it even when the test's own setup throws. */
+async function scratchPerson(name: string): Promise<Person> {
+  const made = await prisma.user.create({ data: { uuid: `${name}-${tag}`, email: `${name}-${tag}@example.test`, name } });
+  users.push(made.id);
+  return { id: made.id, uuid: made.uuid, email: made.email! };
 }
 
 /** Sara shares her Brick as a template, as the maker does: read the look, then share what was read. Returns the template's id. */

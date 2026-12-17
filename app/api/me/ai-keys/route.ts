@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { listAiKeys } from '@/lib/ai-keys';
 import { MAX_AI_KEYS } from '@/lib/ai-key-kinds';
-import { KEY_CHARACTERS, KEY_LOOKS_WRONG, allowKeyAttempt, keyTarget, loadModels, modelCaps, probeChat, type ProbeFailure } from '@/lib/ai-key-models';
+import { KEY_CHARACTERS, KEY_LOOKS_WRONG, allowKeyAttempt, keyTarget, loadModels, modelCaps, probeChat, refusedTinyRequest, type ProbeFailure } from '@/lib/ai-key-models';
 import { canCallTools, noToolsWords, toolModels } from '@/lib/ai-key-model-list';
 import { encryptApiKey } from '@/lib/encryption';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
@@ -121,7 +121,8 @@ export async function POST(request: NextRequest) {
       // The model becomes the model of every bot with none of its own, and bots always offer tools, so it is asked with a
       // tool, as a bot asks (#575); a typed model too, since a bot on it would offer them the same (#706)
       const target = { kind: info.kind, address: input.address, region, apiKey, model: candidate, ...(noList ? { noList } : {}) };
-      const chat = await probeChat({ ...target, withTool: true, ...(index > 0 ? { timeoutMs: left } : {}) });
+      // One clock for the model: its chat request and the Responses request that may follow it share the wait given to it, so the search budget holds for them together
+      const chat = await probeChat({ ...target, withTool: true, startedAt: Date.now(), ...(index > 0 ? { timeoutMs: left } : {}) });
       if (chat.ok) {
         model = candidate;
         break;
@@ -130,7 +131,7 @@ export async function POST(request: NextRequest) {
       // the key, so the search just ends there, keeping a model that only refused the tiny request and the reason given before
       if (index > 0 && chat.reason === 'unreachable' && Date.now() - started >= CHECK_BUDGET_MS) break;
       let failure = chat;
-      if (chat.reason === 'request') {
+      if (refusedTinyRequest(chat)) {
         // The refusal can be about the tool (Ollama says a model "does not support tools"): the same tiny request without it
         // tells the two apart, and only a model that refuses both ways is the one that wants a bigger cap
         const plainLeft = CHECK_BUDGET_MS - (Date.now() - started);
@@ -228,8 +229,10 @@ function checkCandidates(all: string[], facts: Record<string, { tools?: boolean 
  * this key's credit (a free one may still run), or answered with its own error says nothing about the next, and neither
  * does a 403 or a busy answer: OpenAI and Gemini give those per model (an organization not verified for it, no quota on it).
  */
-function tryNextModel(chat: { reason: ProbeFailure; status?: number }): boolean {
+function tryNextModel(chat: { reason: ProbeFailure; status?: number; viaResponses?: boolean }): boolean {
   if (chat.reason === 'gone' || chat.reason === 'other' || chat.reason === 'credit' || chat.reason === 'busy') return true;
+  // The Responses route failing with no answer at all is that model's route, not the provider's (the chat route had answered); a plain chat transport failure still stops the search
+  if (chat.viaResponses && chat.reason === 'unreachable') return true;
   if (chat.reason === 'rejected') return chat.status === 403;
   return chat.reason === 'unreachable' && chat.status !== undefined;
 }
