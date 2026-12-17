@@ -1,3 +1,4 @@
+import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
@@ -551,17 +552,12 @@ export async function DELETE(
       return NextResponse.json({ error: 'App not found' }, { status: 404, headers: corsHeaders(request) });
     }
 
-    if (existing.connectionId) {
-      // Taking a grant away ends every approval given for it and closes its open cards, in the same step (game #2001)
-      await prisma.$transaction(async (tx) => {
-        await endApprovalsForServers(tx, [serverId]);
-        await tx.botMcpServer.delete({ where: { id: serverId } });
-      });
-    } else {
-      await prisma.botMcpServer.delete({
-        where: { id: serverId },
-      });
-    }
+    // A direct App and a connection grant both have a server id that a check may have used.
+    await prisma.$transaction(async (tx) => {
+      await clearAppCheckReferences(tx, [{ id: serverId, botId }]);
+      if (existing.connectionId) await endApprovalsForServers(tx, [serverId]);
+      await tx.botMcpServer.delete({ where: { id: serverId } });
+    });
 
     // A card about a connection that is gone has nothing left to reconnect (game #1819)
     await syncToolSignInNotices(botId);

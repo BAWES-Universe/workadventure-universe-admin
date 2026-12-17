@@ -358,6 +358,7 @@ the statements it sends keep working against the new columns, which are all null
 240. `20261216130000_cold_first_return_guard`
 241. `20261216140000_discover_retirement_events`
 242. `20261216150000_computer_files_save_began_at`
+243. `20261217080000_check_item_actions`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

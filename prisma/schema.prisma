@@ -1237,6 +1237,9 @@ model BrickItem {
   @@index([state, nextDueAt])
   @@index([parentId])
   @@map("brick_items")
+
+  // A report from before Forget or disconnect must not repopulate the list.
+  recordsClearedAt DateTime? @map("records_cleared_at")
 }
 
 // One run of an item at one due time. The unique pair (itemId, dueAt) is what makes a run happen once: whoever writes the row
@@ -1285,6 +1288,9 @@ model BrickItemRun {
   @@index([itemId, claimedAt])
   @@index([state, leaseUntil])
   @@map("brick_item_runs")
+
+  // An extra occurrence for just the references the person asked to hear about again.
+  itemReminder Boolean @default(false) @map("item_reminder")
 }
 
 // What a check has already raised with its person, one row per thing (mock "tell once" 6 Dec, step 2): the source's own stable id for it,
@@ -1317,6 +1323,16 @@ model BrickCheckRecord {
   @@unique([itemId, source, ref])
   @@index([itemId, lastSeenAt])
   @@map("brick_check_records")
+
+  // The person's response to this version, separate from what the App said and what reached chat.
+  settlement   String   @default("open") @db.VarChar(8)
+  settledAt    DateTime? @map("settled_at")
+  remindAt     DateTime? @map("remind_at")
+  lastActionId String?  @map("last_action_id")
+  toldIndex    Int?     @map("told_index")
+  actions      BrickCheckAction[]
+
+  @@index([remindAt, itemId])
 }
 
 // A Brick shared as a template (game #2008, Brick 17). One row per Brick that was ever shared: sharing again after "Stop
@@ -4992,4 +5008,26 @@ model FileReviewItem {
   @@unique([reviewId, ordinal])
   @@unique([reviewId, key])
   @@map("file_review_items")
+}
+
+/// Actions are scoped by the parent record. Undo restores its previous state, never the text of the message.
+model BrickCheckAction {
+  id               String    @id @default(uuid())
+  recordId         String    @map("record_id")
+  version          Int
+  actorId          String    @map("actor_id")
+  via              String    @db.VarChar(5)
+  action           String    @db.VarChar(8)
+  at               DateTime  @default(now())
+  remindAt         DateTime? @map("remind_at")
+  previousId       String?   @map("previous_id")
+  previous         String    @db.VarChar(8)
+  previousAt       DateTime? @map("previous_at")
+  previousRemindAt DateTime? @map("previous_remind_at")
+  undoneAt         DateTime? @map("undone_at")
+
+  record BrickCheckRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+
+  @@index([recordId, version])
+  @@map("brick_check_actions")
 }
