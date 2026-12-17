@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { decryptApiKey } from '@/lib/encryption';
-import { allowKeyAttempt, probeChat, withinTime } from '@/lib/ai-key-models';
+import { allowKeyAttempt, probeChat, refusedTinyRequest, withinTime } from '@/lib/ai-key-models';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { prisma } from '@/lib/db';
 import { KEY_FOR_BOT_TEXT, checkKeyForBot, type BotForKey } from '@/lib/ai-key-pay';
@@ -138,8 +138,9 @@ export async function checkBotModel(
   const target = { startedAt, kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, ...(!list.listed ? { noList: true } : {}) };
   const chat = await probeChat({ ...target, withTool: true });
   if (chat.ok) return null;
-  if (chat.reason !== 'request') return chat.message;
-  // As in Edit key, a plain reply distinguishes a tool refusal from rejection of the tiny probe itself.
+  // A tiny request refused on the chat route, or on the Responses route a model was sent to (`badRequest`), says nothing about the key or the model
+  if (!refusedTinyRequest(chat)) return chat.message;
+  // As in Add key and Edit key, a plain reply distinguishes a tool refusal from rejection of the tiny probe itself.
   const plain = await probeChat(target);
   if (plain.ok) return noToolsWords(model);
   if (plain.reason !== 'request') return plain.message;
