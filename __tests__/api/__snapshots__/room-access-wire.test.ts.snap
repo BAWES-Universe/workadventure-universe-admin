@@ -1,0 +1,109 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`keeps the wire answer for ban wins before private room check 1`] = `
+{
+  "body": "{"status":"error","type":"unauthorized","title":"Access denied","subtitle":"You have been banned","code":"BANNED","details":"Fixture"}",
+  "notes": 0,
+  "status": 403,
+  "visits": 0,
+}
+`;
+
+exports[`keeps the wire answer for expired token 1`] = `
+{
+  "body": "{"status":"ok","email":null,"username":"Visitor","userUuid":"fixture-expired","tags":[],"visitCardUrl":null,"isCharacterTexturesValid":true,"characterTextures":[{"id":"sent"}],"characterTextureIds":["sent"],"isCompanionTextureValid":true,"companionTexture":{"id":"fox"},"messages":[],"userRoomToken":"","activatedInviteUser":true,"applications":[],"canEdit":false,"permissions":"114688","roles":[],"world":"garden"}",
+  "notes": 1,
+  "status": 200,
+  "visits": 1,
+}
+`;
+
+exports[`keeps the wire answer for guest 1`] = `
+{
+  "body": "{"status":"ok","email":null,"username":"Visitor","userUuid":"guest-id","tags":[],"visitCardUrl":null,"isCharacterTexturesValid":true,"characterTextures":[{"id":"sent"}],"characterTextureIds":["sent"],"isCompanionTextureValid":true,"companionTexture":{"id":"fox"},"messages":[],"userRoomToken":"","activatedInviteUser":true,"applications":[],"canEdit":false,"permissions":"114688","roles":[],"world":"garden"}",
+  "notes": 1,
+  "status": 200,
+  "visits": 1,
+}
+`;
+
+exports[`keeps the wire answer for member 1`] = `
+{
+  "body": "{"status":"ok","email":"nora@example.test","username":"Nora","userUuid":"fixture-member","userId":"member","tags":["host","member"],"visitCardUrl":"https://orbit.example.test/api/profile/fixture-member?embed=true","isCharacterTexturesValid":true,"characterTextures":[{"id":"saved"}],"characterTextureIds":["saved"],"isCompanionTextureValid":true,"companionTexture":{"id":"cat"},"messages":[],"userRoomToken":"","activatedInviteUser":true,"applications":[],"canEdit":true,"permissions":"245888","roles":[{"key":"host","name":"Host","color":"#009988","visibleOnOthers":false}],"world":"garden","chatID":"@nora:example.test"}",
+  "notes": 1,
+  "status": 200,
+  "visits": 1,
+}
+`;
+
+exports[`keeps the wire answer for member in their world 1`] = `
+{
+  "body": "{"status":"ok","email":"nora@example.test","username":"Nora","userUuid":"fixture-member","userId":"member","tags":["host","member"],"visitCardUrl":"https://orbit.example.test/api/profile/fixture-member?embed=true","isCharacterTexturesValid":true,"characterTextures":[{"id":"saved"}],"characterTextureIds":["saved"],"isCompanionTextureValid":true,"companionTexture":{"id":"cat"},"messages":[],"userRoomToken":"","activatedInviteUser":true,"applications":[],"canEdit":true,"permissions":"245888","roles":[{"key":"host","name":"Host","color":"#009988","visibleOnOthers":false}],"world":"garden","chatID":"@nora:example.test"}",
+  "notes": 1,
+  "status": 200,
+  "visits": 1,
+}
+`;
+
+exports[`keeps the wire answer for member outside their world 1`] = `
+{
+  "body": "{"status":"error","type":"error","title":"Members only","subtitle":"This place is only open to its members","code":"MEMBERS_ONLY","details":"Ask one of its admins to invite you, then come back."}",
+  "notes": 0,
+  "status": 200,
+  "visits": 0,
+}
+`;
+
+exports[`keeps the wire answer for members only 1`] = `
+{
+  "body": "{"status":"error","type":"error","title":"Members only","subtitle":"This place is only open to its members","code":"MEMBERS_ONLY","details":"Ask one of its admins to invite you, then come back."}",
+  "notes": 0,
+  "status": 200,
+  "visits": 0,
+}
+`;
+
+exports[`keeps the wire answer for missing room wins before ban 1`] = `
+{
+  "body": "{"status":"error","type":"error","title":"Room not found","subtitle":"The requested room does not exist","code":"ROOM_NOT_FOUND","details":"The room demo/garden/room could not be found."}",
+  "notes": 0,
+  "status": 404,
+  "visits": 0,
+}
+`;
+
+exports[`keeps the wire answer for non-member 1`] = `
+{
+  "body": "{"status":"ok","email":"nora@example.test","username":"Nora","userUuid":"fixture-visitor","userId":"visitor","tags":[],"visitCardUrl":"https://orbit.example.test/api/profile/fixture-visitor?embed=true","isCharacterTexturesValid":true,"characterTextures":[{"id":"saved"}],"characterTextureIds":["saved"],"isCompanionTextureValid":true,"companionTexture":{"id":"cat"},"messages":[],"userRoomToken":"","activatedInviteUser":true,"applications":[],"canEdit":false,"permissions":"114688","roles":[],"world":"garden","chatID":"@nora:example.test"}",
+  "notes": 1,
+  "status": 200,
+  "visits": 1,
+}
+`;
+
+exports[`keeps the wire answer for page load 1`] = `
+{
+  "body": "{"status":"ok","email":"nora@example.test","username":"Nora","userUuid":"fixture-member","userId":"member","tags":["host","member"],"visitCardUrl":"https://orbit.example.test/api/profile/fixture-member?embed=true","isCharacterTexturesValid":true,"characterTextures":[{"id":"saved"}],"characterTextureIds":["saved"],"isCompanionTextureValid":true,"companionTexture":{"id":"cat"},"messages":[],"userRoomToken":"","activatedInviteUser":true,"applications":[],"canEdit":true,"permissions":"245888","roles":[{"key":"host","name":"Host","color":"#009988","visibleOnOthers":false}],"world":"garden","chatID":"@nora:example.test"}",
+  "notes": 0,
+  "status": 200,
+  "visits": 0,
+}
+`;
+
+exports[`keeps the wire answer for placed Brick 1`] = `
+{
+  "body": "{"status":"ok","email":null,"username":"Visitor","userUuid":"bot-11111111-2222-4333-8444-555555555555","tags":[],"visitCardUrl":null,"isCharacterTexturesValid":true,"characterTextures":[{"id":"sent"}],"characterTextureIds":["sent"],"isCompanionTextureValid":true,"companionTexture":{"id":"fox"},"messages":[],"userRoomToken":"","activatedInviteUser":true,"applications":[],"canEdit":false,"permissions":"114688","roles":[],"world":"garden"}",
+  "notes": 1,
+  "status": 200,
+  "visits": 0,
+}
+`;
+
+exports[`keeps the wire answer for private room 1`] = `
+{
+  "body": "{"status":"error","type":"error","title":"Members only","subtitle":"This place is only open to its members","code":"MEMBERS_ONLY","details":"Ask one of its admins to invite you, then come back."}",
+  "notes": 0,
+  "status": 200,
+  "visits": 0,
+}
+`;
