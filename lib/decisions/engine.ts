@@ -133,7 +133,8 @@ export function createEngine(deps: EngineDeps) {
         // A verdict already settled for this very route (a hand-over that gave up) is kept and handed over again: the route is not asked a second time
         const keepVerdict = existing.status === 'failed' && existing.verdict !== null && existing.revisionId === revisionId;
         if (await tx.updateJob(existing.id, { status, revisionId, runAfter: now(), resetAttempts: true, ...(keepVerdict ? {} : { verdict: null }) }, ['failed', 'stale'])) {
-          return { status, job: { ...existing, status, revisionId, attempts: 0, verdict: keepVerdict ? existing.verdict : null } };
+          // The row as stored (its claim counted up, its wait and time moved), not the old row with a new status
+          return { status, job: (await tx.findJobByKey(dedupeKey)) ?? { ...existing, status, revisionId, attempts: 0, claim: existing.claim + 1, verdict: keepVerdict ? existing.verdict : null } };
         }
         return { status: 'deduplicated', job: (await tx.findJobByKey(dedupeKey)) ?? existing };
       }
@@ -163,13 +164,15 @@ export function createEngine(deps: EngineDeps) {
   async function repinAfterChange(slot: DecisionSlotId, change: { replacedLive?: string | null; replacedCandidate?: string | null }): Promise<void> {
     if (change.replacedLive) {
       for (const job of await store.listPinned(slot, change.replacedLive, ['queued', 'running', 'waiting'])) {
-        if (job.mode === 'live') await store.updateJob(job.id, { status: 'waiting', revisionId: null, verdict: null }, ['queued', 'running', 'waiting']);
+        // Only while the job is still pinned to the route that was replaced: a worker that already pinned it to today's route (and settled a verdict
+        // there) is never undone by a repin that listed the job earlier
+        if (job.mode === 'live') await store.updateJob(job.id, { status: 'waiting', revisionId: null, verdict: null }, ['queued', 'running', 'waiting'], undefined, change.replacedLive);
       }
     }
     await requeueWaiting(slot);
     if (change.replacedCandidate) {
       for (const job of await store.listPinned(slot, change.replacedCandidate, ['queued', 'running', 'waiting'])) {
-        if (job.mode === 'shadow') await store.updateJob(job.id, { status: 'stale' }, ['queued', 'running', 'waiting']);
+        if (job.mode === 'shadow') await store.updateJob(job.id, { status: 'stale' }, ['queued', 'running', 'waiting'], undefined, change.replacedCandidate);
       }
     }
   }
@@ -252,6 +255,9 @@ export function createEngine(deps: EngineDeps) {
     }
     // Pinned to a setting that is no longer the one to use, before anything ran: pin to today's. A verdict kept from another route is dropped with it
     const kept: Verdict | null = job.revisionId === current ? job.verdict : null;
+    // A watching job belongs to the Candidate it was made for (its identity names that Candidate): when another Candidate came, it ends, and the same
+    // version is asked again for the new one. A live job is pinned to today's route instead
+    if (job.mode === 'shadow' && job.revisionId !== current) return dropAsStale(job.revisionId, 'revision_replaced');
     if (job.revisionId !== current && !(await move({ revisionId: current, verdict: null }))) return { kind: 'dropped', jobId: job.id };
     const revision = await store.getRevision(current);
     if (!revision) return dropAsStale(current, 'revision_missing');
@@ -259,10 +265,10 @@ export function createEngine(deps: EngineDeps) {
     // A kept refusal that was about the hold ALONE (no finding with it): if the hold was released since, the check is made again from the start.
     // A refusal that carries a finding (flag or severe) is final for this version: a released hold never clears it, and this engine has no way to
     // dismiss one. Only a new version (a new fingerprint) is checked again; clearing a finding for the same version is a person's route, a later piece.
-    if (kept?.reasonCode === 'held' && kept.severity === null) {
+    if (kept?.kind === 'not_listed' && kept.reasonCode === 'held' && kept.severity === null) {
       let nowHeld = true;
       try {
-        nowHeld = (await withDeadline(() => gate.recheck(job.subjectRef), gateMs)).held;
+        nowHeld = (await withDeadline(() => gate.recheck(job.subjectRef, job.mode), gateMs)).held;
       } catch {
         // Cannot tell: the refusal stands for now
       }
@@ -296,7 +302,7 @@ export function createEngine(deps: EngineDeps) {
     // The permission check before anything is committed: still On Discover, still the same version, hold status as of now
     let asOfNow;
     try {
-      asOfNow = await withDeadline(() => gate.recheck(job.subjectRef), gateMs);
+      asOfNow = await withDeadline(() => gate.recheck(job.subjectRef, job.mode), gateMs);
     } catch (error) {
       // The answer is not thrown away if a route was already paid for: it is kept on the job and only the check-in is retried
       const settled = primary ? decideVerdict({ held: subject?.held ?? false, primary, fallback }) : (kept as Verdict);

@@ -54,7 +54,7 @@ function build(db: Db): DecisionStore {
     },
     async getSlot(slot) {
       const row = await db.decisionSlot.upsert({ where: { slot }, create: { slot }, update: {} });
-      return { slot, liveRevisionId: row.liveRevisionId, candidateRevisionId: row.candidateRevisionId, previousLiveRevisionId: row.previousLiveRevisionId } satisfies SlotRecord;
+      return { slot, liveRevisionId: row.liveRevisionId, candidateRevisionId: row.candidateRevisionId, previousLiveRevisionId: row.previousLiveRevisionId, generation: row.generation } satisfies SlotRecord;
     },
     async setSlot(slot, patch, expected) {
       await db.decisionSlot.upsert({ where: { slot }, create: { slot }, update: {} });
@@ -64,7 +64,7 @@ function build(db: Db): DecisionStore {
         if ('candidateRevisionId' in expected) where.candidateRevisionId = expected.candidateRevisionId ?? null;
         if ('previousLiveRevisionId' in expected) where.previousLiveRevisionId = expected.previousLiveRevisionId ?? null;
       }
-      const result = await db.decisionSlot.updateMany({ where, data: patch });
+      const result = await db.decisionSlot.updateMany({ where, data: { ...patch, generation: { increment: 1 } } });
       return result.count === 1;
     },
     async getRevision(id) {
@@ -126,9 +126,9 @@ function build(db: Db): DecisionStore {
       const row = await db.decisionJob.findUnique({ where: { id } });
       return row ? toJob(row) : null;
     },
-    async updateJob(id, patch, from, claim) {
+    async updateJob(id, patch, from, claim, expectedRevisionId) {
       const result = await db.decisionJob.updateMany({
-        where: { id, status: { in: from }, ...(claim !== undefined ? { claim } : {}) },
+        where: { id, status: { in: from }, ...(claim !== undefined ? { claim } : {}), ...(expectedRevisionId !== undefined ? { revisionId: expectedRevisionId } : {}) },
         data: {
           ...(patch.status ? { status: patch.status } : {}),
           ...(patch.revisionId !== undefined ? { revisionId: patch.revisionId } : {}),

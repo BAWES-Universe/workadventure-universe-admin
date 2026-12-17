@@ -212,22 +212,35 @@ run('Universe AI Decisions on the Prisma store', () => {
     const next = await config.save('discover-check', { providerId: SERVER_B, protocol: 'structured-chat', model: 'model-b', policyVersion: 'p9' }, 'admin');
     await config.validate('discover-check', next.id, 'admin');
     const handOver = { jobId: job.id, claim: job.claim, revisionId: job.revisionId as string };
-    // 1. a listing transaction has confirmed the owner: the promotion cannot commit until that transaction ends
+    // 1. a listing transaction has confirmed the owner: the promotion's own transaction (the slot row) cannot commit until that transaction ends.
+    // The repin that follows a promotion is stubbed here, so this part of the test sees the slot lock only: the repin waits on the JOB row, and would
+    // keep `promote` pending on its own even if the slot lock were gone
     const order: string[] = [];
     let release: () => void = () => undefined;
     const hold = new Promise<void>((resolve) => (release = resolve));
-    const writer = prisma.$transaction(async (tx) => {
-      expect(await engine.verifyHandOver(handOver, decisionStoreFor(tx))).toBe(true);
-      order.push('verified');
-      await hold;
-      order.push('written');
-    });
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    const promotion = config.promote('discover-check', 'evidence', 'admin').then(() => order.push('promoted'));
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(order).toEqual(['verified']);
-    release();
-    await Promise.all([writer, promotion]);
+    let ready: () => void = () => undefined;
+    const verified = new Promise<void>((resolve) => (ready = resolve));
+    const stubbedRepin = jest.spyOn(engine, 'repinAfterChange').mockImplementation(async () => undefined);
+    let writer: Promise<void>;
+    let promotion: Promise<unknown>;
+    try {
+      writer = prisma.$transaction(async (tx) => {
+        expect(await engine.verifyHandOver(handOver, decisionStoreFor(tx))).toBe(true);
+        order.push('verified');
+        ready();
+        await hold;
+        order.push('written');
+      });
+      await verified; // the writer holds its locks now: no guessing with a sleep
+      promotion = config.promote('discover-check', 'evidence', 'admin').then(() => order.push('promoted'));
+      await Promise.race([promotion, new Promise((resolve) => setTimeout(resolve, 400))]);
+      expect(order).toEqual(['verified']); // the promotion's transaction waits for the share lock on the slot row
+      release();
+      await Promise.all([writer, promotion]);
+    } finally {
+      release();
+      stubbedRepin.mockRestore();
+    }
     expect(order).toEqual(['verified', 'written', 'promoted']);
     // 2. a roll back that committed before any repin ran: the job is still running and pinned to the old route, and the confirmation is false anyway
     await prisma.decisionJob.deleteMany({ where: { slot: 'discover-check' } });
@@ -244,6 +257,17 @@ run('Universe AI Decisions on the Prisma store', () => {
     }
     expect(await store.getJob(second.id)).toMatchObject({ status: 'running', revisionId: second.revisionId });
     expect(await engine.verifyHandOver(secondHandOver, store)).toBe(false);
+  });
+
+  it('every change of the pointers counts the slot\'s generation up (a change and its undoing is still seen), and a refused change does not', async () => {
+    const before = await store.getSlot('picture-check');
+    expect(await store.setSlot('picture-check', { candidateRevisionId: 'gen-a' }, { candidateRevisionId: before.candidateRevisionId })).toBe(true);
+    expect(await store.setSlot('picture-check', { candidateRevisionId: before.candidateRevisionId }, { candidateRevisionId: 'gen-a' })).toBe(true);
+    const after = await store.getSlot('picture-check');
+    expect(after.candidateRevisionId).toBe(before.candidateRevisionId); // the pointers are what they were...
+    expect(after.generation).toBe(before.generation + 2); // ...and the generation says it moved twice
+    expect(await store.setSlot('picture-check', { candidateRevisionId: 'gen-b' }, { candidateRevisionId: 'not-current' })).toBe(false);
+    expect((await store.getSlot('picture-check')).generation).toBe(before.generation + 2);
   });
 
   it('a transaction that fails moves nothing', async () => {

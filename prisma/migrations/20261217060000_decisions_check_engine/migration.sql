@@ -5,6 +5,7 @@ CREATE TABLE "decision_slots" (
     "live_revision_id" TEXT,
     "candidate_revision_id" TEXT,
     "previous_live_revision_id" TEXT,
+    "generation" INTEGER NOT NULL DEFAULT 0,
     "updated_at" TIMESTAMP(3) NOT NULL,
 
     CONSTRAINT "decision_slots_pkey" PRIMARY KEY ("slot")

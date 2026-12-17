@@ -20,12 +20,13 @@ replaced). There is nothing that turns the engine off or on.
 The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gate.ts`) is the only way content reaches it:
 
 - `load` hands over a version that is On Discover (scope `on-discover`), or refuses.
-- `recheck` is asked right before anything is committed: still On Discover, still the same version (fingerprint), hold status as of now.
+- `recheck` is asked right before anything is committed, with the same purpose as `load` (`live` or `shadow`): still permitted for that purpose, still the same version (fingerprint), hold status as of now.
 - `commit` (required) hands on a verdict. **Hand-over is at least once.** A commit that fails is tried again later, and a commit whose
   answer was lost can arrive twice. The listing side must make `commit` idempotent on `(jobId, claim)`.
 - **Which verdict wins.** A job can be decided more than once: a promote or roll back right after a delivered hand-over sends the job back
   in line, and the new route decides it again under a higher claim. The verdict with the HIGHER claim for the same job replaces the older
-  one. A lower or equal claim changes nothing. This is only enforced once the listing side implements `commit` (see the acceptance tests below).
+  one. A lower or equal claim changes nothing. This is only enforced once the listing side implements `commit` (see the acceptance tests below, and
+  "Replacing an applied verdict" for what the listing core needs for it).
   The job record ends with the same verdict as the listing only when the new decision actually commits. If the version left Discover in the
   meantime, or the new route keeps failing, the listing keeps the earlier (correct) verdict while the job ends stale or failed with no verdict.
 - **Fence at the write.** `commit` must call `engine.verifyHandOver(committed, decisionStoreFor(tx))` inside the SAME Prisma transaction
@@ -45,7 +46,11 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 3. Promote or roll back right after a delivered hand-over: the job is decided again under the new route, and the listing ends with the higher-claim verdict.
 4. The version leaves Discover (or is replaced by a new version) while the job is being decided again: the listing keeps the earlier correct verdict and the job ends stale, not handed over.
 5. The new route keeps failing after a delivered hand-over: the listing keeps the earlier verdict; the job ends failed with no verdict.
-6. A listing write in the same transaction as `engine.verifyHandOver(committed, decisionStoreFor(tx))` blocks a concurrent promote until it ends, and a false check writes nothing.
+6. A listing write in the same transaction as `engine.verifyHandOver(committed, decisionStoreFor(tx))` (the core's write takes that `tx`) blocks a concurrent promote until it ends, and a false check writes nothing. A write that opens its own transaction fails this test.
+7. A text-only version passes on the Discover check alone; a version with images stays `checking` after an eligible Discover verdict until the Picture check has passed, also when no Picture route is live; a refusal from either applies at once.
+8. A check that gave up (job `failed`, no verdict) makes the listing `cant_verify` for its current epoch, and only the consumer of failed jobs does it; a job that failed with a settled verdict never does.
+9. A pass that was applied and then re-decided under a higher claim replaces the applied verdict (same epoch, same job); a replay with a higher claim and the same verdict changes nothing and writes no second log row; a different epoch is refused.
+10. A Candidate's watching job on an `on_discover` listing finishes its check and logs its answer; a live job on that listing is stale.
 
 ### Which listings the gate accepts, and how the engine's queue relates to the listing core's check fields
 
@@ -55,12 +60,16 @@ gate's scope `on-discover` means: the maker asked for it and the publication all
 Discover, but its listing is in `checking`, and it is not shown until a verdict lands. The gate contract above is about the item setting, so
 the states the gate accepts are pinned here:
 
-| Listing state | `load` live | `load` shadow | `recheck.eligible` | Why |
-| --- | --- | --- | --- | --- |
-| `checking`, due (`check_queued_at <= now`), item still allowed and not held | yes | yes | yes | This is the open question the engine answers. The same test as `listChecking` (`stillEligibleSql`, `notHeldSql`, not stale) |
-| `on_discover` | no | yes (watching only) | no | Already answered. Only a Candidate may look at it, and its answer is logged, never handed on |
-| `needs_changes`, `cant_verify`, `off` | no | no | no | A settled verdict, a version that waits for a person or a new version, or a version that is not offered. Nothing here is ever read |
-| any state, item under a hold | no | no | `held: true` | No model answer clears a hold |
+`load` and `recheck` are both asked with the purpose of the job (`live` or `shadow`), and answer the same way for the same purpose: a Candidate's
+watching job that was allowed to read a version is not made stale by the re-check just before it logs its answer, and a live job is.
+
+| Listing state | `load` / `recheck.eligible` live | `load` / `recheck.eligible` shadow | Why |
+| --- | --- | --- | --- |
+| `checking`, due (`check_queued_at <= now`), item still allowed and not held | yes / yes | yes / yes | This is the open question the engine answers. The same test as `listChecking` (`stillEligibleSql`, `notHeldSql`, not stale) |
+| `on_discover` | no / no | yes / yes (watching only) | Already answered. Only a Candidate may look at it, and its answer is logged, never handed on |
+| `on_discover` or `needs_changes` written by this engine for this very fingerprint (the recorded job's) | yes / yes, for a job asking again | yes / yes | A promote or roll back asked the decision again (see "Replacing an applied verdict" below). Nothing else may reach it |
+| `needs_changes`, `cant_verify`, `off` (not written by this engine for this fingerprint) | no / no | no / no | A settled verdict, a version that waits for a person or a new version, or a version that is not offered. Nothing here is ever read |
+| any state, item under a hold | no / `held: true` | no / `held: true` | No model answer clears a hold |
 
 Everything else the gate refuses is the refusals above (`team_library`, `private`, `gone`, `not_authorized`).
 
@@ -74,11 +83,44 @@ How the two queues relate (nothing here is wired yet, `denyAllGate` still is):
   `engine.enqueue` with a `subjectRef` that names the listing, and a fingerprint that covers the version, the shown title and the epoch, so
   a new epoch is a new job and an old one goes stale. The engine's wait for retries is the engine's; `check_queued_at` stays the core's and
   is not moved by the engine.
-- The answer goes back through the core only: `commit` maps the verdict to `acceptCheckResult({ listingId, epoch, outcome })` (eligible to a
-  `pass`, not_listed to `needs_changes` with a fixed reason, and "could not verify" to `cant_verify`, which `recheckListing` later asks
-  again under a new epoch). The core accepts it only for the open question (same epoch, still `checking`, still allowed) and drops anything
-  else as stale. So the engine's claim makes a hand-over idempotent and ordered, and the core's epoch decides whether the answer still
-  belongs to a question that is open; both must hold.
+- The answer goes back through the core only: `commit` maps the verdict to the core's outcome (eligible to a `pass`, not_listed to
+  `needs_changes` with a fixed reason). The core accepts it only for the open question (same epoch, still `checking`, still allowed) and drops
+  anything else as stale. So the engine's claim makes a hand-over idempotent and ordered, and the core's epoch decides whether the answer still
+  belongs to a question that is open; both must hold. Four things the listing work must add to the core for this to be safe, each with a test:
+  1. **A write that takes the caller's transaction.** `acceptCheckResult` opens its own `prisma.$transaction` (`lib/discover.ts`), so awaiting it
+     from inside the fence transaction would be two transactions that commit or roll back separately, and the fence would protect nothing. The core
+     needs a form that takes the caller's `tx` (the same one given to `decisionStoreFor(tx)`), and `commit` calls `verifyHandOver` and that write
+     with that one `tx`.
+  2. **One verdict per slot, combined before the core is told.** `commit` is given ONE slot's verdict. The receiver records each slot's verdict for the
+     same listing and epoch, with its `(jobId, claim)`, and combines them with `combineSlotVerdicts` (`lib/decisions/outcome.ts`) before it writes an
+     outcome. A text-only version passes on the Discover check alone. A version with images stays `checking` until both the Discover check and the
+     Picture check have passed (a missing Picture route is a wait, never a pass). A refusal from either applies at once. A Discover `eligible` alone
+     must never be written as a `pass` for a version with images.
+  3. **Who marks `cant_verify`.** A check that gave up (a route kept failing, no live route for too long) ends the job as `failed` with NO verdict and
+     the engine never calls `commit` for it. The consumer that drains `listChecking()` (the next piece) also reads jobs that ended `failed` without a
+     verdict and writes the core's `cant_verify` outcome with a fixed reason, for the listing's current epoch (`recheckListing` later asks again under
+     a new epoch). A job that ended `failed` WITH a settled verdict is a hand-over that gave up: that is not `cant_verify`; asking for the version again
+     (`engine.enqueue`) hands the same verdict over again without asking the route.
+  4. **Replacing an applied verdict** (next section).
+- A job whose listing left `checking` (unpublished, a new version, a hold, a new epoch) is stale: its fingerprint no longer matches on
+  `recheck`, and nothing is written.
+
+#### Replacing an applied verdict
+
+After a pass the listing is `on_discover`, and the core refuses a second answer for the same epoch (it is no longer `checking`). A promote or a roll
+back right after a delivered hand-over asks the decision again under a higher claim, so the listing work has to say how the higher claim replaces the
+first one, and how a replay is told from a new decision:
+
+- With the outcome it writes, the core records the job id, the claim and the verdict that was applied (the same transaction as the outcome).
+- A hand-over for the SAME listing, SAME epoch and SAME job id, with a claim HIGHER than the recorded one, whose recorded outcome was written by this
+  engine, is taken even though the state is no longer `checking`, and moves the listing as the new verdict says (pass to `on_discover`, a refusal to
+  `needs_changes`). Everything else stays refused: another epoch (a new version or a version asked again), an item that is `off`, a version that is
+  no longer allowed, a hold, and a lower or equal claim.
+- A replay after a lost acknowledgment arrives with a NEW claim (every re-claim counts up), so refusing an equal claim does not cover it. The receiver
+  compares the verdict as well: a higher claim carrying the SAME verdict (kind, reason, shelf) as the recorded one only records the new claim and
+  changes nothing else (no second listing log row, no second shelf write).
+- If the version left Discover in the meantime, the listing keeps the earlier correct verdict and the job ends stale (the gate refuses it).
+
 - A job whose listing left `checking` (unpublished, a new version, a hold, a new epoch) is stale: its fingerprint no longer matches on
   `recheck`, and nothing is written.
 

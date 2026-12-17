@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ChangeEvent, DecisionStore, JobPatch, NewJob, NewRevision, RevisionPatch, SlotPatch } from '@/lib/decisions/store';
 import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord } from '@/lib/decisions/types';
 
@@ -16,8 +17,20 @@ export class MemoryDecisionStore implements DecisionStore {
     this.providers.set(id, { id, name });
   }
 
-  /** As a SQL transaction does: when the work throws, everything it changed is put back. */
+  private insideTransaction = new AsyncLocalStorage<boolean>();
+  private queue: Promise<unknown> = Promise.resolve();
+
+  /**
+   * As a SQL transaction does: when the work throws, everything it changed is put back, and two transactions never overlap (a rollback of one
+   * can then never undo what another committed). A transaction asked for inside a transaction is part of it, as in the Prisma store.
+   */
   async transaction<T>(work: (store: DecisionStore) => Promise<T>): Promise<T> {
+    if (this.insideTransaction.getStore()) return this.runTransaction(work);
+    const turn = this.queue.then(() => this.insideTransaction.run(true, () => this.runTransaction(work)));
+    this.queue = turn.catch(() => undefined);
+    return turn;
+  }
+  private async runTransaction<T>(work: (store: DecisionStore) => Promise<T>): Promise<T> {
     const snapshot = structuredClone({ slots: this.slots, revisions: this.revisions, events: this.events, jobs: this.jobs, logs: this.logs });
     try {
       return await work(this);
@@ -34,17 +47,17 @@ export class MemoryDecisionStore implements DecisionStore {
     // Nothing runs between an await and the next in these tests unless a test makes it
   }
   async getSlot(slot: DecisionSlotId): Promise<SlotRecord> {
-    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null });
+    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null, generation: 0 });
     return { ...(this.slots.get(slot) as SlotRecord) };
   }
   async setSlot(slot: DecisionSlotId, patch: SlotPatch, expected?: SlotPatch): Promise<boolean> {
     // Compare and write with no await in between, as one SQL update would
-    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null });
+    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null, generation: 0 });
     const current = this.slots.get(slot) as SlotRecord;
     if (expected) {
       for (const key of Object.keys(expected) as Array<keyof SlotPatch>) if ((expected[key] ?? null) !== current[key]) return false;
     }
-    this.slots.set(slot, { ...current, ...patch });
+    this.slots.set(slot, { ...current, ...patch, generation: current.generation + 1 });
     return true;
   }
   async getRevision(id: string) {
@@ -90,9 +103,9 @@ export class MemoryDecisionStore implements DecisionStore {
     const found = this.jobs.find((job) => job.id === id);
     return found ? { ...found } : null;
   }
-  async updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number) {
+  async updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number, expectedRevisionId?: string | null) {
     const found = this.jobs.find((job) => job.id === id);
-    if (!found || !from.includes(found.status) || (claim !== undefined && found.claim !== claim)) return false;
+    if (!found || !from.includes(found.status) || (claim !== undefined && found.claim !== claim) || (expectedRevisionId !== undefined && found.revisionId !== expectedRevisionId)) return false;
     if (patch.verdict !== undefined) found.verdict = patch.verdict;
     if (patch.status) found.status = patch.status;
     if (patch.revisionId !== undefined) found.revisionId = patch.revisionId;

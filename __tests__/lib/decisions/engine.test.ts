@@ -138,7 +138,7 @@ describe('what may reach the engine', () => {
   it('the default gate (until the listing core wires the real one) reads nothing', async () => {
     const { denyAllGate } = await import('@/lib/decisions/subject-gate');
     expect(await denyAllGate.load('anything', 'live')).toEqual({ ok: false, reason: 'not_on_discover' });
-    expect((await denyAllGate.recheck('anything')).eligible).toBe(false);
+    expect((await denyAllGate.recheck('anything', 'live')).eligible).toBe(false);
   });
 
   it('the Picture check only runs on a version that has pictures', async () => {

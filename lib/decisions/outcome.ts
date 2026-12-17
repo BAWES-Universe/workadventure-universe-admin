@@ -38,15 +38,17 @@ export function decideVerdict(input: { held: boolean; primary: NormalizedResult;
 }
 
 /**
- * The version's overall verdict from the verdict of each slot that applies. One that is not listed is not listed whatever
- * else says; anything still waiting waits; an eligible version needs every check that applies: a version with images needs
- * a Picture check that passed, and without a live Picture route it waits ("Picture check not configured" approves nothing).
+ * The version's overall verdict from the verdict of each slot that applies. Only the slots that apply to the version are read: a text-only
+ * version is decided by the Discover check alone, whatever a Picture check (a refusal, a wait, a stale answer) says about it. One that is not
+ * listed is not listed whatever else says; anything still waiting waits; an eligible version needs every check that applies: a version with
+ * images needs a Picture check that passed, and without a live Picture route it waits ("Picture check not configured" approves nothing).
+ * A slot given as `undefined` is a missing one.
  */
-export function combineSlotVerdicts(contains: Modality[], verdicts: Partial<Record<DecisionSlotId, Verdict>>): Verdict {
-  const given = Object.values(verdicts);
+export function combineSlotVerdicts(contains: Modality[], verdicts: Partial<Record<DecisionSlotId, Verdict | undefined>>): Verdict {
+  const needed: DecisionSlotId[] = contains.includes('image') ? ['discover-check', 'picture-check'] : ['discover-check'];
+  const given = needed.map((slot) => verdicts[slot]).filter((verdict): verdict is Verdict => verdict !== undefined);
   const refusal = given.find((verdict) => verdict.kind === 'not_listed');
   if (refusal) return refusal;
-  const needed: DecisionSlotId[] = contains.includes('image') ? ['discover-check', 'picture-check'] : ['discover-check'];
   const missing = needed.find((slot) => !verdicts[slot]);
   if (missing) return waiting(missing === 'picture-check' ? 'picture_check_missing' : 'discover_check_missing', true);
   const stale = given.find((verdict) => verdict.kind === 'stale');

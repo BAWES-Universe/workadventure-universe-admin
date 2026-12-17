@@ -28,6 +28,7 @@ export class TestGate implements SubjectGate {
   current = new Map<string, GateCurrent>();
   commits: CommittedVerdict[] = [];
   loads: Array<{ ref: string; purpose: GatePurpose }> = [];
+  rechecks: Array<{ ref: string; purpose: GatePurpose }> = [];
   commitError = false;
   /** Runs just before the permission re-check, to change the world while a check is in flight. */
   beforeRecheck: (() => Promise<void>) | null = null;
@@ -44,7 +45,8 @@ export class TestGate implements SubjectGate {
     const subject = this.subjects.get(ref);
     return subject ? { ok: true, subject } : { ok: false, reason: 'gone' };
   }
-  async recheck(ref: string): Promise<GateCurrent> {
+  async recheck(ref: string, purpose: GatePurpose): Promise<GateCurrent> {
+    this.rechecks.push({ ref, purpose });
     if (this.beforeRecheck) await this.beforeRecheck();
     return this.current.get(ref) ?? { eligible: false, fingerprint: '', held: false };
   }

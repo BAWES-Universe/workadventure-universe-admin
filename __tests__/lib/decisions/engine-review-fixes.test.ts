@@ -250,7 +250,7 @@ describe('L8: the listing side gets a deadline, shorter than the lease', () => {
     expect(await world.store.getJob('job-1')).toMatchObject({ status: 'queued', verdict: { kind: 'eligible' } });
   });
 
-  it('one pass through the worst case still ends before the lease', () => {
+  it('the gate and route timeout budgets of one pass add up to less than the lease', () => {
     expect(3 * GATE_TIMEOUT_MS + 2 * CHECK_TIMEOUT_MS).toBeLessThan(LEASE_MS);
   });
 });

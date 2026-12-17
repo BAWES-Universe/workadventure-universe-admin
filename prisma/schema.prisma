@@ -4790,6 +4790,8 @@ model DecisionSlot {
   candidateRevisionId String?  @map("candidate_revision_id")
   // The last live revision before the current one that passed its checks: where Roll back goes
   previousLiveRevisionId String? @map("previous_live_revision_id")
+  // Counts up on every change of the three pointers: a settings read compares it, so a change and its undoing between two reads cannot pass as no change
+  generation          Int      @default(0)
   updatedAt           DateTime @updatedAt @map("updated_at")
 
   @@map("decision_slots")

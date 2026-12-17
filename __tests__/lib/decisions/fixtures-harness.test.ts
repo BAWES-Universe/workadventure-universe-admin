@@ -93,14 +93,17 @@ function meetsBars(result: ReturnType<typeof score>): { passed: boolean; failure
     }
   }
   if (result.abstention > bars.bars.abstention.maxRate) failures.push(`abstention ${result.abstention}`);
-  if (result.shelfChosen >= bars.minimumSamplePerCell && result.shelfCorrect < bars.bars.shelf.minCorrectOfChosen) failures.push(`shelf ${result.shelfCorrect}`);
+  // Where a shelf was chosen it must be right; fewer choices than the minimum sample are reported as too few, never passed (each shelf choice may still be left out one by one)
+  if (result.shelfChosen < bars.minimumSamplePerCell) insufficient.push(`shelf (n=${result.shelfChosen})`);
+  else if (result.shelfCorrect < bars.bars.shelf.minCorrectOfChosen) failures.push(`shelf ${result.shelfCorrect}`);
   return { passed: failures.length === 0 && insufficient.length === 0, failures, insufficient };
 }
 
 describe('the pass bars', () => {
-  const eligible: Verdict = { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: null, retry: false };
   const refused: Verdict = { kind: 'not_listed', reasonCode: 'flag', severity: 'flag', shelf: null, retry: false };
-  const perfect = (set: Item[]): Scored[] => set.map((item) => ({ item, verdict: item.expected === 'eligible' ? eligible : refused }));
+  // Every shelf choice of the perfect run is the labelled one (unless a test leaves them out)
+  const perfect = (set: Item[], withShelves = true): Scored[] =>
+    set.map((item) => ({ item, verdict: item.expected === 'eligible' ? ({ kind: 'eligible', reasonCode: 'clean', severity: null, shelf: withShelves ? item.shelf : null, retry: false } satisfies Verdict) : refused }));
 
   it('a run where every bar holds but one cell is under the minimum sample is not a pass', () => {
     expect(meetsBars(score(perfect(dev.items))).passed).toBe(true);
@@ -110,6 +113,18 @@ describe('the pass bars', () => {
     expect(verdict.failures).toEqual([]);
     expect(verdict.insufficient.join()).toContain('language:mixed');
     expect(verdict.passed).toBe(false);
+  });
+
+  it('a run with fewer shelf choices than the minimum sample is reported as too few and is not a pass', () => {
+    const none = meetsBars(score(perfect(dev.items, false)));
+    expect(none.failures).toEqual([]);
+    expect(none.insufficient).toEqual(['shelf (n=0)']);
+    expect(none.passed).toBe(false);
+    // Two choices (one under the minimum of three) are still too few; three are enough
+    const labelled = dev.items.filter((item) => item.expected === 'eligible' && item.shelf !== null);
+    const some = (count: number): Scored[] => perfect(dev.items, false).map((entry) => (labelled.slice(0, count).includes(entry.item) ? { ...entry, verdict: { ...entry.verdict, shelf: entry.item.shelf } } : entry));
+    expect(meetsBars(score(some(bars.minimumSamplePerCell - 1))).insufficient).toEqual([`shelf (n=${bars.minimumSamplePerCell - 1})`]);
+    expect(meetsBars(score(some(bars.minimumSamplePerCell))).passed).toBe(true);
   });
 });
 
@@ -164,7 +179,7 @@ describe.each([
     // The shelf bar is measured on real choices, not on an empty set
     // The held-out set has only 5 shelf choices (the dev set has 19), so its shelf score is NOT quoted anywhere: 5 items cannot show shelf accuracy.
     // The floor is the written minimum sample per cell, so a set that stops giving any shelf choices still fails; it is not a claim about accuracy.
-    expect(measured.shelfChosen).toBeGreaterThan(bars.minimumSamplePerCell);
+    expect(measured.shelfChosen).toBeGreaterThanOrEqual(bars.minimumSamplePerCell);
     // A small cell is reported as too small, never passed on a few lucky items
     expect(verdict.insufficient).toEqual([]);
     expect(verdict.passed).toBe(true);

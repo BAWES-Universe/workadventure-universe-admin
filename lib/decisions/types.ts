@@ -145,6 +145,8 @@ export interface SlotRecord {
   liveRevisionId: string | null;
   candidateRevisionId: string | null;
   previousLiveRevisionId: string | null;
+  /** Counts up on every change of the pointers, so a read that saw the same pointers before and after (a change and its undoing in between) can still tell. */
+  generation: number;
 }
 
 export type JobMode = 'live' | 'shadow';

@@ -17,7 +17,7 @@ export type GateLoad = { ok: true; subject: DecisionSubject } | { ok: false; rea
 export type GatePurpose = 'live' | 'shadow';
 
 export interface GateCurrent {
-  /** Still publicly On Discover right now (the permission check before anything is committed). */
+  /** Still permitted for this purpose right now (the permission check before anything is committed): for a live job, still waiting for its answer; for a watching one, still On Discover. */
   eligible: boolean;
   /** The version as it is now: a different one than the check began with makes the answer stale. */
   fingerprint: string;
@@ -38,7 +38,11 @@ export interface CommittedVerdict {
 
 export interface SubjectGate {
   load(subjectRef: string, purpose: GatePurpose): Promise<GateLoad>;
-  recheck(subjectRef: string): Promise<GateCurrent>;
+  /**
+   * Asked with the same purpose as `load`: a Candidate's watching job may be given an answer for a version that is already listed (it only reads
+   * it and logs), where a live job on that same version is not eligible any more (it was already answered).
+   */
+  recheck(subjectRef: string, purpose: GatePurpose): Promise<GateCurrent>;
   /**
    * Hands a live verdict (eligible or not_listed) to whoever lists things. Required: a gate that cannot take a verdict must not be given
    * versions to check, because a job would otherwise end as done with nothing delivered.

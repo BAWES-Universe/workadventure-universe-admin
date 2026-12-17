@@ -96,8 +96,10 @@ export interface DecisionStore {
    * counter, which only goes up): a worker whose job was put back in line and taken by another can no longer change it. False otherwise.
    * A change made WITHOUT a claim (a repin, a requeue, a revival: anyone but the worker holding the job) counts the claim up too, so the
    * worker that was running the job is fenced out the moment its job is moved, not only when another worker takes it.
+   * `expectedRevisionId` (when given, null included) must also still be the route the job is pinned to: a repin that listed the job under one
+   * route cannot overwrite it after a worker has pinned it to another and settled a verdict there.
    */
-  updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number): Promise<boolean>;
+  updateJob(id: string, patch: JobPatch, from: JobStatus[], claim?: number, expectedRevisionId?: string | null): Promise<boolean>;
   /** Holds the slot's job list for the rest of the transaction, so counting the open jobs and adding one cannot race. */
   lockSlotJobs(slot: DecisionSlotId): Promise<void>;
   /**

@@ -110,8 +110,8 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
   const POINTERS = ['liveRevisionId', 'candidateRevisionId', 'previousLiveRevisionId'] as const;
 
   async function view(slot: DecisionSlotId): Promise<SlotView> {
-    // The pointers and the states of the settings are read as one picture: the pointers are read before and after the states, and if a promote or a
-    // roll back moved them in between, the whole read is made again. After a few tries it says so rather than show a mix of before and after.
+    // The pointers and the states of the settings are read as one picture: the pointers (and the generation that counts every change of them) are read
+    // before and after the states, and if a promote, a roll back or a new Candidate moved them in between, the whole read is made again. After a few tries it says so rather than show a mix of before and after.
     let record = await store.getSlot(slot);
     let revisions: RevisionRecord[] = [];
     let steady = false;
@@ -119,7 +119,9 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
       if (attempt > 0) record = await store.getSlot(slot);
       revisions = await store.listRevisions(slot);
       const after = await store.getSlot(slot);
-      steady = POINTERS.every((key) => after[key] === record[key]);
+      // The pointers AND the slot's generation: a change and its undoing in between (a Candidate replaced and then validated again) leaves the
+      // pointers as they were but not the generation, so the states read in between cannot pass as one picture
+      steady = after.generation === record.generation && POINTERS.every((key) => after[key] === record[key]);
     }
     if (!steady) return fail('view_unsteady', 409, 'The settings were changing while they were read. Look again (a change you just made is saved).');
     const byId = new Map(revisions.map((revision) => [revision.id, revision]));
