@@ -18,10 +18,27 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
-import { roleLabelsForViewer, type RoleLabel } from '@/lib/room-role-labels';
+import { roleLabelsForViewer } from '@/lib/room-role-labels';
 import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
 
+type Stage = 'auth' | 'account' | 'access' | 'appearance' | 'visit' | 'roles';
+
 export async function GET(request: NextRequest) {
+  // Local to this request, including refusals. Only finished stages and the total, never a URL or an identity.
+  const start = performance.now();
+  let previous = start;
+  const timing: string[] = [];
+  const response = await roomAccess(request, (stage) => {
+    const now = performance.now();
+    timing.push(`${stage};dur=${(now - previous).toFixed(1)}`);
+    previous = now;
+  });
+  timing.push(`total;dur=${(performance.now() - start).toFixed(1)}`);
+  response.headers.set('Server-Timing', timing.join(', '));
+  return response;
+}
+
+async function roomAccess(request: NextRequest, mark: (stage: Stage) => void) {
   try {
     requireAuth(request);
     
@@ -89,6 +106,7 @@ export async function GET(request: NextRequest) {
       // Authenticate user - always call authenticateRequest to get proper status
       // It will return null (if Bearer token invalid) or an object with isAuthenticated flag
       const authenticatedUser = await authenticateRequest(request);
+      mark('auth');
       
       // Determine if this is a guest user (no authentication)
       // Guest = no accessToken in query params OR authenticateRequest returned null OR isAuthenticated is false
@@ -107,7 +125,6 @@ export async function GET(request: NextRequest) {
       // But also try to find existing user by identifier even if not authenticated in this request
       let user: { id: string; name: string | null; email: string | null; uuid: string; matrixChatId: string | null; isGuest: boolean; companionTextureId: string | null } | null = null;
       let membership = null;
-      let avatar = null;
       
       // Try to find user by identifier (either from authenticated user or userIdentifier)
       const lookupIdentifier = authenticatedUser?.identifier || userIdentifier;
@@ -246,6 +263,7 @@ export async function GET(request: NextRequest) {
         }
       }
 
+      mark('account');
       // Find world and room
       const worldData = await prisma.world.findFirst({
         where: {
@@ -365,44 +383,18 @@ export async function GET(request: NextRequest) {
         return NextResponse.json(error);
       }
 
-      if (user && !unverifiedAccount) {
-        
-        // Get user avatar
-        avatar = await prisma.userAvatar.findUnique({
-          where: {
-            userId_worldId: {
-              userId: user.id,
-              worldId: worldData.id,
-            },
-          },
-        });
-      }
-      
-      // Get visit card to determine visitCardUrl
-      let visitCardUrl: string | null = null;
-      if (account) {
-        try {
-          const visitCard = await prisma.visitCard.findUnique({
-            where: { userId: account.id },
-          });
-          
-          if (visitCard) {
-            // Use NEXT_PUBLIC_API_URL (admin URL) as base URL for visit card links
-            const baseUrl = process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BASE_URL || process.env.BASE_URL || '';
-            if (baseUrl) {
-              // Encode UUID to handle special characters like @
-              const encodedUuid = encodeURIComponent(account.uuid);
-              visitCardUrl = `${baseUrl}/api/profile/${encodedUuid}?embed=true`;
-            } else {
-              console.warn('[VisitCard] No base URL configured - cannot generate visitCardUrl');
-            }
-          }
-        } catch (error) {
-          console.error('[VisitCard] Error fetching visit card:', error);
-          // Don't fail the request if visit card lookup fails
-        }
-      }
-      
+      mark('access');
+
+      // The avatar and visit card are independent reads for an admitted account. Only the card is optional.
+      const [avatar, visitCardUrl] = account
+        ? await Promise.all([
+            prisma.userAvatar.findUnique({
+              where: { userId_worldId: { userId: account.id, worldId: worldData.id } },
+            }),
+            visitCardFor(account),
+          ])
+        : [null, null];
+
       // Create temporary membership object for response (if no real membership)
       if (!membership) {
         membership = {
@@ -417,16 +409,17 @@ export async function GET(request: NextRequest) {
       // Get play service URL for texture validation
       const playServiceUrl = process.env.PLAY_URL || 'http://play.workadventure.localhost';
       
-      // Validate character textures — first try catalog, fall back to static JSON
-      const textureValidation = await resolveTextureUrls(
-        prisma, textureIds, worldData.id, worldData.universeId, playServiceUrl
-      );
-      
-      // Validate companion texture if provided
-      const companionValidation = await resolveCompanionTexture(
-        prisma, companionTextureId, worldData.id, worldData.universeId, playServiceUrl
-      );
-      
+      // The catalog reads use only the request and the world. If both fail, preserve the first error the
+      // serial version returned. Membership, wearability checks and first-pick writes still run in order.
+      const [textures, companion] = await Promise.allSettled([
+        resolveTextureUrls(prisma, textureIds, worldData.id, worldData.universeId, playServiceUrl),
+        resolveCompanionTexture(prisma, companionTextureId, worldData.id, worldData.universeId, playServiceUrl),
+      ]);
+      if (textures.status === 'rejected') throw textures.reason;
+      if (companion.status === 'rejected') throw companion.reason;
+      const textureValidation = textures.value;
+      const companionValidation = companion.value;
+
       // If textures are invalid and we have stored avatar textures, use them as fallback
       let finalTextures = textureValidation.textures;
       let isTexturesValid = textureValidation.valid;
@@ -562,6 +555,7 @@ export async function GET(request: NextRequest) {
         isCompanionValid = false;
       }
 
+      mark('appearance');
       // Log room access to analytics (for all users, authenticated and unauthenticated)
       // Extract membership tags - ensure we get them from the membership object
       const membershipTags = (membership && 'tags' in membership && Array.isArray(membership.tags)) 
@@ -602,6 +596,7 @@ export async function GET(request: NextRequest) {
         });
       }
       
+      mark('visit');
       // Their permissions in this world, from their roles (#314). The game reads this number for what admin and editor
       // tags decide today, and falls back to the tags when it is missing.
       // If they can't be read, the tags decide, as before roles: entering a room never fails over this.
@@ -609,29 +604,25 @@ export async function GET(request: NextRequest) {
       // else is answered as a guest, with no tags and no permissions of the account it names.
       const verifiedUserId = isAuthenticated && user ? user.id : null;
       const verifiedTags = verifiedUserId ? membershipTags : [];
-      let permissions: bigint;
-      try {
-        permissions = await permissionsForWorld({
+      // Badge visibility is evaluated separately by roleLabelsForViewer. Neither lookup supplies input to
+      // the other. Keep their failure policies independent, even if one fails before the other completes.
+      const [rights, badges] = await Promise.allSettled([
+        permissionsForWorld({
           userId: verifiedUserId,
           worldId: worldData.id,
           universeId: worldData.universeId,
           worldTags: verifiedTags,
-        });
-      } catch (error) {
-        Sentry.captureException(error);
-        permissions = permissionsFromTags(verifiedTags);
-      }
-
-      // What the game calls each role, for the badge next to people. Badges are a nicety: entering never fails over them.
-      let roleLabels: RoleLabel[] = [];
-      try {
-        roleLabels = await roleLabelsForViewer(prisma, worldData.universeId, {
+        }),
+        roleLabelsForViewer(prisma, worldData.universeId, {
           user: verifiedUserId && user ? { id: verifiedUserId, isSuperAdmin: isSuperAdmin(user.email) } : null,
           tags: verifiedTags,
-        });
-      } catch (error) {
-        Sentry.captureException(error);
-      }
+        }),
+      ]);
+      if (rights.status === 'rejected') Sentry.captureException(rights.reason);
+      if (badges.status === 'rejected') Sentry.captureException(badges.reason);
+      const permissions = rights.status === 'fulfilled' ? rights.value : permissionsFromTags(verifiedTags);
+      const roleLabels = badges.status === 'fulfilled' ? badges.value : [];
+      mark('roles');
 
       // Build response
       const response: FetchMemberDataByUuidSuccessResponse = {
@@ -729,6 +720,19 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(errorResponse, { status: 500 });
   }
+}
+
+async function visitCardFor(account: { id: string; uuid: string }): Promise<string | null> {
+  try {
+    const card = await prisma.visitCard.findUnique({ where: { userId: account.id } });
+    if (!card) return null;
+    const baseUrl = process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BASE_URL || process.env.BASE_URL || '';
+    if (baseUrl) return `${baseUrl}/api/profile/${encodeURIComponent(account.uuid)}?embed=true`;
+    console.warn('[VisitCard] No base URL configured - cannot generate visitCardUrl');
+  } catch (error) {
+    console.error('[VisitCard] Error fetching visit card:', error);
+  }
+  return null;
 }
 
 /** A guest id for someone who sent an account's id without signing in: the same each time, never that account's. */
