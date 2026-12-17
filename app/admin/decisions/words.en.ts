@@ -53,7 +53,7 @@ export const en = {
   images: 'images',
   limitsTitle: 'Spending for real checks',
   limitsHelp:
-    'Real checks on listings use the provider and cost money. They run only within the budget you type here, and each call is counted at the provider’s guaranteed maximum until its real charge is known.',
+    'Real checks on listings use the provider and cost money. They run only within the budget you type here, and each call is counted at the provider’s guaranteed maximum until its real charge is known. The budget is one total for this check, shared by the Live and the watching Candidate checks. It is not per day or month: what was counted never resets, so raise the budget to allow more.',
   spent: 'Counted so far',
   saveLimits: 'Save spending',
   budget: 'Budget for real checks (USD)',

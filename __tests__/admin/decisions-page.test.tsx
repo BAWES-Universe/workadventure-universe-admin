@@ -260,6 +260,9 @@ describe('Decisions admin page', () => {
     const retries = discover.getByLabelText('Retries after a paid answer was rejected') as HTMLInputElement;
     expect([budget.value, retries.value]).toEqual(['', '']);
     expect(discover.getByText(/no real check is made/)).toBeTruthy();
+    // The budget is one lifetime total, shared by Live and watching
+    expect(discover.getByText(/shared by the Live and the watching Candidate checks/)).toBeTruthy();
+    expect(discover.getByText(/never resets/)).toBeTruthy();
     const save = discover.getByRole('button', { name: 'Save spending' }) as HTMLButtonElement;
     for (const bad of ['0', '1e3', '0.0000001', '-1', 'abc']) {
       enter(budget, bad);

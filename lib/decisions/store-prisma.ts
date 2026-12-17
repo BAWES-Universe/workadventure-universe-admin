@@ -133,7 +133,7 @@ function build(db: Db): DecisionStore {
           ...(patch.status ? { status: patch.status } : {}),
           ...(patch.revisionId !== undefined ? { revisionId: patch.revisionId } : {}),
           ...(patch.runAfter ? { runAfter: patch.runAfter } : {}),
-          ...(patch.resetAttempts ? { attempts: 0 } : {}),
+          ...(patch.resetAttempts ? { attempts: 0 } : patch.undoAttempt ? { attempts: { decrement: 1 } } : {}),
           ...(patch.verdict !== undefined ? { verdict: json(patch.verdict) } : {}),
           // Moved by anyone but the worker holding it: that worker is fenced out from now on
           ...(claim === undefined ? { claim: { increment: 1 } } : {}),

@@ -585,6 +585,32 @@ run('Discover decision handover in PostgreSQL', () => {
     expect(await p.read()).toMatchObject({ state: 'checking', listedAt: null });
   });
 
+  it('7: the other slot\'s job is share-locked while the receipt is combined, so a requeue waits for the commit and cannot slip in between', async () => {
+    const w = world();
+    await w.live();
+    await w.live('vision', picture);
+    const p = await page(png);
+    const text = await w.settle(p.subject);
+    await w.gate.commit(text); // eligible, waiting for the Picture check
+    const image = await w.settle(p.subject, 'live', picture);
+    let requeue: Promise<unknown> | undefined;
+    let commit: Promise<void> | undefined;
+    // A second connection holds a plain lock on the text job (what a repin's UPDATE needs), then clears its verdict only after the commit has started
+    await prisma.$transaction(async (locker) => {
+      const [row] = await locker.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid FROM decision_jobs WHERE id = ${text.jobId} FOR UPDATE`;
+      commit = w.gate.commit(image);
+      // The commit waits behind that lock because it takes the text job FOR SHARE. A plain read would not wait.
+      await Promise.race([blockedBy(row.pid), commit.then(() => { throw new Error('the commit did not wait for the other slot job'); })]);
+      await locker.decisionJob.update({ where: { id: text.jobId }, data: { status: 'queued', verdict: Prisma.DbNull } });
+      requeue = Promise.resolve();
+    });
+    await commit;
+    await requeue;
+    // The commit saw the verdict as the requeue left it: gone, so the listing is not approved by it
+    expect(await p.read()).toMatchObject({ state: 'checking', listedAt: null });
+    expect(await receipt(image.jobId)).toMatchObject({ applied: false });
+  });
+
   it('1: a duplicate with no receipt at all is still refused when the version is gone', async () => {
     const w = world();
     await w.live();

@@ -111,6 +111,7 @@ export class MemoryDecisionStore implements DecisionStore {
     if (patch.revisionId !== undefined) found.revisionId = patch.revisionId;
     if (patch.runAfter) found.runAfter = patch.runAfter;
     if (patch.resetAttempts) found.attempts = 0;
+    else if (patch.undoAttempt) found.attempts = Math.max(0, found.attempts - 1);
     if (claim === undefined) found.claim += 1;
     found.updatedAt = this.now();
     return true;

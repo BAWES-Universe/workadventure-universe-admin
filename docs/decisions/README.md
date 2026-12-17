@@ -156,7 +156,7 @@ has two fields, both empty at first (`decision_spend`, migration `20261217131000
   verdict). Before every call, including the fallback, the route's own guaranteed maximum (`maxCostMicros`) is reserved against the budget in one
   conditional update; afterwards the reservation is replaced by the measured charge (an unreported charge, or a crash, leaves it counted at the
   maximum). A route that states no maximum, a budget that would be passed, or a ledger that cannot be read refuses the call, so the check fails closed.
-  Lowering the budget below what is counted only means it is reached. The maximum is also passed to the call, so a charge above it is refused by the adapter.
+  The budget is ONE lifetime total per slot, shared by the Live and the watching Candidate checks: it is not per day or month, what is counted never resets, and raising the budget is how more is allowed (whether it should reset each period is Khalid's call). A real route with no budget (or none left) is not even read: the version is not loaded while the job waits. Lowering the budget below what is counted only means it is reached. The maximum is also passed to the call, so a charge above it is refused by the adapter.
 - **Retries after a paid answer was rejected.** An answer that was paid for and then rejected (`bad_schema`, `route_mismatch`, `provider_http_*`) is asked
   for again only that many times; empty (or 0) means never. The runner's retry loops for `cant_verify` listings and collections skip a subject that used
   them up.

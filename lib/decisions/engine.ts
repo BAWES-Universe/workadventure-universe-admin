@@ -229,6 +229,21 @@ export function createEngine(deps: EngineDeps) {
     return result;
   }
 
+  /** The reason a real route cannot be called at all right now, before anything is read; null when it can (or when the route is a synthetic one). */
+  async function spendBlock(slot: DecisionSlotId, revision: Pick<RevisionRecord, 'providerId' | 'protocol' | 'model' | 'validation'>): Promise<SpendRefusal | null> {
+    const provider = await store.getUniverseAiProvider(revision.providerId);
+    if (!provider) return null; // the call itself will say so
+    const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, fallback: false });
+    if (!adapter || isFixture(adapter)) return null;
+    try {
+      const { limitMicros, committedMicros } = await store.getSpend(slot);
+      if (limitMicros === null) return 'spending_limit_required';
+      return committedMicros >= limitMicros ? 'spending_limit_reached' : null;
+    } catch {
+      return 'spending_unavailable';
+    }
+  }
+
   /** A rejected answer was paid for. Another is asked for only while fewer were paid for and rejected than the typed number of retries (no number: none). */
   async function mayAskAgain(job: Pick<JobRecord, 'slot' | 'subjectRef'>): Promise<boolean> {
     try {
@@ -302,9 +317,9 @@ export function createEngine(deps: EngineDeps) {
     };
 
     /** No paid call was made: the job waits for budget without using up an attempt, a log row or a verdict. */
-    const waitForBudget = async (refused: NormalizedResult): Promise<RunOutcome> => {
-      const code = refused.error?.code ?? 'spending_unavailable';
-      if (!(await move({ status: 'queued', runAfter: new Date(now().getTime() + BUDGET_WAIT_MS), resetAttempts: true }))) return { kind: 'dropped', jobId: job.id };
+    const waitForBudget = async (code: string): Promise<RunOutcome> => {
+      // Only the attempt that claiming took is given back: attempts that were paid for earlier stay counted
+      if (!(await move({ status: 'queued', runAfter: new Date(now().getTime() + BUDGET_WAIT_MS), undoAttempt: true }))) return { kind: 'dropped', jobId: job.id };
       const key = `${job.slot}:${code}`;
       const last = spendWarned.get(key) ?? 0;
       if (now().getTime() - last >= SPEND_WARN_EVERY_MS) {
@@ -348,6 +363,9 @@ export function createEngine(deps: EngineDeps) {
     let primary: NormalizedResult | null = null;
     let fallback: NormalizedResult | null = null;
     if (!kept) {
+      // A real route with no budget (or none left) cannot be called, so the version is not even read: it would be loaded (up to megabytes) every wait for nothing
+      const blocked = await spendBlock(job.slot, revision);
+      if (blocked) return waitForBudget(blocked);
       let loaded;
       try {
         loaded = await withDeadline(() => gate.load(job.subjectRef, job.mode), gateMs);
@@ -378,12 +396,12 @@ export function createEngine(deps: EngineDeps) {
       const before = await stillAllowed(null);
       if ('kind' in before) return before;
       primary = await callRoute(job.slot, revision, input);
-      if (refusedForSpend(primary)) return waitForBudget(primary as NormalizedResult);
+      if (refusedForSpend(primary)) return waitForBudget(primary?.error?.code ?? 'spending_unavailable');
       const beforeFallback = primary.status === 'unsure' && revision.fallback ? await stillAllowed(primary) : null;
       if (beforeFallback && 'kind' in beforeFallback) return beforeFallback;
       if (primary.status === 'unsure' && revision.fallback && !subject.held && !before.held && !beforeFallback?.held) {
         fallback = await callRoute(job.slot, { providerId: revision.fallback.providerId, protocol: revision.fallback.protocol, model: revision.fallback.model, validation: revision.validation }, input, true);
-        if (refusedForSpend(fallback)) return waitForBudget(fallback as NormalizedResult);
+        if (refusedForSpend(fallback)) return waitForBudget(fallback?.error?.code ?? 'spending_unavailable');
       }
     }
 

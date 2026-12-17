@@ -56,6 +56,8 @@ export interface JobPatch {
   revisionId?: string | null;
   runAfter?: Date;
   resetAttempts?: boolean;
+  /** Gives back the attempt that claiming took (a claimed job always has at least one). Not a reset: earlier attempts stay counted. */
+  undoAttempt?: boolean;
   verdict?: Verdict | null;
 }
 

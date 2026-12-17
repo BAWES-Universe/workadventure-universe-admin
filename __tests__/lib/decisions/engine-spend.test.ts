@@ -65,6 +65,44 @@ describe('H1: no real call without a typed budget', () => {
     expect(await world.store.getJob('job-1')).toMatchObject({ status: 'queued', attempts: 0, verdict: null });
     expect(world.store.logs).toHaveLength(0);
     expect(world.gate.commits).toHaveLength(0);
+    // The version is not even read while there is nothing to spend: no load, whatever the wait
+    expect(world.gate.loads).toHaveLength(0);
+  });
+
+  it('a wait for budget gives back only the attempt that claiming took: earlier paid attempts stay counted', async () => {
+    const m = meter();
+    const world = await live(m);
+    await ask(world);
+    world.store.jobs[0].attempts = 3; // three attempts were already made (and paid for)
+    expect(await world.engine.runNext(SLOT)).toMatchObject({ verdict: { reasonCode: 'spending_limit_required' } });
+    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'queued', attempts: 3 });
+    later(world, BACKOFF_BASE_MS);
+    await world.engine.runNext(SLOT);
+    expect(await world.store.getJob('job-1')).toMatchObject({ attempts: 3 });
+  });
+
+  it('with the budget used up the version is not read either, and with room it is', async () => {
+    const m = meter({ max: 10 });
+    const world = await live(m);
+    await budget(world, 20);
+    await world.store.reserveSpend(SLOT, 20);
+    await ask(world);
+    await world.engine.runNext(SLOT);
+    expect(world.gate.loads).toHaveLength(0);
+    await budget(world, 100);
+    later(world, BACKOFF_BASE_MS);
+    await world.engine.runNext(SLOT);
+    expect(world.gate.loads).toHaveLength(1);
+    expect(m.calls).toHaveLength(1);
+  });
+
+  it('a budget that cannot be read does not read the version either', async () => {
+    const m = meter();
+    const world = await live(m);
+    world.store.spendBroken = true;
+    await ask(world);
+    await world.engine.runNext(SLOT);
+    expect(world.gate.loads).toHaveLength(0);
   });
 
   it('a budget that would be passed refuses the call before it is made', async () => {
