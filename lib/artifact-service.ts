@@ -934,7 +934,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
     const count = await prisma.$transaction(async (tx) => {
-      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope }, data });
+      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope }, data });
       // Narrower access takes the listing off in the same step (Discover, D13)
       if (written === 1) await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
       return written;
@@ -1147,7 +1147,9 @@ async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.Artif
       // Only for the artifact as it was read: a version made meanwhile would be left at an address that was handed out
       const moved = await tx.artifact.updateMany({
         // `updatedAt` is only ever written as it was read (publishing and unpublishing are not edits): an edit made meanwhile must keep its own time
-        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
+        // What this write names as before (the published version, who may ask for changes) is checked too: a request that lands over another's change
+        // would otherwise report as its own what the other one did, and the answer is read again
+        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
         data,
       });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
