@@ -1,0 +1,138 @@
+/** Run with ROLES_DB_TEST=yes against migrated, throwaway PostgreSQL. No production API writes. */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+import { prisma } from '@/lib/db';
+import { recordPublish, type PublishEvent } from '@/lib/daily-publishing/record';
+import { repeatPublishing } from '@/lib/daily-publishing/progress';
+import { personalView, teamView } from '@/lib/daily-publishing/read';
+import { POST as me } from '@/app/api/daily-publishing/me/route';
+import { POST as note } from '@/app/api/daily-publishing/note/route';
+import { POST as pin } from '@/app/api/daily-publishing/pin/route';
+import { POST as profile } from '@/app/api/daily-publishing/profile/route';
+import { POST as team } from '@/app/api/daily-publishing/team/route';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const monday = '2026-12-14';
+const tuesday = '2026-12-15';
+
+run('daily publishing, separate personal and team calendars', () => {
+  const userId = randomUUID();
+  const identifier = randomUUID();
+  const teamId = randomUUID();
+  const artifactId = randomUUID();
+  const teamCopyId = randomUUID();
+  const who = { person: { signedIn: true, identifier }, timeZone: 'Asia/Kuwait' };
+  const event = (version: number, at: string): PublishEvent & { destination: 'link' } => ({
+    userId, artifactId, version, succeededAt: new Date(at), trigger: 'person',
+    requestId: randomUUID(), destination: 'link', action: 'publish', previouslyPublished: false,
+  });
+  const record = (input: PublishEvent) => prisma.$transaction(tx => recordPublish(tx, input));
+  const request = (body: unknown, token = process.env.ADMIN_API_TOKEN) => new NextRequest('https://test.invalid/', {
+    method: 'POST', body: JSON.stringify(body), headers: { authorization: 'Bearer ' + token },
+  });
+
+  beforeAll(async () => {
+    await prisma.user.create({ data: { id: userId, uuid: identifier, name: 'Sara' } });
+    await prisma.universe.create({ data: { id: teamId, slug: teamId, name: 'Falcon Studio', ownerId: userId } });
+    await prisma.artifact.create({ data: {
+      id: artifactId, makerBotId: randomUUID(), ownerId: userId, makerName: 'Brick', title: 'Quiz',
+      kind: 'app', latestVersion: 2, openScope: 'link', publishedVersion: 2, publishedTitle: 'Improved quiz',
+      versions: { create: [1, 2].map(number => ({ number, title: 'Quiz', fileKey: randomUUID(), sizeBytes: 1 })) },
+    } });
+  });
+
+  afterAll(async () => {
+    await prisma.universe.deleteMany({ where: { id: teamId } });
+    await prisma.user.deleteMany({ where: { id: userId } });
+    await prisma.$disconnect();
+  });
+
+  it('Sara’s week, including a racing request, midnight retry, delayed listing and a failed transaction', async () => {
+    const totals = await repeatPublishing(prisma);
+    expect((await me(request(who, 'wrong'))).status).toBe(401);
+    expect((await me(request({ ...who, timeZone: 'invalid' }))).status).toBe(400);
+    expect((await me(request({ ...who, person: { signedIn: false } }))).status).toBe(404);
+    expect((await me(request(who))).status).toBe(200);
+    const quiz = event(1, monday + 'T20:59:59Z');
+    const [first, other] = await Promise.all([record(quiz), record(quiz)]);
+    expect(other).toEqual(first);
+    expect(first).toMatchObject({ personal: true, team: false, localDate: monday, dayEarned: true });
+    const afterMidnight = new Date(monday + 'T21:00:01Z');
+    expect(await record({ ...quiz, succeededAt: afterMidnight })).toEqual(first);
+    expect(await prisma.dailyPublication.count({ where: { userId } })).toBe(1);
+    await expect(record({ ...quiz, version: 2 })).rejects.toThrow('already used');
+    const library = { ...quiz, teamId, teamCopyId, destination: 'library' as const, requestId: randomUUID(),
+      previouslyPublished: true, succeededAt: afterMidnight };
+    expect(await record(library)).toMatchObject({
+      localDate: tuesday, team: true, teamDayEarned: true, personal: false, dayEarned: false,
+    });
+    expect(await personalView(prisma, userId, tuesday)).toMatchObject({ doneToday: false });
+    const improved = { ...library, version: 2, previouslyPublished: false, requestId: randomUUID() };
+    await expect(prisma.$transaction(async tx => {
+      await recordPublish(tx, improved);
+      throw new Error('Publish failed');
+    })).rejects.toThrow('Publish failed');
+    expect(await personalView(prisma, userId, tuesday)).toMatchObject({ doneToday: false });
+    expect(await record(improved)).toMatchObject({ dayEarned: true, teamDayEarned: false, team: true });
+    expect(await record({ ...event(2, tuesday + 'T19:00:00Z'), destination: 'discover' })).toMatchObject({ personal: false });
+    // A failed check has no publish action. Neither that nor a later relisting takes away Tuesday or adds Wednesday.
+    const wednesday = '2026-12-16';
+    expect(await record({ ...event(2, wednesday), action: 'relist' })).toMatchObject({ personal: false });
+    const personal = await personalView(prisma, userId, wednesday);
+    expect(personal).toMatchObject({ doneToday: false, streak: 2, days: [
+      { date: monday, items: [{ artifactId, version: 1 }] },
+      { date: tuesday, items: [{ artifactId, version: 2 }] },
+    ] });
+    expect(await repeatPublishing(prisma)).toEqual({
+      firstPublishers: totals.firstPublishers + 1, returningPublishers: totals.returningPublishers + 1,
+    });
+    const board = await teamView(prisma, userId, teamId, tuesday);
+    expect(board.members[0].days.map(day => day.date)).toEqual([tuesday]);
+    expect(board.members[0].streak).toBe(1);
+    expect(JSON.stringify(board)).not.toContain(artifactId);
+    expect((await team(request({ ...who, teamId: randomUUID() }))).status).toBe(404);
+
+    // Learning notes are private and pins are resolved against current access.
+    const secret = 'I learned about clocks';
+    expect((await note(request({ ...who, date: tuesday, note: secret }))).status).toBe(200);
+    expect((await note(request({ ...who, date: '2026-12-16', note: secret }))).status).toBe(404);
+    expect(await (await me(request(who))).text()).toContain(secret);
+    expect(await (await team(request({ ...who, teamId }))).text()).not.toContain(secret);
+    const target = { ...who, artifactId, version: 2, why: 'Why I added a timer' };
+    expect((await pin(request({ ...target, version: 1 }))).status).toBe(404);
+    expect((await pin(request(target))).status).toBe(200);
+    const response = await profile(request({ userId }));
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(await response.json()).toEqual({ pins: [expect.objectContaining({ why: target.why, artifactId, version: 2 })] });
+    await prisma.artifact.update({ where: { id: artifactId }, data: { openScope: 'me' } });
+    expect(await (await profile(request({ userId }))).json()).toEqual({ pins: [] });
+    expect((await pin(request({ ...target, why: null }))).status).toBe(200);
+    await prisma.artifact.delete({ where: { id: artifactId } });
+    expect(await personalView(prisma, userId, tuesday)).toMatchObject({ doneToday: true, streak: 2,
+      days: [{ date: monday, items: [] }, { date: tuesday, items: [], note: secret }] });
+  });
+
+  it('remembers a direct publish zone and ignores late retries from the previous zone', async () => {
+    const old = { ...event(12, '2026-12-21T21:30:00Z'), timeZone: 'UTC' };
+    const next = { ...event(13, '2026-12-22T21:30:00Z'), timeZone: 'Asia/Kuwait' };
+    const original = await record(old);
+    expect((await record(next)).localDate).toBe('2026-12-23');
+    expect(await record(old)).toEqual(original);
+    expect((await record(event(14, '2026-12-23T21:30:00Z'))).localDate).toBe('2026-12-24');
+  });
+
+  it('serializes distinct simultaneous versions, protects old publications and rejects scheduled actions', async () => {
+    for (const action of ['restore', 'share', 'relist', 'unpublish'] as const) {
+      expect(await record({ ...event(4, '2026-12-17'), action })).toMatchObject({ personal: false, team: false });
+    }
+    expect(await record({ ...event(4, '2026-12-17'), previouslyPublished: true })).toMatchObject({ personal: false });
+    const race = event(8, '2026-12-19');
+    const twins = await Promise.all([record(race), record({ ...race, requestId: randomUUID() })]);
+    expect(twins.filter(r => r.personal)).toHaveLength(1);
+    expect(twins.filter(r => r.dayEarned)).toHaveLength(1);
+    const results = await Promise.all([5, 6].map(n => record(event(n, '2026-12-17'))));
+    expect(results.every(r => r.personal)).toBe(true);
+    expect(results.filter(r => r.dayEarned)).toHaveLength(1);
+    await expect(record({ ...event(7, '2026-12-18'), trigger: 'scheduled' } as unknown as PublishEvent)).rejects.toThrow();
+  });
+});

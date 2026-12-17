@@ -1,0 +1,18 @@
+# Daily publishing · Orbit handoff
+
+This PR supplies the record and the reads. Existing publishing and Library actions do not write the record yet. Coordinate D with the owners of Orbit #1099, #1133 and #1134 after all three merge.
+
+## Calling recordPublish in D
+
+- In the same transaction as a successful, authorized publication, call `recordPublish(tx, event)` from `./record`. No browser route can award days. The caller must validate the source version and team target under its normal ownership and access rules. Use the signed-in requester's Orbit user ID. Set `trigger` to `person`. Reserve `brick_request` for an explicit human instruction. Never call from a scheduled task, draft, check completion or failed attempt.
+- Give the logical action one stable request ID across concurrent submissions and retries. Replaying the same request returns the original receipt. Use the server's success instant and send the Game's IANA zone on the first action, including direct publishing outside Yours. Without an explicit zone the last saved Game zone applies. UTC is the fallback only when neither is known. Past dates never move.
+- Pass the artifact ID and source version of the maker's own project. A remix uses its own artifact ID. Capture `previouslyPublished` from the version **before** the write, so older releases cannot be republished for credit. For a Library addition or update use action `publish`, destination `library`, the Universe ID and the independent team copy ID. Use `share`, `relist`, `unpublish` or `restore` for non-earning changes. Preserve restore provenance when a restore creates a new number.
+- Use `dayEarned` to celebrate a newly completed day, then refresh `me` for the current local date. A replay can return yesterday’s receipt. `teamDayEarned` is separate. Keep all record fields private to the service. Recheck both membership and item access on opening.
+
+## Reads
+
+Game calls POST under `/api/daily-publishing/` with the server credential. `me`, `team`, `note` and `pin` take the session's person and timeZone. `team` adds teamId. `note` takes date and note (empty clears). `pin` takes artifactId, version and why (null clears). `profile` accepts userId and returns only still-public pinned versions. A historical version is never made public by a pin. Public comparisons need a separate sharing mechanism for older versions.
+
+The read side consumes the existing Limits JSON at `bot-limits.dailyPublishing`, with optional `pointsPerDay` and `streakFreezes` (available missed days in a run). There are no configured rewards in this migration. The Limits editor and its write path need to support and retain those keys before configuration. Points are null until set. Totals and streaks derive from distinct earned days using current settings. The private aggregate `repeatPublishing(tx)` reports first publishers observed in this record and how many returned to the same first project on a later local day.
+
+Run the daily-publishing suites with ROLES_DB_TEST=yes on a throwaway migrated database. The access suite exercises #1099's required columns with temporary tables. After rebasing, run the real Library flow before release. To roll back the code, remove callers first, then revert the routes and service. Retain the additive tables and migration history.

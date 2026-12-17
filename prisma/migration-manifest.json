@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261216150000_computer_files_save_began_at",
-    "count": 242,
+    "lastMigration": "20261217090000_daily_publishing",
+    "count": 243,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -418,7 +418,8 @@
       "20261216120000_cold_hold_guard",
       "20261216130000_cold_first_return_guard",
       "20261216140000_discover_retirement_events",
-      "20261216150000_computer_files_save_began_at"
+      "20261216150000_computer_files_save_began_at",
+      "20261217090000_daily_publishing"
     ]
   }
 }

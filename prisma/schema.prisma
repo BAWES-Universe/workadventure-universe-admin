@@ -89,6 +89,7 @@ model User {
   artifacts        Artifact[]        @relation("ArtifactOwner")
   computerResults  ComputerJobFile[] @relation("ComputerResultOwner")
   artifactAsks     ArtifactVersion[] @relation("ArtifactAsker")
+  dailyPublisher   DailyPublisher?
   artifactPasses   ArtifactPass[]    @relation("ArtifactPassHolder")
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
@@ -4992,4 +4993,66 @@ model FileReviewItem {
   @@unique([reviewId, ordinal])
   @@unique([reviewId, key])
   @@map("file_review_items")
+}
+
+// Daily publishing. Keep the local date at success even after the maker travels.
+// A separate account row also serializes competing actions by the same person.
+model DailyPublisher {
+  userId   String @id @map("user_id")
+  timeZone String @map("time_zone")
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  history  DailyPublication[]
+  notes    DailyLearningNote[]
+  pins     DailyProfilePin[]
+
+  @@map("daily_publishers")
+}
+
+// Receipt of a successful action. Deliberately no cascading FK to an artifact:
+// withdrawal removes access to the work, not the earned day.
+model DailyPublication {
+  userId      String @map("user_id")
+  requestId   String @map("request_id")
+  artifactId  String @map("artifact_id")
+  version     Int
+  trigger     String
+  action      String
+  destination String
+  teamId      String? @map("team_id")
+  teamCopyId  String? @map("team_copy_id")
+  succeededAt DateTime @map("succeeded_at") @db.Timestamptz(3)
+  timeZone    String @map("time_zone")
+  localDate   String @map("local_date") @db.VarChar(10)
+  personal    Boolean
+  team        Boolean
+  dayEarned   Boolean @map("day_earned")
+  teamDayEarned Boolean @map("team_day_earned")
+  publisher   DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, requestId])
+  @@index([userId, artifactId, version])
+  @@index([userId, localDate])
+  @@index([teamId, localDate, userId])
+  @@map("daily_publications")
+}
+
+model DailyLearningNote {
+  userId String @map("user_id")
+  localDate String @map("local_date") @db.VarChar(10)
+  note String
+  publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, localDate])
+  @@map("daily_learning_notes")
+}
+
+model DailyProfilePin {
+  userId String @map("user_id")
+  artifactId String @map("artifact_id")
+  version Int
+  why String
+  publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, artifactId])
+  @@map("daily_profile_pins")
 }
