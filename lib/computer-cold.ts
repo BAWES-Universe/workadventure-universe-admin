@@ -21,6 +21,7 @@ import {
   removeStrayCopies,
   STORAGE_DELETION_ALERT_MS,
   storageDeletionsWaiting,
+  archiveObjectGone,
   downloadUrl,
   markVerified,
   mintDownloadToken,
@@ -77,6 +78,8 @@ export class ColdError extends Error {
 }
 
 const words = (error: unknown) => (error instanceof Error ? error.message : 'unknown').replace(/\s+/g, ' ').slice(0, 180);
+/** The most pages of candidates one sweep reads (a page is a few dozen computers): a sweep never walks the whole table behind computers that keep failing; the next sweep starts again from the front. */
+const MAX_CANDIDATE_PAGES = 20;
 const backoffMs = (failures: number) => Math.min(DAY, 30 * MIN * 2 ** Math.min(Math.max(failures, 1) - 1, 6));
 
 /**
@@ -89,6 +92,17 @@ export function isWayFailure(reason: string | null | undefined): boolean {
   if (reason === 'unreachable' || reason === 'timeout' || reason === 'dns') return true;
   const status = /^http_(\d{3})$/.exec(reason);
   return status !== null && status[1] !== '404';
+}
+
+/**
+ * Whether a failed restore of THIS copy failed on the way to it. `isWayFailure` reads the answer; one answer is read again here: a 500. Orbit 0.5.8's download route answers 404 for a copy whose object is gone from the bucket (so a
+ * return goes on to the older copy), but the route of 0.5.7 answers 500, and for the minutes a deploy has both running a worker's download can be served by either. A 500 therefore proves nothing by itself: the bucket is asked (the
+ * return runs in this process, which can read it) whether the object is there. Only the bucket's own "not there" turns the 500 into a failure of the copy; a bucket that cannot be read, or an object that is there, leaves it a failure of the way.
+ */
+async function wayFailed(reason: string | null | undefined, archive: Pick<ArchiveRow, 'objectKey'>): Promise<boolean> {
+  if (!isWayFailure(reason)) return false;
+  if (reason === 'http_500' && (await archiveObjectGone(archive).catch(() => false))) return false;
+  return true;
 }
 
 /** What a failed restore says, for a log line and for Sentry: the reason, where it happened and Cloudflare's code when that was the answer. Never an address, a token or any text of an answer. */
@@ -661,7 +675,7 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
       }
       lastReason = result.reason ?? 'unknown';
       // A failure on the way to the copy (refused, no route, too slow) says nothing about this copy: the newest is kept for a later try and the older one is not used for it
-      const way = !threw && isWayFailure(result.reason);
+      const way = !threw && (await wayFailed(result.reason, archive));
       const said = proofSaid(result);
       console.error(`[Computer] A copy did not restore (${proofWords(said)})${!threw && !way && at + 1 < archives.length ? '; the older one is tried' : ''}`);
       if (!threw) {
@@ -685,13 +699,14 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
   }, 'restoring');
 }
 
-/** After a return that went well, on the newest copy, and a newer plain copy exists, the cold copies are not needed any more. Never throws. */
-export async function dropColdCopiesIfNewer(botId: string): Promise<void> {
+/** After a return that went well, on the newest copy, and a newer plain copy exists (its save began at `savedFrom`), the cold copies made before it are not needed any more. Never throws. */
+export async function dropColdCopiesIfNewer(botId: string, savedFrom: Date = new Date()): Promise<void> {
   try {
     const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { packedAt: true, returnedAt: true, machine: true } });
     if (!row || !row.returnedAt || row.machine === 'cold' || row.machine === 'packing' || row.machine === 'restoring') return;
     // Copies a return skipped for an older one are held (see `holdArchives`): `pruneArchives` leaves them, so this drops the others only
-    await pruneArchives(botId, null, new Date(), 0);
+    // Only the cold copies that existed when that save began: one a pack-away made since is newer than the save, and a return may be about to restore from it
+    await pruneArchives(botId, null, new Date(), 0, savedFrom);
   } catch (error) {
     console.error('[Computer] Could not drop old cold copies:', words(error));
   }
@@ -718,19 +733,30 @@ export interface ColdSweep {
  * says, oldest first. Computers in backoff after a failed try are left for later.
  */
 async function candidates(now: Date, days: number, take: number, idleOpen: boolean): Promise<string[]> {
-  const deleted = await prisma.brickComputer.findMany({
-    where: {
-      machine: { in: ['resting', 'stopped'] },
-      NOT: { providerRef: null },
-      packStage: null,
-      bot: { deletedAt: { not: null }, goneAt: { gt: now } },
-      OR: [{ packTriedAt: null }, { packTriedAt: { lte: new Date(now.getTime() - backoffMs(1)) } }],
-    },
-    select: { botId: true, packTriedAt: true, packFailures: true },
-    orderBy: [{ packTriedAt: { sort: 'asc', nulls: 'first' } }],
-    take,
-  });
-  const first = deleted.filter((row) => !row.packTriedAt || now.getTime() - row.packTriedAt.getTime() >= backoffMs(row.packFailures)).map((row) => row.botId);
+  // Page by page, past the computers still in their (longer) backoff, until enough that can be tried were found or there are no more: a computer that keeps failing never hides one behind it, however many there are
+  const first: string[] = [];
+  const pageSize = take * 5 + 20;
+  for (let page = 0, offset = 0; first.length < take && page < MAX_CANDIDATE_PAGES; page++, offset += pageSize) {
+    const page = await prisma.brickComputer.findMany({
+      where: {
+        machine: { in: ['resting', 'stopped'] },
+        NOT: { providerRef: null },
+        packStage: null,
+        bot: { deletedAt: { not: null }, goneAt: { gt: now } },
+        OR: [{ packTriedAt: null }, { packTriedAt: { lte: new Date(now.getTime() - backoffMs(1)) } }],
+      },
+      select: { botId: true, packTriedAt: true, packFailures: true },
+      orderBy: [{ packTriedAt: { sort: 'asc', nulls: 'first' } }, { botId: 'asc' }],
+      skip: offset,
+      take: pageSize,
+    });
+    for (const row of page) {
+      if (row.packTriedAt && now.getTime() - row.packTriedAt.getTime() < backoffMs(row.packFailures)) continue;
+      first.push(row.botId);
+      if (first.length >= take) break;
+    }
+    if (page.length < pageSize) break;
+  }
   // Until one computer has really come back from cold storage in production, idle computers are not packed: only a deleted Brick's (see coldReturnProven)
   if (first.length >= take || !idleOpen) return first.slice(0, take);
   return [...first, ...(await idleCandidates(now, days, take - first.length, first))];
@@ -762,12 +788,22 @@ function pendingMatches(pending: unknown, row: { returnedAt: Date | null; olderC
   return at !== null && row !== null && row.returnedAt !== null && row.returnedAt.getTime() === at && !row.olderCopyUsed;
 }
 
-/** Writes the first proof (and takes the pending one back) for a Brick whose pending proof is its own return's. Never overwrites a proof that names its return. */
+/**
+ * Writes the first proof (and takes the pending one back) for a Brick whose pending proof is its own return's. Never overwrites a proof that names its return, whoever else is writing at the same time:
+ * two Bricks that were cold at rollout can become ready together, each in a transaction that locks only its own computer's row, and both read the same proof that names no return. So the write is conditional on
+ * what was read: a first one is inserted only if nobody did meanwhile (`skipDuplicates`), a proof that names no return is replaced only while it is still exactly what was read. Whoever lost looks again and finds the proof
+ * that won (a transaction that waited for the winner's row sees it once the winner has committed, because the condition is checked again then).
+ */
 async function recordFirstProof(tx: Pick<typeof prisma, 'appSetting'>, botId: string, pending: { archive?: unknown; returnedAt?: unknown }): Promise<void> {
-  const proof = await tx.appSetting.findUnique({ where: { key: FIRST_PROOF_KEY }, select: { value: true } });
-  if (!proof || returnedAtOf(proof.value) === null) {
-    const value = { at: new Date().toISOString(), botId, archive: typeof pending.archive === 'string' ? pending.archive : null, returnedAt: pending.returnedAt as string };
-    await tx.appSetting.upsert({ where: { key: FIRST_PROOF_KEY }, create: { key: FIRST_PROOF_KEY, value }, update: { value } });
+  const value = { at: new Date().toISOString(), botId, archive: typeof pending.archive === 'string' ? pending.archive : null, returnedAt: pending.returnedAt as string };
+  for (let tries = 0; tries < 3; tries++) {
+    const proof = await tx.appSetting.findUnique({ where: { key: FIRST_PROOF_KEY }, select: { value: true } });
+    if (proof && returnedAtOf(proof.value) !== null) break;
+    if (!proof) {
+      if ((await tx.appSetting.createMany({ data: [{ key: FIRST_PROOF_KEY, value }], skipDuplicates: true })).count === 1) break;
+    } else if ((await tx.appSetting.updateMany({ where: { key: FIRST_PROOF_KEY, value: { equals: proof.value as Prisma.InputJsonValue } }, data: { value } })).count === 1) {
+      break;
+    }
   }
   await tx.appSetting.deleteMany({ where: { key: coldProofPendingKey(botId) } });
 }
@@ -790,13 +826,26 @@ export async function consumePendingProof(tx: Pick<typeof prisma, 'appSetting' |
   await recordFirstProof(tx, botId, pending.value as { archive?: unknown; returnedAt?: unknown });
 }
 
+const SETTLE_BATCH = 100;
+const PENDING_PREFIX = 'cold-proof-pending:';
+/** Where the last sweep stopped (the key of the last pending proof it looked at): the next one goes on from there and starts again from the first key at the end, so markers that cannot settle yet never keep the ones behind them from being looked at. */
+let pendingCursor = '';
+
+async function nextPendingProofs(limit: number): Promise<Array<{ key: string; value: unknown }>> {
+  const read = (key: Prisma.StringFilter, take: number) => prisma.appSetting.findMany({ where: { key: { startsWith: PENDING_PREFIX, ...key } }, select: { key: true, value: true }, orderBy: { key: 'asc' }, take });
+  const rows = await read({ gt: pendingCursor }, limit);
+  if (rows.length < limit && pendingCursor !== '') rows.push(...(await read({ lte: pendingCursor }, limit - rows.length)));
+  pendingCursor = rows.length > 0 ? rows[rows.length - 1].key : '';
+  return rows;
+}
+
 /**
  * The sweep's part of the proof: a pending proof that no start is going to consume. One that is another return's is taken back. One whose return was made ready by a worker that does not write the proof (an older Orbit
  * running beside this one marked the computer working) is written now, when the Brick's row says that return is the last and the computer worked after it. A return that is still being made ready is left alone.
  */
-export async function settlePendingProofs(): Promise<number> {
+export async function settlePendingProofs(limit: number = SETTLE_BATCH): Promise<number> {
   let settled = 0;
-  for (const pending of await prisma.appSetting.findMany({ where: { key: { startsWith: 'cold-proof-pending:' } }, select: { key: true, value: true }, orderBy: { key: 'asc' }, take: 100 })) {
+  for (const pending of await nextPendingProofs(limit)) {
     const botId = pending.key.slice('cold-proof-pending:'.length);
     try {
       settled += await prisma.$transaction(async (tx) => {
@@ -808,7 +857,9 @@ export async function settlePendingProofs(): Promise<number> {
           await tx.appSetting.deleteMany({ where: { key: pending.key } });
           return 0;
         }
-        const ready = row !== null && (row.machine === 'working' || row.machine === 'resting') && row.lastWorkedAt !== null && row.returnedAt !== null && row.lastWorkedAt.getTime() >= row.returnedAt.getTime();
+        // A computer that was made ready and then stopped by its owner before the sweep came is just as ready: stopping changes neither `lastWorkedAt` nor `returnedAt`, and a wake that failed leaves `lastWorkedAt` where it was
+        // (before the return), so it proves nothing
+        const ready = row !== null && (row.machine === 'working' || row.machine === 'resting' || row.machine === 'stopped') && row.lastWorkedAt !== null && row.returnedAt !== null && row.lastWorkedAt.getTime() >= row.returnedAt.getTime();
         if (!ready) return 0;
         await recordFirstProof(tx, botId, current.value as { archive?: unknown; returnedAt?: unknown });
         return 1;
@@ -826,27 +877,32 @@ const FIRST_PROOF_LOCK = 'cold-first-proof';
 /** The computers idle for more days than the Limit says, oldest first, that are not in backoff after a failed try. */
 async function idleCandidates(now: Date, days: number, take: number, skip: string[]): Promise<string[]> {
   const before = new Date(now.getTime() - days * DAY);
-  const rows = await prisma.brickComputer.findMany({
-    where: {
-      machine: { in: ['resting', 'stopped'] },
-      NOT: { providerRef: null },
-      packStage: null,
-      botId: { notIn: skip },
-      AND: [{ OR: [{ lastWorkedAt: { lte: before } }, { lastWorkedAt: null, madeAt: { lte: before } }] }, { OR: [{ packTriedAt: null }, { packTriedAt: { lte: new Date(now.getTime() - backoffMs(1)) } }] }],
-    },
-    select: { botId: true, packTriedAt: true, packFailures: true },
-    // Computers never tried come first, then the one tried longest ago: a computer that keeps failing never holds up the ones behind it
-    orderBy: [{ packTriedAt: { sort: 'asc', nulls: 'first' } }, { lastWorkedAt: 'asc' }],
-    take: take * 5 + 20,
-  });
   const idle: string[] = [];
-  for (const row of rows) {
-    if (row.packTriedAt && now.getTime() - row.packTriedAt.getTime() < backoffMs(row.packFailures)) continue;
-    // Anything queued or running, or any job made or ended inside the idle days, means the Brick was used
-    // A paused job is not use: it holds nothing and may wait for weeks, and when it is resumed it goes through the line, which brings the computer back
-    if ((await prisma.computerJob.count({ where: { botId: row.botId, OR: [{ status: { in: ['running', 'waiting'] } }, { status: 'queued', ...NOT_PAUSED }, { createdAt: { gt: before } }, { endedAt: { gt: before } }] } })) > 0) continue;
-    idle.push(row.botId);
-    if (idle.length >= take) break;
+  const pageSize = take * 5 + 20;
+  for (let page = 0, offset = 0; idle.length < take && page < MAX_CANDIDATE_PAGES; page++, offset += pageSize) {
+    const rows = await prisma.brickComputer.findMany({
+      where: {
+        machine: { in: ['resting', 'stopped'] },
+        NOT: { providerRef: null },
+        packStage: null,
+        botId: { notIn: skip },
+        AND: [{ OR: [{ lastWorkedAt: { lte: before } }, { lastWorkedAt: null, madeAt: { lte: before } }] }, { OR: [{ packTriedAt: null }, { packTriedAt: { lte: new Date(now.getTime() - backoffMs(1)) } }] }],
+      },
+      select: { botId: true, packTriedAt: true, packFailures: true },
+      // Computers never tried come first, then the one tried longest ago: a computer that keeps failing never holds up the ones behind it (the pages go on past those still in backoff or in use)
+      orderBy: [{ packTriedAt: { sort: 'asc', nulls: 'first' } }, { lastWorkedAt: 'asc' }, { botId: 'asc' }],
+      skip: offset,
+      take: pageSize,
+    });
+    for (const row of rows) {
+      if (row.packTriedAt && now.getTime() - row.packTriedAt.getTime() < backoffMs(row.packFailures)) continue;
+      // Anything queued or running, or any job made or ended inside the idle days, means the Brick was used
+      // A paused job is not use: it holds nothing and may wait for weeks, and when it is resumed it goes through the line, which brings the computer back
+      if ((await prisma.computerJob.count({ where: { botId: row.botId, OR: [{ status: { in: ['running', 'waiting'] } }, { status: 'queued', ...NOT_PAUSED }, { createdAt: { gt: before } }, { endedAt: { gt: before } }] } })) > 0) continue;
+      idle.push(row.botId);
+      if (idle.length >= take) break;
+    }
+    if (rows.length < pageSize) break;
   }
   return idle;
 }
@@ -939,6 +995,12 @@ export async function coldStep(provider: ComputerProvider | null, now: Date = ne
     for (const row of await prisma.computerArchive.findMany({ where: { state: { in: ['superseded', 'failed', 'staging'] } }, distinct: ['botId'], select: { botId: true }, take: 50 })) {
       await pruneArchives(row.botId, null, now);
     }
+    // A plain save's clean-up that found the Brick's row held (or failed) left its older cold copies: a Brick whose computer is awake and was saved plainly AFTER its return (the save BEGAN after `returned_at`: a save that began
+    // before the return is of the computer as it was before, and a return with no save since has nothing to replace) has no use for the cold copies made before that save began. The moment is the save's START (`files_save_began_at`),
+    // never the time its copy was published: a pack-away that ran while the save was going made a copy the save knows nothing of. Copies that are held are not looked for (a Brick whose only old copies are held would fill every
+    // sweep), and the order is by Brick, so the same fifty are not the only ones looked at
+    const saved = await prisma.$queryRaw<Array<{ bot_id: string; files_save_began_at: Date }>>(Prisma.sql`SELECT DISTINCT c."bot_id", c."files_save_began_at" FROM "computer_archives" a JOIN "brick_computers" c ON c."bot_id" = a."bot_id" WHERE a."state" = 'verified' AND c."machine" IN ('working', 'resting', 'stopped') AND c."returned_at" IS NOT NULL AND c."files_save_began_at" IS NOT NULL AND c."files_save_began_at" > c."returned_at" AND a."created_at" < c."files_save_began_at" AND NOT EXISTS (SELECT 1 FROM "app_settings" h WHERE h."key" = 'cold-hold:' || a."bot_id" AND h."value" -> 'ids' @> to_jsonb(a."id")) ORDER BY c."bot_id" LIMIT 50`);
+    for (const one of saved) await dropColdCopiesIfNewer(one.bot_id, one.files_save_began_at);
     // Copies of a Brick that no longer has a computer record were left by a pack-away that met its Brick's purge: a Brick that is gone keeps nothing
     const orphans = await prisma.$queryRaw<Array<{ bot_id: string }>>(Prisma.sql`SELECT DISTINCT a."bot_id" FROM "computer_archives" a WHERE NOT EXISTS (SELECT 1 FROM "brick_computers" c WHERE c."bot_id" = a."bot_id") LIMIT 50`);
     for (const orphan of orphans) await deleteAllArchives(orphan.bot_id).catch((error) => console.error('[Computer] Could not delete the copies of a purged Brick:', words(error)));
