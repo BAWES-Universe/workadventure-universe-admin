@@ -749,9 +749,13 @@ run('the team Library (real database)', () => {
       expect((await check('maker', mine.id, 2)).itemId).toBeUndefined();
       await prisma.libraryItem.update({ where: { id: added.item.id }, data: { addedById: people.maker.id, withdrawnAt: new Date() } });
       const withdrawn = await check('maker', mine.id, 2);
-      expect(withdrawn).toMatchObject({ action: 'none', reason: 'withdrawn' });
+      // Hidden from the list and from Update, so only "already there": no id, and Add says the same
+      expect(withdrawn).toMatchObject({ action: 'none', reason: 'already_in_library' });
       expect(withdrawn.itemId).toBeUndefined();
       expect(withdrawn.teamVersion).toBeUndefined();
+      const addAgain = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: mine.id }, ctx()).catch((error: unknown) => error);
+      expect(addAgain).toMatchObject({ code: 'already_in_library', status: 409 });
+      expect((addAgain as ArtifactError).extra).toBeUndefined();
     });
 
     test('a guest is told to sign in, anyone outside the Library hears "not found", and an artifact that is not theirs is not there', async () => {
@@ -778,6 +782,20 @@ run('the team Library (real database)', () => {
         await prisma.ban.delete({ where: { id: ban.id } });
       }
       expect(await check('second', source.id)).toMatchObject({ action: 'add' });
+    });
+
+    test('a full Library is told before Add, and the count stops at the limit instead of reading the whole Library', async () => {
+      const source = await makeArtifact('maker');
+      const count = jest.spyOn(prisma.libraryItem, 'count');
+      try {
+        expect(await check('maker', source.id)).toMatchObject({ action: 'add' });
+        expect(count).toHaveBeenCalledWith(expect.objectContaining({ take: MAX_LIBRARY_ITEMS }));
+        // At the limit the answer is the one Add would give
+        count.mockResolvedValueOnce(MAX_LIBRARY_ITEMS);
+        expect(await check('maker', source.id)).toMatchObject({ action: 'none', reason: 'library_full' });
+      } finally {
+        count.mockRestore();
+      }
     });
 
     test('a database that cannot answer is an error, never a quiet "nothing to do"', async () => {

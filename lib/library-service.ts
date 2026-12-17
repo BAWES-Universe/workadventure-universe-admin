@@ -456,8 +456,9 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
-  const existing = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true } });
-  if (existing) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', { itemId: existing.id });
+  const existing = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true, withdrawnAt: true } });
+  // A withdrawn copy is hidden from the list and from Update, so where it is is not given out
+  if (existing) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', existing.withdrawnAt ? undefined : { itemId: existing.id });
 
   const kind = source.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? 'Untitled';
@@ -516,8 +517,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
     // Two adds of the same artifact at the same moment: one lands, the other is told where it is
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      const landed = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true } });
-      throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', landed ? { itemId: landed.id } : undefined);
+      const landed = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true, withdrawnAt: true } });
+      throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', landed && !landed.withdrawnAt ? { itemId: landed.id } : undefined);
     }
     throw error;
   }
@@ -647,13 +648,14 @@ export async function checkTeamCopy(input: CheckInput, ctx: Context = defaultCon
         throw new ArtifactError('no_authority', 403, 'Only something you made yourself can be given to a team for good. This one is a copy of someone else’s work.');
       }
       await requireAskedByThem(source, number, who.id);
-      if ((await prisma.libraryItem.count({ where: { universeId: input.universeId } })) >= MAX_LIBRARY_ITEMS) {
+      // Counted only up to the limit: a Library near it is not read whole on every answer (Add's own locked write is the final word)
+      if ((await prisma.libraryItem.count({ where: { universeId: input.universeId }, take: MAX_LIBRARY_ITEMS })) >= MAX_LIBRARY_ITEMS) {
         throw new ArtifactError('library_full', 409, `A Library keeps up to ${MAX_LIBRARY_ITEMS.toLocaleString('en-US')} items. Delete some to add more.`);
       }
       return { action: 'add', version: number, you };
     }
-    // Update's own questions. A withdrawn copy is nobody's to update, and its id is not given out here
-    if (item.withdrawnAt) throw new ArtifactError('withdrawn', 409, 'This team copy was withdrawn. Only the owner or an Administrator can restore it.');
+    // Update's own questions. A withdrawn copy is hidden from the list and from Update, so it is only "already there", as Add says, and its id is not given out
+    if (item.withdrawnAt) throw new ArtifactError('already_in_library', 409, 'This is already in the Library.');
     if (item.addedById !== who.id) throw new ArtifactError('maker_only', 403, 'Only the person who added it can update this team copy.');
     named = { itemId: item.id, teamVersion: item.latestVersion };
     if (source.kind !== item.kind) throw new ArtifactError('original_changed_kind', 422, 'The original is not the same kind of thing any more.');
