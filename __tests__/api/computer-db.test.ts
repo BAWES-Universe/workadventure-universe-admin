@@ -15,7 +15,8 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 import { prisma } from '@/lib/db';
 import { seedGiveBackLimits, clearGiveBackLimits } from '../helpers/give-back-limits';
 import { memoryStore } from '../helpers/archive-store';
-import { setArchiveStoreForTests } from '@/lib/computer-archives';
+import { setArchiveStoreForTests, coldHoldKey, heldArchiveIds } from '@/lib/computer-archives';
+import { dropColdCopiesIfNewer } from '@/lib/computer-cold';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick, removeGoneBricks, undoBrickDelete } from '@/lib/brick-delete';
 import { sweepPurges } from '@/lib/brick-purge';
@@ -1389,6 +1390,66 @@ run('a Brick’s computer, in a real database', () => {
       const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
       expect(again.ok && again.restoredFrom).toEqual(savedAt);
       expect(provider.calls.filter((call) => call.name === 'create')).toHaveLength(1);
+    });
+  });
+
+  describe('a computer that 0.5.7 brought back on an older copy', () => {
+    it('is remembered by a hold on the copies it skipped before the flag is cleared by a start after a save, so the clean-up keeps them (the copies made before the one it used, and after the return, are not held)', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!a.ok) throw new Error('no');
+      await finishJob(a.job.id, 'done', minutes(1));
+      const at = (ms: number) => new Date(Date.now() + ms);
+      const copy = async (generation: number, createdAt: Date) =>
+        (await prisma.computerArchive.create({ data: { botId: sara.brickId, generation, state: 'verified', objectKey: `computer-cold/${sara.brickId}/${generation}.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: createdAt, createdAt } })).id;
+      const before = await copy(1, at(-3 * 3_600_000));
+      const used = await copy(2, at(-2 * 3_600_000));
+      const skipped = await copy(3, at(-90 * 60_000));
+      const after = await copy(4, at(-10 * 60_000));
+      // The return (by an Orbit that wrote no hold) was on the second copy; the files were saved since
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { olderCopyUsed: true, restoredFrom: at(-2 * 3_600_000), returnedAt: at(-60 * 60_000), filesSavedAt: at(-1000) } });
+      expect(await prisma.appSetting.count({ where: { key: coldHoldKey(sara.brickId) } })).toBe(0);
+      const b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(3));
+      expect(b.ok).toBe(true);
+      // The flag is cleared (the files were saved after the return), and what it stood for is held
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false, restoredFrom: null });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
+      // So a clean-up after the next plain save leaves it, and takes the others (the copies it used and from before it, and the one made after the return: a plain save replaces those)
+      await dropColdCopiesIfNewer(sara.brickId, at(60_000));
+      const left = (await prisma.computerArchive.findMany({ where: { botId: sara.brickId }, select: { id: true } })).map((row) => row.id);
+      expect(left).toEqual([skipped]);
+      expect([before, used, after]).not.toContain(skipped);
+    });
+  });
+
+  describe('a hold that cannot be written for a computer 0.5.7 brought back on an older copy', () => {
+    it('keeps the flag (and the date of the files) for the next start, which holds the copies and then clears it', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!a.ok) throw new Error('no');
+      await finishJob(a.job.id, 'done', minutes(1));
+      const at = (ms: number) => new Date(Date.now() + ms);
+      const usedAt = at(-2 * 3_600_000);
+      await prisma.computerArchive.create({ data: { botId: sara.brickId, generation: 1, state: 'verified', objectKey: `computer-cold/${sara.brickId}/1.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: usedAt, createdAt: usedAt } });
+      const skipped = (await prisma.computerArchive.create({ data: { botId: sara.brickId, generation: 2, state: 'verified', objectKey: `computer-cold/${sara.brickId}/2.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: at(-90 * 60_000), createdAt: at(-90 * 60_000) } })).id;
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { olderCopyUsed: true, restoredFrom: usedAt, returnedAt: at(-60 * 60_000), filesSavedAt: at(-1000) } });
+      const spy = jest.spyOn(prisma.appSetting, 'upsert').mockRejectedValue(new Error('the database is busy'));
+      let b;
+      try {
+        b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(3));
+        if (!b.ok) throw new Error('no');
+      } finally {
+        spy.mockRestore();
+      }
+      await finishJob(b.job.id, 'done', minutes(4));
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSavedAt: at(-500) } });
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: true, restoredFrom: usedAt });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([]);
+      expect((await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(6))).ok).toBe(true);
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
     });
   });
 
