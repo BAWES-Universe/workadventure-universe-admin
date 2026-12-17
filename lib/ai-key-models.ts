@@ -79,6 +79,9 @@ export type LoadModelsResult = { ok: true; models: string[]; facts: ModelFactsBy
  * (a chat call's 404), the provider took the key but refused the probe's own request (a 400, 413 or 422: it says nothing about
  * the key, the way a reply's 400 is not counted against it), or something else.
  */
+/** A chat probe that refused only the tiny request itself: Add key and Edit key then ask the same request without the tool, and keep a model that refuses both ways. */
+export const refusedTinyRequest = (chat: { reason: string; badRequest?: boolean }): boolean => chat.reason === 'request' || chat.badRequest === true;
+
 export type ProbeFailure = 'unreachable' | 'rejected' | 'busy' | 'credit' | 'gone' | 'request' | 'other';
 /** What a provider says about one model in its list, when it says: can it call tools, take images, how much can it read, and how much can it write in one reply (#673). */
 export type ModelFacts = {
@@ -329,7 +332,7 @@ export function withinTime<T>(work: Promise<T>, ms: number): Promise<{ done: tru
  * for a retry (Alibaba's thinking mode, the Responses redirect) still leaves the retry a full wait. Add key's search passes it for each model, so a model's
  * chat request, its Responses request and Alibaba's retry share the wait that model was given, and the search budget holds for them together.
  */
-export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; model: string; noList?: boolean; withTool?: boolean; timeoutMs?: number; startedAt?: number }): Promise<{ ok: true } | { ok: false; message: string; reason: ProbeFailure; status?: number; viaResponses?: boolean }> {
+export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; model: string; noList?: boolean; withTool?: boolean; timeoutMs?: number; startedAt?: number }): Promise<{ ok: true } | { ok: false; message: string; reason: ProbeFailure; status?: number; viaResponses?: boolean; badRequest?: boolean }> {
   const resolved = keyTarget(input);
   if (!resolved.ok) return { ...resolved, reason: 'other' };
   const { info, modelsUrl } = resolved.target;
@@ -379,7 +382,8 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
   // Alibaba's thinking models (open-source Qwen3 among them) refuse a non-streaming reply unless thinking is off. The bot server
   // handles that the same way when it asks for one-shot replies; the check must not call such a model broken.
   if (!redirected && result.ok && result.status === 400 && /enable_thinking/i.test(result.body)) result = await ask({ enable_thinking: false });
-  if (!result.ok) return unreachable;
+  // A Responses request that failed before any answer (timed out, could not connect) is that route's failure, not the provider's for every model: the search goes on, as it does for a busy or failing answer there
+  if (!result.ok) return redirected ? { ...unreachable, viaResponses: true } : unreachable;
   if (result.status >= 200 && result.status < 300) return { ok: true };
   // The answer of the Responses route says what THAT route does with this model and key, and the key was accepted on the chat route just before (it answered the refusal that sent us here).
   // A refusal there (401/403, out of credit, no such model, a bad request) is never a verdict on the key as a whole or on the model's existence: key-wide Down and moving Bricks off
@@ -389,8 +393,11 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
     // The reason stays what it is (busy, unreachable) and `viaResponses` says whose moment it was: a search that finds no model to answer ends on it, so nothing is decided about the key.
     if (result.status === 429 || result.status === 529) return { ok: false, reason: 'busy', status: result.status, viaResponses: true, message: `${info.label} is busy right now. Try again in a moment.` };
     if (result.status >= 500) return { ok: false, reason: 'unreachable', status: result.status, viaResponses: true, message: `${info.label} didn’t answer. Try again in a moment.` };
+    // A refused request there (400, 413, 422, and not a refusal of the model itself) is what a refused tiny request is on the chat route: the model and the key were taken, only this request was not.
+    // It stays 'other' for every verdict (key, credit, gone) and a Brick pick; `badRequest` lets Add key and Edit key ask the plain comparison they always did (`refusedTinyRequest`).
     return {
       ok: false, reason: 'other', status: result.status, viaResponses: true,
+      ...([400, 413, 422].includes(result.status) && !MODEL_REFUSED.test(errorWords(result.body)) ? { badRequest: true } : {}),
       message: `${info.label} answered a check of ${input.model} on the route that model needs with an error (${result.status}). Check the model, or the access this key has to it.`,
     };
   }

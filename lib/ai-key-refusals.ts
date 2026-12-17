@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
@@ -37,18 +38,38 @@ export async function forgetFollowersOfCheckModel(db: Pick<typeof prisma, 'bot' 
   await clearBricksRefusals(ids, db, { onlyKey: key.providerId });
 }
 
+/** The key's kind, as its settings name it (a string, or none). */
+const kindOf = (settings: unknown): string | null => {
+  const kind = settings && typeof settings === 'object' && !Array.isArray(settings) ? (settings as { kind?: unknown }).kind : undefined;
+  return typeof kind === 'string' ? kind : null;
+};
+
+/** What a probe of a key was asked with: its address, its secret and its kind. Proof gathered on one of these says nothing about another. */
+export function keyConfigOf(key: { endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown }): string {
+  return createHash('sha256').update(JSON.stringify([key.endpoint ?? null, key.apiKeyEncrypted ?? null, kindOf(key.settings)])).digest('hex');
+}
+
 /**
  * A key's check model is replaced by `model` (it went, or another one answered): the key's row, only while it still has the model it was read
- * with, and the Bricks that follow it, all in one transaction (see forgetFollowersOfCheckModel). The number of rows the key's save changed:
- * 0 means someone changed the model meanwhile, and theirs stands.
+ * with AND the address, secret and kind its models were asked with, and the Bricks that follow it, all in one transaction (see forgetFollowersOfCheckModel).
+ * An address edit can keep the same check model after the owner validated it at the NEW address: a replacement found at the old one proves nothing there and must never
+ * become the shared default. The number of rows the key's save changed: 0 means someone changed the model or the configuration meanwhile, and theirs stands.
  */
 export async function replaceCheckModelOfKey(
-  key: { providerId: string; ownerId: string | null; model?: string | null },
+  key: { providerId: string; ownerId: string | null; model?: string | null; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown },
   model: string,
   data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
 ): Promise<number> {
+  const kind = kindOf(key.settings);
   return prisma.$transaction(async (tx) => {
-    const saved = await tx.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null }, data: { model, ...data } });
+    const saved = await tx.botsAiProvider.updateMany({
+      where: {
+        providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null,
+        endpoint: key.endpoint ?? null, apiKeyEncrypted: key.apiKeyEncrypted ?? null,
+        ...(kind !== null ? { settings: { path: ['kind'], equals: kind } } : {}),
+      },
+      data: { model, ...data },
+    });
     // A check that leaves the model as it was changes nobody's choice
     if (saved.count > 0 && (key.model ?? null) !== model) await forgetFollowersOfCheckModel(tx, key);
     return saved.count;

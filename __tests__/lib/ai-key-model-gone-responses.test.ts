@@ -96,3 +96,54 @@ describe('a throttled or failing Responses route on the replacement model (Opus 
     expect(db.bot.updateMany).not.toHaveBeenCalled();
   });
 });
+
+describe('the shared default is never changed on proof from an earlier configuration of the key (CodeRabbit on ebfe8171)', () => {
+  // The check model `sample` is gone (404 on the chat route); `other` answers only through the Responses route. Meanwhile the owner edited the key's address (the same check model, validated at the NEW address)
+  const current = { endpoint: 'https://edited.example.com/v1', apiKeyEncrypted: 'enc', model: 'sample' };
+  const onlyThroughResponses = () =>
+    post.mockImplementation(async (target: { url: URL }, options: { body: { model?: string } }) => {
+      if (options.body.model === 'sample') return reply(404, 'The model `sample` does not exist');
+      return target.url.pathname.endsWith('/responses') ? reply(200) : reply(400, redirect);
+    });
+  const row = { providerId: 'key-1', name: 'My OpenAI', ownerId: 'maker', endpoint: 'https://api.openai.com/v1', apiKeyEncrypted: 'enc', settings: { kind: 'openai' }, model: 'sample' };
+  const provider = prisma.botsAiProvider as unknown as Record<'findUnique' | 'updateMany', jest.Mock>;
+
+  beforeEach(() => {
+    // The row as the database has it now: a write goes through only where the filter matches it
+    provider.findUnique.mockResolvedValue({ settings: { kind: 'openai' } });
+    provider.updateMany.mockImplementation(async ({ where }: { where: Record<string, unknown> }) => ({
+      count: where.endpoint === current.endpoint && where.apiKeyEncrypted === current.apiKeyEncrypted && where.model === current.model ? 1 : 0,
+    }));
+    db.bot.findUnique.mockResolvedValue({ id: `brick-${count}`, name: 'Brick', aiModel: null, aiProviderRef: 'key-1', aiAssignmentRev: 3, room: null });
+  });
+
+  it('writes nothing, and takes nobody off their runs, when the address changed after the probe', async () => {
+    onlyThroughResponses();
+    await moveBotOffGoneModel(row, `brick-${count}`);
+    const write = provider.updateMany.mock.calls[0][0];
+    // The write names the configuration its probe used
+    expect(write.where).toMatchObject({ providerId: 'key-1', model: 'sample', endpoint: 'https://api.openai.com/v1', apiKeyEncrypted: 'enc', settings: { path: ['kind'], equals: 'openai' } });
+    // …so it did not match the edited key: no followers were looked up, no run was taken out
+    expect(db.bot.findMany).not.toHaveBeenCalled();
+  });
+
+  it('writes when the key is as it was probed', async () => {
+    onlyThroughResponses();
+    provider.updateMany.mockResolvedValue({ count: 1 });
+    await moveBotOffGoneModel(row, `brick-${count}`);
+    expect(provider.updateMany.mock.calls[0][0].data).toMatchObject({ model: 'other' });
+    expect(db.bot.findMany).toHaveBeenCalled();
+  });
+
+  it('reports on a key edited meanwhile do not share what the provider answered at the old address', async () => {
+    post.mockImplementation(async () => reply(404, 'The model `sample` does not exist'));
+    db.bot.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => ({ id: where.id, name: 'Brick', aiModel: 'sample', aiProviderRef: 'key-1', aiAssignmentRev: 3, room: null }));
+    const asks = () => post.mock.calls.filter(([, options]) => (options as { body: { model?: string } }).body.model === 'sample').length;
+    await Promise.all([moveBotOffGoneModel(row, 'brick-a'), moveBotOffGoneModel(row, 'brick-b')]);
+    const together = asks();
+    post.mockClear();
+    await Promise.all([moveBotOffGoneModel(row, 'brick-c'), moveBotOffGoneModel({ ...row, endpoint: 'https://edited.example.com/v1' }, 'brick-d')]);
+    // Two reports on one configuration share one answer; a report on an edited configuration asks for its own
+    expect(asks()).toBeGreaterThan(together);
+  });
+});

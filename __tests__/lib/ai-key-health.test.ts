@@ -184,7 +184,8 @@ describe('checkAndRecord: a new check model (#575)', () => {
     chat.mockResolvedValueOnce({ ok: true });
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
     expect(db.updateMany).toHaveBeenCalledWith({
-      where: { providerId: 'key-1', ownerId: { not: null }, model: 'deepseek-v4-flash' },
+      // …only on the address, secret and kind its models were asked with (CodeRabbit on ebfe8171)
+      where: expect.objectContaining({ providerId: 'key-1', ownerId: { not: null }, model: 'deepseek-v4-flash', endpoint: 'https://api.deepseek.com', apiKeyEncrypted: 'enc:sk-secret', settings: { path: ['kind'], equals: 'deepseek' } }),
       data: { model: 'deepseek-chat', settings: { kind: 'deepseek', caps: { tools: true, vision: false } }, supportsVision: false },
     });
   });

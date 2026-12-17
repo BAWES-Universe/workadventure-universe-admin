@@ -8,7 +8,7 @@ import { addNotice } from '@/lib/notices';
 import { moveBotsOffKey } from '@/lib/ai-key-lend';
 import { allowedModels, forgetKeyModels, keyModels, lendModels, modelFactsOf, servedModel, type KeyForModels } from '@/lib/ai-key-model-list';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { clearBrickRefusals, lockKeysOfRun, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
+import { clearBrickRefusals, keyConfigOf, lockKeysOfRun, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
 
 /**
  * A provider stopped offering the model one bot replies with (#575). That says nothing about the key's other models, so the
@@ -37,12 +37,12 @@ export function moveBotOffGoneModel(key: KeyForModels & { ownerId: string | null
   const running = deciding.get(id);
   if (running) return running;
   // Other bots on the key deciding at the same time share what each model answered, so no model is asked twice for them
-  const shared = sharedAnswers(key.providerId);
+  const shared = sharedAnswers(sharedId(key));
   shared.users += 1;
   const decided = decide(key, botId, shared.asked, assignment).finally(() => {
     deciding.delete(id);
     shared.users -= 1;
-    if (shared.users === 0 && answers.get(key.providerId) === shared) answers.delete(key.providerId);
+    if (shared.users === 0 && answers.get(sharedId(key)) === shared) answers.delete(sharedId(key));
   });
   deciding.set(id, decided);
   return decided;
@@ -82,11 +82,14 @@ async function moveBrick(key: { providerId: string; ownerId: string }, bot: { id
   return moved;
 }
 
-function sharedAnswers(providerId: string) {
-  const held = answers.get(providerId);
+/** What the provider said to a key at one address is not what it says at another: a key edited meanwhile starts its own set of answers. */
+const sharedId = (key: KeyForModels) => `${key.providerId}|${keyConfigOf(key)}`;
+
+function sharedAnswers(id: string) {
+  const held = answers.get(id);
   if (held && Date.now() - held.at < SHARED_ANSWERS_MS) return held;
   const fresh = { at: Date.now(), users: 0, asked: new Map<string, ChatAnswer>() };
-  answers.set(providerId, fresh);
+  answers.set(id, fresh);
   return fresh;
 }
 

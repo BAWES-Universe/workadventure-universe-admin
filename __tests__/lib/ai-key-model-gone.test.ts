@@ -118,7 +118,7 @@ describe('moveBotOffGoneModel', () => {
     db.bot.findMany.mockResolvedValue([{ id: 'follower-1' }, { id: 'follower-2' }]);
     await moveBotOffGoneModel(key, 'b1');
     expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({
-      where: { providerId: 'key-1', ownerId: { not: null }, model: 'openai/gpt-5-mini' },
+      where: expect.objectContaining({ providerId: 'key-1', ownerId: { not: null }, model: 'openai/gpt-5-mini', endpoint: 'https://openrouter.ai/api/v1', apiKeyEncrypted: 'enc', settings: { path: ['kind'], equals: 'openrouter' } }),
       data: { model: 'deepseek/deepseek-v4-flash', settings: { kind: 'openrouter' }, supportsVision: null },
     });
     expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'maker' }, select: { id: true } });

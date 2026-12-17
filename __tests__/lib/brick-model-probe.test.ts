@@ -332,16 +332,48 @@ describe('a refusal on the Responses route is no verdict on the key or on the mo
   it.each([
     ['model refused', reply(400, 'The model `sample` does not exist or you do not have access to it.')],
     ['out of credit', reply(402, 'billing')],
-    ['a bad request', reply(422, 'invalid')],
   ])('%s there is none of key, credit or gone either', async (_name, answer) => {
     expect((await asked(answer)).ok).toBe(false);
     expect(await asked(answer)).toMatchObject({ reason: 'other' });
+    // A refusal of the model itself or of its credit is not a refused tiny request
+    expect(await asked(answer)).not.toHaveProperty('badRequest');
+  });
+
+  // CodeRabbit on ebfe8171: a refused request there is what a refused tiny request is on the chat route (Add key and Edit key then ask their plain comparison, as they always did)
+  it.each([400, 413, 422])('a bad request (%s) there is marked as a refused request, not a verdict on the key, credit or the model', async status => {
+    // Still 'other' for every verdict (key, credit, gone, a Brick pick); the mark lets Add key and Edit key ask their plain comparison
+    expect(await asked(reply(status, 'invalid'))).toMatchObject({ ok: false, reason: 'other', status, viaResponses: true, badRequest: true });
   });
 
   it('a busy or failing Responses route keeps its reason (busy, unreachable) and says whose moment it was (Opus on c73c5d86)', async () => {
     expect(await asked(reply(429))).toMatchObject({ ok: false, reason: 'busy', status: 429, viaResponses: true, message: expect.stringContaining('busy') });
     expect(await asked(reply(529))).toMatchObject({ reason: 'busy', status: 529, viaResponses: true });
     expect(await asked(reply(503))).toMatchObject({ reason: 'unreachable', status: 503, viaResponses: true, message: expect.stringContaining('Try again') });
+  });
+
+  // CodeRabbit on ebfe8171: a Responses request that never got an answer (timed out, could not connect) is that route's failure too
+  it('a Responses request with no answer at all says whose moment it was, and the search goes on to the next model', async () => {
+    post.mockReset().mockResolvedValueOnce(chatRefusal).mockResolvedValueOnce({ ok: false, reason: 'timeout' });
+    const one = await probeChat({ kind: 'openai', apiKey: 'fixture', model: 'sample', withTool: true });
+    expect(one).toMatchObject({ ok: false, reason: 'unreachable', viaResponses: true });
+    expect(one).not.toHaveProperty('status');
+    post.mockReset().mockResolvedValueOnce(chatRefusal).mockResolvedValueOnce({ ok: false, reason: 'timeout' }).mockResolvedValueOnce(reply(200));
+    expect(await firstAnswering({ kind: 'openai', apiKey: 'fixture', withTool: true }, ['first', 'second'], undefined)).toEqual({ ok: true, model: 'second' });
+  });
+
+  it('…and a search that finds no model ends on it as unreachable, deciding nothing about the key', async () => {
+    post.mockReset().mockImplementation(async (target: { url: URL }) => (target.url.pathname.endsWith('/responses') ? { ok: false, reason: 'timeout' } : chatRefusal));
+    expect(await firstAnswering({ kind: 'openai', apiKey: 'fixture', withTool: true }, ['first', 'second'], undefined)).toMatchObject({ ok: false, reason: 'unreachable' });
+    expect(post.mock.calls.filter(([target]) => target.url.pathname.endsWith('/responses'))).toHaveLength(2);
+  });
+
+  it('the chat route’s own transport failure carries no mark and still ends the search', async () => {
+    post.mockReset().mockResolvedValue({ ok: false, reason: 'timeout' });
+    const one = await probeChat({ kind: 'openai', apiKey: 'fixture', model: 'sample', withTool: true });
+    expect(one).toMatchObject({ ok: false, reason: 'unreachable' });
+    expect(one).not.toHaveProperty('viaResponses');
+    expect(await firstAnswering({ kind: 'openai', apiKey: 'fixture', withTool: true }, ['first', 'second'], undefined)).toMatchObject({ ok: false, reason: 'unreachable' });
+    expect(post).toHaveBeenCalledTimes(2);
   });
 
   it('a search for a replacement model goes on to the next model after a throttled Responses route', async () => {
