@@ -67,9 +67,14 @@ watching job that was allowed to read a version is not made stale by the re-chec
 | --- | --- | --- | --- |
 | `checking`, due (`check_queued_at <= now`), item still allowed and not held | yes / yes | yes / yes | This is the open question the engine answers. The same test as `listChecking` (`stillEligibleSql`, `notHeldSql`, not stale) |
 | `on_discover` | no / no | yes / yes (watching only) | Already answered. Only a Candidate may look at it, and its answer is logged, never handed on |
-| `on_discover` or `needs_changes` written by this engine for this very fingerprint (the recorded job's) | yes / yes, for a job asking again | yes / yes | A promote or roll back asked the decision again (see "Replacing an applied verdict" below). Nothing else may reach it |
+| `on_discover` or `needs_changes` written by this engine for this very fingerprint (the one the listing recorded with that verdict) | yes / yes | yes / yes | A promote or roll back asked the decision again (see "Replacing an applied verdict" below). Nothing else may reach it |
 | `needs_changes`, `cant_verify`, `off` (not written by this engine for this fingerprint) | no / no | no / no | A settled verdict, a version that waits for a person or a new version, or a version that is not offered. Nothing here is ever read |
 | any state, item under a hold | no / `held: true` | no / `held: true` | No model answer clears a hold |
+
+The gate does not need to be told which job is asking. `load` and `recheck` only get the `subjectRef` and the purpose, and the listing side answers from
+its own rows: the verdict it applied is stored with the fingerprint it was written for, and the gate works out the listing's current fingerprint (version, shown
+title, epoch) itself. The "written by this engine" row is a yes only when the two are equal and the verdict carries the engine's marker; a new version, a new
+title or a new epoch gives another fingerprint and so a no. Which of two claims of the same job wins is decided at `commit`, not by the gate.
 
 Everything else the gate refuses is the refusals above (`team_library`, `private`, `gone`, `not_authorized`).
 
@@ -84,8 +89,8 @@ How the two queues relate (nothing here is wired yet, `denyAllGate` still is):
   a new epoch is a new job and an old one goes stale. The engine's wait for retries is the engine's; `check_queued_at` stays the core's and
   is not moved by the engine.
 - The answer goes back through the core only: `commit` maps the verdict to the core's outcome (eligible to a `pass`, not_listed to
-  `needs_changes` with a fixed reason). The core accepts it only for the open question (same epoch, still `checking`, still allowed) and drops
-  anything else as stale. So the engine's claim makes a hand-over idempotent and ordered, and the core's epoch decides whether the answer still
+  `needs_changes` with a fixed reason). The core accepts it for the open question (same epoch, still `checking`, still allowed), or as a replacement
+  of a verdict this engine wrote earlier for the same fingerprint ("Replacing an applied verdict" below), and drops anything else as stale. So the engine's claim makes a hand-over idempotent and ordered, and the core's epoch decides whether the answer still
   belongs to a question that is open; both must hold. Four things the listing work must add to the core for this to be safe, each with a test:
   1. **A write that takes the caller's transaction.** `acceptCheckResult` opens its own `prisma.$transaction` (`lib/discover.ts`), so awaiting it
      from inside the fence transaction would be two transactions that commit or roll back separately, and the fence would protect nothing. The core
@@ -96,7 +101,7 @@ How the two queues relate (nothing here is wired yet, `denyAllGate` still is):
      outcome. A text-only version passes on the Discover check alone. A version with images stays `checking` until both the Discover check and the
      Picture check have passed (a missing Picture route is a wait, never a pass). A refusal from either applies at once. A Discover `eligible` alone
      must never be written as a `pass` for a version with images.
-  3. **Who marks `cant_verify`.** A check that gave up (a route kept failing, no live route for too long) ends the job as `failed` with NO verdict and
+  3. **Who marks `cant_verify`.** A check that gave up (the route kept failing until the attempts ran out) ends the job as `failed` with NO verdict and
      the engine never calls `commit` for it. The consumer that drains `listChecking()` (the next piece) also reads jobs that ended `failed` without a
      verdict and writes the core's `cant_verify` outcome with a fixed reason, for the listing's current epoch (`recheckListing` later asks again under
      a new epoch). A job that ended `failed` WITH a settled verdict is a hand-over that gave up: that is not `cant_verify`; asking for the version again
@@ -111,7 +116,7 @@ After a pass the listing is `on_discover`, and the core refuses a second answer 
 back right after a delivered hand-over asks the decision again under a higher claim, so the listing work has to say how the higher claim replaces the
 first one, and how a replay is told from a new decision:
 
-- With the outcome it writes, the core records the job id, the claim and the verdict that was applied (the same transaction as the outcome).
+- With the outcome it writes, the core records the job id, the claim, the fingerprint it was written for and the verdict that was applied (the same transaction as the outcome).
 - A hand-over for the SAME listing, SAME epoch and SAME job id, with a claim HIGHER than the recorded one, whose recorded outcome was written by this
   engine, is taken even though the state is no longer `checking`, and moves the listing as the new verdict says (pass to `on_discover`, a refusal to
   `needs_changes`). Everything else stays refused: another epoch (a new version or a version asked again), an item that is `off`, a version that is
@@ -120,9 +125,6 @@ first one, and how a replay is told from a new decision:
   compares the verdict as well: a higher claim carrying the SAME verdict (kind, reason, shelf) as the recorded one only records the new claim and
   changes nothing else (no second listing log row, no second shelf write).
 - If the version left Discover in the meantime, the listing keeps the earlier correct verdict and the job ends stale (the gate refuses it).
-
-- A job whose listing left `checking` (unpublished, a new version, a hold, a new epoch) is stale: its fingerprint no longer matches on
-  `recheck`, and nothing is written.
 
 In production `denyAllGate` is wired, so the engine reads nothing (and its hand-over refuses) until the listing work (brief 3) replaces it.
 
