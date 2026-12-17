@@ -26,7 +26,7 @@ jest.mock('@/lib/ai-key-model-list', () => ({ ...jest.requireActual('@/lib/ai-ke
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn() }));
 jest.mock('@/lib/ai-key-fetch', () => ({ ...jest.requireActual('@/lib/ai-key-fetch'), checkPublicHttpsUrl: jest.fn(), safeRequest: jest.fn() }));
 
-const db = prisma as unknown as { bot: Record<'findUnique' | 'findMany' | 'updateMany', jest.Mock> };
+const db = prisma as unknown as { bot: Record<'findUnique' | 'findMany' | 'updateMany', jest.Mock>; botsAiProvider: Record<'findUnique' | 'updateMany', jest.Mock> };
 const post = safeRequest as jest.Mock;
 const reply = (status: number, message = '') => ({ ok: true, status, body: JSON.stringify({ error: { message } }) });
 const redirect = 'Function tools with reasoning_effort are not supported for sample in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to \'none\'.';
@@ -39,6 +39,7 @@ beforeEach(() => {
   const brick = { id: `brick-${++count}`, name: 'Brick', aiModel: 'sample', aiProviderRef: 'key-1', aiAssignmentRev: 3, room: null };
   db.bot.findUnique.mockResolvedValue(brick);
   db.bot.findMany.mockResolvedValue([]);
+  db.botsAiProvider.findUnique.mockResolvedValue(key);
   db.bot.updateMany.mockResolvedValue({ count: 1 });
   (keyModels as jest.Mock).mockResolvedValue({ ok: true, models: ['sample', 'other'], facts: {}, listed: true });
   (decryptApiKey as jest.Mock).mockReturnValue('fixture');
