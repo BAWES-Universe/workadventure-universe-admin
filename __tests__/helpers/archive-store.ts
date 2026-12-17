@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { ArchiveStore } from '@/lib/computer-archives';
+import { SavedCopyMissing } from '@/lib/agent37/saved-copies';
 
 /** The bucket, in memory. What is "encrypted" in the real one is plain here: the encryption has its own tests (saved-copies). */
 export function memoryStore() {
@@ -25,7 +26,7 @@ export function memoryStore() {
     },
     async open(key) {
       const body = objects.get(key);
-      if (!body) throw new Error('not found');
+      if (!body) throw new SavedCopyMissing();
       return { stream: Readable.from([body]), bytes: body.length };
     },
     async remove(keys) {

@@ -1,0 +1,18 @@
+import { readFileSync } from 'fs';
+import { join } from 'path';
+
+// The database job applies every migration to a throwaway Postgres and runs the tests that need one. The suites that exercise the triggers and the lifecycle the migrations
+// make (Discover's listings and retirement log, cold storage's hold and first-return guards) must be in its command, or a change that breaks them passes CI.
+describe('the database tests workflow', () => {
+  const command = readFileSync(join(process.cwd(), '.github/workflows/db-tests.yml'), 'utf8')
+    .split('\n')
+    .find((line) => line.includes('npx jest --runInBand'));
+
+  it('has a Jest command', () => {
+    expect(command).toBeDefined();
+  });
+
+  it.each(['__tests__/api/discover-listing-db.test.ts', '__tests__/api/computer-cold-db.test.ts', '__tests__/api/computer-cold-hold-guard-db.test.ts'])('runs %s', (file) => {
+    expect(command).toContain(file);
+  });
+});

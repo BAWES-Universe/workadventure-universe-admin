@@ -13,6 +13,8 @@ jest.mock('@/lib/db', () => ({
     botsAiUsage: { groupBy: jest.fn() },
     aiKeyLend: { findMany: jest.fn(async () => []) },
     bot: { findMany: jest.fn(async () => []) },
+    // The keys and the owner's Bricks are read in one snapshot: the queries are already started, so the array resolves as it is
+    $transaction: jest.fn(async (queries: Promise<unknown>[]) => Promise.all(queries)),
   },
 }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn(async () => ({ count: 0, universes: [] })) }));
@@ -53,6 +55,17 @@ describe('GET /api/me/ai-keys', () => {
     usage.groupBy.mockResolvedValue([]);
     const body = await (await list()).json();
     expect(body.keys.map((key: { caps: unknown }) => key.caps)).toEqual([{ tools: false, context: 64000 }, {}]);
+  });
+
+  it('reads the keys and the owner\'s Bricks in ONE repeatable-read snapshot, so a model saved between two reads never shows the new model with the count the save just cleared', async () => {
+    provider.findMany.mockResolvedValue([{ ...row, refusedBricks: { 'brick-1': 3 } }]);
+    botRows.findMany.mockResolvedValue([{ id: 'brick-1', name: 'Sam', aiProviderRef: 'key-1', aiModel: null }]);
+    usage.groupBy.mockResolvedValue([]);
+    await list();
+    const transaction = (prisma as unknown as { $transaction: jest.Mock }).$transaction;
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(transaction.mock.calls[0][0]).toHaveLength(2);
+    expect(transaction.mock.calls[0][1]).toEqual({ isolationLevel: 'RepeatableRead' });
   });
 
   it('says how many models a key has when the provider last listed them, and nothing for a key not counted yet (#575)', async () => {
@@ -105,7 +118,7 @@ describe('GET /api/me/ai-keys', () => {
     ]);
     // Only this key's lends and bots are read
     expect(lendRows.findMany.mock.calls[0][0].where).toEqual({ providerId: { in: ['key-1'] } });
-    expect(botRows.findMany.mock.calls[0][0].where).toEqual({ aiProviderRef: { in: ['key-1'] } });
+    expect(botRows.findMany.mock.calls.map((call) => call[0].where).find((where) => !where.ownerId)).toEqual({ aiProviderRef: { in: ['key-1'] } });
     lendRows.findMany.mockResolvedValue([]);
     botRows.findMany.mockResolvedValue([]);
     usage.groupBy.mockReset();
@@ -138,9 +151,9 @@ describe('GET /api/me/ai-keys', () => {
     expect(body.keys[1].bricks).toEqual([]);
     expect(body.keys[2].bricks).toEqual([]);
     expect(body.keys[3].bricks.map((brick: { id: string }) => brick.id)).toEqual(['brick-3', 'brick-4']);
-    // Only this person's own live Bricks are asked for
+    // Only this person's own live Bricks are asked for, in the same snapshot as the keys (so the filter to their keys is made on what was read)
     const asked = botRows.findMany.mock.calls.map((call) => call[0].where).find((where) => where.ownerId);
-    expect(asked).toEqual({ ownerId: 'user-a', aiProviderRef: { in: ['key-1', 'key-2', 'key-3', 'key-4'] }, deletedAt: null });
+    expect(asked).toEqual({ ownerId: 'user-a', aiProviderRef: { not: null }, deletedAt: null });
     botRows.findMany.mockReset();
     botRows.findMany.mockResolvedValue([]);
   });

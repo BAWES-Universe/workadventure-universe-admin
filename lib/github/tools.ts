@@ -287,6 +287,11 @@ export interface RunOptions {
    * commit, and Merge a pull request merges only this head (GitHub refuses the merge if the head moved since).
    */
   pins?: WorkflowPins;
+  /**
+   * Set when a workflow change was let through by an approval card that only counts while its attempt's lease runs: asked once more right
+   * before the change that moves a branch (the ref update, or the merge), and false means the approval ran out, so the branch is not moved.
+   */
+  stillApproved?: () => Promise<boolean>;
 }
 
 export interface WorkflowPins {
@@ -395,6 +400,9 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   return mayHaveChanged ? result : { ...result, changedNothing: true };
 }
 
+/** What the Brick reads when the card's approval ran out before the change was made. */
+const APPROVAL_RAN_OUT = "The person's OK for this change ran out before it could be made, so nothing was changed on GitHub. Ask for it again: the person gets a new card.";
+
 /**
  * A request that changes something people can see. Writing git trees and commits is not one: those objects belong to no branch until
  * a branch is moved to them, and that move is its own request.
@@ -402,6 +410,20 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
 function isChange(path: string, method = 'GET'): boolean {
   if (method === 'GET' || method === 'HEAD') return false;
   return !/\/git\/(?:trees|commits|blobs)$/.test(path);
+}
+
+/**
+ * Two reads sent together. When one of them fails to arrive (a timeout) but the other came back 401, the 401 still counts (the token is
+ * turned away, so a refused key is forgotten); otherwise a read that failed to arrive fails the tool as it always did.
+ */
+async function bothRead<A extends GitHubAnswer | null, B extends GitHubAnswer | null>(first: Promise<A> | A, second: Promise<B> | B): Promise<[A, B]> {
+  const settled = await Promise.allSettled([first, second]);
+  const [one, two] = settled;
+  const turnedAway = settled.find((read) => read.status === 'fulfilled' && read.value?.status === 401);
+  if (turnedAway?.status === 'fulfilled') return [one.status === 'fulfilled' ? one.value : (turnedAway.value as A), two.status === 'fulfilled' ? two.value : (turnedAway.value as B)];
+  if (one.status === 'rejected') throw one.reason;
+  if (two.status === 'rejected') throw two.reason;
+  return [one.value, two.value];
 }
 
 async function defaultBranch(request: Request, repo: string): Promise<string> {
@@ -521,7 +543,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       // Whether every page it needs was read: a page that failed leaves what the other gave, and says so
       let comments: { complete: boolean; data: Comment[] } | null = null;
       if (issue.comments) {
-        const [before, end] = await Promise.all([last > 1 && issue.comments % 30 !== 0 ? pageOf(last - 1) : null, pageOf(last)]);
+        const [before, end] = await bothRead(last > 1 && issue.comments % 30 !== 0 ? pageOf(last - 1) : null, pageOf(last));
         // A token GitHub turns away part way is turned away (so a refused key is forgotten now); any other failed page is "unavailable"
         const turnedAway = [before, end].find((page) => page?.status === 401);
         if (turnedAway) return refusal(turnedAway, 'reading the issue');
@@ -543,10 +565,10 @@ async function run(request: Request, name: string, args: Record<string, unknown>
     case 'github_ci_status': {
       const repo = repoPath(args.repo);
       const ref = refPath(text(args.ref, 'ref') as string);
-      const [checks, statuses] = await Promise.all([
+      const [checks, statuses] = await bothRead(
         request<{ check_runs?: { id: number; name: string; status: string; conclusion: string | null; html_url: string }[] }>(`${repo}/commits/${ref}/check-runs?per_page=100`),
         request<{ state?: string; statuses?: { context: string; state: string; target_url: string | null }[] }>(`${repo}/commits/${ref}/status`),
-      ]);
+      );
       // A token GitHub turned away on either read is turned away (so a refused key is forgotten), before any other failure
       const turnedAway = [checks, statuses].find((answer) => answer.status === 401);
       if (turnedAway) return refusal(turnedAway, 'reading CI');
@@ -600,8 +622,13 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const from = text(args.from, 'from', false) ?? (await defaultBranch(request, repo));
       // Where the workflow check read it, when one was made: the branch starts exactly there
       const sha = options.pins?.from ?? (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
-      // The default branch it was compared with, read once more right before: if it moved, what was checked is not what this makes
-      if (options.pins?.defaultTip && (await headOf(request, repo, options.pins.defaultTip.ref)) !== options.pins.defaultTip.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
+      // The default branch it was compared with, read once more right before: if another branch became the default, or the one compared
+      // moved, what was checked is not what this makes
+      if (options.pins?.defaultTip) {
+        const pinned = options.pins.defaultTip;
+        if ((await defaultBranch(request, repo)) !== pinned.ref || (await headOf(request, repo, pinned.ref)) !== pinned.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
+      }
+      if (options.stillApproved && !(await options.stillApproved())) return { text: APPROVAL_RAN_OUT, isError: true };
       const answer = await request(`${repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${branch}`, sha } });
       return answer.ok ? out({ branch, from, sha }) : refusal(answer, `making branch ${branch}`);
     }
@@ -632,7 +659,14 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const body = { merge_method: method, ...(options.pins?.head ? { sha: options.pins.head } : {}) };
       // GitHub's merge can't pin the base, so the base it was judged on is read once more right before (mergeVerdict also judges the
       // pull request's own side; what neither can cover is said there)
-      if (options.pins?.base && (await headOf(request, repoPath(args.repo), options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
+      // A pull request can be pointed at another branch after it was checked: the branch it goes into now must still be the one judged
+      if (options.pins?.base) {
+        const repo = repoPath(args.repo);
+        const pull = await request<{ base?: { ref?: string } }>(`${repo}/pulls/${whole(args.number, 'number')}`);
+        if (!pull.ok) return refusal(pull, 'reading the pull request');
+        if (pull.data.base?.ref !== options.pins.base.ref || (await headOf(request, repo, options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
+      }
+      if (options.stillApproved && !(await options.stillApproved())) return { text: APPROVAL_RAN_OUT, isError: true };
       const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body });
       return answer.ok ? out({ merged: answer.data.merged, sha: answer.data.sha }) : refusal(answer, 'merging');
     }
@@ -766,6 +800,9 @@ async function writeFiles(request: Request, args: Record<string, unknown>, optio
   if (!newTree.ok || !newTree.data.sha) return refusal(newTree, 'writing the files');
   const newCommit = await request<{ sha?: string; html_url?: string }>(`${repo}/git/commits`, { method: 'POST', body: { message, tree: newTree.data.sha, parents: [parent] } });
   if (!newCommit.ok || !newCommit.data.sha) return refusal(newCommit, 'making the commit');
+  // The last step before the branch moves: an approval that ran out while the files were being made moves nothing. What was made so far
+  // (the files' objects and this commit) belongs to no branch, so nothing is visible on GitHub
+  if (options.stillApproved && !(await options.stillApproved())) return { text: `${APPROVAL_RAN_OUT} The commit was prepared (${newCommit.data.sha.slice(0, 7)}) but no branch was moved to it.`, isError: true };
   const moved = made
     ? await request(`${repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${branch}`, sha: newCommit.data.sha } })
     : // Never forced: if someone pushed to the branch meanwhile, GitHub refuses and nothing of theirs is lost

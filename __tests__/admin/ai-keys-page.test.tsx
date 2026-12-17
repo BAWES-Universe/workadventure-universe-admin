@@ -825,7 +825,9 @@ describe('A key whose model refuses requests (8 Dec)', () => {
   it('names each Brick when several run on the key', async () => {
     answerWith([{ ...refusing, bricks: [...refusing.bricks, { id: 'brick-2', name: 'Second', model: null }] }]);
     render(<AiKeysPage />);
-    expect((await screen.findByTestId('ai-key-refusing-text')).textContent).toBe('The model refused the last 3 replies. Pick another model, or let Mishari’s Brick and Second use Universe AI. Nothing moves unless you press.');
+    expect((await screen.findByTestId('ai-key-refusing-text')).textContent).toBe('Replies for Mishari’s Brick and Second keep being refused. Pick another model for each, or let any of them use Universe AI. Nothing moves unless you press.');
+    // Each Brick has its own run and may be on its own model: no one count is told for them
+    expect(screen.getByTestId('ai-key-refusing-text').textContent).not.toMatch(/\d/);
     expect(screen.getByText('Use Universe AI for Mishari’s Brick')).toBeTruthy();
     expect(screen.getByText('Use Universe AI for Second')).toBeTruthy();
   });

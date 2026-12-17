@@ -33,7 +33,7 @@ jest.mock('@/lib/computer-calls', () => {
 import * as computerCalls from '@/lib/computer-calls';
 import { prisma } from '@/lib/db';
 import { memoryStore } from '../helpers/archive-store';
-import { setArchiveStoreForTests } from '@/lib/computer-archives';
+import { coldHoldKey, setArchiveStoreForTests } from '@/lib/computer-archives';
 import { waitUntilBlockedOnLock, waitUntilNoStatementRuns } from '../helpers/db-blocked';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick, removeGoneBricks, undoBrickDelete } from '@/lib/brick-delete';
@@ -279,6 +279,22 @@ run('purging a deleted Brick, in a real database', () => {
       expect(await removeGoneBricks(later(9), sara.id)).toEqual([]);
       expect(await removeGoneBricks(later(9))).not.toContain(brick.id);
       expect(await prisma.brickPurge.count({ where: { botId: brick.id } })).toBe(1);
+    });
+
+    it('a hold left on cold copies of a Brick that has none to delete is cleared by its purge (a row from an earlier clean-up must not stay for ever)', async () => {
+      const sara = await person('sara');
+      const plain = await fullBrick(sara, 'Left a hold');
+      await prisma.appSetting.create({ data: { key: coldHoldKey(plain.id), value: { ids: ['a-copy-that-is-gone'], at: NOW.toISOString() } } });
+      await deleteBrick(plain.id, sara.id, NOW);
+      try {
+        expect(await removeGoneBricks(later(8), sara.id)).toEqual([plain.id]);
+        expect(await prisma.brickPurge.findUniqueOrThrow({ where: { botId: plain.id } })).toMatchObject({ copyPending: false });
+        expect(await prisma.appSetting.findUnique({ where: { key: coldHoldKey(plain.id) } })).toBeNull();
+        // Finished like the Brick of the test before it, so no note of it is left to be tried again by a later test
+        await confirmChatPurges([plain.id], later(8));
+      } finally {
+        await prisma.appSetting.deleteMany({ where: { key: coldHoldKey(plain.id) } });
+      }
     });
 
     it('purges a Brick that never had a computer without asking any provider, and one whose machine was never written down still has that machine looked for', async () => {

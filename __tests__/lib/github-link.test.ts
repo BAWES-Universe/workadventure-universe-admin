@@ -369,19 +369,35 @@ describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)
   it('runs nothing with a saved key Universe can no longer read (never the sign-in in its place), and shows the key card', async () => {
     jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue({ keyCipher: 'not-a-cipher' } as never);
     const card = { repo: 'acme/tools', account: 'acme', accountType: 'Organization', case: 'key_refused', yours: false, partly: false };
-    jest.mocked(accessCase).mockResolvedValueOnce({ kind: 'card', card } as never);
+    jest.mocked(accessCase).mockClear();
+    jest.mocked(gitHubToken).mockClear();
     const github = jest.fn(async () => new Response('{}', { status: 201 })) as unknown as typeof fetch & jest.Mock;
     try {
       const result = resultOf(await call('unreadable-1', github, OPEN_ISSUE));
+      // The sign-in is not even looked up (a due one could wait for a renewal for nothing): the card needs only the repository's name
+      expect(gitHubToken).not.toHaveBeenCalled();
       expect(github).not.toHaveBeenCalled();
       expect(result.isError).toBe(true);
       expect(result._meta).toEqual({ 'universe/github_access': card });
       expect(result.content[0].text).toContain('Universe can no longer read it');
+      // The card to save a new key or remove this one needs only the repository's name: GitHub is never asked whose account it is (it may be down)
+      expect(accessCase).not.toHaveBeenCalled();
       // Nothing kept: the same call may be asked again once the key is saved again
       expect(written.has('github:b:unreadable-1')).toBe(false);
     } finally {
       jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
     }
+  });
+
+  it('makes a copy refused by GitHub (403): the Brick is told a key is no way in for it, and never to suggest one', async () => {
+    const card = { repo: 'acme/tools', account: 'acme', accountType: 'Organization', case: 'not_let_in', yours: false, partly: false };
+    jest.mocked(accessCase).mockResolvedValueOnce({ kind: 'card', card } as never);
+    const github = jest.fn(async () => new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 })) as unknown as typeof fetch & jest.Mock;
+    const result = resultOf(await call('fork-403', github, { name: 'github_fork_repo', arguments: { repo: 'acme/tools' } }));
+    expect(result.isError).toBe(true);
+    expect(result._meta).toEqual({ 'universe/github_access': card });
+    expect(result.content[0].text).toContain('do not suggest a key');
+    expect(result.content[0].text).not.toContain('offers a key for just this repository');
   });
 
   it('never uses a saved key for a tool that takes no repository, even when the call adds one', async () => {
@@ -390,9 +406,21 @@ describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)
       for (const [index, name] of ['github_list_repos', 'github_whoami', 'github_create_repo', 'github_fork_repo'].entries()) {
         const github = jest.fn(async () => new Response(JSON.stringify(name === 'github_whoami' ? { login: 'sara' } : []), { status: 200 })) as unknown as typeof fetch & jest.Mock;
         await call(`extra-${index}`, github, { name, arguments: { repo: 'acme/tools', name: 'copy' } });
+        // The tool really went out (an empty list of calls would prove nothing), each with the sign-in's token and never the saved key
+        expect(github.mock.calls.length).toBeGreaterThan(0);
         for (const [, init] of github.mock.calls as unknown as [string, RequestInit][]) {
           expect(init.headers).toMatchObject({ Authorization: 'Bearer ghu_x' });
         }
+        // Each tool goes to its own endpoint, never to the repository the call added (the first request is the tool's own)
+        const expected: Record<string, [string, string]> = {
+          github_list_repos: ['https://api.github.com/user/repos?per_page=100&sort=pushed', 'GET'],
+          github_whoami: ['https://api.github.com/user', 'GET'],
+          github_create_repo: ['https://api.github.com/user/repos', 'POST'],
+          github_fork_repo: ['https://api.github.com/repos/acme/tools/forks', 'POST'],
+        };
+        const [url, init] = github.mock.calls[0] as unknown as [string, RequestInit];
+        expect(url).toBe(expected[name][0]);
+        expect(init.method ?? 'GET').toBe(expected[name][1]);
       }
     } finally {
       jest.mocked(prisma.gitHubRepoKey.findUnique).mockResolvedValue(null);
