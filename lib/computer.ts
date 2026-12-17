@@ -2615,13 +2615,19 @@ async function wakeStillWanted(botId: string): Promise<boolean> {
 /**
  * Progress a running job reports: step n of m. Only the job's own running or waiting state may report it, and only its OWNER: the write is conditional on the owner epoch (a worker that was replaced never overwrites the owner's step), and
  * answers whether it landed (`applied`); `superseded` says the worker that asked does not own the job.
+ * `background` (game #2170): the step in hand has no browser page to show (commands, installs, long runs). It is kept with the step label, for Activity's answer.
  */
-export async function reportProgressAs(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null }, owner: { epoch?: EpochSaid } = {}): Promise<{ job: JobView | null; applied: boolean; superseded: boolean }> {
+export async function reportProgressAs(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null; background?: boolean | null }, owner: { epoch?: EpochSaid } = {}): Promise<{ job: JobView | null; applied: boolean; superseded: boolean }> {
   const stepDone = Math.max(0, Math.trunc(progress.stepDone));
   const stepTotal = progress.stepTotal === null || progress.stepTotal === undefined ? undefined : Math.max(1, Math.trunc(progress.stepTotal));
   const done = await prisma.computerJob.updateMany({
     where: { id: jobId, status: { in: ['running', 'waiting'] }, ...ownerWhere(owner.epoch) },
-    data: { stepDone, ...(stepTotal !== undefined ? { stepTotal } : {}), ...(progress.label !== undefined ? { stepLabel: cleanStepLabel(progress.label) } : {}) },
+    data: {
+      stepDone,
+      ...(stepTotal !== undefined ? { stepTotal } : {}),
+      // A report that names a step also says whether it has no browser page (the runner knows the tool); one that does not say (an older runner) leaves it unsaid, never the previous step's answer
+      ...(progress.label !== undefined ? { stepLabel: cleanStepLabel(progress.label), stepBackground: progress.background ?? null } : {}),
+    },
   });
   // Activity: a new step the owner reported is kept in the job's list of steps (the same owner rule, in its own conditional write)
   if (done.count === 1) await appendStep(jobId, progress.label, owner);
@@ -2632,7 +2638,7 @@ export async function reportProgressAs(jobId: string, progress: { stepDone: numb
 }
 
 /** `reportProgressAs` for a caller that only wants the job as it stands. */
-export async function reportProgress(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null }, owner: { epoch?: EpochSaid } = {}): Promise<JobView | null> {
+export async function reportProgress(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null; background?: boolean | null }, owner: { epoch?: EpochSaid } = {}): Promise<JobView | null> {
   return (await reportProgressAs(jobId, progress, owner)).job;
 }
 
