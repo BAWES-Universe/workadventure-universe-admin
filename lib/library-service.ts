@@ -182,6 +182,8 @@ function lockTimedOut(error: unknown): boolean {
 }
 
 const DEFAULT_LIBRARY_PASS_MINUTES = 60;
+/** The longest an address may last whatever the setting says (a day): a mis-set value must not keep team media reachable for months. */
+export const MAX_LIBRARY_PASS_MINUTES = 24 * 60;
 
 /**
  * How long an address a member opened a team copy at lasts. Short on purpose: the media beside a page is served to whoever holds the
@@ -191,7 +193,8 @@ const DEFAULT_LIBRARY_PASS_MINUTES = 60;
  */
 export function libraryPassLifeMs(): number {
   const minutes = Number(process.env.ARTIFACT_LIBRARY_PASS_MINUTES);
-  return (Number.isFinite(minutes) && minutes >= 1 ? minutes : DEFAULT_LIBRARY_PASS_MINUTES) * 60_000;
+  const wanted = Number.isFinite(minutes) && minutes >= 1 ? minutes : DEFAULT_LIBRARY_PASS_MINUTES;
+  return Math.min(wanted, MAX_LIBRARY_PASS_MINUTES) * 60_000;
 }
 
 // ---- Who is in a Library ------------------------------------------------------------------------------------------

@@ -14,7 +14,7 @@ import { ensureBuiltInRoles } from '@/lib/roles';
 import { flag } from '@/lib/permissions';
 import { joinUniverse, leaveUniverse } from '@/lib/universe-members';
 import { ArtifactError } from '@/lib/artifacts';
-import { servePrivateFile, UNKNOWN_OUTCOME_WAIT_MS } from '@/lib/artifact-service';
+import { servePrivateFile, UNKNOWN_OUTCOME_WAIT_MS, WRITE_ROOM_MS } from '@/lib/artifact-service';
 import { artifactFiles } from '@/lib/artifact-storage';
 import {
   addTeamCopy,
@@ -23,6 +23,7 @@ import {
   deleteTeamCopy,
   libraryAccess,
   listShelves,
+  libraryPassLifeMs,
   listTeamCopyVersions,
   listTeamLibrary,
   openTeamCopy,
@@ -2082,7 +2083,7 @@ run('the team Library (real database)', () => {
       expect(kinds[0].indexdef).toContain('USING gin');
     });
 
-    test('B: a pass of the list forgets only what the bucket let go of: a listed key that a version names stays listed and stays in the bucket', async () => {
+    test('B: a pass of the list never removes a file a version names, and drops that file’s row (it is of no use while the file must stay), while a file nothing names goes', async () => {
       const source = await makeArtifact('maker', { media: true });
       const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
       const row = await prisma.libraryItemVersion.findFirstOrThrow({ where: { itemId: item.id } });
@@ -2092,11 +2093,65 @@ run('the team Library (real database)', () => {
       await retireLibraryFiles(ctx());
       expect(store.files.has(gone)).toBe(false);
       expect(await prisma.artifactRetiredFile.count({ where: { key: gone } })).toBe(0);
-      // Named by a version: not removed, and its row is not forgotten (it is not a record of something the bucket let go of)
+      // Named by a version: not removed, and its row goes (it cannot sit at the front of the queue and stall it)
       expect(store.files.has(row.fileKey)).toBe(true);
       expect(store.files.has(row.mediaKeys[0])).toBe(true);
-      expect(await prisma.artifactRetiredFile.count({ where: { key: { in: [row.fileKey, row.mediaKeys[0]] } } })).toBe(2);
-      await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: [row.fileKey, row.mediaKeys[0]] } } });
+      expect(await prisma.artifactRetiredFile.count({ where: { key: { in: [row.fileKey, row.mediaKeys[0]] } } })).toBe(0);
+      // The copy is deleted afterwards: the trigger lists the file again, and the next pass removes it
+      await prisma.libraryItem.delete({ where: { id: item.id } });
+      expect(await prisma.artifactRetiredFile.count({ where: { key: row.fileKey } })).toBe(1);
+      await retireLibraryFiles(ctx());
+      expect(store.files.has(row.fileKey)).toBe(false);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: row.fileKey } })).toBe(0);
+    });
+
+    test('I2: a row of the list whose version was deleted a moment ago (its row renewed by the trigger) is not dropped by the statement that drops the rows of named files', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      const row = await prisma.libraryItemVersion.findFirstOrThrow({ where: { itemId: item.id } });
+      // The pass read the key as named, then the copy was deleted: the key is listed again by the trigger
+      await prisma.libraryItem.delete({ where: { id: item.id } });
+      expect(await prisma.artifactRetiredFile.count({ where: { key: row.fileKey } })).toBe(1);
+      const { forgetNamedRows } = await import('@/lib/artifact-service');
+      await forgetNamedRows([row.fileKey]);
+      expect(await prisma.artifactRetiredFile.count({ where: { key: row.fileKey } })).toBe(1);
+      await retireLibraryFiles(ctx());
+      expect(store.files.has(row.fileKey)).toBe(false);
+    });
+
+    test('L1: however large ARTIFACT_LIBRARY_PASS_MINUTES is set, an opened address lasts no more than a day; nonsense falls back to the hour', () => {
+      const saved = process.env.ARTIFACT_LIBRARY_PASS_MINUTES;
+      try {
+        for (const [value, minutes] of [['1440', 1440], ['1441', 1440], ['525600', 1440], ['120', 120], ['0', 60], ['abc', 60], ['', 60]] as const) {
+          process.env.ARTIFACT_LIBRARY_PASS_MINUTES = value;
+          expect(libraryPassLifeMs()).toBe(minutes * 60_000);
+        }
+      } finally {
+        if (saved === undefined) delete process.env.ARTIFACT_LIBRARY_PASS_MINUTES;
+        else process.env.ARTIFACT_LIBRARY_PASS_MINUTES = saved;
+      }
+    });
+
+    test('L2: a team copy whose uploads took almost the whole wait of its listed files is turned away and its files are removed, never written after a pass may have taken them; a slower-than-usual one that is still in time lands', async () => {
+      const real = Date.now.bind(Date);
+      let jump = 0;
+      const clock = jest.spyOn(Date, 'now').mockImplementation(() => real() + jump);
+      const slow = (by: number) => ({ files: { ...fakeFiles, put: async (...args: Parameters<typeof fakeFiles.put>) => { jump = by; return fakeFiles.put(...args); } }, now: new Date() });
+      try {
+        const late = await makeArtifact('maker', { media: true });
+        const before = new Set(store.files.keys());
+        // The uploads settled after more than the wait less the room left for the write
+        await expect(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: late.id }, slow(UNKNOWN_OUTCOME_WAIT_MS - WRITE_ROOM_MS + 1_000))).rejects.toMatchObject({ code: 'too_slow' });
+        expect(newKeys(before)).toEqual([]);
+        expect(await prisma.libraryItem.count({ where: { sourceArtifactId: late.id } })).toBe(0);
+        expect(await prisma.libraryPendingFile.count({ where: { key: { startsWith: `library/${universes.a}/` } } })).toBe(0);
+        // Half the wait is still in time
+        jump = 0;
+        const inTime = await makeArtifact('maker');
+        expect((await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: inTime.id }, slow(UNKNOWN_OUTCOME_WAIT_MS / 2))).item.title).toBeTruthy();
+      } finally {
+        clock.mockRestore();
+      }
     });
 
     test('C: a chain of personal copies as deep as personal copies go is theirs to give, on add, and one past the limit of the whole Universe is not', async () => {

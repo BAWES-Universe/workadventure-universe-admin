@@ -501,6 +501,7 @@ export async function storing<T>(
 ): Promise<T> {
   const keys = [fileKey, ...media.files.map((file) => file.key)];
   const team = options.committed !== undefined;
+  const listedAt = Date.now();
   // Written down first: if this cannot be, nothing has been stored and nothing is left behind
   if (team) await prisma.libraryPendingFile.createMany({ data: keys.map((key) => ({ key, notBefore: new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS) })), skipDuplicates: true });
   // A row left behind costs nothing: the pass that removes old files finds a file a version names and drops the row
@@ -516,6 +517,11 @@ export async function storing<T>(
     ]);
     const failed = stored.find((result): result is PromiseRejectedResult => result.status === 'rejected');
     if (failed) throw failed.reason;
+    // The rows above are left alone for UNKNOWN_OUTCOME_WAIT_MS from the moment they were listed. A team copy whose uploads took
+    // nearly that long is turned away (its files are removed below) rather than written after a pass may already have taken them
+    if (team && Date.now() - listedAt > UNKNOWN_OUTCOME_WAIT_MS - WRITE_ROOM_MS) {
+      throw new ArtifactError('too_slow', 503, 'Copying took too long. Try again.');
+    }
     writing = true;
     done = await write();
   } catch (error) {
@@ -1303,6 +1309,8 @@ async function closeOldAddresses(artifactId: string, ctx: Context): Promise<void
 const RETIRE_BATCH = 500;
 /** How long files whose write may or may not have landed are left before the list looks at them (an hour: far past any commit still in flight). */
 export const UNKNOWN_OUTCOME_WAIT_MS = 60 * 60_000;
+/** What is kept of that hour for the write itself (waiting for the Library's lock and the transaction): uploads that ate more than the rest of it are refused. */
+export const WRITE_ROOM_MS = 5 * 60_000;
 const RETIRE_MAX_BATCHES = 8;
 
 /** Which of these keys a team copy's version names, as its page or as one of its media (both by index: file_key, and the GIN list media_keys). */
@@ -1316,6 +1324,15 @@ async function namedByTeamCopies(keys: string[]): Promise<Set<string>> {
   return new Set(rows.map((row) => row.key));
 }
 
+/** Drops the shared list's rows for these keys, only those a team copy's version still names when the statement runs. */
+export async function forgetNamedRows(keys: string[]): Promise<void> {
+  await prisma.$executeRaw`
+    DELETE FROM artifact_retired_files AS r
+    WHERE r.key = ANY(${keys}::text[])
+      AND (EXISTS (SELECT 1 FROM library_item_versions v WHERE v.file_key = r.key)
+        OR EXISTS (SELECT 1 FROM library_item_versions v WHERE v.media_keys @> ARRAY[r.key::text]))`;
+}
+
 /**
  * Removes the files whose addresses were handed out before their artifact became "Just you", those of deleted team copies (the
  * database lists them as the version rows go, library_retire_version_files) and those of team copies whose write never landed
@@ -1327,6 +1344,9 @@ export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_
     const rows = await prisma.artifactRetiredFile.findMany({ orderBy: { createdAt: 'asc' }, take: RETIRE_BATCH });
     // A file that a team copy's version names is not removed, whatever listed it (and its row is left alone: only what the bucket let go of is forgotten)
     const named = await namedByTeamCopies(rows.map((row) => row.key));
+    // Its row is of no use while a version names it (the file must stay): dropped, so rows like these can never fill the front of the queue.
+    // Checked again by the statement itself: a version deleted a moment ago has had its row renewed by the trigger, and that one stays
+    if (named.size > 0) await forgetNamedRows([...named]).catch((error: unknown) => console.error('Could not drop the rows of files a team copy still names:', failureCode(error)));
     const keys = rows.map((row) => row.key).filter((key) => !named.has(key));
     const pending = await prisma.libraryPendingFile.findMany({ where: { notBefore: { lte: ctx.now } }, orderBy: { notBefore: 'asc' }, take: RETIRE_BATCH });
     const pendingNamed = await namedByTeamCopies(pending.map((row) => row.key));
