@@ -510,9 +510,14 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
   const hold = ownHold ?? (reaching ? heldBy(reaching) : null);
   // A question that would be asked while the maker is banned from everywhere is not asked: the listing goes off ("unavailable", its wait not started), and the first step after the ban ends (the sweep finds a version
   // with no live listing then) asks it, with the epoch and the wait it would have had. A listing that is off already stays as it is. Live holds are applied before this, and verdicts a hold covered are restored before it.
-  const defer = async (listing: DiscoverListing): Promise<void> => {
-    if (listing.state === 'off') return;
-    await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'off', reasonCode: 'unavailable', checkQueuedAt: null, askedGen: null, listedAt: null, gateGen: gate } });
+  // `forget`: the title changed, so the verdict of the old title (a needs-changes answer kept in `held_reason`) is no longer the answer for this page, and is forgotten even when the listing is off already: if the title
+  // comes back after the ban, the page is asked again instead of getting the old verdict back without a question
+  const defer = async (listing: DiscoverListing, forget: boolean = false): Promise<void> => {
+    if (listing.state === 'off') {
+      if (forget && listing.heldReason) await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: null } });
+      return;
+    }
+    await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'off', reasonCode: 'unavailable', checkQueuedAt: null, askedGen: null, listedAt: null, gateGen: gate, ...(forget ? { heldReason: null } : {}) } });
     await logListing(tx, item, listing, listing.state, 'off', 'unavailable', actorId);
   };
   if (!hold && found && interrupted && candidate.banned && (found.state === 'on_discover' || found.state === 'checking' || found.state === 'cant_verify')) {
@@ -580,7 +585,7 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     await logListing(tx, item, held, found!.state, 'needs_changes', current.heldReason, actorId);
   } else if (current.state === 'off' || current.shownTitle !== candidate.title) {
     // A title that changed under a ban asks nothing now either: the approval of the old title ends here and the new question waits for the ban to end
-    if (candidate.banned) return defer(found!);
+    if (candidate.banned) return defer(found!, current.shownTitle !== candidate.title);
     const epoch = current.epoch + 1;
     started = await tx.discoverListing.update({
       where: { id: current.id },
@@ -622,11 +627,12 @@ export async function retireDiscoverOf(tx: Db, ref: ItemRef, now: Date): Promise
     }
   }
   const item = await tx.discoverItem.findUnique({ where: itemWhere(ref), include: { listings: true } });
-  if (!item) return;
   // A page held by Universe, or held because it is a copy of one, leaves its hold behind: its own copies stay held after it is gone. What reached
-  // it is passed on under the same sources, so releasing the original still frees the copies of this one
+  // it is passed on under the same sources, so releasing the original still frees the copies of this one. A copy in the middle of a chain has no item of its
+  // own when nobody turned Discover on for it, and it passes the hold on all the same: a copy that an older Orbit saves after this page was read (it knows no list of ancestors) names this page and nothing
+  // else, and the hold under this page's id is what reaches it from there
   if (ref.kind === 'artifact') {
-    const own = item.universeHold && isNeedsChangesReason(item.universeHold) ? item.universeHold : null;
+    const own = item?.universeHold && isNeedsChangesReason(item.universeHold) ? item.universeHold : null;
     if (own) await rememberHold(tx, ref, own);
     const { rows: reaching, tooDeep } = await reachingHolds(tx, ref);
     // The sources of those holds are read AGAIN while their rows are held for share: a release of one of them (which locks that page, not this
@@ -651,6 +657,7 @@ export async function retireDiscoverOf(tx: Db, ref: ItemRef, now: Date): Promise
     }
     if (tooDeep && !own) await rememberHold(tx, ref, 'policy');
   }
+  if (!item) return;
   // Each listing that was not off goes off before the item goes (and the item's own line is written first): the database's own log of a delete (migration 20261216140000) writes the same lines for a page an older Orbit
   // deletes, and finds nothing left to say here
   for (const listing of item.listings) {
@@ -868,12 +875,12 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
   // A maker who is banned from everywhere is in no list: said as "not listed", whatever the listing says (it is left as it is for when the ban ends)
   if (candidate.banned) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: reasonOf('unavailable'), shelf };
   const listing = item.listings.find((one) => one.versionNumber === candidate!.version);
-  // Only a listing that is there says where it stands; a version with none is simply not listed (never "Checking" with nothing queued)
+  // A hold that reaches the item in the SAME snapshot decides what is said, whatever the stored listing says yet (the repair above, or the step that fans a hold out to a copy, may not have written it), whatever counter the
+  // listing carries (a legacy writer may have ended and restored the publication again since) and even when the version has no listing at all (a legacy writer published a new version after the repair): the lists and the
+  // queue already leave a held item out, so it is "needs changes" with the hold's reason, never "Checking" for a check nobody will be asked, and never "not listed" without the reason. A listing that is off says "off" as before.
+  if (hold && (!listing || listing.state !== 'off')) return { itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf };
+  // Only a listing that is there says where it stands; a version with none (and no hold) is simply not listed (never "Checking" with nothing queued)
   if (!listing) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
-  // A hold that reaches the item in the SAME snapshot decides what is said, whatever the stored listing says yet (the repair above, or the step that fans a hold out to a copy, may not have written it) and
-  // whatever counter the listing carries (a legacy writer may have ended and restored the publication again since): the lists and the queue already leave a held item out, so it is "needs changes" with the
-  // hold's reason, never "Checking" for a check nobody will be asked, and never "not listed" without the reason
-  if (hold && listing.state !== 'off') return { itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf };
   // The listing and the counter come from one snapshot: a listing made under another counter than the publication has now (its publication was ended and restored by something that did not tell
   // Discover, after the repair above or when the repair could not run) says nothing about what is published now. It is not listed until the sweep (or the next read) has asked again
   if (listing.gateGen !== gate) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
