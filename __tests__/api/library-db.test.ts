@@ -1066,6 +1066,24 @@ run('the team Library (real database)', () => {
       expect([...store.files.keys()].filter((key) => key.startsWith(`library/${universes.a}/${racing.id}/`))).toEqual([]);
     });
 
+    test('a copy of someone else’s work is refused even when you asked for every version of it yourself (the authority rule alone, not the asker rule)', async () => {
+      // Someone else's artifact, every version of which the copier asked for (a person asking another person's Brick, in a chat they share)
+      const theirs = await makeArtifact('second', { versions: 2 });
+      await prisma.artifactVersion.updateMany({ where: { artifactId: theirs.id }, data: { askedById: people.maker.id, askedByName: 'maker' } });
+      const copy = await makeArtifact('maker', { versions: 2, copiedFromId: theirs.id });
+      // Nothing is left for the asker rule to refuse: every version of the copy and of its origin was asked for by the copier
+      expect(await prisma.artifactVersion.count({ where: { artifactId: { in: [copy.id, theirs.id] }, OR: [{ askedById: null }, { askedById: { not: people.maker.id } }] } })).toBe(0);
+      const refusal = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: copy.id }, ctx()).catch((error: unknown) => error);
+      expect(refusal).toMatchObject({ code: 'no_authority' });
+      // The words are the authority rule's (it is somebody else's work), not the asker rule's
+      expect((refusal as Error).message).toContain('copy of someone else');
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: copy.id, version: 1 }, ctx()))).toBe('no_authority');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: copy.id } })).toBe(0);
+      // Their own artifact is refused too (not theirs), and the same chain with one more own link in between is refused the same way
+      const link = await makeArtifact('maker', { copiedFromId: copy.id });
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: link.id }, ctx()))).toBe('no_authority');
+    });
+
     test('a copy of your own artifact does not launder what someone else asked for: the whole chain counts, on add and on update', async () => {
       const original = await makeArtifact('maker', { versions: 2 });
       await prisma.artifactVersion.updateMany({ where: { artifactId: original.id, number: 1 }, data: { askedById: people.member.id } });
@@ -1368,6 +1386,32 @@ run('the team Library (real database)', () => {
       await retireLibraryFiles(ctx());
       expect(await prisma.artifactRetiredFile.count({ where: { key: { in: left } } })).toBe(0);
       for (const key of left) expect(store.files.has(key)).toBe(false);
+    });
+
+    test('a bucket that refuses to remove a deleted team copy’s file does not put that file’s address (or the bucket’s words) in the log, and the file stays listed', async () => {
+      // A deleted team copy's file is listed by the database; the bucket names the first file it refused, and a team copy's key is the address of its file
+      const key = `library/${universes.a}/${randomUUID()}/v1-${randomUUID().replace(/-/g, '')}/index.html`;
+      await prisma.artifactRetiredFile.create({ data: { key } });
+      const words = `The bucket would not remove 1 file(s), first: ${key}: AccessDenied`;
+      const refusing = { ...fakeFiles, remove: jest.fn(async () => { throw new Error(words); }) };
+      const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await retireLibraryFiles({ files: refusing, now: new Date() });
+        expect(refusing.remove).toHaveBeenCalledWith([key]);
+        const text = logged.mock.calls.map((call) => call.map((part) => (part instanceof Error ? part.message : String(part))).join(' ')).join('\n');
+        expect(logged).toHaveBeenCalled();
+        expect(text).not.toContain(key);
+        expect(text).not.toContain('library/');
+        expect(text).not.toContain('AccessDenied');
+        expect(text).not.toContain('would not remove');
+        expect(text).toContain('1 file(s)');
+      } finally {
+        logged.mockRestore();
+      }
+      // Nothing was lost: it is still listed, and the next pass with a bucket that works takes it
+      expect(await prisma.artifactRetiredFile.count({ where: { key } })).toBe(1);
+      await retireLibraryFiles(ctx());
+      expect(await prisma.artifactRetiredFile.count({ where: { key } })).toBe(0);
     });
 
     test('a write that landed but whose answer was lost keeps its files: the copy is there, a second add is told so, and it opens', async () => {

@@ -1,4 +1,12 @@
 -- The team Library of a Universe: team copies of one exact version of an artifact, their versions, shelves and member openings.
+--
+-- The whole file runs inside a 5 s lock limit, set first and cleared last (as migrations 233 to 242 do): the foreign keys lock `universes` and
+-- `users` (SHARE ROW EXCLUSIVE: nothing can write to them while the lock is held), and the new column of `artifact_retired_files` needs its
+-- ACCESS EXCLUSIVE lock. Without the limit, one long transaction on any of those tables makes the deploy wait with no end while every write to
+-- `users` (sign-in, profile) queues behind it. When a lock cannot be had in 5 s the file is undone as a whole and nothing is left half done:
+-- `prisma migrate resolve --rolled-back 20261217070000_team_library`, then deploy again in a quieter moment.
+SET lock_timeout = '5s';
+
 -- CreateTable
 CREATE TABLE "library_items" (
     "id" TEXT NOT NULL,
@@ -157,3 +165,5 @@ $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER "library_item_versions_retire_files" AFTER DELETE ON "library_item_versions"
   FOR EACH ROW EXECUTE FUNCTION "library_retire_version_files"();
+
+RESET lock_timeout;

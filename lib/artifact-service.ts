@@ -1297,7 +1297,8 @@ export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_
     try {
       if (keys.length > 0) await ctx.files.remove(keys);
     } catch (error) {
-      console.error('Could not remove the old files of a private artifact, will try again:', error instanceof Error ? error.message : 'unknown');
+      // Never the bucket's own words: it names the first file it refused, and a deleted team copy's key is the public address of its file
+      console.error('Could not remove the old files of a private artifact, will try again:', failureCode(error), `${keys.length} file(s)`);
       return;
     }
     await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: listed } } });
