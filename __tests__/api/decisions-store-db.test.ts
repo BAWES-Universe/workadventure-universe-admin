@@ -280,4 +280,79 @@ run('Universe AI Decisions on the Prisma store', () => {
     ).rejects.toThrow('stop');
     expect(await store.getSlot('picture-check')).toEqual(before);
   });
+
+  describe('H1: the spending ledger', () => {
+    const slot = 'picture-check' as const;
+    beforeEach(async () => { await prisma.decisionSpend.deleteMany({}); });
+    afterAll(async () => { await prisma.decisionSpend.deleteMany({}); await prisma.decisionLog.deleteMany({}); });
+
+    it('starts empty: nothing is reserved until a budget was typed', async () => {
+      expect(await store.getSpend(slot)).toEqual({ limitMicros: null, committedMicros: 0, paidRejectRetries: null });
+      expect(await store.reserveSpend(slot, 1)).toBe('spending_limit_required');
+      await store.setSpend(slot, { paidRejectRetries: 3 }); // a row with no budget is the same
+      expect(await store.reserveSpend(slot, 1)).toBe('spending_limit_required');
+      expect(await store.getSpend(slot)).toEqual({ limitMicros: null, committedMicros: 0, paidRejectRetries: 3 });
+    });
+
+    it('many reservations at once never go past the budget', async () => {
+      await store.setSpend(slot, { limitMicros: 50 });
+      const answers = await Promise.all(Array.from({ length: 20 }, () => store.reserveSpend(slot, 10)));
+      expect(answers.filter((answer) => answer === null)).toHaveLength(5);
+      expect(answers.filter((answer) => answer === 'spending_limit_reached')).toHaveLength(15);
+      expect((await store.getSpend(slot)).committedMicros).toBe(50);
+    });
+
+    it('a settled call counts what it cost, an unreported one its reservation, and an over-charge what was charged', async () => {
+      await store.setSpend(slot, { limitMicros: 100 });
+      await store.reserveSpend(slot, 10);
+      await store.settleSpend(slot, 10, 7);
+      expect((await store.getSpend(slot)).committedMicros).toBe(7);
+      await store.reserveSpend(slot, 10);
+      await store.settleSpend(slot, 10, null);
+      expect((await store.getSpend(slot)).committedMicros).toBe(17);
+      await store.reserveSpend(slot, 10);
+      await store.settleSpend(slot, 10, 12);
+      expect((await store.getSpend(slot)).committedMicros).toBe(29);
+    });
+
+    it('lowering the budget below what was counted only means it is reached, and clearing it stops all spending', async () => {
+      await store.setSpend(slot, { limitMicros: 100 });
+      await store.reserveSpend(slot, 60);
+      await store.setSpend(slot, { limitMicros: 20 });
+      expect(await store.reserveSpend(slot, 1)).toBe('spending_limit_reached');
+      expect((await store.getSpend(slot)).committedMicros).toBe(60);
+      await store.setSpend(slot, { limitMicros: null });
+      expect(await store.reserveSpend(slot, 1)).toBe('spending_limit_required');
+    });
+
+    it('setting one number leaves the other as it was', async () => {
+      await store.setSpend(slot, { limitMicros: 10, paidRejectRetries: 2 });
+      await store.setSpend(slot, { paidRejectRetries: null });
+      expect(await store.getSpend(slot)).toMatchObject({ limitMicros: 10, paidRejectRetries: null });
+      await store.setSpend(slot, { limitMicros: 5 });
+      expect(await store.getSpend(slot)).toMatchObject({ limitMicros: 5, paidRejectRetries: null });
+    });
+
+    it('the table itself refuses a zero or negative budget and a negative count', async () => {
+      await expect(prisma.$executeRaw`INSERT INTO decision_spend (slot, limit_micros) VALUES ('discover-check', 0)`).rejects.toThrow();
+      await expect(prisma.$executeRaw`INSERT INTO decision_spend (slot, paid_reject_retries) VALUES ('discover-check', -1)`).rejects.toThrow();
+      await expect(prisma.$executeRaw`INSERT INTO decision_spend (slot, committed_micros) VALUES ('discover-check', -1)`).rejects.toThrow();
+    });
+
+    it('counts, per slot and subject, only answers that were paid for and rejected', async () => {
+      const log = (subjectRef: string, errorCode: string | null, logSlot: 'discover-check' | 'picture-check' = slot) => prisma.decisionLog.create({ data: {
+        jobId: 'j-' + randomUUID(), slot: logSlot, mode: 'live', subjectRef, verdict: 'wait', reasonCode: errorCode ?? 'ok', errorCode, usedFallback: false,
+      } });
+      await log('l:x', 'bad_schema');
+      await log('l:x', 'route_mismatch');
+      await log('l:x', 'provider_http_502');
+      await log('l:x', 'timeout');
+      await log('l:x', null);
+      await log('l:x', 'bad_schema', 'discover-check');
+      await log('l:y', 'bad_schema');
+      expect(await store.countPaidRejects(slot, 'l:x')).toBe(3);
+      expect(await store.countPaidRejects('discover-check', 'l:x')).toBe(1);
+      expect(await store.countPaidRejects(slot, 'l:none')).toBe(0);
+    });
+  });
 });

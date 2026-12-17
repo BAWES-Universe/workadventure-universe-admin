@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { acceptCheckResult, type CheckOutcome } from '@/lib/discover';
 import { isNeedsChangesReason } from '@/lib/discover-reasons';
 import { acceptCollection } from './collections';
@@ -67,10 +67,27 @@ export async function commitReceipt(tx: Tx, answer: CommittedVerdict, contains: 
   if (old && old.jobId !== jobId) throw new StaleHandover();
   if (old && old.claim >= claim) return;
 
+  // Another slot's receipt counts only while its job still holds that very verdict. A requeue (promote, roll back) clears the verdict from the
+  // job and asks the new route; the old answer must not decide in the meantime. The job rows are share-locked, so that clearing cannot slip in
+  // between this read and the write below (it waits for this transaction).
+  const others = previous.filter(row => row.slot !== slot);
+  const held = others.length
+    ? await tx.$queryRaw<{ id: string; mode: string; verdict: unknown }[]>`
+        SELECT id, mode, verdict FROM decision_jobs WHERE id IN (${Prisma.join(others.map(row => row.jobId))}) ORDER BY id FOR SHARE`
+    : [];
+  const stands = (row: (typeof previous)[number]) => {
+    const job = held.find(j => j.id === row.jobId);
+    return !!job && job.mode === 'live' && !!job.verdict && sameDecision(job.verdict as Verdict, row.verdict as unknown as Verdict);
+  };
   const slots: Partial<Record<DecisionSlotId, Verdict>> = {};
-  for (const row of previous) slots[row.slot as DecisionSlotId] = row.verdict as unknown as Verdict;
+  const settled: Partial<Record<DecisionSlotId, Verdict>> = {};
+  for (const row of previous) {
+    settled[row.slot as DecisionSlotId] = row.verdict as unknown as Verdict;
+    if (row.slot === slot || stands(row)) slots[row.slot as DecisionSlotId] = row.verdict as unknown as Verdict;
+  }
   const applied = previous.some(row => row.applied);
-  const before = combineSlotVerdicts(contains, slots);
+  // What the listing shows now is what every stored receipt said; what is decided next counts only the answers that still stand
+  const before = combineSlotVerdicts(contains, settled);
   slots[slot] = verdict;
   const next = combineSlotVerdicts(contains, slots);
   const waiting = next.kind === 'wait';

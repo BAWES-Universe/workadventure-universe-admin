@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { authenticatedFetch } from '@/lib/client-auth';
 import type { ProviderChoice, RevisionView, SlotView } from '@/lib/decisions/config';
 import type { Modality } from '@/lib/decisions/types';
-import { AddSetting, Promote, RollBack, Validate, protocolName, type Action } from './controls';
+import { AddSetting, Limits, Promote, RollBack, Validate, protocolName, type Action } from './controls';
 import { decisionWords, type Words } from './words';
 
 const endpoint = '/api/admin/decisions';
@@ -137,6 +137,7 @@ function CheckRow({ view, display, pending, send }: { view: SlotView; display: D
           )}
         </div>
       </div>
+      <Limits key={view.slot + ':' + (view.events[0]?.id ?? '')} w={w} lang={display.lang} send={send} spend={view.spend} />
       {settings.map((r, index) => {
         const running = pending?.action === 'validate' && pending.revisionId === r.id;
         return (

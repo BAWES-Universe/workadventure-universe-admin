@@ -221,8 +221,15 @@ async function pageEvidence(title: string, kind: ArtifactKind, body: string, fil
   };
   const text = kind === 'markdown'
     ? body.replace(/!\[([^\][]*)\]\(([^()\s]+)\)/g, (all, alt, src) => reviewed(src) ? '[picture: ' + alt + ']' : all)
-    : body.replace(/<img(\s+alt\s*=\s*(?:"[^"<>]*"|'[^'<>]*'))?\s+src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))/gi, (all, alt, double, single, plain) =>
-        reviewed(double ?? single ?? plain) ? '<reviewed-picture' + (alt ?? '') : all);
+    : body.replace(/<img\b((?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+))?)+)/gi, (all, attributes: string) => {
+        // `src` may stand anywhere among the attributes. Every other one (srcset, on*, style...) stays in the scanned text, so the opaque rule below sees it.
+        const found = [...attributes.matchAll(/\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/g)];
+        const source = found.find(([, name]) => name.toLowerCase() === 'src');
+        if (!source) return all;
+        const value = source[2] ?? source[3] ?? source[4];
+        if (value === undefined || !reviewed(value)) return all;
+        return '<reviewed-picture' + found.filter((one) => one !== source).map(([text]) => text).join('');
+      });
 
   const scan = decodeHTML(text);
   // Opaque drawing code, remote resources, alternative sources and active content need evidence beyond text.

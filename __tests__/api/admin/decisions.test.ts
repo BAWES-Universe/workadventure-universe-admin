@@ -11,10 +11,10 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => ({ 
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: jest.fn(() => true) }));
 jest.mock('@/lib/decisions/provider', () => ({ listDecisionProviders: jest.fn(async () => [{ id: 'prov-a', name: 'Alpha', routes: [] }]) }));
 jest.mock('@/lib/decisions', () => ({
-  decisionConfig: { views: jest.fn(), view: jest.fn(), save: jest.fn(), validate: jest.fn(), promote: jest.fn(), rollback: jest.fn() },
+  decisionConfig: { views: jest.fn(), view: jest.fn(), save: jest.fn(), validate: jest.fn(), promote: jest.fn(), rollback: jest.fn(), setLimits: jest.fn() },
 }));
 
-const config = decisionConfig as unknown as Record<'views' | 'view' | 'save' | 'validate' | 'promote' | 'rollback', jest.Mock>;
+const config = decisionConfig as unknown as Record<'views' | 'view' | 'save' | 'validate' | 'promote' | 'rollback' | 'setLimits', jest.Mock>;
 const post = (slot: string, body: unknown) =>
   POST(new NextRequest(`http://localhost:3333/api/admin/decisions/${slot}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: typeof body === 'string' ? body : JSON.stringify(body) }), { params: Promise.resolve({ slot }) });
 
@@ -75,6 +75,26 @@ describe('/api/admin/decisions', () => {
     expect(config.validate).not.toHaveBeenCalled();
     expect((await post('discover-check', { action: 'rollback' })).status).toBe(400);
     expect(config.rollback).not.toHaveBeenCalled();
+  });
+
+  it('types the budget and the retries for real checks: exact dollars or empty, a whole number or empty, nothing else', async () => {
+    for (const body of [
+      { action: 'limits' }, { action: 'limits', budget: '1' }, { action: 'limits', paidRejectRetries: 1 },
+      ...['', 1, '0', '0.000000', '-1', '1e3', '0.0000001', '9999999999999999'].map((budget) => ({ action: 'limits', budget, paidRejectRetries: null })),
+      ...[-1, 1.5, '2', 2_147_483_648].map((paidRejectRetries) => ({ action: 'limits', budget: null, paidRejectRetries })),
+      { action: 'limits', budget: null, paidRejectRetries: null, fixture: true },
+    ]) {
+      expect((await post('discover-check', body)).status).toBe(400);
+    }
+    expect(config.setLimits).not.toHaveBeenCalled();
+    expect((await post('discover-check', { action: 'limits', budget: '0.5', paidRejectRetries: 2 })).status).toBe(200);
+    expect(config.setLimits).toHaveBeenLastCalledWith('discover-check', { budget: '0.5', paidRejectRetries: 2 }, 'admin-1');
+    expect((await post('picture-check', { action: 'limits', budget: null, paidRejectRetries: null })).status).toBe(200);
+    expect(config.setLimits).toHaveBeenLastCalledWith('picture-check', { budget: null, paidRejectRetries: null }, 'admin-1');
+    (isSuperAdmin as jest.Mock).mockReturnValue(false);
+    config.setLimits.mockClear();
+    expect((await post('discover-check', { action: 'limits', budget: '1', paidRejectRetries: 1 })).status).toBe(403);
+    expect(config.setLimits).not.toHaveBeenCalled();
   });
 
   it('rejects cross-origin and non-JSON requests before a paid action', async () => {

@@ -150,6 +150,25 @@ it('recognizes inline images in both pages and documents, without including byte
   }
 });
 
+it('reads an image source wherever it stands among the attributes, and keeps the other attributes for the checks', async () => {
+  for (const body of ['<img width="100" src="' + png + '">', "<img class='a' alt=\"Coral\" src='" + png + "' loading=\"lazy\">", '<IMG ALT="Coral" SRC="' + png + '" height=20>', '<img\n  alt="Coral"\n  src="' + png + '"\n/>']) {
+    source(body);
+    const result = await load();
+    expect(result).toMatchObject({ ok: true, subject: { media: [{ kind: 'image', ref: png }], contains: ['text', 'image'] } });
+    expect(result.ok && result.subject.text).not.toContain('base64');
+  }
+  source('<img alt="Coral" width="100" src="' + png + '">');
+  const kept = await load();
+  expect(kept.ok && kept.subject.text).toMatch(/Coral/);
+});
+
+it('still treats anything but a reviewed src as evidence it cannot read, wherever src stands', async () => {
+  for (const body of ['<img width="100" src="https://example.invalid/page">', '<img width="100" src="' + png + '" srcset="other.png 2x">', '<img data-src="' + png + '">', '<img alt="x src=' + png + '">', '<img onerror="draw()" src="' + png + '">']) {
+    source(body);
+    expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text', 'image'], media: [] } });
+  }
+});
+
 it('never follows a remote URL, executes code or presents a partial picture set as complete', async () => {
   const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error());
   try {

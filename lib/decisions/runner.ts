@@ -3,8 +3,10 @@ import { listChecking, listOnDiscover, recheckListing } from '@/lib/discover';
 import { decisionEngine, discoverGate } from '@/lib/decisions';
 import { pendingCollections, recheckCollections } from './collections';
 import { listingFingerprint } from './content';
-import { BACKOFF_BASE_MS, GATE_TIMEOUT_MS, withDeadline, type DecisionEngine } from './engine';
+import { BACKOFF_BASE_MS, GATE_TIMEOUT_MS, LEASE_MS, withDeadline, type DecisionEngine } from './engine';
 import { failSubject } from './receipt';
+import type { DecisionStore } from './store';
+import { prismaDecisionStore } from './store-prisma';
 import type { SubjectGate } from './subject-gate';
 import { DECISION_SLOTS, isDecisionSlot } from './types';
 
@@ -13,6 +15,16 @@ import { DECISION_SLOTS, isDecisionSlot } from './types';
 const PAGE = 25;
 const automatic = { automatic: true };
 const missingCoverage = new Set(['missing_image', 'invalid_image', 'no_image_support', 'partial_coverage', 'coverage_incomplete']);
+
+/** The listing-side reads for ONE pass (picture preflights) share this much time. Each read keeps its own, shorter, deadline. */
+export const PRODUCER_BUDGET_MS = 2 * GATE_TIMEOUT_MS;
+
+export interface PassOptions {
+  store?: DecisionStore;
+  /** Time for the picture preflights of one pass. */
+  producerBudgetMs?: number;
+  now?: () => number;
+}
 
 async function attempt(stage: string, work: () => Promise<unknown>): Promise<void> {
   try {
@@ -78,7 +90,27 @@ export async function consumeFailures(after?: string, engine: DecisionEngine = d
 
 /** Each process walks the queues independently. The engine's per-slot lock, unique dedupe key and conditional
  * claim, not process-local memory, give one route invocation across overlapping workers. */
-export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate: SubjectGate = discoverGate) {
+export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate: SubjectGate = discoverGate, options: PassOptions = {}) {
+  const store = options.store ?? prismaDecisionStore;
+  const clock = options.now ?? Date.now;
+  const budgetMs = options.producerBudgetMs ?? PRODUCER_BUDGET_MS;
+
+  /**
+   * A paid answer that was rejected is asked for again only as often as was typed, and with nothing typed never. A subject that used that up stays
+   * as it is (it is not asked for again by the retry loops below). A budget or the log that cannot be read counts as used up.
+   */
+  async function paidOut(ref: string): Promise<boolean> {
+    try {
+      for (const slot of DECISION_SLOTS) {
+        const { paidRejectRetries } = await store.getSpend(slot);
+        if ((await store.countPaidRejects(slot, ref)) > (paidRejectRetries ?? 0)) return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
   let checking: { queuedAt: Date; listingId: string } | undefined;
   let listed: { listedAt: Date; listingId: string } | undefined;
   let collections: string | undefined;
@@ -92,6 +124,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
     const shadow = slots.some((s) => s.candidateRevisionId);
     if (!live && !shadow) return; // Nothing to ask. Leave the queue in Checking, without reading content.
 
+    const started = clock();
     async function queue(ref: string, watchingOnly: boolean, known?: string) {
       await attempt('enqueue', async () => {
         // listChecking already gives us a text job's complete identity. The remaining reads get an ID and
@@ -103,7 +136,10 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
           const route = slots.find((s) => s.slot === slot);
           if (!route || (!route.candidateRevisionId && (watchingOnly || !route.liveRevisionId))) continue;
           if (slot === 'picture-check') {
-            const loaded = await withDeadline(() => gate.load(ref, purpose), GATE_TIMEOUT_MS);
+            // One time budget for all the preflights of this pass: past it, a picture preflight waits for the next pass and the text jobs go on
+            const left = budgetMs - (clock() - started);
+            if (left <= 0) continue;
+            const loaded = await withDeadline(() => gate.load(ref, purpose), Math.min(GATE_TIMEOUT_MS, left));
             if (!loaded.ok || loaded.subject.held || loaded.subject.fingerprint !== current.fingerprint || !loaded.subject.contains.includes('image')) continue;
           }
           if (!watchingOnly && route.liveRevisionId) await engine.enqueue(slot, ref, current.fingerprint, 'live', automatic);
@@ -121,9 +157,12 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
           select: { id: true, epoch: true }, orderBy: { id: 'asc' }, take: PAGE,
         });
         retry = rows.length === PAGE ? rows[PAGE - 1].id : undefined;
-        for (const row of rows) await attempt('retry_listing', () => recheckListing(row.id, undefined, { epoch: row.epoch, reason: 'check_unavailable' }));
+        for (const row of rows) {
+          if (await paidOut('l:' + row.id)) continue;
+          await attempt('retry_listing', () => recheckListing(row.id, undefined, { epoch: row.epoch, reason: 'check_unavailable' }));
+        }
       });
-      await attempt('retry_collections', () => recheckCollections(PAGE));
+      await attempt('retry_collections', () => recheckCollections(PAGE, (id) => paidOut('c:' + id).then((out) => !out)));
       await attempt('failure_scan', async () => { failures = await consumeFailures(failures, engine, gate); });
     }
     await attempt('checking', async () => {
@@ -158,14 +197,17 @@ const KEY = Symbol.for('universe.decisions.runner');
 const timers = globalThis as unknown as Record<symbol, ReturnType<typeof setInterval> | undefined>;
 
 /** A single timer per process, including when Next loads a second copy of the module. Never overlap passes. */
-export function startDecisionRunner(run: () => Promise<unknown> = createDecisionPass()): void {
+export function startDecisionRunner(run: () => Promise<unknown> = createDecisionPass(), timing: { intervalMs?: number; deadlineMs?: number } = {}): void {
   if (timers[KEY]) return;
   let busy = false;
+  const deadlineMs = timing.deadlineMs ?? LEASE_MS;
   const timer = setInterval(() => {
     if (busy) return;
     busy = true;
-    void attempt('pass', run).finally(() => { busy = false; });
-  }, BACKOFF_BASE_MS);
+    // A call that never answers (a database that hangs) must not hold the flag for good: past the deadline the pass is given up on, logged by
+    // code, and the next tick starts again. Jobs are fenced by their own claims, so a late-finishing old pass cannot double-run one.
+    void attempt('pass', () => withDeadline(run, deadlineMs)).finally(() => { busy = false; });
+  }, timing.intervalMs ?? BACKOFF_BASE_MS);
   timer.unref?.();
   timers[KEY] = timer;
 }

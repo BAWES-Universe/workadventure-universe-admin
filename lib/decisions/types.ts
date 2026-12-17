@@ -154,6 +154,20 @@ export interface SlotRecord {
   generation: number;
 }
 
+/**
+ * What Live and watching checks may spend, per slot, and how many times a paid answer that was rejected may be asked for again. A super admin
+ * types both. Null is "not set": no paid check is made and a rejected paid answer is never asked for again. No code holds a number for either.
+ */
+export interface SpendRecord {
+  limitMicros: number | null;
+  /** Every reserved maximum, corrected to the measured charge once a call settles. A call that never settled stays at its maximum. */
+  committedMicros: number;
+  paidRejectRetries: number | null;
+}
+
+/** Why a paid call was refused before it was made. The job waits; it is never a pass. */
+export type SpendRefusal = 'spending_limit_required' | 'spending_limit_reached' | 'unknown_ceiling' | 'spending_unavailable';
+
 export type JobMode = 'live' | 'shadow';
 export type JobStatus = 'queued' | 'running' | 'waiting' | 'done' | 'stale' | 'failed';
 

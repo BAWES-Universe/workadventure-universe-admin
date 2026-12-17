@@ -150,7 +150,27 @@ describe('promote and roll back', () => {
     const world = makeWorld();
     await world.goLive('discover-check', 'prov-a', 'model-a');
     const view = await world.config.view('discover-check');
-    expect(Object.keys(view).sort()).toEqual(['candidate', 'chooseProvider', 'events', 'live', 'revisions', 'rollbackTo', 'slot']);
+    expect(Object.keys(view).sort()).toEqual(['candidate', 'chooseProvider', 'events', 'live', 'revisions', 'rollbackTo', 'slot', 'spend']);
     expect(view.revisions.map((revision) => revision.state).every((state) => ['saved', 'validating', 'candidate', 'live', 'retired'].includes(state))).toBe(true);
+  });
+});
+
+describe('typing the spending for real checks', () => {
+  it('both numbers start empty (nothing is pre-filled), and typing them is logged with who and what', async () => {
+    const world = makeWorld();
+    expect((await world.config.view('discover-check')).spend).toEqual({ budgetMicros: null, spentMicros: 0, paidRejectRetries: null });
+    const view = await world.config.setLimits('discover-check', { budget: '0.25', paidRejectRetries: 3 }, 'admin-1');
+    expect(view.spend).toEqual({ budgetMicros: 250_000, spentMicros: 0, paidRejectRetries: 3 });
+    expect(world.store.events.at(-1)).toMatchObject({ slot: 'discover-check', action: 'limits', actorId: 'admin-1', evidence: { budgetMicros: 250_000, paidRejectRetries: 3 } });
+    expect((await world.config.view('picture-check')).spend.budgetMicros).toBeNull(); // each slot has its own
+  });
+
+  it('empty again means no spending and no retry, and an amount it cannot read is refused', async () => {
+    const world = makeWorld();
+    await world.config.setLimits('discover-check', { budget: '1', paidRejectRetries: 1 }, 'admin-1');
+    const view = await world.config.setLimits('discover-check', { budget: null, paidRejectRetries: null }, 'admin-1');
+    expect(view.spend).toMatchObject({ budgetMicros: null, paidRejectRetries: null });
+    await expect(world.config.setLimits('discover-check', { budget: '0.0000001', paidRejectRetries: null }, 'admin-1')).rejects.toMatchObject({ code: 'invalid_limit', status: 400 });
+    expect(world.store.events.filter((event) => event.action === 'limits')).toHaveLength(2);
   });
 });

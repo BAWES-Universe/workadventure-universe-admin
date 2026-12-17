@@ -28,7 +28,7 @@ const row = () => ({
   maxTokens: 500,
   settings: { decisionRoutes: [route, native] },
 });
-const answer = { policy: 'pass', shelf: { id: 'games', confidence: 1 }, coverage: { text: 'full', image: 'none' }, uncertainty: null };
+const answer = { policy: 'pass', shelf: { id: 'games', confidence: 1 }, coverage: { text: 'full', image: 'none' } };
 const chat = (value: unknown = answer) => ({
   ...expected,
   choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(value) } }],
@@ -94,6 +94,9 @@ it('uses only the selected ownerless provider on every request, never a Brick, c
   expect(options.body).toMatchObject({ model: route.model, response_format: { type: 'json_schema', json_schema: { strict: true, schema: { additionalProperties: false } } } });
   expect(options.body.messages[0].role).toBe('system');
   expect(options.body.max_tokens).toBe(platform.maxTokens);
+  // The model is not asked for an uncertainty: nothing uses it, and no number was agreed for it
+  expect(JSON.stringify(options.body)).not.toContain('uncertainty');
+  expect(options.body.response_format.json_schema.schema.properties).not.toHaveProperty('uncertainty');
   expect(options.body.messages[0].content).not.toContain('Lantern lesson');
   expect(JSON.parse(options.body.messages[1].content)).toEqual({ slot: 'discover-check', policyVersion: 'v1', text: 'Lantern lesson', shelves: ['games'], shelfNames: [{ id: 'games', labelEn: 'Games', labelAr: 'ألعاب' }] });
   read.mockResolvedValueOnce(null);

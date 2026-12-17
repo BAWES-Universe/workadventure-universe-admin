@@ -116,7 +116,20 @@ export interface SlotView {
   rollbackTo: RevisionView | null;
   revisions: RevisionView[];
   events: Array<{ id: string; action: string; revisionId: string | null; actorId: string | null; createdAt: string; evidence: unknown }>;
+  /**
+   * What real checks may spend (a super admin's typed numbers; nothing is pre-filled). `budgetMicros` null means none was typed: no paid call is made.
+   * `paidRejectRetries` null means none was typed: an answer that was paid for and rejected is never asked for again.
+   */
+  spend: { budgetMicros: number | null; spentMicros: number; paidRejectRetries: number | null };
 }
+
+/** The most that a retry count can be: the column's own width. It is not a recommendation. */
+export const MAX_RETRY_FIELD = 2_147_483_647;
+export const LIMITS_BODY = z.object({
+  budget: z.union([z.string().refine((value) => parseLimit(value) !== null), z.null()]),
+  paidRejectRetries: z.union([z.number().int().min(0).max(MAX_RETRY_FIELD), z.null()]),
+}).strict();
+export type LimitsBody = z.infer<typeof LIMITS_BODY>;
 
 export function createConfigService(deps: { store: DecisionStore; engine: Pick<DecisionEngine, 'repinAfterChange'>; routeTimeoutMs?: number }) {
   const { store, engine } = deps;
@@ -155,6 +168,7 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
     const byId = new Map(rows.map((revision) => [revision.id, revision]));
     const pick = (revisionId: string | null) => revisionId ? byId.get(revisionId) ?? null : null;
     const events = await store.listEvents(slot, 20);
+    const spend = await store.getSpend(slot);
     return {
       slot,
       chooseProvider: !record.liveRevisionId,
@@ -162,6 +176,7 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
       candidate: pick(record.candidateRevisionId),
       rollbackTo: pick(record.previousLiveRevisionId),
       revisions: rows,
+      spend: { budgetMicros: spend.limitMicros, spentMicros: spend.committedMicros, paidRejectRetries: spend.paidRejectRetries },
       events: events.map((event) => ({ id: event.id, action: event.action, revisionId: event.revisionId, actorId: event.actorId, createdAt: event.createdAt.toISOString(), evidence: event.evidence ?? null })),
     };
   }
@@ -331,7 +346,18 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
     return view(slot);
   }
 
-  return { view, views, save, validate, promote, rollback };
+  /** The typed numbers for real checks. A blank is empty (no spending, no retry). The change is logged with who made it; lowering a budget below what was spent only means it is reached. */
+  async function setLimits(slot: DecisionSlotId, body: LimitsBody, actorId: string): Promise<SlotView> {
+    const limit = body.budget === null ? null : parseLimit(body.budget);
+    if (body.budget !== null && limit === null) fail('invalid_limit', 400, 'Type the amount in US dollars, with at most six decimals.');
+    await store.transaction(async (tx) => {
+      await tx.setSpend(slot, { limitMicros: limit, paidRejectRetries: body.paidRejectRetries });
+      await tx.addEvent({ slot, revisionId: null, action: 'limits', actorId, evidence: { budgetMicros: limit, paidRejectRetries: body.paidRejectRetries } });
+    });
+    return view(slot);
+  }
+
+  return { view, views, save, validate, promote, rollback, setLimits };
 }
 
 export type DecisionConfigService = ReturnType<typeof createConfigService>;

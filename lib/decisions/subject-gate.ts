@@ -91,12 +91,22 @@ export function createDiscoverGate(verifyHandOver: (answer: CommittedVerdict, st
       // No object reads, HTTP or provider calls while a promotion is blocked. The immutable
       // evidence supplies the required formats. Prove the fingerprint again inside the fence.
       const fresh = await readSubject(prisma, committed.subjectRef, 'live');
-      if (!fresh.ok || fresh.subject.fingerprint !== committed.fingerprint) throw new StaleHandover();
-      await prisma.$transaction(async tx => {
-        const store = decisionStoreFor(tx);
-        if (!(await verifyHandOver(committed, store))) throw new Error('lost_decision_claim');
-        await commitReceipt(tx, committed, fresh.subject.contains);
-      });
+      // The first delivery of this same answer may have committed while this one was reading: the owner may then have withdrawn the version, so
+      // this read (or the fence) finds it gone. Look for the receipt again before saying no. With no matching receipt, the answer is still refused.
+      if (!fresh.ok || fresh.subject.fingerprint !== committed.fingerprint) {
+        if (await seenClaim(prisma, committed)) return;
+        throw new StaleHandover();
+      }
+      try {
+        await prisma.$transaction(async tx => {
+          const store = decisionStoreFor(tx);
+          if (!(await verifyHandOver(committed, store))) throw new Error('lost_decision_claim');
+          await commitReceipt(tx, committed, fresh.subject.contains);
+        });
+      } catch (error) {
+        if (await seenClaim(prisma, committed)) return;
+        throw error;
+      }
     },
   };
 }

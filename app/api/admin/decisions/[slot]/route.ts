@@ -6,7 +6,7 @@ import { ownOrigin, requestOrigin } from '@/lib/origin-policy';
 import { listDecisionProviders } from '@/lib/decisions/provider';
 import { parseLimit } from '@/lib/decisions/spending';
 import { decisionConfig } from '@/lib/decisions';
-import { DecisionConfigError, PROMOTE_BODY, SAVE_BODY } from '@/lib/decisions/config';
+import { DecisionConfigError, LIMITS_BODY, PROMOTE_BODY, SAVE_BODY } from '@/lib/decisions/config';
 import { isDecisionSlot } from '@/lib/decisions/types';
 
 export const runtime = 'nodejs';
@@ -17,6 +17,7 @@ const BODY = z.discriminatedUnion('action', [
   // call the service directly and need neither a request nor a spending limit.
   z.object({ action: z.literal('validate'), revisionId: z.string().min(1).max(100), spendingLimit: z.string().refine((value) => parseLimit(value) !== null) }).strict(),
   z.object({ action: z.literal('promote') }).extend(PROMOTE_BODY.shape).strict(),
+  z.object({ action: z.literal('limits') }).extend(LIMITS_BODY.shape).strict(),
   z.object({ action: z.literal('rollback'), revisionId: z.string().min(1).max(100), note: z.string().trim().max(500).optional() }).strict(),
 ]);
 
@@ -25,6 +26,8 @@ const BODY = z.discriminatedUnion('action', [
  *  - save { providerId, protocol, model, policyVersion, fallback? } adds a Saved setting (a Universe AI provider only)
  *  - validate { revisionId, spendingLimit } runs the route tests; a setting that passes becomes the Candidate and only watches
  *  - promote { evidence, revisionId } makes the validated Candidate Live and keeps the old one for Roll back
+ *  - limits { budget, paidRejectRetries } types what real checks may spend: budget is US dollars (or null: no spending) and paidRejectRetries
+ *    the retries after an answer that was paid for and rejected (or null: none). Nothing is pre-filled and no number lives in code
  *  - rollback { revisionId, note? } returns to the last validated setting
  * Every call is logged with who and when. Answers with the slot as it is now.
  */
@@ -51,6 +54,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       await decisionConfig.save(slot, save, user.id);
     } else if (action.action === 'validate') {
       await decisionConfig.validate(slot, action.revisionId, user.id, action.spendingLimit);
+    } else if (action.action === 'limits') {
+      const { action: _action, ...limits } = action;
+      void _action;
+      await decisionConfig.setLimits(slot, limits, user.id);
     } else if (action.action === 'promote') {
       await decisionConfig.promote(slot, action.evidence, user.id, action.revisionId);
     } else {

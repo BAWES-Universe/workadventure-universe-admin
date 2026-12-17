@@ -24,6 +24,7 @@ const blank = {
   rollbackTo: null,
   revisions: [],
   events: [],
+  spend: { budgetMicros: null, spentMicros: 0, paidRejectRetries: null },
 };
 const picture = { ...blank, slot: 'picture-check' };
 const saved = {
@@ -250,5 +251,50 @@ describe('Decisions admin page', () => {
     fireEvent.click(button('تحقّق'));
     expect(await screen.findByText('اعتماد المرشّح')).toBeTruthy();
     expect(body().spendingLimit).toBe('0.000071');
+  });
+
+  it('spending for real checks: both fields start empty, an empty field means none, and only exact values are sent', async () => {
+    openScreen();
+    const discover = within(await screen.findByRole('article', { name: 'Discover check' }));
+    const budget = discover.getByLabelText('Budget for real checks (USD)') as HTMLInputElement;
+    const retries = discover.getByLabelText('Retries after a paid answer was rejected') as HTMLInputElement;
+    expect([budget.value, retries.value]).toEqual(['', '']);
+    expect(discover.getByText(/no real check is made/)).toBeTruthy();
+    const save = discover.getByRole('button', { name: 'Save spending' }) as HTMLButtonElement;
+    for (const bad of ['0', '1e3', '0.0000001', '-1', 'abc']) {
+      enter(budget, bad);
+      expect(save.disabled).toBe(true);
+    }
+    enter(budget, '');
+    enter(retries, '1.5');
+    expect(save.disabled).toBe(true);
+    enter(retries, '');
+    mockFetch.mockResolvedValueOnce(ok({ slot: { ...blank, events: [{ id: 'limits-1' }] } }));
+    fireEvent.click(save);
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+    expect(body()).toEqual({ action: 'limits', budget: null, paidRejectRetries: null });
+    mockFetch.mockClear();
+    // A saved change reloads the box: look it up again
+    await waitFor(() => expect(screen.getByRole('article', { name: 'Discover check' }).closest('fieldset')?.disabled).toBe(false));
+    const again = within(screen.getByRole('article', { name: 'Discover check' }));
+    enter(again.getByLabelText('Budget for real checks (USD)'), '0.25');
+    enter(again.getByLabelText('Retries after a paid answer was rejected'), '2');
+    mockFetch.mockResolvedValueOnce(ok({ slot: { ...blank, events: [{ id: 'limits-2' }], spend: { budgetMicros: 250000, spentMicros: 4, paidRejectRetries: 2 } } }));
+    fireEvent.click(again.getByRole('button', { name: 'Save spending' }));
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    expect(body(0)).toEqual({ action: 'limits', budget: '0.25', paidRejectRetries: 2 });
+    expect(await screen.findByDisplayValue('0.25')).toBeTruthy();
+  });
+
+  it('spending in Arabic digits is sent as plain digits', async () => {
+    jest.spyOn(navigator, 'language', 'get').mockReturnValue('ar-KW');
+    openScreen();
+    const input = await screen.findAllByLabelText('ميزانية الفحوص الفعلية بالدولار الأمريكي');
+    enter(input[0], '٠٫٥');
+    enter(screen.getAllByLabelText('عدد إعادة المحاولة بعد ردّ مدفوع تمّ رفضه')[0], '٣');
+    mockFetch.mockResolvedValueOnce(ok({ slot: { ...blank, events: [{ id: 'limits-3' }] } }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'حفظ حدود الإنفاق' })[0]);
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+    expect(body()).toEqual({ action: 'limits', budget: '0.5', paidRejectRetries: 3 });
   });
 });

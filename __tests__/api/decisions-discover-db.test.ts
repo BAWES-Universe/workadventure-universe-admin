@@ -6,6 +6,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
+import { Prisma } from '@prisma/client';
 import { artifactFiles } from '@/lib/artifact-storage';
 import { createBrick } from '@/lib/brick-create';
 import { lookAtTemplate, setTemplateDiscover, shareTemplate } from '@/lib/brick-templates';
@@ -157,8 +158,11 @@ run('Discover decision handover in PostgreSQL', () => {
   });
   afterAll(async () => {
     await prisma.botsAiProvider.deleteMany({ where: { providerId: id } });
-    await prisma.bot.deleteMany({ where: { ownerId: owner } });
-    await prisma.user.deleteMany({ where: { id: owner } });
+    // Without an owner (the setup failed) these two would lose their filter and match every row
+    if (owner !== undefined) {
+      await prisma.bot.deleteMany({ where: { ownerId: owner } });
+      await prisma.user.deleteMany({ where: { id: owner } });
+    }
     await prisma.discoverEvent.deleteMany({ where: { itemId: { in: [...items] } } });
     await prisma.discoverHold.deleteMany({ where: { sourceId: { in: [...sources] } } });
     await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...sources] } } });
@@ -499,6 +503,98 @@ run('Discover decision handover in PostgreSQL', () => {
     expect(await p.read()).toMatchObject({ state: 'on_discover', epoch: p.row.epoch });
   });
 
+  it('7: a verdict that a route change took away from its job cannot decide the listing when the other slot answers', async () => {
+    const w = world();
+    await w.live();
+    await w.live('vision', picture);
+    const p = await page(png);
+    const text = await w.settle(p.subject);
+    await w.gate.commit(text); // waits for the Picture check: its receipt is stored, not applied
+    expect(await receipt(text.jobId)).toMatchObject({ applied: false });
+    const next = await w.candidate('second');
+    await w.config.promote(discover, 'Checked second fixture', owner, next); // the repin takes the verdict from the job and asks the new route
+    expect(await store.getJob(text.jobId)).toMatchObject({ status: 'queued', revisionId: next, verdict: null });
+    const image = await w.settle(p.subject, 'live', picture);
+    await w.gate.commit(image);
+    expect(await p.read()).toMatchObject({ state: 'checking', listedAt: null });
+    expect(await receipt(image.jobId)).toMatchObject({ applied: false });
+    // The new route's own answer then decides
+    expect(await w.engine.runNext(discover)).toMatchObject({ kind: 'committed', jobId: text.jobId });
+    expect(await p.read()).toMatchObject({ state: 'on_discover' });
+  });
+
+  it('7: an approval whose Discover verdict was taken away goes back to Checking until the new route answers', async () => {
+    const w = world();
+    await w.live();
+    await w.live('vision', picture);
+    const p = await page(png);
+    const image = await w.settle(p.subject, 'live', picture);
+    const text = await w.settle(p.subject);
+    await w.gate.commit(image);
+    await w.gate.commit(text);
+    expect(await p.read()).toMatchObject({ state: 'on_discover' });
+    // The picture slot is asked again with a higher claim while the text job's verdict has been cleared by a requeue
+    await prisma.decisionJob.update({ where: { id: text.jobId }, data: { status: 'queued', verdict: Prisma.DbNull } });
+    const claim = image.claim + 1;
+    await prisma.decisionJob.update({ where: { id: image.jobId }, data: { claim, verdict: { ...pass } } });
+    await w.gate.commit({ ...image, claim });
+    expect(await p.read()).toMatchObject({ state: 'checking' });
+  });
+
+  it('1: a duplicate that read the receipt before the first delivery finished is still acknowledged after the owner withdrew', async () => {
+    const w = world();
+    await w.live();
+    const p = await page();
+    const message = await w.settle(p.subject);
+    // The duplicate's first look finds nothing. Before it goes on, the first delivery commits and the owner withdraws the version.
+    jest.spyOn(prisma.decisionReceipt, 'findUnique').mockImplementationOnce((async () => {
+      await w.gate.commit(message);
+      await setOnDiscover(p.ref, { on: false }, owner);
+      return null;
+    }) as unknown as typeof prisma.decisionReceipt.findUnique);
+    await expect(w.gate.commit(message)).resolves.toBeUndefined();
+    expect((await p.read()).state).toBe('off');
+    expect(await receipt(message.jobId)).toMatchObject({ claim: message.claim, applied: true });
+  });
+
+  it('1: a duplicate that lost the race to the first delivery inside the fence is acknowledged too, when its receipt is there', async () => {
+    const w = world();
+    await w.live();
+    const p = await page();
+    const message = await w.settle(p.subject);
+    jest.spyOn(prisma.decisionReceipt, 'findUnique').mockImplementationOnce((async () => {
+      await w.gate.commit(message);
+      await prisma.decisionJob.update({ where: { id: message.jobId }, data: { claim: message.claim + 1 } }); // the job moved on: the fence now refuses this claim
+      return null;
+    }) as unknown as typeof prisma.decisionReceipt.findUnique);
+    await expect(w.gate.commit(message)).resolves.toBeUndefined();
+    expect(await receipt(message.jobId)).toMatchObject({ claim: message.claim, applied: true });
+    expect((await p.read()).state).toBe('on_discover');
+  });
+
+  it('7: a verdict that was replaced on its job by another answer does not stand either', async () => {
+    const w = world();
+    await w.live();
+    await w.live('vision', picture);
+    const p = await page(png);
+    const text = await w.settle(p.subject);
+    await w.gate.commit(text); // eligible, waiting for the Picture check
+    await prisma.decisionJob.update({ where: { id: text.jobId }, data: { verdict: { ...refuse } } }); // asked again: a different answer now sits on the job
+    const image = await w.settle(p.subject, 'live', picture);
+    await w.gate.commit(image);
+    expect(await p.read()).toMatchObject({ state: 'checking', listedAt: null });
+  });
+
+  it('1: a duplicate with no receipt at all is still refused when the version is gone', async () => {
+    const w = world();
+    await w.live();
+    const p = await page();
+    const message = await w.settle(p.subject);
+    await setOnDiscover(p.ref, { on: false }, owner);
+    await expect(w.gate.commit(message)).rejects.toThrow();
+    expect(await receipt(message.jobId)).toBeNull();
+  });
+
   it('9: changing the shelf is a new decision, with no change to the maker’s own choice', async () => {
     const w = world();
     await w.live();
@@ -639,8 +735,9 @@ run('Discover decision handover in PostgreSQL', () => {
         expect(await w.gate.load(p.subject, mode)).toMatchObject({ ok: false });
         expect(await w.gate.recheck(p.subject, mode)).toMatchObject({ eligible: false, held: change === 'held' });
       }
-      expect(reads).not.toHaveBeenCalled();
       await expect(w.gate.commit(message)).rejects.toThrow();
+      // After the rejected commit, so a read made while committing is seen too
+      expect(reads).not.toHaveBeenCalled();
       expect(await receipt(message.jobId)).toBeNull();
       if (change !== 'removed') expect((await p.read()).state).not.toBe('on_discover');
     } finally {

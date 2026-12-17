@@ -50,6 +50,7 @@ async function clearSlots() {
   await prisma.decisionEvent.deleteMany({});
   await prisma.decisionRevision.deleteMany({});
   await prisma.decisionSlot.deleteMany({});
+  await prisma.decisionSpend.deleteMany({});
 }
 
 run('bounded Decisions runner on migrated Postgres', () => {
@@ -264,7 +265,7 @@ run('bounded Decisions runner on migrated Postgres', () => {
     const reply = protocol === 'decision'
       ? { decision: 'pass', covered: { text: 'full' }, usage: { costMicros: 1, inputTokens: 12 } }
       : { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
-          policy: 'pass', uncertainty: null, shelf: null, coverage: { text: 'full', image: 'none' },
+          policy: 'pass', shelf: null, coverage: { text: 'full', image: 'none' },
         }) } }], usage: { cost: 1e-6, prompt_tokens: 12 } };
     send.mockReset().mockResolvedValue({ ok: true, status: 200, body: JSON.stringify({ ...effective, ...reply }) });
     await prisma.botsAiProvider.updateMany({ where: { providerId: tag }, data: {
@@ -282,6 +283,14 @@ run('bounded Decisions runner on migrated Postgres', () => {
       const candidate = await decisionConfig.validate(slot, saved.id, owner, '0.000002');
       expect(candidate.state).toBe('candidate');
       expect(send).toHaveBeenCalledTimes(2);
+      // No budget was typed: a real route is not called by the watching pass, and nothing is logged
+      await pass();
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(await prisma.decisionLog.count({ where: { subjectRef, mode: 'shadow' } })).toBe(0);
+      // The job only waits (no attempt used, no verdict), and is looked at again once its wait is over
+      expect(await prisma.decisionJob.findFirst({ where: { subjectRef, mode: 'shadow' } })).toMatchObject({ status: 'queued', attempts: 0, verdict: null });
+      await decisionConfig.setLimits(slot, { budget: '0.00001', paidRejectRetries: null }, owner);
+      await prisma.decisionJob.updateMany({ where: { subjectRef }, data: { runAfter: new Date() } });
       await pass();
       expect((await read()).state).toBe('checking');
       expect(await prisma.decisionLog.findFirst({ where: { subjectRef, mode: 'shadow' } })).toMatchObject({

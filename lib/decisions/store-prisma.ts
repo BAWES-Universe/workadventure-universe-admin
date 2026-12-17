@@ -201,6 +201,44 @@ function build(db: Db): DecisionStore {
         },
       });
     },
+    async getSpend(slot) {
+      const [row] = await db.$queryRaw<Array<{ limit: bigint | null; committed: bigint; retries: number | null }>>`
+        SELECT "limit_micros" AS "limit", "committed_micros" AS committed, "paid_reject_retries" AS retries FROM "decision_spend" WHERE "slot" = ${slot}`;
+      return { limitMicros: row?.limit == null ? null : Number(row.limit), committedMicros: row ? Number(row.committed) : 0, paidRejectRetries: row?.retries ?? null };
+    },
+    async reserveSpend(slot, micros) {
+      // One conditional statement: two workers can never both take the last of the budget
+      const taken = await db.$queryRaw<Array<{ slot: string }>>`
+        UPDATE "decision_spend" SET "committed_micros" = "committed_micros" + ${micros}::bigint, "updated_at" = CURRENT_TIMESTAMP
+        WHERE "slot" = ${slot} AND "limit_micros" IS NOT NULL AND "committed_micros" + ${micros}::bigint <= "limit_micros"
+        RETURNING "slot"`;
+      if (taken.length) return null;
+      const { limitMicros } = await store.getSpend(slot);
+      return limitMicros === null ? 'spending_limit_required' : 'spending_limit_reached';
+    },
+    async settleSpend(slot, reserved, actual) {
+      if (actual === null) return; // unknown: the reserved maximum stays counted
+      await db.$executeRaw`
+        UPDATE "decision_spend" SET "committed_micros" = GREATEST(0, "committed_micros" - ${reserved}::bigint + ${actual}::bigint), "updated_at" = CURRENT_TIMESTAMP
+        WHERE "slot" = ${slot}`;
+    },
+    async setSpend(slot, patch) {
+      const limit = patch.limitMicros === undefined ? null : patch.limitMicros;
+      const retries = patch.paidRejectRetries === undefined ? null : patch.paidRejectRetries;
+      await db.$executeRaw`
+        INSERT INTO "decision_spend" ("slot", "limit_micros", "paid_reject_retries") VALUES (${slot}, ${limit}::bigint, ${retries}::integer)
+        ON CONFLICT ("slot") DO UPDATE SET
+          "limit_micros" = CASE WHEN ${patch.limitMicros !== undefined}::boolean THEN ${limit}::bigint ELSE "decision_spend"."limit_micros" END,
+          "paid_reject_retries" = CASE WHEN ${patch.paidRejectRetries !== undefined}::boolean THEN ${retries}::integer ELSE "decision_spend"."paid_reject_retries" END,
+          "updated_at" = CURRENT_TIMESTAMP`;
+    },
+    async countPaidRejects(slot, subjectRef) {
+      const [row] = await db.$queryRaw<Array<{ count: bigint }>>`
+        SELECT count(*) AS count FROM "decision_logs"
+        WHERE "slot" = ${slot} AND "subject_ref" = ${subjectRef}
+          AND ("error_code" IN ('bad_schema', 'route_mismatch') OR left("error_code", 14) = 'provider_http_')`;
+      return Number(row?.count ?? 0);
+    },
   };
   return store;
 }

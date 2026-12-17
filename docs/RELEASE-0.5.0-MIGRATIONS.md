@@ -386,6 +386,7 @@ the statements it sends keep working against the new columns, which are all null
 243. `20261217010000_artifact_facts`
 244. `20261217060000_decisions_check_engine`
 245. `20261217130000_discover_decision_receipts`
+246. `20261217131000_decision_spend`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

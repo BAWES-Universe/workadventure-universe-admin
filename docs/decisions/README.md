@@ -147,6 +147,22 @@ insufficient balance stops further calls. An estimate cannot guarantee an extern
 fixtures never contact a provider. The limit covers only the synthetic validation run. Passing validation
 starts Candidate watching on real content as described below. Watching and Live work have separate usage.
 
+## What real checks may spend (the budget and the retries are a super admin's to type)
+
+Watching and Live checks on a real route cost money, and **no number for them lives in code or is pre-filled**. Per slot the Decisions screen
+has two fields, both empty at first (`decision_spend`, migration `20261217131000`):
+
+- **Budget** (US dollars). Empty: no real check is ever made. Listings wait in Checking and a job only waits (no attempt used, no log row, no
+  verdict). Before every call, including the fallback, the route's own guaranteed maximum (`maxCostMicros`) is reserved against the budget in one
+  conditional update; afterwards the reservation is replaced by the measured charge (an unreported charge, or a crash, leaves it counted at the
+  maximum). A route that states no maximum, a budget that would be passed, or a ledger that cannot be read refuses the call, so the check fails closed.
+  Lowering the budget below what is counted only means it is reached. The maximum is also passed to the call, so a charge above it is refused by the adapter.
+- **Retries after a paid answer was rejected.** An answer that was paid for and then rejected (`bad_schema`, `route_mismatch`, `provider_http_*`) is asked
+  for again only that many times; empty (or 0) means never. The runner's retry loops for `cant_verify` listings and collections skip a subject that used
+  them up.
+
+Synthetic adapters (only tests register them) are not metered. The validation run keeps its own limit, typed for each run.
+
 ## What the engine will not do
 
 - A finding that a version breaks the guidelines is final for that version: a second model is never asked to clear it, and no model answer

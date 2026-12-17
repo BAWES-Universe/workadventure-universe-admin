@@ -59,7 +59,7 @@ export async function pendingCollections(limit: number, after?: string, state: '
   return rows.map(row => row.id);
 }
 
-export async function recheckCollections(limit: number) {
+export async function recheckCollections(limit: number, allowed?: (id: string) => Promise<boolean>) {
   if (!(await available(prisma))) return 0;
   const rows = await prisma.$queryRaw<{ id: string; revision: number; updatedAt: Date }[]>`
     SELECT id, revision, updated_at AS "updatedAt" FROM discover_collections
@@ -67,6 +67,7 @@ export async function recheckCollections(limit: number) {
   let count = 0;
   for (const row of rows) {
     if (row.updatedAt.getTime() + recheckDelayMs(row.revision + 1) > Date.now()) continue;
+    if (allowed && !(await allowed(row.id))) continue;
     count += await prisma.$executeRaw`
       UPDATE discover_collections SET state = 'checking', revision = revision + 1, updated_at = CURRENT_TIMESTAMP
       WHERE id = ${row.id} AND revision = ${row.revision} AND state = 'cant_verify'`;

@@ -36,11 +36,11 @@ const due = (listingId: string) => ({ listingId, queuedAt: new Date(100), versio
 const page = Array.from({ length: 25 }, (_, i) => due(String(i)));
 
 function fixtures() {
-  const { engine, gate } = makeWorld();
+  const { engine, gate, store } = makeWorld();
   const enqueue = jest.spyOn(engine, 'enqueue').mockResolvedValue({ status: 'refused', reason: 'queue_full' });
   const run = jest.spyOn(engine, 'runDue').mockResolvedValue([]);
-  const pass = createDecisionPass(engine, gate);
-  return { engine, gate, enqueue, run, pass };
+  const pass = createDecisionPass(engine, gate, { store });
+  return { engine, gate, store, enqueue, run, pass };
 }
 
 beforeEach(() => {
@@ -110,7 +110,7 @@ it('a full queued page cannot starve later work, and a failing producer cannot b
   expect(gate.loads).toEqual([]);
   expect(retry).toHaveBeenCalledWith(expect.objectContaining({ where: { state: 'cant_verify', reasonCode: 'check_unavailable' }, take: 25 }));
   expect(recheckListing).toHaveBeenCalledWith('retry-me', undefined, { epoch: 4, reason: 'check_unavailable' });
-  expect(recheckCollections).toHaveBeenCalledWith(25);
+  expect(recheckCollections).toHaveBeenCalledWith(25, expect.any(Function));
 });
 
 it('enqueues the image slot only for present, unchanged image evidence', async () => {
@@ -231,4 +231,98 @@ it('never retries a replaced, withdrawn or previously covered version on a route
   expect(failSubject).not.toHaveBeenCalled();
   expect(recheckListing).toHaveBeenCalledTimes(1);
   expect(recheckListing).toHaveBeenCalledWith('x', undefined, { epoch: 7, reason: 'coverage_missing' });
+});
+
+describe('H1: a paid answer that was rejected is not asked for again by the retry loops', () => {
+  const paid = (store: ReturnType<typeof fixtures>['store'], subjectRef: string, count: number, errorCode = 'provider_http_502') => {
+    for (let i = 0; i < count; i += 1) {
+      store.logs.push({ jobId: 'j' + i, slot: 'discover-check', revisionId: 'r', mode: 'live', subjectRef, verdict: 'wait', reasonCode: errorCode, provider: null, model: null, usage: null, latencyMs: null, errorCode, usedFallback: false });
+    }
+  };
+
+  it('with nothing typed, a listing that was paid for and rejected once is left alone, and one never paid for is asked again', async () => {
+    const { pass, store } = fixtures();
+    retry.mockResolvedValueOnce([{ id: 'paid', epoch: 2 }, { id: 'unpaid', epoch: 3 }]);
+    paid(store, 'l:paid', 1);
+    await pass();
+    expect(recheckListing).toHaveBeenCalledTimes(1);
+    expect(recheckListing).toHaveBeenCalledWith('unpaid', undefined, { epoch: 3, reason: 'check_unavailable' });
+  });
+
+  it('a typed number of retries is the most that was paid for after the first answer', async () => {
+    const { pass, store } = fixtures();
+    await store.setSpend('discover-check', { paidRejectRetries: 2 });
+    retry.mockResolvedValueOnce([{ id: 'two', epoch: 2 }, { id: 'three', epoch: 3 }]);
+    paid(store, 'l:two', 2);
+    paid(store, 'l:three', 3);
+    await pass();
+    expect(recheckListing).toHaveBeenCalledTimes(1);
+    expect(recheckListing).toHaveBeenCalledWith('two', undefined, { epoch: 2, reason: 'check_unavailable' });
+  });
+
+  it('a paid-for rejection in either slot counts, and a log that cannot be read leaves the listing alone', async () => {
+    const { pass, store } = fixtures();
+    retry.mockResolvedValue([{ id: 'x', epoch: 2 }]);
+    store.logs.push({ jobId: 'p', slot: 'picture-check', revisionId: 'r', mode: 'live', subjectRef: 'l:x', verdict: 'wait', reasonCode: 'bad_schema', provider: null, model: null, usage: null, latencyMs: null, errorCode: 'bad_schema', usedFallback: false });
+    await pass();
+    expect(recheckListing).not.toHaveBeenCalled();
+    store.logs.length = 0;
+    store.spendBroken = true;
+    await pass();
+    expect(recheckListing).not.toHaveBeenCalled();
+  });
+
+  it('a collection is asked again only when it is not paid out', async () => {
+    const { pass, store } = fixtures();
+    paid(store, 'c:old', 1);
+    await pass();
+    const allowed = (recheckCollections as jest.Mock).mock.calls[0][1] as (id: string) => Promise<boolean>;
+    expect(await allowed('old')).toBe(false);
+    expect(await allowed('new')).toBe(true);
+  });
+});
+
+describe('L2 and CodeRabbit: one pass cannot hold the runner for good or delay due jobs', () => {
+  it('a pass whose database call never answers is given up after its deadline, logged by code, and the next tick starts again', async () => {
+    jest.useFakeTimers();
+    const run = jest.fn().mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue(undefined);
+    startDecisionRunner(run, { intervalMs: 1000, deadlineMs: 5000 });
+    await jest.advanceTimersByTimeAsync(4000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(console.warn).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(console.warn).toHaveBeenCalledWith('[Decisions] runner_failed', { stage: 'pass' });
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(run.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it('a preflight that hangs is given up when the budget of the pass is over, not only at its own longer deadline', async () => {
+    jest.useFakeTimers();
+    const { engine, gate, store, run } = fixtures();
+    const pass = createDecisionPass(engine, gate, { store, producerBudgetMs: 1000, now: () => 0 });
+    slots.mockResolvedValue([live, { slot: 'picture-check', liveRevisionId: 'image' }]);
+    checking.mockResolvedValue([due('stuck')]);
+    jest.spyOn(gate, 'load').mockImplementation(() => new Promise(() => {}));
+    const pending = pass();
+    await jest.advanceTimersByTimeAsync(1000);
+    await pending;
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it('the picture preflights of a pass share one time budget: past it they wait for the next pass, and the text jobs and due jobs go on', async () => {
+    const { engine, gate, store } = fixtures();
+    const spy = jest.spyOn(engine, 'enqueue');
+    let clock = 0;
+    const pass = createDecisionPass(engine, gate, { store, producerBudgetMs: 100, now: () => clock });
+    slots.mockResolvedValue([live, { slot: 'picture-check', liveRevisionId: 'image' }]);
+    checking.mockResolvedValue(['a', 'b', 'c'].map(due));
+    for (const id of ['a', 'b', 'c']) gate.put(subjectOf('l:' + id, 'Paper', { contains: ['image', 'text'] }));
+    const load = gate.load.bind(gate);
+    jest.spyOn(gate, 'load').mockImplementation(async (ref, purpose) => { clock += 60; return load(ref, purpose); });
+    await pass();
+    // The first two preflights used the budget (60 + 60 > 100): the third was not asked
+    expect(gate.loads.map(({ ref }) => ref)).toEqual(['l:a', 'l:b']);
+    expect(spy.mock.calls.filter(([slot]) => slot === 'picture-check').map(([, ref]) => ref)).toEqual(['l:a', 'l:b']);
+    expect(spy.mock.calls.filter(([slot]) => slot === 'discover-check').map(([, ref]) => ref)).toEqual(['l:a', 'l:b', 'l:c']);
+  });
 });
