@@ -147,7 +147,9 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     if (check.answered) {
       const followers = await replaceCheckModel(key, check.model);
       // The new check model is what a Brick with no model of its own replies with: when this one was that Brick, and nobody changed its choice since the decision began, the replacement is its move, and its owner is told as for any other
-      if (!universe && bot.aiModel === null && followers.some((brick) => brick.id === bot.id && brick.was === bot.aiAssignmentRev)) {
+      const mine = !universe && bot.aiModel === null ? followers.find((brick) => brick.id === bot.id && brick.was === bot.aiAssignmentRev) : undefined;
+      // The follower bump and this notice are not one step: the Brick is read again, and only a Brick still on this key with no model of its own and the choice number that bump left (a revocation, a move and an edit all change one of the three) is told
+      if (mine && (await stillFollowing(key.providerId, bot.id, mine.was + 1))) {
         await tellBrickMoved(key, bot, { label, listed, gone, next: check.model, universe });
         return true;
       }
@@ -215,6 +217,12 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
   const next = found.model;
   if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiModel: next })) await tellBrickMoved(key, bot, { label, listed, gone, next, universe });
   return true;
+}
+
+/** Whether the Brick is, right now, on this key with no model of its own and on this choice number (the one a replacement of the check model left it on). */
+async function stillFollowing(providerId: string, botId: string, assignment: number): Promise<boolean> {
+  const now = await prisma.bot.findUnique({ where: { id: botId }, select: { aiProviderRef: true, aiModel: true, aiAssignmentRev: true } });
+  return !!now && now.aiProviderRef === providerId && now.aiModel === null && now.aiAssignmentRev === assignment;
 }
 
 /** Tells the key's owner that a Brick of theirs now replies with another model of the key (a failure to tell is logged, never thrown). */
