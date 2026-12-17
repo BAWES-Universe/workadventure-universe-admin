@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, type ModelFactsById } from '@/lib/ai-key-models';
+import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, type ModelFactsById } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
@@ -127,7 +127,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (picked && !canCallTools(models.facts[model])) return { ok: false, status: 400, message: noToolsWords(model) };
   const chat = await probeChat({ kind: info.kind, address, apiKey, model, ...(probed.ok ? {} : { noList: true }), ...(picked ? { withTool: true } : {}) });
   // Refused with the tool: the same tiny request without it tells a model that calls no tools from one that wants a bigger cap
-  if (picked && !chat.ok && chat.reason === 'request') {
+  if (picked && !chat.ok && refusedTinyRequest(chat)) {
     const plain = await probeChat({ kind: info.kind, address, apiKey, model, ...(probed.ok ? {} : { noList: true }) });
     if (plain.ok) return { ok: false, status: 400, message: noToolsWords(model) };
     // The plain request fails for a reason of its own (a bad key, a model that is gone): that is the answer, not a refused tiny request
@@ -140,7 +140,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
     // The model is there and the provider only refused this tiny request (a reasoning model that wants a bigger cap, say):
     // nothing is wrong with the key or the model, so the change is saved, the same as the health check lets it pass
     // A model with no list behind it (the provider has none) is saved only on a real reply
-    if (chat.reason !== 'request' || missing || !probed.ok) {
+    if (!refusedTinyRequest(chat) || missing || !probed.ok) {
       return { ok: false, status: 400, message: missing ? `That address doesn’t have ${model}. Pick a model it has.` : chat.message, ...(missing ? { code: 'model-missing' as const } : {}) };
     }
   }

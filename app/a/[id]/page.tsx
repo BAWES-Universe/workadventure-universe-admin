@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { cache } from 'react';
 import * as Sentry from '@sentry/nextjs';
 import { LinkNotAvailable, PublicArtifact } from '@/components/public-artifact';
+import { measurePublicPage } from '@/lib/artifact-analytics/public';
 import { artifactKindName } from '@/lib/artifact-labels';
 import { ArtifactError } from '@/lib/artifacts';
 import { openByLink, type PublicView } from '@/lib/artifact-service';
@@ -52,7 +53,8 @@ export default async function PublicArtifactPage({ params }: { params: Promise<{
   const { id } = await params;
   const universeUrl = getPlayOrigin();
   const found = await load(id);
+  const opening = await measurePublicPage(id, typeof found === 'object' ? found.version : found);
   if (found === 'gone') return <LinkNotAvailable universeUrl={universeUrl} />;
   if (found === 'broken') return <LinkNotAvailable universeUrl={universeUrl} tryAgain />;
-  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} />;
+  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} opening={opening} />;
 }

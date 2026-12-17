@@ -51,7 +51,7 @@ function withoutLimit(text: string): string[] {
   return unprotected;
 }
 
-describe('the team Library migration (243) lock limit', () => {
+describe('the team Library migration (245) lock limit', () => {
   it('sets the 5 s limit before its first statement and clears it after its last', () => {
     const statements = statementsOf(sql);
     expect(statements[0]).toBe("SET lock_timeout = '5s';");

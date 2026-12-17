@@ -12,7 +12,8 @@ import { POST as pay } from '@/app/api/artifacts/[id]/pay/route';
 import { POST as chatList } from '@/app/api/artifacts/chat/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
-import { openByLink, resetPruneClock } from '@/lib/artifact-service';
+import { openByLink, resetPruneClock, setSharing, unpublishArtifact } from '@/lib/artifact-service';
+import { checks, type Observation } from '@/lib/artifact-analytics/observation';
 import { POST as unpublish } from '@/app/api/artifacts/[id]/unpublish/route';
 import { POST as restore } from '@/app/api/artifacts/[id]/restore/route';
 import { addBot, addUser, db, fakeFiles, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
@@ -481,6 +482,117 @@ describe('artifact Publish', () => {
       expect(res.status).toBe(200);
       expect(db.artifacts[0].updatedAt.getTime()).toBe(later.getTime());
       expect(db.artifacts[0].publishedVersion).toBe(1);
+    });
+  });
+
+  describe('what a request records as its own transition when another request changes the page between its read and its write', () => {
+    /** Another request's change lands right after this request's first read of the page. */
+    async function racing(change: (row: (typeof db.artifacts)[number]) => void) {
+      const real = fakePrisma.artifact.findUnique;
+      let first = true;
+      const spy = jest.spyOn(fakePrisma.artifact, 'findUnique').mockImplementation(async (args: unknown) => {
+        const row = await real(args);
+        if (first && row) {
+          first = false;
+          const read = { ...row };
+          change(db.artifacts[0]);
+          return read;
+        }
+        return row;
+      });
+      return () => spy.mockRestore();
+    }
+    const owner = () => viewer(person('owner'), true);
+
+    it('an unpublish names the version it withdrew, not the one published in the same moment by another request', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      await publishAs(person('owner'), id, true, 1);
+      await ask(id, PAGE_2);
+      await publishAs(person('owner'), id, true, 2);
+      expect(db.artifacts[0].publishedVersion).toBe(2);
+      // Another window publishes version 1 again right after this request read version 2 as the published one
+      const stop = await racing((row) => { row.publishedVersion = 1; });
+      const observation: Observation = { id };
+      await checks.run(observation, () => unpublishArtifact(id, owner() as never));
+      stop();
+      expect(observation.committed).toEqual({ kind: 'unpublish', version: 1 });
+      expect(db.artifacts[0].publishedVersion).toBeNull();
+    });
+
+    it('a sharing change names who could ask for changes when it landed, not when it was read', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      const stop = await racing((row) => { row.changeScope = 'openers'; });
+      const observation: Observation = { id };
+      await checks.run(observation, () => setSharing(id, owner() as never, { openScope: 'chat' }));
+      stop();
+      expect(observation.committed).toMatchObject({ kind: 'share', fromScope: 'link', toScope: 'chat', fromChange: 'openers', toChange: 'openers' });
+      expect(db.artifacts[0]).toMatchObject({ openScope: 'chat', changeScope: 'openers' });
+    });
+  });
+
+  describe('the file-moving writes (an older link, "Just you") when who may ask for changes changes in the same moment', () => {
+    async function racingChange() {
+      const real = fakePrisma.artifact.findUnique;
+      let reads = 0;
+      let first = true;
+      const spy = jest.spyOn(fakePrisma.artifact, 'findUnique').mockImplementation(async (args: unknown) => {
+        const row = await real(args);
+        reads++;
+        if (first && row) {
+          first = false;
+          const read = { ...row };
+          db.artifacts[0].changeScope = 'openers';
+          return read;
+        }
+        return row;
+      });
+      return { reads: () => reads, stop: () => spy.mockRestore() };
+    }
+    const owner = () => viewer(person('owner'), true);
+    const older = async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      legacyLink(id);
+      return id;
+    };
+
+    it('sharing an older link another way records who could ask for changes when it landed', async () => {
+      const id = await older();
+      const race = await racingChange();
+      const observation: Observation = { id };
+      await checks.run(observation, () => setSharing(id, owner() as never, { openScope: 'chat' }));
+      race.stop();
+      expect(race.reads()).toBeGreaterThan(1);
+      expect(observation.committed).toMatchObject({ kind: 'share', fromScope: 'link', toScope: 'chat', fromChange: 'openers', toChange: 'openers' });
+    });
+
+    it('publishing over an older link reads the page again instead of writing over the change', async () => {
+      const id = await older();
+      const race = await racingChange();
+      const res = await publishAs(person('owner'), id, true);
+      race.stop();
+      expect(res.status).toBe(200);
+      expect(race.reads()).toBeGreaterThan(2);
+      expect(db.artifacts[0]).toMatchObject({ publishedVersion: 1, changeScope: 'openers' });
+    });
+
+    it('"Just you" meeting the same change is tried again and answered, not told to try again', async () => {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      const before = process.env.NEXT_PUBLIC_API_URL;
+      process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example.test';
+      const race = await racingChange();
+      const observation: Observation = { id };
+      try {
+        await checks.run(observation, () => setSharing(id, owner() as never, { openScope: 'me' }));
+      } finally {
+        race.stop();
+        if (before === undefined) delete process.env.NEXT_PUBLIC_API_URL; else process.env.NEXT_PUBLIC_API_URL = before;
+      }
+      expect(db.artifacts[0]).toMatchObject({ openScope: 'me', changeScope: 'openers' });
+      expect(observation.committed).toMatchObject({ kind: 'share', fromScope: 'link', toScope: 'me', fromChange: 'openers', toChange: 'openers' });
     });
   });
 

@@ -6,6 +6,7 @@ import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -957,9 +958,22 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       data.changeScope = input.changeScope;
     }
     if (Object.keys(data).length === 0) throw new ArtifactError('nothing_to_change', 422, 'Send who can open it, who can ask for changes, or both.');
+    // What this request wrote, as read with the write's own condition (the write below lands only on the openScope read here)
+    const wrote = () => observeCommit(artifact.id, {
+      kind: 'share', version: artifact.latestVersion, fromScope: artifact.openScope, toScope: data.openScope ?? artifact.openScope,
+      fromChange: artifact.changeScope, toChange: data.changeScope ?? artifact.changeScope,
+    });
     // Becoming "Just you" is more than a word in a column: its files move first (see makeJustYou)
     if (data.openScope === 'me' && !isJustYou(artifact)) {
-      await makeJustYou(artifact, data.changeScope, ctx);
+      try {
+        await makeJustYou(artifact, data.changeScope, ctx);
+      } catch (error) {
+        // Only who may ask for changes or the published version moved between the read and the write: read it again, as the other ways of
+        // sharing do. A new version or another sharing in that moment keeps the answer it always had (409, asked again by the person)
+        if (error instanceof ArtifactError && error.code === 'stale_scope') continue;
+        throw error;
+      }
+      wrote();
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
     // An older link that showed every change handed out direct file addresses to everyone with it. Sharing another way ends that, so
@@ -968,22 +982,24 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       try {
         await moveFiles(artifact, ctx, data);
       } catch (error) {
-        if (error instanceof ArtifactError && error.code === 'stale_version') continue;
+        if (error instanceof ArtifactError && (error.code === 'stale_version' || error.code === 'stale_scope')) continue;
         // The change was made; only the removal of the old files was refused, and they stay listed for the next tidy-up
         if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
       }
+      wrote();
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
     // Only for who could open it when it was read. Its owner may have opened it to others from another window in this
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
     const count = await prisma.$transaction(async (tx) => {
-      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope }, data });
+      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope }, data });
       // Narrower access takes the listing off in the same step (Discover, D13)
       if (written === 1) await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
       return written;
     });
     if (count !== 1) continue;
+    wrote();
     // "Just you" asked for again: it is not called done while the bucket still holds a file from before (see makeJustYou)
     if (data.openScope === 'me') await closeOldAddresses(artifact.id, ctx);
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
@@ -1022,10 +1038,11 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
           await tx.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
         });
       } catch (error) {
-        if (error instanceof ArtifactError && error.code === 'stale_version') continue;
+        if (error instanceof ArtifactError && (error.code === 'stale_version' || error.code === 'stale_scope')) continue;
         // It is published: only the removal of the old files was refused, and they stay listed for the next tidy-up
         if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
       }
+      observeCommit(artifact.id, { kind: 'publish', version: row.number });
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
     // Only while it is still shared the way it was read: its owner may have made it "Just you" from another window in this
@@ -1045,6 +1062,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
       return true;
     });
     if (!landed) continue;
+    observeCommit(artifact.id, { kind: 'publish', version: row.number });
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
   }
   throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
@@ -1080,11 +1098,13 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     try {
       await moveFiles(artifact, ctx, { publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, updatedAt: artifact.updatedAt });
     } catch (error) {
-      if (error instanceof ArtifactError && error.code === 'stale_version') continue;
+      if (error instanceof ArtifactError && (error.code === 'stale_version' || error.code === 'stale_scope')) continue;
       // It is unpublished: only the removal of the old files was refused. They stay listed and every tidy-up tries again (and so does
       // asking again, above), so the owner is not told it failed
       if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) throw error;
     }
+    // Past the no-op check above, so either a version was published or the link showed every change (its latest)
+    observeCommit(artifact.id, { kind: 'unpublish', version: artifact.publishedVersion ?? artifact.latestVersion });
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
   }
   throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
@@ -1186,10 +1206,18 @@ async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.Artif
       // Only for the artifact as it was read: a version made meanwhile would be left at an address that was handed out
       const moved = await tx.artifact.updateMany({
         // `updatedAt` is only ever written as it was read (publishing and unpublishing are not edits): an edit made meanwhile must keep its own time
-        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
+        // What this write names as before (the published version, who may ask for changes) is checked too: a request that lands over another's change
+        // would otherwise report as its own what the other one did, and the answer is read again
+        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
         data,
       });
-      if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
+      if (moved.count !== 1) {
+        // Nothing but who may ask for changes or the published version differs from what was read: the caller may simply read again
+        const otherwiseSame = await tx.artifact.count({
+          where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
+        });
+        throw new ArtifactError(otherwiseSame === 1 ? 'stale_scope' : 'stale_version', 409, 'It changed at the same moment; try again.');
+      }
       if (inStep) await inStep(tx);
       // Whatever `data` changed (unpublishing, "Just you", sharing another way, publishing over an older link) moves its Discover listing in the same step
       await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now: ctx.now });
