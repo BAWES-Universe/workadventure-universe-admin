@@ -1,3 +1,4 @@
+import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma, type AppConnection, type BotMcpServer } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
@@ -103,6 +104,7 @@ export async function takeBack(ownerId: string, connectionId: string, universeId
     const lend = locked[0];
     if (!lend) return null;
     const rows = await tx.botMcpServer.findMany({ where: { connectionId, bot: { room: { world: { universeId } } } }, select: { id: true, botId: true } });
+    await clearAppCheckReferences(tx, rows);
     await endApprovalsForServers(tx, rows.map((row) => row.id));
     await tx.botMcpServer.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });
     await tx.appLend.delete({ where: { id: lend.id } });
