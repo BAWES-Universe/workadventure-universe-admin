@@ -91,7 +91,7 @@ describe('moveBotsOffKey', () => {
     const result = await moveBotsOffKey('key-1', { actor, why: 'revoked' });
     expect(db.bot.findMany.mock.calls[0][0].where).toEqual({ aiProviderRef: 'key-1' });
     expect(db.bot.updateMany).toHaveBeenCalledTimes(3);
-    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: 'b2', aiProviderRef: 'key-1' }, data: { aiProviderRef: 'universe-ai', aiModel: null } });
+    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: 'b2', aiProviderRef: 'key-1' }, data: { aiProviderRef: 'universe-ai', aiModel: null, aiAssignmentRev: { increment: 1 } } });
     expect(result.count).toBe(3);
     expect(notice).toHaveBeenCalledTimes(2);
     expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'owner-bawes', kind: 'ai-key-moved', title: 'Sam moved to Universe AI', href: '/admin/universes/bawes' });

@@ -1,8 +1,10 @@
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
+import { allowKeyAttempt, probeChat } from '@/lib/ai-key-models';
 import { keyModels } from '@/lib/ai-key-model-list';
 import { prisma } from '@/lib/db';
 import { checkKeyForBot } from '@/lib/ai-key-pay';
 
+jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), allowKeyAttempt: jest.fn(), probeChat: jest.fn() }));
 jest.mock('@/lib/ai-key-pay', () => ({
   ...jest.requireActual('@/lib/ai-key-pay'),
   checkKeyForBot: jest.fn(),
@@ -131,6 +133,15 @@ describe('checkBotModel (#575)', () => {
     await expect(checkBotModel('claude-haiku-5-5', context)).resolves.toBeNull();
     expect(checkKeyForBot).toHaveBeenCalledWith({ keyId: 'key-1', keyOwnerId: 'maker', bot: { id: 'bot-1', createdById: 'maker', roomId: 'room-1', ownerId: null, deletedAt: null } });
     await expect(checkBotModel('claude-haiku-5-5', { ...context, makerId: 'someone-else' })).resolves.toBeNull();
+  });
+
+  it('checks a changed room model against the lend and list without starting a Brick probe', async () => {
+    (checkKeyForBot as jest.Mock).mockResolvedValue({ ok: true, lendModels: ['claude-haiku-5-5'] });
+    await expect(checkBotModel('claude-haiku-5-5', context)).resolves.toBeNull();
+    expect(checkKeyForBot).toHaveBeenCalledTimes(1);
+    expect(keyModels).toHaveBeenCalledWith(key);
+    expect(allowKeyAttempt).not.toHaveBeenCalled();
+    expect(probeChat).not.toHaveBeenCalled();
   });
 
   it('refuses a model the key doesn’t list, or the lend leaves out', async () => {

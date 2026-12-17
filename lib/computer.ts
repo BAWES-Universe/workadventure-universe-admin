@@ -38,7 +38,8 @@ import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { reconcileComputers } from '@/lib/computer-reconcile';
-import { bringBackFromCold, coldStep, dropColdCopiesIfNewer } from '@/lib/computer-cold';
+import { bringBackFromCold, coldStep, consumePendingProof, dropColdCopiesIfNewer } from '@/lib/computer-cold';
+import { holdCopiesSkippedBy } from '@/lib/computer-archives';
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
 import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
@@ -58,6 +59,9 @@ import {
   AFTER_TAKE_OVER,
   HOLDS_MACHINE,
   PERSON_ONLY,
+  PREVIOUS_ATTEMPT,
+  previousAttemptId,
+  screenHeldByPerson,
   outwardWait,
   costOfSeconds,
   givenBackJob,
@@ -151,19 +155,23 @@ export interface JobView {
   files: string[];
 }
 
+type ViewedJob = JobView & { continuesJobId: string | null; screenHeldByPerson: boolean };
+
 export interface ComputerView {
+  /** A job can already be running again before the hand-back completes. */
+  screenChangingHands?: boolean;
   /** False on a server with no computer provider: nothing is made and the page says computers are not open yet. */
   available: boolean;
   /** The owner gave this Brick a computer and has not turned it off. */
   on: boolean;
   machine: MachineState;
   /** The job that has the machine (running, or waiting for its person); null when it rests. */
-  job: JobView | null;
+  job: ViewedJob | null;
   /**
    * Jobs in line behind it, or waiting for the person's allowance. ORDER (a contract with the game, GPT eighth note E2): the order the line is taken, NOT by age: highest queue rank first, then OLDEST asked first. A caller that
    * wants "newest first" sorts by each job's `askedAt` itself. Every job here, and `job`, carries `askedAt`.
    */
-  queued: JobView[];
+  queued: ViewedJob[];
   /** The person's month for computers: the share left (0 to 1), or null when no allowance is set up yet. Never a count or a price. */
   month: { leftFraction: number; unlimited: boolean; endsAt: Date } | null;
   files: { bytes: number; savedAt: Date | null; /** What was on the computer when its last job ended; null until one has. */ list: FilesList | null };
@@ -291,20 +299,31 @@ async function monthOfPerson(personId: string, now: Date): Promise<ComputerView[
 export async function computerView(botId: string, ownerId: string, now: Date = new Date()): Promise<ComputerView | null> {
   if (!(await brickOf(botId, ownerId))) return null;
   const available = getComputerProvider() !== null;
-  const row = await prisma.brickComputer.findUnique({ where: { botId } });
-  // In the order the line is taken (paused jobs keep their place in it): the highest rank first, then the oldest
-  const jobs = await prisma.computerJob.findMany({
-    where: { botId, status: { in: ['running', 'waiting', 'queued'] } },
-    orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
-    include: JOB_INCLUDE,
+  // A hand-back between the two reads must not combine an old screen grant and a different job.
+  const [row, jobs] = await prisma.$transaction(
+    [
+      prisma.brickComputer.findUnique({ where: { botId } }),
+      prisma.computerJob.findMany({
+        where: { botId, personId: ownerId, status: { in: ['running', 'waiting', 'queued'] } },
+        orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
+        include: { ...JOB_INCLUDE, continues: PREVIOUS_ATTEMPT },
+      }),
+    ],
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
+  const viewed = (job: (typeof jobs)[number]): ViewedJob => ({
+    ...jobView(job),
+    continuesJobId: previousAttemptId(job.continues, botId, ownerId),
+    screenHeldByPerson: screenHeldByPerson(job, row?.controlState),
   });
   const holding = jobs.find((job) => HOLDS_MACHINE.includes(job.status as never)) ?? null;
   return {
     available,
     on: !!row && row.enabled,
+    ...(row?.controlState === 'returning' || (row?.controlState === 'fencing' && row.takeOverCheck !== 'blocked') ? { screenChangingHands: true } : {}),
     machine: (row?.machine ?? 'none') as MachineState,
-    job: holding ? jobView(holding) : null,
-    queued: jobs.filter((job) => job.status === 'queued').map(jobView),
+    job: holding ? viewed(holding) : null,
+    queued: jobs.filter((job) => job.status === 'queued').map(viewed),
     month: row?.enabled ? await monthOfPerson(ownerId, now) : null,
     files: { bytes: toNumber(row?.filesBytes), savedAt: row?.filesSavedAt ?? null, list: readFilesList(row?.filesList) },
     restoredFrom: row?.restoredFrom ?? null,
@@ -391,12 +410,17 @@ export async function stopComputerWork(botId: string, why: 'off' | 'deleted', no
  */
 async function saveCopy(botId: string, ref: string, provider: Provider): Promise<boolean> {
   try {
+    // The moment the save began: the cold copies this save can replace are those made before it
+    const began = new Date();
     const copy = await provider.saveFiles(ref);
-    await prisma.brickComputer.updateMany({ where: { botId }, data: { filesBytes: BigInt(Math.max(0, Math.trunc(copy.bytes))), filesSavedAt: copy.savedAt } });
+    // A copy the provider handed back instead of saving (a stopped machine answers with its last one) can be older than this save began: nothing newer than IT exists, so it is the cutoff
+    // (the earlier of the two). A fresh save keeps `began`, as the copy's own time is after it.
+    const cutoff = copy.savedAt.getTime() < began.getTime() ? copy.savedAt : began;
+    await prisma.brickComputer.updateMany({ where: { botId }, data: { filesBytes: BigInt(Math.max(0, Math.trunc(copy.bytes))), filesSavedAt: copy.savedAt, filesSaveBeganAt: cutoff } });
     // The copy is kept in our own storage, beside the machine's disk: what is kept is written when its size changes
     await recordKeptBytes({ botId, reason: 'saved', machineBytes: provider.diskBytes?.() ?? null, copyBytes: Math.max(0, Math.trunc(copy.bytes)) });
     // A plain copy newer than the cold-storage ones now exists, so those are not kept (they cost bucket space and say nothing newer)
-    await dropColdCopiesIfNewer(botId);
+    await dropColdCopiesIfNewer(botId, cutoff);
     return true;
   } catch (error) {
     console.error('[Computer] Could not save a copy of the files:', error instanceof Error ? error.message : 'unknown');
@@ -2445,28 +2469,47 @@ async function bringUpMachine(botId: string, provider: Provider, now: Date, kept
     // Back from cold storage on the older copy: the person is told which day their files are from (restoredFrom); the newest copy is no event to tell
     let from: Date | null = restoring ? (row.filesSavedAt ?? now) : cameBack?.olderCopyUsed ? cameBack.from : null;
     let older = cameBack?.olderCopyUsed ?? false;
-    if (!replaced && !restoring && cameBack === null) {
-      // This call restored nothing: a second job that came in while the machine was waking after a return keeps what that return said, as the files on the machine are still those.
+    if (!replaced && cameBack === null) {
+      // This call restored nothing from cold storage: a second job that came in while the machine was waking after a return keeps what that return said, as the files on the machine are still those.
       // It is cleared only when the files were saved after the return finished: the saved-copy date that stood when the return began (the newest copy's, which an older-copy
-      // return leaves in place) is not a save made since.
+      // return leaves in place) is not a save made since. A wake from `broken` (the files come back from the last saved copy) writes its own date and clears the flag whatever the dates say.
       const kept = await prisma.brickComputer.findUniqueOrThrow({ where: { botId }, select: { restoredFrom: true, olderCopyUsed: true, filesSavedAt: true, returnedAt: true } });
       const outOfDate = !!kept.returnedAt && !!kept.filesSavedAt && kept.filesSavedAt.getTime() > kept.returnedAt.getTime();
-      if (!outOfDate) {
+      const clears = restoring || outOfDate;
+      // A return on an older copy that wrote no hold (0.5.7) is remembered by this flag alone: the copies it skipped are held before the flag goes (on this path and on the wake from `broken` alike), or the flag stays when they cannot
+      // be, with the date it goes with (the next start tries again)
+      const skippedHeld = clears && kept.olderCopyUsed && kept.restoredFrom && kept.returnedAt
+        ? await holdCopiesSkippedBy(botId, kept.restoredFrom, kept.returnedAt).then(() => true, (error) => (console.error('[Computer] Could not hold the cold copies a return skipped:', error instanceof Error ? error.message : 'unknown'), false))
+        : true;
+      if (!clears || !skippedHeld) {
         from = kept.restoredFrom;
         older = kept.olderCopyUsed;
       }
     }
     // Only while this start's ticket is still the Brick's: a start that was replaced while it waited for readiness writes nothing
-    const wrote = replaced ? false : await prisma.$transaction(async (tx) => {
-      const held = await tx.$queryRaw<Array<{ wake_epoch: number; mark_boot_id: string | null }>>`SELECT "wake_epoch", "mark_boot_id" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`;
-      if (held[0]?.wake_epoch !== mine) return false;
-      await tx.brickComputer.update({
-        where: { botId },
-        // The fence's mark is saved with the state that says the machine works, and only here (this start still holds the wake ticket); on the same boot the first one stays
-        data: { ...(mark ? markUpdate({ markBootId: held[0].mark_boot_id }, mark) : {}), machine: 'working', lastWorkedAt: now, restClaimedAt: null, restoredFrom: from, olderCopyUsed: older, ...(returnStarted !== null ? { returnMs: Date.now() - returnStarted } : {}) },
-      });
-      return true;
-    }, rowLockWait());
+    let wrote = false;
+    try {
+      wrote = replaced ? false : await prisma.$transaction(async (tx) => {
+        const held = await tx.$queryRaw<Array<{ wake_epoch: number; mark_boot_id: string | null; returned_at: Date | null }>>`SELECT "wake_epoch", "mark_boot_id", "returned_at" FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE`;
+        if (held[0]?.wake_epoch !== mine) return false;
+        // The caller's `now` was taken when this start began: a wake that was taken over and finished after the return that another start made can hold a `now` from BEFORE that return's `returned_at`, and a `lastWorkedAt` older than the
+        // return would say the computer was never made ready (the proof of the return would stay pending). The return's own stamp is read here, after the row lock, and the write is never dated before the return it makes ready.
+        const worked = new Date(Math.max(now.getTime(), held[0]?.returned_at?.getTime() ?? 0));
+        await tx.brickComputer.update({
+          where: { botId },
+          // The fence's mark is saved with the state that says the machine works, and only here (this start still holds the wake ticket); on the same boot the first one stays
+          data: { ...(mark ? markUpdate({ markBootId: held[0].mark_boot_id }, mark) : {}), machine: 'working', lastWorkedAt: worked, restClaimedAt: null, restoredFrom: from, olderCopyUsed: older, ...(returnStarted !== null ? { returnMs: Date.now() - returnStarted } : {}) },
+        });
+        // The first time a computer has come back from cold storage on its newest copy and been made ready: written once, with this write, by whichever start makes it ready (lib/computer-cold.ts, the first proof)
+        await consumePendingProof(tx, botId);
+        return true;
+      }, rowLockWait());
+    } catch (error) {
+      // The write that says the machine works did not land (it rolled back whole: the proof of a return is in it too, so its pending mark stays and a later start tries again): the computer is awake and no job will use it, so it is put to sleep as a
+      // failed readiness is, under this start's own ticket and only while this start still holds the machine, and the start fails as before (the job's failure path marks the row)
+      if (!(await stopMachine(botId, ref, provider, ['waking', 'restoring'], mine).catch(() => false))) await stopLateWake(botId, ref, provider, mine).catch(() => false);
+      throw error;
+    }
     if (wrote) return;
     // A start whose beats failed can be in `ready` when its wake is given up on, and `ready` can restart the machine after the stop was proved: the row says stopped, nobody wants it, and the machine is awake. It is stopped against the
     // state the row has (a replacement's waking row is never stopped), as when the wake call itself lands late (Opus on #1040)
