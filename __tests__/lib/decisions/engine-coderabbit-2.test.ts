@@ -2,7 +2,7 @@
  * One test group per CodeRabbit finding on #1097 in its second pass (review on d88bc2bd), so each is shown fixed by a test that fails on the code before.
  */
 import { combineSlotVerdicts } from '@/lib/decisions/outcome';
-import type { Verdict } from '@/lib/decisions/types';
+import type { SlotRecord, Verdict } from '@/lib/decisions/types';
 import { makeWorld, subjectOf, type World } from '../../helpers/decisions-world';
 
 const TEXT = 'A word search game about animals.';
@@ -215,5 +215,36 @@ describe('CR2: a promotion is bound to the Candidate the evidence was written fo
     expect((await world.store.getSlot('discover-check')).liveRevisionId).toBe(reviewed.id);
     const event = (await world.store.listEvents('discover-check', 50)).find((item) => item.action === 'promote' && item.revisionId === reviewed.id);
     expect(event?.evidence).toMatchObject({ note: 'held-out report for B', reviewedRevisionId: reviewed.id });
+  });
+});
+
+describe('Dev desk read of 6d89b7f9: the stale answer and the promote race are held by tests', () => {
+  it('a needed slot whose answer is stale never combines to eligible, next to an eligible one', () => {
+    expect(combineSlotVerdicts(['image'], { 'discover-check': eligible(), 'picture-check': stale }).kind).toBe('stale');
+    expect(combineSlotVerdicts(['image'], { 'discover-check': stale, 'picture-check': eligible() }).kind).toBe('stale');
+    expect(combineSlotVerdicts(['text'], { 'discover-check': stale }).kind).toBe('stale');
+    // a stale answer of a slot the version does not need is ignored, as before
+    expect(combineSlotVerdicts(['text'], { 'discover-check': eligible(), 'picture-check': stale }).kind).toBe('eligible');
+  });
+
+  it('a promotion whose Candidate was replaced between the check and the write answers changed (409) and changes nothing', async () => {
+    const world = await live();
+    const reviewed = await candidateB(world);
+    const liveBefore = (await world.store.getSlot('discover-check')).liveRevisionId;
+    const read = world.store.getRevision.bind(world.store);
+    let moved = false;
+    // Another writer commits right after promote read the slot: the pointer it is about to compare and swap is no longer the one it read
+    world.store.getRevision = async (id: string) => {
+      const found = await read(id);
+      if (!moved && id === reviewed.id) {
+        moved = true;
+        world.store.slots.set('discover-check', { ...(world.store.slots.get('discover-check') as SlotRecord), candidateRevisionId: 'rev-other' });
+      }
+      return found;
+    };
+    await expect(world.config.promote('discover-check', 'held-out report for B', 'admin-a', reviewed.id)).rejects.toMatchObject({ code: 'changed', status: 409 });
+    expect((await world.store.getSlot('discover-check')).liveRevisionId).toBe(liveBefore);
+    expect((await read(reviewed.id))?.state).toBe('candidate');
+    expect((await world.store.listEvents('discover-check', 50)).some((event) => event.action === 'promote' && event.revisionId === reviewed.id)).toBe(false);
   });
 });
