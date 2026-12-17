@@ -115,6 +115,17 @@ async function makeArtifact(who: string, options: { versions?: number; kind?: st
   return { id, latest: count };
 }
 
+/**
+ * A copy whose origin is gone. The database refuses to INSERT a copy of a page that is not there (trigger artifacts_copy_needs_source, 15 Dec), so the
+ * origin is made, copied, and then deleted: the way a real copy ends up pointing at a page that was removed later.
+ */
+async function makeOrphanCopy(who: string) {
+  const origin = await makeArtifact(who);
+  const copy = await makeArtifact(who, { copiedFromId: origin.id });
+  await prisma.artifact.delete({ where: { id: origin.id } });
+  return copy;
+}
+
 const request = (token: string, number: number | string, name: string, extra: Partial<{ cookies: string | null; fetchDest: string | null; range: string | null }> = {}) => ({
   token,
   number: String(number),
@@ -275,7 +286,7 @@ run('the team Library (real database)', () => {
       const copyOfMine = await makeArtifact('maker', { copiedFromId: mine.id });
       expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: copyOfMine.id }, ctx()))).toBe('allowed');
       // A copy whose origin is gone cannot be shown to be theirs
-      const orphan = await makeArtifact('maker', { copiedFromId: randomUUID() });
+      const orphan = await makeOrphanCopy('maker');
       expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: orphan.id }, ctx()))).toBe('no_authority');
       const own = await makeArtifact('outsider');
       expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('outsider'), artifactId: own.id }, ctx()))).toBe('not_found');
@@ -1075,7 +1086,7 @@ run('the team Library (real database)', () => {
       await prisma.artifact.update({ where: { id: second.id }, data: { latestVersion: 2 } });
       expect(await refused(updateTeamCopy({ itemId: added.item.id, person: personOf('maker') }, ctx()))).toBe('no_authority');
       // A chain whose origin is gone cannot be shown to be yours
-      const orphan = await makeArtifact('maker', { copiedFromId: randomUUID() });
+      const orphan = await makeOrphanCopy('maker');
       expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: orphan.id }, ctx()))).toBe('no_authority');
     });
 
@@ -1232,7 +1243,7 @@ run('the team Library (real database)', () => {
         return item.id;
       };
       // An origin that is gone
-      const orphan = await mine(randomUUID());
+      const orphan = (await makeOrphanCopy('maker')).id;
       expect(await refused(updateTeamCopy({ itemId: await itemFor(orphan), person: personOf('maker') }, ctx()))).toBe('no_authority');
       // A cycle of two
       const left = await mine(null);
