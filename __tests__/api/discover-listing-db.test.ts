@@ -93,6 +93,26 @@ async function remember(): Promise<void> {
   }
   for (const page of await prisma.artifact.findMany({ where: mine, select: { id: true } })) seenSources.add(page.id);
 }
+/**
+ * Removes the rows a suite made: the people and the pages first, THEN the audit events of their items (the database's own log of a delete writes events while the pages are deleted, and they have no foreign key
+ * to the item, so a clean-up that ran before the deletes would leave them behind), then the holds and gate rows that outlive their page by design (no foreign key either).
+ */
+async function removeRows(scope: { users: string[]; items: Set<string>; sources: Set<string> }): Promise<void> {
+  await prisma.user.deleteMany({ where: { id: { in: scope.users } } });
+  await prisma.artifact.deleteMany({ where: { id: { in: [...scope.sources] } } });
+  await prisma.discoverEvent.deleteMany({ where: { itemId: { in: [...scope.items] } } });
+  await prisma.discoverHold.deleteMany({ where: { OR: [{ sourceId: { in: [...scope.sources] } }, { key: { in: [...scope.sources] } }] } });
+  await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...scope.sources] } } });
+}
+/** Runs `run` while the person is banned from everywhere, and lifts the ban when it ends or fails: the ban is made first and everything after it, setup included, is inside its clean-up. */
+async function whileBanned(person: Person, run: () => Promise<void>): Promise<void> {
+  const ban = await prisma.ban.create({ data: { userId: person.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+  try {
+    await run();
+  } finally {
+    await prisma.ban.delete({ where: { id: ban.id } });
+  }
+}
 const deleteArtifact = async (...args: Parameters<typeof deleteArtifactReal>) => {
   await remember();
   return deleteArtifactReal(...args);
@@ -176,13 +196,7 @@ run('Discover listing core, in a real database', () => {
 
   afterAll(async () => {
     await remember();
-    await prisma.discoverEvent.deleteMany({ where: { itemId: { in: [...seenItems] } } });
-    await prisma.user.deleteMany({ where: { id: { in: users } } });
-    await prisma.artifact.deleteMany({ where: { id: { in: [...seenSources] } } });
-    // Holds outlive their item by design (no foreign key): only the ones that point at what this suite made
-    await prisma.discoverHold.deleteMany({ where: { OR: [{ sourceId: { in: [...seenSources] } }, { key: { in: [...seenSources] } }] } });
-    // The gate rows an older writer's changes made (no foreign key either): only the ones of what this suite made
-    await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...seenSources] } } });
+    await removeRows({ users, items: seenItems, sources: seenSources });
     await prisma.discoverEvent.deleteMany({ where: { kind: 'shelf_record', OR: shelvesMade.map((shelfId) => ({ data: { path: ['shelfId'], equals: shelfId } })) } });
     await prisma.discoverShelf.deleteMany({ where: { id: { in: shelvesMade } } });
     if (addressBefore === undefined) delete process.env.NEXT_PUBLIC_API_URL;
@@ -1815,6 +1829,33 @@ run('Discover listing core, in a real database', () => {
       expect(await listing(art(late), 1)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
     });
 
+    it('a copy in the middle of a chain that has no item of its own passes the hold on when it is deleted, so a copy that names it and nothing else (no list of ancestors) is still held', async () => {
+      const root = await artifact(sara);
+      await setArtifactDiscover(root, viewer(sara), { on: true }, ctx());
+      await publishAndList(root, sara, 2);
+      const rootListing = (await listing(art(root), 2))!;
+      expect(await holdListing(rootListing.id, 'policy', omar.id, NOW)).toBe(true);
+      // The middle copy was never turned on for Discover: it has no item
+      const middle = await copyOf(omar, root, [root]);
+      expect(await prisma.discoverItem.count({ where: { artifactId: middle } })).toBe(0);
+      await deleteArtifact(middle, viewer(omar), ctx(at(1)));
+      // The hold on the root is passed on under the middle copy's id
+      expect(await prisma.discoverHold.count({ where: { kind: 'artifact', key: middle, sourceId: root, releasedAt: null } })).toBe(1);
+      // A copy that an older Orbit wrote with the middle copy's id and no list: held through that row, though the root is two steps away and the middle copy is gone
+      const late = await artifact(omar);
+      await prisma.artifact.update({ where: { id: late }, data: { copiedFromId: middle, copyAncestors: [] } });
+      await setArtifactDiscover(late, viewer(omar), { on: true }, ctx(at(2)));
+      await publishArtifact(late, viewer(omar), { version: 2 }, ctx(at(2)));
+      expect(await listing(art(late), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'policy' });
+      // Releasing the root frees it again, as for any copy
+      expect(await releaseHold(rootListing.id, omar.id, at(3))).toBe(true);
+      // Leave nothing for the sweep of the tests after this one: the freed copy would be waiting for its check
+      await remember();
+      await deleteArtifact(late, viewer(omar), ctx(at(4)));
+      await deleteArtifact(root, viewer(sara), ctx(at(4)));
+      await prisma.discoverHold.deleteMany({ where: { OR: [{ sourceId: root }, { key: middle }] } });
+    });
+
     it('a template whose content was held and then released before the content was reached is asked about again, never listed on its old approval', async () => {
       const make = (instructions: string) => createBrick({ ownerId: sara.id, name: 'Quick Release Twin', description: 'Keeps recipes', characterTextureId: 'brick-red', chatInstructions: instructions, hello: 'Hi' });
       const held = await make('Keep my recipes.');
@@ -2775,6 +2816,13 @@ run('Discover listing core, in a real database', () => {
       expect(await prisma.discoverHold.count({ where: { key } })).toBe(0);
     });
 
+    it('the column migration of the cold sweep (242) keeps its ALTER inside the lock limit, and says how to roll it back', () => {
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261216150000_computer_files_save_began_at/migration.sql'), 'utf8');
+      expect(statementsWithoutTimeout(sql)).toEqual([]);
+      expect(sql).toMatch(/ADD COLUMN "files_save_began_at" TIMESTAMP\(3\)/);
+      expect(sql).toContain('prisma migrate resolve --rolled-back 20261216150000_computer_files_save_began_at');
+    });
+
     it('2: the lock limit check reads statements, so a reset and an ALTER on one line cannot hide the ALTER, and the new migration passes it', () => {
       const alter = 'ALTER TABLE "discover_items" ADD COLUMN "x" TEXT;';
       // Same line, every way round
@@ -2810,6 +2858,11 @@ run('Discover listing core, in a real database', () => {
       // tagged dollar quotes are bodies too, and a `$$` inside one with another tag is part of it
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCREATE FUNCTION f() RETURNS void AS $fn$ BEGIN NULL; RESET lock_timeout; x := $$a$$; END; $fn$ LANGUAGE plpgsql;\n${alter}`)).toEqual([]);
       expect(statementsWithoutTimeout(`SET lock_timeout = '5s';\nCREATE FUNCTION f() RETURNS void AS $fn$ BEGIN NULL; END; $fn$ LANGUAGE plpgsql;\nRESET lock_timeout;\n${alter}`)).toEqual([alter]);
+      // a tag of up to 63 characters (the most PostgreSQL keeps) is read whole: a body that sets the limit inside it does not set it for the statement after it
+      for (const length of [62, 63, 64]) {
+        const tag = `$${'t'.repeat(length)}$`;
+        expect(statementsWithoutTimeout(`CREATE FUNCTION f() RETURNS void AS ${tag} BEGIN PERFORM 1; SET lock_timeout = '5s'; END; ${tag} LANGUAGE plpgsql;\n${alter}`)).toEqual([alter]);
+      }
       // neither marker means anything inside a function body
       expect(statementsWithoutTimeout(`CREATE FUNCTION f() RETURNS void AS $$ BEGIN /* RESET lock_timeout; END; $$ LANGUAGE plpgsql;\nSET lock_timeout = '5s';\n${alter}`)).toEqual([]);
       expect(statementsWithoutTimeout(`CREATE FUNCTION f() RETURNS void AS $$ BEGIN RESET lock_timeout; END; $$ LANGUAGE plpgsql;\nSET lock_timeout = '5s';\n${alter}`)).toEqual([]);
@@ -3689,6 +3742,51 @@ run('Discover listing core, in a real database', () => {
         expect(await listing(art(id), 2)).toMatchObject({ state: 'checking', epoch: interrupted.epoch + 1 });
       });
 
+      it('5: a title that changes while the maker is banned forgets the old verdict even when the listing is off, so the old title coming back is asked again; a title that did not change keeps it', async () => {
+        const held = async () => {
+          const id = await artifact(sara);
+          await setArtifactDiscover(id, viewer(sara), { on: true }, ctx());
+          await publishArtifact(id, viewer(sara), { version: 2 }, ctx());
+          const asked = (await listing(art(id), 2))!;
+          expect(await acceptCheckResult({ listingId: asked.id, epoch: asked.epoch, outcome: { kind: 'needs_changes', reason: 'cover_mismatch' } }, answerTime(asked))).toMatchObject({ accepted: true });
+          const answered = (await listing(art(id), 2))!;
+          expect(answered).toMatchObject({ state: 'needs_changes', heldReason: 'cover_mismatch' });
+          return { id, answered, title: (await prisma.artifact.findUniqueOrThrow({ where: { id } })).publishedTitle! };
+        };
+        // The title changes under the ban and comes back before it ends
+        const changed = await held();
+        await whileBanned(sara, async () => {
+          await prisma.$executeRaw`UPDATE artifacts SET published_title = 'Another title' WHERE id = ${changed.id}`;
+          await prisma.$transaction((tx) => reconcileDiscover(tx, art(changed.id), { now: at(3000) }));
+          expect(await listing(art(changed.id), 2)).toMatchObject({ state: 'off', reasonCode: 'unavailable', heldReason: null });
+          await prisma.$executeRaw`UPDATE artifacts SET published_title = ${changed.title} WHERE id = ${changed.id}`;
+          await prisma.$transaction((tx) => reconcileDiscover(tx, art(changed.id), { now: at(3001) }));
+          expect(await listing(art(changed.id), 2)).toMatchObject({ state: 'off', heldReason: null });
+        });
+        await reconcileMissing(500, at(3002));
+        expect(await listing(art(changed.id), 2)).toMatchObject({ state: 'checking', epoch: changed.answered.epoch + 1, heldReason: null });
+        // The listing is off already (the page was unpublished, and its verdict was kept for its return) when the title changes under the ban
+        const away = await held();
+        await oldUnpublish(away.id);
+        await prisma.$transaction((tx) => reconcileDiscover(tx, art(away.id), { now: at(3005) }));
+        expect(await listing(art(away.id), 2)).toMatchObject({ state: 'off', heldReason: 'cover_mismatch' });
+        await whileBanned(sara, async () => {
+          await oldPublish(away.id, 2, 'Another title');
+          await prisma.$transaction((tx) => reconcileDiscover(tx, art(away.id), { now: at(3006) }));
+          expect(await listing(art(away.id), 2)).toMatchObject({ state: 'off', heldReason: null });
+          await oldPublish(away.id, 2, away.title);
+        });
+        await reconcileMissing(500, at(3007));
+        expect(await listing(art(away.id), 2)).toMatchObject({ state: 'checking', epoch: away.answered.epoch + 1 });
+        // The title did not change: the verdict is the page's still
+        const same = await held();
+        await whileBanned(sara, async () => {
+          await prisma.$transaction((tx) => reconcileDiscover(tx, art(same.id), { now: at(3003) }));
+        });
+        await reconcileMissing(500, at(3004));
+        expect(await listing(art(same.id), 2)).toMatchObject({ state: 'needs_changes', reasonCode: 'cover_mismatch', heldReason: 'cover_mismatch', epoch: same.answered.epoch });
+      });
+
       it('5: a hold that Universe puts on a banned maker\'s interrupted approval before the sweep has seen it is applied: the listing is held as "needs changes", not taken off for the ban', async () => {
         const { id } = await approved();
         const interrupted = (await listing(art(id), 2))!;
@@ -3726,10 +3824,11 @@ run('Discover listing core, in a real database', () => {
         const copy = await copyOf(omar, original);
         await listed(copy, omar);
         const approvedCopy = (await listing(art(copy), 2))!;
-        const ban = await prisma.ban.create({ data: { userId: omar.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
-        const bannedFresh = await artifact(omar);
-        await setArtifactDiscover(bannedFresh, viewer(omar), { on: true }, ctx());
-        try {
+        let bannedFresh = '';
+        // The setup of the banned page is inside the ban's own clean-up: a setup that fails does not leave Omar banned for the tests after it
+        await whileBanned(omar, async () => {
+          bannedFresh = await artifact(omar);
+          await setArtifactDiscover(bannedFresh, viewer(omar), { on: true }, ctx());
           await publishArtifact(bannedFresh, viewer(omar), { version: 2 }, ctx());
           expect(await listing(art(bannedFresh), 2)).toBeFalsy();
           // A hold on the original that was released after the copy was approved, and has not reached the copy yet
@@ -3737,9 +3836,7 @@ run('Discover listing core, in a real database', () => {
           await prisma.discoverHold.create({ data: { kind: 'artifact', key: original, sourceId: original, reason: 'policy', releasedAt: new Date(), releasedGen: tick + 1 } });
           await reconcileMissing(500, at(3000));
           expect(await listing(art(copy), 2)).toMatchObject({ state: 'off', reasonCode: 'unavailable', checkQueuedAt: null });
-        } finally {
-          await prisma.ban.delete({ where: { id: ban.id } });
-        }
+        });
         await reconcileMissing(500, at(3001));
         expect(await listing(art(bannedFresh), 2)).toMatchObject({ state: 'checking', epoch: 1 });
         expect(await listing(art(copy), 2)).toMatchObject({ state: 'checking', epoch: approvedCopy.epoch + 1 });
@@ -3846,6 +3943,9 @@ run('Discover listing core, in a real database', () => {
         };
         // An older Orbit: the page is deleted by a statement that knows nothing about Discover (the item and its listings cascade away)
         const older = await made();
+        // Tracked BEFORE the raw delete (afterwards the item is gone and nothing can find it), so the suite's clean-up removes the lines the delete writes
+        await remember();
+        expect(seenItems.has(older.item.id)).toBe(true);
         await prisma.$executeRaw`DELETE FROM artifacts WHERE id = ${older.id}`;
         expect(await prisma.discoverListing.count({ where: { itemId: older.item.id } })).toBe(0);
         const fromOlder = await lines(older.item.id);
@@ -3862,8 +3962,34 @@ run('Discover listing core, in a real database', () => {
         // A listing that was off already says nothing more when it goes
         const quiet = await made();
         await prisma.discoverListing.update({ where: { id: quiet.asked.id }, data: { state: 'off', reasonCode: 'unavailable' } });
+        await remember();
+        expect(seenItems.has(quiet.item.id)).toBe(true);
         await prisma.$executeRaw`DELETE FROM artifacts WHERE id = ${quiet.id}`;
         expect((await lines(quiet.item.id)).off).toHaveLength(0);
+      });
+
+      it('the suite\'s clean-up removes the lines a delete writes while it deletes: the events of an item go AFTER its page and its person', async () => {
+        const lonely = await prisma.user.create({ data: { uuid: `lonely-${tag}`, email: `lonely-${tag}@example.test`, name: 'lonely' } });
+        const person: Person = { id: lonely.id, uuid: lonely.uuid, email: lonely.email! };
+        const id = await artifact(person);
+        await setArtifactDiscover(id, viewer(person), { on: true }, ctx());
+        await publishArtifact(id, viewer(person), { version: 2 }, ctx());
+        const item = await prisma.discoverItem.findFirstOrThrow({ where: { artifactId: id } });
+        // The same sets the suite keeps, here only for this page and person
+        await removeRows({ users: [lonely.id], items: new Set([item.id]), sources: new Set([id]) });
+        expect(await prisma.artifact.count({ where: { id } })).toBe(0);
+        // The delete wrote an "off" line and a "setting deleted" line; none is left behind
+        expect(await prisma.discoverEvent.count({ where: { itemId: item.id } })).toBe(0);
+      });
+
+      it('a setup that fails inside a ban does not leave the person banned for the tests after it', async () => {
+        await expect(
+          whileBanned(omar, async () => {
+            await artifact(omar);
+            throw new Error('the setup failed');
+          }),
+        ).rejects.toThrow('the setup failed');
+        expect(await prisma.ban.count({ where: { userId: omar.id, isActive: true } })).toBe(0);
       });
 
       it('a wait for a signal from a transaction fails at once when the transaction fails first (it cannot start), or ends without giving the signal', async () => {
@@ -3937,6 +4063,46 @@ run('Discover listing core, in a real database', () => {
           expect((await listChecking(500, at(3001))).some((one) => one.subjectId === copy)).toBe(false);
         } finally {
           await prisma.discoverHold.deleteMany({ where: { sourceId: original } });
+        }
+      });
+
+      it('7: a status read whose last snapshot has a live hold and a version with no listing says "needs changes" with the hold\'s reason; with no hold it says "not listed" and no reason', async () => {
+        for (const withHold of [true, false]) {
+          const original = await artifact(sara);
+          await listed(original, sara);
+          const copy = await copyOf(omar, original);
+          await listed(copy, omar);
+          const title = (await prisma.artifact.findUniqueOrThrow({ where: { id: copy } })).publishedTitle!;
+          await oldEndAndRestore(copy, title);
+          const through = real();
+          let reads = 0;
+          const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options?: unknown) => {
+            // The status reads in a snapshot of its own: the second is the one after the repair. Just before it an older Orbit publishes another version (it makes no listing), and Universe's hold on the original lands
+            if (options && (options as { isolationLevel?: unknown }).isolationLevel) {
+              reads += 1;
+              if (reads === 2)
+                return (async () => {
+                  await oldPublish(copy, 3, title);
+                  if (withHold) await prisma.discoverHold.create({ data: { kind: 'artifact', key: original, sourceId: original, reason: 'policy' } });
+                  return through(fn, options);
+                })();
+            }
+            return through(fn, options);
+          }) as never);
+          try {
+            let status: Awaited<ReturnType<typeof discoverStatus>>;
+            try {
+              status = await discoverStatus(art(copy), at(3000));
+            } finally {
+              spy.mockRestore();
+            }
+            expect(reads).toBe(2);
+            expect(await listing(art(copy), 3)).toBeFalsy();
+            if (withHold) expect(status).toMatchObject({ on: true, state: 'needs_changes', version: 3, reason: expect.objectContaining({ code: 'policy' }) });
+            else expect(status).toMatchObject({ on: true, state: 'not_listed', version: 3, reason: null });
+          } finally {
+            await prisma.discoverHold.deleteMany({ where: { sourceId: original } });
+          }
         }
       });
 
@@ -4095,6 +4261,12 @@ const call = (method: string, url: string, body?: unknown) =>
  * `RESET lock_timeout; ALTER TABLE ...` on one line is two statements, and the ALTER is found. Read in order: a RESET ends the limit until the next SET.
  * Each statement found is returned as written, with its `;`.
  */
+/** The dollar-quote delimiter that starts at `at` (`$$` or `$tag$`), read whole, or null when there is none. */
+function openingTag(sql: string, at: number): string | null {
+  const found = /\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/y;
+  found.lastIndex = at;
+  return found.exec(sql)?.[0] ?? null;
+}
 function statementsWithoutTimeout(sql: string): string[] {
   const from = sql.indexOf('-- backfill:start');
   const to = sql.indexOf('-- backfill:end');
@@ -4141,9 +4313,9 @@ function statementsWithoutTimeout(sql: string): string[] {
       stop = Math.min(stop + 1, sql.length);
       masked += harmless(sql.slice(at, stop));
       at = stop;
-    } else if (sql[at] === '$' && /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.test(sql.slice(at, at + 64)) && !/[A-Za-z0-9_$]/.test(sql[at - 1] ?? ' ')) {
-      // A dollar-quoted body ($$ ... $$, $fn$ ... $fn$) ends at the same tag
-      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(at, at + 64))![0];
+    } else if (sql[at] === '$' && openingTag(sql, at) !== null && !/[A-Za-z0-9_$]/.test(sql[at - 1] ?? ' ')) {
+      // A dollar-quoted body ($$ ... $$, $fn$ ... $fn$) ends at the same tag; the whole delimiter is read, whatever its length (PostgreSQL keeps 63 characters of a tag name, and a slice of the text would cut the closing `$` off)
+      const tag = openingTag(sql, at)!;
       const end = sql.indexOf(tag, at + tag.length);
       const stop = end === -1 ? sql.length : end + tag.length;
       masked += blank(sql.slice(at, stop));

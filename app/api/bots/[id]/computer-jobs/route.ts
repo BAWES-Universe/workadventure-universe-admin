@@ -68,6 +68,7 @@ const bodySchema = z
  * With `jobs=1` it also answers `jobs: { live, ended }` (lib/computer-jobs-now): this person's jobs on this Brick that are working, waiting for them or in line now (title, status, queuedFor, waitingFor, control, step,
  * askedAt, startedAt), and the latest few that ended within a week, newest first (title, status, endedBy, endedAt, file names, and for one that could not go on its cleaned reason). The Brick is told these with every
  * message, so it never says a job is running when none is, or that a job that finished never ran. Someone else's Brick or a guest: `jobs: { live: [], ended: [] }`; who it was for could not be looked up: 503 `{ retry: true }`.
+ * Both lists carry id and continuesJobId for the service to reconcile attempts. The live list distinguishes raw control from confirmed screenHeldByPerson. When present, it determines busy.
  * With `retry=1` it also answers `retry: { id, title, how, endedAt, toldAt } | null`: the person's latest ended job on this Brick that "try again" would carry on in its own conversation (piece 8, lib/computer-continue), or null. The game names it back with the start (header `X-Computer-Continues`), and the start decides again.
  * Auth: service token only.
  */
@@ -112,7 +113,13 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       ...(wantsJobs ? { jobs: view && person.personId ? await jobsNow(id, person.personId) : { live: [], ended: [] } } : {}),
     };
     if (!view) return NextResponse.json({ available: false, on: false, busy: false, ...extra });
-    return NextResponse.json({ available: view.available, on: view.on, busy: view.job !== null || view.queued.length > 0, ...extra });
+    // A continuation may have started between the earlier view/candidate and the jobs snapshot.
+    // Use the live list we are returning (including waiting and queued), and never offer to repeat
+    // an attempt whose successor is already in this very reply. The start still rechecks every ask.
+    const busy = extra.jobs ? extra.jobs.live.length > 0 : view.job !== null || view.queued.length > 0;
+    const prior = extra.retry?.id;
+    if (prior && extra.jobs && [...extra.jobs.live, ...extra.jobs.ended].some((job) => job.continuesJobId === prior)) extra.retry = null;
+    return NextResponse.json({ available: view.available, on: view.on, busy, ...extra });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'computer' } });
     console.error('[Computer] Could not read a computer:', error instanceof Error ? error.message : 'unknown');

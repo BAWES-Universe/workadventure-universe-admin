@@ -180,22 +180,22 @@ export interface RefundState {
  * (its amount, fixed when it was written); a hold with no obligation yet is owed what it still has; an obligation whose hold is gone (the Brick was purged) is still
  * owed. A job with nothing drawn from credit has no entry. Reads only; this is what a receipt and a report read BEFORE they say a refund is made.
  */
-export async function refundStatesFor(jobIds: readonly string[]): Promise<Map<string, RefundState>> {
+export async function refundStatesFor(jobIds: readonly string[], within?: Prisma.TransactionClient): Promise<Map<string, RefundState>> {
   const out = new Map<string, RefundState>();
   if (jobIds.length === 0) return out;
   // One snapshot for both reads: a refund acknowledged between them would otherwise show a hold that has not been refunded next to an obligation that is no longer owed (neither returned nor pending).
   // The holds read are the SAME ones the obligations are written for (the job's last stretch, `HOLD_IN_LAST_STRETCH`): a job that was paused and carried on keeps what its earlier stretches drew
   // (lib/computer-stretch), so those holds are neither returned nor pending here. A job that was never paused has all its holds in its last stretch.
-  const [holds, obligations] = await prisma.$transaction(
-    [
-      prisma.$queryRaw<Array<{ jobKey: string; holdKey: string; customerMicros: bigint | null; refundedMicros: bigint }>>(Prisma.sql`
+  // A caller that reads other books beside these (a report: the give-back decision and the time event) passes its own snapshot as `within`, so all of it is one moment.
+  const readHolds = (db: Pick<Prisma.TransactionClient, '$queryRaw'>) => db.$queryRaw<Array<{ jobKey: string; holdKey: string; customerMicros: bigint | null; refundedMicros: bigint }>>(Prisma.sql`
         SELECT h."job_key" AS "jobKey", h."hold_key" AS "holdKey", h."customer_micros" AS "customerMicros", h."refunded_micros" AS "refundedMicros"
         FROM "credit_holds" h JOIN "computer_jobs" j ON j."id" = h."job_key"
-        WHERE h."job_key" IN (${Prisma.join([...jobIds])}) AND h."category" = 'computers' AND h."state" = 'settled' AND ${HOLD_IN_LAST_STRETCH}`),
-      prisma.computerRefundObligation.findMany({ where: { jobId: { in: [...jobIds] } }, select: { jobId: true, holdKey: true, amountMicros: true, state: true } }),
-    ],
-    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
-  );
+        WHERE h."job_key" IN (${Prisma.join([...jobIds])}) AND h."category" = 'computers' AND h."state" = 'settled' AND ${HOLD_IN_LAST_STRETCH}`);
+  const readObligations = (db: Pick<Prisma.TransactionClient, 'computerRefundObligation'>) =>
+    db.computerRefundObligation.findMany({ where: { jobId: { in: [...jobIds] } }, select: { jobId: true, holdKey: true, amountMicros: true, state: true } });
+  const [holds, obligations] = within
+    ? [await readHolds(within), await readObligations(within)]
+    : await prisma.$transaction([readHolds(prisma), readObligations(prisma)], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   const entry = (id: string): RefundState => {
     let found = out.get(id);
     if (!found) {
