@@ -9,6 +9,10 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+jest.mock('@/lib/computer-jobs-now', () => {
+  const actual = jest.requireActual('@/lib/computer-jobs-now');
+  return { ...actual, jobsNow: jest.fn(actual.jobsNow) };
+});
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 // The real lookup of who a look is for, behind a jest.fn: one test makes it fail
@@ -22,9 +26,11 @@ import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { giveComputer } from '@/lib/computer';
+import { computerView, giveComputer } from '@/lib/computer';
 import { JOBS_NOW_ENDED_MAX, jobsNow } from '@/lib/computer-jobs-now';
 import { GET } from '@/app/api/bots/[id]/computer-jobs/route';
+import { reportsToTell } from '@/lib/computer-report';
+import { UNREACHABLE_WORDS } from '@/lib/task-receipt-words';
 import { resolveUsagePerson } from '@/lib/usage-person';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -57,6 +63,8 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
     setComputerProviderForTests(new FakeComputerProvider());
   });
   afterAll(async () => {
+    await prisma.computerGiveBackDecision.deleteMany({ where: { personId: { in: people } } });
+    await prisma.computerRefundObligation.deleteMany({ where: { personId: { in: people } } });
     await prisma.computerJobFile.deleteMany({ where: { ownerId: { in: people } } });
     await prisma.computerJob.deleteMany({ where: { personId: { in: people } } });
     setComputerProviderForTests(null);
@@ -91,8 +99,102 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
   it('a job waiting for the person says what for, and who has the screen', async () => {
     const khalid = await person('k-wait');
     await job(khalid, 'Visa form', { status: 'waiting', waitingFor: 'signin', control: 'person', startedAt: minutes(-4) });
-    const { jobs } = await look(khalid);
+    const { jobs, busy } = await look(khalid);
+    expect(busy).toBe(true);
     expect(jobs.live[0]).toMatchObject({ status: 'waiting', waitingFor: 'signin', control: 'person' });
+  });
+
+  it('chat and the notice share the confirmed reason for the same attempt, including after a retry', async () => {
+    const owner = await person('one-reason');
+    const failed = await job(owner, 'Preview', { status: 'failed', endedBy: 'error', startedAt: minutes(-4), endedAt: minutes(-3), endClosedAt: minutes(-2), endNote: 'No reply' });
+    await prisma.computerGiveBackDecision.create({ data: { jobId: failed.id, personId: owner.id, state: 'given', basis: 'universe_fault', reason: 'relay_unreachable', judgedTurns: [] } });
+    const notice = async () => (await reportsToTell()).find((one) => one.jobId === failed.id);
+    const confirmed = await notice();
+    expect(confirmed).toMatchObject({ kind: 'failed', why: UNREACHABLE_WORDS });
+    expect((await look(owner)).jobs.ended[0].why).toBe(confirmed?.why);
+
+    const retry = await job(owner, 'Preview', { status: 'running', startedAt: minutes(-1), continuesJobId: failed.id });
+    expect((await computerView(owner.brickId, owner.id))?.job).toMatchObject({ id: retry.id, continuesJobId: failed.id });
+    const state = await look(owner, '&jobs=1&retry=1');
+    expect(state.retry).toBeNull();
+    expect(state.jobs.ended).toMatchObject([{ id: failed.id, continuesJobId: null, why: confirmed?.why }]);
+    expect(state.jobs.live).toMatchObject([{ id: retry.id, continuesJobId: failed.id, status: 'running' }]);
+
+    // An outstanding obligation precludes the receipt sentence, even with a confirmed outage.
+    await prisma.computerRefundObligation.create({ data: { personId: owner.id, jobId: failed.id, holdKey: randomUUID(), refundKey: randomUUID(), amountMicros: 1 } });
+    expect(await notice()).toMatchObject({ why: 'No reply' });
+    expect((await look(owner)).jobs.ended[0].why).toBe('No reply');
+  });
+
+  it('the busy bit and the live jobs agree even if a retry starts between reads', async () => {
+    const owner = await person('race');
+    const failed = await job(owner, 'Preview', { status: 'failed', endedBy: 'error', startedAt: minutes(-4), endedAt: minutes(-2), agentSessionId: 'previous' });
+    const actual = jest.requireActual<typeof import('@/lib/computer-jobs-now')>('@/lib/computer-jobs-now');
+    jest.mocked(jobsNow).mockImplementationOnce(async (...args) => {
+      await job(owner, 'Preview', { status: 'running', startedAt: NOW, continuesJobId: failed.id });
+      return actual.jobsNow(...args);
+    });
+    const state = await look(owner, '&jobs=1&retry=1');
+    expect(state.jobs.live).toMatchObject([{ status: 'running', continuesJobId: failed.id }]);
+    expect(state.busy).toBe(true);
+    expect(state.retry).toBeNull();
+  });
+
+  it('queued work counts as busy without hiding an unrelated retry candidate of the same title', async () => {
+    const owner = await person('queued');
+    const failed = await job(owner, 'Preview', { status: 'failed', endedBy: 'error', startedAt: minutes(-4), endedAt: minutes(-2), agentSessionId: 'previous' });
+    const queued = await job(owner, 'Preview', { status: 'queued', queuedFor: 'turn' });
+    const state = await look(owner, '&jobs=1&retry=1');
+    expect(state.jobs.live).toMatchObject([{ id: queued.id, status: 'queued', continuesJobId: null }]);
+    expect(state.busy).toBe(true);
+    expect(state.retry).toMatchObject({ id: failed.id });
+  });
+
+  it('both reads distinguish giving up Brick control from the person having the screen', async () => {
+    const owner = await person('viewer');
+    const held = await job(owner, 'Preview', { status: 'waiting', waitingFor: 'signin', control: 'person', startedAt: minutes(-4) });
+    for (const [controlState, takeOverCheck, screenHeldByPerson] of [
+      ['fencing', 'blocked', false],
+      ['returning', 'restarting', false],
+      ['human_ready', null, true],
+      ['returning', null, false],
+    ] as const) {
+      await prisma.brickComputer.update({ where: { botId: owner.brickId }, data: { controlState, takeOverCheck } });
+      const expected = { control: 'person', screenHeldByPerson };
+      expect((await look(owner)).jobs.live[0]).toMatchObject(expected);
+      expect((await computerView(owner.brickId, owner.id))?.job).toMatchObject({ ...expected, id: held.id });
+    }
+  });
+
+  it('keeps a transition distinct from job ownership even after the returning job is running again', async () => {
+    const owner = await person('handoff');
+    const active = await job(owner, 'Preview', { status: 'running', control: 'brick', startedAt: minutes(-4) });
+    for (const controlState of ['agent', 'fencing', 'returning', 'agent']) {
+      await prisma.brickComputer.update({ where: { botId: owner.brickId }, data: { controlState } });
+      const view = await computerView(owner.brickId, owner.id);
+      expect(view?.job).toMatchObject({ id: active.id, screenHeldByPerson: false });
+      expect(view?.screenChangingHands === true).toBe(controlState !== 'agent');
+    }
+  });
+
+  it('keeps the prior attempt private when its owner or Brick differs, even for identical titles', async () => {
+    const owner = await person('own');
+    const other = await person('other');
+    const anotherBrick = await createBrick({ ownerId: owner.id, name: 'Another Brick' });
+    const old = await job(other, 'Preview', { status: 'failed', endedAt: minutes(-2) });
+    const elsewhere = await job({ id: owner.id, brickId: anotherBrick.id }, 'Preview', { status: 'failed', endedAt: minutes(-2) });
+    // Deliberately inconsistent links. A read must not trust the foreign key alone.
+    await job(owner, 'Preview', { status: 'running', continuesJobId: old.id });
+    await job(owner, 'Preview', { status: 'queued', continuesJobId: elsewhere.id });
+    expect((await look(owner)).jobs.live).toMatchObject([{ continuesJobId: null }, { continuesJobId: null }]);
+    expect(await computerView(owner.brickId, owner.id)).toMatchObject({ job: { continuesJobId: null }, queued: [{ continuesJobId: null }] });
+  });
+
+  it('neither read exposes a machine command or path from a stored failure', async () => {
+    const owner = await person('plain');
+    const failed = await job(owner, 'Preview', { status: 'failed', endedBy: 'error', startedAt: minutes(-4), endedAt: minutes(-3), endClosedAt: minutes(-2), endNote: 'Unable to open /home/runner/output/preview.jpg' });
+    expect((await look(owner)).jobs.ended[0].why).toBeNull();
+    expect((await reportsToTell()).find((one) => one.jobId === failed.id)).toMatchObject({ why: null });
   });
 
   it('an ended job says how it ended, the cleaned reason of one that could not go on, and the files it handed over', async () => {
