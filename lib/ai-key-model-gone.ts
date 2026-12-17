@@ -241,6 +241,9 @@ async function askAbout(key: KeyForModels, model: string, asked: Map<string, Cha
   }
   const reply = await answer;
   if (reply.ok || reply.reason === 'request') return 'answers';
+  // A refusal on the Responses route (the chat route had answered with the refusal that sent the check there) is the same kind of answer as that chat refusal: the model took the key, and
+  // the reply's failure counts like any other. It is no verdict on the key as a whole and does not prove the model gone, so nothing is marked Down and nothing moves.
+  if (reply.viaResponses) return 'answers';
   if (reply.reason === 'gone') return 'gone';
   // Any other error (a timeout, a conflict) says nothing sure about the model
   return reply.reason === 'rejected' || reply.reason === 'credit' ? reply.reason : 'unsure';

@@ -328,7 +328,7 @@ export function withinTime<T>(work: Promise<T>, ms: number): Promise<{ done: tru
  * health check, Add key and Edit key) each request has its own full wait, as it always had: a slow but timely refusal that asks
  * for a retry (Alibaba's thinking mode, the Responses redirect) still leaves the retry a full wait.
  */
-export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; model: string; noList?: boolean; withTool?: boolean; timeoutMs?: number; startedAt?: number }): Promise<{ ok: true } | { ok: false; message: string; reason: ProbeFailure; status?: number }> {
+export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; model: string; noList?: boolean; withTool?: boolean; timeoutMs?: number; startedAt?: number }): Promise<{ ok: true } | { ok: false; message: string; reason: ProbeFailure; status?: number; viaResponses?: boolean }> {
   const resolved = keyTarget(input);
   if (!resolved.ok) return { ...resolved, reason: 'other' };
   const { info, modelsUrl } = resolved.target;
@@ -385,10 +385,8 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
   // a model go by those verdicts. Only a busy provider or a failing one is read the same on either route. The owner still hears what was said.
   if (redirected && result.status !== 429 && result.status !== 529 && result.status < 500) {
     return {
-      ok: false, reason: 'other', status: result.status,
-      message: keyRefused(info, result.status, result.body)
-        ? `${info.label} didn’t accept this key.`
-        : `${info.label} ${input.noList ? 'answered' : 'lists its models'}, but a chat call to ${input.model} failed (${result.status}). Check the model.`,
+      ok: false, reason: 'other', status: result.status, viaResponses: true,
+      message: `${info.label} answered a check of ${input.model} on the route that model needs with an error (${result.status}). Check the model, or the access this key has to it.`,
     };
   }
   if (keyRefused(info, result.status, result.body)) return { ok: false, reason: 'rejected', status: result.status, message: `${info.label} didn’t accept this key.` };

@@ -228,8 +228,10 @@ it('keeps the second failure when a plain check or a Responses check is refused'
   post.mockResolvedValueOnce(reply(400)).mockResolvedValueOnce(reply(429));
   expect(await pick()).toContain('busy');
   post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(401));
-  // The owner is told what OpenAI said, but it is no verdict on the key (see the Responses-only refusals below)
-  expect(await pick()).toContain('didn’t accept');
+  // The owner is told which route refused, never that the key was not accepted: the chat route had taken it
+  const said = await pick();
+  expect(said).toContain('error (401)');
+  expect(said).not.toContain('didn’t accept');
   expect(post).toHaveBeenCalledTimes(4);
 });
 
@@ -254,7 +256,7 @@ it('keeps key checks within their existing gate and handles unreadable keys', as
 
 it('does not downgrade or report a tool-less model when Responses itself refuses the probe', async () => {
   post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(400, 'invalid request'));
-  expect(await pick()).toContain('failed (400)');
+  expect(await pick()).toContain('error (400)');
   expect(post).toHaveBeenCalledTimes(2);
 });
 
@@ -317,7 +319,8 @@ describe('a refusal on the Responses route is no verdict on the key or on the mo
 
   it.each([401, 403])('a %s there is not a rejected key', async status => {
     const answer = await asked(reply(status, 'project not allowed'));
-    expect(answer).toMatchObject({ ok: false, reason: 'other', status });
+    expect(answer).toMatchObject({ ok: false, reason: 'other', status, viaResponses: true });
+    expect((answer as { message: string }).message).not.toContain('didn’t accept');
     expect(post.mock.calls[1][0].url.pathname).toBe('/v1/responses');
   });
 

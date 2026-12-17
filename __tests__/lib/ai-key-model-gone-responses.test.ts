@@ -50,15 +50,16 @@ describe('a Responses-only answer after the chat route’s refusal', () => {
   it.each([401, 403])('a %s there does not mark the key Down for everyone on it', async status => {
     post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(status, 'not allowed'));
     const verdict = await moveBotOffGoneModel(key, `brick-${count}`);
-    // 'rejected' would be marked Down by the caller; true is "decided, nothing changes"
-    expect(verdict).toBe(true);
+    // 'rejected' would be marked Down by the caller; 'count' counts the reply's failure like any other and changes nothing else
+    expect(verdict).toBe('count');
     expect(post.mock.calls[1][0].url.pathname).toBe('/v1/responses');
     expect(db.bot.updateMany).not.toHaveBeenCalled();
   });
 
   it('a 404 there does not move the Brick to Universe AI or to another model', async () => {
     post.mockResolvedValueOnce(reply(400, redirect)).mockResolvedValueOnce(reply(404, 'not found'));
-    expect(await moveBotOffGoneModel(key, `brick-${count}`)).toBe(true);
+    // The failure still counts like any other (as the chat route's own refusal did before the redirect)
+    expect(await moveBotOffGoneModel(key, `brick-${count}`)).toBe('count');
     expect(db.bot.updateMany).not.toHaveBeenCalled();
     expect(addNotice).not.toHaveBeenCalled();
     // nothing beyond the one second look was asked
