@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import type { BotsMemory } from '@prisma/client';
 import { useRouter } from 'next/navigation';
 import AuthLink from '@/app/admin/auth-link';
 import {
@@ -28,8 +29,8 @@ interface Memory {
     name: string | null;
     uuid: string;
   } | null;
-  memories: any;
-  emotions: any;
+  memories: BotsMemory['memories'];
+  emotions: BotsMemory['emotions'];
   lastEmotionUpdate: Date | null;
   createdAt: Date;
   updatedAt: Date;

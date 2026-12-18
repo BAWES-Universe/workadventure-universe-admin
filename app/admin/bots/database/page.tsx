@@ -43,6 +43,23 @@ interface DatabaseStats {
   recommendations: string[];
 }
 
+interface CleanupCounts {
+  conversationCount?: number;
+  metricCount?: number;
+  rowCount?: number;
+}
+
+interface CleanupPreview {
+  note?: string;
+  willDelete: CleanupCounts & { estimatedSizeBytes: number; botsAffected: number };
+  willKeep: CleanupCounts;
+}
+
+interface CleanupResult {
+  deletedCount: number;
+  botsAffected: number;
+}
+
 export default function BotDatabasePage() {
   const router = useRouter();
   const replacePage = useReplacePage();
@@ -52,7 +69,7 @@ export default function BotDatabasePage() {
   const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false);
   const [cleanupOptionsDialogOpen, setCleanupOptionsDialogOpen] = useState(false);
   const [cleanupType, setCleanupType] = useState<'metrics' | 'conversations' | 'memory' | 'testResults' | 'all' | null>(null);
-  const [cleanupPreview, setCleanupPreview] = useState<any>(null);
+  const [cleanupPreview, setCleanupPreview] = useState<CleanupPreview | null>(null);
   const [cleanupLoading, setCleanupLoading] = useState(false);
   const [cleanupOptions, setCleanupOptions] = useState({
     strategy: 'deleteAll' as 'deleteAll' | 'olderThanDays' | 'maxPerBot' | 'maxTotal' | 'maxRows',
@@ -230,13 +247,13 @@ export default function BotDatabasePage() {
       
       // Cleanup all tables
       const tables = ['metrics', 'conversations', 'memory', 'test-results'];
-      const results: any[] = [];
+      const results: Array<CleanupResult & { table: string }> = [];
       
       for (const table of tables) {
         try {
           const response = await authenticatedFetch(`/api/bots/${table}/cleanup?deleteAll=true`, { method: 'DELETE' });
           if (response.ok) {
-            const data = await response.json();
+            const data: CleanupResult = await response.json();
             results.push({ table, ...data });
           }
         } catch (err) {
@@ -448,7 +465,7 @@ export default function BotDatabasePage() {
                   <Label htmlFor="cleanupStrategy">What to delete</Label>
                   <Select
                     value={cleanupOptions.strategy}
-                    onValueChange={(value) => setCleanupOptions({ ...cleanupOptions, strategy: value as any })}
+                    onValueChange={(value) => setCleanupOptions({ ...cleanupOptions, strategy: value as typeof cleanupOptions.strategy })}
                   >
                     <SelectTrigger id="cleanupStrategy" className="h-11">
                       <SelectValue />

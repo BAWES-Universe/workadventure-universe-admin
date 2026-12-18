@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import type { BotsConversation } from '@prisma/client';
 import { useRouter } from 'next/navigation';
 import AuthLink from '@/app/admin/auth-link';
 import {
@@ -28,7 +29,7 @@ interface Conversation {
     name: string | null;
     uuid: string;
   } | null;
-  messages: any;
+  messages: BotsConversation['messages'];
   messageCount: number;
   startedAt: Date;
   endedAt: Date;
