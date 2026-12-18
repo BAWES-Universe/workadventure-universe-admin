@@ -9,6 +9,7 @@ import { markToolReconnected, syncToolSignInNotices } from '@/lib/tool-signin';
 
 // Mock Prisma
 jest.mock('@/lib/db', () => {
+  const mockConnection = { create: jest.fn(async ({ data }) => ({ ...data, id: 'map-app' })) };
   const mockBotMcpServer = {
     findMany: jest.fn(),
     findUnique: jest.fn(),
@@ -44,6 +45,7 @@ jest.mock('@/lib/db', () => {
     prisma: {
       $transaction: jest.fn(async (cb: Function) => cb({
         botMcpServer: mockBotMcpServer,
+        appConnection: mockConnection,
         bot: mockBot,
         user: mockUser,
         // The server's limits are read inside it: nothing saved, so the recommended ones
@@ -59,6 +61,7 @@ jest.mock('@/lib/db', () => {
       universeMember: mockUniverseMember,
       botMcpServer: mockBotMcpServer,
       botAccessRule: mockBotAccessRule,
+      appConnection: mockConnection,
       // No saved limits: the app limit is five
       appSetting: { findUnique: jest.fn(async () => null) },
     },
@@ -370,8 +373,11 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(response.status).toBe(201);
       expect(data.id).toBe(MOCK_SERVER_ID);
       expect(data.name).toBe('New Server');
-      // Who connected it is kept from the start, so a lost sign-in reaches them (game #1819)
       expect(prisma.botMcpServer.create).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ connectionId: 'map-app', serverUrl: '' }) })
+      );
+      // Who connected it is kept from the start, so a lost sign-in reaches them (game #1819)
+      expect(prisma.appConnection.create).toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ connectedById: MOCK_USER_ID }) })
       );
     });
@@ -407,7 +413,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
       // Verify encryption was called
       expect(encryption.encryptApiKey).toHaveBeenCalledWith('my-api-key');
       // Verify prisma create received encrypted value
-      expect(prisma.botMcpServer.create).toHaveBeenCalledWith(
+      expect(prisma.appConnection.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
             authConfig: 'encrypted:my-api-key',
@@ -544,7 +550,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
 
       expect(response.status).toBe(201);
       expect(data.headers).toEqual(mockHeaders);
-      expect(prisma.botMcpServer.create).toHaveBeenCalledWith(
+      expect(prisma.appConnection.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({ headers: mockHeaders }),
         })
