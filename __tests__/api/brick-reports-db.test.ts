@@ -12,6 +12,10 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => moc
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
 
 import { prisma } from '@/lib/db';
+import { POST as work } from '@/app/api/bricks/reports/work/route';
+import { issuePreview } from '@/lib/report-codes';
+jest.mock('@/lib/github/api', () => ({ gitHubRequest: jest.fn() }));
+import { gitHubRequest } from '@/lib/github/api';
 import { createBrick } from '@/lib/brick-create';
 import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
 import {
@@ -265,12 +269,14 @@ run('Brick reports', () => {
     // The route only lets a key of letters, digits and . _ - through: @github is for the lib (the bot server sends app:github), and a bad key is refused
     const direct = await recordReportNote({ botId: saraBrick, personKey: `person:${saraBrick}`, ref: ref(), kind: 'problem', area: 'apps', operation: 'app:@github', failure: 'not_allowed', retried: false, effect: 'stopped' });
     expect(direct).toMatchObject({ sent: true, note: { operation: 'app:github', title: 'Not allowed: GitHub App' } });
+    if (direct.sent) await confirmReportReceipts(saraBrick, [direct.id]);
     for (const operation of ['app:Bad Key', 'app:UPPER', `app:${'k'.repeat(61)}`, 'app:']) {
       expect((await send(note(saraBrick, 'bad', { area: 'apps', operation, failure: 'failed' }))).status).toBe(400);
     }
     // In the lib (past the route) a key that fails the pattern is never looked up: an App with no name
     const badKey = await recordReportNote({ botId: saraBrick, personKey: `person:${saraBrick}`, ref: ref(), kind: 'problem', area: 'apps', operation: 'app:Bad Key', failure: 'failed', retried: false, effect: 'stopped' });
     expect(badKey).toMatchObject({ sent: true, note: { operation: 'app', title: 'Failed: an App' } });
+    if (badKey.sent) await confirmReportReceipts(saraBrick, [badKey.id]);
     // A name only a super admin set (no row in the provider's list), 39 letters then two emoji: cut at 40 characters, the second emoji dropped whole
     const name = `${'n'.repeat(39)}😀😀`;
     await changeReadyMadeApps({ apps: { [key]: { name } } }, boss);
@@ -438,7 +444,7 @@ run('Brick reports', () => {
     expect(await problemOf(second.json.id)).toBe(await problemOf(first.json.id));
     for (const other of [otherArea, otherFailure, otherStep]) expect(await problemOf(other.json.id)).not.toBe(await problemOf(first.json.id));
     const detail = await reportProblem(await problemOf(first.json.id));
-    expect(detail).toMatchObject({ bricks: 2, people: 2, times: 2, stoppedWork: true, retried: 1, withWords: 0, sample: [] });
+    expect(detail).toMatchObject({ bricks: 2, people: 2, times: 2, stoppedWork: true, retried: 1, withWords: 0 });
   });
 
   it('the person adds their own words only by sending them, cleaned the same way the chat showed them', async () => {
@@ -454,7 +460,8 @@ run('Brick reports', () => {
     expect(await added.json()).toEqual({ added: true, words: json.wordsPreview });
     expect((await prisma.brickReportNote.findUniqueOrThrow({ where: { id } })).words).toBe(json.wordsPreview);
     const detail = await reportProblem(await problemOf(id));
-    expect(detail).toMatchObject({ withWords: 1, sample: [json.wordsPreview] });
+    expect(detail).toMatchObject({ withWords: 1 });
+    expect(detail).not.toHaveProperty('sample');
     const created = (await prisma.brickReportNote.findUniqueOrThrow({ where: { id } })).createdAt;
     const { addReportWords } = await import('@/lib/brick-reports');
     expect(await addReportWords(id, key, 'Later words', new Date(created.getTime() + TAKE_BACK_MS + 1000))).toEqual({ added: false, reason: 'too_late' });
@@ -466,7 +473,7 @@ run('Brick reports', () => {
     const key = json.takeBackKey as string;
     mockUser.current = null;
     expect(await (await readStatus(me('/api/me/brick-reports/status', { id, key: `${key.slice(0, -2)}xx` }))).json()).toEqual({ state: 'not_found' });
-    expect(await (await readStatus(me('/api/me/brick-reports/status', { id, key }))).json()).toEqual({ state: 'live', words: '', canTakeBack: true });
+    expect(await (await readStatus(me('/api/me/brick-reports/status', { id, key }))).json()).toEqual({ state: 'live', words: '', canTakeBack: true, receipt: { reference: expect.stringMatching(/^RC-[A-F0-9]{8}$/), status: 'new', frequency: 'recorded' } });
     await takeBackReportNote(id, key);
     expect(await (await readStatus(me('/api/me/brick-reports/status', { id, key }))).json()).toEqual({ state: 'taken_back', words: '', canTakeBack: false });
     expect(await (await addWords(me('/api/me/brick-reports/words', { id, key, words: 'Too late now' }))).json()).toEqual({ added: false, reason: 'taken_back' });
@@ -621,7 +628,7 @@ run('Brick reports', () => {
     expect(await takeBackReportNote(opener.json.id as string, opener.json.takeBackKey as string)).toEqual({ takenBack: true });
     const left = await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: problemId } });
     expect(left.lastSeenAt.getTime()).toBe((await prisma.brickReportNote.findUniqueOrThrow({ where: { id: later.json.id as string } })).createdAt.getTime());
-    expect(await reportProblem(problemId)).toMatchObject({ title: 'Can’t do it yet: Pages', operation: `share_${tag}`, times: 1, bricks: 1 });
+    expect(await reportProblem(problemId)).toMatchObject({ title: 'Can’t do it yet: Pages', operation: 'other', times: 1, bricks: 1 });
   });
 
   it('deleting the Brick keeps its notes counted, product-only, with no link to the Brick', async () => {
@@ -676,7 +683,8 @@ run('Brick reports', () => {
       { label: '2 people', points: 4 },
     ]);
     // Draft words were never sent, so nothing to show
-    expect(shown).toMatchObject({ sample: [], withWords: 0 });
+    expect(shown).toMatchObject({ withWords: 0 });
+    expect(shown).not.toHaveProperty('sample');
     for (const secret of [saraBrick, omarBrick, 'personKey', 'botId']) expect(JSON.stringify(shown)).not.toContain(secret);
   });
 
@@ -685,7 +693,8 @@ run('Brick reports', () => {
     const first = await send(note(saraBrick, 'order', { area: 'memory' }));
     const problemId = await problemOf(first.json.id);
     for (const takeOpenerFirst of [true, false]) {
-      await setReportState(problemId, 'fixed');
+      await setReportState(problemId, 'working', new Date(), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
+      await setReportState(problemId, 'fixed', new Date(), { release: 'v1.44.3' });
       const opener = await send(note(saraBrick, 'order', { area: 'memory' }));
       await new Promise((resolve) => setTimeout(resolve, 5));
       const later = await send(note(omarBrick, 'order', { area: 'memory', personKey: `person:omar-${tag}` }));
@@ -710,11 +719,15 @@ run('Brick reports', () => {
     const first = await recordReportNote(idea(saraBrick, 'clock'), at(0));
     if (!first.sent) throw new Error('not sent');
     const problemId = await problemOf(first.id);
-    await setReportState(problemId, 'fixed', at(1000));
+    await confirmReportReceipts(saraBrick, [first.id]);
+    await setReportState(problemId, 'working', at(0), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
+    await setReportState(problemId, 'fixed', at(1000), { release: 'v1.44.3' });
     // The opener takes the lock first; the other read its clock earlier but joins after it
     const opener = await recordReportNote(idea(saraBrick, 'clock'), at(3000));
     const joined = await recordReportNote(idea(omarBrick, 'clock'), at(2000));
     if (!opener.sent || !joined.sent) throw new Error('not sent');
+    await confirmReportReceipts(saraBrick, [opener.id]);
+    await confirmReportReceipts(omarBrick, [joined.id]);
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
     await takeBackReportNote(opener.id, opener.takeBackKey, at(4000));
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
@@ -723,9 +736,71 @@ run('Brick reports', () => {
     // Back to New by hand at the very moment a note reopened it: still the person's call
     const again = await recordReportNote(idea(saraBrick, 'clock'), at(6000));
     if (!again.sent) throw new Error('not sent');
+    await confirmReportReceipts(saraBrick, [again.id]);
     await setReportState(problemId, 'new', at(6000));
     await takeBackReportNote(again.id, again.takeBackKey, at(7000));
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new' });
+  });
+
+  it('claims one event per accepted report, a coarse case for another Brick, and one verified live notice per owner', async () => {
+    const [brick] = await freshPair();
+    const call = async (body: object) => (await work(request('/api/bricks/reports/work', { method: 'POST', token: SERVICE_TOKEN, body }))).json();
+    const symptom = { tool: 'use_computer', code: 'stale_job', effect: 'stopped' };
+    const payload = note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: symptom.tool, code: symptom.code, context: { gameVersion: 'v1.44.3' } });
+    expect((await work(request('/api/bricks/reports/work', { method: 'POST', body: { action: 'claim' } }))).status).toBe(401);
+    expect((await send({ ...payload, code: 'private' })).status).toBe(400);
+    expect((await send({ ...payload, operation: 'open_file' })).status).toBe(400);
+    const claim = { action: 'claim' };
+    lostReceipt = true;
+    const withdrawn = await send({ ...payload, personKey: 'guest:fixture', ref: ref() });
+    expect((await prisma.brickReportNote.findUniqueOrThrow({ where: { id: withdrawn.json.id as string } })).ownerHash).toBeNull();
+    const first = await send(payload);
+    lostReceipt = false;
+    expect(await call(claim)).toEqual({ diagnostic: null, notice: null });
+    await takeBackReportNote(withdrawn.json.id as string, withdrawn.json.takeBackKey as string);
+    expect(await confirmReportReceipts(brick, [withdrawn.json.id as string])).toBe(0);
+    await Promise.all([
+      readStatus(me('/api/me/brick-reports/status', { id: first.json.id, key: first.json.takeBackKey })),
+      confirmReportReceipts(brick, [first.json.id as string]),
+      addWords(me('/api/me/brick-reports/words', { id: first.json.id, key: first.json.takeBackKey, words: 'private' })),
+    ]);
+    await send(payload);
+    const problem = await problemOf(first.json.id);
+    const claims = (await Promise.all([call(claim), call(claim)])).filter((r) => r.diagnostic);
+    expect(claims).toHaveLength(1);
+    const { diagnostic } = claims[0];
+    expect(diagnostic).toEqual({ key: expect.stringMatching(/^[a-f0-9]{32}$/), kind: 'problem', area: 'computer', tool: symptom.tool, code: symptom.code, failure: 'failed', retried: false, release: 'v1.44.3' });
+    expect(await reportProblem(problem)).toMatchObject({ times: 1, events: 0 });
+    await prisma.brickReportNote.update({ where: { id: first.json.id as string }, data: { eventLease: new Date(0) } });
+    expect((await call(claim)).diagnostic).toEqual(diagnostic);
+    await call({ action: 'event', key: diagnostic.key });
+    await call({ action: 'event', key: diagnostic.key });
+    const again = await send({ ...payload, ref: ref() });
+    expect((await call(claim)).diagnostic.key).not.toBe(diagnostic.key);
+    expect(await reportProblem(problem)).toMatchObject({ times: 2, events: 1 });
+    expect(await call({ action: 'case', ...symptom })).toEqual({ found: { ...symptom, status: 'new', cameBack: false, frequency: 'recurring' } });
+    expect(await call({ action: 'case', ...symptom, code: 'start_failed' })).toEqual({ found: null });
+    await prisma.user.update({ where: { id: sara }, data: { matrixChatId: '@fixture:example.invalid' } });
+    expect(await setReportState(problem, 'fixed')).toBe(false);
+    await setReportState(problem, 'working', new Date(), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
+    await setReportState(problem, 'fixed', new Date(), { release: 'v1.44.4' });
+    lostReceipt = true;
+    const pending = await send({ ...payload, ref: ref() });
+    lostReceipt = false;
+    expect(await reportProblem(problem)).toMatchObject({ state: 'fixed', times: 2, cameBack: false });
+    await takeBackReportNote(pending.json.id as string, pending.json.takeBackKey as string);
+    expect((await call({ ...claim, release: 'v1.44.3' })).notice).toBeNull();
+    const live = { ...claim, release: 'v1.44.4' };
+    const notices = (await Promise.all([call(live), call(live)])).filter((r) => r.notice);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].notice).toMatchObject({ botId: brick, release: live.release });
+    const key = notices[0].notice.key;
+    await call({ action: 'notice', key });
+    expect((await call(live)).notice).toBeNull();
+    await takeBackReportNote(first.json.id as string, first.json.takeBackKey as string);
+    await takeBackReportNote(again.json.id as string, again.json.takeBackKey as string);
+    expect(await call({ action: 'case', ...symptom })).toEqual({ found: null });
+    await prisma.brickReportNotice.delete({ where: { key } });
   });
 
   it('moves a problem between tabs, and a note on a fixed problem brings it back to New', async () => {
@@ -735,7 +810,21 @@ run('Brick reports', () => {
     mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
     expect((await problemPatch(request(`/api/admin/brick-reports/${problemId}`, { method: 'PATCH', body: { state: 'fixed' } }), params({ id: problemId }))).status).toBe(403);
     mockUser.current = { id: boss, email: 'boss@example.test' };
-    const moved = await problemPatch(request(`/api/admin/brick-reports/${problemId}`, { method: 'PATCH', body: { state: 'fixed' } }), params({ id: problemId }));
+    const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
+    const patch = (body: object) => problemPatch(request('/api/admin/brick-reports/' + problemId, { method: 'PATCH', body }), params({ id: problemId }));
+    const title = issuePreview((await reportProblem(problemId))!).title;
+    const api = jest.mocked(gitHubRequest).mockResolvedValue({ ok: true, status: 200, location: null, data: { html_url: issue, title, state: 'open' } });
+    const fix = async () => {
+      if ((await reportProblem(problemId))?.state === 'new') expect((await patch({ state: 'working', issue })).status).toBe(200);
+      return patch({ state: 'fixed', release: 'v1.44.3' });
+    };
+    expect((await patch({ state: 'working', issue: 'https://example.invalid/1' })).status).toBe(409);
+    expect(api).not.toHaveBeenCalled();
+    expect((await patch({ state: 'fixed' })).status).toBe(400);
+    expect((await patch({ state: 'fixed', release: 'v1.44.3' })).status).toBe(409);
+    api.mockResolvedValueOnce({ ok: true, status: 200, location: null, data: { html_url: issue, title, state: 'open', pull_request: {} } });
+    expect((await patch({ state: 'working', issue })).status).toBe(409);
+    const moved = await fix();
     expect(moved.status).toBe(200);
     expect((await reportInbox('fixed')).problems.some((row) => row.id === problemId)).toBe(true);
     await send(note(omarBrick, 'memory', { area: 'memory' }));
@@ -743,23 +832,24 @@ run('Brick reports', () => {
     expect(back).toMatchObject({ state: 'new', cameBack: true });
     expect(back?.reasons).toContainEqual({ label: 'Came back after a fix', points: 6 });
     // Taking back the note that brought it back puts it back to Fixed; with a later note still there, it stays open
-    const fixedAgain = await problemPatch(request(`/api/admin/brick-reports/${problemId}`, { method: 'PATCH', body: { state: 'fixed' } }), params({ id: problemId }));
+    const fixedAgain = await fix();
     expect(fixedAgain.status).toBe(200);
     const reopen = await send(note(saraBrick, 'memory', { area: 'memory' }));
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
     expect(await takeBackReportNote(reopen.json.id as string, reopen.json.takeBackKey as string)).toEqual({ takenBack: true });
     expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
     expect((await reportInbox('new')).problems.some((row) => row.id === problemId)).toBe(false);
-    await problemPatch(request(`/api/admin/brick-reports/${problemId}`, { method: 'PATCH', body: { state: 'fixed' } }), params({ id: problemId }));
+    await fix();
     const opener = await send(note(saraBrick, 'memory', { area: 'memory' }));
     await new Promise((resolve) => setTimeout(resolve, 5));
     await send(note(omarBrick, 'memory', { area: 'memory', personKey: `person:omar-${tag}` }));
     await takeBackReportNote(opener.json.id as string, opener.json.takeBackKey as string);
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
     // Moved by hand after it came back: taking the note back leaves the person's call as it is
-    await problemPatch(request(`/api/admin/brick-reports/${problemId}`, { method: 'PATCH', body: { state: 'fixed' } }), params({ id: problemId }));
+    await fix();
     const third = await send(note(saraBrick, 'memory', { area: 'memory' }));
-    await problemPatch(request(`/api/admin/brick-reports/${problemId}`, { method: 'PATCH', body: { state: 'working' } }), params({ id: problemId }));
+    await patch({ state: 'working', issue });
+    api.mockReset();
     await takeBackReportNote(third.json.id as string, third.json.takeBackKey as string);
     expect(await reportProblem(problemId)).toMatchObject({ state: 'working' });
 

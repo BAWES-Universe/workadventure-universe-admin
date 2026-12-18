@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Prisma } from '@prisma/client';
+import { reportTool, reasonsFor, VERSION, EVENT_KEY } from './report-codes';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { isAppKey } from '@/lib/provider-apps/key';
@@ -208,6 +209,7 @@ const GITHUB_NAMES: ReadonlyMap<string, string> = new Map([['github', 'GitHub']]
 // ---------------------------------------------------------------- intake
 
 export interface NoteInput {
+  code?: string;
   botId: string;
   /** Who was in the chat, in the words reply windows use (person:<id>, guest:<id>). Kept only as a one-way hash. */
   personKey?: string | null;
@@ -289,8 +291,11 @@ const KEPT_SELECT = {
  */
 export async function recordReportNote(input: NoteInput, now: Date = new Date()): Promise<NoteOutcome> {
   // Only a Brick sends notes: a room bot has no owner, and a deleted Brick is off
-  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { id: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { id: true, ownerId: true, owner: { select: { uuid: true } }, deletedAt: true } });
   if (!bot || !bot.ownerId || bot.deletedAt) return { sent: false, reason: 'unknown_brick' };
+  // A visitor's note never prompts a message to the owner. Recheck ownership again at dispatch.
+  const ownerHash = bot.owner && input.personKey === 'person:' + bot.owner.uuid ? createHash('sha256').update(bot.ownerId).digest('hex') : null;
+  if (input.code !== undefined && !reasonsFor(input.operation, input.failure).includes(input.code)) throw new Error('Invalid report code');
   const { operation, appNames } = await checkedOperation(input.operation, bot.ownerId, input.appConnectionId);
   const note: SentNote = {
     kind: input.kind,
@@ -326,25 +331,19 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
     }
     const today = await tx.brickReportNote.count({ where: { botId: bot.id, day } });
     if (today >= NOTES_PER_BRICK_PER_DAY) return { sent: false as const, reason: 'limit' as const };
-    const problemKey = { kind: note.kind, area: note.area, operation: note.operation, failure: note.failure };
+    const problemKey = { code: input.code ?? '', kind: note.kind, area: note.area, operation: note.operation, failure: note.failure };
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${note.kind}:${note.area}:${note.operation}:${note.failure}`}, 0))`;
-    const found = await tx.brickReportProblem.findUnique({ where: { kind_area_operation_failure: problemKey }, select: { id: true, state: true, reopenedByNote: true } });
-    // From after the fix: this note takes it back to New, or joins it while it stands reopened by a note. Decided here, under the lock, so
-    // a note whose clock read came earlier but joined later still counts as after the fix
-    const reopens = found?.state === 'fixed';
-    const reopened = reopens || !!found?.reopenedByNote;
+    // Delivery, not an attempted send, can reopen a fixed problem.
+    const found = await tx.brickReportProblem.findUnique({ where: { kind_area_operation_failure_code: problemKey }, select: { id: true } });
     const problemId = found
-      ? (
-          await tx.brickReportProblem.update({
-            where: { id: found.id },
-            data: { lastSeenAt: now, title: note.title, ...(reopens ? { state: 'new', cameBack: true, reopenedByNote: true, stateAt: now } : {}) },
-            select: { id: true },
-          })
-        ).id
+      ? found.id
       : (await tx.brickReportProblem.create({ data: { ...problemKey, title: note.title, firstSeenAt: now, lastSeenAt: now }, select: { id: true } })).id;
     const row = await tx.brickReportNote.create({
       data: {
         problemId,
+        code: input.code ?? null,
+        eventKey: input.code ? randomBytes(16).toString('hex') : null,
+        ownerHash,
         botId: bot.id,
         ref: input.ref,
         personKey: input.personKey ? personHash(input.personKey) : null,
@@ -356,7 +355,6 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
         retried: note.retried,
         effect: note.effect,
         context,
-        reopened,
         takeBackHash: keyHash(takeBackKey),
         takeBackSealed: encryptApiKey(takeBackKey),
         day,
@@ -410,7 +408,7 @@ async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Prom
     // receipt confirmed after the lost notes were listed keeps its note
     const taken = await tx.brickReportNote.updateMany({
       where: { id: row.id, takenBackAt: null, ...(onlyUndelivered ? { deliveredAt: null } : {}) },
-      data: { words: '', wordsAt: null, context: Prisma.JsonNull, personKey: null, takenBackAt: now },
+      data: { words: '', wordsAt: null, context: Prisma.JsonNull, personKey: null, ownerHash: null, eventKey: null, takenBackAt: now },
     });
     if (taken.count === 0) return false;
     if (!row.problemId) return true;
@@ -453,6 +451,29 @@ export async function takeBackReportNote(id: string, key: string, now: Date = ne
   return { takenBack: true };
 }
 
+// All three receipt paths converge here. The same lock as withdrawal and operator transitions
+// makes acceptance, a possible recurrence and eligibility for delivery one atomic change.
+async function acceptNote(row: NoteRow, now: Date): Promise<number> {
+  if (!row.problemId || row.takenBackAt || row.deliveredAt) return 0;
+  const problemId = row.problemId;
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${row.kind}:${row.area}:${row.operation}:${row.failure}`}, 0))`;
+    const problem = await tx.brickReportProblem.findUnique({ where: { id: problemId }, select: { state: true, reopenedByNote: true } });
+    if (!problem) return 0;
+    const reopens = problem.state === 'fixed';
+    const accepted = await tx.brickReportNote.updateMany({
+      where: { id: row.id, problemId, takenBackAt: null, deliveredAt: null },
+      data: { deliveredAt: now, reopened: reopens || problem.reopenedByNote },
+    });
+    if (!accepted.count) return 0;
+    await tx.brickReportProblem.update({
+      where: { id: problemId },
+      data: { lastSeenAt: row.createdAt, ...(reopens ? { state: 'new', cameBack: true, reopenedByNote: true, stateAt: now } : {}) },
+    });
+    return 1;
+  });
+}
+
 export type WordsOutcome = { added: true; words: string } | { added: false; reason: 'not_found' | 'too_late' | 'taken_back' | 'empty' };
 
 /**
@@ -467,11 +488,12 @@ export async function addReportWords(id: string, key: string, words: unknown, no
   const clean = cleanReportText(words, TEXT_MAX);
   if (!clean) return { added: false, reason: 'empty' };
   // The chat holds the key, so its receipt arrived: it is never withdrawn as lost
-  const done = await prisma.brickReportNote.updateMany({ where: { id, takenBackAt: null }, data: { words: clean, wordsAt: now, ...(row.deliveredAt ? {} : { deliveredAt: now }) } });
+  await acceptNote(row, now);
+  const done = await prisma.brickReportNote.updateMany({ where: { id, takenBackAt: null, deliveredAt: { not: null } }, data: { words: clean, wordsAt: now } });
   return done.count > 0 ? { added: true, words: clean } : { added: false, reason: 'taken_back' };
 }
 
-export type NoteStatus = { state: 'live' | 'taken_back'; words: string; canTakeBack: boolean } | { state: 'not_found' };
+export type NoteStatus = { state: 'live' | 'taken_back'; words: string; canTakeBack: boolean; receipt?: { reference: string; status: string; frequency: string; symptom?: string } } | { state: 'not_found' };
 
 /** What became of a note, for whoever holds its key (another device, a fresh chat): still there or taken back, and the words it holds. */
 export async function reportNoteStatus(id: string, key: string, now: Date = new Date()): Promise<NoteStatus> {
@@ -479,15 +501,28 @@ export async function reportNoteStatus(id: string, key: string, now: Date = new 
   if (!row) return { state: 'not_found' };
   if (row.takenBackAt) return { state: 'taken_back', words: '', canTakeBack: false };
   // The chat holds the key, so its receipt arrived: it is never withdrawn as lost
-  if (!row.deliveredAt) await prisma.brickReportNote.updateMany({ where: { id, deliveredAt: null }, data: { deliveredAt: now } });
-  return { state: 'live', words: row.words, canTakeBack: now.getTime() - row.createdAt.getTime() <= TAKE_BACK_MS };
+  await acceptNote(row, now);
+  const active = await prisma.brickReportNote.findFirst({
+    where: { id, takenBackAt: null, deliveredAt: { not: null } },
+    select: { words: true, code: true, problem: { select: { state: true, _count: { select: { notes: { where: { takenBackAt: null, deliveredAt: { not: null } } } } } } } },
+  });
+  if (!active?.problem) return { state: 'taken_back', words: '', canTakeBack: false };
+  const receipt = {
+    reference: 'RC-' + createHash('sha256').update(id).digest('hex').slice(0, 8).toUpperCase(),
+    status: active.problem.state,
+    ...(active.code && ['stale_job', 'start_failed', 'start_unknown', 'start_expired'].includes(active.code) ? { symptom: active.code } : {}),
+    frequency: active.problem._count.notes > 1 ? 'recurring' : 'recorded',
+  };
+  return { state: 'live', words: active.words, canTakeBack: now.getTime() - row.createdAt.getTime() <= TAKE_BACK_MS, receipt };
 }
 
 /** The bot server's word that the chat message carrying these notes' receipts went out: they are never withdrawn as lost. Only its own Brick's. */
 export async function confirmReportReceipts(botId: string, ids: string[], now: Date = new Date()): Promise<number> {
   if (ids.length === 0) return 0;
-  const done = await prisma.brickReportNote.updateMany({ where: { botId, id: { in: ids }, deliveredAt: null }, data: { deliveredAt: now } });
-  return done.count;
+  const pending = await prisma.brickReportNote.findMany({ where: { botId, id: { in: ids }, deliveredAt: null, takenBackAt: null }, select: NOTE_SELECT });
+  let accepted = 0;
+  for (const row of pending) accepted += await acceptNote(row, now);
+  return accepted;
 }
 
 /**
@@ -527,10 +562,21 @@ export interface Reason {
 }
 
 export interface ProblemRow {
+  code: string | null;
+  failure: string;
+  events: number;
+  retried: number;
+  ownKeys: number;
+  knownKeys: number;
+  trend: number[];
+  version: string | null;
+  issue: string | null;
+  release: string | null;
+  live: boolean;
   id: string;
   kind: ReportKind;
   area: ReportArea;
-  /** What ran (a tool name, `app:<key>`, `app` or `none`): staff only, shown as a code chip; titles never use it. */
+  /** Closed tool, with catalog entries mapped to app. */
   operation: string;
   title: string;
   state: ReportState;
@@ -593,6 +639,17 @@ export function priorityOf(counts: {
 }
 
 type CountRow = {
+  code: string;
+  failure: string;
+  events: number;
+  retries: number;
+  own_keys: number;
+  known_keys: number;
+  days: Date[];
+  version: string | null;
+  issue: string | null;
+  release: string | null;
+  live_at: Date | null;
   id: string;
   kind: string;
   area: string;
@@ -617,7 +674,14 @@ async function countedProblems(where: Prisma.Sql, now: Date): Promise<CountRow[]
   const weekAgo = new Date(now.getTime() - WEEK);
   const twoWeeksAgo = new Date(now.getTime() - 2 * WEEK);
   return prisma.$queryRaw<CountRow[]>(Prisma.sql`
-    SELECT p.id, p.kind, p.area, p.operation, p.title, p.state, p.came_back, p.first_seen_at, p.last_seen_at,
+    SELECT p.id, p.kind, p.area, p.operation, p.title, p.state, p.came_back, p.code, p.failure, p.issue, p.release, p.live_at,
+      MIN(n.created_at) AS first_seen_at, MAX(n.created_at) AS last_seen_at,
+      COUNT(n.sentry_event_id)::int AS events,
+      COUNT(*) FILTER (WHERE n.retried)::int AS retries,
+      COUNT(*) FILTER (WHERE n.context->>'ownKey' = 'true')::int AS own_keys,
+      COUNT(*) FILTER (WHERE n.context->>'ownKey' IN ('true','false'))::int AS known_keys,
+      ARRAY_AGG(n.day) FILTER (WHERE n.day >= ${dayOf(twoWeeksAgo)}) AS days,
+      (ARRAY_AGG(n.context->>'gameVersion' ORDER BY n.created_at DESC))[1] AS version,
       ((COUNT(DISTINCT n.bot_id)) + (CASE WHEN BOOL_OR(n.bot_id IS NULL) THEN 1 ELSE 0 END))::int AS bricks,
       (COUNT(DISTINCT COALESCE(b.owner_id, n.bot_id, '')))::int AS owners,
       (COUNT(DISTINCT n.person_key))::int AS people,
@@ -626,7 +690,7 @@ async function countedProblems(where: Prisma.Sql, now: Date): Promise<CountRow[]
       (COUNT(*) FILTER (WHERE n.created_at >= ${weekAgo}))::int AS this_week,
       (COUNT(*) FILTER (WHERE n.created_at >= ${twoWeeksAgo} AND n.created_at < ${weekAgo}))::int AS last_week,
       COALESCE(BOOL_OR(n.effect = 'stopped'), FALSE) AS stopped
-    FROM brick_report_problems p JOIN brick_report_notes n ON n.problem_id = p.id AND n.taken_back_at IS NULL
+    FROM brick_report_problems p JOIN brick_report_notes n ON n.problem_id = p.id AND n.taken_back_at IS NULL AND n.delivered_at IS NOT NULL
       LEFT JOIN bots b ON b.id = n.bot_id
     WHERE ${where}
     GROUP BY p.id`);
@@ -644,14 +708,30 @@ const countsOf = (row: CountRow) =>
     cameBack: row.came_back,
   });
 
-function rowOf(row: CountRow): ProblemRow {
+function rowOf(row: CountRow, now: Date): ProblemRow {
   const priority = countsOf(row);
   return {
     id: row.id,
+    failure: row.failure,
+    code: reasonsFor(row.operation, row.failure).includes(row.code) ? row.code : null,
+    events: row.events,
+    retried: row.retries,
+    ownKeys: row.own_keys,
+    knownKeys: row.known_keys,
+    version: row.version && VERSION.test(row.version) ? row.version : null,
+    issue: row.issue,
+    release: row.release,
+    live: !!row.live_at,
+    trend: Array.from({ length: (2 * WEEK) / DAY }, (_, index) => {
+      const day = dayOf(now).getTime() - (2 * WEEK - DAY) + index * DAY;
+      return (row.days ?? []).filter((date) => date.getTime() === day).length;
+    }),
     kind: row.kind as ReportKind,
     area: row.area as ReportArea,
-    operation: row.operation,
-    title: row.title,
+    operation: reportTool(row.operation),
+    title: row.code && reasonsFor(row.operation, row.failure).includes(row.code)
+      ? reportTool(row.operation) + ' · ' + row.code
+      : reportTitle({ operation: reportTool(row.operation), area: row.area as ReportArea, failure: row.failure as ReportFailure }),
     state: row.state as ReportState,
     cameBack: row.came_back,
     bricks: row.bricks,
@@ -668,55 +748,63 @@ function rowOf(row: CountRow): ProblemRow {
   };
 }
 
-/** One tab of the inbox, highest priority first (then the most recently seen), and how many problems each tab holds. */
+/** One tab of the inbox, stopped work first, then the most recently seen, and how many problems each tab holds. */
 export async function reportInbox(state: ReportState, now: Date = new Date()): Promise<Inbox> {
   await withdrawUndelivered(now);
-  const rows = (await countedProblems(Prisma.sql`TRUE`, now)).map(rowOf);
+  const rows = (await countedProblems(Prisma.sql`TRUE`, now)).map((row) => rowOf(row, now));
   const counts: Record<ReportState, number> = { new: 0, working: 0, fixed: 0 };
   for (const row of rows) if (row.state in counts) counts[row.state] += 1;
-  const problems = rows.filter((row) => row.state === state).sort((a, b) => b.score - a.score || b.lastSeenAt.localeCompare(a.lastSeenAt));
+  const problems = rows.filter((row) => row.state === state).sort((a, b) => Number(b.stoppedWork) - Number(a.stoppedWork) || b.lastSeenAt.localeCompare(a.lastSeenAt) || b.times - a.times);
   return { state, counts, problems };
 }
 
 export interface ProblemDetail extends ProblemRow {
   reasons: Reason[];
-  /** Two of the words people added and sent, picked at random each time (their order never hints at who sent them), cleaned. */
-  sample: string[];
-  /** Notes people added words to, out of all. */
+  occurrences: { hour: string; code: string | null; version: string | null; retried: boolean; eventId: string | null }[];
   withWords: number;
-  /** Notes whose Brick tried again before it gave up. */
-  retried: number;
 }
 
-/** One problem, with why it ranks where it does and two of the words people added, picked at random. Null when it has no note left. */
+/** Operator detail never reads sample words. */
 export async function reportProblem(id: string, now: Date = new Date()): Promise<ProblemDetail | null> {
   await withdrawUndelivered(now);
   const [row] = await countedProblems(Prisma.sql`p.id = ${id}`, now);
   if (!row) return null;
-  const base = rowOf(row);
-  const priority = countsOf(row);
-  const [sample, withWords, retried] = await Promise.all([
-    prisma.$queryRaw<Array<{ words: string }>>(Prisma.sql`
-      SELECT words FROM brick_report_notes
-      WHERE problem_id = ${id} AND taken_back_at IS NULL AND words <> ''
-      ORDER BY random() LIMIT 2`),
-    prisma.brickReportNote.count({ where: { problemId: id, takenBackAt: null, words: { not: '' } } }),
-    prisma.brickReportNote.count({ where: { problemId: id, takenBackAt: null, retried: true } }),
+  const base = rowOf(row, now);
+  const where = { problemId: id, takenBackAt: null, deliveredAt: { not: null } };
+  const [notes, withWords] = await Promise.all([
+    prisma.brickReportNote.findMany({ where, orderBy: { createdAt: 'desc' }, select: { createdAt: true, context: true, retried: true, sentryEventId: true } }),
+    prisma.brickReportNote.count({ where: { ...where, words: { not: '' } } }),
   ]);
-  return { ...base, reasons: priority.reasons, sample: sample.map((note) => note.words), withWords, retried };
+  const occurrences = notes.map((note) => {
+    const version = (note.context as { gameVersion?: string } | null)?.gameVersion;
+    return {
+      hour: note.createdAt.toISOString().slice(0, 13),
+      version: version && VERSION.test(version) ? version : null,
+      retried: note.retried,
+      code: base.code,
+      eventId: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? note.sentryEventId : null,
+    };
+  });
+  return { ...base, reasons: countsOf(row).reasons, occurrences, withWords };
 }
 
 /** Moves a problem to another tab. Moving it to Fixed clears "came back": a note after that marks it again. */
-export async function setReportState(id: string, state: ReportState, now: Date = new Date()): Promise<boolean> {
+export async function setReportState(id: string, state: ReportState, now: Date = new Date(), evidence?: { issue?: string; release?: string }): Promise<boolean> {
+  if (state === 'working' && !evidence?.issue) return false;
+  if (state === 'fixed' && (!evidence?.release || !VERSION.test(evidence.release))) return false;
   const problem = await prisma.brickReportProblem.findUnique({ where: { id }, select: { kind: true, area: true, operation: true, failure: true } });
   if (!problem) return false;
   return prisma.$transaction(async (tx) => {
     // The same lock as a new note and Take it back of this problem: a move by hand never lands between their read and their write
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${problem.kind}:${problem.area}:${problem.operation}:${problem.failure}`}, 0))`;
     const moved = await tx.brickReportProblem.updateMany({
-      where: { id },
+      where: {
+        id,
+        notes: { some: { takenBackAt: null, deliveredAt: { not: null } } },
+        ...(state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', issue: { not: null } } : {}),
+      },
       // A move by hand is a person's call: taking notes back no longer puts it back to Fixed
-      data: { state, stateAt: now, reopenedByNote: false, ...(state === 'fixed' ? { cameBack: false } : {}) },
+      data: { state, stateAt: now, issue: evidence?.issue, release: evidence?.release ?? null, liveAt: null, reopenedByNote: false, ...(state === 'fixed' ? { cameBack: false } : {}) },
     });
     // Marked fixed: every note it holds now is from before this fix, so only notes that come after it can take it back to New and hold it
     if (moved.count > 0 && state === 'fixed') await tx.brickReportNote.updateMany({ where: { problemId: id, reopened: true }, data: { reopened: false } });
