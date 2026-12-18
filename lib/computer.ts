@@ -45,7 +45,6 @@ import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
-import { ensureComputerHome, retryHomeReplacements } from '@/lib/computer-home-replacement';
 import { computersArePaused } from '@/lib/capability-pause';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
 import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles } from '@/lib/computer-file-cards';
@@ -2008,13 +2007,7 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   try {
     // A cleanup of the browser is waited out first (as before); the claim below then DECIDES, in one transaction under the Brick's line lock and the machine's row, whether anything is still on the browser (CodeRabbit on #1025)
     if (row.machine === 'working') await untilCleaned(job.botId);
-    // Check only after admission, before the job becomes running. A repair that is still pending
-    // leaves it in the existing queue, with both reservations released as for any other busy machine.
-    const home = await ensureComputerHome(row, provider, job.personId).catch(() => 'deferred');
-    if (home === 'unknown' && provider.homeRevision && row.providerRef) console.warn('[Computer] home_revision_unknown');
-    const taking = home === 'deferred'
-      ? { ok: false as const, why: 'busy' as const }
-      : await claimMachineFor(job, key, now, { restoring: job.pauses > 0, exclusive: job.pauses > 0 && beforeClaim.exclusive });
+    const taking = await claimMachineFor(job, key, now, { restoring: job.pauses > 0, exclusive: job.pauses > 0 && beforeClaim.exclusive });
     if (!taking.ok) {
       // Something is still being done to the browser (a command, another job's restore, a job that waits for its browser) or the job would have to share a browser it must have alone: this one goes back in line with nothing held
       await releaseRoom({ key }, now);
@@ -4080,8 +4073,6 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
     }
     if (lines.length < batch) break;
   }
-  // Retry requested pre-Home replacements after endings and handovers. Reuse the existing sweep wait.
-  await settleWithin(COLD_WAIT_MS, retryHomeReplacements(getComputerProvider(), batch)).catch(() => console.error('[Computer] home_retry_unavailable'));
   // Cold storage: idle computers are packed away, restores are proved, and a pack-away or return that stopped half way is finished or put back. It
   // talks to the provider for minutes, so the sweep waits a short while at most and it goes on by itself (one step at a time per server)
   await settleWithin(COLD_WAIT_MS, coldStep(getComputerProvider(), now, await isWindingDown())).catch((error) => console.error('[Computer] Cold storage could not go on:', error instanceof Error ? error.message : 'unknown'));

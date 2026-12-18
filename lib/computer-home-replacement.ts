@@ -35,9 +35,11 @@ async function lockClaim(tx: Db, botId: string, provider: Provider): Promise<Cla
       AND c.clean_claimed_at IS NULL AND c.rest_claimed_at IS NULL AND c.files_claimed_at IS NULL
     FOR UPDATE OF c, b, r SKIP LOCKED`;
   if (!item || await stopped(tx) || await openPowerOpOf(tx, item.oldRef)) return null;
-  // Pending handovers also need their old files until the ending is closed.
+  // Pending handovers also need their old files until the ending is closed. A paused job is stored as queued with at least one
+  // pause: its sign-ins are put away on this machine (or are being), and it carries on here, so it holds the machine like a running one.
   const active = await tx.computerJob.count({ where: { botId, OR: [
     { status: { in: ['running', 'waiting'] } }, { status: 'done', writes: true, endClosedAt: null },
+    { status: 'queued', OR: [{ queuedFor: 'paused' }, { pauses: { gt: 0 } }, { pauseRows: { some: { signInsKept: true } } }] },
   ] } });
   if (active > 0) return null;
   if (item.step === 'pending' ? !['resting', 'stopped', 'working'].includes(item.machine) : item.machine !== 'renewing') return null;
@@ -143,19 +145,11 @@ export async function ensureComputerHome(row: Candidate, provider: ComputerProvi
   return resume(row.botId, provider);
 }
 
-/** Sweeps revisit requested machines, never scan or wake the entire fleet. */
-export async function retryHomeReplacements(provider: ComputerProvider | null, batch: number): Promise<void> {
-  if (!provider || !canInspect(provider)) return;
-  const rows = await prisma.$queryRaw<{ botId: string }[]>`
-    SELECT r.bot_id AS "botId" FROM computer_home_replacements r JOIN brick_computers c ON c.bot_id = r.bot_id
-    WHERE c.provider = ${provider.kind} ORDER BY r.tried_at, r.bot_id LIMIT ${batch}`;
-  for (const { botId } of rows) {
-    await prisma.$executeRaw`UPDATE computer_home_replacements SET tried_at = CURRENT_TIMESTAMP WHERE bot_id = ${botId}`;
-    await resume(botId, provider);
-  }
-}
-
-/** Counts only. Inspection reads metadata without waking. Only the separate owner operation requests repairs. */
+/**
+ * Counts only. Inspection reads metadata without waking. Only the separate owner operation requests repairs. Nothing else calls this: an
+ * ordinary job start and the regular sweep never replace a machine. A repair the owner's run did not finish (a machine left `renewing`)
+ * is finished by running the same command again.
+ */
 export async function homeFleet(provider: ComputerProvider, action: 'count' | 'repair', outcomes?: Partial<Record<Outcome, number>>) {
   if (!canInspect(provider)) throw new Error('home_inspection_unavailable');
   const counts: Record<string, number> = {};

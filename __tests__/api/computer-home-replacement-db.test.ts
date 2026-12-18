@@ -5,8 +5,10 @@ import { seedGiveBackLimits, clearGiveBackLimits } from '../helpers/give-back-li
 import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { homeFleet, retryHomeReplacements } from '@/lib/computer-home-replacement';
-import { finishJob, giveComputer, startJob } from '@/lib/computer';
+import { homeFleet } from '@/lib/computer-home-replacement';
+import { runHomeCommand } from '@/lib/computer-home-command';
+import { CONFIRM_FLAG, CONFIRM_PHRASE } from '@/lib/computer-home-confirm';
+import { finishJob, giveComputer, startJob, sweepComputers } from '@/lib/computer';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const owners: string[] = [];
@@ -77,16 +79,18 @@ run('pre-Home computer replacement', () => {
     await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
   });
 
-  it('starts the next job on Home after a verified stale launch, never on the blank launcher', async () => {
+  it('never replaces a machine because a job starts or the sweep runs: only the owner command does', async () => {
     const { botId, personId, ref } = await computer();
     const start = await startJob({ botId, personId, title: 'Fixture' });
     expect(start.ok && start.job.status).toBe('running');
+    await finishJob(start.ok ? start.job.id : '', 'done');
+    await sweepComputers(new Date(Date.now() + 3_600_000));
     const row = await prisma.brickComputer.findUniqueOrThrow({ where: { botId } });
-    expect(provider.images.get(row.providerRef!)?.page).toBe('home');
-    expect(row.providerRef).not.toBe(ref);
-    expect(provider.images.has(ref)).toBe(false);
-    expect(provider.readied).not.toContain(ref);
-    expect(provider.readied).toContain(row.providerRef);
+    expect(row.providerRef).toBe(ref);
+    expect(provider.images.has(ref)).toBe(true);
+    expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
+    expect(provider.made).toHaveLength(0);
+    expect(await prisma.$queryRaw`SELECT 1 FROM computer_home_replacements WHERE bot_id = ${botId}`).toHaveLength(0);
   });
 
   it('counts only, repairs verified pre-Home computers and leaves unknown, current and older Home revisions alone', async () => {
@@ -109,7 +113,7 @@ run('pre-Home computer replacement', () => {
     expect(await homeFleet(provider, 'count')).toEqual({ '7': 3, '8': 2, unknown: 1 });
     expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: started.job.id } })).status).toBe('running');
     await finishJob(started.job.id, 'done');
-    await retryHomeReplacements(provider, 200);
+    await homeFleet(provider, 'repair');
     expect(provider.images.has(busy.ref)).toBe(false);
     const after = { '7': 2, '8': 3, unknown: 1 };
     expect(await homeFleet(provider, 'count')).toEqual(after);
@@ -124,7 +128,7 @@ run('pre-Home computer replacement', () => {
     if (!start.ok) throw new Error('fixture_start_failed');
     provider.images.set(ref, { botId, revision: 7, page: 'pre_home' });
     await homeFleet(provider, 'repair');
-    await retryHomeReplacements(provider, 200);
+    await homeFleet(provider, 'repair');
     expect(provider.images.has(ref)).toBe(true);
     expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
   });
@@ -141,7 +145,7 @@ run('pre-Home computer replacement', () => {
     await prisma.computerJob.update({ where: { id: start.job.id }, data: { status: 'running' } });
     await finishJob(start.job.id, 'done');
     await prisma.bot.update({ where: { id: botId }, data: { ownerId: other.personId } });
-    await retryHomeReplacements(provider, 200);
+    await homeFleet(provider, 'repair');
     expect(provider.images.has(ref)).toBe(true);
     expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
   });
@@ -153,7 +157,7 @@ run('pre-Home computer replacement', () => {
     expect(provider.images.has(ref)).toBe(false);
     expect(provider.made).toHaveLength(0);
     expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId } })).machine).toBe('renewing');
-    await Promise.all([retryHomeReplacements(provider, 200), retryHomeReplacements(provider, 200)]);
+    await Promise.all([homeFleet(provider, 'repair'), homeFleet(provider, 'repair')]);
     expect(provider.made).toEqual([botId]);
     expect(provider.calls.filter((item) => item.name === 'remove')).toHaveLength(1);
     expect(await homeFleet(provider, 'count')).toEqual({ '8': 1 });
@@ -166,23 +170,78 @@ run('pre-Home computer replacement', () => {
       return true;
     });
     await homeFleet(provider, 'repair');
-    await retryHomeReplacements(provider, 200);
+    await homeFleet(provider, 'repair');
     expect(provider.images.has(ref)).toBe(true);
     expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
   });
 
-  it('keeps a job queued after an inconclusive removal, and checks the new Home before release', async () => {
+  it('keeps a job queued while a machine is being renewed, and checks the new Home before release', async () => {
     const { botId, personId, ref } = await computer();
     provider.failRemove = true;
-    const start = await startJob({ botId, personId, title: 'Test' });
-    expect(start.ok && start.job.status).toBe('queued');
+    await homeFleet(provider, 'repair');
     expect(provider.images.has(ref)).toBe(true);
-    expect(provider.readied).toHaveLength(0);
     provider.failRemove = false;
     jest.spyOn(provider, 'freshHomeOpen').mockResolvedValueOnce(false);
-    await retryHomeReplacements(provider, 200);
+    await homeFleet(provider, 'repair');
     expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId } })).machine).toBe('renewing');
-    await retryHomeReplacements(provider, 200);
+    const start = await startJob({ botId, personId, title: 'Test' });
+    expect(start.ok && start.job.status).toBe('queued');
+    expect(provider.readied.filter((item) => item === ref)).toHaveLength(0);
+    await homeFleet(provider, 'repair');
     expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId } })).machine).toBe('resting');
+  });
+
+  it.each([
+    ['paused', { status: 'queued', queuedFor: 'paused', pauses: 1 }],
+    ['paused after more than one pause', { status: 'queued', queuedFor: 'turn', pauses: 2 }],
+  ])('never replaces a machine while its job is %s', async (_name, data) => {
+    const { botId, personId, ref } = await computer(8, 'home');
+    const start = await startJob({ botId, personId, title: 'Test' });
+    if (!start.ok) throw new Error('fixture_start_failed');
+    provider.images.set(ref, { botId, revision: 7, page: 'pre_home' });
+    await prisma.computerJob.update({ where: { id: start.job.id }, data });
+    const outcomes: Record<string, number> = {};
+    await homeFleet(provider, 'repair', outcomes);
+    expect(outcomes).toEqual({ deferred: 1 });
+    expect(provider.images.has(ref)).toBe(true);
+    expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
+  });
+
+  it('never replaces a machine that keeps a paused job\'s sign-ins', async () => {
+    const { botId, personId, ref } = await computer(8, 'home');
+    const start = await startJob({ botId, personId, title: 'Test' });
+    if (!start.ok) throw new Error('fixture_start_failed');
+    provider.images.set(ref, { botId, revision: 7, page: 'pre_home' });
+    await prisma.computerJob.update({ where: { id: start.job.id }, data: { status: 'queued', queuedFor: 'turn', pauses: 0 } });
+    await prisma.computerJobPause.create({ data: { jobId: start.job.id, n: 1, signInsKept: true, why: 'person', at: new Date() } });
+    await homeFleet(provider, 'repair');
+    expect(provider.images.has(ref)).toBe(true);
+    expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
+  });
+
+  it('removes nothing until the owner types the phrase or passes the flag, and says what is lost first', async () => {
+    const { ref } = await computer();
+    const said: string[] = [];
+    for (const [args, answer] of [[['replace-pre-home'], 'yes'], [['replace-pre-home'], ''], [['replace-pre-home', '--yes'], CONFIRM_PHRASE]] as Array<[string[], string]>) {
+      const rejected = args.includes('--yes');
+      const run = runHomeCommand(args, provider, async () => answer, (line) => said.push(line));
+      if (rejected) await expect(run).rejects.toThrow('invalid_command');
+      else await run;
+      expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
+    }
+    expect(said.join('\n')).toContain('This cannot be undone');
+    expect(said.join('\n')).toContain('not_confirmed');
+    await runHomeCommand(['replace-pre-home'], provider, async () => ' ' + CONFIRM_PHRASE + ' ', () => undefined);
+    expect(provider.images.has(ref)).toBe(false);
+    const again = await computer();
+    await runHomeCommand(['replace-pre-home', CONFIRM_FLAG], provider, async () => 'no', () => undefined);
+    expect(provider.images.has(again.ref)).toBe(false);
+  });
+
+  it('counts only when no command word is given', async () => {
+    const { ref } = await computer();
+    await runHomeCommand([], provider, async () => CONFIRM_PHRASE, () => undefined);
+    expect(provider.images.has(ref)).toBe(true);
+    expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
   });
 });

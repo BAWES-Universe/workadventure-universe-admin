@@ -1,4 +1,5 @@
 SET lock_timeout = '5s';
+BEGIN;
 
 CREATE TABLE "computer_home_replacements" (
     "bot_id" TEXT PRIMARY KEY REFERENCES "brick_computers"("bot_id") ON DELETE CASCADE ON UPDATE CASCADE,
@@ -14,4 +15,5 @@ ALTER TABLE "brick_computers"
   DROP CONSTRAINT "brick_computers_machine_check",
   ADD CONSTRAINT "brick_computers_machine_check" CHECK ("machine" IN ('none', 'waking', 'resting', 'working', 'cold', 'broken', 'restoring', 'stopped', 'stopping', 'packing', 'renewing')) NOT VALID;
 ALTER TABLE "brick_computers" VALIDATE CONSTRAINT "brick_computers_machine_check";
+COMMIT;
 RESET lock_timeout;
