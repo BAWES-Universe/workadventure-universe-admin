@@ -1,3 +1,4 @@
+import { computerInputBytes } from '@/lib/file-limits';
 import { prisma } from '@/lib/db';
 import { cardName, shellQuote } from '@/lib/computer-file-cards';
 import { getServerLimitsOrThrow } from '@/lib/bot-limits';
@@ -59,7 +60,7 @@ const SELECT = { id: true, number: true, botId: true, ownerId: true, source: tru
 
 type Row = { id: string; number: number; botId: string; ownerId: string | null; source: string; name: string; sizeBytes: number | null; bucket: string | null; fileId: string | null; url: string | null; chatKind: string; expiresAt: Date | null; createdAt: Date };
 
-function judge(row: Row | null, botId: string, personId: string, now: Date, limits: FileLimits): Checked {
+function judge(row: Row | null, botId: string, personId: string, now: Date, limits: FileLimits, maxBytes: number): Checked {
   // Another Brick's file, another person's, a guest's (no owner) and one that was never there all read the same: this file is not yours to send
   if (!row || row.botId !== botId) return { ok: false, reason: 'file_gone' };
   // Gone as the chat's own file lookup reads it: a guest's after the guest days, anyone's past the days the super admin keeps files findable (a row that the daily pruning has not removed yet is still gone)
@@ -68,7 +69,7 @@ function judge(row: Row | null, botId: string, personId: string, now: Date, limi
   // Only a file sent in the person's own direct chat with this Brick: nothing from a bubble or a group
   if (row.chatKind !== 'dm') return { ok: false, reason: 'file_not_dm' };
   // An empty file is a file (the chat records it, the copy checks its size is exactly 0): only an unknown or negative size, or one over the biggest, is refused
-  if (row.sizeBytes === null || row.sizeBytes < 0 || row.sizeBytes > HANDOFF_MAX_BYTES) return { ok: false, reason: 'file_too_big' };
+  if (row.sizeBytes === null || row.sizeBytes < 0 || row.sizeBytes > Math.min(maxBytes, HANDOFF_MAX_BYTES)) return { ok: false, reason: 'file_too_big' };
   const store = row.bucket && row.fileId ? { bucket: row.bucket, fileId: row.fileId } : row.url ? { url: row.url } : null;
   // A file whose only address is a link the computer may not fetch (the copy takes https only, with no login in it) is refused HERE, so a start never begins a job whose file can only fail to arrive. It reads as "not there": the person's chat
   // file always has a store address of its own, so this is a record made by hand
@@ -93,24 +94,24 @@ export type SnapshotFile = {
   fcreated: Date | null;
 };
 
-export function judgeSnapshotFile(file: SnapshotFile, botId: string, personId: string, now: Date, limits: FileLimits): Checked {
+export function judgeSnapshotFile(file: SnapshotFile, botId: string, personId: string, now: Date, limits: FileLimits, maxBytes: number): Checked {
   const row: Row | null =
     file.fid === null
       ? null
       : { id: file.fid, number: file.fnumber ?? 0, botId: file.fbot ?? '', ownerId: file.fowner, source: file.fsource ?? '', name: file.fname ?? '', sizeBytes: file.fbytes, bucket: file.fbucket, fileId: file.ffileid, url: file.furl, chatKind: file.fchat ?? '', expiresAt: file.fexpires, createdAt: file.fcreated ?? new Date(0) };
-  return judge(row, botId, personId, now, limits);
+  return judge(row, botId, personId, now, limits, maxBytes);
 }
 
 /** At the offer and at the start: the file the person named by its short id, as the rules above allow it. */
 export async function checkFileByNumber(botId: string, personId: string, number: number, now: Date = new Date(), limits?: FileLimits): Promise<Checked> {
   const row = await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: SELECT });
-  return judge(row, botId, personId, now, limits ?? (await getServerLimitsOrThrow()).files);
+  return judge(row, botId, personId, now, limits ?? (await getServerLimitsOrThrow()).files, await computerInputBytes());
 }
 
 /** Again, at the moment of copying: the row the job was made with. A file the person removed since is gone; one that is not theirs any more is not theirs. */
 export async function checkFileById(botId: string, personId: string, botFileId: string, now: Date = new Date(), limits?: FileLimits): Promise<Checked> {
   const row = await prisma.botFile.findUnique({ where: { id: botFileId }, select: SELECT });
-  return judge(row, botId, personId, now, limits ?? (await getServerLimitsOrThrow()).files);
+  return judge(row, botId, personId, now, limits ?? (await getServerLimitsOrThrow()).files, await computerInputBytes());
 }
 
 /** The most bytes a copy's name may take on disk: well under the 255 most filesystems allow. */

@@ -8,6 +8,7 @@ import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
 import { ComputersAndMoney } from './computers-money';
+import { FileLimitsPanel } from './file-limits';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
 import {
   ARTIFACT_LIMITS_RECOMMENDED,
@@ -1882,6 +1883,7 @@ export function UniverseAiLimits() {
             />
           </Settings>
           <LimitGroup title="Files in chats, for all bots" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
+          <FileLimitsPanel />
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
           {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
