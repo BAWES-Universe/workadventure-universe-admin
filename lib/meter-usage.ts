@@ -1,4 +1,5 @@
 import type { Prisma } from '@prisma/client';
+import { computerLevels, filesAndPages, type ComputerStorage, type FileInventory } from '@/lib/usage-storage';
 import { prisma } from '@/lib/db';
 import { usableLots } from '@/lib/credit-store';
 import { drawableForComputers } from '@/lib/computer-credit';
@@ -69,6 +70,9 @@ export interface MemberUsage {
   chat: UsageBar;
   computer: ComputerBar | null;
   storage: { bytes: number } | null;
+  /** A missing view is empty. A null view could not be read. Only computerStorage contributes to storage. */
+  computerStorage?: ComputerStorage[] | null;
+  fileInventory?: FileInventory[] | null;
   extra: { until: string } | null;
   /** One line for each finished task, newest first (paying spec 3, part O4): what it used and who paid. Empty when none, or when it could not be read. */
   activity: ActivityItem[];
@@ -117,17 +121,6 @@ function chatWords(left: number): UsageWords {
 async function usesComputer(personId: string): Promise<boolean> {
   const found = await prisma.meterEvent.findFirst({ where: { personKey: `person:${personId}`, pool: 'computer' }, select: { id: true } });
   return !!found;
-}
-
-/** The bytes a person's Bricks keep: the newest size recorded for each of their Bricks, since a disk is a level. */
-async function storedBytes(personId: string): Promise<number> {
-  const rows = await prisma.$queryRaw<{ bytes: bigint | null }[]>`
-    SELECT COALESCE(SUM(latest.quantity), 0)::bigint AS bytes FROM (
-      SELECT DISTINCT ON (bot_id) quantity FROM meter_events
-      WHERE kind = 'stored_bytes' AND person_key = ${`person:${personId}`} AND bot_id IS NOT NULL
-      ORDER BY bot_id, occurred_at DESC, recorded_at DESC
-    ) latest`;
-  return Number(rows[0]?.bytes ?? 0);
 }
 
 // A hold reserves room. A reservation past its deadline may still be counted, even when no work is running.
@@ -192,29 +185,35 @@ export async function computerUsage(personId: string, now: Date) {
 export async function memberUsage(personId: string, now: Date = new Date()): Promise<MemberUsage> {
   const extra = await runningExtra(personId, now);
   // Never a made-up bar: if the numbers cannot be read, the part says so
-  const chat: UsageBar = await chatBar(personId, now, extra).catch((error): UsageBar => {
-    console.error('[Usage] Could not read the chat bar:', error instanceof Error ? error.message : 'unknown');
+  const chat: UsageBar = await chatBar(personId, now, extra).catch((): UsageBar => {
+    console.error('[Usage] chat_unavailable');
     return { left: 0, words: 'out', fullAgainAt: null, unavailable: true };
   });
   const money = await creditUsage(personId, now);
-  let computer: ComputerBar | null = null;
+  const details: Pick<MemberUsage, 'computerStorage' | 'fileInventory'> = {};
   let storage: MemberUsage['storage'] = null;
-  // A computer part that cannot be read says so and leaves the others as they are: the bar and the credit above are what the person came for
-  try {
-    const snapshot = await computerUsage(personId, now);
-    if (snapshot) {
-      computer = snapshot.computer;
-      storage = { bytes: await storedBytes(personId) };
+  const inventory = await filesAndPages(personId, now).catch(() => null);
+  if (inventory === null || inventory.length) details.fileInventory = inventory;
+
+  // A null snapshot means no computer. A failed read still allows the independent storage view.
+  const snapshot = await computerUsage(personId, now).catch(() => undefined);
+  const computer: ComputerBar | null = snapshot === undefined
+    ? { left: 0, words: 'out', startsAgainAt: nextMonthStart(now).toISOString(), unlimited: false, asked: false, canAskForMore: false, unavailable: true }
+    : snapshot?.computer ?? null;
+  if (snapshot !== null) {
+    const levels = await computerLevels(personId).catch(() => null);
+    const bytes = levels?.reduce((sum, row) => sum + row.bytes, 0);
+    if (levels?.length && bytes !== undefined && Number.isSafeInteger(bytes)) {
+      storage = { bytes };
+      details.computerStorage = levels;
+    } else {
+      details.computerStorage = null;
     }
-  } catch (error) {
-    console.error('[Usage] Could not read the computer part:', error instanceof Error ? error.message : 'unknown');
-    computer = { left: 0, words: 'out', startsAgainAt: nextMonthStart(now).toISOString(), unlimited: false, asked: false, canAskForMore: false, unavailable: true };
-    storage = null;
   }
   // A receipt that cannot be read leaves the list empty, never the whole page: the bars above are what the person came for
-  const activity = await activityFor(personId).catch((error) => {
-    console.error('[Usage] Could not read Activity:', error instanceof Error ? error.message : 'unknown');
+  const activity = await activityFor(personId).catch(() => {
+    console.error('[Usage] activity_unavailable');
     return [];
   });
-  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: appsUsage(money.apps), credit: money.credit, activity };
+  return { version: now.getTime(), chat, computer, storage, ...details, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: appsUsage(money.apps), credit: money.credit, activity };
 }
