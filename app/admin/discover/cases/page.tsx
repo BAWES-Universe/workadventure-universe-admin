@@ -12,7 +12,7 @@ import type { CaseAction, openCases } from '@/lib/discover-cases';
 type StoredQueue = Awaited<ReturnType<typeof openCases>>;
 type Row = Omit<StoredQueue['cases'][number], 'createdAt' | 'reviewAt' | 'heldAt'> & { createdAt: string; reviewAt: string | null; heldAt: string | null };
 type Queue = { cases: Row[]; next: number | null };
-type Request = { before?: number; action?: CaseAction; row?: Row; sourceId?: string };
+type Request = { before?: number; action?: CaseAction; row?: Row; sourceId?: string; holdGen?: number };
 const url = '/api/admin/discover/cases';
 const listen = (fn: () => void) => {
   window.addEventListener('languagechange', fn);
@@ -34,7 +34,7 @@ function CaseList() {
   const [source, setSource] = useState<Row['source']>(null);
   const latest = useRef(0);
 
-  const run = useCallback(async ({ before, action, row, sourceId }: Request = {}) => {
+  const run = useCallback(async ({ before, action, row, sourceId, holdGen }: Request = {}) => {
     const token = ++latest.current;
     const check = (response: Response) => {
       if (token !== latest.current) return false;
@@ -49,8 +49,10 @@ function CaseList() {
     try {
       // Only the separately opened source can release its own hold. Acting on the copy never does.
       if (sourceId) {
-        const path = '/api/admin/discover/listings/' + encodeURIComponent(sourceId) + '/hold';
-        if (!check(await authenticatedFetch(path, { method: 'DELETE' }))) return;
+        // The hold as the panel showed it: a hold that was lifted or replaced meanwhile is not released (409) and the list is read again.
+        const path = '/api/admin/discover/listings/' + encodeURIComponent(sourceId) + '/hold?holdGen=' + holdGen;
+        const released = await authenticatedFetch(path, { method: 'DELETE' });
+        if (released.status !== 409 && !check(released)) return;
       }
       if (row && action) {
         // The case as this page showed it. One that changed since (another admin, another tab) is refused, and the list below is read again.
@@ -97,7 +99,7 @@ function CaseList() {
           <p className="text-muted-foreground">{words.held}</p>
           <h2 className="font-semibold [overflow-wrap:anywhere]"><bdi>{source.shownTitle}</bdi> · <bdi>{source.id}</bdi></h2>
           <div className="flex flex-wrap gap-2">
-            <Button disabled={pending} onClick={() => request({ sourceId: source.id })}>{words.release}</Button>
+            <Button disabled={pending} onClick={() => request({ sourceId: source.id, holdGen: source.holdGen })}>{words.release}</Button>
             <Button variant="outline" disabled={pending} onClick={() => setSource(null)}>{words.close}</Button>
           </div>
         </article>

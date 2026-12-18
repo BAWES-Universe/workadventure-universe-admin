@@ -1152,7 +1152,19 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
 // ---- Universe takes a version off -------------------------------------------------------------------------------------
 
 /** A moderator action and its private case transition must either both commit or both roll back. */
-type RecordCaseAction = (tx: Db) => Promise<void>;
+type RecordCaseAction = (tx: Db, hold?: { createdAt: Date }) => Promise<void>;
+/** Looks at the item under its lock, before anything is written, and throws to refuse. */
+export type ExpectHold = (tx: Db, itemId: string) => Promise<void>;
+
+/**
+ * "The hold I looked at is the hold that is there": the number of hold and release events the item has had. Every hold and every release writes
+ * one in the step that makes it, so a count that moved means somebody held, released or replaced a hold since. 409 when it did.
+ */
+export const expectHoldCount = (holdGen: number): ExpectHold => async (tx, itemId) => {
+  if ((await tx.discoverEvent.count({ where: { itemId, kind: 'hold' } })) !== holdGen) {
+    throw new DiscoverError('changed', 409, 'The hold changed since you looked. Look again.');
+  }
+};
 
 // A hold or a release whose step committed and whose follow-up (bringing the items it reached in line) failed afterwards: the move stands, the
 // caller must not report it as failed or ask for it again. The error is still raised, unchanged, for the callers that only ask again.
@@ -1190,7 +1202,7 @@ export async function reviewableListing(tx: Db, itemId: string, ownerId: string)
  * item, not on the version the listing names: Universe's tool should say so. Logged with who did it. Returns whether the listing it was asked
  * about is held now.
  */
-export async function holdListing(listingId: string, reason: NeedsChangesReason, adminId: string, now: Date = new Date(), record?: RecordCaseAction): Promise<boolean> {
+export async function holdListing(listingId: string, reason: NeedsChangesReason, adminId: string, now: Date = new Date(), record?: RecordCaseAction, expect?: ExpectHold): Promise<boolean> {
   if (!isNeedsChangesReason(reason)) throw new DiscoverError('invalid_reason', 422, 'That is not a reason Discover knows.');
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
@@ -1199,12 +1211,13 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
     await lockSubject(tx, ref);
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing) throw new DiscoverError('not_found', 404, 'Not found.');
+    await expect?.(tx, listing.itemId);
     const item = await tx.discoverItem.update({ where: { id: listing.itemId }, data: { universeHold: reason } });
     await rememberHold(tx, ref, reason);
-    await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, reason } } });
+    const event = await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, reason } } });
     // The published version (if any) is held now, in this step
     await reconcileDiscover(tx, ref, { now, actorId: adminId });
-    await record?.(tx);
+    await record?.(tx, event);
     const after = await tx.discoverListing.findUnique({ where: { id: listingId } });
     return after?.state === 'needs_changes';
   });
@@ -1219,7 +1232,7 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
  * lifts the hold that original left behind (the only way to lift it). Items the hold reached (copies, same-content Bricks) are brought in line
  * too, whatever this call answers, so asking again after a failure finishes the job.
  */
-export async function releaseHold(listingId: string, adminId: string, askedNow?: Date, record?: RecordCaseAction, expect?: RecordCaseAction): Promise<boolean> {
+export async function releaseHold(listingId: string, adminId: string, askedNow?: Date, record?: RecordCaseAction, expect?: ExpectHold): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
   const ref = refOf(found.item);
@@ -1252,7 +1265,7 @@ class WidenRelease extends Error {
   }
 }
 
-async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, askedNow: Date | undefined, widened: string[], liftedRows: Array<{ kind: string; key: string }>, settled: (at: Date) => void, record?: RecordCaseAction, expect?: RecordCaseAction): Promise<boolean> {
+async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, askedNow: Date | undefined, widened: string[], liftedRows: Array<{ kind: string; key: string }>, settled: (at: Date) => void, record?: RecordCaseAction, expect?: ExpectHold): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     liftedRows.length = 0;
     await lockSubject(tx, ref);
@@ -1264,7 +1277,7 @@ async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, ask
     if (!listing) return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
     // What the caller says it looked at is still what is there, under the lock and before anything is written (a release for a hold that is not the one it saw changes nothing)
-    await expect?.(tx);
+    await expect?.(tx, item.id);
     // Holds that reach it from an item that no longer exists: nobody else can lift those
     const orphansOf = async (): Promise<ReachingHold[]> => {
       const found: ReachingHold[] = [];
@@ -1479,8 +1492,10 @@ export async function reviewHoldSource(itemId: string) {
   if (!sourceId) return null;
   const origin = await prisma.discoverItem.findUnique({
     where: itemWhere({ kind: ref.kind, id: sourceId }),
-    select: { universeHold: true, listings: { select: { id: true, shownTitle: true }, orderBy: { updatedAt: 'desc' }, take: 1 } },
+    select: { id: true, universeHold: true, listings: { select: { id: true, shownTitle: true }, orderBy: { updatedAt: 'desc' }, take: 1 } },
   });
   if (!origin) return 'orphan' as const;
-  return origin.universeHold ? origin.listings[0] ?? null : null;
+  const listing = origin.universeHold ? origin.listings[0] : null;
+  // holdGen: what the inspection panel saw of that hold, sent back with the release (see expectHoldCount)
+  return listing ? { ...listing, holdGen: await prisma.discoverEvent.count({ where: { itemId: origin.id, kind: 'hold' } }) } : null;
 }

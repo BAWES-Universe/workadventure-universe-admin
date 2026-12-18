@@ -76,6 +76,10 @@ describe('Apps on a migrated database with no PostHog key', () => {
     expect(report.limits.outOfOrder).toEqual({ impressions: OPEN_ROWS_PER_MINUTE, receipt: false, secondPath: OPEN_ROWS_PER_MINUTE, nextMinute: 1 });
   });
 
+  it('keeps one save fact per member and App version however often they save it again, inside the minute\'s budget', () => {
+    expect(report.limits.saved).toEqual({ afterRepeats: 1, twoMembers: 2, anotherVersion: 1, template: 1, minuteBudget: OPEN_ROWS_PER_MINUTE });
+  });
+
   it('holds a receipt that would create an opening row to the opening budget, and still updates a stored one', () => {
     expect(report.limits.receiptCap).toEqual({ created: false, stored: true, rows: OPEN_ROWS_PER_MINUTE });
   });

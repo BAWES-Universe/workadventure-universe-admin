@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import type { ArtifactEvent } from './events';
 
@@ -120,6 +120,12 @@ function sweepSometimes(): void {
   void sweepFacts().catch(() => undefined);
 }
 
+/** The same member's save of the same App version is the same fact: a key derived from them, shaped like the ids made elsewhere. */
+function saveFactId(action: string, artifactId: string, version: number, userId: string): string {
+  const hex = createHash('sha256').update(['save', action, artifactId, version, userId].join('\0')).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 /** Called after the response. The viewer is always the Orbit account, never a guest identifier or a Brick id. */
 export async function recordFact(event: ArtifactEvent, userId: string | null, occurredAt: number, via?: Pool): Promise<void> {
   if (!('artifactId' in event)) return;
@@ -134,10 +140,24 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
       if (event.action === 'star' || event.action === 'made') {
         if (!userId) return;
         const action = event.action === 'made' ? 'template_use' : template ? 'template_star' : 'star';
+        if (action === 'template_use') {
+          await write(
+            `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [randomUUID(), action, ...base], undefined, via,
+          );
+          return;
+        }
+        // A save is something a member can undo and do again: the fact is one per member and App version whatever the number of times they
+        // save it (the key is derived, so removing and saving again finds it), and a minute's worth of them is bounded like openings are.
         await write(
           `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [randomUUID(), action, ...base], undefined, via,
+           SELECT $1::text, $2::text, $3::text, $4::int, $5::text, $6::timestamp
+             WHERE (SELECT count(*) FROM artifact_facts
+                     WHERE artifact_id = $3 AND version = $4 AND action = $2
+                       AND occurred_at >= date_trunc('minute', $6::timestamp) AND occurred_at < date_trunc('minute', $6::timestamp) + interval '1 minute') < $7::int
+           ON CONFLICT (id) DO NOTHING`,
+          [saveFactId(action, event.artifactId, event.version, userId), action, ...base, OPEN_ROWS_PER_MINUTE], lockOf(event.artifactId, event.version), via,
         );
         return;
       }

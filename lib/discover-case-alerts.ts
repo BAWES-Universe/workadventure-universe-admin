@@ -24,24 +24,42 @@ function alertAdmin(number: number) {
 
 /**
  * Deliver a newly opened case or sweep overdue ones. Only the case number is even SELECTed.
- * The claim lasts through the flush, so two Orbit processes cannot send the same reminder together.
+ * A listing sends ONE alert in an escalation interval, whatever number of cases it has open: its alerts are claimed under a lock of the
+ * listing, the oldest due case sends, and the others (still due) wait until no case of the listing has alerted within the interval.
+ * The claim lasts through the flush, so two Orbit processes cannot send for the same listing together.
  * If the handoff fails, the transaction rolls back and the next sweep can pick it up.
  */
 export async function alertCases(now = new Date(), only?: number): Promise<number> {
   return prisma.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<Array<{ number: number }>>(Prisma.sql`
-      SELECT "number" FROM "discover_cases"
+    const due = await tx.$queryRaw<Array<{ listingId: string }>>(Prisma.sql`
+      SELECT DISTINCT "listing_id" AS "listingId" FROM "discover_cases"
       WHERE "closed_at" IS NULL AND "acknowledged_at" IS NULL AND "next_alert_at" <= ${now}
         ${only === undefined ? Prisma.empty : Prisma.sql`AND "number" = ${only}`}
-      ORDER BY "next_alert_at", "number" LIMIT ${sweepLimits.batch}
-      FOR UPDATE SKIP LOCKED`);
-    if (!rows.length) return 0;
-    await tellSentry(() => rows.forEach(({ number }) => alertAdmin(number)));
+      ORDER BY "listing_id" LIMIT ${sweepLimits.batch}`);
+    const send: number[] = [];
+    for (const { listingId } of due) {
+      // Taken in one order (listing ids sorted), so two sweeps cannot wait for each other
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover-alert-on:' + listingId}))`;
+      // Looked at again under the lock: the case is still due and open, and no other case of this listing alerted within the interval
+      const [pick] = await tx.$queryRaw<Array<{ number: number }>>(Prisma.sql`
+        SELECT c."number" FROM "discover_cases" c
+        WHERE c."listing_id" = ${listingId} AND c."closed_at" IS NULL AND c."acknowledged_at" IS NULL AND c."next_alert_at" <= ${now}
+          ${only === undefined ? Prisma.empty : Prisma.sql`AND c."number" = ${only}`}
+          AND NOT EXISTS (
+            SELECT 1 FROM "discover_cases" s
+            WHERE s."listing_id" = c."listing_id" AND s."number" <> c."number" AND s."closed_at" IS NULL AND s."acknowledged_at" IS NULL
+              AND s."alerted_at" > ${new Date(now.getTime() - ESCALATION_MS)})
+        ORDER BY c."next_alert_at", c."number" LIMIT 1
+        FOR UPDATE OF c SKIP LOCKED`);
+      if (pick) send.push(pick.number);
+    }
+    if (!send.length) return 0;
+    await tellSentry(() => send.forEach(alertAdmin));
     await tx.discoverCase.updateMany({
-      where: { number: { in: rows.map((row) => row.number) } },
-      data: { nextAlertAt: new Date(now.getTime() + ESCALATION_MS) },
+      where: { number: { in: send } },
+      data: { alertedAt: now, nextAlertAt: new Date(now.getTime() + ESCALATION_MS) },
     });
-    return rows.length;
+    return send.length;
   }, ALERT_TRANSACTION_OPTIONS);
 }
 

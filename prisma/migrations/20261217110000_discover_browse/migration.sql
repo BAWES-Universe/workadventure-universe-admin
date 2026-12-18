@@ -39,6 +39,8 @@ CREATE TABLE "discover_cases" (
     "text" VARCHAR(300),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "next_alert_at" TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP,
+    -- When an alert for this case was last sent: a listing sends one alert for all its open cases in an escalation interval.
+    "alerted_at" TIMESTAMP(3),
     "held_at" TIMESTAMP(3),
     "review_at" TIMESTAMP(3),
     "acknowledged_at" TIMESTAMP(3),
@@ -52,6 +54,7 @@ CREATE TABLE "discover_cases" (
 CREATE INDEX "discover_cases_next_alert_at_number_idx" ON "discover_cases" ("next_alert_at", "number");
 CREATE INDEX "discover_cases_item_id_held_at_idx" ON "discover_cases" ("item_id", "held_at");
 CREATE INDEX "discover_cases_closed_at_number_idx" ON "discover_cases" ("closed_at", "number");
+CREATE INDEX "discover_cases_listing_id_idx" ON "discover_cases" ("listing_id");
 -- One open report per person and listing, whatever the application does. A closed case frees the slot.
 CREATE UNIQUE INDEX "discover_cases_open_reporter_listing_key" ON "discover_cases" ("reporter_id", "listing_id")
     WHERE "closed_at" IS NULL AND "reporter_id" IS NOT NULL;

@@ -5,6 +5,7 @@ import * as Sentry from '@sentry/nextjs';
 import { POST as report } from '@/app/api/discover/report/route';
 import { POST as review } from '@/app/api/discover/review/route';
 import { GET, PATCH } from '@/app/api/admin/discover/cases/route';
+import { DELETE as lift } from '@/app/api/admin/discover/listings/[id]/hold/route';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileMissing } from '@/lib/discover';
@@ -211,7 +212,7 @@ db('Pages on Discover private cases', () => {
     expect(appeal).toMatchObject({ reason: 'review', reporterId: null, text: null });
     expect(await read(number)).toMatchObject({ closedAt: expect.any(Date), reviewAt: null });
     expect((await (await list()).json()).cases).toContainEqual(expect.objectContaining({
-      number: appeal.number, source: { id: original.listingId, shownTitle: title }, held: false,
+      number: appeal.number, source: { id: original.listingId, shownTitle: title, holdGen: 1 }, held: false,
     }));
     expect((await change(appeal.number, 'release', appeal.reviewAt!.toISOString())).status).toBe(404);
     expect((await discoverStatus(original.ref)).held).toBe(true);
@@ -361,7 +362,17 @@ db('Pages on Discover private cases', () => {
     expect((await discoverStatus(ref)).held).toBe(true);
     expect(await read(number)).toMatchObject({ closedAt: null });
     expect(await holdsOf(itemId)).toBe(released); // nothing was written
-    // A tab that looked again lifts it.
+    // Even a tab that looked again cannot lift it through this case: the case is about the hold that was lifted, not the one there is now. The
+    // queue no longer offers Release for it (held is false), only Hold and Close.
+    const fresh = (await (await list()).json()).cases.find((row: { number: number }) => row.number === number);
+    expect(fresh).toMatchObject({ held: false, heldAt: expect.any(String) });
+    const again = await change(number, 'release');
+    expect(again.status).toBe(409);
+    expect((await discoverStatus(ref)).held).toBe(true);
+    expect(await holdsOf(itemId)).toBe(released);
+    // Holding through the case makes the case about that hold, and then it can lift it.
+    expect((await change(number, 'hold')).status).toBe(200);
+    expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toMatchObject({ held: true });
     expect((await change(number, 'release')).status).toBe(200);
     expect((await discoverStatus(ref)).held).toBeUndefined();
   });
@@ -422,6 +433,153 @@ db('Pages on Discover private cases', () => {
     expect((await discoverStatus(original.ref)).held).toBe(true);
     // Lists check every hold themselves, so the copy is off Discover whatever the follow-up did.
     expect((await listOnDiscover({ shelf: 'new' })).items.some((row) => row.listingId === copy.listingId)).toBe(false);
+  });
+
+  it('releases the source hold only if it is still the hold the inspection panel showed', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    const { number } = await send(original.listingId);
+    expect((await change(number, 'hold')).status).toBe(200);
+    expect((await change(number, 'close')).status).toBe(200);
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    const panel = async () => (await (await list()).json()).cases.find((row: { itemId: string }) => row.itemId === copy.itemId).source;
+    const shown = await panel();
+    expect(shown).toEqual({ id: original.listingId, shownTitle: title, holdGen: await holdsOf(original.itemId) });
+    const lifting = (listingId: string, holdGen?: number | string) => lift(
+      new NextRequest('https://orbit.example.test/api/admin/discover/listings/' + listingId + '/hold' + (holdGen === undefined ? '' : '?holdGen=' + holdGen), { method: 'DELETE' }),
+      { params: Promise.resolve({ id: listingId }) },
+    );
+    // Another admin lifts that hold and sets a new one while the panel is open.
+    expect(await releaseHold(original.listingId, huda.id)).toBe(true);
+    await ready(original.itemId, false, new Date(Date.now() + 3_600_000));
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    const events = await holdsOf(original.itemId);
+    const refused = await lifting(original.listingId, shown.holdGen);
+    expect(refused.status).toBe(409);
+    expect((await discoverStatus(original.ref)).held).toBe(true);
+    expect(await holdsOf(original.itemId)).toBe(events);
+    expect((await lifting(original.listingId, 'x')).status).toBe(400);
+    // Looking again shows the hold there is, and that one is lifted.
+    const again = await panel();
+    expect(again.holdGen).toBe(events);
+    expect((await lifting(original.listingId, again.holdGen)).status).toBe(200);
+    expect((await discoverStatus(original.ref)).held).toBeUndefined();
+  });
+
+  it('refuses a Hold from a tab that read the case before another tool changed the item', async () => {
+    const { ref, itemId, listingId } = await page();
+    const { number } = await send(listingId);
+    const tab = { holdGen: await holdsOf(itemId) };
+    expect(await holdListing(listingId, 'does_not_load', huda.id)).toBe(true); // the listing tool changes nothing on the case
+    const events = await holdsOf(itemId);
+    const refused = await change(number, 'hold', tab);
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: 'changed' });
+    expect(await holdsOf(itemId)).toBe(events);
+    expect(await read(number)).toMatchObject({ heldAt: null, acknowledgedAt: null });
+    expect(JSON.stringify(await readArtifactDiscover(ref.id, viewer(sara)))).toContain('does_not_load');
+    // A tab that looked again holds, and the case is about that hold.
+    expect((await change(number, 'hold')).status).toBe(200);
+    expect(await read(number)).toMatchObject({ heldAt: expect.any(Date) });
+    expect(JSON.stringify(await readArtifactDiscover(ref.id, viewer(sara)))).not.toContain('does_not_load');
+  });
+
+  it('treats an open appeal as a new request when the item was held again, and alerts for it', async () => {
+    const { itemId, listingId } = await page();
+    expect(await holdListing(listingId, 'policy', huda.id)).toBe(true); // no case
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    const first = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    await prisma.discoverCase.update({ where: { number: first.number }, data: { acknowledgedAt: new Date(), nextAlertAt: null } }); // a moderator saw it
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    expect(await read(first.number)).toMatchObject({ reviewAt: first.reviewAt, acknowledgedAt: expect.any(Date) }); // same hold: the same request
+    // The hold is lifted and set again by the listing tool, which does not touch the appeal.
+    expect(await releaseHold(listingId, huda.id)).toBe(true);
+    await ready(itemId, false, new Date(Date.now() + 3_600_000));
+    expect(await holdListing(listingId, 'policy', huda.id)).toBe(true);
+    warn.mockClear();
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    const second = await read(first.number);
+    expect(second.reviewAt!.getTime()).toBeGreaterThan(first.reviewAt!.getTime());
+    expect(second).toMatchObject({ acknowledgedAt: null, closedAt: null, nextAlertAt: expect.any(Date) });
+    expect(second.heldAt!.getTime()).toBeGreaterThan(first.heldAt!.getTime());
+    expect(warn).toHaveBeenCalledWith('Discover case #' + first.number);
+    expect(await prisma.discoverCase.count({ where: { itemId } })).toBe(1);
+    // Another tap for the same hold is still a retry.
+    warn.mockClear();
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    expect(await read(first.number)).toMatchObject({ reviewAt: second.reviewAt });
+    expect(warn).not.toHaveBeenCalled();
+    // The queue offers Release for it: the case is about the hold there is.
+    expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === first.number)).toMatchObject({ held: true });
+  });
+
+  it('serializes a review request with a report being written for the same listing', async () => {
+    const { itemId, listingId } = await page();
+    const first = await send(listingId);
+    expect((await change(first.number, 'hold')).status).toBe(200);
+    expect((await change(first.number, 'close')).status).toBe(200);
+    expect(await releaseHold(listingId, huda.id)).toBe(true);
+    await ready(itemId, false, new Date(Date.now() + 3_600_000));
+    expect(await holdListing(listingId, 'policy', huda.id)).toBe(true);
+    // The same person's new report is being written (not committed) when the maker asks.
+    let inserted!: () => void;
+    let commit!: () => void;
+    const written = new Promise<void>((resolve) => (inserted = resolve));
+    const gate = new Promise<void>((resolve) => (commit = resolve));
+    const writer = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover-report-on:' + listingId}))`;
+      await tx.discoverCase.create({ data: { itemId, listingId, reporterId: omar.id, reason: 'scam', text: note } });
+      inserted();
+      await gate;
+    });
+    await written;
+    const asking = review(game({ itemId }, sara));
+    // Wait until it is queued behind the report (or, without the lock, behind the report's index entry)
+    for (let wait = 0; wait < 30; wait++) {
+      const [{ n }] = await prisma.$queryRaw<Array<{ n: number }>>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()`;
+      if (n) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    commit();
+    await writer;
+    const response = await asking;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ requested: true });
+    const open = await prisma.discoverCase.findMany({ where: { itemId, closedAt: null }, orderBy: { number: 'asc' } });
+    expect(open.map((row) => [row.reason, row.reporterId])).toEqual([['scam', omar.id], ['review', null]]);
+    expect(await read(first.number)).toMatchObject({ closedAt: expect.any(Date), reviewAt: null });
+  });
+
+  it('sends one alert for a listing in an escalation interval, whatever number of cases is due, and the others wait for the next', async () => {
+    const { listingId } = await page();
+    const first = await send(listingId);
+    const second = await (async () => {
+      expect((await report(game({ listingId, reason: 'other' }, huda))).status).toBe(200);
+      return prisma.discoverCase.findFirstOrThrow({ where: { listingId, reporterId: huda.id } });
+    })();
+    // Every other open case is out of the way, so a sweep counts only this listing.
+    await prisma.discoverCase.updateMany({ where: { closedAt: null, listingId: { not: listingId } }, data: { acknowledgedAt: new Date() } });
+    const due = new Date(Date.now() + 60_000);
+    const makeDue = () => prisma.discoverCase.updateMany({ where: { listingId }, data: { nextAlertAt: new Date(due.getTime() - 1000), alertedAt: null, acknowledgedAt: null } });
+    await makeDue();
+    warn.mockClear();
+    expect(await alertCases(due)).toBe(1);
+    expect(warn.mock.calls).toEqual([['Discover case #' + first.number]]);
+    // The other is still due, and is not sent while its listing has had an alert in the interval.
+    expect(await alertCases(new Date(due.getTime() + 1000))).toBe(0);
+    expect((await read(second.number)).nextAlertAt!.getTime()).toBeLessThan(due.getTime());
+    expect(await alertCases(new Date(due.getTime() + ESCALATION_MS))).toBe(1);
+    expect(warn.mock.calls[1]).toEqual(['Discover case #' + second.number]);
+    // Two processes that find both due together send one.
+    await makeDue();
+    warn.mockClear();
+    const together = await Promise.all([alertCases(due), alertCases(due)]);
+    expect(together.sort()).toEqual([0, 1]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    // A case of its own listing's interval does not hold back another listing, or its own reopened request.
+    const other = await page();
+    const alone = await send(other.listingId);
+    expect(await alertCases(new Date(due.getTime() + 2000), alone.number)).toBe(0); // alerted when it was reported, not due again yet
   });
 
   it('opens a case of its own when the maker asks for a review and the old case cannot come back beside the reporter\'s newer one', async () => {

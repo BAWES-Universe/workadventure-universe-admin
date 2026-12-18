@@ -76,7 +76,7 @@ describe('Pages on Discover', () => {
   });
 
   it('requires a separate inspection of the original to release a hold that reached a copy', async () => {
-    const source = { id: 'source-id', shownTitle: 'Original quiz' };
+    const source = { id: 'source-id', shownTitle: 'Original quiz', holdGen: 3 };
     mockFetch.mockResolvedValueOnce(ok({ cases: [{ ...row, source }], next: null }))
       .mockResolvedValueOnce(ok({ released: true }))
       .mockResolvedValueOnce(ok({ cases: [], next: null }));
@@ -88,7 +88,22 @@ describe('Pages on Discover', () => {
     expect(screen.getByText(source.id)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Release' }));
     expect(await screen.findByText('No open cases.')).toBeTruthy();
-    expect(mockFetch.mock.calls[1]).toEqual(['/api/admin/discover/listings/source-id/hold', { method: 'DELETE' }]);
+    expect(mockFetch.mock.calls[1]).toEqual(['/api/admin/discover/listings/source-id/hold?holdGen=3', { method: 'DELETE' }]);
+  });
+
+  it('reads the list again, with no error, when the hold the panel showed was replaced before Release', async () => {
+    const source = { id: 'source-id', shownTitle: 'Original quiz', holdGen: 3 };
+    mockFetch.mockResolvedValueOnce(ok({ cases: [{ ...row, source }], next: null }))
+      .mockResolvedValueOnce({ ok: false, status: 409 })
+      .mockResolvedValueOnce(ok({ cases: [{ ...row, source: { ...source, holdGen: 5 } }], next: null }));
+    render(<DiscoverCasesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: source.shownTitle }));
+    fireEvent.click(screen.getByRole('button', { name: 'Release' }));
+    // Back at the list, showing the hold as it is now; the next Release carries that one.
+    fireEvent.click(await screen.findByRole('button', { name: source.shownTitle }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(mockFetch.mock.calls[1][0]).toBe('/api/admin/discover/listings/source-id/hold?holdGen=3');
+    expect(mockFetch).toHaveBeenCalledTimes(3);
   });
 
   it('pages in Arabic, then drops the inbox immediately if a close is refused', async () => {

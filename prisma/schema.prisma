@@ -5424,6 +5424,7 @@ model DiscoverCase {
   text           String?   @db.VarChar(300)
   createdAt      DateTime  @default(now()) @map("created_at")
   nextAlertAt    DateTime? @default(now()) @map("next_alert_at")
+  alertedAt      DateTime? @map("alerted_at")
   heldAt         DateTime? @map("held_at")
   reviewAt       DateTime? @map("review_at")
   acknowledgedAt DateTime? @map("acknowledged_at")
@@ -5433,6 +5434,7 @@ model DiscoverCase {
   @@index([nextAlertAt, number])
   @@index([itemId, heldAt])
   @@index([closedAt, number])
+  @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
 }
