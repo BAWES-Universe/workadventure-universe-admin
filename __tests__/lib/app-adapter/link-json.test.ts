@@ -63,8 +63,21 @@ describe('evidence for a single App use', () => {
     }
   });
 
+  const stream = (body: string) => answer(body, 200, 'text/event-stream; charset=utf-8');
+
+  it.each(['\n', '\r\n', '\r'])('requires a blank line to finish an SSE reply with %p line endings', (eol) => {
+    const progress = `data: {"jsonrpc":"2.0","method":"notifications/progress"}${eol}${eol}`;
+    const data = 'data: ' + JSON.stringify(reply);
+    const complete = data + eol + eol;
+    expect(linkEvidence(stream(progress + complete), 7)).toEqual(ok);
+    expect(linkEvidence(stream(complete + ': keepalive'), 7)).toEqual(ok);
+    for (const tail of [data, data + eol]) {
+      expect(linkEvidence(stream(progress + tail), 7)).toEqual(pending);
+      expect(linkEvidence(stream(complete + tail), 7)).toEqual(pending);
+    }
+  });
+
   it('requires exactly one matching event in an SSE stream, ignoring other requests and notifications', () => {
-    const stream = (body: string) => answer(body, 200, 'text/event-stream; charset=utf-8');
     const other = 'data: ' + JSON.stringify({ ...reply, id: 8 }) + '\r\n\r\n';
     const notification = 'data: {"jsonrpc":"2.0","method":"progress"}\n\n';
     const match = 'event: message\ndata: ' + JSON.stringify(reply).replace(',"id"', ',\ndata: "id"') + '\n\n';
@@ -72,5 +85,8 @@ describe('evidence for a single App use', () => {
     expect(linkEvidence(stream(other + notification), 7)).toEqual(pending);
     expect(linkEvidence(stream(match + match), 7)).toEqual(pending);
     expect(linkEvidence(stream(match + 'data: {'), 7)).toEqual(pending);
+    expect(linkEvidence(stream(match + 'data: {\n\n'), 7)).toEqual(pending);
+    expect(linkEvidence(stream('data:\n\n' + match), 7)).toEqual(pending);
+    expect(linkEvidence(stream(match + notification.trimEnd()), 7)).toEqual(pending);
   });
 });

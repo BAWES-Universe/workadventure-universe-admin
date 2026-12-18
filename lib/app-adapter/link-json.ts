@@ -56,11 +56,16 @@ function matchedReply(answer: LinkAnswer, id: unknown): Record<string, unknown> 
     return message && message.id === id ? message : null;
   }
   let matched: Record<string, unknown> | null = null;
-  for (const frame of answer.body.replace(/\r\n?/g, '\n').split('\n\n')) {
+  const frames = answer.body.replace(/\r\n?/g, '\n').split('\n\n');
+  // Only a blank line dispatches an SSE event. Even valid JSON in the unfinished tail may have more data
+  // coming, including a conflicting reply. A trailing keepalive comment carries no data.
+  const isData = (line: string) => line === 'data' || line.startsWith('data:');
+  if (frames.pop()?.split('\n').some(isData)) return null;
+  for (const frame of frames) {
     // A single SSE event may span several data fields. Never inspect JSON embedded in tool output.
-    const data = frame.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5)).join('\n');
-    if (!data) continue;
-    const message = attempt(data);
+    const fields = frame.split('\n').filter(isData);
+    if (!fields.length) continue;
+    const message = attempt(fields.map((line) => line.slice(5)).join('\n'));
     if (!message) return null;
     if (message.id !== id) continue;
     if (matched) return null;
