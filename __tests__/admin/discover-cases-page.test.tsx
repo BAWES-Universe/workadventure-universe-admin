@@ -14,7 +14,7 @@ jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => mock
 const url = '/api/admin/discover/cases';
 const row = {
   number: 8, title: 'Pixel Quiz', reason: 'scam', createdAt: '2026-12-17T09:00:00Z',
-  text: 'Private note', reporterId: 'made-up-id', held: false, reviewAt: null,
+  text: 'Private note', reporterId: 'made-up-id', held: false, reviewAt: null, heldAt: null, holdGen: 0,
 };
 const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
 const route = '/admin/discover/cases';
@@ -38,9 +38,10 @@ describe('Pages on Discover', () => {
 
   it('shows the private case and acts on its number, never sending text or the reporter back', async () => {
     const reviewAt = '2026-12-17T10:00:00.000Z';
+    const heldAt = '2026-12-17T10:05:00.000Z';
     mockFetch.mockResolvedValueOnce(ok({ cases: [row], next: null }))
       .mockResolvedValueOnce(ok({ handled: true }))
-      .mockResolvedValueOnce(ok({ cases: [{ ...row, held: true, reviewAt }], next: null }))
+      .mockResolvedValueOnce(ok({ cases: [{ ...row, held: true, reviewAt, heldAt, holdGen: 1 }], next: null }))
       .mockResolvedValueOnce(ok({ handled: true }))
       .mockResolvedValueOnce(ok({ cases: [], next: null }));
     render(<DiscoverCasesPage />);
@@ -50,10 +51,28 @@ describe('Pages on Discover', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Hold' }));
     const release = await screen.findByRole('button', { name: 'Release' });
     expect(screen.getByText(/Maker asked for a review/)).toBeTruthy();
-    expect(mockFetch.mock.calls[1]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'hold', number: 8, reviewAt: null }) }]);
+    expect(mockFetch.mock.calls[1]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'hold', number: 8, reviewAt: null, heldAt: null, holdGen: 0 }) }]);
     fireEvent.click(release);
     expect(await screen.findByText('No open cases.')).toBeTruthy();
-    expect(mockFetch.mock.calls[3]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'release', number: 8, reviewAt }) }]);
+    expect(mockFetch.mock.calls[3]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'release', number: 8, reviewAt, heldAt, holdGen: 1 }) }]);
+  });
+
+  it('shows no reason when the server redacted it, and reads the list again when the case changed under this tab', async () => {
+    for (const status of [404, 409]) {
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValueOnce(ok({ cases: [{ ...row, reason: null, text: null, reporterId: null }], next: null }))
+        .mockResolvedValueOnce({ ok: false, status })
+        .mockResolvedValueOnce(ok({ cases: [{ ...row, reason: null, text: null, reporterId: null, held: true, heldAt: '2026-12-17T10:05:00.000Z', holdGen: 1 }], next: null }));
+      const { unmount } = render(<DiscoverCasesPage />);
+      await screen.findByRole('button', { name: 'Hold' });
+      expect(screen.queryByText('It tricks people (fake sign-in, scam)')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+      // Not an error screen: what the server says the case is now
+      expect(await screen.findByRole('button', { name: 'Release' })).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      unmount();
+    }
   });
 
   it('requires a separate inspection of the original to release a hold that reached a copy', async () => {
@@ -86,7 +105,7 @@ describe('Pages on Discover', () => {
       expect(mockFetch.mock.calls[1][0]).toBe(url + '?before=8');
       fireEvent.click(screen.getAllByRole('button', { name: 'إغلاق' })[1]);
       await waitFor(() => expect(mockReplace).toHaveBeenCalledWith('/admin'));
-      expect(JSON.parse(mockFetch.mock.calls[2][1].body)).toEqual({ action: 'close', number: 7, reviewAt: null });
+      expect(JSON.parse(mockFetch.mock.calls[2][1].body)).toEqual({ action: 'close', number: 7, reviewAt: null, heldAt: null, holdGen: 0 });
       expect(screen.queryByText('Private note')).toBeNull();
     } finally {
       language.mockRestore();

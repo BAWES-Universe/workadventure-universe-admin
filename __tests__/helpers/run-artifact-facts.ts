@@ -66,6 +66,24 @@ async function volumeLimits(pool: Pool, workers: { url: string } | null) {
   await recordOpen(opening({ viewer: 'guest', userId: null, surface: 'public', openedAt: at }));
   const otherApp = await rows("artifact_id = 'app' AND occurred_at = $1", new Date(at).toISOString());
 
+  // The budget is the minute on the clock, whatever order the writes commit in: 120 rows made for the END of a minute, then one for an EARLIER
+  // moment of the same minute (a write that was held up), is the 121st of that minute and is not stored. The same for each way a row is made.
+  const minute = Math.floor((now() - 5 * 3_600_000) / 60_000) * 60_000;
+  const late = { artifactId: 'other', version: 3 };
+  const lateRows = (where: string) => rows(`artifact_id = 'other' AND version = 3 AND ${where} AND occurred_at >= $1 AND occurred_at < $2`, new Date(minute).toISOString(), new Date(minute + 60_000).toISOString());
+  const impression = (openedAt: number) => recordFact({ name: 'discover_activity', ...late, kind: 'artifact', action: 'impression' }, null, openedAt);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE; i++) await impression(minute + 50_000 + i);
+  await impression(minute + 10_000);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE; i++) await recordOpen(opening({ ...late, version: 1, viewer: 'guest', userId: null, surface: 'public', openedAt: minute + 50_000 + i }));
+  await recordOpen(opening({ ...late, version: 1, viewer: 'guest', userId: null, surface: 'public', openedAt: minute + 10_000 }));
+  const received = await acceptRender(opening({ ...late, version: 1, viewer: 'guest', userId: null, surface: 'public', openedAt: minute + 20_000 }));
+  const outOfOrder = {
+    impressions: await lateRows("action = 'impression'"),
+    receipt: received,
+    secondPath: await rows("artifact_id = 'other' AND version = 1 AND action = 'open' AND occurred_at >= $1 AND occurred_at < $2", new Date(minute).toISOString(), new Date(minute + 60_000).toISOString()),
+    nextMinute: await (async () => { await impression(minute + 61_000); return rows("artifact_id = 'other' AND version = 3 AND action = 'impression' AND occurred_at >= $1", new Date(minute + 60_000).toISOString()); })(),
+  };
+
   // A receipt that would CREATE an opening row is held to the same budget; one whose opening row is stored is only updated, whatever the budget.
   const longAgo = now() - 3 * 3_600_000;
   const guestOpen = (values: Partial<Opening> = {}) => opening({ viewer: 'guest', userId: null, surface: 'public', version: 2, openedAt: longAgo, ...values });
@@ -110,7 +128,7 @@ async function volumeLimits(pool: Pool, workers: { url: string } | null) {
   const named = await rows("user_id = 'extra2'");
   const erased = await eraseFactsOfPerson('extra2');
   const erasure = { named, erased, left: await rows("user_id = 'extra2'"), others: await rows("user_id = 'extra'") };
-  return { flooded, nextMinute, otherApp, receiptCap, anonymous, guestRenders, account, retention, erasure, race: workers ? await races(pool, workers.url) : null };
+  return { flooded, outOfOrder, nextMinute, otherApp, receiptCap, anonymous, guestRenders, account, retention, erasure, race: workers ? await races(pool, workers.url) : null };
 }
 
 // Separate Orbit workers, each with its own connection, all at once. The shared limits must hold across them: a check and the write

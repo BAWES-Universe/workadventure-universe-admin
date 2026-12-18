@@ -1154,6 +1154,21 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
 /** A moderator action and its private case transition must either both commit or both roll back. */
 type RecordCaseAction = (tx: Db) => Promise<void>;
 
+// A hold or a release whose step committed and whose follow-up (bringing the items it reached in line) failed afterwards: the move stands, the
+// caller must not report it as failed or ask for it again. The error is still raised, unchanged, for the callers that only ask again.
+const raisedAfterCommit = new WeakSet<object>();
+export function committedBeforeFailure(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && raisedAfterCommit.has(error);
+}
+async function afterCommit<T>(follow: Promise<T>): Promise<T> {
+  try {
+    return await follow;
+  } catch (error) {
+    if (typeof error === 'object' && error !== null) raisedAfterCommit.add(error);
+    throw error;
+  }
+}
+
 /** Serialize the maker's request with a hold/release. A failed check is not a human hold. */
 export async function reviewableListing(tx: Db, itemId: string, ownerId: string): Promise<string | null> {
   const where = { id: itemId, OR: [{ artifact: { ownerId } }, { brickTemplate: { makerId: ownerId } }] };
@@ -1194,7 +1209,7 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
     return after?.state === 'needs_changes';
   });
   // The copies of a page and the templates with the same content are held in steps of their own
-  await reachOthers(ref, now, adminId);
+  await afterCommit(reachOthers(ref, now, adminId));
   return held;
 }
 
@@ -1204,7 +1219,7 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
  * lifts the hold that original left behind (the only way to lift it). Items the hold reached (copies, same-content Bricks) are brought in line
  * too, whatever this call answers, so asking again after a failure finishes the job.
  */
-export async function releaseHold(listingId: string, adminId: string, askedNow?: Date, record?: RecordCaseAction): Promise<boolean> {
+export async function releaseHold(listingId: string, adminId: string, askedNow?: Date, record?: RecordCaseAction, expect?: RecordCaseAction): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
   const ref = refOf(found.item);
@@ -1216,7 +1231,7 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
   let released: boolean | null = null;
   for (let attempt = 0; released === null; attempt++) {
     try {
-      released = await releaseOnce(ref, listingId, adminId, askedNow, widened, liftedRows, (at) => (releasedAt = at), record);
+      released = await releaseOnce(ref, listingId, adminId, askedNow, widened, liftedRows, (at) => (releasedAt = at), record, expect);
     } catch (error) {
       if (!(error instanceof WidenRelease)) throw error;
       if (attempt >= 4) throw new DiscoverError('busy', 409, 'Holds are being changed at this moment: try again.');
@@ -1225,7 +1240,7 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
   }
   // Items the hold reached are brought in line too, whatever this call answers, so asking again after a failure finishes the job. A release that
   // released something raises a failure of that (the caller asks again); one that released nothing answers "not released" whatever the look finds
-  if (released) await reachOthers(ref, releasedAt, adminId, liftedRows);
+  if (released) await afterCommit(reachOthers(ref, releasedAt, adminId, liftedRows));
   else await reachOthers(ref, releasedAt, adminId, liftedRows).catch((error) => console.error('[Discover] Could not bring the items a hold reached in line after a release that released nothing:', error instanceof Error ? error.message : 'unknown'));
   return released;
 }
@@ -1237,7 +1252,7 @@ class WidenRelease extends Error {
   }
 }
 
-async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, askedNow: Date | undefined, widened: string[], liftedRows: Array<{ kind: string; key: string }>, settled: (at: Date) => void, record?: RecordCaseAction): Promise<boolean> {
+async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, askedNow: Date | undefined, widened: string[], liftedRows: Array<{ kind: string; key: string }>, settled: (at: Date) => void, record?: RecordCaseAction, expect?: RecordCaseAction): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     liftedRows.length = 0;
     await lockSubject(tx, ref);
@@ -1248,6 +1263,8 @@ async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, ask
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing) return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
+    // What the caller says it looked at is still what is there, under the lock and before anything is written (a release for a hold that is not the one it saw changes nothing)
+    await expect?.(tx);
     // Holds that reach it from an item that no longer exists: nobody else can lift those
     const orphansOf = async (): Promise<ReachingHold[]> => {
       const found: ReachingHold[] = [];

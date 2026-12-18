@@ -72,6 +72,10 @@ describe('Apps on a migrated database with no PostHog key', () => {
     expect(report.limits.otherApp).toBe(1);
   });
 
+  it('counts the minute on the clock, so a write held up and committed after later ones cannot make a 121st row in its minute', () => {
+    expect(report.limits.outOfOrder).toEqual({ impressions: OPEN_ROWS_PER_MINUTE, receipt: false, secondPath: OPEN_ROWS_PER_MINUTE, nextMinute: 1 });
+  });
+
   it('holds a receipt that would create an opening row to the opening budget, and still updates a stored one', () => {
     expect(report.limits.receiptCap).toEqual({ created: false, stored: true, rows: OPEN_ROWS_PER_MINUTE });
   });

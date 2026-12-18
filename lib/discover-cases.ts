@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { discoverListingSql, holdListing, releaseHold, reviewableListing, reviewHoldSource } from '@/lib/discover';
+import { committedBeforeFailure, discoverListingSql, holdListing, releaseHold, reviewableListing, reviewHoldSource } from '@/lib/discover';
 import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
 import type { ReportReason } from '@/lib/discover-case-words';
 import { notFound } from '@/lib/discover-http';
@@ -68,12 +68,17 @@ export async function askForReview(itemId: string, ownerId: string) {
     const last = await tx.discoverCase.findFirst({
       where: { itemId, heldAt: { not: null } },
       orderBy: [{ heldAt: 'desc' }, { number: 'desc' }],
-      select: { number: true, reviewAt: true, closedAt: true },
+      select: { number: true, reviewAt: true, closedAt: true, reporterId: true, listingId: true },
     });
     if (last?.reviewAt && !last.closedAt) return null; // double tap or a retried request
     const now = new Date();
     const reopen = { reviewAt: now, nextAlertAt: now, closedAt: null, acknowledgedAt: null, handledBy: null };
-    if (last) {
+    // An old case of a reporter cannot come back while that reporter has a newer open one on the same listing: the database allows one open
+    // report per person and listing. The request then opens a case of its own (no reporter, no copy of anything they said), like any other hold.
+    const taken = last?.reporterId
+      ? await tx.discoverCase.findFirst({ where: { reporterId: last.reporterId, listingId: last.listingId, closedAt: null, number: { not: last.number } }, select: { number: true } })
+      : null;
+    if (last && !taken) {
       await tx.discoverCase.update({ where: { number: last.number }, data: reopen });
       return last.number;
     }
@@ -90,11 +95,15 @@ type AdminCase = {
   itemId: string;
   title: string | null;
   reporterId: string | null;
-  reason: ReportReason | 'review';
+  /** The reporter's choice: like their identity and note, it is not shown to the item's own maker (null then). */
+  reason: ReportReason | 'review' | null;
   text: string | null;
   createdAt: Date;
   held: boolean;
   reviewAt: Date | null;
+  /** What the admin looked at: a later action on the case, or a later hold or release of the item, is refused (see handleCase). */
+  heldAt: Date | null;
+  holdGen: number;
 };
 
 // Same page size as listOnDiscover. Cases survive a deleted item, which can still be closed.
@@ -106,8 +115,10 @@ export async function openCases(adminId: string, before?: number) {
       -- own item, or when a deleted item no longer tells us whose it was.
       CASE WHEN COALESCE(a."owner_id", t."maker_id") <> ${adminId} THEN c."reporter_id" END AS "reporterId",
       CASE WHEN COALESCE(a."owner_id", t."maker_id") <> ${adminId} THEN c."text" END AS "text",
-      c."reason", c."created_at" AS "createdAt",
-      c."review_at" AS "reviewAt", (c."held_at" IS NOT NULL AND i."universe_hold" IS NOT NULL) AS "held"
+      CASE WHEN COALESCE(a."owner_id", t."maker_id") <> ${adminId} THEN c."reason" END AS "reason", c."created_at" AS "createdAt",
+      c."review_at" AS "reviewAt", c."held_at" AS "heldAt",
+      (SELECT count(*)::int FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold') AS "holdGen",
+      (c."held_at" IS NOT NULL AND i."universe_hold" IS NOT NULL) AS "held"
     FROM "discover_cases" c
     LEFT JOIN "discover_listings" l ON l."id" = c."listing_id"
     LEFT JOIN "discover_items" i ON i."id" = c."item_id"
@@ -124,15 +135,19 @@ export async function openCases(adminId: string, before?: number) {
 
 export type CaseAction = 'hold' | 'release' | 'close';
 
-export async function handleCase(number: number, action: CaseAction, reviewAt: Date | null, adminId: string) {
-  const where = { number, closedAt: null, reviewAt };
-  const found = await prisma.discoverCase.findFirst({ where, select: { listingId: true, heldAt: true } });
+/** What the admin's tab showed: the case's own marks and how many holds and releases the item had seen. */
+export type SeenCase = { reviewAt: Date | null; heldAt: Date | null; holdGen: number };
+
+export async function handleCase(number: number, action: CaseAction, seen: SeenCase, adminId: string) {
+  // The tab names the case as it read it. A case another admin held, closed or appealed since is not the same case, and neither is a hold
+  // that was lifted and set again (holdGen): nothing here is read from the database to fill in what the tab did not see.
+  const where = { number, closedAt: null, reviewAt: seen.reviewAt, heldAt: seen.heldAt };
+  const found = await prisma.discoverCase.findFirst({ where, select: { listingId: true, itemId: true } });
   if (!found) throw notFound();
   const now = new Date();
   const record = async (tx: Prisma.TransactionClient) => {
-    // A stale tab cannot close a newer appeal or silently undo another admin's action.
     const { count } = await tx.discoverCase.updateMany({
-      where: { ...where, heldAt: found.heldAt },
+      where,
       data: {
         acknowledgedAt: now, handledBy: adminId, nextAlertAt: null,
         ...(action === 'hold' ? { heldAt: now } : { closedAt: now }),
@@ -140,13 +155,28 @@ export async function handleCase(number: number, action: CaseAction, reviewAt: D
     });
     if (!count) throw notFound();
   };
-  if (action === 'hold') {
-    // The reporter's reason and note are private. Send only the existing fixed policy code to the listing.
-    await holdListing(found.listingId, 'policy', adminId, now, record);
-  } else if (action === 'release') {
-    if (!found.heldAt || !(await releaseHold(found.listingId, adminId, undefined, record))) throw notFound();
-  } else {
-    await record(prisma); // Closing a case never releases the item by itself.
+  try {
+    if (action === 'hold') {
+      // The reporter's reason and note are private. Send only the existing fixed policy code to the listing.
+      await holdListing(found.listingId, 'policy', adminId, now, record);
+    } else if (action === 'release') {
+      // Under the item's lock, before anything is written: the hold this tab looked at is the hold that is there now.
+      const sameHold = async (tx: Prisma.TransactionClient) => {
+        if ((await tx.discoverEvent.count({ where: { itemId: found.itemId, kind: 'hold' } })) !== seen.holdGen) {
+          throw new DiscoverError('changed', 409, 'The hold changed since you looked. Look again.');
+        }
+      };
+      if (!seen.heldAt || !(await releaseHold(found.listingId, adminId, undefined, record, sameHold))) throw notFound();
+    } else {
+      await record(prisma); // Closing a case never releases the item by itself.
+    }
+  } catch (error) {
+    // The hold or the release and the case's mark are one step, and it committed. Only the follow-up (the copies and templates the hold reached)
+    // failed: the answer says so and the case is not asked again (it would be refused). Nothing waits on this call: those items are brought in
+    // line by the sweep (a released hold keeps its row, so what it reached is asked again), and lists never depend on it either.
+    if (!committedBeforeFailure(error)) throw error;
+    console.error('[Discover] Case #' + number + ' was handled; bringing the items it reaches in line failed and the sweep finishes it:', error instanceof Error ? error.message : 'unknown');
+    return { handled: true, reconciling: true };
   }
   return { handled: true };
 }

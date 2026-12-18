@@ -148,7 +148,7 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
          SELECT $1::text, $6::text, $2::text, $3::int, $4::text, $5::timestamp
            WHERE (SELECT count(*) FROM artifact_facts
                    WHERE artifact_id = $2 AND version = $3 AND action = $6
-                     AND occurred_at > $5::timestamp - interval '1 minute' AND occurred_at <= $5::timestamp) < $7::int`,
+                     AND occurred_at >= date_trunc('minute', $5::timestamp) AND occurred_at < date_trunc('minute', $5::timestamp) + interval '1 minute') < $7::int`,
         [randomUUID(), ...base, action, OPEN_ROWS_PER_MINUTE], lockOf(event.artifactId, event.version), via,
       );
       return;
@@ -161,7 +161,7 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
            SELECT $1::text, 'open', $2::text, $3::int, $4::text, $5::timestamp, $6::text, $7::text
            WHERE (SELECT count(*) FROM artifact_facts
                   WHERE artifact_id = $2 AND version = $3 AND action = 'open'
-                    AND occurred_at > $5::timestamp - interval '1 minute' AND occurred_at <= $5::timestamp) < $8::int
+                    AND occurred_at >= date_trunc('minute', $5::timestamp) AND occurred_at < date_trunc('minute', $5::timestamp) + interval '1 minute') < $8::int
            ON CONFLICT (id) DO NOTHING`,
         [event.openingId, event.artifactId, event.version, person, at, event.surface, event.viewer, OPEN_ROWS_PER_MINUTE],
         lockOf(event.artifactId, event.version), via,
@@ -219,7 +219,7 @@ export async function acceptRender(opening: Opening, via?: Pool): Promise<boolea
          AND (EXISTS (SELECT 1 FROM artifact_facts e WHERE e.id = $1) OR (
            SELECT count(*) FROM artifact_facts o
            WHERE o.artifact_id = $2 AND o.version = $3 AND o.action = 'open'
-             AND o.occurred_at > $5::timestamp - interval '1 minute' AND o.occurred_at <= $5::timestamp
+             AND o.occurred_at >= date_trunc('minute', $5::timestamp) AND o.occurred_at < date_trunc('minute', $5::timestamp) + interval '1 minute'
          ) < $9::int)
          AND ($4::text IS NOT NULL OR (
            SELECT count(*) FROM artifact_facts g

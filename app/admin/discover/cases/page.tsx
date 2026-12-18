@@ -10,7 +10,7 @@ import { caseWords } from '@/lib/discover-case-words';
 import type { CaseAction, openCases } from '@/lib/discover-cases';
 
 type StoredQueue = Awaited<ReturnType<typeof openCases>>;
-type Row = Omit<StoredQueue['cases'][number], 'createdAt' | 'reviewAt'> & { createdAt: string; reviewAt: string | null };
+type Row = Omit<StoredQueue['cases'][number], 'createdAt' | 'reviewAt' | 'heldAt'> & { createdAt: string; reviewAt: string | null; heldAt: string | null };
 type Queue = { cases: Row[]; next: number | null };
 type Request = { before?: number; action?: CaseAction; row?: Row; sourceId?: string };
 const url = '/api/admin/discover/cases';
@@ -53,8 +53,10 @@ function CaseList() {
         if (!check(await authenticatedFetch(path, { method: 'DELETE' }))) return;
       }
       if (row && action) {
-        const body = JSON.stringify({ action, number: row.number, reviewAt: row.reviewAt });
-        if (!check(await authenticatedFetch(url, { method: 'PATCH', body }))) return;
+        // The case as this page showed it. One that changed since (another admin, another tab) is refused, and the list below is read again.
+        const body = JSON.stringify({ action, number: row.number, reviewAt: row.reviewAt, heldAt: row.heldAt, holdGen: row.holdGen });
+        const done = await authenticatedFetch(url, { method: 'PATCH', body });
+        if (done.status !== 404 && done.status !== 409 && !check(done)) return;
       }
       const response = await authenticatedFetch(before ? url + '?before=' + before : url, { cache: 'no-store' });
       if (!check(response)) return;
@@ -116,7 +118,7 @@ function CaseList() {
               <time className="text-muted-foreground" dateTime={new Date(row.createdAt).toISOString()}>{new Date(row.createdAt).toLocaleString(lang)}</time>
             </div>
             {row.reviewAt && <strong>{words.review} · {new Date(row.reviewAt).toLocaleString(lang)}</strong>}
-            {row.reason !== 'review' && <p>{words[row.reason]}</p>}
+            {row.reason && row.reason !== 'review' && <p>{words[row.reason]}</p>}
             {row.text && <p dir="auto" className="whitespace-pre-wrap">{row.text}</p>}
             {row.reporterId && <p className="text-muted-foreground">{words.reporter} <bdi>{row.reporterId}</bdi></p>}
             <div className="flex flex-wrap gap-2">

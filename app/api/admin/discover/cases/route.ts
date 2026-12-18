@@ -28,14 +28,18 @@ export function GET(request: NextRequest) {
   });
 }
 
-const change = z.object({ number: z.int32().positive(), action: z.enum(['hold', 'release', 'close']), reviewAt: z.iso.datetime().nullable() }).strict();
+const change = z.object({
+  number: z.int32().positive(), action: z.enum(['hold', 'release', 'close']),
+  // What the tab was showing, sent back as it was read
+  reviewAt: z.iso.datetime().nullable(), heldAt: z.iso.datetime().nullable(), holdGen: z.int32().min(0),
+}).strict();
 
 export function PATCH(request: NextRequest) {
   return admin(request, async (adminId) => {
     if (request.headers.get('sec-fetch-site') === 'cross-site') return reply({ error: 'Forbidden' }, 403);
     const body = change.safeParse(await request.json().catch(() => null));
     if (!body.success) return reply({ error: 'Invalid request data' }, 400);
-    const { number, action, reviewAt } = body.data;
-    return reply(await handleCase(number, action, reviewAt ? new Date(reviewAt) : null, adminId));
+    const { number, action, reviewAt, heldAt, holdGen } = body.data;
+    return reply(await handleCase(number, action, { reviewAt: reviewAt ? new Date(reviewAt) : null, heldAt: heldAt ? new Date(heldAt) : null, holdGen }, adminId));
   });
 }

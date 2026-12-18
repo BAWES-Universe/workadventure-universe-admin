@@ -7,12 +7,12 @@ import { POST as review } from '@/app/api/discover/review/route';
 import { GET, PATCH } from '@/app/api/admin/discover/cases/route';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { setOnDiscover, acceptCheckResult, holdListing, discoverStatus, listOnDiscover } from '@/lib/discover';
+import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileMissing } from '@/lib/discover';
 import { readArtifactDiscover } from '@/lib/artifact-service';
 import { createBrick } from '@/lib/brick-create';
 import { lookAtTemplate, shareTemplate, setTemplateDiscover, type ShareChoices } from '@/lib/brick-templates';
 import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
-import { handleCase, REPORT_LIMITS } from '@/lib/discover-cases';
+import { REPORT_LIMITS } from '@/lib/discover-cases';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@sentry/nextjs', () => ({
@@ -47,16 +47,21 @@ function game(body: object, user?: SessionUser) {
   });
 }
 const list = () => GET(new NextRequest('https://orbit.example.test/api/admin/discover/cases'));
-const change = (number: number, action: string, reviewAt: string | null = null) => PATCH(new NextRequest(
-  'https://orbit.example.test/api/admin/discover/cases',
-  { method: 'PATCH', body: JSON.stringify({ number, action, reviewAt }) },
-));
 const read = (number: number) => prisma.discoverCase.findUniqueOrThrow({ where: { number } });
+// What the admin's tab holds for a case: what is stored now, unless the test says the tab is older (a value given here is what the tab saw).
+type Seen = { reviewAt?: string | null; heldAt?: string | null; holdGen?: number };
+const holdsOf = (itemId: string) => prisma.discoverEvent.count({ where: { itemId, kind: 'hold' } });
+async function change(number: number, action: string, tab: Seen | string | null = {}) {
+  const row = await read(number);
+  const old: Seen = typeof tab === 'object' && tab !== null ? tab : { reviewAt: tab };
+  const seen = { reviewAt: row.reviewAt?.toISOString() ?? null, heldAt: row.heldAt?.toISOString() ?? null, holdGen: await holdsOf(row.itemId), ...old };
+  return PATCH(new NextRequest('https://orbit.example.test/api/admin/discover/cases', { method: 'PATCH', body: JSON.stringify({ number, action, ...seen }) }));
+}
 
-async function ready(itemId: string, reject = false) {
+async function ready(itemId: string, reject = false, after?: Date) {
   items.push(itemId);
   const { id: listingId, epoch } = await prisma.discoverListing.findFirstOrThrow({ where: { itemId } });
-  const result = await acceptCheckResult({ listingId, epoch, outcome: reject ? { kind: 'needs_changes', reason: 'policy' } : { kind: 'pass' } });
+  const result = await acceptCheckResult({ listingId, epoch, outcome: reject ? { kind: 'needs_changes', reason: 'policy' } : { kind: 'pass' } }, after);
   expect(result.accepted).toBe(true);
   return listingId;
 }
@@ -155,7 +160,12 @@ db('Pages on Discover private cases', () => {
     session.mockResolvedValue(sara);
     process.env.SUPER_ADMINS = sara.email!;
     const inbox = await (await list()).json();
-    expect(inbox.cases).toContainEqual(expect.objectContaining({ number, title, reporterId: null, text: null }));
+    expect(inbox.cases).toContainEqual(expect.objectContaining({ number, title, reporterId: null, text: null, reason: null }));
+    expect(JSON.stringify(inbox.cases.filter((row: { number: number }) => row.number === number))).not.toContain('scam');
+    // Another super admin still reads the reporter's choice
+    session.mockResolvedValue(huda);
+    process.env.SUPER_ADMINS = huda.email!;
+    expect((await (await list()).json()).cases).toContainEqual(expect.objectContaining({ number, reason: 'scam' }));
   });
 
   it('holds, closes, reopens once for the maker, and releases through a fresh check without leaking the report', async () => {
@@ -182,7 +192,7 @@ db('Pages on Discover private cases', () => {
     expect(row).toMatchObject({ reviewAt: expect.any(Date), closedAt: null, acknowledgedAt: null, nextAlertAt: expect.any(Date) });
     expect(await prisma.discoverCase.count({ where: { itemId } })).toBe(1);
     expect(warn).toHaveBeenCalledTimes(2);
-    expect((await change(number, 'close')).status).toBe(404); // stale tab
+    expect((await change(number, 'close', null)).status).toBe(404); // stale tab
     expect((await change(number, 'release', row.reviewAt!.toISOString())).status).toBe(200);
     expect((await read(number)).closedAt).toBeInstanceOf(Date);
     expect(await discoverStatus(ref)).toMatchObject({ state: 'checking' });
@@ -324,12 +334,118 @@ db('Pages on Discover private cases', () => {
   it('refuses a close or release from a tab that read the case before another admin changed it', async () => {
     const { listingId } = await page();
     const { number } = await send(listingId);
+    const seen = await (await list()).json().then((queue) => queue.cases.find((row: { number: number }) => row.number === number));
+    expect(seen).toMatchObject({ heldAt: null, holdGen: 0 });
+    // A second tab holds the case; this tab still shows it as it was read.
     expect((await change(number, 'hold')).status).toBe(200);
-    // This admin read the case before the hold above landed.
-    const spy = jest.spyOn(prisma.discoverCase, 'findFirst').mockResolvedValueOnce({ listingId, heldAt: null } as never);
-    await expect(handleCase(number, 'close', null, huda.id)).rejects.toMatchObject({ status: 404 });
-    spy.mockRestore();
+    const stale = { reviewAt: seen.reviewAt, heldAt: seen.heldAt, holdGen: seen.holdGen };
+    expect((await change(number, 'close', stale)).status).toBe(404);
     expect(await read(number)).toMatchObject({ closedAt: null, heldAt: expect.any(Date) });
+    expect((await change(number, 'hold', stale)).status).toBe(404);
     expect((await change(number, 'close')).status).toBe(200);
+  });
+
+  it('lets a case lift only the hold it looked at: a hold that was lifted and set again by someone else stays', async () => {
+    const { ref, listingId, itemId } = await page();
+    const { number } = await send(listingId);
+    expect((await change(number, 'hold')).status).toBe(200);
+    const looked = { holdGen: await holdsOf(itemId) };
+    // Another admin lifts that hold through the listing tool and sets a new one.
+    expect(await releaseHold(listingId, huda.id)).toBe(true);
+    await ready(itemId, false, new Date(Date.now() + 3_600_000));
+    expect(await holdListing(listingId, 'policy', huda.id)).toBe(true);
+    const released = await holdsOf(itemId);
+    const refused = await change(number, 'release', looked);
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: 'changed' });
+    expect((await discoverStatus(ref)).held).toBe(true);
+    expect(await read(number)).toMatchObject({ closedAt: null });
+    expect(await holdsOf(itemId)).toBe(released); // nothing was written
+    // A tab that looked again lifts it.
+    expect((await change(number, 'release')).status).toBe(200);
+    expect((await discoverStatus(ref)).held).toBeUndefined();
+  });
+
+  it('answers a release that committed as done when only bringing the copies in line failed, and the sweep finishes it', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    const { number } = await send(original.listingId);
+    expect((await change(number, 'hold')).status).toBe(200);
+    const heldCopy = () => prisma.discoverListing.findUniqueOrThrow({ where: { id: copy.listingId }, select: { state: true } });
+    expect(await heldCopy()).toMatchObject({ state: 'needs_changes' });
+    // The step that lifts the hold and closes the case is the first transaction; bringing the copies in line is the next one.
+    const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    let calls = 0;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => {
+      calls += 1;
+      return calls === 2 ? Promise.reject(new Error('the copies could not be reached')) : real(...args);
+    }) as never);
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const response = await change(number, 'release');
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ handled: true, reconciling: true });
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('Case #' + number), 'the copies could not be reached');
+    } finally {
+      spy.mockRestore();
+      log.mockRestore();
+    }
+    expect(await read(number)).toMatchObject({ closedAt: expect.any(Date), acknowledgedAt: expect.any(Date) });
+    expect((await discoverStatus(original.ref)).held).toBeUndefined();
+    // Asking again is refused (it is closed), so nothing here waits on a retry: the copy is still marked held until the sweep brings it in line.
+    expect((await change(number, 'release', null)).status).toBe(404);
+    expect(await heldCopy()).toMatchObject({ state: 'needs_changes' });
+    await reconcileMissing(500, new Date(Date.now() + 1000));
+    expect(await heldCopy()).toMatchObject({ state: 'checking' });
+  });
+
+  it('answers a hold that committed as done when only bringing the copies in line failed, so a second tap is not refused', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    const { number } = await send(original.listingId);
+    const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    let calls = 0;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => {
+      calls += 1;
+      return calls === 2 ? Promise.reject(new Error('the copies could not be reached')) : real(...args);
+    }) as never);
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const response = await change(number, 'hold');
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ handled: true, reconciling: true });
+    } finally {
+      spy.mockRestore();
+      log.mockRestore();
+    }
+    expect(await read(number)).toMatchObject({ heldAt: expect.any(Date), acknowledgedAt: expect.any(Date) });
+    expect((await discoverStatus(original.ref)).held).toBe(true);
+    // Lists check every hold themselves, so the copy is off Discover whatever the follow-up did.
+    expect((await listOnDiscover({ shelf: 'new' })).items.some((row) => row.listingId === copy.listingId)).toBe(false);
+  });
+
+  it('opens a case of its own when the maker asks for a review and the old case cannot come back beside the reporter\'s newer one', async () => {
+    const { ref, itemId, listingId } = await page();
+    const first = await send(listingId);
+    expect((await change(first.number, 'hold')).status).toBe(200);
+    expect((await change(first.number, 'close')).status).toBe(200);
+    // The hold is lifted and the same version passes its new check; the same person reports again and holds the slot.
+    expect(await releaseHold(listingId, huda.id)).toBe(true);
+    await ready(itemId, false, new Date(Date.now() + 3_600_000));
+    const second = await send(listingId);
+    expect(second.number).not.toBe(first.number);
+    expect(await holdListing(listingId, 'policy', huda.id)).toBe(true); // a hold that did not come from the second case
+    const asked = await review(game({ itemId }, sara));
+    expect(asked.status).toBe(200);
+    expect(await asked.json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId, reason: 'review' } });
+    expect(appeal).toMatchObject({ reporterId: null, text: null, closedAt: null, reviewAt: expect.any(Date), heldAt: expect.any(Date) });
+    expect(appeal.number).not.toBe(first.number);
+    expect(await read(first.number)).toMatchObject({ closedAt: expect.any(Date), reviewAt: null });
+    expect(await read(second.number)).toMatchObject({ closedAt: null, reviewAt: null, reporterId: omar.id });
+    // A second tap is the same request.
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    expect(await prisma.discoverCase.count({ where: { itemId, reason: 'review' } })).toBe(1);
+    expect((await discoverStatus(ref)).held).toBe(true);
   });
 });
