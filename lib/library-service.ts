@@ -4,7 +4,7 @@ import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles } from '@/lib/artifact-storage';
-import { getServerLimits } from '@/lib/bot-limits';
+import { getServerLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
 import {
   ArtifactError,
@@ -456,8 +456,9 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
-  const existing = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true } });
-  if (existing) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', { itemId: existing.id });
+  const existing = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true, withdrawnAt: true } });
+  // A withdrawn copy is hidden from the list and from Update, so where it is is not given out
+  if (existing) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', existing.withdrawnAt ? undefined : { itemId: existing.id });
 
   const kind = source.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? 'Untitled';
@@ -516,8 +517,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
     // Two adds of the same artifact at the same moment: one lands, the other is told where it is
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      const landed = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true } });
-      throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', landed ? { itemId: landed.id } : undefined);
+      const landed = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true, withdrawnAt: true } });
+      throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', landed && !landed.withdrawnAt ? { itemId: landed.id } : undefined);
     }
     throw error;
   }
@@ -529,6 +530,11 @@ export interface UpdateInput {
   person: Person;
   /** The version of the personal artifact to bring in: always the one the person chose, never "whatever is latest when the server looks". */
   version: number;
+  /**
+   * The latest version of the team copy that the person was shown (the check answers it as `teamVersion`). When it is named, the
+   * update is made only if that is still the latest, so what is confirmed is the exact change that was previewed.
+   */
+  teamVersion?: number | null;
 }
 
 /**
@@ -541,6 +547,9 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const { item, who, access } = await loadForMember(input.itemId, input.person, now);
   if (item.withdrawnAt) throw notFound();
   if (item.addedById !== who.id) throw new ArtifactError('maker_only', 403, 'Only the person who added it can update this team copy.');
+  if (input.teamVersion != null && input.teamVersion !== item.latestVersion) {
+    throw new ArtifactError('stale_version', 409, 'The team copy has changed since you looked; look again and update from that.', { teamVersion: item.latestVersion });
+  }
   const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
   if (!source || hasExpired(source, now) || source.ownerId !== who.id) {
     throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
@@ -587,6 +596,88 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
     { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(item.universeId, fileKey)) },
   );
   return { item: viewOf(made.item), version: versionViewOf(made.version), you: rightsOf(access) };
+}
+
+// ---- What can be done with a version: a read-only look ----------------------------------------------------------------
+
+export interface CheckInput {
+  universeId: string;
+  person: Person;
+  /** The person's own artifact. */
+  artifactId: string;
+  /** The exact version they are looking at; the latest when left out (as for Add). */
+  version?: number | null;
+}
+
+/**
+ * What Share may offer for this version before the person confirms: "add" (no team copy of this artifact yet), "update" (their own
+ * team copy exists and this version is not it), or "none" with the plain reason. Read-only: it writes nothing, reads no file and
+ * makes no pass. It asks the same questions Add and Update ask, in the same order, so a button is never offered that the write
+ * would then refuse for a reason known now (a write can still lose a race, and says so). For "update" it names the team copy, so
+ * the person can preview that exact change before confirming. Nothing about another person: no address, no name.
+ */
+export interface LibraryCheck {
+  action: 'add' | 'update' | 'none';
+  /** Why there is nothing to do (the code the write would refuse with). Only with "none". */
+  reason?: string;
+  message?: string;
+  /** The version of the original this answer is about. */
+  version: number;
+  /** The team copy: with "update", and with "none" when it is the person's own current copy. Never for a withdrawn one. */
+  itemId?: string;
+  /** The latest version of that team copy, for the preview. */
+  teamVersion?: number;
+  you: LibraryRights;
+}
+
+export async function checkTeamCopy(input: CheckInput, ctx: Context = defaultContext()): Promise<LibraryCheck> {
+  const { now } = ctx;
+  // Same order as Add: a guest hears this before anything about the Universe, then anyone not in it hears "not found"
+  const who = await resolveUser(input.person);
+  if (!who) throw new ArtifactError('sign_in_required', 403, 'Sign in to add to a team Library.');
+  const access = await libraryAccess(input.universeId, who.id, now);
+  if (!access) throw notFound();
+  const you = rightsOf(access);
+
+  const source = await prisma.artifact.findUnique({ where: { id: input.artifactId } });
+  if (!source || hasExpired(source, now) || source.ownerId !== who.id) throw new ArtifactError('not_found', 404, 'No such artifact.');
+  const number = input.version ?? source.latestVersion;
+  const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number } }, select: { number: true } });
+  if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
+
+  // The team copy, once it is known and may be named (never a withdrawn one)
+  let named: { itemId?: string; teamVersion?: number } = {};
+  try {
+    const item = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } } });
+    if (!item) {
+      // Add's own questions
+      if (!access.add) throw new ArtifactError('add_not_allowed', 403, 'You cannot add to this Library.');
+      if (!(await ownsWholeChain(source, who.id))) {
+        throw new ArtifactError('no_authority', 403, 'Only something you made yourself can be given to a team for good. This one is a copy of someone else’s work.');
+      }
+      await requireAskedByThem(source, number, who.id);
+      // Counted only up to the limit: a Library near it is not read whole on every answer (Add's own locked write is the final word)
+      if ((await prisma.libraryItem.count({ where: { universeId: input.universeId }, take: MAX_LIBRARY_ITEMS })) >= MAX_LIBRARY_ITEMS) {
+        throw new ArtifactError('library_full', 409, `A Library keeps up to ${MAX_LIBRARY_ITEMS.toLocaleString('en-US')} items. Delete some to add more.`);
+      }
+      return { action: 'add', version: number, you };
+    }
+    // Update's own questions. A withdrawn copy is hidden from the list and from Update, so it is only "already there", as Add says, and its id is not given out
+    if (item.withdrawnAt) throw new ArtifactError('already_in_library', 409, 'This is already in the Library.');
+    if (item.addedById !== who.id) throw new ArtifactError('maker_only', 403, 'Only the person who added it can update this team copy.');
+    named = { itemId: item.id, teamVersion: item.latestVersion };
+    if (source.kind !== item.kind) throw new ArtifactError('original_changed_kind', 422, 'The original is not the same kind of thing any more.');
+    await requireAskedByThem(source, number, who.id);
+    const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } }, select: { sourceVersion: true } });
+    if (current?.sourceVersion === number) throw new ArtifactError('already_current', 409, 'The team copy is already this version.');
+    // A settings read that fails is an error, not "no limit": the write would then refuse what this offered
+    checkVersionRoom(item.latestVersion, (await getServerLimitsOrThrow()).artifacts.versions);
+    return { action: 'update', version: number, ...named, you };
+  } catch (error) {
+    // Only a rule of Add or Update is an answer; a broken database or anything unexpected stays an error, never a quiet "nothing to do"
+    if (error instanceof ArtifactError) return { action: 'none', reason: error.code, message: error.message, version: number, ...named, you };
+    throw error;
+  }
 }
 
 // ---- Open, list, search -------------------------------------------------------------------------------------------
