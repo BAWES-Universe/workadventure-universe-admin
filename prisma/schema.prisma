@@ -2009,22 +2009,34 @@ model AppRoute {
   @@map("app_routes")
 }
 
-// How one App run ended, written once beside its meter event (the books are never edited): `ok`, or `failed` (the provider said
-// no, or could not be reached). `provider` is the route the run really took. `refundedMicros` stays empty until a refund of the
-// person's credit is recorded for it; it is never guessed.
+// First response to an App call. An unknown response leaves its meter reservation pending.
+// The provider may repeat a receipt, so matching must check for ambiguity.
 model AppUseOutcome {
   eventId        String   @id @map("event_id") @db.VarChar(255)
   appKey         String   @map("app_key") @db.VarChar(60)
-  // composio | universe
+  // composio | universe | own
   provider       String   @db.VarChar(10)
-  // ok | failed
+  providerCallId String?  @map("provider_call_id") @db.VarChar(255)
+  // ok | failed | unknown
   outcome        String   @db.VarChar(10)
   refundedMicros BigInt?  @map("refunded_micros")
   recordedAt     DateTime @default(now()) @map("recorded_at")
 
   @@index([appKey, recordedAt])
   @@index([recordedAt])
+  @@index([provider, providerCallId])
   @@map("app_use_outcomes")
+}
+
+// One definitive line per reservation. A release only returns member allowance.
+// Historical failures include timeouts and do not establish a release.
+model AppUseResolution {
+  eventId    String   @id @map("event_id") @db.VarChar(255)
+  action     String   @db.VarChar(10)
+  evidence   String   @db.VarChar(16)
+  recordedAt DateTime @default(now()) @map("recorded_at")
+
+  @@map("app_use_resolutions")
 }
 
 // Brick reports (mock "Brick reports inbox"): a problem many Bricks hit, counted. Notes that read alike (same kind and area, close

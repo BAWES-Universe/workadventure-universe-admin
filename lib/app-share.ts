@@ -3,6 +3,8 @@ import { prisma } from '@/lib/db';
 import { startOfDay } from '@/lib/app-uses';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { ownFees, personPayer } from '@/lib/app-fees';
+import { appendAppOutcome } from '@/lib/app-use-accounting';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
 
@@ -198,7 +200,7 @@ async function reserve(input: { shareId: string; grant: { id: string; botId: str
     await tx.appShareUse.create({ data: { serverId: grant.id, callId, askerKey, toolName: input.tool, status: 'running', createdAt: now } });
     // The books, in the same step. The tool is the owner's, so what it costs is the owner's; the cost of an app added by a link is not
     // known to us, so it is said as not known and paid by someone else, never as free. A repeat of this id writes nothing.
-    await recordMeterEvent(
+    const hold = await recordMeterEvent(
       {
         eventId: `app:${grant.botId}:${callId}`,
         kind: 'app_use',
@@ -210,7 +212,7 @@ async function reserve(input: { shareId: string; grant: { id: string; botId: str
         brick: true,
         payerKind: 'person',
         payerPersonId: input.ownerId,
-        route: 'app',
+        route: 'own-app',
         jobId: null,
         quantity: 1,
         unit: 'use',
@@ -218,10 +220,11 @@ async function reserve(input: { shareId: string; grant: { id: string; botId: str
         basis: 'paid_by_other',
         sourceRef: null,
         // Which tool was asked for, never what it was asked with
-        detail: { shared: true, tool: input.tool },
+        detail: { shared: true, serverId: grant.id, connectionId: grant.connectionId, provider: 'own', tool: input.tool, ...ownFees(personPayer(input.ownerId), personPayer(input.ownerId)) },
       },
       tx,
     );
+    if (!hold.recorded) throw new Error('App use already recorded');
     return { kind: 'recorded', returns: stringList(job.returns), lastOfDay: everyone + 1 >= share.usesPerDayEveryone ? share.usesPerDayEveryone : null, at: now } as const;
   });
 }
@@ -320,6 +323,11 @@ export async function settleSharedUse(botId: string, serverId: string, callId: s
       // "Unknown" never overrides a try that is already settled either way
       return { status: 'settled', now: use.status } as const;
     }
+    const observed = await appendAppOutcome(tx, {
+      eventId: `app:${botId}:${callId}`, appKey: 'shared', provider: 'own', providerCallId: null,
+      outcome: outcome === 'done' ? 'ok' : outcome,
+    }, 'report');
+    if (!observed) return { status: 'conflict', now: use.status } as const;
     await tx.appShareUse.update({ where: { id: use.id }, data: { status: to, settledAt: now } });
     // The day's note ("used up for today") was made when the last use was taken. A use given back, because the job never ran, leaves
     // the day open: that note is taken back (what the owner was told is no longer so), and the next time the day runs out it is made again

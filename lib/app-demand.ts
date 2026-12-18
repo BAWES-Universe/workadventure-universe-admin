@@ -135,10 +135,10 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
         (COUNT(*) FILTER (WHERE e.cost_micros IS NOT NULL))::int AS priced,
         (COUNT(*) FILTER (WHERE e.cost_micros IS NULL))::int AS unpriced,
         COALESCE(BOOL_OR(e.detail->>'instant' = 'true'), FALSE) AS instant,
-        (COUNT(o.event_id))::int AS ended,
-        (COUNT(o.event_id) FILTER (WHERE o.outcome = 'failed'))::int AS failed,
-        SUM(o.refunded_micros) FILTER (WHERE o.outcome = 'failed')::bigint AS refunded,
-        (COUNT(o.event_id) FILTER (WHERE o.outcome = 'failed' AND o.refunded_micros IS NOT NULL))::int AS failed_refunded,
+        (COUNT(o.event_id) FILTER (WHERE o.outcome IN ('ok', 'failed') OR r.action IS NOT NULL))::int AS ended,
+        (COUNT(o.event_id) FILTER (WHERE (o.outcome = 'failed' OR r.action = 'release')))::int AS failed,
+        SUM(o.refunded_micros) FILTER (WHERE (o.outcome = 'failed' OR r.action = 'release'))::bigint AS refunded,
+        (COUNT(o.event_id) FILTER (WHERE (o.outcome = 'failed' OR r.action = 'release') AND o.refunded_micros IS NOT NULL))::int AS failed_refunded,
         COALESCE(SUM(e.quantity) FILTER (WHERE COALESCE(e.detail->>'provider', 'composio') = 'composio'), 0)::bigint AS composio_uses,
         SUM(e.cost_micros) FILTER (WHERE COALESCE(e.detail->>'provider', 'composio') = 'composio')::bigint AS composio_cost,
         (COUNT(*) FILTER (WHERE COALESCE(e.detail->>'provider', 'composio') = 'composio' AND e.cost_micros IS NULL))::int AS composio_unpriced,
@@ -146,6 +146,7 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
         SUM(e.cost_micros) FILTER (WHERE e.detail->>'provider' = 'universe')::bigint AS universe_cost,
         (COUNT(*) FILTER (WHERE e.detail->>'provider' = 'universe' AND e.cost_micros IS NULL))::int AS universe_unpriced
       FROM meter_events e LEFT JOIN app_use_outcomes o ON o.event_id = e.event_id
+      LEFT JOIN app_use_resolutions r ON r.event_id = e.event_id
       WHERE e.kind = 'app_use' AND e.quantity > 0 AND e.detail->>'toolkit' IS NOT NULL AND ${inRange}
       GROUP BY e.detail->>'toolkit'`);
         const all = await tx.$queryRaw<{ uses: bigint; people: number; cost: bigint; unpriced: number; estimated: number }[]>(Prisma.sql`

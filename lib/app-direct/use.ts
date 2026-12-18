@@ -1,6 +1,8 @@
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { checkAppUse, type AppUseVerdict } from '@/lib/app-connections';
+import { ownFees, personPayer } from '@/lib/app-fees';
+import { recordAppOutcome } from '@/lib/app-use-accounting';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
 import { reportKeyNoAnswer, reportKeyWorked, reportToolSignIn } from '@/lib/tool-signin';
@@ -106,7 +108,8 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
   if (taken === 'again') return { status: 'already_asked' };
 
   // The books: one logical use, paid for by the person (their own key, their own bill at the service), never a cost to Universe
-  await recordMeterEvent({
+  // The short-lived key-call cache is not proof an old request is new.
+  const hold = await recordMeterEvent({
     eventId: `app:${input.botId}:${input.callId}`,
     kind: 'app_use',
     pool: 'chat',
@@ -125,8 +128,10 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     basis: 'paid_by_other',
     sourceRef: null,
     // Which app and which operation, never the arguments or what came back
-    detail: { app: connection.name, operation: operation.id, heading: headingOf(operation), verified: operation.verified },
-  }).catch((error) => console.error('[KeyApps] Could not write the use to the books:', error instanceof Error ? error.message : 'unknown'));
+    detail: { ...ownFees(personPayer(ownerId), personPayer(ownerId)), provider: 'own', connectionId: connection.id, app: connection.name, operation: operation.id, heading: headingOf(operation), verified: operation.verified },
+  }).catch(() => null);
+  if (!hold) return { status: 'unavailable' };
+  if (!hold.recorded) return { status: 'already_asked' };
 
   // Reports are ordered by when the request went out, not when the answer came back: a refusal for a key that was replaced meanwhile is old news
   const startedAt = new Date();
@@ -171,6 +176,10 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
 }
 
 async function finish(input: RunKeyApp, outcome: 'ok' | 'rejected' | 'failed' | 'unreachable', httpStatus: number | null): Promise<void> {
+  await recordAppOutcome({
+    eventId: `app:${input.botId}:${input.callId}`, appKey: 'key-app', provider: 'own', providerCallId: null,
+    outcome: outcome === 'ok' && httpStatus !== 202 ? 'ok' : outcome === 'rejected' ? 'failed' : 'unknown',
+  });
   await prisma.appKeyCall.updateMany({ where: { botId: input.botId, callId: input.callId }, data: { state: 'done', outcome, httpStatus } }).catch(() => undefined);
 }
 

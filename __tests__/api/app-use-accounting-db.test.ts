@@ -1,0 +1,141 @@
+/** Synthetic reservations in a migrated throwaway database. Never contacts an App. */
+import { randomUUID } from 'node:crypto';
+import type { AppSetting, Prisma } from '@prisma/client';
+import type { InstantLog } from '@/lib/app-adapter/types';
+import { checkPendingAppReceipts, finishOwnAppUse, reconcileAppUse, recordAppOutcome, reserveOwnAppUse } from '@/lib/app-use-accounting';
+import { recordAppUseWithinCap } from '@/lib/app-use-cap';
+import { prisma } from '@/lib/db';
+import type { MeterEventInput } from '@/lib/meter-values';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const botId = randomUUID();
+const personId = randomUUID();
+const month = new Date('2038-01-31T23:59:59Z');
+const event = (call: string, cost = 30, exposure = 50, exempt = false): MeterEventInput => ({
+  eventId: `app:${botId}:${call}`, kind: 'app_use', pool: 'chat', occurredAt: month, personKey: `person:${personId}`, personId, botId,
+  brick: true, payerKind: 'universe', payerPersonId: null, route: 'app', jobId: null, quantity: 1, unit: 'use',
+  costMicros: cost, basis: 'estimated', sourceRef: null,
+  detail: { kind: 'execution', tool: 'TEST_READ', provider: 'composio', providerExposureMicros: exposure, capExempt: exempt },
+});
+const hold = (call: string, cost?: number, exposure?: number, exempt = false) =>
+  recordAppUseWithinCap(event(call, cost, exposure, exempt), month, { exempt });
+const observe = (call: string, outcome: 'ok' | 'failed' | 'unknown', providerCallId: string | null = null) =>
+  recordAppOutcome({ eventId: event(call).eventId, provider: 'composio', appKey: 'test', outcome, providerCallId });
+const reader = (id: string, status: InstantLog['status'] = 'failed', tool = 'TEST_READ') => ({
+  log: jest.fn(async () => ({ log: { id, status, userId: personId, tool, atMs: month.getTime(), chargeMicros: null, credentialSource: null }, response: null })),
+});
+
+run('App reservations, receipts and allowance releases', () => {
+  let before: AppSetting | null;
+  beforeAll(async () => {
+    before = await prisma.appSetting.findUnique({ where: { key: 'meter' } });
+    const value = { appUseMemberCeilingMicros: 30, appUseCeilingMicros: 100 };
+    await prisma.appSetting.upsert({ where: { key: 'meter' }, update: { value }, create: { key: 'meter', value } });
+  });
+  afterEach(async () => {
+    const where = { eventId: { startsWith: `app:${botId}:` } };
+    await prisma.appUseResolution.deleteMany({ where });
+    await prisma.appUseOutcome.deleteMany({ where });
+    await prisma.meterEvent.deleteMany({ where });
+  });
+  afterAll(async () => {
+    const where = { key: 'meter' };
+    if (before) await prisma.appSetting.update({ where, data: { value: before.value as Prisma.InputJsonValue } });
+    else await prisma.appSetting.deleteMany({ where });
+    await prisma.$disconnect();
+  });
+
+  it('returns the member share exactly once, retains provider exposure and never rewrites the hold', async () => {
+    expect(await hold('one')).toMatchObject({ recorded: true });
+    const where = { eventId: event('one').eventId };
+    const original = await prisma.meterEvent.findUniqueOrThrow({ where });
+    expect(await hold('two')).toMatchObject({ stopped: 'person' });
+    await Promise.all([observe('one', 'failed'), observe('one', 'failed')]);
+    expect(await prisma.meterEvent.findUnique({ where })).toEqual(original);
+    expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'release', evidence: 'reply' });
+    expect(await hold('one')).toEqual({ recorded: false, conflict: false });
+    expect(await hold('two')).toMatchObject({ recorded: true });
+    await observe('two', 'failed');
+    expect(await hold('three')).toMatchObject({ stopped: 'month' });
+    const next = new Date('2038-02-01T00:00:00Z');
+    expect(await recordAppUseWithinCap({ ...event('next'), occurredAt: next }, next)).toMatchObject({ recorded: true });
+  });
+
+  it('checks independent exposure even under a zero override, with keyed calls excluded on both sides', async () => {
+    expect(await hold('key', 500, 500, true)).toMatchObject({ recorded: true });
+    expect(await hold('override', 0, 100)).toMatchObject({ recorded: true });
+    expect(await hold('would-overrun', 0, 1)).toMatchObject({ stopped: 'month' });
+  });
+
+  it('serializes competing reservations for the last member share', async () => {
+    const results = await Promise.all([hold('a'), hold('b')]);
+    expect(results.filter((r) => r.recorded)).toHaveLength(1);
+    expect(results.filter((r) => r.stopped === 'person')).toHaveLength(1);
+  });
+
+  it('holds an uncertain use until one exact receipt confirms it, and preserves the first response', async () => {
+    const receipt = randomUUID();
+    await hold('a');
+    await observe('a', 'unknown', receipt);
+    const where = { eventId: event('a').eventId };
+    const original = await prisma.appUseOutcome.findUniqueOrThrow({ where });
+    expect(original).toMatchObject({ outcome: 'unknown', providerCallId: receipt });
+    const wrong = reader(randomUUID());
+    expect(await reconcileAppUse('', wrong)).toBe(false);
+    expect(wrong.log).not.toHaveBeenCalled();
+    expect(await reconcileAppUse(receipt, wrong)).toBe(false);
+    expect(await reconcileAppUse(receipt, reader(receipt, 'unknown'))).toBe(false);
+    expect(await reconcileAppUse(receipt, reader(receipt, 'failed', 'OTHER'))).toBe(false);
+    expect(await hold('b')).toMatchObject({ stopped: 'person' });
+    const late = reader(receipt);
+    await checkPendingAppReceipts(late, 50);
+    expect(late.log).toHaveBeenCalledWith(receipt);
+    late.log.mockClear();
+    await checkPendingAppReceipts(late, 50);
+    expect(late.log).not.toHaveBeenCalledWith(receipt);
+    expect(await reconcileAppUse(receipt, reader(receipt, 'success'))).toBe(false);
+    expect(await prisma.appUseOutcome.findUnique({ where })).toEqual(original);
+    expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'release', evidence: 'receipt' });
+    expect(await hold('b')).toMatchObject({ recorded: true });
+  });
+
+  it('does not choose among two identical receipts even if the account, tool and time all agree', async () => {
+    const receipt = randomUUID();
+    await hold('a', 15);
+    await hold('b', 15);
+    await observe('a', 'unknown', receipt);
+    await observe('b', 'failed', receipt);
+    const ambiguous = reader(receipt);
+    await checkPendingAppReceipts(ambiguous, 50);
+    expect(ambiguous.log).not.toHaveBeenCalledWith(receipt);
+    expect(await reconcileAppUse(receipt, reader(receipt))).toBe(false);
+    expect(await prisma.appUseOutcome.count({ where: { providerCallId: receipt, outcome: 'unknown' } })).toBe(2);
+    expect(await prisma.appUseResolution.count({ where: { eventId: { in: [event('a').eventId, event('b').eventId] } } })).toBe(0);
+  });
+
+  it('leaves a legacy failure counted without explicit evidence for a release', async () => {
+    await hold('old');
+    await prisma.appUseOutcome.create({ data: { eventId: event('old').eventId, appKey: 'test', provider: 'composio', outcome: 'failed' } });
+    expect(await hold('new')).toMatchObject({ stopped: 'person' });
+  });
+
+  it('keeps the credential, lender, connector and unknown external cost separate and binds the report to this server', async () => {
+    const request = { botId, serverId: randomUUID(), callId: 'own', connectionId: randomUUID(), credentialOwnerId: randomUUID(), payerPersonId: personId, payerUniverseId: null, tool: 'TEST_READ' };
+    expect(await reserveOwnAppUse(request)).toBe(true);
+    expect(await reserveOwnAppUse(request)).toBe(false);
+    const where = { eventId: event('own').eventId };
+    const line = await prisma.meterEvent.findUniqueOrThrow({ where });
+    expect(line).toMatchObject({
+      route: 'own-app', costMicros: BigInt(0), payerPersonId: personId,
+      detail: { credential: { personId: request.credentialOwnerId }, fees: {
+        connector: { micros: 0 }, provider: { micros: null }, app: { micros: null, payer: { personId } }, model: { micros: null, basis: 'unknown' },
+      } },
+    });
+    expect(await finishOwnAppUse({ ...request, serverId: randomUUID(), outcome: 'failed' })).toBe(false);
+    expect(await finishOwnAppUse({ ...request, outcome: 'unknown' })).toBe(true);
+    expect(await finishOwnAppUse({ ...request, outcome: 'ok' })).toBe(true);
+    expect(await finishOwnAppUse({ ...request, outcome: 'ok' })).toBe(true);
+    expect(await finishOwnAppUse({ ...request, outcome: 'failed' })).toBe(false);
+    expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'settle', evidence: 'report' });
+  });
+});

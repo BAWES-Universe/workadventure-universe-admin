@@ -53,8 +53,8 @@ const fake = () => {
     startConnect: jest.fn(async () => ({ redirectUrl: 'https://connect.example/sign-in', providerAccountId: `ca_${tag}`, expiresAt: null })),
     connectionStatus: jest.fn(async (): Promise<'active' | 'pending' | 'failed'> => 'active'),
     appLink: jest.fn(async () => ({ url: `https://mcp.example/${tag}/mcp` })),
-    callLink: jest.fn(async (_input: { url: string; message: Record<string, unknown>; sessionId: string | null }): Promise<LinkAnswer> => ({ status: 200, contentType: 'application/json', sessionId: 'mcp-1', body: '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}' })),
-    use: jest.fn(async () => ({ ok: true, data: { free: ['10:00'] }, error: null, providerCallId: 'log_1' })),
+    callLink: jest.fn(async (input: { url: string; message: Record<string, unknown>; sessionId: string | null }): Promise<LinkAnswer> => ({ status: 200, contentType: 'application/json', sessionId: 'mcp-1', body: JSON.stringify({ jsonrpc: '2.0', id: input.message.id ?? 1, result: { tools: [] } }) })),
+    use: jest.fn(async () => ({ ok: true, data: { free: ['10:00'] }, error: null, providerCallId: `log_${randomUUID()}` })),
   } satisfies ReadyMadeAdapter;
   return adapter;
 };
@@ -441,20 +441,25 @@ run('ready-made apps through the adapter, in a real database', () => {
   it('writes the meter before the provider is called, once for each call id, paid by the universe, at the provider’s list price while no price is saved', async () => {
     const { adapter, serverId } = await connectedAndGranted();
     let writtenWhenCalled = 0;
+    const receipt = `log_${randomUUID()}`;
     adapter.use.mockImplementationOnce(async () => {
       writtenWhenCalled = await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } });
-      return { ok: true, data: { free: ['10:00'] }, error: null, providerCallId: 'log_1' };
+      return { ok: true, data: { free: ['10:00'] }, error: null, providerCallId: receipt };
     });
     const callId = `call-${randomUUID()}`;
     const response = await useIt({ serverId, callId });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true, data: { free: ['10:00'] } });
     expect(writtenWhenCalled).toBe(1);
+    expect(await prisma.appUseOutcome.findUnique({ where: { eventId: `app:${saraBrick}:${callId}` } })).toMatchObject({ outcome: 'ok', providerCallId: receipt });
     const events = await prisma.meterEvent.findMany({ where: { personId: sara, kind: 'app_use' } });
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ eventId: `app:${saraBrick}:${callId}`, payerKind: 'universe', route: 'app', unit: 'use', basis: 'estimated', costMicros: BigInt(400), quantity: BigInt(1), botId: saraBrick });
     // The app here has a sign-in setup a super admin chose, so it is priced as our own sign-in: $0.0003, plus $0.0001 for a run outside a session. How it was priced, and which route it took (provider), is written, never what was asked.
-    expect(events[0].detail).toEqual({ toolkit: KEY, tool: 'GMAIL_FETCH_EMAILS', kind: 'execution', provider: 'composio', listMicros: 400, tier: 'own', tierVerified: true, ownAuth: true, executions: 1, sandboxRuns: 0, zdrCalls: 0, directCalls: 1 });
+    expect(events[0].detail).toMatchObject({
+      credential: { kind: 'person', personId: sara },
+      fees: { provider: { payer: { kind: 'universe' }, micros: 400 }, model: { basis: 'unknown' } },
+      toolkit: KEY, tool: 'GMAIL_FETCH_EMAILS', kind: 'execution', provider: 'composio', listMicros: 400, tier: 'own', tierVerified: true, ownAuth: true, executions: 1, sandboxRuns: 0, zdrCalls: 0, directCalls: 1 });
   });
 
   it('writes an estimate from the super admin’s own price once there is one', async () => {

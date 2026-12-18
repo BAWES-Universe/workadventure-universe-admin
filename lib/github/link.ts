@@ -1,5 +1,7 @@
 import { prisma } from '@/lib/db';
 import { recordMeterEvent } from '@/lib/meter';
+import { ownFees, personPayer } from '@/lib/app-fees';
+import { recordAppOutcome } from '@/lib/app-use-accounting';
 import { personKeyOf } from '@/lib/meter-values';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import type { FetchLike } from '@/lib/github/api';
@@ -26,13 +28,13 @@ const eventIdOf = (botId: string, callId: string) => `github:${botId}:${callId}`
 
 /**
  * A call sent twice never runs twice (a second "merge" or a second issue), on any Orbit server and after a restart: the call is
- * written to the meter first, under an id taken from the call's own id, and a second write of the same id is refused. GitHub costs
- * nothing, so the row counts no use and no money (quantity 0, cost 0) and is paid by the person (their own GitHub); it is only the
- * record that this call was asked. A call that certainly changed nothing on GitHub is let go again (see linkGitHub).
+ * written to the meter first, under an id taken from the call's own id, and a second write of the same id is refused. The person
+ * uses their own account. There is no Universe connector fee and the App's own charge is unknown.
+ * Reads and refusals also keep their IDs. A fresh request needs its own ID.
  */
-async function firstTime(input: { botId: string; ownerId: string; connectionId: string; callId: string; tool: string }): Promise<boolean> {
+async function firstTime(input: { botId: string; ownerId: string; connectionId: string; eventId: string; tool: string }): Promise<boolean> {
   const written = await recordMeterEvent({
-    eventId: eventIdOf(input.botId, input.callId),
+    eventId: input.eventId,
     kind: 'app_use',
     pool: 'chat',
     occurredAt: new Date(),
@@ -50,7 +52,13 @@ async function firstTime(input: { botId: string; ownerId: string; connectionId: 
     costMicros: 0,
     basis: 'measured',
     sourceRef: null,
-    detail: { toolkit: 'github', tool: input.tool, connectionId: input.connectionId },
+    detail: {
+      ...ownFees(personPayer(input.ownerId), personPayer(input.ownerId)),
+      provider: 'own',
+      toolkit: 'github',
+      tool: input.tool,
+      connectionId: input.connectionId,
+    },
   });
   return written.recorded;
 }
@@ -258,9 +266,12 @@ export async function linkGitHub(
       if (token.status === 'reconnect') {
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
       }
-      if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, callId: input.callId, tool: params.name }))) {
+      const eventId = eventIdOf(input.botId, input.callId);
+      if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, eventId, tool: params.name }))) {
         return { status: 'already_asked' };
       }
+      const finish = (outcome: 'ok' | 'failed' | 'unknown') =>
+        recordAppOutcome({ eventId, appKey: 'github', provider: 'own', providerCallId: null, outcome });
       // Running again a run that was started by hand (a deploy) is starting it again: it follows Run a workflow's choice, so it is done
       // here only when that is Right away, and otherwise through Run a workflow, which the gate asks for first
       const workflow = judge!.judge('github_run_workflow');
@@ -285,9 +296,8 @@ export async function linkGitHub(
             )
           : { pins: {}, ask: false };
       } catch (error) {
-        // The plan only reads (GitHub, the card): nothing was sent, so the call is let go before the error goes on, and the same call
-        // may be asked again once it can work
-        await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
+        // The plan only reads. The action could not have taken effect.
+        await finish('failed');
         throw error;
       }
       const result =
@@ -299,10 +309,12 @@ export async function linkGitHub(
               pins: plan.pins,
               // A workflow change was let through by a card: its approval is looked at once more right before the branch moves
               ...(plan.ask ? { stillApproved: async () => !!(await approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args))?.coversWorkflows } : {}),
+            }).catch(async (error) => {
+              await finish('unknown');
+              throw error;
             });
-      // Certain that nothing changed on GitHub (only looked, answered or not, or GitHub turned the change down): the call is let
-      // go, so the same call may be asked again. A change GitHub made or may have made stays asked, so it is never made twice.
-      if (result.changedNothing) await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
+      // Successful reads also set changedNothing. On error it tells us whether GitHub could have made a change.
+      await finish(!result.isError ? 'ok' : result.changedNothing ? 'failed' : 'unknown');
       // A key for one repository that GitHub no longer takes is forgotten; the sign-in itself is left alone
       const cleanup = result.unauthorized ? await tokenRefused(input.connectionId, repo, token) : null;
       if (result.unauthorized && token.repoKey) {

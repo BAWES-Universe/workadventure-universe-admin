@@ -3,6 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { recordMeterEvent, type RecordedEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
+import { fee, hostedFees, personPayer, platform } from '@/lib/app-fees';
 import { INSTANT_PROVIDER, isUnconfirmedRun } from '@/lib/instant/values';
 
 /**
@@ -57,6 +58,8 @@ export function instantEventOf(run: Row): MeterEventInput | null {
     sourceRef: `instant_runs:${run.id}`,
     detail: {
       instant: true,
+      providerCallId: run.providerLogId,
+      ...hostedFees(platform, micros, basisOf(run), fee(personPayer(run.personId), customerAmountOf(run), customerAmountOf(run) === null ? 'unknown' : 'measured')),
       provider: INSTANT_PROVIDER,
       ...(run.taskKey ? { taskKey: run.taskKey } : {}),
       tool: run.toolSlug,

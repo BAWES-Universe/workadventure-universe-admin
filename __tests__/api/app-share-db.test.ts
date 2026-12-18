@@ -22,6 +22,7 @@ jest.mock('@/lib/mcp/test-connection', () => ({
 }));
 
 import { prisma } from '@/lib/db';
+import { finishOwnAppUse } from '@/lib/app-use-accounting';
 import { createBrick } from '@/lib/brick-create';
 import { encryptApiKey } from '@/lib/encryption';
 import { createConnection, grantToBrick, removeGrant, disconnect } from '@/lib/app-connections';
@@ -355,9 +356,14 @@ run('other people asking a Brick for a job from its owner’s app, in a real dat
       await shareSong(app.id);
       expect((await ask(saraBrick, serverId, omarKey(), 'e1')).body.allowed).toBe(true);
       const event = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `app:${saraBrick}:e1` } });
-      expect(event).toMatchObject({ kind: 'app_use', personKey: `person:${omar}`, personId: omar, botId: saraBrick, brick: true, payerKind: 'person', payerPersonId: sara, basis: 'paid_by_other', route: 'app', unit: 'use' });
+      expect(event).toMatchObject({ kind: 'app_use', personKey: `person:${omar}`, personId: omar, botId: saraBrick, brick: true, payerKind: 'person', payerPersonId: sara, basis: 'paid_by_other', route: 'own-app', unit: 'use' });
       expect(event.costMicros).toBeNull();
-      expect(event.detail).toEqual({ shared: true, tool: 'make_song' });
+      expect(event.detail).toMatchObject({
+        shared: true, tool: 'make_song', credential: { kind: 'person', personId: sara },
+        fees: { connector: { micros: 0 }, app: { payer: { personId: sara }, micros: null }, provider: { micros: null }, model: { basis: 'unknown' } },
+      });
+      expect(await finishOwnAppUse({ botId: saraBrick, serverId, callId: 'e1', outcome: 'failed' })).toBe(false);
+      expect((await settle(saraBrick, serverId, 'e1', 'done')).body).toEqual({ status: 'done' });
       // The owner's own chat is the owner's: it counts nothing for the share
       await check(saraBrick, serverId, { requesterKey: saraKey(), callId: 'e2' });
       expect(await prisma.appShareUse.count({ where: { serverId } })).toBe(1);

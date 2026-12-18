@@ -292,10 +292,15 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
       const event = await prisma.meterEvent.findFirstOrThrow({ where: { eventId: `app:${saraBrick}:link-1` } });
       expect((event.detail as { provider: string }).provider).toBe('universe');
       expect(Number(event.costMicros)).toBe(TOP);
+      // Rendering can fail after the action has run. Its evidence must survive.
+      own.use.mockResolvedValueOnce({ ok: true, data: BigInt(9), error: null, providerCallId: null });
+      const unrenderable = await send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } }, 'bad-format');
+      expect(unrenderable.status).toBe(502);
+      expect(await prisma.appUseResolution.findUnique({ where: { eventId: `app:${saraBrick}:bad-format` } })).toMatchObject({ action: 'settle' });
     });
   });
 
-  it('records a failed run when a progress message comes before the error in a stream, for a text request id', async () => {
+  it('keeps a stream with an ambiguous server error pending for a text request id', async () => {
     const { adapter, serverId } = await connectedAndGranted();
     adapter.callLink.mockImplementationOnce(async () => ({
       status: 200,
@@ -308,7 +313,11 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
       request('/api/ready-made/link', { method: 'POST', token: SERVICE_TOKEN, body: { botId: saraBrick, serverId, requesterKey: `sara-${tag}`, callId: 'link-text-id', message: { jsonrpc: '2.0', id: 'mail-1', method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } } } }),
     );
     expect(response.status).toBe(200);
-    expect(await prisma.appUseOutcome.findUniqueOrThrow({ where: { eventId: `app:${saraBrick}:link-text-id` } })).toMatchObject({ outcome: 'failed' });
+    const eventId = `app:${saraBrick}:link-text-id`;
+    expect(await prisma.appUseOutcome.findUniqueOrThrow({ where: { eventId } })).toMatchObject({ outcome: 'unknown' });
+    expect(await prisma.appUseResolution.findUnique({ where: { eventId } })).toBeNull();
+    asBoss();
+    expect(await row()).toMatchObject({ ended: 0, failed: 0 });
   });
 
   describe('Apps: use and demand (test 16)', () => {

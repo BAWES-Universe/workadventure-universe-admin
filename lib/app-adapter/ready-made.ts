@@ -10,10 +10,12 @@ import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { getMeterSettings } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
 import { personKeyOf } from '@/lib/meter-values';
-import { priceCall } from '@/lib/composio-rates';
+import { COMPOSIO_RATES_READ_ON, priceCall } from '@/lib/composio-rates';
 import { readComposioBilling } from '@/lib/composio-billing';
 import { truncateDetail, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
-import { linkJson } from '@/lib/app-adapter/link-json';
+import { hostedFees, personPayer, unknownPayer } from '@/lib/app-fees';
+import { pending, recordAppOutcome, type AppEvidence } from '@/lib/app-use-accounting';
+import { linkEvidence, useEvidence as directEvidence, linkJson } from '@/lib/app-adapter/link-json';
 import { answerCodeJobCall, boundAppAnswer, isCodeJobTool, sandboxRefusal, withCodeJobTools } from '@/lib/workbench/link';
 import { touchesSandbox } from '@/lib/workbench/values';
 import { getGitHubApp } from '@/lib/github/app';
@@ -300,7 +302,7 @@ async function restartIfNotSignedIn(
  * month's free calls and the plan's credit are taken off at the account level (lib/composio-billing.ts), not here. A price a super
  * admin saved (`appUseMicros`) replaces the list price of each paid step.
  */
-async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
+async function meterUse(input: { botId: string; connectionId: string; credentialOwnerId: string | null; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
   const [settings, app, billing] = await Promise.all([getMeterSettings(), resolveApp(input.toolkit), readComposioBilling()]);
   const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app, input.connectKind ?? null), zdrOn: billing.zdrOn, direct: input.direct === true });
   // How the connection was made decides this, not what the App's kind is now (it can change at the provider); an older connection that recorded none follows the App
@@ -311,6 +313,8 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
   const provider = input.route?.provider === 'universe' ? 'universe' : 'composio';
   const ownTop = input.route?.provider === 'universe' ? input.route.own?.topPriceMicros ?? null : null;
   const cost = provider === 'universe' ? (ownTop === null ? null : steps * ownTop) : settings.appUseMicros === null ? priced.listMicros : steps * settings.appUseMicros;
+  const exposure = provider === 'universe' ? cost : priced.listMicros;
+  const occurredAt = new Date();
   const eventId = `app:${input.botId}:${input.callId}`;
   // An App on the person's own key is never stopped by the month's spending stop (decision D4); it is still metered, at the own-sign-in rate
   const recorded = await recordAppUseWithinCap({
@@ -318,7 +322,7 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
     eventId,
     kind: 'app_use',
     pool: 'chat',
-    occurredAt: new Date(),
+    occurredAt,
     personKey: personKeyOf({ personId: input.ownerId }),
     personId: input.ownerId,
     botId: input.botId,
@@ -340,6 +344,11 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
       kind: priced.kind,
       provider,
       listMicros: priced.listMicros,
+      rateDate: COMPOSIO_RATES_READ_ON,
+      connectionId: input.connectionId,
+      memberHoldMicros: exempt ? 0 : cost,
+      providerExposureMicros: exposure,
+      ...hostedFees(input.credentialOwnerId ? personPayer(input.credentialOwnerId) : input.connectKind === 'none' ? { kind: 'none' } : unknownPayer, exposure, 'estimated'),
       tier: priced.tier,
       tierVerified: priced.tierVerified,
       ownAuth: pricedOwn(app, input.connectKind ?? null),
@@ -350,20 +359,8 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
       directCalls: priced.directCalls,
       ...(Object.keys(priced.inner).length > 0 ? { inner: priced.inner } : {}),
     },
-  }, new Date(), { exempt });
-  return { ...recorded, eventId, provider: provider as 'composio' | 'universe', steps };
-}
-
-/**
- * How a run ended, written once beside its meter line (the books are never edited). Never a reason a run fails: if it cannot be
- * written the run's answer still goes back, and the demand page simply has no outcome for it.
- */
-async function recordOutcome(eventId: string, appKey: string, provider: 'composio' | 'universe', ok: boolean): Promise<void> {
-  try {
-    await prisma.appUseOutcome.createMany({ data: [{ eventId, appKey, provider, outcome: ok ? 'ok' : 'failed' }], skipDuplicates: true });
-  } catch (error) {
-    console.error('[ReadyMade] Could not write how a run ended:', error instanceof Error ? error.message : 'unknown');
-  }
+  }, occurredAt, { exempt });
+  return { ...recorded, eventId, provider: provider as 'composio' | 'universe', batch: priced.kind === 'batch' };
 }
 
 /** Whether the app is listed and not turned off: a super admin turning one off stops every use of it at once, connections included. One row read by its key, never the whole list. */
@@ -465,25 +462,32 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       }
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
-    written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
+    written = await meterUse({ botId: input.botId, connectionId: connection.id, credentialOwnerId: connection.providerAccountId ? connection.ownerId : null, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
     if (!written.recorded) return { status: 'already_asked' };
   }
+  let observed = false;
+  const observe = async (evidence: AppEvidence) => {
+    if (!written || observed) return;
+    observed = true;
+    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...evidence });
+  };
   try {
     const sent =
       route.provider === 'universe' && route.own
-        ? await answerFromOwnVersion(route.own, input.message, callParams, { person: input.ownerId, providerAccountId: connection.providerAccountId, callId: input.callId ?? '' })
+        ? await answerFromOwnVersion(route.own, input.message, callParams, { person: input.ownerId, providerAccountId: connection.providerAccountId, callId: input.callId ?? '' }, observe)
         : await adapter.callLink({ url: connection.serverUrl, message: input.message, sessionId: input.sessionId });
+    // Observe the raw reply before formatting or filtering can fail.
+    if (written && !observed) await observe(linkEvidence(sent, input.message.id, written.batch));
     // The list of tools: the provider's sandbox tools come out (a link made before code jobs may still list them) and the code job tools go in
     const listed = method === 'tools/list' ? await withCodeJobTools(sent, input.message.id, !(isObject(input.message.params) && typeof (input.message.params as { cursor?: unknown }).cursor === 'string')) : sent;
     // What the App lists and looks up never names an action that is Off for this Brick (a batch's own answer is left as it came)
     const answer = judge && !(callParams && actionsOfCall(callParams.name, callParams.arguments).length > 0) ? withoutOffActions(listed, input.message.id, judge) : listed;
-    if (written) await recordOutcome(written.eventId, toolkit, written.provider, answer.status < 400 && !rpcError(answer.body, typeof input.message.id === 'number' || typeof input.message.id === 'string' ? input.message.id : undefined) && !/"isError"\s*:\s*true/.test(answer.body));
     // A big answer is never cut and never passed on half: the Brick is told it ran, how big it was, and what to do (already counted above)
     return { status: 'done', answer: callParams ? await boundAppAnswer(answer, input.message.id, callParams.name, callParams.arguments) : answer };
   } catch (error) {
     console.error('[ReadyMade] Link failed:', error instanceof AdapterError ? error.message : error instanceof Error ? error.message : 'unknown');
-    if (written) await recordOutcome(written.eventId, toolkit, written.provider, false);
+    await observe(pending);
     return { status: 'unavailable' };
   }
 }
@@ -504,6 +508,7 @@ async function answerFromOwnVersion(
   message: Record<string, unknown>,
   call: { name: string; arguments: Record<string, unknown> } | null,
   who: { person: string; providerAccountId: string | null; callId: string },
+  observe: (evidence: AppEvidence) => Promise<void>,
 ): Promise<LinkAnswer> {
   const reply = (body: Record<string, unknown> | null): LinkAnswer => ({ status: body ? 200 : 202, contentType: body ? 'application/json' : null, sessionId: null, body: body ? JSON.stringify({ jsonrpc: '2.0', id: message.id ?? null, ...body }) : '' });
   switch (message.method) {
@@ -514,6 +519,7 @@ async function answerFromOwnVersion(
     case 'tools/call': {
       if (!call) return reply({ error: { code: -32602, message: 'No tool named' } });
       const result = await own.use({ person: who.person, tool: call.name, arguments: call.arguments, providerAccountId: who.providerAccountId, callId: who.callId });
+      await observe(directEvidence(result, call.name === 'COMPOSIO_MULTI_EXECUTE_TOOL'));
       return reply({ result: { content: [{ type: 'text', text: JSON.stringify(result.data ?? null) }], isError: !result.ok } });
     }
     default:
@@ -631,19 +637,19 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
   }
 
-  const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
+  const written = await meterUse({ botId: input.botId, connectionId: connection.id, credentialOwnerId: connection.providerAccountId ? connection.ownerId : null, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {
     const request = { person: input.ownerId, tool: input.tool, arguments: input.arguments, providerAccountId: connection.providerAccountId, callId: input.callId };
     const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount });
-    await recordOutcome(written.eventId, toolkit, written.provider, result.ok);
+    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...directEvidence(result, written.batch) });
     return { status: 'done', ok: result.ok, data: result.data };
   } catch (error) {
     if (error instanceof AdapterError) console.error('[ReadyMade] Provider failed:', error.message);
     else console.error('[ReadyMade] Could not use:', error instanceof Error ? error.message : 'unknown');
-    await recordOutcome(written.eventId, toolkit, written.provider, false);
+    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...pending });
     return { status: 'unavailable' };
   }
 }

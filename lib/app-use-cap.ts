@@ -11,8 +11,8 @@ import { monthOf, type MeterEventInput } from '@/lib/meter-values';
  *  - `appUseCeilingMicros`: the most Universe may pay for this use, all people together, in a calendar month (UTC).
  *  - `appUseMemberCeilingMicros`: the most of that for one person.
  *
- * A Limit that is empty stops everything that costs: nothing is assumed (0 is a pause for the same reason). A free step (a lookup, a
- * price of 0) and a step whose price is not ours to know are never stopped here.
+ * A Limit that is empty stops everything that costs: nothing is assumed (0 is a pause for the same reason). An override affects only the member side.
+ * Only a call with no cost on either side can skip both checks.
  */
 
 export type AppUseWritten = RecordedEvent & { stopped?: 'month' | 'person' | 'not_set' | 'busy' };
@@ -24,10 +24,11 @@ export type AppUseWritten = RecordedEvent & { stopped?: 'month' | 'person' | 'no
  */
 export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = new Date(), options: { exempt?: boolean } = {}): Promise<AppUseWritten> {
   const price = event.costMicros;
+  const exposure = typeof event.detail?.providerExposureMicros === 'number' ? event.detail.providerExposureMicros : price;
   try {
     // A free step, one on the person's own key and one not paid by Universe are written as they are, with no check of the Limits
-    if (options.exempt || price === null || price <= 0 || event.payerKind !== 'universe') return await recordMeterEvent(event);
-    return await countedUnderLock(event, price, now);
+    if (options.exempt || price === null || exposure === null || (price <= 0 && exposure <= 0) || event.payerKind !== 'universe') return await recordMeterEvent(event);
+    return await countedUnderLock(event, price, exposure, now);
   } catch (error) {
     // The lock or the books did not answer in time (or the write itself failed): the use is held back (nothing was called), never let through unchecked and never a server error
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
@@ -38,23 +39,25 @@ export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = 
 type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
 
 /** Whether one more use at this price fits under both Limits right now: null when it does, else which one stops it. Reads only. */
-async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price: number, now: Date): Promise<'month' | 'person' | 'not_set' | null> {
+async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price: number, now: Date, exposure = price): Promise<'month' | 'person' | 'not_set' | null> {
   const settings = await getMeterSettings(tx);
-  if (settings.appUseCeilingMicros === null || settings.appUseMemberCeilingMicros === null) return 'not_set';
+  if ((exposure > 0 && settings.appUseCeilingMicros === null) || (price > 0 && settings.appUseMemberCeilingMicros === null)) return 'not_set';
   const month = monthOf(now);
-  // The books' own total of this month's paid App uses, without the ones on a person's own key (marked on the line when it was written)
-  const sum = async (personKey: string | null): Promise<number> => {
-    const rows = await tx.$queryRaw<{ total: bigint | null }[]>`
-      SELECT COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
-      WHERE "pool" = 'chat' AND "kind" = 'app_use' AND "route" = 'app' AND "payer_kind" = 'universe'
-        AND "occurred_at" >= ${month.start} AND "occurred_at" < ${month.end}
-        AND COALESCE("detail"->>'capExempt', 'false') <> 'true'
-        AND (${personKey}::text IS NULL OR "person_key" = ${personKey})`;
-    return Number(rows[0]?.total ?? 0);
-  };
-  const [all, mine] = await Promise.all([sum(null), personId ? sum(`person:${personId}`) : Promise.resolve(null)]);
-  if (all + price > settings.appUseCeilingMicros) return 'month';
-  if (mine !== null && mine + price > settings.appUseMemberCeilingMicros) return 'person';
+  // The reservation date determines the month even if the release comes later.
+  // A historic failed response might have been a timeout. Only a new explicit
+  // release gives room back. Provider exposure survives every member release.
+  const [row] = await tx.$queryRaw<{ total: bigint; member: bigint }[]>`
+    SELECT COALESCE(SUM(CASE WHEN jsonb_typeof(e.detail->'providerExposureMicros') = 'number'
+                    THEN (e.detail->>'providerExposureMicros')::bigint ELSE e.cost_micros END), 0)::bigint AS total,
+           COALESCE(SUM(e.cost_micros) FILTER (WHERE e.person_key = ${personId ? `person:${personId}` : null}
+                    AND r.action IS DISTINCT FROM 'release'), 0)::bigint AS member
+    FROM meter_events e
+    LEFT JOIN app_use_resolutions r ON r.event_id = e.event_id
+    WHERE e.pool = 'chat' AND e.kind = 'app_use' AND e.route = 'app' AND e.payer_kind = 'universe'
+      AND e.occurred_at >= ${month.start} AND e.occurred_at < ${month.end}
+      AND COALESCE(e.detail->>'capExempt', 'false') <> 'true'`;
+  if (exposure > 0 && Number(row.total) + exposure > (settings.appUseCeilingMicros ?? 0)) return 'month';
+  if (price > 0 && personId && Number(row.member) + price > (settings.appUseMemberCeilingMicros ?? 0)) return 'person';
   return null;
 }
 
@@ -72,14 +75,14 @@ export async function appUseHasRoom(personId: string | null, priceMicros: number
   }
 }
 
-async function countedUnderLock(event: MeterEventInput, price: number, now: Date): Promise<AppUseWritten> {
+async function countedUnderLock(event: MeterEventInput, price: number, exposure: number, now: Date): Promise<AppUseWritten> {
   return prisma.$transaction(async (tx) => {
     // One at a time for everyone: two calls at the same moment cannot both read the same total and both pass
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('app-use:cap'))`;
     // A call id seen before is a retry: it answers as one, and is never stopped for what it already counted
     const seen = await tx.meterEvent.findUnique({ where: { eventId: event.eventId }, select: { id: true } });
     if (seen) return recordMeterEvent(event, tx);
-    const stopped = await stoppedBy(tx, event.personId ?? null, price, now);
+    const stopped = await stoppedBy(tx, event.personId ?? null, price, now, exposure);
     if (stopped) return { recorded: false, conflict: false, stopped };
     return recordMeterEvent(event, tx);
   }, { maxWait: 10_000, timeout: 20_000 });
