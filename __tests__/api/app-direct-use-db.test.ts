@@ -328,7 +328,7 @@ run('using a key app, in a real database', () => {
     const opened = await askForKey(request(`/api/bots/${saraBrick}/app-key-forms`, { method: 'POST', token: SERVICE_TOKEN, body: { requesterKey: `sara-${tag}`, draft, source: 'https://docs.shiplink.com/api' } }), params({ id: saraBrick }));
     expect(opened.status).toBe(201);
     const view = await readKeyForm((await opened.json()).id, sara);
-    expect(view).toMatchObject({ mode: 'custom', name: 'ShipLink', host: 'api.shiplink.com', source: 'docs.shiplink.com', differentSite: false, check: 'Track a parcel' });
+    expect(view).toMatchObject({ mode: 'custom', name: 'ShipLink', host: 'api.shiplink.com', source: null, differentSite: false, check: null });
     const done = await submitKey({ requestId: (await prisma.appKeyRequest.findFirstOrThrow({ where: { ownerId: sara } })).id, ownerId: sara, key: 'shiplink-secret-123456' }, okCheck);
     const apps = await keyAppsOf(saraBrick);
     const ship = apps.find((app) => app.connectionId === done.id)!;

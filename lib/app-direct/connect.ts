@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { catalogDefinition } from '@/lib/app-direct/catalog';
-import { definitionSchema, hashDefinition, keyMode, normalizeOrigin, siteOf, type Definition } from '@/lib/app-direct/definition';
+import { definitionSchema, hashDefinition, keyMode, normalizeOrigin, type Definition } from '@/lib/app-direct/definition';
 import { GuardError, guardedRequest, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, RequestError } from '@/lib/app-direct/request';
 import { lastFour, scrubSecret } from '@/lib/app-direct/scrub';
@@ -75,17 +75,6 @@ export function parseDraft(raw: unknown): Definition {
   const parsed = definitionSchema.safeParse(object);
   if (!parsed.success) throw new KeyFormError(400, 'invalid_definition', 'The setup is not valid', { issues: parsed.error.issues.slice(0, 5).map((issue) => `${issue.path.join('.')}: ${issue.message}`) });
   return parsed.data;
-}
-
-/** The host a source link names, or null. */
-function sourceHost(source: string | null | undefined): string | null {
-  if (!source) return null;
-  try {
-    const url = new URL(source);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.hostname.toLowerCase() : null;
-  } catch {
-    return null;
-  }
 }
 
 export interface OpenKeyForm {
@@ -189,8 +178,8 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
   const host = origin.ok ? origin.host : '';
   const readable = domainToUnicode(host);
   const custom = definition.service === 'custom';
-  const from = sourceHost(row.source);
-  const checkOperation = definition.check ? definition.operations.find((operation) => operation.id === definition.check?.operation) : null;
+  // A setup a Brick wrote from docs is never checked on Save (see submitKey), so the form does not describe a check for it
+  const checkOperation = definition.check && !custom ? definition.operations.find((operation) => operation.id === definition.check?.operation) : null;
   const replacing = row.connectionId ? await prisma.appConnection.findFirst({ where: { id: row.connectionId, ownerId }, select: { keyLast4: true, keyMode: true } }) : null;
   return {
     id: row.id,
@@ -202,8 +191,10 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
     helpUrl: definition.helpUrl ?? null,
     host,
     hostReadable: readable && readable !== host ? readable : null,
-    source: custom ? (from ?? null) : null,
-    differentSite: custom && !!from && siteOf(from) !== siteOf(host),
+    // The address a Brick names as its source is the Brick's own words: nothing here records that the page was read, so it is not shown as fact.
+    // The form shows where the key will be sent instead (the part the owner can rely on).
+    source: null,
+    differentSite: false,
     check: checkOperation ? checkOperation.label : null,
     payments: definition.payment ? { checkoutHosts: definition.payment.checkoutHosts, paidWhen: definition.payment.lookup.successStates, testAndLive: !!definition.modes } : null,
     replacing: replacing ? { keyLast4: replacing.keyLast4, mode: replacing.keyMode } : null,
@@ -239,7 +230,9 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   const definition = readDefinition(row);
 
   // Prove the key with the definition's own non-changing request. A key the service refuses costs a try.
-  if (definition.check) {
+  // Only for a shipped service, whose check we tested ourselves. A setup a Brick wrote describes its own check, so nothing is sent on Save for it:
+  // its operations still wait for the owner's confirmation before they run (policy.ts).
+  if (definition.check && definition.service !== 'custom') {
     // A try is reserved BEFORE the service is asked, in one step that also holds the limit: keys sent at the same moment cannot all pass
     // a count that none of them has added to yet. It becomes a used try only when the service refuses the key, and is given back when it
     // does not. A reservation that is never released (the database failed at that moment, or the process stopped) is a try whose outcome

@@ -565,4 +565,64 @@ run('key apps, in a real database', () => {
     const other = await openKeyForm({ ownerId: sara, draft: plain, source: 'https://docs.examplepay.com/api' });
     expect((await readKeyForm(other.id, sara)).payments).toBeNull();
   });
+  describe('a setup a Brick wrote from docs', () => {
+    const draft = () => ({
+      version: 1, service: 'custom', name: 'ShipLink', short: 'ShipLink', origin: 'https://api.shiplink.com', placement: { in: 'header', name: 'X-Api-Key', scheme: 'none' },
+      operations: [{ id: 'track', label: 'Track a parcel', method: 'GET', path: '/v1/parcels/{id}', params: [{ name: 'id', type: 'string', in: 'path' }], returns: ['status'], category: 'lookUp' }],
+      check: { operation: 'track', arguments: { id: 'check' }, rejected: [401] },
+    });
+    const sent: string[] = [];
+    afterEach(() => {
+      mockSend.current = null;
+      sent.length = 0;
+    });
+    const recordSends = () => {
+      mockSend.current = (target) => {
+        sent.push(target.path);
+        return 200;
+      };
+    };
+
+    it('does not show a source as fact: it names only where the key will be sent', async () => {
+      const { id } = await openKeyForm({ ownerId: sara, draft: draft(), source: 'https://docs.elsewhere.example/api' });
+      const view = await readKeyForm(id, sara);
+      expect(view).toMatchObject({ mode: 'custom', host: 'api.shiplink.com', source: null, differentSite: false, check: null });
+    });
+
+    it('sends nothing when the form is opened, read or the key is saved, and still stores the key', async () => {
+      recordSends();
+      const { id } = await openKeyForm({ ownerId: sara, draft: draft(), source: 'https://docs.shiplink.com/api' });
+      await readKeyForm(id, sara);
+      const done = await submitKey({ requestId: id, ownerId: sara, key: TEST_KEY });
+      expect(sent).toEqual([]);
+      const stored = await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } });
+      expect(decryptApiKey(stored.keyCipher!)).toBe(TEST_KEY);
+      expect(stored.keyLast4).toBe(TEST_KEY.slice(-4));
+      // The first real use still waits for the owner: every operation of a written setup starts unconfirmed
+      expect((stored.definition as { operations: { verified: boolean }[] }).operations.every((operation) => operation.verified === false)).toBe(true);
+    });
+
+    it('never puts the key on the form view', async () => {
+      const { id } = await openKeyForm({ ownerId: sara, draft: draft(), source: 'https://docs.shiplink.com/api' });
+      expect(JSON.stringify(await readKeyForm(id, sara))).not.toContain(TEST_KEY);
+    });
+
+    it('a shipped service still has its tested check, run once on Save and shown on the form', async () => {
+      const id = await open();
+      expect((await readKeyForm(id, sara)).check).toBeTruthy();
+      const fake = service(404);
+      await submitKey({ requestId: id, ownerId: sara, key: TEST_KEY }, fake.deps);
+      expect(fake.seen).toHaveLength(1);
+    });
+
+    it('a draft for another address leaves the saved connection alone until a key is typed for that address', async () => {
+      const first = await openKeyForm({ ownerId: sara, draft: draft() });
+      const done = await submitKey({ requestId: first.id, ownerId: sara, key: TEST_KEY });
+      const moved = { ...draft(), origin: 'https://api.other-shiplink.com' };
+      const next = await openKeyForm({ ownerId: sara, draft: moved });
+      await readKeyForm(next.id, sara);
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).serverUrl).toBe('https://api.shiplink.com');
+      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(1);
+    });
+  });
 });
