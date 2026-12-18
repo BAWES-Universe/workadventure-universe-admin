@@ -4,7 +4,8 @@ import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { catalogDefinition } from '@/lib/app-direct/catalog';
-import { definitionSchema, hashDefinition, keyMode, normalizeOrigin, siteOf, type Definition } from '@/lib/app-direct/definition';
+import { getDomain } from 'tldts';
+import { definitionSchema, hashDefinition, keyMode, normalizeOrigin, type Definition } from '@/lib/app-direct/definition';
 import { GuardError, guardedRequest, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, RequestError } from '@/lib/app-direct/request';
 import { lastFour, scrubSecret } from '@/lib/app-direct/scrub';
@@ -77,12 +78,10 @@ export function parseDraft(raw: unknown): Definition {
   return parsed.data;
 }
 
-/** Hosts where one registrable name holds many unrelated tenants: a link there is on the destination's site only when the host is exactly the same. */
-const SHARED_HOSTS = ['github.io', 'vercel.app', 'pages.dev', 'netlify.app', 'herokuapp.com', 'web.app', 'firebaseapp.com', 'onrender.com', 'fly.dev', 'workers.dev', 'azurewebsites.net', 'appspot.com', 'glitch.me', 'repl.co', 'ngrok.io', 'ngrok-free.app'];
-
 /**
  * A "where do I find it" link a Brick wrote is shown for its setup only when it is a secure link on the site the key is sent to: a link elsewhere
- * is the Brick's word, and the person reading the form takes it for the form's own.
+ * is the Brick's word, and the person reading the form takes it for the form's own. "Site" is the registrable domain from the public suffix list
+ * with its private part (github.io, s3.amazonaws.com, blogspot.com, ...), so one tenant of a shared host is never the site of another.
  */
 function helpLinkOnTheSite(helpUrl: string | undefined, host: string): string | null {
   if (!helpUrl || !host) return null;
@@ -91,9 +90,8 @@ function helpLinkOnTheSite(helpUrl: string | undefined, host: string): string | 
     const there = url.hostname.toLowerCase();
     if (url.protocol !== 'https:' || url.username || url.password) return null;
     if (there === host) return helpUrl;
-    const site = siteOf(host);
-    if (SHARED_HOSTS.some((shared) => site === shared || host.endsWith(`.${shared}`))) return null;
-    return siteOf(there) === site ? helpUrl : null;
+    const site = getDomain(host, { allowPrivateDomains: true });
+    return site && getDomain(there, { allowPrivateDomains: true }) === site ? helpUrl : null;
   } catch {
     return null;
   }
@@ -345,9 +343,11 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
           keyLast4: tail,
           keyMode: mode,
           keyVersion: { increment: 1 },
-          // A new key that works ends "Key stopped working" for every Brick at once. A shipped service's key was just tried on Save. A setup a Brick wrote
-          // is not tried on Save, so its marks stay until the new key's first successful use clears them (reportKeyWorked)
-          ...(definition.service === 'custom' ? {} : { signInLostAt: null, signInLostStatus: null, noAnswerAt: null }),
+          // A new key ends "Key stopped working" for every Brick at once, so that it is offered again and can be used. A setup a Brick wrote is not tried on
+          // Save: a key its service refuses on first use marks the App again, as a shipped one does
+          signInLostAt: null,
+          signInLostStatus: null,
+          noAnswerAt: null,
           reconnectedAt: new Date(),
           // The new key has not worked yet: what the old one did says nothing about it
           lastWorkedAt: null,

@@ -29,10 +29,10 @@ jest.mock('@/lib/app-direct/guard', () => {
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
 import { decryptApiKey } from '@/lib/encryption';
-import { disconnect, effectiveServer, listConnections, WITH_CONNECTION } from '@/lib/app-connections';
+import { connectedState, disconnect, effectiveServer, listConnections, WITH_CONNECTION } from '@/lib/app-connections';
 import { grantKeyAppToBricks } from '@/lib/app-direct/grants';
 import { openKeyForm, readKey, readKeyForm, submitKey, KeyFormError } from '@/lib/app-direct/connect';
-import { reportKeyWorked } from '@/lib/tool-signin';
+import { reportConnectionSignIn } from '@/lib/tool-signin';
 import type { GuardDeps } from '@/lib/app-direct/guard';
 
 /** Waits until a condition read from the database holds (a call in flight has reached the point the test is about). */
@@ -629,7 +629,17 @@ run('key apps, in a real database', () => {
       expect((await view({ helpUrl: 'https://shiplink.com.example-lookalike.com/keys' })).helpUrl).toBeNull();
       expect((await view({ helpUrl: 'http://docs.shiplink.com/keys' })).helpUrl).toBeNull();
       expect((await view({ helpUrl: 'https://user:pass@docs.shiplink.com/keys' })).helpUrl).toBeNull();
-      // On a host many unrelated people share, only the very same host counts as the same site
+      // On a host many unrelated people share, only the very same host (or the same tenant) counts as the same site
+      for (const [link, host] of [
+        ['https://other.gitlab.io/keys', 'https://shiplink.gitlab.io'],
+        ['https://other.s3.amazonaws.com/keys', 'https://shiplink.s3.amazonaws.com'],
+        ['https://other.myshopify.com/keys', 'https://shiplink.myshopify.com'],
+        ['https://other.blogspot.com/keys', 'https://shiplink.blogspot.com'],
+        ['https://other.cloudfront.net/keys', 'https://shiplink.cloudfront.net'],
+        ['https://other.azurestaticapps.net/keys', 'https://shiplink.azurestaticapps.net'],
+        ['https://evil.ne.jp/keys', 'https://api.foo.ne.jp'],
+      ]) expect((await view({ helpUrl: link }, host)).helpUrl).toBeNull();
+      expect((await view({ helpUrl: 'https://docs.foo.ne.jp/keys' }, 'https://api.foo.ne.jp')).helpUrl).toBe('https://docs.foo.ne.jp/keys');
       expect((await view({ helpUrl: 'https://other.github.io/keys' }, 'https://shiplink.github.io')).helpUrl).toBeNull();
       expect((await view({ helpUrl: 'https://shiplink.github.io/keys' }, 'https://shiplink.github.io')).helpUrl).toBe('https://shiplink.github.io/keys');
     });
@@ -639,18 +649,20 @@ run('key apps, in a real database', () => {
       expect(view).toMatchObject({ keyHint: EXAMPLE_GATEWAY.keyHint, helpUrl: EXAMPLE_GATEWAY.helpUrl });
     });
 
-    it('a replacement key for a setup a Brick wrote does not end "Key stopped working" until that key has worked once', async () => {
+    it('a replacement key for a setup a Brick wrote brings the App back so it is offered again, and a key its service then refuses marks it again', async () => {
       const first = await openKeyForm({ ownerId: sara, draft: draft() });
       const done = await submitKey({ requestId: first.id, ownerId: sara, key: TEST_KEY });
       await prisma.appConnection.update({ where: { id: done.id }, data: { signInLostAt: new Date(Date.now() - 60_000), signInLostStatus: 401 } });
+      expect(connectedState(await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } }))).toEqual({ connected: false, reconnectRequired: true });
       const again = `sk_test_${randomUUID().replace(/-/g, '')}`;
       await submitKey({ requestId: (await openKeyForm({ ownerId: sara, connectionId: done.id })).id, ownerId: sara, key: again });
       const replaced = await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } });
-      expect(replaced).toMatchObject({ keyVersion: 2, keyLast4: again.slice(-4), signInLostStatus: 401 });
-      expect(replaced.signInLostAt).not.toBeNull();
-      // The first use that works ends it
-      await reportKeyWorked(done.id, replaced.keyVersion);
-      expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).toMatchObject({ signInLostAt: null, signInLostStatus: null });
+      expect(replaced).toMatchObject({ keyVersion: 2, keyLast4: again.slice(-4), signInLostAt: null, signInLostStatus: null });
+      // Offered again: not "reconnect required", so a Brick can make the first use
+      expect(connectedState(replaced)).toEqual({ connected: true, reconnectRequired: false });
+      // That first use is refused: it is marked again
+      await reportConnectionSignIn(done.id, { state: 'expired', status: 401 }, new Date(Date.now() + 1000));
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).signInLostAt).not.toBeNull();
     });
 
     it('a draft for another address leaves the saved connection alone until a key is typed for that address', async () => {
