@@ -1,13 +1,11 @@
 import * as Sentry from '@sentry/nextjs';
+import type { Configuration, UserInfoResponse } from 'openid-client';
 
 // Use dynamic import for openid-client (ESM-only package)
 // This avoids build issues with Next.js/Turbopack
 // openid-client v6+ uses a new API with discovery() and fetchUserInfo()
-type Configuration = any;
-type UserInfoResponse = any;
-
 let oidcConfig: Configuration | null = null;
-let openidClientModule: any = null;
+let openidClientModule: typeof import('openid-client') | null = null;
 
 /**
  * Dynamically imports openid-client module
@@ -40,13 +38,13 @@ export async function getOidcConfig(): Promise<Configuration> {
   }
   
   // Dynamically import openid-client
-  const module = await getOpenIdClientModule();
+  const oidc = await getOpenIdClientModule();
   
   // openid-client v6+ uses discovery() function instead of Issuer.discover()
-  const { discovery, ClientSecretPost } = module;
+  const { discovery, ClientSecretPost } = oidc;
   
   if (!discovery) {
-    throw new Error('Failed to import discovery from openid-client. Available exports: ' + Object.keys(module).slice(0, 10).join(', '));
+    throw new Error('Failed to import discovery from openid-client. Available exports: ' + Object.keys(oidc).slice(0, 10).join(', '));
   }
   
   // Discover and create configuration
@@ -66,8 +64,9 @@ export async function getOidcConfig(): Promise<Configuration> {
 export async function validateAccessToken(token: string): Promise<UserInfoResponse | null> {
   try {
     const config = await getOidcConfig();
-    const module = await getOpenIdClientModule();
-    const { fetchUserInfo, skipSubjectCheck } = module;
+    const oidc = await getOpenIdClientModule();
+    const { fetchUserInfo } = oidc;
+    const skipSubjectCheck: typeof oidc.skipSubjectCheck = oidc.skipSubjectCheck;
     
     if (!fetchUserInfo) {
       throw new Error('Failed to import fetchUserInfo from openid-client');
