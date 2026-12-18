@@ -4978,6 +4978,7 @@ model DecisionRevision {
   policyVersion String    @map("policy_version") @db.VarChar(40)
   // Optional "when unsure, ask a second model": { providerId, protocol, model }
   fallback      Json?
+  voiceCalibration Json? @map("voice_calibration")
   // What the route was proven to read (per modality), from its validation
   capabilities  Json?
   // The route tests: when, per test result. No content
@@ -4991,6 +4992,18 @@ model DecisionRevision {
   @@unique([slot, number])
   @@index([slot, state])
   @@map("decision_revisions")
+}
+
+// Synchronous voice decisions have no job, subject, person or content.
+model VoiceDecisionLog {
+  id         String  @id @default(uuid())
+  revisionId String? @map("revision_id")
+  outcome    String  @db.VarChar(10)
+  reason     String  @db.VarChar(30)
+  score      Float?
+  latencyMs  Int     @map("latency_ms")
+
+  @@map("voice_decision_logs")
 }
 
 // Every change a super admin made to a slot, with who and when, and the evidence a promotion rested on. Never content.

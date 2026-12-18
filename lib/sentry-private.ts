@@ -5,6 +5,16 @@
 // Not the route's own name ("/af/[token]/..."): that is no pass, and an error's file names and its group keep it as it is
 const PRIVATE_FILE = /\/af\/(?!\[)[^/?#\s]+/g;
 
+function holdsVoiceRoute(value: unknown) {
+  return typeof value === 'string' && /\/api\/voice\/addressed(?:[/?#\s]|$)/.test(value);
+}
+
+/** The body, outgoing request and provider errors for a voice decision are private. Drop the complete event. */
+export function isVoiceEvent(event: object): boolean {
+  const e = event as { request?: { url?: unknown }; transaction?: unknown; contexts?: { nextjs?: { request_path?: unknown } } };
+  return [e.request?.url, e.transaction, e.contexts?.nextjs?.request_path].some(holdsVoiceRoute);
+}
+
 function holdsPrivateAddress(value: unknown): boolean {
   return typeof value === 'string' && /\/af\//.test(value);
 }
@@ -18,7 +28,8 @@ export function isPrivateFileTrace(context: { name?: string; attributes?: Record
 /** The sampler for Sentry.init: never a private file's request, everything else at the usual rate. */
 export function tracesSamplerAt(rate: number) {
   return (context: { name?: string; attributes?: Record<string, unknown>; normalizedRequest?: { url?: string }; inheritOrSampleWith: (fallback: number) => number }): number =>
-    isPrivateFileTrace(context) ? 0 : context.inheritOrSampleWith(rate);
+    isPrivateFileTrace(context) || [context.name, context.normalizedRequest?.url, ...Object.values(context.attributes ?? {})].some(holdsVoiceRoute)
+      ? 0 : context.inheritOrSampleWith(rate);
 }
 
 /** The same text with every pass taken out. */

@@ -16,8 +16,8 @@ const BODY = z.discriminatedUnion('action', [
 ]);
 
 /**
- * POST /api/admin/decisions/:slot { action }, for a slot named discover-check or picture-check (super admins only):
- *  - save { providerId, protocol, model, policyVersion, fallback? } adds a Saved setting (a Universe AI provider only)
+ * POST /api/admin/decisions/:slot { action }, for a slot named discover-check, picture-check or voice-check (super admins only):
+ *  - save { providerId, protocol, model, policyVersion, fallback?, voiceCalibration? } adds a Saved setting (a Universe AI provider only)
  *  - validate { revisionId } runs the route tests; a setting that passes becomes the Candidate and only watches
  *  - promote { evidence, revisionId } makes the validated Candidate Live and keeps the old one for Roll back
  *  - rollback { note? } returns to the last validated setting

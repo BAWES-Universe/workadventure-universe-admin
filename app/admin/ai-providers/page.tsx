@@ -12,6 +12,7 @@ import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { useToast } from '@/components/ui/toast';
 import { UniverseAiLimits } from '../components/limits';
 import { CapabilityPauses } from '../components/pauses';
+import { DecisionsSection } from './decision-section';
 import { VoiceSection } from './voice-section';
 
 interface AiProvider {
@@ -268,6 +269,7 @@ export default function AiProvidersPage() {
       )}
 
       {allowed && <VoiceSection />}
+      {allowed && <DecisionsSection />}
 
       <CapabilityPauses />
 
