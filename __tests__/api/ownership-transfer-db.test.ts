@@ -307,12 +307,29 @@ run('passing a universe to another account (real database)', () => {
       expect(await ownerId()).toBe(people.sara);
     });
 
-    it('hands over from whoever owns it now, if the owner changed some other way while the offer waited', async () => {
+    it('voids the offer when the owner changed some other way while it waited', async () => {
       const { body } = await offer('owner', 'sara');
       await prisma.universe.update({ where: { id: universeId }, data: { ownerId: people.plain } });
-      expect((await call('sara', accept, { id: body.offer.id }, { method: 'POST' })).status).toBe(200);
-      expect(await ownerId()).toBe(people.sara);
-      expect((await prisma.universe.findUniqueOrThrow({ where: { id: universeId } })).previousOwnerId).toBe(people.plain);
+      const answer = await call('sara', accept, { id: body.offer.id }, { method: 'POST' });
+      expect(answer.status).toBe(409);
+      expect(answer.body.error).toBe('This offer is no longer valid');
+      const universe = await prisma.universe.findUniqueOrThrow({ where: { id: universeId } });
+      expect(universe.ownerId).toBe(people.plain);
+      expect(universe.previousOwnerId).toBeNull();
+      expect(await prisma.ownershipOffer.count({ where: { universeId } })).toBe(0);
+    });
+
+    it('still hands over an offer a super admin made for the owner, from whoever owns it', async () => {
+      const env = jest.replaceProperty(process, 'env', { ...process.env, SUPER_ADMINS: `root-${tag}@example.test` });
+      try {
+        const { body } = await offer('root', 'sara', 'Autonode Test', true);
+        const answer = await call('sara', accept, { id: body.offer.id }, { method: 'POST' });
+        expect(answer.status).toBe(200);
+        expect(await ownerId()).toBe(people.sara);
+        expect((await prisma.universe.findUniqueOrThrow({ where: { id: universeId } })).previousOwnerId).toBe(people.owner);
+      } finally {
+        env.restore();
+      }
     });
 
     it('does nothing at all when a step fails halfway: same owner, same roles, and the offer still waits', async () => {

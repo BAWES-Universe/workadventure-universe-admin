@@ -14,6 +14,12 @@ describe('/api/auth/session CORS and transport', () => {
     process.env.NEXT_PUBLIC_PLAY_URL = 'https://play.example.com';
   });
 
+  const playUrlBefore = process.env.NEXT_PUBLIC_PLAY_URL;
+  afterAll(() => {
+    if (playUrlBefore === undefined) delete process.env.NEXT_PUBLIC_PLAY_URL;
+    else process.env.NEXT_PUBLIC_PLAY_URL = playUrlBefore;
+  });
+
   it('grants only the configured play origin and Authorization header', async () => {
     const response = await OPTIONS(new NextRequest('https://admin.example.com/api/auth/session', {
       method: 'OPTIONS', headers: { Origin: 'https://play.example.com' },
@@ -45,14 +51,12 @@ describe('/api/auth/session CORS and transport', () => {
   });
 
   it('rejects a plaintext configured play origin in production', () => {
-    const previousNodeEnv = process.env.NODE_ENV;
-    process.env.NODE_ENV = 'production';
-    process.env.NEXT_PUBLIC_PLAY_URL = 'http://play.example.com';
+    const env = jest.replaceProperty(process, 'env', { ...process.env, NODE_ENV: 'production', NEXT_PUBLIC_PLAY_URL: 'http://play.example.com' });
 
     try {
       expect(() => getPlayOrigin()).toThrow('NEXT_PUBLIC_PLAY_URL must use https in production');
     } finally {
-      process.env.NODE_ENV = previousNodeEnv;
+      env.restore();
     }
   });
 });

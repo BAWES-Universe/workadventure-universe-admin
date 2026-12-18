@@ -191,7 +191,7 @@ describe('Make owner on a member’s page', () => {
   it('works against a server that does not send the ownership part yet', async () => {
     fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
       const answer = await memberRequests(url, init);
-      const body = await answer.json();
+      const body = (await answer.json()) as Record<string, unknown>;
       if ('ownership' in body) delete body.ownership;
       return { ...answer, json: () => Promise.resolve(body) };
     });

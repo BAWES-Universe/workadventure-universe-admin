@@ -49,7 +49,7 @@ export async function callWorkAdventureAPI(
  */
 export async function callWorkAdventureAPIPOST(
   endpoint: string,
-  body: Record<string, any>,
+  body: Record<string, unknown>,
   options: { accessToken?: string } = {}
 ): Promise<Response> {
   const config = getTestConfig();

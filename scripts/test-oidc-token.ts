@@ -5,6 +5,7 @@
  */
 
 import 'dotenv/config';
+import type { IDToken } from 'openid-client';
 import { validateAccessToken } from '../lib/oidc';
 
 const token = process.argv[2];
@@ -15,7 +16,7 @@ if (!token) {
 }
 
 // Decode JWT to see contents (without verification)
-let decodedPayload: any = null;
+let decodedPayload: Partial<IDToken> | null = null;
 try {
   const parts = token.split('.');
   if (parts.length === 3) {
