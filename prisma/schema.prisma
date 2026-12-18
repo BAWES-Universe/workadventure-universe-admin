@@ -2028,6 +2028,15 @@ model AppUseOutcome {
   @@map("app_use_outcomes")
 }
 
+// An authenticated withdrawal may arrive before the authorization request.
+// Keep only that unique attempt ID. A withdrawal cannot cancel a different attempt.
+model AppUseWithdrawal {
+  attemptId  String   @id @map("attempt_id") @db.Uuid
+  recordedAt DateTime @default(now()) @map("recorded_at")
+
+  @@map("app_use_withdrawals")
+}
+
 // One definitive line per reservation. A release only returns member allowance.
 // Historical failures include timeouts and do not establish a release.
 model AppUseResolution {

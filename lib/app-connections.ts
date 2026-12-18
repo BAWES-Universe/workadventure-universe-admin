@@ -113,6 +113,8 @@ export const useCheckSchema = z
     forOwner: z.boolean().optional(),
     /** Stable for a single tool execution, also required for a lent or universe app's daily count. */
     callId: z.string().trim().min(1).max(200).optional(),
+    /** Unique to this permission request. A lost reply can be withdrawn before dispatch. */
+    attemptId: z.string().uuid().optional(),
     /** Required for a lent app (a use without it is refused as `incomplete`): which heading the tool falls under, so what the lender allowed is held at every use. */
     heading: z.enum(HEADINGS).optional(),
     /** Executions name their tool. Shared jobs also send the input names, never their values. */
@@ -156,7 +158,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     const reserve = async (tx?: Prisma.TransactionClient) => {
       const paidBy = verdict.paidBy;
       const reserved = await reserveOwnAppUse({
-        botId, serverId, callId, tool,
+        botId, serverId, callId, tool, attemptId: input.attemptId,
         brick: row.bot.roomId === null,
         connectionId: row.connectionId,
         credentialOwnerId: connection ? connection.connectedById ?? connection.ownerId : row.connectedById,

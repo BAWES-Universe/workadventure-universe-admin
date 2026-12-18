@@ -12,6 +12,7 @@ export async function OPTIONS(request: NextRequest) {
 
 const callId = z.string().trim().min(1).max(200);
 const settleSchema = z.union([
+  z.object({ callId, ownUse: z.literal(true), outcome: z.literal('failed'), attemptId: z.string().uuid() }).strict(),
   z.object({ callId, ownUse: z.literal(true), outcome: z.enum(['ok', 'failed', 'unknown']) }).strict(),
   z.object({ callId, outcome: z.enum(SETTLE_OUTCOMES) }).strict(),
 ]);
@@ -32,7 +33,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (body.response) return body.response;
     if ('ownUse' in body.data) {
       const { callId, outcome } = body.data;
-      const finished = await finishOwnAppUse({ botId: id, serverId, callId, outcome });
+      const finished = await finishOwnAppUse({ botId: id, serverId, callId, outcome,
+        ...('attemptId' in body.data ? { attemptId: body.data.attemptId } : {}) });
       return finished ? json(request, { status: outcome }) : json(request, { error: 'No matching open call' }, 409);
     }
     const result = await settleSharedUse(id, serverId, body.data.callId, body.data.outcome);

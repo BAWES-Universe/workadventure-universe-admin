@@ -195,6 +195,29 @@ run('App reservations, receipts and allowance releases', () => {
     expect(await hold('new')).toMatchObject({ stopped: 'person' });
   });
 
+  it('withdraws only the permission request whose reply was lost, in either delivery order', async () => {
+    const request = { botId, serverId: randomUUID(), callId: 'lost', attemptId: randomUUID(), connectionId: randomUUID(), credentialOwnerId: personId, payerPersonId: personId, payerUniverseId: null };
+    const earlier = { ...request, attemptId: randomUUID(), callId: 'early' };
+    const withdraw = (input: typeof request) => finishOwnAppUse({ ...input, outcome: 'failed' });
+    try {
+      expect(await reserveOwnAppUse(request)).toBe(true);
+      expect(await withdraw({ ...request, attemptId: randomUUID() })).toBe(false);
+      expect(await finishOwnAppUse({ ...request, outcome: 'ok' })).toBe(false);
+      const where = { eventId: event(request.callId).eventId };
+      expect(await prisma.appUseResolution.count({ where })).toBe(0);
+      expect(await withdraw(request)).toBe(true);
+      expect(await withdraw(request)).toBe(true);
+      expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'release' });
+      expect(await withdraw(earlier)).toBe(true);
+      expect(await withdraw(earlier)).toBe(true);
+      expect(await reserveOwnAppUse(earlier)).toBe(false);
+      expect(await prisma.meterEvent.count({ where: { eventId: event(earlier.callId).eventId } })).toBe(0);
+      expect(await reserveOwnAppUse({ ...earlier, attemptId: randomUUID() })).toBe(true);
+    } finally {
+      await prisma.appUseWithdrawal.deleteMany({ where: { attemptId: earlier.attemptId } });
+    }
+  });
+
   it('keeps the credential, lender, connector and unknown external cost separate and binds the report to this server', async () => {
     const request = { botId, serverId: randomUUID(), callId: 'own', connectionId: randomUUID(), credentialOwnerId: randomUUID(), payerPersonId: personId, payerUniverseId: null, tool: 'TEST_READ' };
     expect(await reserveOwnAppUse(request)).toBe(true);

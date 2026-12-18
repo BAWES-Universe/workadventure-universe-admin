@@ -157,7 +157,7 @@ export async function recordAppOutcome(line: Observation): Promise<Outcome | nul
   }
 }
 
-type OwnCall = { botId: string; serverId: string; callId: string };
+type OwnCall = { botId: string; serverId: string; callId: string; attemptId?: string };
 type Grant = OwnCall & {
   connectionId: string | null;
   credentialOwnerId: string | null;
@@ -167,7 +167,16 @@ type Grant = OwnCall & {
   tool?: string;
 };
 
-export async function reserveOwnAppUse(input: Grant, db: Pick<Tx, 'meterEvent'> = prisma): Promise<boolean> {
+async function lockAttempt(tx: Tx, attemptId: string) {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'app-attempt:' + attemptId.toLowerCase()}, 0))`;
+}
+
+export async function reserveOwnAppUse(input: Grant, db?: Tx): Promise<boolean> {
+  if (input.attemptId) {
+    if (!db) return prisma.$transaction((tx) => reserveOwnAppUse(input, tx));
+    await lockAttempt(db, input.attemptId);
+    if (await db.appUseWithdrawal.findUnique({ where: { attemptId: input.attemptId } })) return false;
+  }
   const { botId, callId, serverId, connectionId, payerPersonId, payerUniverseId } = input;
   const payer = payerUniverseId ? { kind: 'universe' as const, universeId: payerUniverseId } : personPayer(payerPersonId);
   const credential = personPayer(input.credentialOwnerId);
@@ -189,18 +198,32 @@ export async function reserveOwnAppUse(input: Grant, db: Pick<Tx, 'meterEvent'> 
     costMicros: 0,
     basis: 'measured',
     sourceRef: null,
-    detail: { serverId, connectionId, tool: input.tool ?? null, provider: 'own', kind: 'mcp', ...ownFees(credential, payer) },
-  }, db);
+    detail: { serverId, connectionId, tool: input.tool ?? null, provider: 'own', kind: 'mcp',
+      ...(input.attemptId ? { attemptId: input.attemptId } : {}), ...ownFees(credential, payer) },
+  }, db ?? prisma);
   return written.recorded;
 }
 
-export async function finishOwnAppUse({ botId, serverId, callId, outcome }: OwnCall & { outcome: Outcome }): Promise<boolean> {
+export async function finishOwnAppUse({ botId, serverId, callId, outcome, attemptId }: OwnCall & { outcome: Outcome }): Promise<boolean> {
   const eventId = `app:${botId}:${callId}`;
   return prisma.$transaction(async (tx) => {
+    // A lost permission response is different from a lost tool result. In
+    // this case the game proves it never dispatched this particular attempt.
+    if (attemptId) {
+      if (outcome !== 'failed') return false;
+      await lockAttempt(tx, attemptId);
+    }
     const event = await tx.meterEvent.findUnique({ where: { eventId }, select: { botId: true, route: true, kind: true, detail: true } });
+    if (!event && attemptId) {
+      // Withdrawal won the race with authorization. Refuse this request if
+      // it arrives later without consuming any other attempt's call ID.
+      await tx.appUseWithdrawal.createMany({ data: [{ attemptId }], skipDuplicates: true });
+      return true;
+    }
     if (!event || event.botId !== botId || event.route !== 'own-app' || event.kind !== 'app_use') return false;
     const facts = event.detail as Record<string, unknown> | null;
     if (facts?.kind !== 'mcp' || facts.provider !== 'own' || facts.serverId !== serverId || facts.shared) return false;
+    if (attemptId && facts.attemptId !== attemptId) return false;
     return appendAppOutcome(tx, { eventId, appKey: 'mcp', provider: 'own', providerCallId: null, outcome }, 'report');
   });
 }

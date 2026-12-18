@@ -103,7 +103,9 @@ ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now
 
 `20261218180000_app_use_receipts` adds a nullable receipt ID and its lookup index on `app_use_outcomes` plus an independent table for final settlements and releases. The migration rolls back on a five-second lock timeout. Confirm rollback before resolving a failed migration as rolled back and retrying it. Historical failures remain unchanged.
 
-**App accounting requires a coordinated cutover.** Apply the migration first. Drain App traffic and in-flight jobs before replacing Orbit. Replace every Orbit instance, then game, before resuming traffic. Verify the new readers use provider exposure for the monthly ceiling, apply releases to member allowances, and reject a repeated own-connection call ID. A game server must receive an explicit reservation for a direct call.
+`20261218181000_app_use_withdrawals` adds a table of withdrawn permission request IDs. When a Brick receives no permission reply and sends nothing to the App, the withdrawal either releases that exact reservation or prevents its late arrival. Other attempts keep their own outcomes. Preserve the table on rollback.
+
+**App accounting requires a coordinated cutover.** Apply both migrations first. Drain App traffic and in-flight jobs before replacing Orbit. Replace every Orbit instance, then game, before resuming traffic. Verify the new readers use provider exposure for the monthly ceiling, apply releases to member allowances, and reject a repeated own-connection call ID. A game server must receive an explicit reservation for a direct call.
 
 After the first new reservation, older binaries are unsafe for live traffic. They ignore provider exposure and member releases and can authorize a duplicate dispatch. Keep both services on compatible builds and roll forward for code repairs. If a previous binary is needed for diagnosis, keep App traffic and job consumers drained throughout. Retain the migration and history. Before resuming, restore compatible versions, check pending receipts and shared job dispositions, and repeat the three checks above. Never replay an uncertain execution.
 
@@ -402,6 +404,7 @@ the statements it sends keep working against the new columns, which are all null
 247. `20261217090000_daily_publishing`
 248. `20261217100000_brick_usage_requests`
 249. `20261218180000_app_use_receipts`
+250. `20261218181000_app_use_withdrawals`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
