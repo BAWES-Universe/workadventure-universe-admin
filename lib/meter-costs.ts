@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { askingBricks } from '@/lib/meter-requests';
 import { getMeterSettingsStrict } from '@/lib/meter';
 import { pickRunning } from '@/lib/meter-grants';
 import { extraDrawn, monthOf, type GrantWindow } from '@/lib/meter-values';
@@ -105,6 +106,8 @@ export interface AskedRow {
   name: string;
   woka: string[];
   askedAt: string;
+  category?: 'apps' | 'computer';
+  askedByBrick?: string;
 }
 
 export interface GivenRow {
@@ -487,7 +490,15 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
     else dayMap.set(key, { day: key, people: 0, costMicros: toNumber(day.cost) });
   }
   const days = [...dayMap.values()].sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0));
-  const asked: AskedRow[] = requests.map((request) => ({ personId: request.personId, name: nameOf.get(request.personId) ?? 'Someone', woka: wokas.get(request.personId) ?? [], askedAt: request.createdAt.toISOString() }));
+  const attribution = await askingBricks(requests);
+  const asked: AskedRow[] = requests.map((request) => ({
+    personId: request.personId,
+    name: nameOf.get(request.personId) ?? 'Someone',
+    woka: wokas.get(request.personId) ?? [],
+    askedAt: request.createdAt.toISOString(),
+    category: request.what === 'apps' ? 'apps' : 'computer',
+    ...attribution(request),
+  }));
 
   return {
     from: isoDay(from),
