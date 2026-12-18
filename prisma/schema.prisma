@@ -3864,6 +3864,8 @@ model BrickComputer {
 
   bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
 
+  homeReplacement ComputerHomeReplacement?
+
   @@map("brick_computers")
 }
 
@@ -5398,4 +5400,19 @@ model ArtifactRender {
   lastVerifiedNonOwnerRenderAt DateTime? @map("last_verified_non_owner_render_at")
 
   @@map("artifact_renders")
+}
+
+/// A pre-Home machine queued for inspection, then fenced through verified removal and creation.
+model ComputerHomeReplacement {
+  botId    String   @id @map("bot_id")
+  ownerId  String   @map("owner_id")
+  oldRef   String   @map("old_ref") @db.VarChar(255)
+  revision Int
+  step     String   @default("pending") @db.VarChar(10)
+  triedAt  DateTime @default(now()) @map("tried_at")
+
+  computer BrickComputer @relation(fields: [botId], references: [botId], onDelete: Cascade)
+
+  @@index([triedAt])
+  @@map("computer_home_replacements")
 }

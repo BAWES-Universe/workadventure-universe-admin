@@ -1,3 +1,4 @@
+import { FRESH_HOME_CHECK, HOME_LAUNCHER_CHECK } from '@/lib/agent37/home-launcher';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { LIST_INLINE_BYTES, LIST_MAX_BYTES, LIST_PIECE_END, LIST_READ_PIECE, LIST_SEND_PIECE, LIST_TRIES, asciiJson, checkOutsideManifest, readOutsideManifest, type OutsideManifest } from '@/lib/computer-outside';
 import * as Sentry from '@sentry/nextjs';
@@ -7,8 +8,8 @@ import { markCommand, parseMark, type MachineMark } from '@/lib/computer-fence-s
 import { readTurn } from '@/lib/agent37/turn-events';
 import { Agent37Client, Agent37Error, Agent37Unreached, TurnNotSent, type Instance, type NetworkPolicy } from '@/lib/agent37/client';
 import { BRICK_SHAPE, awakeMicrosPerMinute, dayOfRunningMicros, restingMicrosPerMinute } from '@/lib/agent37/rates';
-import { deleteSavedCopy, savedCopyOf, storeSavedCopy, type SavedCopyInfo } from '@/lib/agent37/saved-copies';
-import { ensureImage, imageReady, type ImageState } from '@/lib/agent37/image';
+import { deleteSavedCopy, keepSavedCopyApart, savedCopyOf, storeSavedCopy, type SavedCopyInfo } from '@/lib/agent37/saved-copies';
+import { ensureImage, imageContext, imageReady, type ImageState } from '@/lib/agent37/image';
 import { COLD_CTIME_MARGIN_S, UNIVERSE_COLD } from '@/lib/agent37/image-files';
 
 /**
@@ -28,6 +29,8 @@ import { COLD_CTIME_MARGIN_S, UNIVERSE_COLD } from '@/lib/agent37/image-files';
 
 /** The image our CI builds from Agent37's `hermes-base` (build handoff v2, step 4). Hermes, a watchable screen, and Universe's commands. */
 export const BRICK_TEMPLATE = 'universe-brick';
+let imageHash: string | undefined;
+const localImageHash = () => imageHash ??= imageContext().hash;
 
 /**
  * What a Brick's computer may reach: the open internet, directly (Agent37's `allow-all`, which never reaches private ranges, other machines or the
@@ -80,7 +83,7 @@ export interface ProviderOptions {
   /** Where the image stands (its build). Without it the image is taken to be there (tests). */
   image?: () => Promise<ImageState | null>;
   /** For tests: where the saved copy goes and what is saved. */
-  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void> };
+  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void>; keepApart?: (botId: string, oldRef: string) => Promise<boolean> };
 }
 
 const creationId = (botId: string) => `brick:${botId}`;
@@ -322,6 +325,41 @@ export class Agent37ComputerProvider implements ComputerProvider {
         return { ref: entry.id, kind, botId, totalMicros: entry.totalMicros, computeMicros: entry.computeMicros, awakeMinutes: entry.awakeMinutes, expectedMicros: Math.round(minutes * awake + (1440 - minutes) * resting) };
       }),
     };
+  }
+
+  /** The built template revision and the launcher setup version are different counters. */
+  async homeRevision(botId: string, ref: string): Promise<{ revision: number; current: number } | 'gone' | null> {
+    const state = await this.image?.();
+    if (!state || state.state !== 'ready' || this.template !== BRICK_TEMPLATE || state.hash !== localImageHash()) return null;
+    const instance = await this.client.getInstance(ref).catch((error) => {
+      if (error instanceof Agent37Error && error.status === 404) return null;
+      throw error;
+    });
+    if (!instance || instance.status === 'deleted') return 'gone';
+    const revision = instance.template_revision;
+    const current = state.revision;
+    if (instance.id !== ref || instance.metadata?.creation_id !== creationId(botId) || gone(String(instance.status))) return null;
+    if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision <= 0 ||
+        typeof current !== 'number' || !Number.isSafeInteger(current) || current <= 0) return null;
+    return { revision, current };
+  }
+
+  async replacementReady(): Promise<boolean> {
+    const state = await this.image?.();
+    if (state?.state !== 'ready' || state.hash !== localImageHash() || !state.revision || this.template !== BRICK_TEMPLATE) return false;
+    await this.checkFunds();
+    return true;
+  }
+
+  async homeLauncher(ref: string): Promise<'home' | 'pre_home' | 'unknown'> {
+    const check = await this.client.exec(ref, HOME_LAUNCHER_CHECK);
+    const code = check.stdout.trim();
+    return !check.truncated && check.exitCode === 0 && (code === 'pre_home' || code === 'home') ? code : 'unknown';
+  }
+
+  async freshHomeOpen(ref: string): Promise<boolean> {
+    const check = await this.client.exec(ref, FRESH_HOME_CHECK);
+    return !check.truncated && check.exitCode === 0 && check.stdout.trim() === 'home';
   }
 
   async maintain(): Promise<void> {
@@ -648,6 +686,10 @@ export class Agent37ComputerProvider implements ComputerProvider {
 
   async deleteSavedCopy(botId: string): Promise<void> {
     await (this.copies.remove ?? deleteSavedCopy)(botId);
+  }
+
+  async keepPredecessorCopy(botId: string, oldRef: string): Promise<boolean> {
+    return (this.copies.keepApart ?? keepSavedCopyApart)(botId, oldRef);
   }
 
   async saveFiles(ref: string): Promise<SavedCopy> {

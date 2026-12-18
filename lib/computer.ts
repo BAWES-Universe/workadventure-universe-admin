@@ -321,7 +321,7 @@ export async function computerView(botId: string, ownerId: string, now: Date = n
     available,
     on: !!row && row.enabled,
     ...(row?.controlState === 'returning' || (row?.controlState === 'fencing' && row.takeOverCheck !== 'blocked') ? { screenChangingHands: true } : {}),
-    machine: (row?.machine ?? 'none') as MachineState,
+    machine: (row?.machine === 'renewing' ? 'waking' : row?.machine ?? 'none') as MachineState,
     job: holding ? viewed(holding) : null,
     queued: jobs.filter((job) => job.status === 'queued').map(viewed),
     month: row?.enabled ? await monthOfPerson(ownerId, now) : null,
@@ -393,8 +393,9 @@ export async function stopComputerWork(botId: string, why: 'off' | 'deleted', no
     for (const job of jobs) await endJob(job.id, 'stopped', why, now);
     const row = await prisma.brickComputer.findUnique({ where: { botId } });
     const provider = providerFor(row);
-    // A computer being packed away or brought back is in the hands of that step, which also stops for a deleted Brick
-    if (row && row.providerRef && provider && row.machine !== 'none' && row.machine !== 'stopped' && row.machine !== 'packing' && row.packStage !== 'returning') {
+    // A computer being packed away or brought back is in the hands of that step, which also stops for a deleted Brick. A computer the owner's
+    // repair is renewing is in the hands of that repair too: Turn off never rewrites its state (the repair finishes when the computer is on again)
+    if (row && row.providerRef && provider && row.machine !== 'none' && row.machine !== 'stopped' && row.machine !== 'packing' && !(why === 'off' && row.machine === 'renewing') && row.packStage !== 'returning') {
       // Stopping keeps the disk, and the files are saved first so Files can show the last saved copy
       await saveCopy(botId, row.providerRef, provider);
       await stopMachine(botId, row.providerRef, provider);
@@ -1769,7 +1770,8 @@ async function claimMachineFor(job: { id: string; botId: string; writes: boolean
   for (;;) {
     const decided = await prisma.$transaction(
       async (tx) => {
-        const rows = await tx.$queryRaw<Array<{ claimed: Date | null }>>`SELECT "clean_claimed_at" AS claimed FROM "brick_computers" WHERE "bot_id" = ${job.botId} FOR UPDATE`;
+        const rows = await tx.$queryRaw<Array<{ claimed: Date | null; machine: string }>>`SELECT "clean_claimed_at" AS claimed, machine FROM "brick_computers" WHERE "bot_id" = ${job.botId} FOR UPDATE`;
+        if (rows[0]?.machine === 'renewing') return { ok: false as const, why: 'busy' as const };
         const got = await tx.$queryRaw<Array<{ got: boolean }>>`SELECT pg_try_advisory_xact_lock(hashtextextended(${`computer:line:${job.botId}`}, 0)) AS got`;
         if (!got[0]?.got) return 'line_busy' as const;
         const claimed = rows[0]?.claimed ?? null;
@@ -2121,7 +2123,7 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
       if (others === 0) {
         // A machine that was never made is not "broken": it is still just not made, and the next job tries again
         // A computer that is cold, being packed away or being brought back is in its own hands: a failed start does not rewrite it
-        await tx.brickComputer.updateMany({ where: { botId: job.botId, NOT: { providerRef: null }, machine: { notIn: ['stopping', 'packing', 'cold'] }, OR: [{ packStage: null }, { packStage: { not: 'returning' } }] }, data: { machine: 'broken' } });
+        await tx.brickComputer.updateMany({ where: { botId: job.botId, NOT: { providerRef: null }, machine: { notIn: ['stopping', 'packing', 'cold', 'renewing'] }, OR: [{ packStage: null }, { packStage: { not: 'returning' } }] }, data: { machine: 'broken' } });
         await tx.brickComputer.updateMany({ where: { botId: job.botId, providerRef: null, machine: { notIn: ['cold', 'packing', 'restoring'] } }, data: { machine: 'none' } });
       }
       return true;

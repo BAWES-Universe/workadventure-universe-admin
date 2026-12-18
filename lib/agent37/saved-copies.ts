@@ -327,6 +327,27 @@ export async function listSealed(prefix: string, max: number, startAfter?: strin
   return found.slice(0, max);
 }
 
+/**
+ * Where the saved copy of a computer that was replaced is kept. It is named for the old machine, not for the Brick, so no later save of the
+ * Brick (the ordinary save always writes `savedCopyKey`) can take its place, and a second repair keeps its own. It sits under the Brick's
+ * name, so deleting the Brick deletes it with everything else (`deleteSavedCopy`).
+ */
+/** Shorter than the repair's own transaction (150 s), so a copy that hangs ends the attempt instead of outliving it. */
+const KEEP_APART_MAX_MS = 100_000;
+export const predecessorCopyKey = (botId: string, oldRef: string) => `computer-saves/${botId}.before-${createHash('sha256').update(oldRef).digest('hex').slice(0, 16)}.ubc`;
+
+/**
+ * Keeps the saved copy as it is now, apart from the one the next save replaces (a repair gives the Brick a fresh disk, and the first ordinary save
+ * from it would otherwise take the old copy's place). The bucket copies it inside itself, so nothing is read or decrypted. Returns false when
+ * nothing is saved for the Brick. Asked again for the same old machine it is the same object. Throws when the bucket would not, so the repair waits.
+ */
+export async function keepSavedCopyApart(botId: string, oldRef: string): Promise<boolean> {
+  if (!(await savedCopyOf(botId))) return false;
+  const { s3, bucket } = artifactBucket();
+  await s3.send(new CopyObjectCommand({ Bucket: bucket, Key: predecessorCopyKey(botId, oldRef), CopySource: `${bucket}/${savedCopyKey(botId)}` }), { abortSignal: AbortSignal.timeout(KEEP_APART_MAX_MS) });
+  return true;
+}
+
 /** What is saved for this Brick, or null when nothing is. */
 export async function savedCopyOf(botId: string): Promise<SavedCopyInfo | null> {
   const { s3, bucket } = artifactBucket();
