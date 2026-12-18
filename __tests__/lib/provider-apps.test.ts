@@ -23,8 +23,8 @@ const row = (key: string) => rows.find((entry) => entry.key === key)!;
 
 describe('groups', () => {
   it('has the 14 groups with plain names', () => {
-    expect(GROUPS).toHaveLength(14);
-    expect(GROUPS.map((group) => group.name)).toEqual(['Email & chat', 'Social media', 'Docs & files', 'Calendar', 'Sales & CRM', 'Marketing', 'Design & media', 'Projects', 'Money', 'Support', 'Data', 'AI', 'Developer', 'Other']);
+    expect(GROUPS).toHaveLength(15);
+    expect(GROUPS.map((group) => group.name)).toEqual(['Email & chat', 'Social media', 'Docs & files', 'Calendar', 'Sales & CRM', 'Marketing', 'Design & media', 'Projects', 'Money', 'Support', 'Data', 'Search', 'AI', 'Developer', 'Other']);
   });
 
   it('folds provider categories into groups, several when it fits, and Other when none', () => {
@@ -37,6 +37,7 @@ describe('groups', () => {
     expect(groupsOf(['ai agents', 'ai models'])).toEqual(['ai']);
     expect(groupsOf(['artificial intelligence'])).toEqual(['ai']);
     expect(groupsOf(['AI'])).toEqual(['ai']);
+    expect(groupsOf(['web search', 'search engines'])).toEqual(['search']);
     expect(groupsOf(['aim trainers'])).toEqual(['other']);
     expect(groupsOf(['model context protocol'])).toEqual(['developer']);
     expect(groupsOf(['ads & conversion'])).toEqual(['marketing']);
