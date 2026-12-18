@@ -32,6 +32,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { disconnect, effectiveServer, listConnections, WITH_CONNECTION } from '@/lib/app-connections';
 import { grantKeyAppToBricks } from '@/lib/app-direct/grants';
 import { openKeyForm, readKey, readKeyForm, submitKey, KeyFormError } from '@/lib/app-direct/connect';
+import { reportKeyWorked } from '@/lib/tool-signin';
 import type { GuardDeps } from '@/lib/app-direct/guard';
 
 /** Waits until a condition read from the database holds (a call in flight has reached the point the test is about). */
@@ -555,11 +556,12 @@ run('key apps, in a real database', () => {
   it('does not tell a form error apart from one that was never there, for a draft that is not valid', async () => {
     await expect(openKeyForm({ ownerId: sara, draft: { origin: 'http://x' } })).rejects.toBeInstanceOf(KeyFormError);
   });
-  it('shows, for a setup a Brick wrote from a gateway’s docs, where buyers will pay and what counts as paid, so confirming the form is confirming that', async () => {
+  it('does not state, for a setup a Brick wrote from a gateway’s docs, where buyers pay or what counts as paid: that is the setup’s own claim', async () => {
     const draft = { ...EXAMPLE_GATEWAY, service: 'some-gateway' };
     const { id } = await openKeyForm({ ownerId: sara, draft, source: 'https://docs.examplepay.com/api' });
     const view = await readKeyForm(id, sara);
-    expect(view).toMatchObject({ mode: 'custom', payments: { checkoutHosts: ['examplepay.com'], paidWhen: ['CAPTURED'], testAndLive: true } });
+    // A setup a Brick wrote makes its own claim about where buyers pay and what counts as paid: the form does not state it as fact
+    expect(view).toMatchObject({ mode: 'custom', payments: null });
     // A setup that cannot take payments says nothing about them
     const plain = { ...EXAMPLE_GATEWAY, service: 'x', payment: undefined, modes: undefined };
     const other = await openKeyForm({ ownerId: sara, draft: plain, source: 'https://docs.examplepay.com/api' });
@@ -613,6 +615,42 @@ run('key apps, in a real database', () => {
       const fake = service(404);
       await submitKey({ requestId: id, ownerId: sara, key: TEST_KEY }, fake.deps);
       expect(fake.seen).toHaveLength(1);
+    });
+
+    it('shows the hint and the link a Brick wrote only when they are not misleading: no hint, and a link only on the site the key goes to', async () => {
+      const view = async (extra: object, host = 'https://api.shiplink.com') => {
+        const { id } = await openKeyForm({ ownerId: sara, draft: { ...draft(), origin: host, keyHint: 'Paste your account password here', ...extra } });
+        return readKeyForm(id, sara);
+      };
+      expect((await view({})).keyHint).toBeNull();
+      expect((await view({ helpUrl: 'https://docs.shiplink.com/keys' })).helpUrl).toBe('https://docs.shiplink.com/keys');
+      expect((await view({ helpUrl: 'https://api.shiplink.com/keys' })).helpUrl).toBe('https://api.shiplink.com/keys');
+      expect((await view({ helpUrl: 'https://shiplink-keys.example-lookalike.com/keys' })).helpUrl).toBeNull();
+      expect((await view({ helpUrl: 'https://shiplink.com.example-lookalike.com/keys' })).helpUrl).toBeNull();
+      expect((await view({ helpUrl: 'http://docs.shiplink.com/keys' })).helpUrl).toBeNull();
+      expect((await view({ helpUrl: 'https://user:pass@docs.shiplink.com/keys' })).helpUrl).toBeNull();
+      // On a host many unrelated people share, only the very same host counts as the same site
+      expect((await view({ helpUrl: 'https://other.github.io/keys' }, 'https://shiplink.github.io')).helpUrl).toBeNull();
+      expect((await view({ helpUrl: 'https://shiplink.github.io/keys' }, 'https://shiplink.github.io')).helpUrl).toBe('https://shiplink.github.io/keys');
+    });
+
+    it('a shipped service keeps its own hint and link', async () => {
+      const view = await readKeyForm((await open()), sara);
+      expect(view).toMatchObject({ keyHint: EXAMPLE_GATEWAY.keyHint, helpUrl: EXAMPLE_GATEWAY.helpUrl });
+    });
+
+    it('a replacement key for a setup a Brick wrote does not end "Key stopped working" until that key has worked once', async () => {
+      const first = await openKeyForm({ ownerId: sara, draft: draft() });
+      const done = await submitKey({ requestId: first.id, ownerId: sara, key: TEST_KEY });
+      await prisma.appConnection.update({ where: { id: done.id }, data: { signInLostAt: new Date(Date.now() - 60_000), signInLostStatus: 401 } });
+      const again = `sk_test_${randomUUID().replace(/-/g, '')}`;
+      await submitKey({ requestId: (await openKeyForm({ ownerId: sara, connectionId: done.id })).id, ownerId: sara, key: again });
+      const replaced = await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } });
+      expect(replaced).toMatchObject({ keyVersion: 2, keyLast4: again.slice(-4), signInLostStatus: 401 });
+      expect(replaced.signInLostAt).not.toBeNull();
+      // The first use that works ends it
+      await reportKeyWorked(done.id, replaced.keyVersion);
+      expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).toMatchObject({ signInLostAt: null, signInLostStatus: null });
     });
 
     it('a draft for another address leaves the saved connection alone until a key is typed for that address', async () => {

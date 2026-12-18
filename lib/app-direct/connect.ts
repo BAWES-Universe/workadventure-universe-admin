@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { catalogDefinition } from '@/lib/app-direct/catalog';
-import { definitionSchema, hashDefinition, keyMode, normalizeOrigin, type Definition } from '@/lib/app-direct/definition';
+import { definitionSchema, hashDefinition, keyMode, normalizeOrigin, siteOf, type Definition } from '@/lib/app-direct/definition';
 import { GuardError, guardedRequest, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, RequestError } from '@/lib/app-direct/request';
 import { lastFour, scrubSecret } from '@/lib/app-direct/scrub';
@@ -75,6 +75,28 @@ export function parseDraft(raw: unknown): Definition {
   const parsed = definitionSchema.safeParse(object);
   if (!parsed.success) throw new KeyFormError(400, 'invalid_definition', 'The setup is not valid', { issues: parsed.error.issues.slice(0, 5).map((issue) => `${issue.path.join('.')}: ${issue.message}`) });
   return parsed.data;
+}
+
+/** Hosts where one registrable name holds many unrelated tenants: a link there is on the destination's site only when the host is exactly the same. */
+const SHARED_HOSTS = ['github.io', 'vercel.app', 'pages.dev', 'netlify.app', 'herokuapp.com', 'web.app', 'firebaseapp.com', 'onrender.com', 'fly.dev', 'workers.dev', 'azurewebsites.net', 'appspot.com', 'glitch.me', 'repl.co', 'ngrok.io', 'ngrok-free.app'];
+
+/**
+ * A "where do I find it" link a Brick wrote is shown for its setup only when it is a secure link on the site the key is sent to: a link elsewhere
+ * is the Brick's word, and the person reading the form takes it for the form's own.
+ */
+function helpLinkOnTheSite(helpUrl: string | undefined, host: string): string | null {
+  if (!helpUrl || !host) return null;
+  try {
+    const url = new URL(helpUrl);
+    const there = url.hostname.toLowerCase();
+    if (url.protocol !== 'https:' || url.username || url.password) return null;
+    if (there === host) return helpUrl;
+    const site = siteOf(host);
+    if (SHARED_HOSTS.some((shared) => site === shared || host.endsWith(`.${shared}`))) return null;
+    return siteOf(there) === site ? helpUrl : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface OpenKeyForm {
@@ -187,8 +209,9 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
     name: definition.name,
     short: definition.short,
     keyLabel: `${definition.short} key`,
-    keyHint: definition.keyHint ?? null,
-    helpUrl: definition.helpUrl ?? null,
+    // What a Brick wrote as a hint or a link is not the form's own word, so a setup a Brick wrote shows no hint, and a link only on the site the key goes to
+    keyHint: custom ? null : (definition.keyHint ?? null),
+    helpUrl: custom ? helpLinkOnTheSite(definition.helpUrl, host) : (definition.helpUrl ?? null),
     host,
     hostReadable: readable && readable !== host ? readable : null,
     // The address a Brick names as its source is the Brick's own words: nothing here records that the page was read, so it is not shown as fact.
@@ -196,7 +219,8 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
     source: null,
     differentSite: false,
     check: checkOperation ? checkOperation.label : null,
-    payments: definition.payment ? { checkoutHosts: definition.payment.checkoutHosts, paidWhen: definition.payment.lookup.successStates, testAndLive: !!definition.modes } : null,
+    // Where buyers pay and what counts as paid are the Brick's claim for a setup it wrote; the form does not state them as fact
+    payments: definition.payment && !custom ? { checkoutHosts: definition.payment.checkoutHosts, paidWhen: definition.payment.lookup.successStates, testAndLive: !!definition.modes } : null,
     replacing: replacing ? { keyLast4: replacing.keyLast4, mode: replacing.keyMode } : null,
     triesLeft: Math.max(0, limits.keyTries - usedTries(row, lapseCutoff(limits.keyCallSeconds))),
     checkInProgress: checkIsRunning(row, limits.keyTries, lapseCutoff(limits.keyCallSeconds)),
@@ -321,10 +345,9 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
           keyLast4: tail,
           keyMode: mode,
           keyVersion: { increment: 1 },
-          // A new key that works ends "Key stopped working" for every Brick at once
-          signInLostAt: null,
-          signInLostStatus: null,
-          noAnswerAt: null,
+          // A new key that works ends "Key stopped working" for every Brick at once. A shipped service's key was just tried on Save. A setup a Brick wrote
+          // is not tried on Save, so its marks stay until the new key's first successful use clears them (reportKeyWorked)
+          ...(definition.service === 'custom' ? {} : { signInLostAt: null, signInLostStatus: null, noAnswerAt: null }),
           reconnectedAt: new Date(),
           // The new key has not worked yet: what the old one did says nothing about it
           lastWorkedAt: null,
