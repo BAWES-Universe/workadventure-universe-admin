@@ -128,6 +128,11 @@ export interface ComputerProvider {
   diskBytes?(): number | null;
   /** Makes this Brick's one computer. Asked once for a Brick: a second ask for the same Brick is the same machine. */
   create(botId: string): Promise<MachineInfo>;
+  /** Metadata and fixed, read-only checks for the one-time pre-Home repair. */
+  homeRevision?(botId: string, ref: string): Promise<{ revision: number; current: number } | 'gone' | null>;
+  homeLauncher?(ref: string): Promise<'home' | 'pre_home' | 'unknown'>;
+  replacementReady?(): Promise<boolean>;
+  freshHomeOpen?(ref: string): Promise<boolean>;
   /**
    * Wakes a resting or cold machine. `stillMine`: asked right before the call that starts the machine (a start can wait minutes for the machine to be down first): it renews the start's own wake (a fenced beat) and says whether the
    * start still owns it. When it says no, nothing is sent and `WakeReplaced` is thrown (Opus on #1040).
