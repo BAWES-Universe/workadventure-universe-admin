@@ -307,27 +307,42 @@ export type SettleResult = { status: 'settled'; now: string } | { status: 'not_f
 export async function settleSharedUse(botId: string, serverId: string, callId: string, outcome: SettleOutcome): Promise<SettleResult> {
   return prisma.$transaction(async (tx) => {
     // By the Brick's use of the app, not by the share: a job that was on its way when sharing was stopped still settles
-    const grant = await tx.botMcpServer.findFirst({ where: { id: serverId, botId }, select: { id: true } });
+    const grant = await tx.botMcpServer.findFirst({ where: { id: serverId, botId }, select: { id: true, connectionId: true } });
     if (!grant) return { status: 'not_found' } as const;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`app-share:${serverId}`}))`;
     const use = await tx.appShareUse.findUnique({ where: { serverId_callId: { serverId, callId } } });
     if (!use) return { status: 'not_found' } as const;
-    const now = new Date();
     const to = outcome === 'failed' ? 'refunded' : outcome;
-    if (use.status === to) return { status: 'settled', now: use.status } as const;
-    if (outcome === 'failed') {
-      if (use.status === 'done') return { status: 'conflict', now: use.status } as const;
-    } else if (outcome === 'done') {
-      if (use.status === 'refunded') return { status: 'conflict', now: use.status } as const;
-    } else if (use.status !== 'running') {
-      // "Unknown" never overrides a try that is already settled either way
-      return { status: 'settled', now: use.status } as const;
+    const terminal = use.status === 'done' || use.status === 'refunded';
+    if (terminal && outcome !== 'unknown' && to !== use.status) return { status: 'conflict', now: use.status } as const;
+
+    // The call id is unique per server for quota, but per bot in the ledger. An older quota row
+    // can share an id with a different server's hold. Only the original shared grant can settle it.
+    const eventId = `app:${botId}:${callId}`;
+    const hold = await tx.meterEvent.findUnique({ where: { eventId }, select: { botId: true, kind: true, route: true, detail: true } });
+    const facts = hold?.detail as Record<string, unknown> | null;
+    if (hold?.botId !== botId || hold.kind !== 'app_use' || facts?.shared !== true || facts.tool !== use.toolName) {
+      return { status: 'conflict', now: use.status } as const;
     }
-    const observed = await appendAppOutcome(tx, {
-      eventId: `app:${botId}:${callId}`, appKey: 'shared', provider: 'own', providerCallId: null,
-      outcome: outcome === 'done' ? 'ok' : outcome,
-    }, 'report');
-    if (!observed) return { status: 'conflict', now: use.status } as const;
+
+    // Older shared events identify only the tool. Keep settling their per-server quota,
+    // but never attribute an outcome to a hold without the original grant.
+    const legacy = hold.route === 'app' && facts.provider === undefined && facts.serverId === undefined && facts.connectionId === undefined;
+    const state = terminal ? use.status : to;
+    if (!legacy) {
+      if (hold.route !== 'own-app' || facts.provider !== 'own' || facts.serverId !== serverId || facts.connectionId !== grant.connectionId) {
+        return { status: 'conflict', now: use.status } as const;
+      }
+      // An older server may already have settled quota without finishing the ledger. Repair it
+      // from the stored result under the same lock, even for a late unknown report.
+      const observed = await appendAppOutcome(tx, {
+        eventId, appKey: 'shared', provider: 'own', providerCallId: null,
+        outcome: state === 'done' ? 'ok' : state === 'refunded' ? 'failed' : 'unknown',
+      }, 'report');
+      if (!observed) return { status: 'conflict', now: use.status } as const;
+    }
+    if (use.status === state) return { status: 'settled', now: use.status } as const;
+    const now = new Date();
     await tx.appShareUse.update({ where: { id: use.id }, data: { status: to, settledAt: now } });
     // The day's note ("used up for today") was made when the last use was taken. A use given back, because the job never ran, leaves
     // the day open: that note is taken back (what the owner was told is no longer so), and the next time the day runs out it is made again

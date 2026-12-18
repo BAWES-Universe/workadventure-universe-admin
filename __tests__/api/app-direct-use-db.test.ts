@@ -53,6 +53,11 @@ jest.mock('@/lib/app-direct/guard', () => {
 });
 
 import { prisma } from '@/lib/db';
+import { recordMeterEvent } from '@/lib/meter';
+jest.mock('@/lib/meter', () => {
+  const actual = jest.requireActual('@/lib/meter');
+  return { ...actual, recordMeterEvent: jest.fn(actual.recordMeterEvent) };
+});
 import { createBrick } from '@/lib/brick-create';
 import { checkAppUse, disconnect, removeGrant, grantToBrick } from '@/lib/app-connections';
 import { GuardError } from '@/lib/app-direct/guard';
@@ -434,6 +439,20 @@ run('using a key app, in a real database', () => {
     expect(sent).toBe(0);
   });
 
+  it('can accept the same request after the meter failed before dispatch', async () => {
+    await connectGateway();
+    const [app] = await keyAppsOf(saraBrick);
+    let sent = 0;
+    mockSend.current = () => ((sent += 1), { status: 200, body: '{"id":"a"}' });
+    const callId = `before-send-${tag}`;
+    jest.mocked(recordMeterEvent).mockRejectedValueOnce(new Error('unavailable'));
+    expect((await call(saraBrick, app.serverId, app.definitionHash, { callId })).status).toBe(502);
+    expect(sent).toBe(0);
+    expect(await prisma.appKeyCall.count({ where: { botId: saraBrick, callId } })).toBe(0);
+    expect((await call(saraBrick, app.serverId, app.definitionHash, { callId })).status).toBe(200);
+    expect(sent).toBe(1);
+  });
+
   it('sends one call id once: a retry is refused before anything is sent', async () => {
     await connectGateway();
     const [app] = await keyAppsOf(saraBrick);
@@ -444,6 +463,11 @@ run('using a key app, in a real database', () => {
     const again = await call(saraBrick, app.serverId, app.definitionHash, { callId });
     expect(again.status).toBe(409);
     expect((await again.json()).code).toBe('already_asked');
+    // The durable reservation still wins after the short-lived cache has been pruned.
+    const where = { botId: saraBrick, callId };
+    await prisma.appKeyCall.deleteMany({ where });
+    expect((await call(saraBrick, app.serverId, app.definitionHash, { callId })).status).toBe(409);
+    expect(await prisma.appKeyCall.count({ where })).toBe(0);
     const both = await Promise.all([call(saraBrick, app.serverId, app.definitionHash, { callId: `race-${tag}` }), call(saraBrick, app.serverId, app.definitionHash, { callId: `race-${tag}` })]);
     expect(both.map((response) => response.status).sort()).toEqual([200, 409]);
     expect(sent).toBe(2);

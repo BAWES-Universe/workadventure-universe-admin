@@ -28,20 +28,26 @@ async function receiptMatches(tx: Tx, provider: Provider, providerCallId: string
   return tx.appUseOutcome.findMany({ where: { provider, providerCallId }, select: { eventId: true, outcome: true }, take: 2 });
 }
 
-export async function appendAppOutcome(tx: Tx, line: Observation, source: 'reply' | 'report' = 'reply') {
+async function storeObservation(tx: Tx, line: Observation, source: 'reply' | 'report'): Promise<Outcome | null> {
   const { eventId, provider, providerCallId } = line;
   const matches = providerCallId ? await receiptMatches(tx, provider, providerCallId) : [];
   const outcome = matches.some((other) => other.eventId !== eventId) ? 'unknown' : line.outcome;
   const inserted = await tx.appUseOutcome.createMany({ data: [{ ...line, outcome }], skipDuplicates: true });
   if (!inserted.count) {
     const prior = await tx.appUseOutcome.findUnique({ where: { eventId } });
-    if (!prior || prior.provider !== provider || prior.appKey !== line.appKey || prior.providerCallId !== providerCallId) return false;
-    if (prior.outcome !== 'unknown') return prior.outcome === outcome;
+    if (!prior || prior.provider !== provider || prior.appKey !== line.appKey || prior.providerCallId !== providerCallId) return null;
+    if (prior.outcome !== 'unknown') return prior.outcome === outcome ? outcome : null;
     // A delayed authenticated report can complete the original pending own use.
     // A repeated quick-connect observation is never an independent receipt.
-    if (source !== 'report' || provider !== 'own') return outcome === 'unknown';
+    if (source !== 'report' || provider !== 'own') return outcome === 'unknown' ? 'unknown' : null;
   }
-  return resolve(tx, eventId, outcome, source);
+  return outcome;
+}
+
+// Authenticated reports and their quota changes commit together.
+export async function appendAppOutcome(tx: Tx, line: Observation, source: 'reply' | 'report' = 'reply') {
+  const outcome = await storeObservation(tx, line, source);
+  return outcome !== null && resolve(tx, line.eventId, outcome, source);
 }
 
 // A provider log read may run again. A tool execution never runs here.
@@ -89,14 +95,42 @@ export async function checkPendingAppReceipts(reader: Pick<InstantAdapter, 'log'
   }
 }
 
-export async function recordAppOutcome(line: Observation) {
-  try {
-    await prisma.$transaction((tx) => appendAppOutcome(tx, line));
-  } catch {
-    // An answer already received must not become a new attempt. Keep the
-    // original meter hold even when the database is down.
-    console.error('[Apps] Outcome unavailable. Reservation kept.');
+// A crash between saving the exact reply and resolving the hold is recoverable.
+// Only reservations with a new fee snapshot qualify. Older failures could mean
+// timeouts. A non-unique provider receipt cannot be used for a repair.
+export async function repairAppResolutions(batch: number) {
+  await prisma.$executeRaw`
+    INSERT INTO app_use_resolutions (event_id, action, evidence)
+    SELECT o.event_id, CASE WHEN o.outcome = 'ok' THEN 'settle' ELSE 'release' END, 'reply'
+    FROM app_use_outcomes o
+    JOIN meter_events e ON e.event_id = o.event_id
+    LEFT JOIN app_use_resolutions r ON r.event_id = o.event_id
+    WHERE r.event_id IS NULL AND o.outcome IN ('ok', 'failed')
+      AND e.kind = 'app_use' AND jsonb_typeof(e.detail->'fees') = 'object'
+      AND e.detail->>'provider' = o.provider
+      AND (o.provider_call_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM app_use_outcomes other WHERE other.provider = o.provider
+          AND other.provider_call_id = o.provider_call_id AND other.event_id <> o.event_id))
+    ORDER BY e.occurred_at, o.event_id LIMIT ${batch}
+    ON CONFLICT (event_id) DO NOTHING`;
+}
+
+export async function recordAppOutcome(line: Observation): Promise<Outcome | null> {
+  // Retry only the idempotent database write. The App has already been asked.
+  // Commit evidence before resolving, so a failure of the second write cannot
+  // lose a known receipt. The sweep can finish either kind of pending work.
+  for (const delay of [0, 100, 500]) {
+    if (delay) await new Promise((done) => setTimeout(done, delay));
+    try {
+      const outcome = await prisma.$transaction((tx) => storeObservation(tx, line, 'reply'));
+      if (!outcome) return null;
+      return await resolve(prisma, line.eventId, outcome, 'reply') ? outcome : null;
+    } catch {
+      // Do not include the receipt or any part of the provider reply in logs.
+    }
   }
+  console.error('[Apps] Could not confirm the accounting write. Reservation kept.');
+  return null;
 }
 
 type OwnCall = { botId: string; serverId: string; callId: string };

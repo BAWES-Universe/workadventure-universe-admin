@@ -51,7 +51,7 @@ const fake = () =>
     connectionStatus: jest.fn(async (): Promise<'active' | 'pending' | 'failed'> => 'active'),
     appLink: jest.fn(async () => ({ url: `https://mcp.example/${tag}/mcp` })),
     callLink: jest.fn(async (): Promise<LinkAnswer> => ({ status: 200, contentType: 'application/json', sessionId: 'mcp-1', body: '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}' })),
-    use: jest.fn(async () => ({ ok: true, data: { from: 'composio' }, error: null, providerCallId: 'log_1' })),
+    use: jest.fn(async () => ({ ok: true, data: { from: 'composio' }, error: null, providerCallId: randomUUID() })),
   }) satisfies ReadyMadeAdapter;
 
 const TOP = 120;
@@ -168,7 +168,7 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
       let release: () => void = () => undefined;
       adapter.use.mockImplementationOnce(async () => {
         await new Promise<void>((resolve) => (release = resolve));
-        return { ok: true, data: { from: 'composio' }, error: null, providerCallId: 'slow' };
+        return { ok: true, data: { from: 'composio' }, error: null, providerCallId: randomUUID() };
       });
       const going = useIt(serverId, 'going');
       for (let i = 0; i < 100 && adapter.use.mock.calls.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -292,6 +292,12 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
       const event = await prisma.meterEvent.findFirstOrThrow({ where: { eventId: `app:${saraBrick}:link-1` } });
       expect((event.detail as { provider: string }).provider).toBe('universe');
       expect(Number(event.costMicros)).toBe(TOP);
+      own.use.mockResolvedValueOnce({ ok: false, data: null, error: 'partial', providerCallId: null });
+      const tools = [{ tool_slug: 'GMAIL_FETCH_EMAILS', arguments: {} }];
+      await send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'composio_multi_execute_tool', arguments: { tools } } }, 'lower-batch');
+      const where = { eventId: `app:${saraBrick}:lower-batch` };
+      expect(await prisma.appUseOutcome.findUnique({ where })).toMatchObject({ outcome: 'unknown' });
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
       // Rendering can fail after the action has run. Its evidence must survive.
       own.use.mockResolvedValueOnce({ ok: true, data: BigInt(9), error: null, providerCallId: null });
       const unrenderable = await send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } }, 'bad-format');

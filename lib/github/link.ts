@@ -30,7 +30,7 @@ const eventIdOf = (botId: string, callId: string) => `github:${botId}:${callId}`
  * A call sent twice never runs twice (a second "merge" or a second issue), on any Orbit server and after a restart: the call is
  * written to the meter first, under an id taken from the call's own id, and a second write of the same id is refused. The person
  * uses their own account. There is no Universe connector fee and the App's own charge is unknown.
- * Reads and refusals also keep their IDs. A fresh request needs its own ID.
+ * A tool's own reads and refusals also keep their IDs. A failed read-only workflow check has not reached this point.
  */
 async function firstTime(input: { botId: string; ownerId: string; connectionId: string; eventId: string; tool: string }): Promise<boolean> {
   const written = await recordMeterEvent({
@@ -267,11 +267,12 @@ export async function linkGitHub(
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
       }
       const eventId = eventIdOf(input.botId, input.callId);
-      if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, eventId, tool: params.name }))) {
+      const tool = params.name;
+      // Avoid repeating even the planning reads for an already dispatched call. Concurrent planners still have to win
+      // the unique insert below. A failed check or card lookup leaves the same approval usable only while it is valid.
+      if (WORKFLOW_TOOLS.has(tool) && await prisma.meterEvent.findUnique({ where: { eventId }, select: { id: true } })) {
         return { status: 'already_asked' };
       }
-      const finish = (outcome: 'ok' | 'failed' | 'unknown') =>
-        recordAppOutcome({ eventId, appKey: 'github', provider: 'own', providerCallId: null, outcome });
       // Running again a run that was started by hand (a deploy) is starting it again: it follows Run a workflow's choice, so it is done
       // here only when that is Right away, and otherwise through Run a workflow, which the gate asks for first
       const workflow = judge!.judge('github_run_workflow');
@@ -286,20 +287,18 @@ export async function linkGitHub(
           ? `This branch is not there yet, and making it is ${branch.title}, which ${branch.setting === 'off' ? `is off for ${bot.name} in GitHub` : 'asks first'}. Nothing was committed.${branch.setting === 'off' ? ' Commit onto a branch that is already there instead.' : ` Use ${branch.title} first, then commit again.`}`
           : undefined;
       // A change that may touch a workflow is checked first (only reads): a stop changes nothing, and the pins keep what was checked
-      const tool = params.name;
-      let plan: Awaited<ReturnType<typeof workflowPlan>> | { pins: WorkflowPins; ask: boolean };
-      try {
-        plan = WORKFLOW_TOOLS.has(tool)
-          ? await workflowPlan(
-              { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judge!, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args) },
-              fetchImpl,
-            )
-          : { pins: {}, ask: false };
-      } catch (error) {
-        // The plan only reads. The action could not have taken effect.
-        await finish('failed');
-        throw error;
+      const plan = WORKFLOW_TOOLS.has(tool)
+        ? await workflowPlan(
+            { token: token.token, usesKey: token.repoKey === true, name: tool, args, judge: judge!, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args) },
+            fetchImpl,
+          )
+        : { pins: {}, ask: false };
+      const checkIncomplete = 'stop' in plan && (plan.why === 'failed' || plan.why === 'unsure');
+      if (!checkIncomplete && !(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, eventId, tool }))) {
+        return { status: 'already_asked' };
       }
+      const finish = (outcome: 'ok' | 'failed' | 'unknown') =>
+        recordAppOutcome({ eventId, appKey: 'github', provider: 'own', providerCallId: null, outcome });
       const result =
         'stop' in plan
           ? plan.stop
@@ -314,7 +313,7 @@ export async function linkGitHub(
               throw error;
             });
       // Successful reads also set changedNothing. On error it tells us whether GitHub could have made a change.
-      await finish(!result.isError ? 'ok' : result.changedNothing ? 'failed' : 'unknown');
+      if (!checkIncomplete) await finish(!result.isError ? 'ok' : result.changedNothing && !result.unconfirmed ? 'failed' : 'unknown');
       // A key for one repository that GitHub no longer takes is forgotten; the sign-in itself is left alone
       const cleanup = result.unauthorized ? await tokenRefused(input.connectionId, repo, token) : null;
       if (result.unauthorized && token.repoKey) {

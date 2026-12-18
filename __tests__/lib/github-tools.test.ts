@@ -115,7 +115,7 @@ describe('what a Brick can do on GitHub', () => {
   });
 
   it('refuses a repository named . or .. (it would step out of /repos) but keeps names with dots in them', async () => {
-    const github = fakeGitHub([['GET', '/repos/o/.github', 200, { default_branch: 'main', private: false, description: null }]]);
+    const github = fakeGitHub([['GET', '/repos/o/.github', 200, { full_name: 'o/.github', default_branch: 'main', private: false, description: null }]]);
     for (const repo of ['o/.', 'o/..']) {
       expect(await runGitHubTool('t', 'github_get_repo', { repo }, github.impl)).toEqual({ text: 'Give the repository as owner/name.', isError: true, changedNothing: true });
     }
@@ -150,9 +150,9 @@ describe('what a Brick can do on GitHub', () => {
       ['GET', '/repos/o/r/git/ref/heads/feature/x', 200, { object: { sha: 'parent' } }],
       ['GET', '/repos/o/r/git/commits/parent', 200, { tree: { sha: 'tree0' } }],
       ['GET', '/repos/o/r/git/trees/tree0?recursive=1', 200, { tree: [{ path: 'run.sh', mode: '100755', type: 'blob' }, { path: 'a.txt', mode: '100644', type: 'blob' }] }],
-      ['POST', '/repos/o/r/git/trees', 201, { sha: 'tree1' }],
-      ['POST', '/repos/o/r/git/commits', 201, { sha: 'c1', html_url: 'https://github.com/o/r/commit/c1' }],
-      ['PATCH', '/repos/o/r/git/refs/heads/feature/x', 200, {}],
+      ['POST', '/repos/o/r/git/trees', 201, { sha: 'a'.repeat(40) }],
+      ['POST', '/repos/o/r/git/commits', 201, { sha: 'c'.repeat(40), html_url: 'https://github.com/o/r/commit/c1' }],
+      ['PATCH', '/repos/o/r/git/refs/heads/feature/x', 200, { ref: 'refs/heads/feature/x', object: { sha: 'c'.repeat(40) } }],
     ]);
     const files = [
       { path: 'a.txt', content: 'A' },
@@ -162,7 +162,7 @@ describe('what a Brick can do on GitHub', () => {
     ];
     const result = await runGitHubTool('t', 'github_write_files', { repo: 'o/r', branch: 'feature/x', message: 'Add', files }, github.impl);
     expect(result.isError).toBe(false);
-    expect(JSON.parse(result.text)).toMatchObject({ branch: 'feature/x', commit: 'c1', newBranch: false, files: 4 });
+    expect(JSON.parse(result.text)).toMatchObject({ branch: 'feature/x', commit: 'c'.repeat(40), newBranch: false, files: 4 });
     // An executable that is changed stays executable; a new script is executable when asked
     expect(github.calls[3].body).toEqual({
       base_tree: 'tree0',
@@ -173,8 +173,8 @@ describe('what a Brick can do on GitHub', () => {
         { path: 'new.sh', mode: '100755', type: 'blob', content: '#!/bin/sh' },
       ],
     });
-    expect(github.calls[4].body).toEqual({ message: 'Add', tree: 'tree1', parents: ['parent'] });
-    expect(github.calls[5].body).toEqual({ sha: 'c1', force: false });
+    expect(github.calls[4].body).toEqual({ message: 'Add', tree: 'a'.repeat(40), parents: ['parent'] });
+    expect(github.calls[5].body).toEqual({ sha: 'c'.repeat(40), force: false });
   });
 
   it('makes the branch from the default branch when it is new', async () => {
@@ -183,14 +183,14 @@ describe('what a Brick can do on GitHub', () => {
       ['GET', '/repos/o/r', 200, { default_branch: 'main' }],
       ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: 'm' } }],
       ['GET', '/repos/o/r/git/commits/m', 200, { tree: { sha: 't' } }],
-      ['POST', '/repos/o/r/git/trees', 201, { sha: 't2' }],
-      ['POST', '/repos/o/r/git/commits', 201, { sha: 'c' }],
+      ['POST', '/repos/o/r/git/trees', 201, { sha: 'a'.repeat(40) }],
+      ['POST', '/repos/o/r/git/commits', 201, { sha: 'c'.repeat(40) }],
       ['GET', '/repos/o/r/git/trees/t?recursive=1', 200, { tree: [] }],
-      ['POST', '/repos/o/r/git/refs', 201, {}],
+      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/new', object: { sha: 'c'.repeat(40) } }],
     ]);
     const result = await runGitHubTool('t', 'github_write_files', { repo: 'o/r', branch: 'new', message: 'm', files: [{ path: 'x', content: '' }] }, github.impl);
     expect(JSON.parse(result.text)).toMatchObject({ newBranch: true });
-    expect(github.calls[7].body).toEqual({ ref: 'refs/heads/new', sha: 'c' });
+    expect(github.calls[7].body).toEqual({ ref: 'refs/heads/new', sha: 'c'.repeat(40) });
   });
 
   it('never writes inside .git or outside the repository', async () => {
@@ -214,9 +214,9 @@ describe('what a Brick can do on GitHub', () => {
       ['GET', '/repos/o/r/git/trees/root?recursive=1', 200, { tree: [{ path: 'README.md', mode: '100644', type: 'blob' }], truncated: true }],
       ['GET', '/repos/o/r/git/trees/root', 200, { tree: [{ path: 'bin', mode: '040000', type: 'tree', sha: 'binTree' }, { path: 'README.md', mode: '100644', type: 'blob' }] }],
       ['GET', '/repos/o/r/git/trees/binTree', 200, { tree: [{ path: 'run', mode: '100755', type: 'blob' }, { path: 'link', mode: '120000', type: 'blob' }] }],
-      ['POST', '/repos/o/r/git/trees', 201, { sha: 'tree1' }],
-      ['POST', '/repos/o/r/git/commits', 201, { sha: 'c1' }],
-      ['PATCH', '/repos/o/r/git/refs/heads/main', 200, {}],
+      ['POST', '/repos/o/r/git/trees', 201, { sha: 'a'.repeat(40) }],
+      ['POST', '/repos/o/r/git/commits', 201, { sha: 'c'.repeat(40) }],
+      ['PATCH', '/repos/o/r/git/refs/heads/main', 200, { ref: 'refs/heads/main', object: { sha: 'c'.repeat(40) } }],
     ]);
     const files = [
       { path: 'bin/run', content: 'x' },
@@ -263,15 +263,15 @@ describe('what a Brick can do on GitHub', () => {
       expect(github.calls).toHaveLength(0);
     }
     // An empty list is asked for in so many words: it clears them
-    const cleared = fakeGitHub([['PATCH', '/repos/o/r/issues/7', 200, { number: 7, state: 'open', html_url: 'u' }]]);
+    const cleared = fakeGitHub([['PATCH', '/repos/o/r/issues/7', 200, { number: 7, state: 'open', html_url: 'https://github.com/o/r/issues/7' }]]);
     await runGitHubTool('t', 'github_update_issue', { repo: 'o/r', number: 7, labels: [] }, cleared.impl);
     expect(cleared.calls[0].body).toEqual({ labels: [] });
   });
 
   it('merges with the method asked', async () => {
-    const github = fakeGitHub([['PUT', '/repos/o/r/pulls/7/merge', 200, { merged: true, sha: 'abc' }]]);
+    const github = fakeGitHub([['PUT', '/repos/o/r/pulls/7/merge', 200, { merged: true, sha: 'a'.repeat(40) }]]);
     const result = await runGitHubTool('t', 'github_merge_pull_request', { repo: 'o/r', number: 7, method: 'squash' }, github.impl);
-    expect(JSON.parse(result.text)).toEqual({ merged: true, sha: 'abc' });
+    expect(JSON.parse(result.text)).toEqual({ merged: true, sha: 'a'.repeat(40) });
     expect(github.calls[0].body).toEqual({ merge_method: 'squash' });
   });
 
@@ -404,7 +404,7 @@ describe('what a Brick can do on GitHub', () => {
   });
 
   it('clears an issue body when asked with an empty one', async () => {
-    const { impl, calls } = fakeGitHub([['PATCH', '/repos/acme/tools/issues/7', 200, { number: 7, state: 'open', html_url: 'u' }]]);
+    const { impl, calls } = fakeGitHub([['PATCH', '/repos/acme/tools/issues/7', 200, { number: 7, state: 'open', html_url: 'https://github.com/acme/tools/issues/7' }]]);
     const result = await runGitHubTool('ghu_x', 'github_update_issue', { repo: 'acme/tools', number: 7, body: '' }, impl);
     expect(result.isError).toBeFalsy();
     expect(calls[0].body).toEqual({ body: '' });
@@ -457,11 +457,11 @@ describe('what a Brick can do on GitHub', () => {
   it('makes a repository in an organization, or in the person’s own account', async () => {
     const org = fakeGitHub([
       ['GET', '/user', 200, { login: 'khalid' }],
-      ['POST', '/orgs/BAWES-Universe/repos', 201, { full_name: 'BAWES-Universe/new', html_url: 'u', default_branch: 'main' }],
+      ['POST', '/orgs/BAWES-Universe/repos', 201, { full_name: 'BAWES-Universe/new', html_url: 'https://github.com/BAWES-Universe/new', default_branch: 'main' }],
     ]);
     await runGitHubTool('t', 'github_create_repo', { name: 'new', owner: 'BAWES-Universe' }, org.impl);
     expect(org.calls[1].body).toMatchObject({ name: 'new', private: true, auto_init: true });
-    const mine = fakeGitHub([['POST', '/user/repos', 201, { full_name: 'khalid/new', html_url: 'u', default_branch: 'main' }]]);
+    const mine = fakeGitHub([['POST', '/user/repos', 201, { full_name: 'khalid/new', html_url: 'https://github.com/khalid/new', default_branch: 'main' }]]);
     const result = await runGitHubTool('t', 'github_create_repo', { name: 'new', private: false }, mine.impl);
     expect(JSON.parse(result.text)).toMatchObject({ repo: 'khalid/new' });
     expect(mine.calls[0].body).toMatchObject({ private: false });
@@ -542,7 +542,7 @@ describe('CodeRabbit on the 0.5.7 release: what a workflow check pinned is read 
     const github = fakeGitHub([
       ['GET', '/repos/o/r', 200, { default_branch: 'trunk' }],
       ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: TIP } }],
-      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/x' }],
+      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/x', object: { sha: TIP } }],
     ]);
     const result = await runGitHubTool('t', 'github_create_branch', { repo: 'o/r', branch: 'x', from: 'main' }, github.impl, { pins: { from: TIP, defaultTip: { ref: 'main', tip: TIP } } });
     expect(result.isError).toBe(true);
@@ -553,13 +553,13 @@ describe('CodeRabbit on the 0.5.7 release: what a workflow check pinned is read 
     const same = fakeGitHub([
       ['GET', '/repos/o/r', 200, { default_branch: 'main' }],
       ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: TIP } }],
-      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/x' }],
+      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/x', object: { sha: TIP } }],
     ]);
     expect((await runGitHubTool('t', 'github_create_branch', { repo: 'o/r', branch: 'x', from: 'main' }, same.impl, { pins: { from: TIP, defaultTip: { ref: 'main', tip: TIP } } })).isError).toBe(false);
     const moved = fakeGitHub([
       ['GET', '/repos/o/r', 200, { default_branch: 'main' }],
       ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: NEW_TIP } }],
-      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/x' }],
+      ['POST', '/repos/o/r/git/refs', 201, { ref: 'refs/heads/x', object: { sha: TIP } }],
     ]);
     expect((await runGitHubTool('t', 'github_create_branch', { repo: 'o/r', branch: 'x', from: 'main' }, moved.impl, { pins: { from: TIP, defaultTip: { ref: 'main', tip: TIP } } })).isError).toBe(true);
     expect(moved.calls.some((call) => call.method === 'POST')).toBe(false);
@@ -569,7 +569,7 @@ describe('CodeRabbit on the 0.5.7 release: what a workflow check pinned is read 
     const github = fakeGitHub([
       ['GET', '/repos/o/r/pulls/7', 200, { base: { ref: 'release' } }],
       ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: TIP } }],
-      ['PUT', '/repos/o/r/pulls/7/merge', 200, { merged: true, sha: 'm' }],
+      ['PUT', '/repos/o/r/pulls/7/merge', 200, { merged: true, sha: 'a'.repeat(40) }],
     ]);
     const result = await runGitHubTool('t', 'github_merge_pull_request', { repo: 'o/r', number: 7 }, github.impl, { pins: { head: NEW_TIP, base: { ref: 'main', tip: TIP } } });
     expect(result.isError).toBe(true);
@@ -578,7 +578,7 @@ describe('CodeRabbit on the 0.5.7 release: what a workflow check pinned is read 
     const fine = fakeGitHub([
       ['GET', '/repos/o/r/pulls/7', 200, { base: { ref: 'main' } }],
       ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: TIP } }],
-      ['PUT', '/repos/o/r/pulls/7/merge', 200, { merged: true, sha: 'm' }],
+      ['PUT', '/repos/o/r/pulls/7/merge', 200, { merged: true, sha: 'a'.repeat(40) }],
     ]);
     expect((await runGitHubTool('t', 'github_merge_pull_request', { repo: 'o/r', number: 7 }, fine.impl, { pins: { head: NEW_TIP, base: { ref: 'main', tip: TIP } } })).isError).toBe(false);
     expect(fine.calls.find((call) => call.method === 'PUT')?.body).toMatchObject({ sha: NEW_TIP });

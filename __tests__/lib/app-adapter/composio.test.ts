@@ -201,6 +201,13 @@ describe('the real adapter speaks the provider as its docs say, against a preten
       expect((await stubborn.callLink({ url: 'https://app.composio.dev/x/mcp', message: { method: 'tools/list' }, sessionId: null })).status).toBe(429);
     });
 
+    it.each(['initialize', 'notifications/initialized'])('honours a rate limit during %s', async (method) => {
+      const adapter = makeLink([linkAnswer(429, '', { 'retry-after': '1' }), linkAnswer(200, '{}')]);
+      const reply = await adapter.callLink({ url: 'https://app.composio.dev/demo/mcp', message: { method }, sessionId: null });
+      expect(reply.status).toBe(200);
+      expect(waits).toEqual([1000]);
+    });
+
     it('never repeats a tools/call after a rate limit, even with Retry-After', async () => {
       const adapter = makeLink([linkAnswer(429, '', { 'retry-after': '1' }), linkAnswer(200, '{}')]);
       const message = { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'DEMO_CREATE' } };

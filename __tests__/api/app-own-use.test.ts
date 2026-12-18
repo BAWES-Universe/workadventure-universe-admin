@@ -95,10 +95,17 @@ describe('own MCP tool calls', () => {
   });
 
   it('never runs after a duplicate or an accounting error', async () => {
-    expect(await check()).toMatchObject({ ownUse: true });
-    reserve.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('unavailable'));
-    expect(await check()).toEqual({ allowed: false, viaConnection: true, reason: 'already_asked' });
-    expect(await check({ ...call, callId: 'another' })).toEqual({ allowed: false, viaConnection: true, reason: 'busy' });
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await check()).toMatchObject({ ownUse: true });
+      reserve.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('database unavailable for private-example'));
+      expect(await check()).toEqual({ allowed: false, viaConnection: true, reason: 'already_asked' });
+      expect(log).not.toHaveBeenCalled();
+      expect(await check({ ...call, callId: 'another' })).toEqual({ allowed: false, viaConnection: true, reason: 'busy' });
+      expect(log.mock.calls).toEqual([['[AppConnection] Could not reserve the App call. Execution refused.']]);
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('reserves legacy rows for the Brick owner or the room universe and keeps an unknown credential owner unknown', async () => {

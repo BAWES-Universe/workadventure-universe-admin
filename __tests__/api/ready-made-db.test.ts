@@ -462,6 +462,21 @@ run('ready-made apps through the adapter, in a real database', () => {
       toolkit: KEY, tool: 'GMAIL_FETCH_EMAILS', kind: 'execution', provider: 'composio', listMicros: 400, tier: 'own', tierVerified: true, ownAuth: true, executions: 1, sandboxRuns: 0, zdrCalls: 0, directCalls: 1 });
   });
 
+  it('does not present an inconclusive direct reply as a failure or run the tool again', async () => {
+    const { adapter, serverId } = await connectedAndGranted();
+    const receipt = randomUUID();
+    adapter.use.mockResolvedValueOnce({ ok: false, data: { free: [] }, error: null, providerCallId: receipt, unknown: true } as Awaited<ReturnType<typeof adapter.use>> & { unknown: true });
+    const callId = randomUUID();
+    const response = await useIt({ serverId, callId });
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ code: 'unknown' });
+    const where = { eventId: `app:${saraBrick}:${callId}` };
+    expect(await prisma.appUseOutcome.findUnique({ where })).toMatchObject({ outcome: 'unknown', providerCallId: receipt });
+    expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    expect((await useIt({ serverId, callId })).status).toBe(409);
+    expect(adapter.use).toHaveBeenCalledTimes(1);
+  });
+
   it('writes an estimate from the super admin’s own price once there is one', async () => {
     const { serverId } = await connectedAndGranted();
     // The meter setting is shared with other suites: put back what was there, never delete it

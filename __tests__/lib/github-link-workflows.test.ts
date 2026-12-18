@@ -20,6 +20,7 @@ jest.mock('@/lib/db', () => ({
     appConnection: { findFirst: jest.fn(async () => ({ id: 'c' })), findUnique: jest.fn(async () => null) },
     gitHubRepoKey: { findUnique: jest.fn(async () => repoKey), deleteMany: jest.fn(async () => ({ count: 0 })), count: jest.fn(async () => 0) },
     bot: { findUnique: jest.fn(async () => ({ roomId: null, ownerId: 'o', name: 'Builder' })) },
+    meterEvent: { findUnique: jest.fn(async ({ where }: { where: { eventId: string } }) => written.has(where.eventId) ? { id: where.eventId } : null) },
     botActionAttempt: { findUnique: jest.fn(async ({ where }: { where: { id: string } }) => attempts.get(where.id) ?? null) },
   },
 }));
@@ -68,10 +69,10 @@ const gitHub = (pr: 'changes' | 'same' | 'unsure' = 'same') =>
     if (url.endsWith('/git/ref/heads/main')) return json(200, { object: { sha: 'p' } });
     if (url.endsWith('/git/commits/p')) return json(200, { tree: { sha: 't' } });
     if (url.includes('/git/trees/t')) return json(200, { tree: [] });
-    if (url.endsWith('/git/trees') && method === 'POST') return json(201, { sha: 't2' });
-    if (url.endsWith('/git/commits') && method === 'POST') return json(201, { sha: 'c2' });
-    if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') return json(200, {});
-    if (url.endsWith('/git/refs') && method === 'POST') return json(201, { ref: 'refs/heads/feature' });
+    if (url.endsWith('/git/trees') && method === 'POST') return json(201, { sha: 'a'.repeat(40) });
+    if (url.endsWith('/git/commits') && method === 'POST') return json(201, { sha: 'c'.repeat(40) });
+    if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') return json(200, { ref: 'refs/heads/main', object: { sha: 'c'.repeat(40) } });
+    if (url.endsWith('/git/refs') && method === 'POST') return json(201, { ref: 'refs/heads/feature', object: { sha: 'p' } });
     if (url.endsWith('/pulls/7')) return json(200, { head: { sha: HEAD_SHA }, base: { ref: 'dev', sha: BASE_SHA }, merge_commit_sha: pr === 'unsure' ? null : MERGED, mergeable: pr === 'unsure' ? null : true });
     if (url.endsWith('/git/ref/heads/dev')) return json(200, { object: { sha: BASE_SHA } });
     // The pull request's own side: its merge base with the base tip (the same root as the head here)
@@ -86,7 +87,7 @@ const gitHub = (pr: 'changes' | 'same' | 'unsure' = 'same') =>
       if (tree[1] === '1'.repeat(40) || tree[1] === '2'.repeat(40)) return json(200, { sha: tree[1], truncated: false, tree: [{ path: '.github', mode: '040000', type: 'tree', sha: github }] });
       if (tree[1] === '3'.repeat(40) || tree[1] === '4'.repeat(40)) return json(200, { sha: tree[1], truncated: false, tree: [{ path: 'workflows', mode: '040000', type: 'tree', sha: tree[1] === '3'.repeat(40) ? '5'.repeat(40) : '6'.repeat(40) }] });
     }
-    if (url.endsWith('/pulls/7/merge') && method === 'PUT') return json(200, { merged: true, sha: 'm' });
+    if (url.endsWith('/pulls/7/merge') && method === 'PUT') return json(200, { merged: true, sha: MERGED });
     return json(404, { message: 'Not Found' });
   }) as unknown as typeof fetch & jest.Mock;
 
@@ -204,32 +205,42 @@ describe('a merge', () => {
     expect(JSON.parse(String((merge[1] as RequestInit).body))).toEqual({ merge_method: 'merge', sha: HEAD_SHA });
   });
 
-  it('requires a fresh request when GitHub refused the sign-in during the workflow check', async () => {
+  it('can finish the read-only workflow check after reconnecting', async () => {
     choices.set('github_change_workflows', 'off');
     const refused = jest.fn(async () => json(401, { message: 'Bad credentials' })) as unknown as typeof fetch & jest.Mock;
     const first = resultOf(await call('merge-401', refused, MERGE));
     expect(first.isError).toBe(true);
     expect(sent(refused)).toHaveLength(0);
     const github = gitHub('same');
+    expect(written.size).toBe(0);
+    expect(recordAppOutcome).not.toHaveBeenCalled();
+    expect(resultOf(await call('merge-401', github, MERGE)).isError).toBe(false);
     expect(await call('merge-401', github, MERGE)).toEqual({ status: 'already_asked' });
-    expect(github).not.toHaveBeenCalled();
-    expect(recordAppOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'github:b:merge-401', outcome: 'failed' }));
-    expect(resultOf(await call('merge-fresh', github, MERGE)).isError).toBe(false);
     expect(sent(github).some(([url]) => String(url).endsWith('/merge'))).toBe(true);
   });
 
-  it('runs a workflow merge only with a fresh approval after reconnecting', async () => {
+  it('checks the original approval again after reconnecting and dispatches once even with concurrent retries', async () => {
     card('m-401', MERGE);
     const refused = jest.fn(async () => json(401, { message: 'Bad credentials' })) as unknown as typeof fetch & jest.Mock;
     expect(resultOf(await call('m-401', refused, MERGE)).isError).toBe(true);
     const github = gitHub('changes');
-    expect(await call('m-401', github, MERGE)).toEqual({ status: 'already_asked' });
+    expect(recordAppOutcome).not.toHaveBeenCalled();
     expect(resultOf(await call('m-unapproved', github, MERGE)).isError).toBe(true);
     expect(sent(github)).toHaveLength(0);
-    card('m-fresh', MERGE);
-    expect(resultOf(await call('m-fresh', github, MERGE)).isError).toBe(false);
-    expect(await call('m-fresh', github, MERGE)).toEqual({ status: 'already_asked' });
+    const results = await Promise.all([call('m-401', github, MERGE), call('m-401', github, MERGE)]);
+    expect(results.map((result) => result.status).sort()).toEqual(['already_asked', 'done']);
+    expect(recordAppOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'github:b:m-401', outcome: 'ok' }));
     expect(sent(github).filter(([url]) => String(url).endsWith('/merge'))).toHaveLength(1);
+  });
+
+  it('cannot use an expired approval after the previously inconclusive check completes', async () => {
+    card('waiting', MERGE);
+    expect(resultOf(await call('waiting', gitHub('unsure'), MERGE)).isError).toBe(true);
+    expect(written.size).toBe(0);
+    card('waiting', MERGE, { lease: -1 });
+    const github = gitHub('changes');
+    expect(resultOf(await call('waiting', github, MERGE)).isError).toBe(true);
+    expect(sent(github)).toHaveLength(0);
   });
 
   it('requires a fresh request when the base moves before the merge', async () => {
@@ -270,6 +281,18 @@ describe('a merge', () => {
 
 describe('a new branch', () => {
   const BRANCH = { name: 'github_create_branch', arguments: { repo: 'acme/tools', branch: 'feature' } };
+  it('keeps a write pending if GitHub acknowledges a different branch tip', async () => {
+    const plain = gitHub('same');
+    const github = jest.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/git/refs') && init?.method === 'POST') return json(201, { ref: 'refs/heads/feature', object: { sha: 'f'.repeat(40) } });
+      return plain(url, init);
+    }) as unknown as typeof fetch & jest.Mock;
+    expect(resultOf(await call('bad-tip', github, BRANCH)).isError).toBe(true);
+    expect(recordAppOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'github:b:bad-tip', outcome: 'unknown' }));
+    expect(await call('bad-tip', github, BRANCH)).toEqual({ status: 'already_asked' });
+    expect(sent(github)).toHaveLength(1);
+  });
+
   it('is not made when the default branch it was compared with moved before it is made', async () => {
     const plain = gitHub('same');
     let tipReads = 0;
@@ -402,7 +425,7 @@ describe('the card that said yes', () => {
 });
 
 describe('a card lookup that fails', () => {
-  it('keeps the failed attempt and requires a fresh approval once the database is back', async () => {
+  it('can check the same still-valid card after a transient lookup failure, then dispatches once', async () => {
     card('db-down', WORKFLOW_COMMIT);
     (prisma.botActionAttempt.findUnique as jest.Mock).mockImplementationOnce(async () => {
       throw new Error('database unavailable');
@@ -410,10 +433,12 @@ describe('a card lookup that fails', () => {
     const github = gitHub();
     await expect(call('db-down', github, WORKFLOW_COMMIT)).rejects.toThrow('database unavailable');
     expect(sent(github)).toHaveLength(0);
-    expect(recordAppOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'github:b:db-down', outcome: 'failed' }));
+    expect(written.size).toBe(0);
+    expect(recordAppOutcome).not.toHaveBeenCalled();
+    expect(resultOf(await call('db-down', github, WORKFLOW_COMMIT)).isError).toBe(false);
     expect(await call('db-down', github, WORKFLOW_COMMIT)).toEqual({ status: 'already_asked' });
-    card('db-back', WORKFLOW_COMMIT);
-    expect(resultOf(await call('db-back', github, WORKFLOW_COMMIT)).isError).toBe(false);
+    expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+    expect(recordAppOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'github:b:db-down', outcome: 'ok' }));
   });
 });
 

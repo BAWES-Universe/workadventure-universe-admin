@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
-import { checkPendingAppReceipts } from '@/lib/app-use-accounting';
+import { checkPendingAppReceipts, repairAppResolutions } from '@/lib/app-use-accounting';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { evaluatePause, lateRunsDueWhere, reconcileRun, sweepGoodwill, type GoodwillSweep } from '@/lib/instant/executor';
 import { getInstantFunds, type InstantFunds } from '@/lib/instant/funds';
@@ -143,6 +143,10 @@ export async function sweepInstant(deps: { funds?: InstantFunds; adapter?: Ready
   const pageOrders = await sweepPageOrders(now).catch((error): OrderSweep | null => {
     console.error('[Instant] The page order check failed:', error instanceof Error ? error.message : 'unknown');
     return null;
+  });
+  // Complete a recorded reply even when the provider is unavailable.
+  await repairAppResolutions(BATCH).catch(() => {
+    console.error('[Apps] Could not finish accounting for saved replies.');
   });
   // The same execution-log API covers quick connect. Never call the App to resolve an uncertain response.
   if (adapter?.instant) await checkPendingAppReceipts(adapter.instant, BATCH).catch(() => {

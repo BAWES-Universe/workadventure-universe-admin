@@ -720,7 +720,7 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         body: JSON.stringify(message),
         signal: AbortSignal.timeout(30_000),
         redirect: 'error',
-      }), message.method === 'tools/list');
+      }), message.method !== 'tools/call');
       return {
         status: response.status,
         contentType: response.headers?.get?.('content-type') ?? null,

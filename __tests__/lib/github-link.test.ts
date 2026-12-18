@@ -17,6 +17,7 @@ jest.mock('@/lib/db', () => ({
     // No key for one repository unless a test saves one
     gitHubRepoKey: { findUnique: jest.fn(async () => null), deleteMany: jest.fn(async () => ({ count: 0 })), count: jest.fn(async () => 0) },
     bot: { findUnique: jest.fn(async () => ({ roomId: null, ownerId: 'o', name: 'Nudge' })) },
+    meterEvent: { findUnique: jest.fn(async ({ where }: { where: { eventId: string } }) => written.has(where.eventId) ? { id: where.eventId } : null) },
   },
 }));
 jest.mock('@/lib/github/connection', () => ({
@@ -123,7 +124,7 @@ describe('a GitHub tool call', () => {
   });
 
   it('keeps nothing while the owner must sign in again, so the same call works once they have', async () => {
-    const github = jest.fn(async () => new Response(JSON.stringify({ content: Buffer.from('hi').toString('base64'), encoding: 'base64', size: 2 }), { status: 200 })) as unknown as typeof fetch;
+    const github = jest.fn(async () => new Response(JSON.stringify({ type: 'file', content: Buffer.from('hi').toString('base64'), encoding: 'base64', size: 2 }), { status: 200 })) as unknown as typeof fetch;
     jest.mocked(gitHubToken).mockResolvedValueOnce({ status: 'reconnect', reason: 'GitHub asked for a new sign-in' });
     const asked = await call('call-2', github);
     expect(asked.status).toBe('done');
@@ -184,6 +185,45 @@ describe('a GitHub tool call', () => {
       }
       expect(recordAppOutcome).toHaveBeenCalledTimes(2);
       expect(github).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['github_create_issue', { title: 'Broken' }, 201, 'not JSON'],
+      ['github_create_issue', { title: 'Broken' }, 201, '{}'],
+      ['github_create_issue', { title: 'Broken' }, 201, '{"number":-1,"html_url":"https://github.com/acme/tools/issues/7"}'],
+      ['github_create_issue', { title: 'Broken' }, 201, '{"number":7,"html_url":"https://github.com/acme/other/issues/7"}'],
+      ['github_update_issue', { number: 7, state: 'open' }, 200, '{"number":9,"state":"open","html_url":"https://github.com/acme/tools/issues/9"}'],
+      ['github_create_repo', { name: 'sample' }, 201, '{}'],
+      ['github_fork_repo', {}, 202, '{}'],
+      ['github_create_pull_request', { head: 'feature', base: 'main', title: 'Fix' }, 201, '{}'],
+      ['github_comment', { number: 7, body: 'Details' }, 201, '{}'],
+      ['github_merge_pull_request', { number: 7 }, 200, '{"merged":false}'],
+      ['github_merge_pull_request', { number: 7 }, 200, '{"merged":true}'],
+      ['github_run_workflow', { workflow: 'build.yml', branch: 'main' }, 200, '{}'],
+      ['github_rerun_ci', { run_id: 42 }, 201, 'invalid'],
+      ['github_get_repo', {}, 200, '{}'],
+      ['github_read_file', { path: 'README.md' }, 200, '{}'],
+      ['github_read_file', { path: 'README.md' }, 200, '{"type":"file","encoding":"base64","content":"!"}'],
+      ['github_list_ci_runs', {}, 200, '{}'],
+    ] as const)('leaves an unreadable or incomplete %s reply pending (%#) without repeating it', async (name, args, status, body) => {
+      const github = jest.fn(async () => new Response(body, { status })) as unknown as typeof fetch & jest.Mock;
+      const tool = { name, arguments: { repo: 'acme/tools', ...args } };
+      const response = await call('incomplete', github, tool);
+      if (response.status !== 'done') throw new Error('Expected a tool reply');
+      expect(JSON.parse(response.answer.body).result.isError).toBe(true);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('incomplete', 'unknown'));
+      expect(await call('incomplete', github, tool)).toEqual({ status: 'already_asked' });
+      expect(github).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['github_create_pull_request', { head: 'feature', base: 'main', title: 'Fix' }, 'https://github.com/acme/tools/pull/7'],
+      ['github_comment', { number: 7, body: 'Details' }, 'https://github.com/acme/tools/pull/7#issuecomment-123'],
+    ] as const)('confirms the returned page for %s', async (name, args, url) => {
+      const github = async () => new Response(JSON.stringify({ number: 7, html_url: url }), { status: 201 });
+      await call('confirmed', github, { name, arguments: { repo: 'acme/tools', ...args } });
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('confirmed', 'ok'));
     });
 
     it('runs concurrent duplicates once and records just one outcome', async () => {
@@ -303,9 +343,9 @@ describe('what the Brick may do with each GitHub action (second guard after the 
         if (url.endsWith('/git/ref/heads/new-one')) return new Response(JSON.stringify({ object: { sha: 'p' } }), { status: 200 });
         if (url.endsWith('/git/commits/p')) return new Response(JSON.stringify({ tree: { sha: 't' } }), { status: 200 });
         if (url.includes('/git/trees/t')) return new Response(JSON.stringify({ tree: [] }), { status: 200 });
-        if (url.endsWith('/git/trees')) return new Response(JSON.stringify({ sha: 't2' }), { status: 201 });
-        if (url.endsWith('/git/commits')) return new Response(JSON.stringify({ sha: 'c2' }), { status: 201 });
-        if (url.endsWith('/git/refs/heads/new-one') && init?.method === 'PATCH') return new Response(JSON.stringify({}), { status: 200 });
+        if (url.endsWith('/git/trees')) return new Response(JSON.stringify({ sha: 'a'.repeat(40) }), { status: 201 });
+        if (url.endsWith('/git/commits')) return new Response(JSON.stringify({ sha: 'c'.repeat(40) }), { status: 201 });
+        if (url.endsWith('/git/refs/heads/new-one') && init?.method === 'PATCH') return new Response(JSON.stringify({ ref: 'refs/heads/new-one', object: { sha: 'c'.repeat(40) } }), { status: 200 });
         return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
       }) as unknown as typeof fetch & jest.Mock;
       const result = text(await commit('wb-3', github));

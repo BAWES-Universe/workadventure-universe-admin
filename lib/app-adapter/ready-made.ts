@@ -470,12 +470,13 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   const observe = async (evidence: AppEvidence) => {
     if (!written || observed) return;
     observed = true;
-    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...evidence });
+    const saved = await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...evidence });
+    if (saved !== evidence.outcome && evidence.outcome !== 'unknown') throw new Error('Could not confirm App outcome');
   };
   try {
     const sent =
       route.provider === 'universe' && route.own
-        ? await answerFromOwnVersion(route.own, input.message, callParams, { person: input.ownerId, providerAccountId: connection.providerAccountId, callId: input.callId ?? '' }, observe)
+        ? await answerFromOwnVersion(route.own, input.message, callParams, { person: input.ownerId, providerAccountId: connection.providerAccountId, callId: input.callId ?? '' }, written?.batch ?? false, observe)
         : await adapter.callLink({ url: connection.serverUrl, message: input.message, sessionId: input.sessionId });
     // Observe the raw reply before formatting or filtering can fail.
     if (written && !observed) await observe(linkEvidence(sent, input.message.id, written.batch));
@@ -508,6 +509,7 @@ async function answerFromOwnVersion(
   message: Record<string, unknown>,
   call: { name: string; arguments: Record<string, unknown> } | null,
   who: { person: string; providerAccountId: string | null; callId: string },
+  batch: boolean,
   observe: (evidence: AppEvidence) => Promise<void>,
 ): Promise<LinkAnswer> {
   const reply = (body: Record<string, unknown> | null): LinkAnswer => ({ status: body ? 200 : 202, contentType: body ? 'application/json' : null, sessionId: null, body: body ? JSON.stringify({ jsonrpc: '2.0', id: message.id ?? null, ...body }) : '' });
@@ -519,7 +521,8 @@ async function answerFromOwnVersion(
     case 'tools/call': {
       if (!call) return reply({ error: { code: -32602, message: 'No tool named' } });
       const result = await own.use({ person: who.person, tool: call.name, arguments: call.arguments, providerAccountId: who.providerAccountId, callId: who.callId });
-      await observe(directEvidence(result, call.name === 'COMPOSIO_MULTI_EXECUTE_TOOL'));
+      await observe(directEvidence(result, batch));
+      if (result.unknown) return reply({ error: { code: -32603, message: 'The result is uncertain. Check before trying again.' } });
       return reply({ result: { content: [{ type: 'text', text: JSON.stringify(result.data ?? null) }], isError: !result.ok } });
     }
     default:
@@ -529,6 +532,7 @@ async function answerFromOwnVersion(
 
 export type ReadyMadeUseOutcome =
   | { status: 'done'; ok: boolean; data: unknown }
+  | { status: 'unknown'; batchData?: unknown }
   | { status: 'off' | 'gone' | 'not_owner' | 'already_asked' | 'unavailable' | 'paused' };
 
 /** The link's own look-ups: they search the provider's list of actions and read an action's inputs, and reach no one's account. */
@@ -644,13 +648,20 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   try {
     const request = { person: input.ownerId, tool: input.tool, arguments: input.arguments, providerAccountId: connection.providerAccountId, callId: input.callId };
     const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount });
-    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...directEvidence(result, written.batch) });
+    const outcome = await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...directEvidence(result, written.batch) });
+    if (!outcome) return { status: 'unknown' };
+    if (outcome === 'unknown') {
+      // A valid outer response can contain useful individual results. It does
+      // not confirm that every action succeeded, or that none ran.
+      return written.batch && !result.unknown && result.ok && !result.error
+        ? { status: 'unknown', batchData: result.data } : { status: 'unknown' };
+    }
     return { status: 'done', ok: result.ok, data: result.data };
   } catch (error) {
     if (error instanceof AdapterError) console.error('[ReadyMade] Provider failed:', error.message);
     else console.error('[ReadyMade] Could not use:', error instanceof Error ? error.message : 'unknown');
     await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...pending });
-    return { status: 'unavailable' };
+    return { status: 'unknown' };
   }
 }
 

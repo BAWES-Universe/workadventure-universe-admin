@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AppSetting, Prisma } from '@prisma/client';
 import type { InstantLog } from '@/lib/app-adapter/types';
-import { checkPendingAppReceipts, finishOwnAppUse, reconcileAppUse, recordAppOutcome, reserveOwnAppUse } from '@/lib/app-use-accounting';
+import { checkPendingAppReceipts, finishOwnAppUse, reconcileAppUse, recordAppOutcome, repairAppResolutions, reserveOwnAppUse } from '@/lib/app-use-accounting';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
 import { prisma } from '@/lib/db';
 import type { MeterEventInput } from '@/lib/meter-values';
@@ -113,9 +113,37 @@ run('App reservations, receipts and allowance releases', () => {
     expect(await prisma.appUseResolution.count({ where: { eventId: { in: [event('a').eventId, event('b').eventId] } } })).toBe(0);
   });
 
+  it('retries only the idempotent reply write after a transient transaction failure', async () => {
+    const id = randomUUID();
+    await hold('retry-write');
+    const write = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('lost connection'));
+    try {
+      expect(await observe('retry-write', 'failed', id)).toBe('failed');
+      expect(write).toHaveBeenCalledTimes(2);
+    } finally {
+      write.mockRestore();
+    }
+    const where = { eventId: event('retry-write').eventId };
+    expect(await prisma.appUseOutcome.findUnique({ where })).toMatchObject({ providerCallId: id, outcome: 'failed' });
+    expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'release' });
+  });
+
+  it('repairs a stored reply after an interruption without asking the App or choosing a duplicate receipt', async () => {
+    const duplicate = randomUUID();
+    for (const [call, receipt] of [['confirmed', randomUUID()], ['a', duplicate], ['b', duplicate]]) {
+      const input = event(call, 5, 10);
+      await recordAppUseWithinCap({ ...input, detail: { ...input.detail, fees: {} } }, month);
+      await prisma.appUseOutcome.create({ data: { eventId: input.eventId, appKey: 'test', provider: 'composio', outcome: 'failed', providerCallId: receipt } });
+    }
+    await Promise.all([repairAppResolutions(50), repairAppResolutions(50)]);
+    const rows = await prisma.appUseResolution.findMany({ where: { eventId: { startsWith: `app:${botId}:` } } });
+    expect(rows).toEqual([expect.objectContaining({ eventId: event('confirmed').eventId, action: 'release', evidence: 'reply' })]);
+  });
+
   it('leaves a legacy failure counted without explicit evidence for a release', async () => {
     await hold('old');
     await prisma.appUseOutcome.create({ data: { eventId: event('old').eventId, appKey: 'test', provider: 'composio', outcome: 'failed' } });
+    await repairAppResolutions(50);
     expect(await hold('new')).toMatchObject({ stopped: 'person' });
   });
 

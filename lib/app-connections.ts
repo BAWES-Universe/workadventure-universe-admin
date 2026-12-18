@@ -178,7 +178,10 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
       } else if (own) await reserve();
       return own ? { ...verdict, ownUse: true } : verdict;
     } catch (error) {
-      return refuse(error instanceof DuplicateOwnUse ? 'already_asked' : 'busy');
+      if (error instanceof DuplicateOwnUse) return refuse('already_asked');
+      // Database errors can contain part of the request. Log only which operation failed.
+      console.error('[AppConnection] Could not reserve the App call. Execution refused.');
+      return refuse('busy');
     }
   };
 

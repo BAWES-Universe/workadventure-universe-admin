@@ -94,44 +94,43 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     if (held[0].keyVersion !== connection.keyVersion) return 'stale' as const;
     const already = await tx.appKeyCall.findUnique({ where: { botId_callId: { botId: input.botId, callId: input.callId } }, select: { id: true } });
     if (already) return 'again' as const;
+    // Claim the durable event and the short-lived key-call row in one transaction.
+    // Expiry of the cache can never turn an earlier request into a new one.
+    const hold = await recordMeterEvent({
+      eventId: `app:${input.botId}:${input.callId}`,
+      kind: 'app_use',
+      pool: 'chat',
+      occurredAt: new Date(),
+      personKey: personKeyOf({ personId: ownerId }),
+      personId: ownerId,
+      botId: input.botId,
+      brick: true,
+      payerKind: 'person',
+      payerPersonId: ownerId,
+      route: 'key-app',
+      jobId: null,
+      quantity: 1,
+      unit: 'use',
+      costMicros: null,
+      basis: 'paid_by_other',
+      sourceRef: null,
+      // Which app and which operation, never the arguments or what came back
+      detail: { ...ownFees(personPayer(ownerId), personPayer(ownerId)), provider: 'own', connectionId: connection.id, app: connection.name, operation: operation.id, heading: headingOf(operation), verified: operation.verified },
+    }, tx);
+    if (!hold.recorded) return 'again' as const;
     await tx.appKeyCall.create({ data: { connectionId: connection.id, ownerId, botId: input.botId, callId: input.callId, operation: operation.id } });
     // Old rows are kept long enough for a retry to be recognised, and no longer
     const old = await tx.appKeyCall.findMany({ where: { createdAt: { lt: new Date(Date.now() - 2 * DAY_MS) } }, select: { id: true }, take: 100 });
     if (old.length > 0) await tx.appKeyCall.deleteMany({ where: { id: { in: old.map((entry) => entry.id) } } });
     return 'ok' as const;
-  });
+  }).catch(() => 'unavailable' as const);
+  if (taken === 'unavailable') return { status: 'unavailable' };
   if (taken === 'gone') return { status: 'refused', reason: 'gone' };
   if (taken === 'off') return { status: 'refused', reason: 'off' };
   if (taken === 'changed') return { status: 'changed' };
   // The key was replaced while this call was being set up: build it again once with the new key, never send the old one
   if (taken === 'stale') return again ? { status: 'refused', reason: 'gone' } : runKeyApp(input, deps, true);
   if (taken === 'again') return { status: 'already_asked' };
-
-  // The books: one logical use, paid for by the person (their own key, their own bill at the service), never a cost to Universe
-  // The short-lived key-call cache is not proof an old request is new.
-  const hold = await recordMeterEvent({
-    eventId: `app:${input.botId}:${input.callId}`,
-    kind: 'app_use',
-    pool: 'chat',
-    occurredAt: new Date(),
-    personKey: personKeyOf({ personId: ownerId }),
-    personId: ownerId,
-    botId: input.botId,
-    brick: true,
-    payerKind: 'person',
-    payerPersonId: ownerId,
-    route: 'key-app',
-    jobId: null,
-    quantity: 1,
-    unit: 'use',
-    costMicros: null,
-    basis: 'paid_by_other',
-    sourceRef: null,
-    // Which app and which operation, never the arguments or what came back
-    detail: { ...ownFees(personPayer(ownerId), personPayer(ownerId)), provider: 'own', connectionId: connection.id, app: connection.name, operation: operation.id, heading: headingOf(operation), verified: operation.verified },
-  }).catch(() => null);
-  if (!hold) return { status: 'unavailable' };
-  if (!hold.recorded) return { status: 'already_asked' };
 
   // Reports are ordered by when the request went out, not when the answer came back: a refusal for a key that was replaced meanwhile is old news
   const startedAt = new Date();
