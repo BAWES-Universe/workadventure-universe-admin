@@ -8,7 +8,8 @@ import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/compute
 import { homeFleet } from '@/lib/computer-home-replacement';
 import { runHomeCommand } from '@/lib/computer-home-command';
 import { CONFIRM_FLAG, CONFIRM_PHRASE } from '@/lib/computer-home-confirm';
-import { finishJob, giveComputer, startJob, sweepComputers } from '@/lib/computer';
+import { finishJob, giveComputer, startJob, sweepComputers, turnOffComputer } from '@/lib/computer';
+import { setRowLockWaitForTests } from '@/lib/computer-power';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const owners: string[] = [];
@@ -67,6 +68,8 @@ run('pre-Home computer replacement', () => {
   });
   afterEach(async () => {
     setComputerProviderForTests(null);
+    setRowLockWaitForTests(null);
+    jest.restoreAllMocks();
     await prisma.meterReservation.deleteMany({ where: { personKey: { in: owners.map((id) => `person:${id}`) } } });
     await prisma.meterEvent.deleteMany({ where: { personId: { in: owners } } });
     await prisma.user.deleteMany({ where: { id: { in: owners } } });
@@ -148,6 +151,9 @@ run('pre-Home computer replacement', () => {
     await homeFleet(provider, 'repair');
     expect(provider.images.has(ref)).toBe(true);
     expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
+    // The old request is dropped, never followed: the machine is not touched in that run either, and a new run decides afresh for the new owner
+    await homeFleet(provider, 'repair');
+    expect(provider.images.has(ref)).toBe(false);
   });
 
   it('serializes concurrent workers and retries an unconfirmed deletion before making anything', async () => {
@@ -243,5 +249,125 @@ run('pre-Home computer replacement', () => {
     await runHomeCommand([], provider, async () => CONFIRM_PHRASE, () => undefined);
     expect(provider.images.has(ref)).toBe(true);
     expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
+  });
+  it('keeps the old computer\'s saved copy apart before anything is removed, and removes nothing when it could not be kept', async () => {
+    const { ref, botId } = await computer();
+    provider.failKeepCopy = true;
+    const outcomes: Record<string, number> = {};
+    await homeFleet(provider, 'repair', outcomes);
+    expect(outcomes).toEqual({ deferred: 1 });
+    expect(provider.calls.some((call) => call.name === 'remove')).toBe(false);
+    expect(provider.images.has(ref)).toBe(true);
+    expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId } })).machine).toBe('resting');
+    provider.failKeepCopy = false;
+    await homeFleet(provider, 'repair');
+    const names = provider.calls.map((call) => call.name);
+    expect(provider.calls.filter((call) => call.name === 'keepPredecessorCopy').map((call) => call.ref)).toEqual([`${botId}:${ref}`, `${botId}:${ref}`]);
+    expect(names.indexOf('keepPredecessorCopy')).toBeLessThan(names.indexOf('remove'));
+  });
+
+  it('lets a machine whose creation was interrupted come up to the current revision while it becomes ready', async () => {
+    const { botId } = await computer();
+    const make = provider.create.bind(provider);
+    jest.spyOn(provider, 'create').mockImplementation(async (id: string) => {
+      const info = await make(id);
+      provider.images.set(info.ref, { botId, revision: 7, page: 'home' });
+      return info;
+    });
+    jest.spyOn(provider, 'ready').mockImplementationOnce(async (ref: string) => {
+      provider.images.set(ref, { botId, revision: 8, page: 'home' });
+      provider.readied.push(ref);
+    });
+    const outcomes: Record<string, number> = {};
+    await homeFleet(provider, 'repair', outcomes);
+    expect(outcomes).toEqual({ replaced: 1 });
+    expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId } })).machine).toBe('resting');
+  });
+
+  it('does not commit a machine that is still behind the current revision once it is ready', async () => {
+    const { botId } = await computer();
+    const make = provider.create.bind(provider);
+    jest.spyOn(provider, 'create').mockImplementation(async (id: string) => {
+      const info = await make(id);
+      provider.images.set(info.ref, { botId, revision: 7, page: 'home' });
+      return info;
+    });
+    const outcomes: Record<string, number> = {};
+    await homeFleet(provider, 'repair', outcomes);
+    expect(outcomes).toEqual({ deferred: 1 });
+    expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId } })).machine).toBe('renewing');
+  });
+
+  it('keeps the renewing state when the owner turns the computer off, and finishes once it is on again', async () => {
+    const { ref, botId, personId } = await computer();
+    provider.failRemove = true;
+    await homeFleet(provider, 'repair');
+    provider.failRemove = false;
+    jest.spyOn(provider, 'freshHomeOpen').mockResolvedValueOnce(false);
+    await homeFleet(provider, 'repair');
+    expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId } })).machine).toBe('renewing');
+    const before = provider.calls.length;
+    await turnOffComputer(botId, personId);
+    const row = await prisma.brickComputer.findUniqueOrThrow({ where: { botId } });
+    expect(row.machine).toBe('renewing');
+    expect(row.enabled).toBe(false);
+    expect(provider.calls.slice(before).filter((call) => call.ref === ref && ['saveFiles', 'stop'].includes(call.name))).toEqual([]);
+    await prisma.brickComputer.update({ where: { botId }, data: { enabled: true } });
+    const outcomes: Record<string, number> = {};
+    await homeFleet(provider, 'repair', outcomes);
+    expect(outcomes).toEqual({ replaced: 1 });
+  });
+
+  it('does not rewrite a renewing machine as broken when a start that began earlier fails', async () => {
+    const { botId, personId } = await computer(8, 'home');
+    jest.spyOn(provider, 'wake').mockImplementationOnce(async () => {
+      await prisma.brickComputer.update({ where: { botId }, data: { machine: 'renewing' } });
+      throw new Error('The pretend machine would not wake');
+    });
+    await startJob({ botId, personId, title: 'Test' });
+    expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId } })).machine).toBe('renewing');
+  });
+
+  it('puts nothing to rest once its transaction ran out of time', async () => {
+    const { ref } = await computer();
+    setRowLockWaitForTests(-29_000);
+    const wake = provider.wake.bind(provider);
+    jest.spyOn(provider, 'wake').mockImplementationOnce(async (target, ...rest) => {
+      await wake(target, ...rest);
+      await new Promise((resolve) => setTimeout(resolve, 1_800));
+    });
+    jest.spyOn(provider, 'homeLauncher').mockResolvedValueOnce('home');
+    const outcomes: Record<string, number> = {};
+    await homeFleet(provider, 'repair', outcomes);
+    expect(outcomes).toEqual({ deferred: 1 });
+    expect(provider.calls.filter((call) => call.name === 'rest' && call.ref === ref)).toEqual([]);
+  });
+
+  it('puts a machine to rest after inspecting it while its transaction is still good', async () => {
+    const { ref } = await computer();
+    jest.spyOn(provider, 'homeLauncher').mockResolvedValueOnce('home');
+    await homeFleet(provider, 'repair');
+    expect(provider.calls.filter((call) => call.name === 'rest' && call.ref === ref)).toHaveLength(1);
+  });
+
+  it('clears a waiting request whose machine is gone or whose Brick has another machine, in code', async () => {
+    const waiting = async () => {
+      const made = await computer(8, 'home');
+      const start = await startJob({ botId: made.botId, personId: made.personId, title: 'Test' });
+      if (!start.ok) throw new Error('fixture_start_failed');
+      provider.images.set(made.ref, { botId: made.botId, revision: 7, page: 'pre_home' });
+      await homeFleet(provider, 'repair');
+      const rows = () => prisma.$queryRaw<Array<{ step: string }>>`SELECT step FROM computer_home_replacements WHERE bot_id = ${made.botId}`;
+      expect(await rows()).toEqual([{ step: 'pending' }]);
+      return { ...made, rows };
+    };
+    const gone = await waiting();
+    provider.images.delete(gone.ref);
+    await homeFleet(provider, 'repair');
+    expect(await gone.rows()).toEqual([]);
+    const changed = await waiting();
+    await prisma.brickComputer.update({ where: { botId: changed.botId }, data: { providerRef: null, machine: 'none' } });
+    await homeFleet(provider, 'repair');
+    expect(await changed.rows()).toEqual([]);
   });
 });

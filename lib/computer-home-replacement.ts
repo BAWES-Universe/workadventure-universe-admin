@@ -12,6 +12,14 @@ type Outcome = 'current' | 'unknown' | 'deferred' | 'replaced';
 type Claim = { oldRef: string; revision: number; step: 'pending' | 'removing' | 'creating'; machine: string };
 type Db = Prisma.TransactionClient;
 
+/**
+ * Whether this transaction can still be used. The transaction callback keeps running after its time ran out (the database ended it, the
+ * code did not), so a step that touches the machine without the row lock asks first and does nothing when the answer is no.
+ */
+async function alive(db: Db): Promise<boolean> {
+  return db.$queryRaw`SELECT 1`.then(() => true, () => false);
+}
+
 async function stopped(db: Db) {
   const row = await db.appSetting.findUnique({ where: { key: 'computer-wind-down' } });
   return (row?.value as { on?: boolean } | null)?.on === true || await computersArePaused(db);
@@ -59,13 +67,18 @@ async function advance(tx: Db, botId: string, provider: Provider): Promise<Outco
     const { ref } = await provider.create(botId);
     if (ref === oldRef) return 'deferred';
     try {
-      const fresh = await provider.homeRevision(botId, ref);
-      if (!fresh || fresh === 'gone' || fresh.revision !== fresh.current) return 'deferred';
+      // A machine that is missing, or is not this Brick's, is never woken. A revision behind the current one is not a reason to stop here: a
+      // machine whose creation was interrupted can come up to the current revision while it becomes ready, so it is read again after that.
+      const made = await provider.homeRevision(botId, ref);
+      if (!made || made === 'gone') return 'deferred';
       await provider.wake(ref, { stillMine });
       await provider.ready(ref, { stillMine });
+      const fresh = await provider.homeRevision(botId, ref);
+      if (!fresh || fresh === 'gone' || fresh.revision !== fresh.current) return 'deferred';
       if (await provider.homeLauncher(ref) !== 'home' || !(await provider.freshHomeOpen(ref))) return 'deferred';
     } finally {
-      await provider.rest(ref);
+      // Not after the transaction ran out: the machine may belong to a job by then
+      if (await alive(tx)) await provider.rest(ref);
     }
     await tx.brickComputer.update({ where: { botId }, data: {
       providerRef: ref, machine: 'resting', madeAt: new Date(), makeTriedAt: new Date(),
@@ -94,6 +107,9 @@ async function advance(tx: Db, botId: string, provider: Provider): Promise<Outco
         return launcher === 'home' ? 'current' : 'unknown';
       }
       if (step === 'pending') {
+        // The old machine's saved copy is kept apart before anything is removed: the next ordinary save from the fresh disk replaces the Brick's
+        // own saved copy, and this one must outlive that. A copy that could not be kept stops the repair here, nothing removed.
+        await provider.keepPredecessorCopy?.(botId, oldRef);
         await tx.brickComputer.update({ where: { botId }, data: { machine: 'renewing', wakeEpoch: { increment: 1 } } });
         await tx.$executeRaw`UPDATE computer_home_replacements SET step = 'removing' WHERE bot_id = ${botId}`;
         return 'next';
@@ -106,7 +122,8 @@ async function advance(tx: Db, botId: string, provider: Provider): Promise<Outco
       await provider.remove(oldRef);
       removalSent = true;
     } finally {
-      if (!removalSent && item.machine !== 'working') await provider.rest(oldRef);
+      // Not after the transaction ran out (the claim is gone by then, and a new job may hold the machine); not for a machine a job is working on
+      if (!removalSent && item.machine !== 'working' && await alive(tx)) await provider.rest(oldRef);
     }
   }
   if (step !== 'removing' || await provider.confirmRemoved(oldRef) !== 'gone') return 'deferred';
@@ -128,12 +145,32 @@ async function resume(botId: string, provider: Provider): Promise<Outcome> {
   return 'deferred';
 }
 
+/**
+ * A waiting request (`pending`) is a promise about one owner and one machine. When the Brick has another owner or another machine now, or is
+ * deleted, it is dropped. Nothing was changed on the machine at that step, so dropping it is safe; later steps are never dropped here. A Brick whose
+ * request was dropped is not replaced in the same run: a request never follows a change of owner or machine, the next run starts a new one.
+ */
+async function clearStalePending(): Promise<Set<string>> {
+  const dropped = await prisma.$queryRaw<Array<{ bot_id: string }>>`
+    DELETE FROM computer_home_replacements r
+    WHERE r.step = 'pending' AND NOT EXISTS (
+      SELECT 1 FROM brick_computers c JOIN bots b ON b.id = c.bot_id
+      WHERE c.bot_id = r.bot_id AND c.provider_ref = r.old_ref AND b.owner_id = r.owner_id AND b.deleted_at IS NULL AND b.gone_at IS NULL)
+    RETURNING r.bot_id`;
+  return new Set(dropped.map((item) => item.bot_id));
+}
+
 type Candidate = { botId: string; providerRef: string | null; machine: string };
 export async function ensureComputerHome(row: Candidate, provider: ComputerProvider, ownerId: string | null): Promise<Outcome> {
   if (!row.providerRef || !ownerId || !canInspect(provider)) return row.machine === 'renewing' ? 'deferred' : 'unknown';
   if (row.machine === 'renewing') return resume(row.botId, provider);
   const image = await provider.homeRevision(row.botId, row.providerRef).catch(() => null);
-  if (!image || image === 'gone') return 'unknown';
+  if (image === 'gone') {
+    // A request that was only waiting (`pending`) has changed nothing, and its machine is no longer there: it is cleared here, never by hand
+    await prisma.$executeRaw`DELETE FROM computer_home_replacements WHERE bot_id = ${row.botId} AND step = 'pending' AND old_ref = ${row.providerRef}`;
+    return 'unknown';
+  }
+  if (!image) return 'unknown';
   if (image.revision >= image.current) return 'current';
   // Snapshot who owns the machine before it is queued. A stale request never follows an owner or reference change.
   await prisma.$executeRaw`
@@ -153,6 +190,7 @@ export async function ensureComputerHome(row: Candidate, provider: ComputerProvi
 export async function homeFleet(provider: ComputerProvider, action: 'count' | 'repair', outcomes?: Partial<Record<Outcome, number>>) {
   if (!canInspect(provider)) throw new Error('home_inspection_unavailable');
   const counts: Record<string, number> = {};
+  const dropped = action === 'repair' ? await clearStalePending() : new Set<string>();
   const rows = await prisma.brickComputer.findMany({
     where: { provider: provider.kind, providerRef: { not: null } },
     select: { botId: true, providerRef: true, machine: true, bot: { select: { ownerId: true } } },
@@ -162,7 +200,7 @@ export async function homeFleet(provider: ComputerProvider, action: 'count' | 'r
     const revision = image && image !== 'gone' ? String(image.revision) : 'unknown';
     counts[revision] = (counts[revision] ?? 0) + 1;
     if (action === 'repair') {
-      const result = await ensureComputerHome(row, provider, row.bot.ownerId).catch(() => 'deferred' as const);
+      const result = dropped.has(row.botId) ? 'deferred' as const : await ensureComputerHome(row, provider, row.bot.ownerId).catch(() => 'deferred' as const);
       if (outcomes) outcomes[result] = (outcomes[result] ?? 0) + 1;
     }
   }

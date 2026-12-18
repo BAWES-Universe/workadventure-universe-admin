@@ -521,6 +521,15 @@ describe('the Agent37 provider', () => {
       expect(w.calls).toContain('archive:https://m1.agent37.app');
     });
 
+    it('keeps the Brick\'s saved copy apart for a replaced machine, without waking anything', async () => {
+      const w = world();
+      const keepApart = jest.fn(async () => true);
+      const p = provider(w, { copies: { latest: async () => null, store: jest.fn(), keepApart } });
+      expect(await p.keepPredecessorCopy('bot-1', 'm1')).toBe(true);
+      expect(keepApart).toHaveBeenCalledWith('bot-1', 'm1');
+      expect(w.calls).toEqual([]);
+    });
+
     it('does not wake a resting machine whose copy is as it was left', async () => {
       const w = world();
       const store = jest.fn();

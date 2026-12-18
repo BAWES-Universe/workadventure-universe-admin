@@ -197,6 +197,8 @@ export interface ComputerProvider {
   removeScratches?(olderThanMs: number): Promise<number>;
   /** Deletes the saved copy of a Brick's folder from our own storage for good (a Brick that was deleted keeps nothing). A copy that is not there is no error. Absent: this provider keeps no copy of its own. */
   deleteSavedCopy?(botId: string): Promise<void>;
+  /** Keeps the Brick's saved copy apart from the one a later save replaces, named for the old machine (a repair that gives the Brick a fresh disk). False when nothing is saved. Throws when it could not be kept. Absent: this provider keeps no copy of its own. */
+  keepPredecessorCopy?(botId: string, oldRef: string): Promise<boolean>;
   /**
    * Runs a shell command on the machine. Only for a machine a job holds: a sleeping machine is woken by it. A non-zero exit is an
    * answer, not an error; a command that could not be asked at all throws.
@@ -477,6 +479,15 @@ export class FakeComputerProvider implements ComputerProvider {
   async deleteSavedCopy(botId: string): Promise<void> {
     this.note('deleteSavedCopy', botId);
     if (this.failDeleteCopy) throw new Error('The pretend provider failed on deleteSavedCopy');
+  }
+
+  /** Make the keeping of a predecessor's saved copy fail while this is on. */
+  failKeepCopy = false;
+
+  async keepPredecessorCopy(botId: string, oldRef: string): Promise<boolean> {
+    this.note('keepPredecessorCopy', `${botId}:${oldRef}`);
+    if (this.failKeepCopy) throw new Error('The pretend provider failed on keepPredecessorCopy');
+    return true;
   }
 
   async saveFiles(ref: string): Promise<SavedCopy> {

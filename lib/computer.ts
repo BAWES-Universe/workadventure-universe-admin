@@ -393,8 +393,9 @@ export async function stopComputerWork(botId: string, why: 'off' | 'deleted', no
     for (const job of jobs) await endJob(job.id, 'stopped', why, now);
     const row = await prisma.brickComputer.findUnique({ where: { botId } });
     const provider = providerFor(row);
-    // A computer being packed away or brought back is in the hands of that step, which also stops for a deleted Brick
-    if (row && row.providerRef && provider && row.machine !== 'none' && row.machine !== 'stopped' && row.machine !== 'packing' && row.packStage !== 'returning') {
+    // A computer being packed away or brought back is in the hands of that step, which also stops for a deleted Brick. A computer the owner's
+    // repair is renewing is in the hands of that repair too: Turn off never rewrites its state (the repair finishes when the computer is on again)
+    if (row && row.providerRef && provider && row.machine !== 'none' && row.machine !== 'stopped' && row.machine !== 'packing' && !(why === 'off' && row.machine === 'renewing') && row.packStage !== 'returning') {
       // Stopping keeps the disk, and the files are saved first so Files can show the last saved copy
       await saveCopy(botId, row.providerRef, provider);
       await stopMachine(botId, row.providerRef, provider);
@@ -2122,7 +2123,7 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
       if (others === 0) {
         // A machine that was never made is not "broken": it is still just not made, and the next job tries again
         // A computer that is cold, being packed away or being brought back is in its own hands: a failed start does not rewrite it
-        await tx.brickComputer.updateMany({ where: { botId: job.botId, NOT: { providerRef: null }, machine: { notIn: ['stopping', 'packing', 'cold'] }, OR: [{ packStage: null }, { packStage: { not: 'returning' } }] }, data: { machine: 'broken' } });
+        await tx.brickComputer.updateMany({ where: { botId: job.botId, NOT: { providerRef: null }, machine: { notIn: ['stopping', 'packing', 'cold', 'renewing'] }, OR: [{ packStage: null }, { packStage: { not: 'returning' } }] }, data: { machine: 'broken' } });
         await tx.brickComputer.updateMany({ where: { botId: job.botId, providerRef: null, machine: { notIn: ['cold', 'packing', 'restoring'] } }, data: { machine: 'none' } });
       }
       return true;

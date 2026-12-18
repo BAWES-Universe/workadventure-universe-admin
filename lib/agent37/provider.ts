@@ -8,7 +8,7 @@ import { markCommand, parseMark, type MachineMark } from '@/lib/computer-fence-s
 import { readTurn } from '@/lib/agent37/turn-events';
 import { Agent37Client, Agent37Error, Agent37Unreached, TurnNotSent, type Instance, type NetworkPolicy } from '@/lib/agent37/client';
 import { BRICK_SHAPE, awakeMicrosPerMinute, dayOfRunningMicros, restingMicrosPerMinute } from '@/lib/agent37/rates';
-import { deleteSavedCopy, savedCopyOf, storeSavedCopy, type SavedCopyInfo } from '@/lib/agent37/saved-copies';
+import { deleteSavedCopy, keepSavedCopyApart, savedCopyOf, storeSavedCopy, type SavedCopyInfo } from '@/lib/agent37/saved-copies';
 import { ensureImage, imageContext, imageReady, type ImageState } from '@/lib/agent37/image';
 import { COLD_CTIME_MARGIN_S, UNIVERSE_COLD } from '@/lib/agent37/image-files';
 
@@ -83,7 +83,7 @@ export interface ProviderOptions {
   /** Where the image stands (its build). Without it the image is taken to be there (tests). */
   image?: () => Promise<ImageState | null>;
   /** For tests: where the saved copy goes and what is saved. */
-  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void> };
+  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void>; keepApart?: (botId: string, oldRef: string) => Promise<boolean> };
 }
 
 const creationId = (botId: string) => `brick:${botId}`;
@@ -686,6 +686,10 @@ export class Agent37ComputerProvider implements ComputerProvider {
 
   async deleteSavedCopy(botId: string): Promise<void> {
     await (this.copies.remove ?? deleteSavedCopy)(botId);
+  }
+
+  async keepPredecessorCopy(botId: string, oldRef: string): Promise<boolean> {
+    return (this.copies.keepApart ?? keepSavedCopyApart)(botId, oldRef);
   }
 
   async saveFiles(ref: string): Promise<SavedCopy> {

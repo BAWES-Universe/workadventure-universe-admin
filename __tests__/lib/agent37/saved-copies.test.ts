@@ -91,7 +91,7 @@ jest.mock('@aws-sdk/lib-storage', () => ({
   },
 }));
 
-import { COPY_OVERHEAD, CopyOutcomeUnknown, SavedCopyMissing, deleteSavedCopy, listSealed, openSavedCopy, openSealedStream, savedCopyKey, savedCopyOf, storeSavedCopy } from '@/lib/agent37/saved-copies';
+import { COPY_OVERHEAD, CopyOutcomeUnknown, SavedCopyMissing, deleteSavedCopy, keepSavedCopyApart, listSealed, predecessorCopyKey, openSavedCopy, openSealedStream, savedCopyKey, savedCopyOf, storeSavedCopy } from '@/lib/agent37/saved-copies';
 
 const webStream = (...parts: Buffer[]) => Readable.toWeb(Readable.from(parts)) as unknown as ReadableStream<Uint8Array>;
 
@@ -331,6 +331,24 @@ describe('the saved copy of a Brick computer’s files', () => {
     expect(await savedCopyOf('bot-1')).toBeNull();
     // Asked for a Brick with nothing kept it is the same answer
     await expect(deleteSavedCopy('bot-1')).resolves.toBeUndefined();
+  });
+
+  it('keeps the saved copy apart for a replaced computer: a later save does not take its place, deleting the Brick takes it, and a Brick with no copy keeps nothing', async () => {
+    expect(await keepSavedCopyApart('bot-1', 'old-machine')).toBe(false);
+    expect([...stored.keys()]).toEqual([]);
+    stored.set(savedCopyKey('bot-1'), Buffer.from('the copy of the old disk'));
+    expect(await keepSavedCopyApart('bot-1', 'old-machine')).toBe(true);
+    const apart = predecessorCopyKey('bot-1', 'old-machine');
+    expect(apart).not.toBe(savedCopyKey('bot-1'));
+    expect(apart.startsWith('computer-saves/bot-1.')).toBe(true);
+    expect(predecessorCopyKey('bot-1', 'another-machine')).not.toBe(apart);
+    expect(stored.get(apart)?.toString()).toBe('the copy of the old disk');
+    // The next ordinary save writes the Brick's own copy and leaves this one as it was
+    await storeSavedCopy('bot-1', webStream(gzipSync(Buffer.from('the fresh disk'))));
+    expect(stored.get(apart)?.toString()).toBe('the copy of the old disk');
+    expect(stored.get(savedCopyKey('bot-1'))?.toString()).not.toBe('the copy of the old disk');
+    await deleteSavedCopy('bot-1');
+    expect(stored.has(apart)).toBe(false);
   });
 
   it('lists the objects under a prefix with the time each was written, across pages, up to the limit asked for', async () => {
