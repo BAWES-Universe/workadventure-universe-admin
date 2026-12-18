@@ -126,6 +126,23 @@ run('Brick reports', () => {
     await prisma.$disconnect();
   });
 
+  it('counts only accepted notes, once per occurrence, without submitted words in the operator response', async () => {
+    const [brick] = await freshPair();
+    const payload = { ...idea(brick, 'receipt'), area: 'pages' as const };
+    const one = await recordReportNote(payload);
+    if (!one.sent) throw new Error('not sent');
+    const problemId = await problemOf(one.id);
+    keep(problemId);
+    expect(await reportProblem(problemId)).toBeNull();
+    await Promise.all([confirmReportReceipts(brick, [one.id]), confirmReportReceipts(brick, [one.id])]);
+    expect(await recordReportNote(payload)).toMatchObject({ id: one.id, again: true });
+    await addWords(me('/api/me/brick-reports/words', { id: one.id, key: one.takeBackKey, words: 'synthetic_secret' }));
+    mockUser.current = { id: boss, email: 'boss@example.test' };
+    const result = await (await problemGet(request('/api/admin/brick-reports/' + problemId), params({ id: problemId }))).json();
+    expect(result).toMatchObject({ times: 1, events: 0, withWords: 1 });
+    expect(JSON.stringify(result)).not.toContain('synthetic_secret');
+  });
+
   it('only the bot server can send a note, and only product-only fields', async () => {
     const response = await sendNote(request('/api/bricks/reports', { method: 'POST', body: note(saraBrick, 'open_link'), token: 'wrong' }));
     expect(response.status).toBe(401);
