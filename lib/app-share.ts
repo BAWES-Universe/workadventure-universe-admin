@@ -327,16 +327,18 @@ export async function settleSharedUse(botId: string, serverId: string, callId: s
     const eventId = `app:${botId}:${callId}`;
     const hold = await tx.meterEvent.findUnique({ where: { eventId }, select: { botId: true, kind: true, route: true, detail: true } });
     const facts = hold?.detail as Record<string, unknown> | null;
-    if (hold?.botId !== botId || hold.kind !== 'app_use' || facts?.shared !== true || facts.tool !== use.toolName) {
+    if (hold?.botId !== botId || hold.kind !== 'app_use' || facts?.shared !== true) {
       return { status: 'conflict', now: use.status } as const;
     }
 
-    // Older shared events identify only the tool. Keep settling their per-server quota,
-    // but never attribute an outcome to a hold without the original grant.
-    const legacy = hold.route === 'app' && facts.provider === undefined && facts.serverId === undefined && facts.connectionId === undefined;
+    // Before grant IDs were recorded, two grants could both take quota under the same call ID.
+    // The surviving bot-wide event can name the other tool. Settle only the authenticated server's
+    // quota in that case. The event cannot identify a grant for accounting.
+    const legacy = hold.route === 'app' && facts.provider === undefined && facts.serverId === undefined && facts.connectionId === undefined
+      && typeof facts.tool === 'string' && facts.tool.length > 0;
     const state = terminal ? use.status : to;
     if (!legacy) {
-      if (hold.route !== 'own-app' || facts.provider !== 'own' || facts.serverId !== serverId || facts.connectionId !== grant.connectionId) {
+      if (hold.route !== 'own-app' || facts.provider !== 'own' || facts.serverId !== serverId || facts.connectionId !== grant.connectionId || facts.tool !== use.toolName) {
         return { status: 'conflict', now: use.status } as const;
       }
       // An older server may already have settled quota without finishing the ledger. Repair it

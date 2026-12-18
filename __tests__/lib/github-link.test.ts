@@ -188,6 +188,51 @@ describe('a GitHub tool call', () => {
     });
 
     it.each([
+      {
+        name: 'github_get_pull_request', args: { number: 7 },
+        first: { number: 7, head: { ref: 'feature' }, base: { ref: 'main' } },
+        partial: { number: 7, head: 'feature', base: 'main', files: 'not read' },
+      },
+      {
+        name: 'github_get_issue', args: { number: 7 },
+        first: { number: 7, labels: [], comments: 31 }, lastPage: [{ body: 'Latest comment' }],
+        partial: { number: 7, labels: [], comments: [{ body: 'Latest comment' }], commentsUnavailable: true },
+      },
+      {
+        name: 'github_ci_status', args: { ref: 'main' },
+        first: { check_runs: [{ id: 42, name: 'Build' }] },
+        partial: { checks: [{ jobId: 42, name: 'Build' }], statuses: [], statusesUnavailable: true },
+      },
+    ])('returns available $name data and keeps an incomplete read pending', async ({ name, args, first, lastPage, partial }) => {
+      const github = jest.fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify(first)))
+        .mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+      if (lastPage) github.mockResolvedValueOnce(new Response(JSON.stringify(lastPage)));
+      const tool = { name, arguments: { repo: 'acme/tools', ...args } };
+      const response = await call('partial', github, tool);
+      if (response.status !== 'done') throw new Error('Expected a partial read');
+      const result = JSON.parse(response.answer.body).result;
+      expect(result.isError).toBe(false);
+      expect(JSON.parse(result.content[0].text)).toEqual(partial);
+      expect(await call('partial', github, tool)).toEqual({ status: 'already_asked' });
+      expect(github).toHaveBeenCalledTimes(lastPage ? 3 : 2);
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('partial', 'unknown'));
+    });
+
+    it.each([
+      { name: 'github_get_pull_request', args: { number: 7 }, replies: [{ number: 7, head: { ref: 'f' }, base: { ref: 'main' } }, []] },
+      { name: 'github_get_issue', args: { number: 7 }, replies: [{ number: 7, labels: [], comments: 0 }] },
+      { name: 'github_ci_status', args: { ref: 'main' }, replies: [{ check_runs: [] }, { statuses: [], state: 'pending' }] },
+    ])('confirms a complete $name read with an empty list', async ({ name, args, replies }) => {
+      const github = jest.fn();
+      for (const reply of replies) github.mockResolvedValueOnce(new Response(JSON.stringify(reply)));
+      await call('complete', github, { name, arguments: { repo: 'acme/tools', ...args } });
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('complete', 'ok'));
+    });
+
+    it.each([
       ['github_create_issue', { title: 'Broken' }, 201, 'not JSON'],
       ['github_create_issue', { title: 'Broken' }, 201, '{}'],
       ['github_create_issue', { title: 'Broken' }, 201, '{"number":-1,"html_url":"https://github.com/acme/tools/issues/7"}'],

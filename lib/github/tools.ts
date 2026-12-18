@@ -140,7 +140,7 @@ const LOG_TAIL = 30_000;
 export interface ToolResult {
   text: string;
   isError: boolean;
-  /** A 2xx reply did not identify the expected result. The books leave its outcome pending. */
+  /** GitHub did not confirm the whole result. A partial read can still contain useful data. */
   unconfirmed?: true;
   /** GitHub refused the token itself: the person must sign in again. */
   unauthorized?: boolean;
@@ -250,7 +250,11 @@ const refPath = (ref: string) => {
 
 const cut = (value: string, max = MAX_TEXT) => (value.length > max ? `${value.slice(0, max)}\n… (cut: ${value.length - max} more characters)` : value);
 
-const out = (value: unknown): ToolResult => ({ text: cut(typeof value === 'string' ? value : JSON.stringify(value, null, 2)), isError: false });
+const out = (value: unknown, complete = true): ToolResult => ({
+  text: cut(typeof value === 'string' ? value : JSON.stringify(value, null, 2)),
+  isError: false,
+  ...(!complete ? { unconfirmed: true as const } : {}),
+});
 
 // GitHub may have accepted a write even if its reply was truncated or unreadable. A successful HTTP status alone
 // is evidence only where the endpoint explicitly answers without a body.
@@ -570,7 +574,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         url: pr.html_url,
         body: pr.body,
         files: files.ok ? files.data.map((file) => ({ path: file.filename, status: file.status, added: file.additions, removed: file.deletions })) : 'not read',
-      });
+      }, files.ok);
     }
     case 'github_list_issues': {
       const state = text(args.state, 'state', false) ?? 'open';
@@ -614,7 +618,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         comments: comments ? comments.data.map((comment) => ({ by: comment.user?.login, at: comment.created_at, body: comment.body })) : [],
         // Comments that could not be read, in whole or in part, are not an issue with none (or with only some)
         ...(comments && !comments.complete ? { commentsUnavailable: true } : {}),
-      });
+      }, comments?.complete ?? true);
     }
     case 'github_ci_status': {
       const repo = repoPath(args.repo);
@@ -633,7 +637,8 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         checks: (checks.data.check_runs ?? []).map((run) => ({ jobId: run.id, name: run.name, status: run.status, result: run.conclusion, url: run.html_url })),
         statuses: statuses.ok ? (statuses.data.statuses ?? []).map((status) => ({ name: status.context, state: status.state, url: status.target_url })) : [],
         overall: statuses.ok ? statuses.data.state : undefined,
-      });
+        ...(!statuses.ok ? { statusesUnavailable: true } : {}),
+      }, statuses.ok);
     }
     case 'github_list_ci_runs': {
       const branch = text(args.branch, 'branch', false);

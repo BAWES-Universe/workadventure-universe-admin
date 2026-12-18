@@ -168,14 +168,16 @@ type Grant = OwnCall & {
 };
 
 async function lockAttempt(tx: Tx, attemptId: string) {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'app-attempt:' + attemptId.toLowerCase()}, 0))`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'app-attempt:' + attemptId}, 0))`;
 }
 
 export async function reserveOwnAppUse(input: Grant, db?: Tx): Promise<boolean> {
-  if (input.attemptId) {
+  // The withdrawal key is a UUID in Postgres. Keep the same spelling in the lock and JSON snapshot.
+  const attemptId = input.attemptId?.toLowerCase();
+  if (attemptId) {
     if (!db) return prisma.$transaction((tx) => reserveOwnAppUse(input, tx));
-    await lockAttempt(db, input.attemptId);
-    if (await db.appUseWithdrawal.findUnique({ where: { attemptId: input.attemptId } })) return false;
+    await lockAttempt(db, attemptId);
+    if (await db.appUseWithdrawal.findUnique({ where: { attemptId } })) return false;
   }
   const { botId, callId, serverId, connectionId, payerPersonId, payerUniverseId } = input;
   const payer = payerUniverseId ? { kind: 'universe' as const, universeId: payerUniverseId } : personPayer(payerPersonId);
@@ -199,13 +201,14 @@ export async function reserveOwnAppUse(input: Grant, db?: Tx): Promise<boolean> 
     basis: 'measured',
     sourceRef: null,
     detail: { serverId, connectionId, tool: input.tool ?? null, provider: 'own', kind: 'mcp',
-      ...(input.attemptId ? { attemptId: input.attemptId } : {}), ...ownFees(credential, payer) },
+      ...(attemptId ? { attemptId } : {}), ...ownFees(credential, payer) },
   }, db ?? prisma);
   return written.recorded;
 }
 
-export async function finishOwnAppUse({ botId, serverId, callId, outcome, attemptId }: OwnCall & { outcome: Outcome }): Promise<boolean> {
+export async function finishOwnAppUse({ botId, serverId, callId, outcome, attemptId: reportedAttempt }: OwnCall & { outcome: Outcome }): Promise<boolean> {
   const eventId = `app:${botId}:${callId}`;
+  const attemptId = reportedAttempt?.toLowerCase();
   return prisma.$transaction(async (tx) => {
     // A lost permission response is different from a lost tool result. In
     // this case the game proves it never dispatched this particular attempt.
@@ -223,7 +226,8 @@ export async function finishOwnAppUse({ botId, serverId, callId, outcome, attemp
     if (!event || event.botId !== botId || event.route !== 'own-app' || event.kind !== 'app_use') return false;
     const facts = event.detail as Record<string, unknown> | null;
     if (facts?.kind !== 'mcp' || facts.provider !== 'own' || facts.serverId !== serverId || facts.shared) return false;
-    if (attemptId && facts.attemptId !== attemptId) return false;
+    // Existing snapshots can contain the original mixed-case UUID.
+    if (attemptId && (typeof facts.attemptId !== 'string' || facts.attemptId.toLowerCase() !== attemptId)) return false;
     return appendAppOutcome(tx, { eventId, appKey: 'mcp', provider: 'own', providerCallId: null, outcome }, 'report');
   });
 }

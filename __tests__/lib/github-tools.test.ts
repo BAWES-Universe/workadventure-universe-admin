@@ -298,6 +298,7 @@ describe('what a Brick can do on GitHub', () => {
       ['GET', '/repos/acme/tools/issues/7/comments?per_page=30&page=2', 200, [comment(31)]],
     ]);
     const result = await runGitHubTool('ghu_x', 'github_get_issue', { repo: 'acme/tools', number: 7 }, impl);
+    expect(result.unconfirmed).toBeUndefined();
     const read = JSON.parse(result.text) as { comments: { body: string }[] };
     expect(read.comments).toHaveLength(30);
     expect(read.comments[0].body).toBe('c2');
@@ -310,7 +311,9 @@ describe('what a Brick can do on GitHub', () => {
       ['GET', '/repos/acme/tools/issues/7', 200, { number: 7, title: 't', state: 'open', body: 'b', labels: [], user: { login: 's' }, html_url: 'https://github.com/acme/tools/issues/7', comments: 2 }],
       ['GET', '/repos/acme/tools/issues/7/comments?per_page=30&page=1', 503, { message: 'down' }],
     ]);
-    const read = JSON.parse((await runGitHubTool('ghu_x', 'github_get_issue', { repo: 'acme/tools', number: 7 }, impl)).text) as { comments: unknown[]; commentsUnavailable?: boolean };
+    const result = await runGitHubTool('ghu_x', 'github_get_issue', { repo: 'acme/tools', number: 7 }, impl);
+    expect(result).toMatchObject({ isError: false, unconfirmed: true });
+    const read = JSON.parse(result.text) as { comments: unknown[]; commentsUnavailable?: boolean };
     expect(read.comments).toEqual([]);
     expect(read.commentsUnavailable).toBe(true);
   });
@@ -390,7 +393,7 @@ describe('what a Brick can do on GitHub', () => {
         ['GET', '/repos/acme/tools/pulls/7/files?per_page=100', 503, { message: 'down' }],
       ]).impl,
     );
-    expect(partly.isError).toBe(false);
+    expect(partly).toMatchObject({ isError: false, unconfirmed: true });
     expect((JSON.parse(partly.text) as { files: unknown }).files).toBe('not read');
   });
 

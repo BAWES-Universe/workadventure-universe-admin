@@ -105,6 +105,8 @@ run('ready-made apps through the adapter, in a real database', () => {
   const connect = () => connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: KEY } }));
   const useIt = (extra: Record<string, unknown> = {}) =>
     useApp(request('/api/ready-made/use', { method: 'POST', token: SERVICE_TOKEN, body: { botId: saraBrick, serverId: 'whatever', requesterKey: `sara-${tag}`, tool: 'GMAIL_FETCH_EMAILS', arguments: { n: 1 }, callId: `call-${randomUUID()}`, ...extra } }));
+  const link = (serverId: string, extra: Record<string, unknown> = {}) =>
+    linkApp(request('/api/ready-made/link', { method: 'POST', token: SERVICE_TOKEN, body: { botId: saraBrick, serverId, requesterKey: `sara-${tag}`, message: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, ...extra } }));
 
   async function connectedAndGranted() {
     const adapter = fake();
@@ -477,6 +479,65 @@ run('ready-made apps through the adapter, in a real database', () => {
     expect(adapter.use).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { path: 'direct', problem: 'a reused receipt' },
+    { path: 'link', problem: 'a reused receipt' },
+    { path: 'direct', problem: 'a failed observation write' },
+    { path: 'link', problem: 'a failed observation write' },
+  ])('delivers the confirmed $path answer once and keeps the hold pending after $problem', async ({ path, problem }) => {
+    const { adapter, serverId } = await connectedAndGranted();
+    const receipt = randomUUID();
+    const callId = randomUUID();
+    const eventIds = [`app:${saraBrick}:${callId}`];
+    const reused = problem === 'a reused receipt';
+    if (reused) {
+      const earlier = randomUUID();
+      eventIds.push(`app:${saraBrick}:${earlier}`);
+      adapter.use.mockImplementationOnce(async () => ({ ok: false, unknown: true, data: { free: [] }, error: null, providerCallId: receipt }));
+      expect((await useIt({ serverId, callId: earlier })).status).toBe(502);
+      adapter.use.mockClear();
+    }
+
+    const data = { free: ['11:00'] };
+    const message = { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } };
+    const reply = {
+      status: 200, contentType: 'application/json', sessionId: 'mcp-1',
+      body: JSON.stringify({ jsonrpc: '2.0', id: message.id, log_id: receipt, result: { content: [{ type: 'text', text: JSON.stringify(data) }] } }),
+    };
+    const ask = path === 'link' ? link.bind(null, serverId, { message, callId }) : useIt.bind(null, { serverId, callId });
+    // Simulate a persistent outage only after the reservation committed and the provider ran.
+    const transactions = jest.spyOn(prisma, '$transaction');
+    const answered = () => {
+      transactions.mockClear();
+      if (!reused) transactions.mockRejectedValue(new Error('offline'));
+    };
+    try {
+      adapter.use.mockImplementationOnce(async () => {
+        answered();
+        return { ok: true, data, error: null, providerCallId: receipt };
+      });
+      adapter.callLink.mockImplementationOnce(async () => {
+        answered();
+        return reply;
+      });
+      const response = await ask();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(path === 'link' ? reply : { ok: true, data });
+      expect(transactions).toHaveBeenCalled();
+    } finally {
+      transactions.mockRestore();
+    }
+    const where = { eventId: { in: eventIds } };
+    expect(await prisma.meterEvent.count({ where })).toBe(eventIds.length);
+    expect(await prisma.appUseResolution.count({ where })).toBe(0);
+    const observations = await prisma.appUseOutcome.findMany({ where });
+    expect(observations).toHaveLength(reused ? 2 : 0);
+    for (const row of observations) expect(row).toMatchObject({ providerCallId: receipt, outcome: 'unknown' });
+    expect((await ask()).status).toBe(409);
+    expect(adapter.use).toHaveBeenCalledTimes(path === 'link' ? 0 : 1);
+    expect(adapter.callLink).toHaveBeenCalledTimes(path === 'link' ? 1 : 0);
+  });
+
   it('writes an estimate from the super admin’s own price once there is one', async () => {
     const { serverId } = await connectedAndGranted();
     // The meter setting is shared with other suites: put back what was there, never delete it
@@ -568,9 +629,6 @@ run('ready-made apps through the adapter, in a real database', () => {
   });
 
   describe('the app link, which only Orbit may call because it needs the provider key', () => {
-    const link = (serverId: string, extra: Record<string, unknown> = {}) =>
-      linkApp(request('/api/ready-made/link', { method: 'POST', token: SERVICE_TOKEN, body: { botId: saraBrick, serverId, requesterKey: `sara-${tag}`, message: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, ...extra } }));
-
     it('sends a listing through, with the link’s own address, and hands back what it said and its session id', async () => {
       const { adapter, serverId } = await connectedAndGranted();
       const response = await link(serverId, { sessionId: 'earlier' });

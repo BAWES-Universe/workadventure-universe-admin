@@ -145,7 +145,7 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
         COALESCE(SUM(e.quantity) FILTER (WHERE e.detail->>'provider' = 'universe'), 0)::bigint AS universe_uses,
         SUM(e.cost_micros) FILTER (WHERE e.detail->>'provider' = 'universe')::bigint AS universe_cost,
         (COUNT(*) FILTER (WHERE e.detail->>'provider' = 'universe' AND e.cost_micros IS NULL))::int AS universe_unpriced
-      FROM meter_events e
+      FROM current_meter_events e
       LEFT JOIN app_use_resolutions r ON r.event_id = e.event_id
       -- A saved reply can still be waiting for the uniqueness check. Only
       -- historical uses without a fee snapshot ended on the reply alone.
@@ -156,7 +156,7 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
         const all = await tx.$queryRaw<{ uses: bigint; people: number; cost: bigint; unpriced: number; estimated: number }[]>(Prisma.sql`
       SELECT COALESCE(SUM(e.quantity), 0)::bigint AS uses, (COUNT(DISTINCT e.person_key))::int AS people, COALESCE(SUM(e.cost_micros), 0)::bigint AS cost,
         (COUNT(*) FILTER (WHERE e.cost_micros IS NULL))::int AS unpriced, (COUNT(*) FILTER (WHERE e.cost_micros IS NOT NULL AND e.basis = 'estimated'))::int AS estimated
-      FROM meter_events e WHERE e.kind = 'app_use' AND e.quantity > 0 AND ${inRange}`);
+      FROM current_meter_events e WHERE e.kind = 'app_use' AND e.quantity > 0 AND ${inRange}`);
         // Instant runs the books do not hold (yet) or hold wrongly: an event no row can show is missing from the count above, so it is looked for in the runs themselves
         const missing = await instantReportingGaps({ from, to: now }, tx);
         const waiting = await instantRunsUnsettled({ from, to: now }, tx);

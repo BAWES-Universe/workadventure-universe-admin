@@ -470,8 +470,9 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   const observe = async (evidence: AppEvidence) => {
     if (!written || observed) return;
     observed = true;
-    const saved = await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...evidence });
-    if (saved !== evidence.outcome && evidence.outcome !== 'unknown') throw new Error('Could not confirm App outcome');
+    // A reused receipt or a failed write leaves the hold pending. The link
+    // still answered this request and the caller cannot safely send it again.
+    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...evidence });
   };
   try {
     const sent =
@@ -648,9 +649,11 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   try {
     const request = { person: input.ownerId, tool: input.tool, arguments: input.arguments, providerAccountId: connection.providerAccountId, callId: input.callId };
     const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount });
-    const outcome = await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...directEvidence(result, written.batch) });
-    if (!outcome) return { status: 'unknown' };
-    if (outcome === 'unknown') {
+    // The adapter's own response determines what we can return, even when
+    // the books cannot yet resolve this call's reservation.
+    const evidence = directEvidence(result, written.batch);
+    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...evidence });
+    if (evidence.outcome === 'unknown') {
       // A valid outer response can contain useful individual results. It does
       // not confirm that every action succeeded, or that none ran.
       return written.batch && !result.unknown && result.ok && !result.error

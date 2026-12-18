@@ -5,6 +5,7 @@ import type { InstantLog } from '@/lib/app-adapter/types';
 import { checkPendingAppReceipts, finishOwnAppUse, reconcileAppUse, recordAppOutcome, repairAppResolutions, reserveOwnAppUse } from '@/lib/app-use-accounting';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
 import { prisma } from '@/lib/db';
+import { recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -208,7 +209,7 @@ run('App reservations, receipts and allowance releases', () => {
       expect(await withdraw(request)).toBe(true);
       expect(await withdraw(request)).toBe(true);
       expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'release' });
-      expect(await withdraw(earlier)).toBe(true);
+      expect(await finishOwnAppUse({ ...earlier, attemptId: earlier.attemptId.toUpperCase(), outcome: 'failed' })).toBe(true);
       expect(await withdraw(earlier)).toBe(true);
       expect(await reserveOwnAppUse(earlier)).toBe(false);
       expect(await prisma.meterEvent.count({ where: { eventId: event(earlier.callId).eventId } })).toBe(0);
@@ -216,6 +217,26 @@ run('App reservations, receipts and allowance releases', () => {
     } finally {
       await prisma.appUseWithdrawal.deleteMany({ where: { attemptId: earlier.attemptId } });
     }
+  });
+
+  it('matches UUID case across reservations, withdrawals and older snapshots without changing the originals', async () => {
+    const attemptId = randomUUID().replace(/^./, 'a');
+    const upper = attemptId.toUpperCase();
+    const request = { botId, serverId: randomUUID(), callId: 'case', connectionId: randomUUID(), credentialOwnerId: personId, payerPersonId: personId, payerUniverseId: null };
+    expect(await reserveOwnAppUse({ ...request, attemptId: upper })).toBe(true);
+    const where = { eventId: event(request.callId).eventId };
+    expect(await prisma.meterEvent.findUnique({ where })).toMatchObject({ detail: { attemptId } });
+    expect(await finishOwnAppUse({ ...request, attemptId, outcome: 'failed' })).toBe(true);
+    expect(await finishOwnAppUse({ ...request, attemptId: upper, outcome: 'failed' })).toBe(true);
+    expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'release' });
+
+    const older = { ...request, callId: 'older', attemptId: randomUUID().replace(/^./, 'b') };
+    const original = { kind: 'mcp', provider: 'own', serverId: older.serverId, attemptId: older.attemptId.toUpperCase() };
+    const previous = { eventId: event(older.callId).eventId };
+    expect(await recordMeterEvent({ ...event(older.callId, 0), route: 'own-app', detail: original })).toMatchObject({ recorded: true });
+    expect(await finishOwnAppUse({ ...older, outcome: 'failed' })).toBe(true);
+    expect(await prisma.appUseResolution.findUnique({ where: previous })).toMatchObject({ action: 'release' });
+    expect(await prisma.meterEvent.findUnique({ where: previous })).toMatchObject({ detail: original });
   });
 
   it('keeps the credential, lender, connector and unknown external cost separate and binds the report to this server', async () => {

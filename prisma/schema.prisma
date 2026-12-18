@@ -2533,11 +2533,27 @@ model BotReplyLimitHit {
   @@map("bot_reply_limit_hits")
 }
 
+// Serialize corrections under the original event lock. Sequence, not a caller's
+// timestamp, selects the newest committed statement of this one use.
+model InstantMeterCorrection {
+  id         BigInt     @id @default(autoincrement())
+  eventId    String     @map("event_id") @db.VarChar(255)
+  event      MeterEvent @relation(fields: [eventId], references: [eventId], onDelete: Cascade)
+  recordedAt DateTime   @default(now()) @map("recorded_at")
+  costMicros BigInt     @map("cost_micros")
+  basis      String     @db.VarChar(16)
+  detail     Json
+
+  @@index([eventId, id])
+  @@map("instant_meter_corrections")
+}
+
 // The meter's books (game #1998, Brick 7). Our own count of everything that costs money: one row per app use, model call,
 // computer minute, size change and stored byte, written once under an event id, against a person, a Brick and a payer.
 // It runs in shadow first: it records and is compared with today's counts and the provider's figures, and enforces nothing
 // new. No foreign keys on purpose: the books keep what happened after a person, a bot or a Brick is deleted.
 model MeterEvent {
+  instantCorrections InstantMeterCorrection[]
   id            String    @id @default(uuid())
   // What makes a write "once": a retry of the same event finds this row and writes nothing
   eventId       String    @unique @map("event_id") @db.VarChar(255)
