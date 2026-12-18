@@ -34,18 +34,25 @@ async function run({ ask, revision, input, started, caller, current }: Run): Pro
   caller?.addEventListener('abort', cancel, { once: true });
   const timer = setTimeout(cancel, Math.ceil(end - performance.now()));
 
+  async function beforeSend() {
+    if (expired()) return 'timeout' as const;
+    if (current && !(await current())) return 'route_changed' as const;
+    return expired() ? 'timeout' as const : null;
+  }
+
   async function decide(): Promise<VoiceResult> {
     if (current && !(await current())) return review('route_changed');
     if (expired()) return review('timeout');
-    let result = await ask(revision, input, controller.signal);
+    let result = await ask(revision, input, controller.signal, beforeSend);
     // Only an explicit transient refusal may be tried once more. Never repeat a completed answer.
     if (result === 'transient' && !expired()) {
       if (current && !(await current())) return review('route_changed');
       if (expired()) return review('timeout');
-      result = await ask(revision, input, controller.signal);
+      result = await ask(revision, input, controller.signal, beforeSend);
     }
     if (expired()) return review('timeout');
-    if (typeof result !== 'number') return review(result === 'invalid_result' ? 'invalid_result' : 'unavailable');
+    if (result === 'route_changed' || result === 'timeout' || result === 'invalid_result') return review(result);
+    if (typeof result !== 'number') return review('unavailable');
     if (current && !(await current())) return review('route_changed');
     return interpretVoice(result, settings);
   }

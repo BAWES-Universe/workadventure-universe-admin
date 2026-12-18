@@ -32,13 +32,15 @@ const chatAnswer = z.object({
 });
 const estimate = z.object({ score: z.number() }).strict();
 
-type Attempt = number | 'transient' | 'unavailable' | 'invalid_result';
-export type AskVoice = (revision: RevisionRecord, input: VoiceInput, signal: AbortSignal) => Promise<Attempt>;
+type StopReason = 'route_changed' | 'timeout';
+type Attempt = number | 'transient' | 'unavailable' | 'invalid_result' | StopReason;
+type BeforeSend = () => Promise<StopReason | null>;
+export type AskVoice = (revision: RevisionRecord, input: VoiceInput, signal: AbortSignal, beforeSend: BeforeSend) => Promise<Attempt>;
 type Credential = { endpoint: string; key: string };
 
 /** No vendor text, error body, exception, or provider-selected reason leaves this boundary. */
 export function createVoiceAdapter(credential: (providerId: string) => Promise<Credential | null>, request: typeof fetch): AskVoice {
-  return async (revision, input, signal) => {
+  return async (revision, input, signal, beforeSend) => {
     const route = voiceRoute(revision);
     if (!route) return 'unavailable';
     const model = route.wireModel ?? revision.model;
@@ -56,9 +58,14 @@ export function createVoiceAdapter(credential: (providerId: string) => Promise<C
     let response: Response;
     try {
       const auth = await credential(revision.providerId);
-      if (!auth?.key || signal.aborted) return 'unavailable';
+      if (signal.aborted) return 'timeout';
+      if (!auth?.key) return 'unavailable';
       const endpoint = auth.endpoint.replace(/\/$/, '');
       if (endpoint !== route.url && endpoint !== new URL(route.url).origin) return 'unavailable';
+      // Credentials can take time to read. Authorize each disclosure after that wait, including a retry.
+      const stop = await beforeSend();
+      if (signal.aborted) return 'timeout';
+      if (stop) return stop;
       response = await request(route.url, {
         method: 'POST', signal, redirect: 'error', cache: 'no-store',
         headers: { Authorization: 'Bearer ' + auth.key, 'Content-Type': 'application/json' },

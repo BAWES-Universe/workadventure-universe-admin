@@ -147,6 +147,60 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
 });
 
 describe('fake transport only', () => {
+  const allowSend = async () => null;
+
+  it.each([1, 2])('stops before POST if Live changes during credential lookup on attempt %i', async (attempt) => {
+    const { promote, config, decide, log } = setup();
+    await promote();
+    let lookups = 0;
+    const credential = async () => {
+      if (++lookups === attempt) {
+        await promote('pplx-decider-flash-v1.3');
+        await config.rollback(slot, null, 'admin'); // same pointer, different generation
+      }
+      return { endpoint: 'https://api.perplexity.ai', key: 'fake' };
+    };
+    const request = jest.fn(async () => new Response(null, { status: 503 }));
+    const result = await decide(createVoiceAdapter(credential, request));
+    expect(result).toEqual({ outcome: 'review', reason: 'route_changed', score: null, addressed: null });
+    expect(lookups).toBe(attempt);
+    expect(request).toHaveBeenCalledTimes(attempt - 1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('TEST_MARKER');
+  });
+
+  it('does not POST when the original deadline expires while credentials are read', async () => {
+    jest.useFakeTimers();
+    try {
+      const { promote, decide } = setup();
+      await promote();
+      const request = jest.fn(async () => new Response(null, { status: 503 }));
+      const ask = createVoiceAdapter(async () => {
+        // Advance monotonic time without firing the timer callback.
+        jest.spyOn(performance, 'now').mockReturnValue(calibration.deadlineMs + 1);
+        return { endpoint: 'https://api.perplexity.ai', key: 'fake' };
+      }, request);
+      expect(await decide(ask)).toMatchObject({ reason: 'timeout' });
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      jest.restoreAllMocks();
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not POST after the caller cancels during credential lookup', async () => {
+    const { promote, decide } = setup();
+    await promote();
+    const caller = new AbortController();
+    const request = jest.fn(async () => new Response(null, { status: 503 }));
+    const ask = createVoiceAdapter(async () => {
+      caller.abort();
+      return { endpoint: 'https://api.perplexity.ai', key: 'fake' };
+    }, request);
+    expect(await decide(ask, caller.signal)).toMatchObject({ reason: 'timeout' });
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['jev-1.16.0', 'https://api.typesafe.ai/v1/systemone'],
     ['pplx-decider-v1.3', 'https://api.perplexity.ai/v1/decisions'],
@@ -169,7 +223,7 @@ describe('fake transport only', () => {
         : { model: wireModel, answers: { addressed: { type: 'noul', noul: .97 } } });
     });
     const ask = createVoiceAdapter(async () => ({ endpoint: url, key: 'fake' }), request);
-    expect(await ask({ ...revision, model, protocol: chat ? 'structured-chat' : 'decision' }, input, new AbortController().signal)).toBe(.97);
+    expect(await ask({ ...revision, model, protocol: chat ? 'structured-chat' : 'decision' }, input, new AbortController().signal, allowSend)).toBe(.97);
     expect(request).toHaveBeenCalledWith(url, expect.objectContaining({ redirect: 'error', cache: 'no-store' }));
   });
 
@@ -179,11 +233,11 @@ describe('fake transport only', () => {
     const request = jest.fn(async () => Response.json({ model: 'wrong', answers: { addressed: { type: 'noul', noul: 1 } } }));
     const credential = async () => ({ endpoint: 'https://api.perplexity.ai', key: 'fake' });
     const wrong = createVoiceAdapter(async () => ({ endpoint: 'https://malicious.invalid', key: 'fake' }), request);
-    expect(await wrong(revision, input, signal)).toBe('unavailable');
+    expect(await wrong(revision, input, signal, allowSend)).toBe('unavailable');
     expect(request).not.toHaveBeenCalled();
-    expect(await createVoiceAdapter(credential, request)(revision, input, signal)).toBe('invalid_result');
+    expect(await createVoiceAdapter(credential, request)(revision, input, signal, allowSend)).toBe('invalid_result');
     const invalid = createVoiceAdapter(credential, async () => new Response(input.line));
-    expect(await invalid(revision, input, signal)).toBe('invalid_result');
+    expect(await invalid(revision, input, signal, allowSend)).toBe('invalid_result');
   });
 
   it('never echoes vendor text in a response or the log', async () => {
