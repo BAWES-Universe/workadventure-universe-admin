@@ -327,7 +327,7 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
   });
 
   describe('Apps: use and demand (test 16)', () => {
-    const event = (id: string, who: string, over: { quantity?: number; cost?: number | null; toolkit?: string; at?: Date; provider?: string } = {}) =>
+    const event = (id: string, who: string, over: { quantity?: number; cost?: number | null; toolkit?: string; at?: Date; provider?: string; receipt?: boolean } = {}) =>
       recordMeterEvent({
         eventId: `demand-${tag}-${id}`,
         kind: 'app_use',
@@ -346,8 +346,24 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
         costMicros: over.cost === undefined ? 500 : over.cost,
         basis: 'estimated',
         sourceRef: null,
-        detail: { toolkit: over.toolkit ?? KEY, provider: over.provider ?? 'composio' },
+        detail: { toolkit: over.toolkit ?? KEY, provider: over.provider ?? 'composio', ...(over.receipt ? { fees: {} } : {}) },
       });
+
+    it('keeps saved replies pending in demand until accounting confirms their disposition', async () => {
+      setAdapterForTests(fake());
+      await list();
+      asBoss();
+      await event('pending', sara, { receipt: true });
+      const eventId = `demand-${tag}-pending`;
+      await prisma.appUseOutcome.create({ data: { eventId, appKey: KEY, provider: 'composio', outcome: 'failed' } });
+      expect(await row()).toMatchObject({ ended: 0, failed: 0 });
+      try {
+        await prisma.appUseResolution.create({ data: { eventId, action: 'release', evidence: 'reply' } });
+        expect(await row()).toMatchObject({ ended: 1, failed: 1 });
+      } finally {
+        await prisma.appUseResolution.deleteMany({ where: { eventId } });
+      }
+    });
 
     it('counts uses, people, cost and failures exactly as the ledger has them, leaving free lookups and old days out', async () => {
       // The adapter is stated, never left to the environment: with Apps on, the picker lists the Apps and the use rows carry their names

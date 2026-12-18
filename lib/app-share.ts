@@ -141,6 +141,7 @@ type ReserveOutcome =
   | { kind: 'gone' };
 
 type Limits = Awaited<ReturnType<typeof getBrickLimits>>;
+class DuplicateSharedUse extends Error {}
 
 /**
  * Takes a place for one try, once. Under one lock for the share: the same call id again is `again` and runs nothing (and counts
@@ -224,8 +225,13 @@ async function reserve(input: { shareId: string; grant: { id: string; botId: str
       },
       tx,
     );
-    if (!hold.recorded) throw new Error('App use already recorded');
+    if (!hold.recorded) throw new DuplicateSharedUse();
     return { kind: 'recorded', returns: stringList(job.returns), lastOfDay: everyone + 1 >= share.usesPerDayEveryone ? share.usesPerDayEveryone : null, at: now } as const;
+  }).catch((error: unknown) => {
+    // Different grants have separate locks but share the bot's call id. Roll back the
+    // losing grant's quota before answering as we would for an existing meter event.
+    if (error instanceof DuplicateSharedUse) return { kind: 'again', status: 'unknown', busy: false } as const;
+    throw error;
   });
 }
 

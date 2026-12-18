@@ -1845,7 +1845,7 @@ model AppKeyCall {
   // sending until the service answered (or could not be reached), then done
   state        String   @default("sending") @db.VarChar(10)
   httpStatus   Int?     @map("http_status")
-  // ok | rejected (the key was refused) | failed (an error answer) | unreachable
+  // ok | rejected (the key was refused) | failed (an error answer) | unreachable | unknown (incomplete answer)
   outcome      String?  @db.VarChar(12)
   createdAt    DateTime @default(now()) @map("created_at")
 

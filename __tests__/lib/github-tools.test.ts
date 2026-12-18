@@ -249,6 +249,21 @@ describe('what a Brick can do on GitHub', () => {
     expect(github.calls.some((call) => call.method !== 'GET')).toBe(false);
   });
 
+  it.each([
+    { tree: [{ type: 'blob', path: 'run.sh' }] },
+    { tree: [{ type: 'tree', path: 'bin', mode: '040000' }] },
+    { tree: [], truncated: 'false' },
+  ])('never treats malformed Git tree metadata as an empty folder (%#)', async (tree) => {
+    const github = fakeGitHub([
+      ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: 'parent' } }],
+      ['GET', '/repos/o/r/git/commits/parent', 200, { tree: { sha: 'root' } }],
+      ['GET', '/repos/o/r/git/trees/root?recursive=1', 200, tree],
+    ]);
+    const result = await runGitHubTool('t', 'github_write_files', { repo: 'o/r', branch: 'main', message: 'm', files: [{ path: 'run.sh', content: 'x' }] }, github.impl);
+    expect(result).toMatchObject({ isError: true, unconfirmed: true, changedNothing: true });
+    expect(github.calls.every((call) => call.method === 'GET')).toBe(true);
+  });
+
   it('still asks for a new sign-in when GitHub turns the token down in a step inside a tool', async () => {
     const github = fakeGitHub([['GET', '/repos/o/r/git/ref/heads/main', 401, { message: 'Bad credentials' }]]);
     const result = await runGitHubTool('t', 'github_write_files', { repo: 'o/r', branch: 'main', message: 'm', files: [{ path: 'a', content: 'x' }] }, github.impl);
@@ -537,6 +552,13 @@ describe('asking GitHub', () => {
 describe('CodeRabbit on the 0.5.7 release: what a workflow check pinned is read again right before the change', () => {
   const TIP = 'a'.repeat(40);
   const NEW_TIP = 'b'.repeat(40);
+
+  it('does not mistake a malformed merge base reply for a branch move', async () => {
+    const github = fakeGitHub([['GET', '/repos/o/r/pulls/7', 200, { base: null }]]);
+    const result = await runGitHubTool('t', 'github_merge_pull_request', { repo: 'o/r', number: 7 }, github.impl, { pins: { base: { ref: 'main', tip: TIP } } });
+    expect(result).toMatchObject({ isError: true, unconfirmed: true, changedNothing: true });
+    expect(github.calls).toHaveLength(1);
+  });
 
   it('Make a branch is not made when another branch became the default after the check (the name is read again, not only the tip)', async () => {
     const github = fakeGitHub([

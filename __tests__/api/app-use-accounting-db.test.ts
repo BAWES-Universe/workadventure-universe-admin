@@ -67,6 +67,18 @@ run('App reservations, receipts and allowance releases', () => {
     expect(await hold('would-overrun', 0, 1)).toMatchObject({ stopped: 'month' });
   });
 
+  it('counts historical hosted estimates separately from member prices at a mid-month cutover', async () => {
+    const old = { ...event('old-price', 5), detail: { provider: 'composio', listMicros: 90 } };
+    const local = { ...event('local', 5), detail: { provider: 'universe', listMicros: 80 } };
+    expect(await recordAppUseWithinCap(old, month)).toMatchObject({ recorded: true });
+    expect(await recordAppUseWithinCap(local, month)).toMatchObject({ recorded: true });
+    // Provider exposure is 90 + 5, member spend is 5 + 5.
+    expect(await hold('over-provider', 1, 6)).toMatchObject({ stopped: 'month' });
+    expect(await hold('over-member', 21, 1)).toMatchObject({ stopped: 'person' });
+    expect(await hold('fits', 20, 5)).toMatchObject({ recorded: true });
+    expect(await prisma.meterEvent.findUnique({ where: { eventId: old.eventId } })).toMatchObject({ costMicros: BigInt(5), detail: old.detail });
+  });
+
   it('serializes competing reservations for the last member share', async () => {
     const results = await Promise.all([hold('a'), hold('b')]);
     expect(results.filter((r) => r.recorded)).toHaveLength(1);
@@ -119,13 +131,49 @@ run('App reservations, receipts and allowance releases', () => {
     const write = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('lost connection'));
     try {
       expect(await observe('retry-write', 'failed', id)).toBe('failed');
-      expect(write).toHaveBeenCalledTimes(2);
+      // Two attempts to store the receipt, then a separate transaction to check and settle.
+      expect(write).toHaveBeenCalledTimes(3);
     } finally {
       write.mockRestore();
     }
     const where = { eventId: event('retry-write').eventId };
     expect(await prisma.appUseOutcome.findUnique({ where })).toMatchObject({ providerCallId: id, outcome: 'failed' });
     expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'release' });
+  });
+
+  it('rechecks a receipt that became ambiguous between saving the answer and releasing the hold', async () => {
+    const id = randomUUID();
+    await hold('left', 15);
+    await hold('right', 15);
+    const transact = prisma.$transaction.bind(prisma);
+    const write = jest.spyOn(prisma, '$transaction').mockImplementationOnce(async (fn) => {
+      const saved = await transact(fn);
+      await observe('right', 'failed', id);
+      return saved;
+    });
+    try {
+      expect(await observe('left', 'failed', id)).toBe('unknown');
+    } finally {
+      write.mockRestore();
+    }
+    expect(await prisma.appUseResolution.count({ where: { eventId: { startsWith: `app:${botId}:` } } })).toBe(0);
+  });
+
+  it('returns a saved successful result when only the disposition fails and repairs it without another action', async () => {
+    const input = event('durable');
+    const where = { eventId: input.eventId };
+    await recordAppUseWithinCap({ ...input, detail: { ...input.detail, fees: {} } }, month);
+    const transact = prisma.$transaction.bind(prisma);
+    const write = jest.spyOn(prisma, '$transaction').mockImplementationOnce((fn) => transact(fn)).mockRejectedValueOnce(new Error('temporarily offline'));
+    try {
+      expect(await observe('durable', 'ok', randomUUID())).toBe('ok');
+    } finally {
+      write.mockRestore();
+    }
+    expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    expect(await prisma.appUseOutcome.findUnique({ where })).toMatchObject({ outcome: 'ok' });
+    await repairAppResolutions(50);
+    expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'settle' });
   });
 
   it('repairs a stored reply after an interruption without asking the App or choosing a duplicate receipt', async () => {

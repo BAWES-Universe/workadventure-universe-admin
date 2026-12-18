@@ -145,8 +145,12 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
         COALESCE(SUM(e.quantity) FILTER (WHERE e.detail->>'provider' = 'universe'), 0)::bigint AS universe_uses,
         SUM(e.cost_micros) FILTER (WHERE e.detail->>'provider' = 'universe')::bigint AS universe_cost,
         (COUNT(*) FILTER (WHERE e.detail->>'provider' = 'universe' AND e.cost_micros IS NULL))::int AS universe_unpriced
-      FROM meter_events e LEFT JOIN app_use_outcomes o ON o.event_id = e.event_id
+      FROM meter_events e
       LEFT JOIN app_use_resolutions r ON r.event_id = e.event_id
+      -- A saved reply can still be waiting for the uniqueness check. Only
+      -- historical uses without a fee snapshot ended on the reply alone.
+      LEFT JOIN app_use_outcomes o ON o.event_id = e.event_id
+        AND (r.action IS NOT NULL OR jsonb_typeof(e.detail->'fees') IS DISTINCT FROM 'object')
       WHERE e.kind = 'app_use' AND e.quantity > 0 AND e.detail->>'toolkit' IS NOT NULL AND ${inRange}
       GROUP BY e.detail->>'toolkit'`);
         const all = await tx.$queryRaw<{ uses: bigint; people: number; cost: bigint; unpriced: number; estimated: number }[]>(Prisma.sql`

@@ -22,6 +22,11 @@ jest.mock('@/lib/mcp/test-connection', () => ({
 }));
 
 import { prisma } from '@/lib/db';
+import { recordMeterEvent } from '@/lib/meter';
+jest.mock('@/lib/meter', () => {
+  const actual = jest.requireActual('@/lib/meter');
+  return { ...actual, recordMeterEvent: jest.fn(actual.recordMeterEvent) };
+});
 import { finishOwnAppUse } from '@/lib/app-use-accounting';
 import { createBrick } from '@/lib/brick-create';
 import { encryptApiKey } from '@/lib/encryption';
@@ -370,6 +375,38 @@ run('other people asking a Brick for a job from its owner’s app, in a real dat
       // The owner's own chat is the owner's: it counts nothing for the share
       await check(saraBrick, serverId, { requesterKey: saraKey(), callId: 'e2' });
       expect(await prisma.appShareUse.count({ where: { serverId } })).toBe(1);
+    });
+
+    it('rolls back the losing quota when two grants race to record the same bot call', async () => {
+      const grants = [await music(), await music()];
+      for (const { app } of grants) await shareSong(app.id);
+      const callId = randomUUID();
+      // Both transactions must reserve quota before either inserts its event.
+      // Leave the unique insert and transaction rollback to the real database.
+      const actual = jest.requireActual<typeof import('@/lib/meter')>('@/lib/meter').recordMeterEvent;
+      let arrivals = 0;
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => { release = resolve; });
+      jest.mocked(recordMeterEvent).mockImplementation(async (...args) => {
+        if (++arrivals === 2) release();
+        await ready;
+        return actual(...args);
+      });
+      try {
+        const replies = await Promise.all(grants.map(({ serverId }) => ask(saraBrick, serverId, omarKey(), callId).finally(release)));
+        expect(arrivals).toBe(2);
+        expect(replies.map(({ status }) => status)).toEqual([200, 200]);
+        expect(replies.filter(({ body }) => body.allowed)).toHaveLength(1);
+        const winner = replies.findIndex(({ body }) => body.allowed);
+        expect(replies[1 - winner].body).toMatchObject({ allowed: false, reason: 'already_asked', earlier: 'unknown' });
+        const serverId = grants[winner].serverId;
+        expect(await prisma.appShareUse.findMany({ where: { callId }, select: { serverId: true, status: true } })).toEqual([{ serverId, status: 'running' }]);
+        const event = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `app:${saraBrick}:${callId}` } });
+        expect(event.detail).toMatchObject({ shared: true, serverId, connectionId: grants[winner].app.id });
+      } finally {
+        release();
+        jest.mocked(recordMeterEvent).mockImplementation(actual);
+      }
     });
 
     it('never runs a job twice for one call id, however often it is sent, and turns a loop of repeats away (check 31)', async () => {

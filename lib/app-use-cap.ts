@@ -48,7 +48,11 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
   // release gives room back. Provider exposure survives every member release.
   const [row] = await tx.$queryRaw<{ total: bigint; member: bigint }[]>`
     SELECT COALESCE(SUM(CASE WHEN jsonb_typeof(e.detail->'providerExposureMicros') = 'number'
-                    THEN (e.detail->>'providerExposureMicros')::bigint ELSE e.cost_micros END), 0)::bigint AS total,
+                    THEN (e.detail->>'providerExposureMicros')::bigint
+                    -- Earlier hosted uses kept the provider estimate alongside the member override.
+                    WHEN COALESCE(e.detail->>'provider', 'composio') = 'composio'
+                      AND jsonb_typeof(e.detail->'listMicros') = 'number'
+                    THEN (e.detail->>'listMicros')::bigint ELSE e.cost_micros END), 0)::bigint AS total,
            COALESCE(SUM(e.cost_micros) FILTER (WHERE e.person_key = ${personId ? `person:${personId}` : null}
                     AND r.action IS DISTINCT FROM 'release'), 0)::bigint AS member
     FROM meter_events e

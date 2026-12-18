@@ -205,6 +205,11 @@ describe('a GitHub tool call', () => {
       ['github_read_file', { path: 'README.md' }, 200, '{}'],
       ['github_read_file', { path: 'README.md' }, 200, '{"type":"file","encoding":"base64","content":"!"}'],
       ['github_list_ci_runs', {}, 200, '{}'],
+      ['github_get_issue', { number: 7 }, 200, '{"number":7,"labels":[null],"comments":0}'],
+      ['github_list_issues', {}, 200, '[{"number":7,"labels":[null]}]'],
+      ['github_list_issues', {}, 200, '[{"number":7,"labels":[{"name":12}]}]'],
+      ['github_get_issue', { number: 7 }, 200, '{"number":7,"labels":[],"comments":0,"user":{"login":false}}'],
+      ['github_get_pull_request', { number: 7 }, 200, '{"number":7,"head":{"ref":"feature"},"base":{"ref":"main"},"user":{}}'],
     ] as const)('leaves an unreadable or incomplete %s reply pending (%#) without repeating it', async (name, args, status, body) => {
       const github = jest.fn(async () => new Response(body, { status })) as unknown as typeof fetch & jest.Mock;
       const tool = { name, arguments: { repo: 'acme/tools', ...args } };
@@ -215,6 +220,25 @@ describe('a GitHub tool call', () => {
       expect(await call('incomplete', github, tool)).toEqual({ status: 'already_asked' });
       expect(github).toHaveBeenCalledTimes(1);
       expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([false, true])('leaves an invalid tree entry pending before writing files (folder lookup %p)', async (folder) => {
+      const responses = [{ object: { sha: 'parent' } }, { tree: { sha: 'root' } }, ...(folder ? [{ tree: [], truncated: true }] : []), { tree: [null] }];
+      const github = jest.fn(async () => new Response(JSON.stringify(responses.shift()), { status: 200 })) as unknown as typeof fetch & jest.Mock;
+      const tool = { name: 'github_write_files', arguments: { repo: 'acme/tools', branch: 'main', message: 'Edit', files: [{ path: 'a.txt', content: 'test' }] } };
+      const response = await call('bad-tree', github, tool);
+      if (response.status !== 'done') throw new Error('Expected a tool reply');
+      expect(JSON.parse(response.answer.body).result.isError).toBe(true);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('bad-tree', 'unknown'));
+      expect(github.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+    });
+
+    it('accepts empty and named labels and a deleted author', async () => {
+      const issues = [{ number: 7, labels: [], user: null }, { number: 8, labels: [{ name: 'bug' }], user: { login: 'example' } }];
+      const response = await call('labels', async () => new Response(JSON.stringify(issues)), { name: 'github_list_issues', arguments: { repo: 'acme/tools' } });
+      if (response.status !== 'done') throw new Error('Expected a tool reply');
+      expect(JSON.parse(JSON.parse(response.answer.body).result.content[0].text)).toEqual([{ number: 7, labels: [] }, { number: 8, labels: ['bug'], by: 'example' }]);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('labels', 'ok'));
     });
 
     it.each([

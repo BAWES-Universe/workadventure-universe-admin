@@ -8,7 +8,7 @@ import { personKeyOf } from '@/lib/meter-values';
 import { reportKeyNoAnswer, reportKeyWorked, reportToolSignIn } from '@/lib/tool-signin';
 import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-direct/definition';
 import { operationViews, headingOf, type KeyAppOperationView } from '@/lib/app-direct/describe';
-import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
+import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps, type GuardedAnswer } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
 import { scrubDeep } from '@/lib/app-direct/scrub';
@@ -134,7 +134,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
 
   // Reports are ordered by when the request went out, not when the answer came back: a refusal for a key that was replaced meanwhile is old news
   const startedAt = new Date();
-  let answer;
+  let answer: GuardedAnswer;
   try {
     answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, deps);
   } catch (error) {
@@ -158,26 +158,37 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     await reportToolSignIn(input.botId, input.serverId, { state: 'expired', status: answer.status, at: startedAt }).catch(() => undefined);
     return { status: 'key_rejected', httpStatus: answer.status };
   }
-  const ok = answer.status >= 200 && answer.status < 300;
-  await finish(input, ok ? 'ok' : 'failed', answer.status);
-  if (ok) await reportKeyWorked(connection.id, connection.keyVersion, startedAt).catch(() => undefined);
-  if (!ok) return { status: 'done', ok: false, httpStatus: answer.status, data: null, truncated: false };
+  if (answer.status < 200 || answer.status >= 300) {
+    await finish(input, 'failed', answer.status);
+    return { status: 'done', ok: false, httpStatus: answer.status, data: null, truncated: false };
+  }
 
+  // A key call can take effect even when its answer is missing. Keep the claim and tell
+  // the caller it cannot tell what happened, without returning any part of the raw body.
+  const uncertain = async (): Promise<KeyAppOutcome> => {
+    await finish(input, 'unknown', answer.status);
+    return { status: 'unavailable' };
+  };
+  if (answer.truncated || answer.status === 202 || answer.status === 206) return uncertain();
   let data: unknown = null;
-  if (!answer.truncated) {
+  if (answer.status === 204 || answer.status === 205) {
+    if (answer.body !== '') return uncertain();
+  } else {
     try {
       data = scrubDeep(pickFields(JSON.parse(answer.body), operation.returns), key);
     } catch {
-      data = null;
+      return uncertain();
     }
   }
-  return { status: 'done', ok: true, httpStatus: answer.status, data, truncated: answer.truncated };
+  await finish(input, 'ok', answer.status);
+  await reportKeyWorked(connection.id, connection.keyVersion, startedAt).catch(() => undefined);
+  return { status: 'done', ok: true, httpStatus: answer.status, data, truncated: false };
 }
 
-async function finish(input: RunKeyApp, outcome: 'ok' | 'rejected' | 'failed' | 'unreachable', httpStatus: number | null): Promise<void> {
+async function finish(input: RunKeyApp, outcome: 'ok' | 'rejected' | 'failed' | 'unreachable' | 'unknown', httpStatus: number | null): Promise<void> {
   await recordAppOutcome({
     eventId: `app:${input.botId}:${input.callId}`, appKey: 'key-app', provider: 'own', providerCallId: null,
-    outcome: outcome === 'ok' && httpStatus !== 202 ? 'ok' : outcome === 'rejected' ? 'failed' : 'unknown',
+    outcome: outcome === 'ok' ? 'ok' : outcome === 'rejected' ? 'failed' : 'unknown',
   });
   await prisma.appKeyCall.updateMany({ where: { botId: input.botId, callId: input.callId }, data: { state: 'done', outcome, httpStatus } }).catch(() => undefined);
 }

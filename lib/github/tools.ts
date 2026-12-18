@@ -264,6 +264,8 @@ const named = (value: unknown): value is string => typeof value === 'string' && 
 const positiveId = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 const gitHubUrl = (value: unknown): value is string => typeof value === 'string' && /^https:\/\/github\.com\/[^\s]+$/.test(value);
 const gitSha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
+const validLabels = (labels: unknown): boolean => Array.isArray(labels) && labels.every((label) => named(label?.name));
+const validAuthor = (user: { login: string } | null | undefined): boolean => user == null || named(user.login);
 
 function matchesPage(url: unknown, repo: unknown, number: number, kind: 'issues' | 'pull' | 'either' | 'comment'): boolean {
   if (!gitHubUrl(url) || typeof repo !== 'string' || !positiveId(number)) return false;
@@ -539,7 +541,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         `${repoPath(args.repo)}/pulls?state=${encodeURIComponent(state)}&per_page=50&sort=updated&direction=desc`,
       );
       if (!answer.ok) return refusal(answer, 'listing pull requests');
-      confirmReply(Array.isArray(answer.data) && answer.data.every((pr) => positiveId(pr?.number) && named(pr.head?.ref) && named(pr.base?.ref)));
+      confirmReply(Array.isArray(answer.data) && answer.data.every((pr) => positiveId(pr?.number) && named(pr.head?.ref) && named(pr.base?.ref) && validAuthor(pr.user)));
       return out(answer.data.map((pr) => ({ number: pr.number, title: pr.title, state: pr.state, draft: pr.draft, by: pr.user?.login, head: pr.head.ref, base: pr.base.ref, url: pr.html_url, updated: pr.updated_at })));
     }
     case 'github_get_pull_request': {
@@ -548,7 +550,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const answer = await request<Record<string, unknown> & { head: { ref: string; sha: string }; base: { ref: string }; user: { login: string } | null }>(`${repo}/pulls/${number}`);
       if (!answer.ok) return refusal(answer, 'reading the pull request');
       const pr = answer.data;
-      confirmReply(pr?.number === number && named(pr.head?.ref) && named(pr.base?.ref));
+      confirmReply(pr?.number === number && named(pr.head?.ref) && named(pr.base?.ref) && validAuthor(pr.user));
       const files = await request<{ filename: string; status: string; additions: number; deletions: number }[]>(`${repo}/pulls/${number}/files?per_page=100`);
       // A token GitHub turns away part way is turned away, so a refused key is forgotten now (any other failed part is just "not read")
       if (files.status === 401) return refusal(files, 'reading the pull request');
@@ -577,7 +579,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         `${repoPath(args.repo)}/issues?state=${encodeURIComponent(state)}&per_page=50${labels ? `&labels=${encodeURIComponent(labels)}` : ''}`,
       );
       if (!answer.ok) return refusal(answer, 'listing issues');
-      confirmReply(Array.isArray(answer.data) && answer.data.every((issue) => positiveId(issue?.number) && Array.isArray(issue.labels)));
+      confirmReply(Array.isArray(answer.data) && answer.data.every((issue) => positiveId(issue?.number) && validLabels(issue.labels) && validAuthor(issue.user)));
       return out(answer.data.filter((issue) => !issue.pull_request).map((issue) => ({ number: issue.number, title: issue.title, state: issue.state, labels: issue.labels.map((label) => label.name), by: issue.user?.login, url: issue.html_url })));
     }
     case 'github_get_issue': {
@@ -586,7 +588,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const answer = await request<{ number: number; title: string; state: string; body: string | null; labels: { name: string }[]; user: { login: string } | null; html_url: string; comments: number }>(`${repo}/issues/${number}`);
       if (!answer.ok) return refusal(answer, 'reading the issue');
       const issue = answer.data;
-      confirmReply(issue?.number === number && Array.isArray(issue.labels) && Number.isSafeInteger(issue.comments) && issue.comments >= 0);
+      confirmReply(issue?.number === number && validLabels(issue.labels) && validAuthor(issue.user) && Number.isSafeInteger(issue.comments) && issue.comments >= 0);
       // The latest 30 comments: the last page of 30, and the one before it when the last is short
       type Comment = { user: { login: string } | null; body: string; created_at: string };
       const last = Math.max(1, Math.ceil(issue.comments / 30));
@@ -598,7 +600,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         // A token GitHub turns away part way is turned away (so a refused key is forgotten now); any other failed page is "unavailable"
         const turnedAway = [before, end].find((page) => page?.status === 401);
         if (turnedAway) return refusal(turnedAway, 'reading the issue');
-        for (const page of [before, end]) if (page?.ok) confirmReply(Array.isArray(page.data) && page.data.every((comment) => typeof comment?.body === 'string'));
+        for (const page of [before, end]) if (page?.ok) confirmReply(Array.isArray(page.data) && page.data.every((comment) => typeof comment?.body === 'string' && validAuthor(comment.user)));
         comments = { complete: end.ok && (before === null || before.ok), data: [...(before?.ok ? before.data : []), ...(end.ok ? end.data : [])].slice(-30) };
       }
       return out({
@@ -732,7 +734,8 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         const repo = repoPath(args.repo);
         const pull = await request<{ base?: { ref?: string } }>(`${repo}/pulls/${whole(args.number, 'number')}`);
         if (!pull.ok) return refusal(pull, 'reading the pull request');
-        if (pull.data.base?.ref !== options.pins.base.ref || (await headOf(request, repo, options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
+        confirmReply(named(pull.data?.base?.ref));
+        if (pull.data.base.ref !== options.pins.base.ref || (await headOf(request, repo, options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
       }
       if (options.stillApproved && !(await options.stillApproved())) return { text: APPROVAL_RAN_OUT, isError: true };
       const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body });
@@ -788,7 +791,19 @@ async function run(request: Request, name: string, args: Record<string, unknown>
 
 const FILE_MODES = new Set(['100644', '100755', '120000']);
 
-type TreeEntry = { path?: string; mode?: string; type?: string; sha?: string };
+type TreeEntry = { path: string; mode: string; type: string; sha?: string };
+type TreeReply = { tree?: TreeEntry[]; truncated?: boolean };
+
+// A missing mode could silently turn a script into a plain file. An unreadable folder must never look empty.
+function confirmTree(data: TreeReply): asserts data is TreeReply & { tree: TreeEntry[] } {
+  confirmReply(Array.isArray(data?.tree) && (data.truncated === undefined || typeof data.truncated === 'boolean'));
+  for (const entry of data.tree) {
+    confirmReply(named(entry?.path));
+    if (entry.type === 'blob') confirmReply(FILE_MODES.has(entry.mode));
+    else if (entry.type === 'tree') confirmReply(entry.mode === '040000' && named(entry.sha));
+    else confirmReply(entry.type === 'commit' && entry.mode === '160000');
+  }
+}
 
 /**
  * The mode (100644, 100755 or 120000) of each of these paths that is already in the tree; a path not there is new. The whole tree
@@ -799,22 +814,22 @@ async function modesOf(request: Request, repo: string, treeSha: string, paths: s
   const wanted = new Set(paths);
   const modes = new Map<string, string>();
   const keep = (path: string, entry: TreeEntry) => {
-    if (entry.type === 'blob' && typeof entry.mode === 'string' && FILE_MODES.has(entry.mode)) modes.set(path, entry.mode);
+    if (entry.type === 'blob') modes.set(path, entry.mode);
   };
-  const whole = await request<{ tree?: TreeEntry[]; truncated?: boolean }>(`${repo}/git/trees/${treeSha}?recursive=1`);
+  const whole = await request<TreeReply>(`${repo}/git/trees/${treeSha}?recursive=1`);
   if (!whole.ok) refused(whole, 'reading the files already there');
-  confirmReply(Array.isArray(whole.data?.tree));
+  confirmTree(whole.data);
   if (!whole.data.truncated) {
-    for (const entry of whole.data.tree) if (typeof entry.path === 'string' && wanted.has(entry.path)) keep(entry.path, entry);
+    for (const entry of whole.data.tree) if (wanted.has(entry.path)) keep(entry.path, entry);
     return modes;
   }
   const folders = new Map<string, TreeEntry[]>();
   const folder = async (sha: string): Promise<TreeEntry[]> => {
     const known = folders.get(sha);
     if (known) return known;
-    const answer = await request<{ tree?: TreeEntry[]; truncated?: boolean }>(`${repo}/git/trees/${sha}`);
+    const answer = await request<TreeReply>(`${repo}/git/trees/${sha}`);
     if (!answer.ok) refused(answer, 'reading the files already there');
-    confirmReply(Array.isArray(answer.data?.tree));
+    confirmTree(answer.data);
     if (answer.data.truncated) throw new ToolError('This folder is too big for GitHub to list, so the files cannot be written safely.');
     folders.set(sha, answer.data.tree);
     return answer.data.tree;
