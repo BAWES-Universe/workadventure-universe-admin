@@ -78,7 +78,7 @@ function getSignInBootstrap(request: NextRequest): MapDetailsData {
     showPoweredBy: false,
     backgroundColor: "#14121E",
     primaryColor: "#4056F6",
-    backgroundSceneImage: `${baseUrl}/assets/background-1920x1080.png`,
+    backgroundSceneImage: `${baseUrl}/assets/background-blur-960.webp`,
     errorSceneLogo: `${baseUrl}/assets/logo-300x250.svg`,
     loadingLogo: `${baseUrl}/assets/loading-logo.png`,
     loginSceneLogo: `${baseUrl}/assets/logo-300x150.svg`,
@@ -328,7 +328,7 @@ export async function GET(request: NextRequest) {
         // exact colour; it also tints the login, avatar and camera-setup screens behind their background image.
         backgroundColor: "#14121E",
         primaryColor: "#4056F6",
-        backgroundSceneImage: `${baseUrl}/assets/background-1920x1080.png`,
+        backgroundSceneImage: `${baseUrl}/assets/background-blur-960.webp`,
         errorSceneLogo: `${baseUrl}/assets/logo-300x250.svg`,
         loadingLogo: `${baseUrl}/assets/loading-logo.png`,
         loginSceneLogo: `${baseUrl}/assets/logo-300x150.svg`,
