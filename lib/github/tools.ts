@@ -146,8 +146,7 @@ export interface ToolResult {
   unauthorized?: boolean;
   /**
    * Certain that nothing changed on GitHub: no change was sent (a read, answered or not), or GitHub turned down every change it was
-   * sent. Only then may the same call be asked again; after a change GitHub made or did not answer (a timeout, a 5xx) it may have
-   * happened.
+   * sent. This tells the person whether a fresh request is safe. A read can still be unconfirmed, and its call ID stays used.
    */
   changedNothing?: boolean;
   /** GitHub refused the call on the repository (403, or 404 that may be one): Universe looks at why, for the person's card. */
@@ -394,18 +393,24 @@ async function startOf(request: Request, repo: string, args: Record<string, unkn
   return (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
 }
 
+// Only an explicit rejection confirms failure. A redirect, timeout or gateway response can leave a read unconfirmed too.
+const EXPLICIT_REFUSALS = new Set([400, 401, 403, 404, 405, 406, 409, 410, 412, 413, 415, 422, 429, 451]);
+
 export async function runGitHubTool(token: string, name: string, args: Record<string, unknown>, fetchImpl: FetchLike = fetch, options: RunOptions = {}): Promise<ToolResult> {
   // Whether a change may have happened: set once a change is sent and GitHub does not plainly turn it down
   let mayHaveChanged = false;
+  let unconfirmed = false;
   const request: Request = async <T = unknown>(path: string, init?: { method?: string; body?: unknown; accept?: string }) => {
     const changes = isChange(path, init?.method);
     try {
       const answer = await gitHubRequest<T>(token, path, init ?? {}, fetchImpl);
-      // A 3xx or 4xx is GitHub saying no: nothing was done. Anything else may have done it.
+      const logRedirect = name === 'github_ci_job_log' && answer.status === 302 && answer.location;
+      if (!answer.ok && !logRedirect && !EXPLICIT_REFUSALS.has(answer.status)) unconfirmed = true;
       if (changes && (answer.ok || answer.status >= 500)) mayHaveChanged = true;
       if (answer.ok && !init?.method) confirmReply(answer.status === 200);
       return answer;
     } catch (error) {
+      unconfirmed = true;
       if (changes) mayHaveChanged = true;
       throw error;
     }
@@ -427,13 +432,15 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
           ? 'GitHub did not answer in time, so this may or may not have happened. Check on GitHub before asking for it again.'
           : 'GitHub could not be reached just now. Try again in a moment.',
         isError: true,
+        unconfirmed: true,
       };
     }
   }
   if (result.isError && mayHaveChanged && !result.text.includes('Check on GitHub')) {
     result = { ...result, text: `${result.text} It may still have happened: check on GitHub before asking for it again.` };
   }
-  // A read, or a change GitHub turned down: whatever the answer, running it again changes nothing either
+  // Even when one of two reads returns an explicit refusal, the other may still be unconfirmed.
+  if (unconfirmed) result = { ...result, unconfirmed: true };
   return mayHaveChanged ? result : { ...result, changedNothing: true };
 }
 
@@ -658,9 +665,10 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       }
       // The log is kept elsewhere for a minute, at an address that needs no token: fetched without one
       const location = new URL(answer.location);
-      if (location.protocol !== 'https:') return { text: 'The log could not be read.', isError: true };
+      if (location.protocol !== 'https:') return { text: 'The log could not be read.', isError: true, unconfirmed: true };
       const log = await fetchImpl(location.toString(), { redirect: 'follow', signal: AbortSignal.timeout(20_000) });
-      if (!log.ok) return { text: `The log could not be read (${log.status}).`, isError: true };
+      if (!log.ok) return { text: `The log could not be read (${log.status}).`, isError: true, ...(!EXPLICIT_REFUSALS.has(log.status) ? { unconfirmed: true as const } : {}) };
+      confirmReply(log.status === 200);
       const body = await log.text();
       return { text: body.length > LOG_TAIL ? `… (only the end)\n${body.slice(-LOG_TAIL)}` : body, isError: false };
     }

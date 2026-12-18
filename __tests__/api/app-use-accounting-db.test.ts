@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { AppSetting, Prisma } from '@prisma/client';
 import type { InstantLog } from '@/lib/app-adapter/types';
 import { checkPendingAppReceipts, finishOwnAppUse, reconcileAppUse, recordAppOutcome, repairAppResolutions, reserveOwnAppUse } from '@/lib/app-use-accounting';
-import { recordAppUseWithinCap } from '@/lib/app-use-cap';
+import { appUseHasRoom, recordAppUseWithinCap } from '@/lib/app-use-cap';
 import { prisma } from '@/lib/db';
 import { recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
@@ -110,6 +110,34 @@ run('App reservations, receipts and allowance releases', () => {
     expect(await prisma.appUseOutcome.findUnique({ where })).toEqual(original);
     expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'release', evidence: 'receipt' });
     expect(await hold('b')).toMatchObject({ recorded: true });
+  });
+
+  it('stops using a receipt-only release on a later collision without reversing an accepted hold', async () => {
+    const receipt = randomUUID();
+    await hold('first', 15, 20);
+    await hold('other', 15, 20);
+    await observe('first', 'unknown', receipt);
+    expect(await reconcileAppUse(receipt, reader(receipt))).toBe(true);
+    expect(await appUseHasRoom(personId, 15, month)).toBe(true);
+    const where = { eventId: event('first').eventId };
+    const historical = await prisma.appUseResolution.findUniqueOrThrow({ where });
+    expect(await hold('accepted', 5, 5)).toMatchObject({ recorded: true });
+    await observe('other', 'unknown', receipt);
+    expect(await appUseHasRoom(personId, 1, month)).toBe(false);
+    expect(await hold('too-late', 1, 1)).toMatchObject({ stopped: 'person' });
+    expect(await prisma.meterEvent.findUnique({ where: { eventId: event('accepted').eventId } })).toMatchObject({ costMicros: BigInt(5) });
+    expect(await prisma.appUseResolution.findUnique({ where })).toEqual(historical);
+    expect(await reconcileAppUse(receipt, reader(receipt))).toBe(false);
+  });
+
+  it('retains a release proved independently by a matched reply when a receipt is later reused', async () => {
+    const receipt = randomUUID();
+    await hold('first', 15, 20);
+    await hold('other', 15, 20);
+    await observe('first', 'failed', receipt);
+    await observe('other', 'unknown', receipt);
+    expect(await appUseHasRoom(personId, 15, month)).toBe(true);
+    expect(await appUseHasRoom(personId, 16, month)).toBe(false);
   });
 
   it('does not choose among two identical receipts even if the account, tool and time all agree', async () => {

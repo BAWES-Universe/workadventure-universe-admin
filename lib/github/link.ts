@@ -312,7 +312,7 @@ export async function linkGitHub(
               await finish('unknown');
               throw error;
             });
-      // A partial read is usable by the Brick but cannot confirm the whole call.
+      // A read always sets changedNothing, even when the server never answers. Check unconfirmed first to keep those calls pending.
       if (!checkIncomplete) await finish(result.unconfirmed ? 'unknown' : !result.isError ? 'ok' : result.changedNothing ? 'failed' : 'unknown');
       // A key for one repository that GitHub no longer takes is forgotten; the sign-in itself is left alone
       const cleanup = result.unauthorized ? await tokenRefused(input.connectionId, repo, token) : null;

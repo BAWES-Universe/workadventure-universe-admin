@@ -472,6 +472,16 @@ describe('what a Brick can do on GitHub', () => {
     expect(github.calls[1].headers.Authorization).toBeUndefined();
   });
 
+  it.each([206, 408, 503])('keeps an unconfirmed CI log download (%i) separate from whether it changed anything', async (status) => {
+    const github = fakeGitHub([
+      ['GET', '/repos/o/r/actions/jobs/9/logs', 302, '', { location: 'https://logs.example.net/job9' }],
+      ['GET', 'https://logs.example.net/job9', status, 'incomplete'],
+    ]);
+    const result = await runGitHubTool('t', 'github_ci_job_log', { repo: 'o/r', job_id: 9 }, github.impl);
+    expect(result).toMatchObject({ isError: true, changedNothing: true, unconfirmed: true });
+    expect(github.calls).toHaveLength(2);
+  });
+
   it('makes a repository in an organization, or in the person’s own account', async () => {
     const org = fakeGitHub([
       ['GET', '/user', 200, { login: 'khalid' }],
@@ -616,13 +626,15 @@ describe('CodeRabbit on the 0.5.7 release: what a workflow check pinned is read 
         return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
       }) as unknown as typeof fetch;
     const ci = await runGitHubTool('ghu_x', 'github_ci_status', { repo: 'acme/tools', ref: 'main' }, turnedAway('/status'));
-    expect(ci).toMatchObject({ isError: true, unauthorized: true });
+    expect(ci).toMatchObject({ isError: true, unauthorized: true, changedNothing: true, unconfirmed: true });
     const ciOther = await runGitHubTool('ghu_x', 'github_ci_status', { repo: 'acme/tools', ref: 'main' }, turnedAway('/check-runs'));
-    expect(ciOther).toMatchObject({ isError: true, unauthorized: true });
+    expect(ciOther).toMatchObject({ isError: true, unauthorized: true, changedNothing: true, unconfirmed: true });
     // With no 401 anywhere, a read that never arrived fails the tool as it always did
     const noAnswer = (async () => {
       throw new Error('timeout');
     }) as unknown as typeof fetch;
-    expect((await runGitHubTool('ghu_x', 'github_ci_status', { repo: 'acme/tools', ref: 'main' }, noAnswer)).unauthorized).not.toBe(true);
+    const absent = await runGitHubTool('ghu_x', 'github_ci_status', { repo: 'acme/tools', ref: 'main' }, noAnswer);
+    expect(absent.unauthorized).not.toBe(true);
+    expect(absent).toMatchObject({ isError: true, changedNothing: true, unconfirmed: true });
   });
 });

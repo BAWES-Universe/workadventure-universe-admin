@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
+import { currentAppResolutions } from '@/lib/app-use-resolution';
 import { prisma } from '@/lib/db';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { readOverrides, readReadyMadeApps } from '@/lib/app-adapter/settings';
@@ -146,7 +147,7 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
         SUM(e.cost_micros) FILTER (WHERE e.detail->>'provider' = 'universe')::bigint AS universe_cost,
         (COUNT(*) FILTER (WHERE e.detail->>'provider' = 'universe' AND e.cost_micros IS NULL))::int AS universe_unpriced
       FROM current_meter_events e
-      LEFT JOIN app_use_resolutions r ON r.event_id = e.event_id
+      LEFT JOIN ${currentAppResolutions} r ON r.event_id = e.event_id
       -- A saved reply can still be waiting for the uniqueness check. Only
       -- historical uses without a fee snapshot ended on the reply alone.
       LEFT JOIN app_use_outcomes o ON o.event_id = e.event_id

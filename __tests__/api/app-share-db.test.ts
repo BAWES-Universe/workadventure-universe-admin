@@ -634,6 +634,72 @@ run('other people asking a Brick for a job from its owner’s app, in a real dat
       expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
     });
 
+    it.each([
+      ['composio', 'refunded'],
+      ['universe', 'done'],
+      ['key-app', 'refunded'],
+    ])('settles delayed legacy quota beside a competing %s event as %s without changing its accounting', async (provider, status) => {
+      const { app, serverId } = await music();
+      await shareSong(app.id, saraBrick, { usesPerDayEveryone: 1, usesPerDayPerson: 1 });
+      const callId = randomUUID();
+      const where = { eventId: `app:${saraBrick}:${callId}` };
+      const quota = await prisma.appShareUse.create({
+        data: { serverId, callId, askerKey: `person:${omar}`, toolName: 'make_song', status: 'unknown' },
+      });
+      const keyApp = provider === 'key-app';
+      const hold = await prisma.meterEvent.create({
+        data: {
+          ...where, kind: 'app_use', pool: 'chat', occurredAt: quota.createdAt, personKey: `person:${sara}`, personId: sara,
+          botId: saraBrick, brick: true, quantity: 1, unit: 'use',
+          ...(keyApp ? {
+            route: 'key-app', payerKind: 'person', payerPersonId: sara, basis: 'paid_by_other',
+            detail: { app: 'Music', operation: 'find', heading: 'looksUp', verified: true },
+          } : {
+            route: 'app', payerKind: 'universe', basis: 'estimated',
+            detail: { provider, toolkit: 'music', tool: 'find_songs', kind: 'execution' },
+          }),
+        },
+      });
+      const observation = keyApp ? null : await prisma.appUseOutcome.create({
+        data: { ...where, appKey: 'music', provider, outcome: status === 'done' ? 'failed' : 'ok' },
+      });
+      expect((await settle(saraOther, serverId, callId, 'failed')).status).toBe(404);
+      expect((await settle(saraBrick, serverId, callId, status === 'done' ? 'done' : 'failed')).body).toEqual({ status });
+      expect((await settle(saraBrick, serverId, callId, 'unknown')).body).toEqual({ status });
+      expect((await settle(saraBrick, serverId, callId, status === 'done' ? 'failed' : 'done')).status).toBe(409);
+      expect((await ask(saraBrick, serverId, omarKey(), randomUUID())).body.allowed).toBe(status === 'refunded');
+      expect(await prisma.meterEvent.findUnique({ where })).toEqual(hold);
+      expect(await prisma.appUseOutcome.findUnique({ where })).toEqual(observation);
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    });
+
+    it.each(['missing', 'foreign', 'malformed', 'modern'])('rejects a %s unrelated event as evidence for a quota change', async (kind) => {
+      const { serverId } = await music();
+      const callId = randomUUID();
+      const where = { eventId: `app:${saraBrick}:${callId}` };
+      const quota = await prisma.appShareUse.create({
+        data: { serverId, callId, askerKey: `person:${omar}`, toolName: 'make_song', status: 'running' },
+      });
+      if (kind !== 'missing') {
+        await prisma.meterEvent.create({
+          data: {
+            ...where, kind: 'app_use', pool: 'chat', occurredAt: quota.createdAt, personKey: `person:${sara}`, personId: sara,
+            botId: kind === 'foreign' ? saraOther : saraBrick, brick: true, quantity: 1, unit: 'use',
+            route: 'app', payerKind: 'universe', basis: 'estimated',
+            detail: {
+              provider: 'composio', toolkit: 'music', tool: 'find_songs',
+              ...(kind === 'malformed' ? { shared: true } : {}),
+              ...(kind === 'modern' ? { connectionId: randomUUID() } : {}),
+            },
+          },
+        });
+      }
+      expect((await settle(saraBrick, serverId, callId, 'failed')).status).toBe(409);
+      expect(await prisma.appShareUse.findUnique({ where: { id: quota.id } })).toEqual(quota);
+      expect(await prisma.appUseOutcome.findUnique({ where })).toBeNull();
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    });
+
     it('still requires the tool to match a grant-bound shared event before refunding quota', async () => {
       const { app, serverId } = await music();
       await shareSong(app.id);

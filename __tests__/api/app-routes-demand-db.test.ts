@@ -349,6 +349,26 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
         detail: { toolkit: over.toolkit ?? KEY, provider: over.provider ?? 'composio', ...(over.receipt ? { fees: {} } : {}) },
       });
 
+    it.each(['settle', 'release'])('treats a receipt-only %s as pending after a new match', async (action) => {
+      setAdapterForTests(fake());
+      await list();
+      asBoss();
+      const providerCallId = `receipt-${tag}-${action}`;
+      const eventId = `demand-${tag}-first`;
+      await event('first', sara, { receipt: true });
+      const observation = { eventId, appKey: KEY, provider: 'composio', outcome: 'unknown', providerCallId };
+      await prisma.appUseOutcome.create({ data: observation });
+      try {
+        await prisma.appUseResolution.create({ data: { eventId, action, evidence: 'receipt' } });
+        expect(await row()).toMatchObject({ ended: 1, failed: action === 'release' ? 1 : 0 });
+        await event('second', omar, { receipt: true });
+        await prisma.appUseOutcome.create({ data: { ...observation, eventId: `demand-${tag}-second` } });
+        expect(await row()).toMatchObject({ uses: 2, ended: 0, failed: 0 });
+      } finally {
+        await prisma.appUseResolution.deleteMany({ where: { eventId } });
+      }
+    });
+
     it('keeps saved replies pending in demand until accounting confirms their disposition', async () => {
       setAdapterForTests(fake());
       await list();

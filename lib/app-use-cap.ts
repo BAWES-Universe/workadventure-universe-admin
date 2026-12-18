@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { currentAppResolutions } from '@/lib/app-use-resolution';
 import { getMeterSettings, recordMeterEvent, type RecordedEvent } from '@/lib/meter';
 import { monthOf, type MeterEventInput } from '@/lib/meter-values';
 
@@ -56,7 +57,7 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
            COALESCE(SUM(e.cost_micros) FILTER (WHERE e.person_key = ${personId ? `person:${personId}` : null}
                     AND r.action IS DISTINCT FROM 'release'), 0)::bigint AS member
     FROM meter_events e
-    LEFT JOIN app_use_resolutions r ON r.event_id = e.event_id
+    LEFT JOIN ${currentAppResolutions} r ON r.event_id = e.event_id
     WHERE e.pool = 'chat' AND e.kind = 'app_use' AND e.route = 'app' AND e.payer_kind = 'universe'
       AND e.occurred_at >= ${month.start} AND e.occurred_at < ${month.end}
       AND COALESCE(e.detail->>'capExempt', 'false') <> 'true'`;

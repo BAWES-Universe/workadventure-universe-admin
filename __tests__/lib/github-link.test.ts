@@ -176,15 +176,38 @@ describe('a GitHub tool call', () => {
       }
     });
 
-    it('records failed reads without repeating them', async () => {
-      const github = answers(new Error('socket hang up'), 500);
-      for (const id of ['read-1', 'read-2']) {
-        expect(JSON.stringify(await call(id, github))).toContain('isError\\":true');
-        expect(await call(id, github)).toEqual({ status: 'already_asked' });
-        expect(recordAppOutcome).toHaveBeenLastCalledWith(outcomeFor(id, 'failed'));
-      }
-      expect(recordAppOutcome).toHaveBeenCalledTimes(2);
-      expect(github).toHaveBeenCalledTimes(2);
+    it.each([
+      [new Error('socket hang up'), 'could not be reached'],
+      [new Error('request timed out'), 'could not be reached'],
+      [500, '500:'],
+      [503, '503:'],
+      [408, '408:'],
+      [499, '499:'],
+      [302, '302:'],
+    ] as const)('keeps a read pending after %p and returns the read error without retrying', async (reply, words) => {
+      const github = answers(reply);
+      const first = await call('read', github);
+      if (first.status !== 'done') throw new Error('Expected a read error');
+      const result = JSON.parse(first.answer.body).result;
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain(words);
+      expect(result.content[0].text).not.toContain('Check on GitHub');
+      expect(written.has('github:b:read')).toBe(true);
+      expect(await call('read', github)).toEqual({ status: 'already_asked' });
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('read', 'unknown'));
+      expect(github).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([403, 404, 422, 429])('records a confirmed read refusal (%i) without repeating it', async (status) => {
+      const github = answers(status);
+      const first = await call('refused', github);
+      if (first.status !== 'done') throw new Error('Expected a refusal');
+      expect(JSON.parse(first.answer.body).result.isError).toBe(true);
+      expect(await call('refused', github)).toEqual({ status: 'already_asked' });
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('refused', 'failed'));
+      expect(github).toHaveBeenCalledTimes(1);
     });
 
     it.each([
