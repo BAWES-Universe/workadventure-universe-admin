@@ -1,6 +1,61 @@
-import { appQuote, chooseRoute, computerQuote, stepsReview, CHAT_TURN_MICROS, COMPUTER_JOB_CALLS, COMPUTER_JOB_MINUTES, HERMES_CALL_MICROS, MAX_PLANNED_STEPS, UNKNOWN_APP_STEP_MICROS, cleanSteps } from '@/lib/computer-route';
-import { RATE_MICROS } from '@/lib/composio-rates';
+import { appQuote, chooseRoute, computerQuote, stepsReview, CHAT_TURN_MICROS, COMPUTER_JOB_CALLS, COMPUTER_JOB_MINUTES, HERMES_CALL_MICROS, MAX_PLANNED_STEPS, UNKNOWN_APP_STEP_MICROS, cleanSteps, routeJob } from '@/lib/computer-route';
+import { RATE_MICROS, ZDR_ADD_ON_MICROS } from '@/lib/composio-rates';
 import { keptDiskMonthMicros } from '@/lib/agent37/rates';
+import { prisma } from '@/lib/db';
+import { routeForRun } from '@/lib/app-routes';
+
+jest.mock('@/lib/db', () => ({
+  prisma: { botMcpServer: { findMany: jest.fn() }, appSetting: { findUnique: jest.fn() }, $queryRaw: jest.fn() },
+}));
+jest.mock('@/lib/app-routes', () => ({ routeForRun: jest.fn() }));
+
+describe('the App spending check before starting a Computer job', () => {
+  const plan = () => routeJob({ botId: 'bot', personId: 'owner', hasMachine: true, awakeMicrosPerMinute: 110, plan: { app: 'Notion', steps: 2.5 } });
+  const app = { ok: false, app: 'Notion' };
+  function limits(member: number, month: number, override: number | null) {
+    (prisma.appSetting.findUnique as jest.Mock).mockImplementation(async ({ where }) => ({
+      value: where.key === 'meter'
+        ? { appUseMemberCeilingMicros: member, appUseCeilingMicros: month, appUseMicros: override }
+        : { zdrOn: true },
+    }));
+  }
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([{
+      name: 'Notion',
+      connection: { source: 'ready_made', name: 'Notion', providerToolkit: 'notion', providerConfirmedAt: new Date(), connectKind: 'setup' },
+    }]);
+    (prisma.$queryRaw as jest.Mock).mockResolvedValue([{ total: BigInt(0), member: BigInt(0) }]);
+    (routeForRun as jest.Mock).mockResolvedValue({ provider: 'composio' });
+  });
+
+  it('rounds the planned steps once and applies the override only to the member side', async () => {
+    const exposure = 3 * (RATE_MICROS.own + ZDR_ADD_ON_MICROS);
+    limits(30, exposure, 10);
+    expect(await plan()).toEqual(app);
+    limits(29, exposure, 10);
+    expect(await plan()).toMatchObject({ ok: true, route: 'computer' });
+    limits(0, exposure - 1, 0);
+    expect(await plan()).toMatchObject({ ok: true, route: 'computer' });
+    limits(0, exposure, 0);
+    expect(await plan()).toEqual(app);
+    limits(exposure - 1, exposure, null);
+    expect(await plan()).toMatchObject({ ok: true, route: 'computer' });
+  });
+
+  it('checks both ceilings at the Universe rate and never tries another provider', async () => {
+    const use = jest.fn();
+    (routeForRun as jest.Mock).mockResolvedValue({ provider: 'universe', own: { topPriceMicros: 40, use } });
+    limits(120, 120, 1_000);
+    expect(await plan()).toEqual(app);
+    limits(119, 120, 0);
+    expect(await plan()).toMatchObject({ ok: true, route: 'computer' });
+    limits(120, 119, 0);
+    expect(await plan()).toMatchObject({ ok: true, route: 'computer' });
+    expect(use).not.toHaveBeenCalled();
+    expect(routeForRun).toHaveBeenCalledTimes(3);
+  });
+});
 
 describe('choosing the route by what the whole task is expected to cost', () => {
   describe('the app way', () => {

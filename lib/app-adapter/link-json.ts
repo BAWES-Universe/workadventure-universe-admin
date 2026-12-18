@@ -84,7 +84,8 @@ function matchedReply(answer: LinkAnswer, id: unknown): Record<string, unknown> 
     if (!fields.length) continue;
     const message = attempt(fields.map((line) => line.slice(5)).join('\n'));
     if (!message || !validEnvelope(message)) return null;
-    if (message.id !== id) continue;
+    // Requests in the opposite direction have their own ID space.
+    if (message.id !== id || 'method' in message) continue;
     if (matched) return null;
     matched = message;
   }

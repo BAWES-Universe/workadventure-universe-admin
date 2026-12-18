@@ -38,10 +38,17 @@ export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = 
 }
 
 type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+type AppPrice = { memberMicros: number; providerExposureMicros: number };
+type ComposioEstimate = { composioSteps: number; providerExposureMicros: number };
 
 /** Whether one more use at this price fits under both Limits right now: null when it does, else which one stops it. Reads only. */
-async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price: number, now: Date, exposure = price): Promise<'month' | 'person' | 'not_set' | null> {
+async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, amount: AppPrice | ComposioEstimate, now: Date): Promise<'month' | 'person' | 'not_set' | null> {
   const settings = await getMeterSettings(tx);
+  // Ready-made already priced an actual reservation. For a planned Composio job,
+  // read the per-step member override with the ceilings, preserving a zero override.
+  const exposure = amount.providerExposureMicros;
+  const price = 'memberMicros' in amount ? amount.memberMicros
+    : settings.appUseMicros === null ? exposure : settings.appUseMicros * amount.composioSteps;
   if ((exposure > 0 && settings.appUseCeilingMicros === null) || (price > 0 && settings.appUseMemberCeilingMicros === null)) return 'not_set';
   const month = monthOf(now);
   // The reservation date determines the month even if the release comes later.
@@ -70,10 +77,11 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
  * Whether a paid App step for this person would be let through now, so a job is not sent to an App that the spending stop would refuse
  * (the call itself still takes its room under the lock; this only reads). A free step always fits. A read that fails counts as no room.
  */
-export async function appUseHasRoom(personId: string | null, priceMicros: number, now: Date = new Date()): Promise<boolean> {
-  if (priceMicros <= 0) return true;
+export async function appUseHasRoom(personId: string | null, estimate: number | ComposioEstimate, now: Date = new Date()): Promise<boolean> {
+  if (typeof estimate === 'number' && estimate <= 0) return true;
+  const amount = typeof estimate === 'number' ? { memberMicros: estimate, providerExposureMicros: estimate } : estimate;
   try {
-    return (await stoppedBy(prisma, personId, priceMicros, now)) === null;
+    return (await stoppedBy(prisma, personId, amount, now)) === null;
   } catch (error) {
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
     return false;
@@ -87,7 +95,7 @@ async function countedUnderLock(event: MeterEventInput, price: number, exposure:
     // A call id seen before is a retry: it answers as one, and is never stopped for what it already counted
     const seen = await tx.meterEvent.findUnique({ where: { eventId: event.eventId }, select: { id: true } });
     if (seen) return recordMeterEvent(event, tx);
-    const stopped = await stoppedBy(tx, event.personId ?? null, price, now, exposure);
+    const stopped = await stoppedBy(tx, event.personId ?? null, { memberMicros: price, providerExposureMicros: exposure }, now);
     if (stopped) return { recorded: false, conflict: false, stopped };
     return recordMeterEvent(event, tx);
   }, { maxWait: 10_000, timeout: 20_000 });

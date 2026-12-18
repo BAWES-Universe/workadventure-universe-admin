@@ -470,6 +470,16 @@ async function bothRead<A extends GitHubAnswer | null, B extends GitHubAnswer | 
   return [one.value, two.value];
 }
 
+/** Keep the refusal for access handling even when another read returned malformed data. */
+function pairedReadError(refusedRead: GitHubAnswer | undefined, what: string, validReplies: boolean): ToolResult | undefined {
+  if (refusedRead) {
+    const result = refusal(refusedRead, what);
+    return validReplies ? result : { ...result, unconfirmed: true };
+  }
+  confirmReply(validReplies);
+  return undefined;
+}
+
 async function defaultBranch(request: Request, repo: string): Promise<string> {
   const answer = await request<{ default_branch?: string }>(repo);
   if (!answer.ok) refused(answer, 'reading the repository');
@@ -609,9 +619,10 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       if (issue.comments) {
         const [before, end] = await bothRead(last > 1 && issue.comments % 30 !== 0 ? pageOf(last - 1) : null, pageOf(last));
         // A token GitHub turns away part way is turned away (so a refused key is forgotten now); any other failed page is "unavailable"
-        const turnedAway = [before, end].find((page) => page?.status === 401);
-        if (turnedAway) return refusal(turnedAway, 'reading the issue');
-        for (const page of [before, end]) if (page?.ok) confirmReply(Array.isArray(page.data) && page.data.every((comment) => typeof comment?.body === 'string' && validAuthor(comment.user)));
+        const pages = [before, end];
+        const valid = pages.every((page) => !page?.ok || (Array.isArray(page.data) && page.data.every((comment) => typeof comment?.body === 'string' && validAuthor(comment.user))));
+        const error = pairedReadError(pages.find((page) => page?.status === 401) ?? undefined, 'reading the issue', valid);
+        if (error) return error;
         comments = { complete: end.ok && (before === null || before.ok), data: [...(before?.ok ? before.data : []), ...(end.ok ? end.data : [])].slice(-30) };
       }
       return out({
@@ -636,10 +647,10 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       );
       // A token GitHub turned away on either read is turned away (so a refused key is forgotten), before any other failure
       const turnedAway = [checks, statuses].find((answer) => answer.status === 401);
-      if (turnedAway) return refusal(turnedAway, 'reading CI');
-      if (!checks.ok) return refusal(checks, 'reading CI');
-      confirmReply(Array.isArray(checks.data?.check_runs) && checks.data.check_runs.every((run) => positiveId(run?.id)));
-      if (statuses.ok) confirmReply(Array.isArray(statuses.data?.statuses) && statuses.data.statuses.every((status) => named(status?.context)));
+      const validChecks = !checks.ok || (Array.isArray(checks.data?.check_runs) && checks.data.check_runs.every((run) => positiveId(run?.id)));
+      const validStatuses = !statuses.ok || (Array.isArray(statuses.data?.statuses) && statuses.data.statuses.every((status) => named(status?.context)));
+      const error = pairedReadError(turnedAway ?? (checks.ok ? undefined : checks), 'reading CI', validChecks && validStatuses);
+      if (error) return error;
       return out({
         checks: (checks.data.check_runs ?? []).map((run) => ({ jobId: run.id, name: run.name, status: run.status, result: run.conclusion, url: run.html_url })),
         statuses: statuses.ok ? (statuses.data.statuses ?? []).map((status) => ({ name: status.context, state: status.state, url: status.target_url })) : [],

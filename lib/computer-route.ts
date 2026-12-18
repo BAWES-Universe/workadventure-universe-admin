@@ -1,5 +1,7 @@
 import { prisma } from '@/lib/db';
-import { RATE_MICROS, tierOf } from '@/lib/composio-rates';
+import { RATE_MICROS, tierOf, ZDR_ADD_ON_MICROS } from '@/lib/composio-rates';
+import { readComposioBilling } from '@/lib/composio-billing';
+import { routeForRun } from '@/lib/app-routes';
 import { connectedState } from '@/lib/app-connections';
 import { appUseHasRoom } from '@/lib/app-use-cap';
 import { capExemptConnection, pricedOwn, resolveApp } from '@/lib/provider-apps/resolve';
@@ -87,8 +89,15 @@ const gaveSteps = (value: unknown): value is number => typeof value === 'number'
 
 const plain = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
+interface ConnectedApp {
+  name: string;
+  stepMicros: number | null;
+  capExempt?: boolean;
+  readyMade?: { toolkit: string; ownAuth: boolean };
+}
+
 /** The app this Brick really has connected and switched on that this name means: its name as connected, and what one step of it costs us (null: not known). */
-export async function connectedApp(botId: string, name: string): Promise<{ name: string; stepMicros: number | null; capExempt?: boolean } | null> {
+export async function connectedApp(botId: string, name: string): Promise<ConnectedApp | null> {
   const wanted = plain(name);
   if (!wanted) return null;
   const found = await prisma.botMcpServer.findMany({ where: { botId, enabled: true, NOT: { connectionId: null } }, include: { connection: true }, orderBy: { createdAt: 'asc' } });
@@ -120,7 +129,11 @@ export async function connectedApp(botId: string, name: string): Promise<{ name:
     // read only if no kind could be given)
     const kind = await connectKindFor(connection);
     const listed = kind ? null : await resolveApp(connection.providerToolkit);
-    return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, pricedOwn(listed, kind)).tier], capExempt: capExemptConnection(kind) };
+    const ownAuth = pricedOwn(listed, kind);
+    return {
+      name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, ownAuth).tier],
+      capExempt: capExemptConnection(kind), readyMade: { toolkit: connection.providerToolkit, ownAuth },
+    };
   }
   return null;
 }
@@ -136,6 +149,20 @@ export function stepsReview(input: { steps: number; stepMicros: number | null; c
 
 export type Routed = { ok: true; route: 'computer'; expectedMicros: number } | { ok: false; app: string };
 
+// The plan names an App and a number of steps. Estimate one paid link execution
+// per step. The actual tool and its arguments are priced again under the cap at use.
+async function appPlanFits(app: ConnectedApp, personId: string | null, steps: number, now: Date): Promise<boolean> {
+  if (!app.readyMade || app.capExempt || app.stepMicros === null) return true;
+  const route = await routeForRun(app.readyMade.toolkit);
+  if (route.provider === 'universe') {
+    const top = route.own?.topPriceMicros;
+    return top != null && appUseHasRoom(personId, top * steps, now);
+  }
+  const zdr = app.readyMade.ownAuth && (await readComposioBilling()).zdrOn;
+  const providerExposureMicros = (app.stepMicros + (zdr ? ZDR_ADD_ON_MICROS : 0)) * steps;
+  return appUseHasRoom(personId, { composioSteps: steps, providerExposureMicros }, now);
+}
+
 /**
  * The way for a job that asked for the computer. The app the model named is weighed only when this Brick really has it connected and the model
  * did not say it cannot do the job and gave about how many steps it would take; if it is the cheaper way the job is not started here (`ok: false`, with the app) and the Brick is told to
@@ -150,8 +177,7 @@ export async function routeJob(input: { botId: string; personId?: string | null;
     if (app) {
       const best = chooseRoute([appQuote({ app: app.name, steps: plan.steps, stepMicros: app.stepMicros }), computer]);
       // An App whose paid steps the spending stop would refuse (the month's or this person's Limit is used up) is no way at all: the computer does it
-      const stopped = best.route === 'app' && !app.capExempt && app.stepMicros !== null && app.stepMicros > 0 && !(await appUseHasRoom(input.personId ?? null, app.stepMicros * cleanSteps(plan.steps), now));
-      if (best.route === 'app' && !stopped) return { ok: false, app: app.name };
+      if (best.route === 'app' && await appPlanFits(app, input.personId ?? null, cleanSteps(plan.steps), now)) return { ok: false, app: app.name };
     }
   }
   return { ok: true, route: 'computer', expectedMicros: computer.expectedMicros };

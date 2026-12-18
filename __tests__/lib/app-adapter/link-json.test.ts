@@ -78,6 +78,10 @@ describe('evidence for a single App use', () => {
       expect(linkEvidence(stream(event(reply) + event(data)), 7)).toEqual(pending);
     }
     expect(linkEvidence(stream(event({ jsonrpc: '2.0', id: 5, method: 'ping' }) + event(reply)), 7)).toEqual(ok);
+    const ping = event({ jsonrpc: '2.0', id: 7, method: 'ping' });
+    expect(linkEvidence(stream(ping + event(reply)), 7)).toEqual(ok);
+    expect(linkEvidence(stream(event(reply) + ping), 7)).toEqual(ok);
+    expect(linkEvidence(stream(ping), 7)).toEqual(pending);
   });
 
   it.each(['\n', '\r\n', '\r'])('requires a blank line to finish an SSE reply with %p line endings', (eol) => {

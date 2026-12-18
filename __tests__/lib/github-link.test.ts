@@ -211,6 +211,24 @@ describe('a GitHub tool call', () => {
     });
 
     it.each([
+      { name: 'github_ci_status', args: { ref: 'main' }, replies: [new Response('{}', { status: 401 }), new Response('{"statuses":[null]}')] },
+      { name: 'github_get_issue', args: { number: 7 }, replies: [new Response('{"number":7,"labels":[],"comments":31}'), new Response('[{}]'), new Response('{}', { status: 401 })] },
+    ])('forgets the token but leaves $name pending after a malformed parallel reply', async ({ name, args, replies }) => {
+      const github = jest.fn();
+      for (const reply of replies) github.mockResolvedValueOnce(reply);
+      jest.mocked(gitHubTokenRefused).mockClear();
+      const tool = { name, arguments: { repo: 'acme/tools', ...args } };
+      const response = await call('parallel', github, tool);
+      if (response.status !== 'done') throw new Error('Expected a refusal');
+      expect(JSON.parse(response.answer.body).result.isError).toBe(true);
+      expect(gitHubTokenRefused).toHaveBeenCalledWith('c', 'ghu_x');
+      expect(await call('parallel', github, tool)).toEqual({ status: 'already_asked' });
+      expect(github).toHaveBeenCalledTimes(replies.length);
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('parallel', 'unknown'));
+    });
+
+    it.each([
       {
         name: 'github_get_pull_request', args: { number: 7 },
         first: { number: 7, head: { ref: 'feature' }, base: { ref: 'main' } },

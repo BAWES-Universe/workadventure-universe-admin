@@ -372,6 +372,7 @@ describe('what a Brick can do on GitHub', () => {
       ]).impl,
     );
     expect(ciRead).toMatchObject({ isError: true, unauthorized: true });
+    expect(ciRead.unconfirmed).toBeUndefined();
     // Turned away on the statuses while the checks were refused another way: still turned away
     const ciBoth = await runGitHubTool(
       'ghu_x',
@@ -617,6 +618,36 @@ describe('CodeRabbit on the 0.5.7 release: what a workflow check pinned is read 
     ]);
     expect((await runGitHubTool('t', 'github_merge_pull_request', { repo: 'o/r', number: 7 }, fine.impl, { pins: { head: NEW_TIP, base: { ref: 'main', tip: TIP } } })).isError).toBe(false);
     expect(fine.calls.find((call) => call.method === 'PUT')?.body).toMatchObject({ sha: NEW_TIP });
+  });
+
+  it.each([true, false])('keeps the refused token and a malformed successful sibling separate (first refused %p)', async (firstRefused) => {
+    const refused = { message: 'Bad credentials' };
+    const ci = fakeGitHub([
+      ['GET', '/repos/acme/tools/commits/main/check-runs?per_page=100', firstRefused ? 401 : 200, firstRefused ? refused : { check_runs: [null] }],
+      ['GET', '/repos/acme/tools/commits/main/status', firstRefused ? 200 : 401, firstRefused ? { statuses: [{ context: 5 }] } : refused],
+    ]);
+    const comments = fakeGitHub([
+      ['GET', '/repos/acme/tools/issues/7', 200, { number: 7, comments: 31, labels: [] }],
+      ['GET', '/repos/acme/tools/issues/7/comments?per_page=30&page=1', firstRefused ? 401 : 200, firstRefused ? refused : [{ body: 'text', user: {} }]],
+      ['GET', '/repos/acme/tools/issues/7/comments?per_page=30&page=2', firstRefused ? 200 : 401, firstRefused ? [null] : refused],
+    ]);
+    const results = [
+      await runGitHubTool('t', 'github_ci_status', { repo: 'acme/tools', ref: 'main' }, ci.impl),
+      await runGitHubTool('t', 'github_get_issue', { repo: 'acme/tools', number: 7 }, comments.impl),
+    ];
+    for (const result of results) {
+      expect(result).toMatchObject({ isError: true, unauthorized: true, changedNothing: true, unconfirmed: true });
+      expect(result.text).toContain('reconnect');
+    }
+  });
+
+  it('preserves a CI access refusal when the parallel status read is malformed', async () => {
+    const ci = fakeGitHub([
+      ['GET', '/repos/acme/tools/commits/main/check-runs?per_page=100', 403, { message: 'Forbidden' }],
+      ['GET', '/repos/acme/tools/commits/main/status', 200, {}],
+    ]);
+    const result = await runGitHubTool('t', 'github_ci_status', { repo: 'acme/tools', ref: 'main' }, ci.impl);
+    expect(result).toMatchObject({ isError: true, denied: 403, changedNothing: true, unconfirmed: true });
   });
 
   it('a token GitHub turned away still counts when the other of two reads sent together never arrived (a timeout): the refused key is forgotten', async () => {
