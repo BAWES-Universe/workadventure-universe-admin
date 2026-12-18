@@ -1752,6 +1752,8 @@ model AppConnection {
 
   mapBotId    String? @map("map_bot_id")
   mapBot      Bot?    @relation(fields: [mapBotId], references: [id], onDelete: Cascade)
+  // A map App moved here by the migration: every visitor of the room could use it before (a per-bot row was open to whoever asked), so it still can. False for one added later.
+  openToVisitors Boolean @default(false) @map("open_to_visitors")
 
   @@unique([mapBotId, requestKey])
   @@unique([ownerId, catalogKey])

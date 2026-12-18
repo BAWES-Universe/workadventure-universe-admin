@@ -144,11 +144,12 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   const connection = row.connection;
   if (!connection) return refuse('gone');
   // A custom map App stays with the original bot. It is neither lent nor paid for by its
-  // universe. A human sign-in is only for that authenticated person, even on a look-up.
+  // universe. A human sign-in is only for that authenticated person, even on a look-up, except for an App the migration
+  // moved here: it was open to every visitor of the room before and still is (`openToVisitors`).
   if (connection.mapBotId) {
     if (connection.mapBotId !== botId || !row.bot.roomId || row.bot.deletedAt) return refuse('gone');
     if (!row.enabled) return refuse('off');
-    if (connection.authType === 'oauth') {
+    if (connection.authType === 'oauth' && !connection.openToVisitors) {
       const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
       if (!asker || asker.isGuest || asker.id !== connection.connectedById) return refuse('not_owner');
     }

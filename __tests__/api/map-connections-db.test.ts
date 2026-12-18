@@ -127,4 +127,18 @@ run('map App connections', () => {
     expect((await checkAppUse(first, id, { requesterKey: 'other' }))?.allowed).toBe(false);
     expect((await checkAppUse(first, id, { requesterKey: tag }))?.allowed).toBe(true);
   });
+
+  it('keeps a moved sign-in App open to visitors, even with nobody on record as the signer', async () => {
+    const app = await prisma.appConnection.create({ data: {
+      source: 'map', mapBotId: first, name: 'Moved', serverUrl: fields.serverUrl, authType: 'oauth',
+      authConfig: null, connectedById: null, openToVisitors: true,
+    } });
+    const grant = await prisma.botMcpServer.create({ data: { botId: first, connectionId: app.id, name: 'Moved', serverUrl: '', enabled: true } });
+    expect((await checkAppUse(first, grant.id, { requesterKey: 'a-visitor' }))?.allowed).toBe(true);
+    expect((await checkAppUse(first, grant.id, {}))?.allowed).toBe(true);
+    expect((await checkAppUse(first, grant.id, { heading: 'lookUp' }))?.allowed).toBe(true);
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { enabled: false } });
+    expect(await checkAppUse(first, grant.id, { requesterKey: 'a-visitor' })).toMatchObject({ allowed: false, reason: 'off' });
+    expect((await checkAppUse(second, grant.id, {}))).toBeNull();
+  });
 });

@@ -5,6 +5,7 @@ BEGIN;
 LOCK TABLE "bots", "bot_mcp_servers" IN SHARE ROW EXCLUSIVE MODE;
 ALTER TABLE "app_connections"
   ADD COLUMN "map_bot_id" TEXT REFERENCES "bots"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  ADD COLUMN "open_to_visitors" BOOLEAN NOT NULL DEFAULT false,
   DROP CONSTRAINT "app_connections_owner_xor_universe",
   ADD CONSTRAINT "app_connections_owner_xor_universe_xor_map_bot" CHECK (num_nonnulls("owner_id", "universe_id", "map_bot_id") = 1),
   ADD CONSTRAINT "app_connections_map_source" CHECK (("map_bot_id" IS NOT NULL) = ("source" = 'map'));
@@ -43,6 +44,9 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- Every row moved here could be used by any visitor of its room before (a per-bot row was open whoever asked), so it stays open:
+-- `open_to_visitors` is true for exactly these rows. A map App added after this keeps the default (false): a human sign-in is then
+-- for the person who signed in.
 -- Keep grant IDs, checks, switches, tools, approvals, policy revisions and timestamps intact.
 CREATE TEMP TABLE map_app_pairs ON COMMIT DROP AS
   SELECT s.id AS server_id, gen_random_uuid()::text AS connection_id
@@ -50,11 +54,11 @@ CREATE TEMP TABLE map_app_pairs ON COMMIT DROP AS
   WHERE b.room_id IS NOT NULL AND s.connection_id IS NULL;
 
 INSERT INTO app_connections (
-  id, source, map_bot_id, name, server_url, auth_type, auth_config, headers,
+  id, source, map_bot_id, open_to_visitors, name, server_url, auth_type, auth_config, headers,
   sign_in_generation, sign_in_lost_at, sign_in_lost_status, no_answer_at, reconnected_at,
   notices_pending_at, connected_by_id, created_at, updated_at
 )
-SELECT p.connection_id, 'map', s.bot_id, s.name, s.server_url, s.auth_type, s.auth_config, s.headers,
+SELECT p.connection_id, 'map', s.bot_id, true, s.name, s.server_url, s.auth_type, s.auth_config, s.headers,
   s.sign_in_generation, s.sign_in_lost_at, s.sign_in_lost_status, s.no_answer_at, s.reconnected_at,
   s.notices_pending_at, s.connected_by_id, s.created_at, s.updated_at
 FROM bot_mcp_servers s JOIN map_app_pairs p ON p.server_id = s.id;
