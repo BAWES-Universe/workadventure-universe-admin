@@ -194,6 +194,12 @@ export interface MeterSettings {
   speechCeilingSeconds: number | null;
   /** The most of that for one person in a calendar month. */
   speechMemberCeilingSeconds: number | null;
+  /** The most paid calls to a voice-check provider Universe AI makes in one minute (UTC clock minute), all together (lib/voice-spend.ts). Empty stops every such call; 0 pauses it. */
+  voiceCallsPerMinute: number | null;
+  /** The most of those calls in one UTC day. Empty stops every such call; 0 pauses it. */
+  voiceCallsPerDay: number | null;
+  /** How many days the voice-check decision log is kept (lib/voice-sweep.ts). Empty keeps every row. */
+  voiceLogKeepDays: number | null;
   /**
    * What the platform's funding account may issue in credit in one calendar month (UTC), in millionths of a dollar: the funded rollout
    * budget. Empty means no default grant, gift or renewal issues anything yet: nothing is assumed (paying spec v3, sections 16 and 19).
@@ -218,6 +224,9 @@ export const METER_SETTINGS_EMPTY: MeterSettings = {
   appUseMemberCeilingMicros: null,
   speechCeilingSeconds: null,
   speechMemberCeilingSeconds: null,
+  voiceCallsPerMinute: null,
+  voiceCallsPerDay: null,
+  voiceLogKeepDays: null,
   rolloutBudgetMicros: null,
   renewMinutes: METER_RENEW_MINUTES_RECOMMENDED,
 };
@@ -240,6 +249,9 @@ export const METER_RANGES: Record<keyof MeterSettings, MeterRange> = {
   appUseMemberCeilingMicros: { min: 0, max: 1_000_000_000_000 },
   speechCeilingSeconds: { min: 0, max: 1_000_000_000 },
   speechMemberCeilingSeconds: { min: 0, max: 100_000_000 },
+  voiceCallsPerMinute: { min: 0, max: 1_000_000 },
+  voiceCallsPerDay: { min: 0, max: 1_000_000_000 },
+  voiceLogKeepDays: { min: 1, max: 36_500 },
   rolloutBudgetMicros: { min: 0, max: 1_000_000_000_000_000 },
   renewMinutes: { min: 1, max: 1_440 },
 };
@@ -247,7 +259,7 @@ export const METER_RANGES: Record<keyof MeterSettings, MeterRange> = {
 const NEEDED: (keyof MeterSettings)[] = ['memberAllowanceMicros', 'poolCeilingMicros', 'reserveMicros', 'storageMicrosPerGbMonth', 'atOnceMember', 'atOnceAll'];
 
 /** Settings that may be emptied again but that nothing is refused without (see `missingSettings`). */
-const OPTIONAL_MONEY: (keyof MeterSettings)[] = ['appUseMicros', 'appUseCeilingMicros', 'appUseMemberCeilingMicros', 'speechCeilingSeconds', 'speechMemberCeilingSeconds', 'rolloutBudgetMicros'];
+const OPTIONAL_MONEY: (keyof MeterSettings)[] = ['appUseMicros', 'appUseCeilingMicros', 'appUseMemberCeilingMicros', 'speechCeilingSeconds', 'speechMemberCeilingSeconds', 'voiceCallsPerMinute', 'voiceCallsPerDay', 'voiceLogKeepDays', 'rolloutBudgetMicros'];
 
 const fits = (value: unknown, range: MeterRange): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= range.min && value <= range.max;
 

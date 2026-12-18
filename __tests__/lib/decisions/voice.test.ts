@@ -11,14 +11,16 @@ const input: VoiceInput = { line: 'TEST_MARKER_LINE', brickName: 'TEST_MARKER_NA
 const probes: AskVoice = async (_, data) => data.line.startsWith('Pip,') ? .99 : .01;
 const slot = 'voice-check';
 
-function setup(askVoice: AskVoice = probes) {
+function setup(askVoice: AskVoice = probes, allow = true) {
   const store = new MemoryDecisionStore();
   store.addProvider('server', 'Synthetic');
   const engine = { repinAfterChange: jest.fn() };
-  const config = createConfigService({ store, engine, askVoice });
+  // A paid call is counted before it is sent (lib/voice-spend.ts); here it is a stand-in that says yes or no
+  const spend = jest.fn<Promise<boolean>, [unknown]>().mockResolvedValue(allow);
+  const config = createConfigService({ store, engine, askVoice, spendVoice: spend });
   const log = jest.fn<Promise<void>, [unknown]>().mockResolvedValue(undefined);
   const decide = (ask: AskVoice, caller = new AbortController().signal, start?: number) =>
-    createVoiceService({ store, ask, log })(input, caller, start);
+    createVoiceService({ store, ask, log, spend })(input, caller, start);
   const candidate = async (model = body.model) => {
     const saved = await config.save(slot, { ...body, model }, 'admin');
     return config.validate(slot, saved.id, 'admin');
@@ -28,10 +30,55 @@ function setup(askVoice: AskVoice = probes) {
     await config.promote(slot, 'Synthetic evidence', 'admin', revision.id);
     return revision.id;
   };
-  return { config, store, engine, log, decide, candidate, promote };
+  return { config, store, engine, log, spend, decide, candidate, promote };
 }
 
 describe('a separate synchronous decision in the existing settings lifecycle', () => {
+  describe('the spending stop (Opus read M1)', () => {
+    it('counts each paid call before it is sent, a retry included, and never calls the provider when the stop says no', async () => {
+      const { promote, decide, spend, log } = setup();
+      const id = await promote();
+      spend.mockClear();
+      const order: string[] = [];
+      spend.mockImplementation(async () => { order.push('spend'); return true; });
+      const ask = jest.fn<ReturnType<AskVoice>, Parameters<AskVoice>>(async (_r, _i, _s, beforeSend) => {
+        await beforeSend();
+        order.push('ask');
+        return order.filter((step) => step === 'ask').length === 1 ? 'transient' : .95;
+      });
+      expect(await decide(ask)).toMatchObject({ outcome: 'send' });
+      expect(order).toEqual(['spend', 'ask', 'spend', 'ask']);
+      expect(spend).toHaveBeenCalledWith({ revisionId: id, source: 'live' });
+      // The stop says no: the adapter stops before its request, the caller gets the plain failure and the log says why
+      spend.mockResolvedValue(false);
+      log.mockClear();
+      const sent = jest.fn();
+      const stopped: AskVoice = async (_r, _i, _s, beforeSend) => ((await beforeSend()) ?? (sent(), .95));
+      expect(await decide(stopped)).toEqual({ outcome: 'review', reason: 'unavailable', addressed: null, score: null });
+      expect(sent).not.toHaveBeenCalled();
+      expect(log.mock.calls).toEqual([[{ revisionId: id, latencyMs: expect.any(Number), reason: 'limit', outcome: 'review', score: null }]]);
+    });
+
+    it('stops every call when nothing says it may spend (no stop wired is a stop)', async () => {
+      const { promote, store } = setup();
+      await promote();
+      const sent = jest.fn();
+      const ask: AskVoice = async (_r, _i, _s, beforeSend) => ((await beforeSend()) ?? (sent(), .95));
+      const bare = createVoiceService({ store, ask, log: jest.fn().mockResolvedValue(undefined) });
+      expect(await bare(input, new AbortController().signal)).toMatchObject({ outcome: 'review', reason: 'unavailable' });
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('does not let a setting be validated, so none can go Live, while the stop says no (the validation names it)', async () => {
+      const { config, spend } = setup(async (_r, _i, _s, beforeSend) => ((await beforeSend()) ?? .5), false);
+      const saved = await config.save(slot, body, 'admin');
+      const validated = await config.validate(slot, saved.id, 'admin');
+      expect(validated.validation?.passed).toBe(false);
+      expect(validated.validation?.tests[0]).toMatchObject({ ok: false, code: 'limit' });
+      expect(spend).toHaveBeenCalledWith({ revisionId: saved.id, source: 'validate' });
+    });
+  });
+
   it('does not enqueue a voice job or send content to a Candidate', async () => {
     const { engine } = makeWorld();
     expect(await engine.enqueue(slot, 'subject', 'ref')).toMatchObject({ status: 'refused' });

@@ -32,7 +32,7 @@ const chatAnswer = z.object({
 });
 const estimate = z.object({ score: z.number() }).strict();
 
-type StopReason = 'route_changed' | 'timeout';
+type StopReason = 'route_changed' | 'timeout' | 'limit';
 type Attempt = number | 'transient' | 'unavailable' | 'invalid_result' | StopReason;
 type BeforeSend = () => Promise<StopReason | null>;
 export type AskVoice = (revision: RevisionRecord, input: VoiceInput, signal: AbortSignal, beforeSend: BeforeSend) => Promise<Attempt>;

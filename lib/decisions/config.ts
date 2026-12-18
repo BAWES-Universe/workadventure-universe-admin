@@ -98,7 +98,7 @@ export interface SlotView {
   events: Array<{ id: string; action: string; revisionId: string | null; actorId: string | null; createdAt: string; evidence: unknown }>;
 }
 
-export function createConfigService(deps: { store: DecisionStore; engine: Pick<DecisionEngine, 'repinAfterChange'>; routeTimeoutMs?: number; askVoice?: AskVoice }) {
+export function createConfigService(deps: { store: DecisionStore; engine: Pick<DecisionEngine, 'repinAfterChange'>; routeTimeoutMs?: number; askVoice?: AskVoice; spendVoice?: (call: { revisionId: string | null; source: 'validate' }) => Promise<boolean> }) {
   const { store, engine } = deps;
 
   function hasRoute(slot: DecisionSlotId, revision: RevisionRecord) {
@@ -215,7 +215,7 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
       if (!main || (revision.fallback && !second)) {
         outcome = { report: { passed: false, at: new Date().toISOString(), tests: [{ name: 'provider', ok: false, code: 'provider_unavailable' }] }, capabilities: null };
       } else if (slot === 'voice-check') {
-        outcome = await validateVoice(revision, deps.askVoice ?? (async () => 'unavailable' as const));
+        outcome = await validateVoice(revision, deps.askVoice ?? (async () => 'unavailable' as const), deps.spendVoice);
       } else {
         outcome = await validateWithFallback(
           { slot, protocol: revision.protocol, model: revision.model, provider: main },

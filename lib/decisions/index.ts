@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
+import { reserveVoiceCall } from '@/lib/voice-spend';
 import { createVoiceAdapter } from './voice-routes';
 import { createVoiceService } from './voice-service';
 import { createConfigService } from '@/lib/decisions/config';
@@ -21,9 +22,10 @@ const askVoice = createVoiceAdapter(async (providerId) => {
   return { endpoint: row.endpoint, key: decryptApiKey(row.apiKeyEncrypted) };
 }, (url, options) => fetch(url, options));
 
-export const decisionConfig = createConfigService({ store: prismaDecisionStore, engine: decisionEngine, askVoice });
+export const decisionConfig = createConfigService({ store: prismaDecisionStore, engine: decisionEngine, askVoice, spendVoice: async (call) => (await reserveVoiceCall(call)) === 'ok' });
 export const decideVoice = createVoiceService({
   store: prismaDecisionStore,
   ask: askVoice,
+  spend: async (call) => (await reserveVoiceCall(call)) === 'ok',
   log: (data) => prisma.voiceDecisionLog.create({ data, select: { id: true } }),
 });

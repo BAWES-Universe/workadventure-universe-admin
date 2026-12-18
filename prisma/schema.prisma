@@ -5002,8 +5002,18 @@ model VoiceDecisionLog {
   reason     String  @db.VarChar(30)
   score      Float?
   latencyMs  Int     @map("latency_ms")
+  createdAt  DateTime @default(now()) @map("created_at")
 
+  @@index([createdAt])
   @@map("voice_decision_logs")
+}
+
+// How many paid calls the voice check made in each UTC minute: what its per-minute and per-day ceilings count (lib/voice-spend.ts). Two days are kept.
+model VoiceCallCount {
+  windowStart DateTime @id @map("window_start")
+  count       Int      @map("n")
+
+  @@map("voice_call_counts")
 }
 
 // Every change a super admin made to a slot, with who and when, and the evidence a promotion rested on. Never content.

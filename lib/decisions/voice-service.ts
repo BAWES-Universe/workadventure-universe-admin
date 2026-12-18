@@ -15,10 +15,13 @@ type Run = {
   started: number;
   caller?: AbortSignal;
   current?: () => Promise<boolean>;
+  /** Counts and records one paid call BEFORE it is sent; false when a ceiling (or no ceiling) stops it (lib/voice-spend.ts). */
+  spend?: () => Promise<boolean>;
+  onLimit?: () => void;
 };
 
 /** One absolute deadline for provider lookup, attempts, decoding and pointer checks, even if a transport ignores abort. */
-async function run({ ask, revision, input, started, caller, current }: Run): Promise<VoiceResult> {
+async function run({ ask, revision, input, started, caller, current, spend, onLimit }: Run): Promise<VoiceResult> {
   const calibration = VOICE_CALIBRATION.safeParse(revision.voiceCalibration);
   if (!calibration.success) return review('uncalibrated');
   if (!usableVoiceRevision(revision)) return review('unavailable');
@@ -37,6 +40,9 @@ async function run({ ask, revision, input, started, caller, current }: Run): Pro
   async function beforeSend() {
     if (expired()) return 'timeout' as const;
     if (current && !(await current())) return 'route_changed' as const;
+    if (expired()) return 'timeout' as const;
+    // The call is counted and written to the books before it goes out, each time one is sent (a retry is a second paid call)
+    if (spend && !(await spend())) return 'limit' as const;
     return expired() ? 'timeout' as const : null;
   }
 
@@ -51,6 +57,11 @@ async function run({ ask, revision, input, started, caller, current }: Run): Pro
       result = await ask(revision, input, controller.signal, beforeSend);
     }
     if (expired()) return review('timeout');
+    // A ceiling that stopped the call answers like any call that could not be made: for the caller it is `unavailable`, and the log says why
+    if (result === 'limit') {
+      onLimit?.();
+      return review('unavailable');
+    }
     if (result === 'route_changed' || result === 'timeout' || result === 'invalid_result') return review(result);
     if (typeof result !== 'number') return review('unavailable');
     if (current && !(await current())) return review('route_changed');
@@ -68,15 +79,18 @@ async function run({ ask, revision, input, started, caller, current }: Run): Pro
   }
 }
 
-type LogRow = Pick<VoiceResult, 'outcome' | 'reason' | 'score'> & { revisionId: string | null; latencyMs: number };
+type LogRow = Pick<VoiceResult, 'outcome' | 'score'> & { reason: VoiceResult['reason'] | 'limit'; revisionId: string | null; latencyMs: number };
 
 export function createVoiceService(deps: {
   store: Pick<DecisionStore, 'getSlot' | 'getRevision'>;
   ask: AskVoice;
   log: (row: LogRow) => Promise<unknown>;
+  /** Counts and records one paid call before it is sent. Absent: no call is ever sent (nothing is assumed). */
+  spend?: (call: { revisionId: string | null; source: 'live' }) => Promise<boolean>;
 }) {
   return async (input: VoiceInput, caller: AbortSignal, started = performance.now()): Promise<VoiceResult> => {
     let revisionId: string | null = null;
+    let limited = false;
     async function evaluate() {
       const first = await deps.store.getSlot('voice-check');
       revisionId = first.liveRevisionId;
@@ -86,6 +100,8 @@ export function createVoiceService(deps: {
       if (!revision.validation?.passed) return review('unavailable');
       return run({
         revision, input, started, caller, ask: deps.ask,
+        spend: async () => !!deps.spend && await deps.spend({ revisionId, source: 'live' }),
+        onLimit: () => { limited = true; },
         current: async () => {
           const slot = await deps.store.getSlot('voice-check');
           return slot.generation === first.generation && slot.liveRevisionId === first.liveRevisionId;
@@ -102,7 +118,8 @@ export function createVoiceService(deps: {
       ? review('timeout')
       : await Promise.race([evaluate(), cancelled]).catch(() => review('unavailable'));
     caller.removeEventListener('abort', onCancel);
-    const { outcome, reason, score } = result;
+    const { outcome, score } = result;
+    const reason = limited && result.reason === 'unavailable' ? ('limit' as const) : result.reason;
     const latencyMs = Math.max(0, Math.round(performance.now() - started));
     // Do not wait on telemetry between the final Live check and the reply.
     void deps.log({ outcome, reason, score, revisionId, latencyMs }).catch(() => {});
@@ -115,12 +132,13 @@ const probes = [
   { name: 'overheard', expected: 'clear', line: 'Tess, did you see Pip over there?' },
 ] as const;
 
-export async function validateVoice(revision: RevisionRecord, ask: AskVoice) {
+export async function validateVoice(revision: RevisionRecord, ask: AskVoice, spend?: (call: { revisionId: string | null; source: 'validate' }) => Promise<boolean>) {
   const tests: ValidationReport['tests'] = [];
   for (const { name, line, expected } of probes) {
     const input = { line, brickName: 'Pip', people: 2, askedQuestion: false, secondsSinceReply: null };
-    const result = await run({ revision, input, ask, started: performance.now() });
-    tests.push({ name, ok: result.outcome === expected, code: result.reason });
+    let limited = false;
+    const result = await run({ revision, input, ask, started: performance.now(), spend: async () => !!spend && await spend({ revisionId: revision.id, source: 'validate' }), onLimit: () => { limited = true; } });
+    tests.push({ name, ok: result.outcome === expected, code: limited ? 'limit' : result.reason });
     if (result.outcome !== expected) break;
   }
   const passed = tests.every((test) => test.ok);
