@@ -633,6 +633,23 @@ run('using a key app, in a real database', () => {
     expect((await keyAppsOf(saraBrick))[0].working).toBe(false);
   });
 
+  it('does not let a setup a Brick wrote stop its owner’s good key with a status that is not a client refusal', async () => {
+    const operation = (id: string) => ({ id, label: id, method: 'GET', path: `/v1/${id}`, params: [], returns: ['status'], category: 'lookUp' });
+    const draft = { version: 1, service: 'custom', name: 'ShipLink', short: 'ShipLink', origin: 'https://api.shiplink.com', placement: { in: 'header', name: 'X-Api-Key', scheme: 'none' }, operations: [operation('track')], check: { operation: 'track', arguments: {}, rejected: [429, 503, 408, 404] } };
+    const form = await openKeyForm({ ownerId: sara, draft });
+    await submitKey({ requestId: form.id, ownerId: sara, key: 'shiplink-secret-123456' });
+    const [app] = await keyAppsOf(saraBrick);
+    const run = (status: number, callId: string) =>
+      runKeyApp({ botId: saraBrick, serverId: app.serverId, requesterKey: `sara-${tag}`, callId: `${callId}-${tag}`, operation: 'track', arguments: {}, definitionHash: app.definitionHash }, { resolve: async () => [{ address: '93.184.216.34', family: 4 }], send: async () => ({ status, redirected: false, body: '{}', truncated: false, contentType: null }) });
+    for (const status of [429, 503, 408]) {
+      expect(await run(status, `s${status}`)).toMatchObject({ status: 'done', ok: false, httpStatus: status });
+      expect((await keyAppsOf(saraBrick))[0].working).toBe(true);
+    }
+    // A client refusal it declared still counts
+    expect(await run(404, 's404')).toEqual({ status: 'key_rejected', httpStatus: 404 });
+    expect((await keyAppsOf(saraBrick))[0].working).toBe(false);
+  });
+
   it('is never written to a room bot, even by a direct write', async () => {
     const id = await connectGateway();
     await expect(prisma.botMcpServer.create({ data: { botId: roomBot, connectionId: id, name: 'Tap', serverUrl: '', authType: 'none', connectedById: sara } })).rejects.toThrow();

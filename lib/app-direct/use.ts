@@ -149,7 +149,13 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
   }
   // A setup a Brick wrote is not tried on Save, so the statuses it declares as "not this key" are read here, for the one operation it named as its
   // check and only for it: any other operation's failure is an ordinary failure, never a stopped key
-  const declaredRefusal = definition.service === 'custom' && definition.check?.operation === operation.id && definition.check.rejected.includes(answer.status);
+  // Only a client refusal counts (a 4xx, not "too many requests" or "request timeout", which say nothing about the key): a setup cannot make a server's trouble
+  // or a busy answer stop its owner's good key
+  const declaredRefusal =
+    definition.service === 'custom' &&
+    definition.check?.operation === operation.id &&
+    answer.status >= 400 && answer.status < 500 && answer.status !== 408 && answer.status !== 429 &&
+    definition.check.rejected.includes(answer.status);
   const rejected = answer.status === 401 || answer.status === 403 || declaredRefusal;
   if (rejected) {
     await finish(input, 'rejected', answer.status);

@@ -171,7 +171,9 @@ async function findExisting(ownerId: string, definition: Definition, db: Pick<ty
 function withDeclaredCheck(definition: Definition, row: { declaredCheck: unknown }): Definition {
   if (definition.service !== 'custom' || !row.declaredCheck) return definition;
   const parsed = definitionSchema.safeParse({ ...definition, check: row.declaredCheck });
-  return parsed.success ? parsed.data : definition;
+  // A check that no longer fits its setup is not dropped quietly: the form is no longer valid, as when its definition cannot be read
+  if (!parsed.success) throw new KeyFormError(410, 'expired', 'This form is no longer valid');
+  return parsed.data;
 }
 
 function readDefinition(row: { definition: unknown; definitionHash: string }): Definition {

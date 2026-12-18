@@ -684,6 +684,14 @@ run('key apps, in a real database', () => {
       expect(stored.definitionHash).toBe(hashDefinition(parseDraft(draft())));
     });
 
+    it('does not drop a declared check that no longer fits its setup: the form is no longer valid', async () => {
+      const { id } = await openKeyForm({ ownerId: sara, draft: draft() });
+      await prisma.appKeyRequest.update({ where: { id }, data: { declaredCheck: { operation: 'not-an-operation', arguments: {}, rejected: [401] } } });
+      await expect(submitKey({ requestId: id, ownerId: sara, key: TEST_KEY })).rejects.toMatchObject({ status: 410, code: 'expired' });
+      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
+      expect((await prisma.appKeyRequest.findUniqueOrThrow({ where: { id } })).usedAt).toBeNull();
+    });
+
     it('a draft for another address leaves the saved connection alone until a key is typed for that address', async () => {
       const first = await openKeyForm({ ownerId: sara, draft: draft() });
       const done = await submitKey({ requestId: first.id, ownerId: sara, key: TEST_KEY });
