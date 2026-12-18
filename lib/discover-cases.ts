@@ -62,6 +62,18 @@ export async function reportListing(listingId: string, reporterId: string, reaso
 }
 
 /** What an orphan release is checked against: the sources of the holds the item inherits from items that are gone. */
+/**
+ * The sources an appeal was opened for when the hold that reached the item was inherited: the stored revision lists them ("via:source:count,...";
+ * null when the case was opened for the item's own hold, or for none). A Release of orphaned holds may lift only holds the case was opened for.
+ */
+export function inheritedSources(heldRev: string | null): string[] | null {
+  if (!heldRev || !heldRev.startsWith('via:')) return null;
+  return heldRev.slice(4).split(',').filter(Boolean).map((part) => part.slice(0, part.lastIndexOf(':')));
+}
+const coveredBy = (heldRev: string | null, orphans: string[]) => {
+  const opened = inheritedSources(heldRev);
+  return opened !== null && orphans.every((source) => opened.includes(source));
+};
 export const orphanToken = (sources: string[]) => createHash('sha256').update(sources.join(',')).digest('hex').slice(0, 24);
 
 /** No case number, reporter, reason or copy of the report crosses the maker boundary, in either direction. */
@@ -125,14 +137,14 @@ type AdminCase = {
 // Same page size as listOnDiscover. Cases survive a deleted item, which can still be closed.
 const PAGE = 24;
 export async function openCases(adminId: string, before?: number) {
-  const rows = await prisma.$queryRaw<Array<Omit<AdminCase, 'orphan'>>>`
+  const rows = await prisma.$queryRaw<Array<Omit<AdminCase, 'orphan'> & { openedFor: string | null }>>`
     SELECT c."number", c."item_id" AS "itemId", l."shown_title" AS "title",
       -- A super admin may also be the maker. Hide both identity and free text when this is their
       -- own item, or when a deleted item no longer tells us whose it was.
       CASE WHEN COALESCE(a."owner_id", t."maker_id") <> ${adminId} THEN c."reporter_id" END AS "reporterId",
       CASE WHEN COALESCE(a."owner_id", t."maker_id") <> ${adminId} THEN c."text" END AS "text",
       CASE WHEN COALESCE(a."owner_id", t."maker_id") <> ${adminId} THEN c."reason" END AS "reason", c."created_at" AS "createdAt",
-      c."review_at" AS "reviewAt", c."held_at" AS "heldAt",
+      c."review_at" AS "reviewAt", c."held_at" AS "heldAt", c."held_rev" AS "openedFor",
       (SELECT count(*)::int FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold') AS "holdGen",
       (c."held_rev" IS NOT NULL AND i."universe_hold" IS NOT NULL
         AND c."held_rev" = (SELECT count(*)::text FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold')) AS "held"
@@ -146,8 +158,12 @@ export async function openCases(adminId: string, before?: number) {
   const cases = await Promise.all(rows.slice(0, PAGE).map(async (row) => {
     const source = row.reviewAt && !row.held ? await reviewHoldSource(row.itemId) : null;
     const gone = source && 'orphan' in source ? (source as { orphan: string[] }).orphan : [];
-    const orphan = gone.length ? orphanToken(gone) : null;
-    return { ...row, held: row.held || orphan !== null, orphan, source: source && !('orphan' in source) ? source : null };
+    // Orphaned holds are offered only to a case that was opened for holds that reached the item from those pages: an appeal about the item's own
+    // hold does not get authority over a hold from a page that is deleted later
+    const orphan = gone.length && coveredBy(row.openedFor, gone) ? orphanToken(gone) : null;
+    const shown: Omit<typeof row, 'openedFor'> & { openedFor?: string | null } = { ...row };
+    delete shown.openedFor;
+    return { ...shown, held: row.held || orphan !== null, orphan, source: source && !('orphan' in source) ? source : null };
   }));
   return { cases, next: rows.length > PAGE ? rows[PAGE - 1].number : null };
 }
@@ -188,7 +204,10 @@ export async function handleCase(number: number, action: CaseAction, seen: SeenC
       // the tab was shown.
       const shown: ExpectHold = async (tx, itemId) => {
         if (seen.orphan !== null) {
-          if (orphanToken(await orphanSources(tx, itemId)) !== seen.orphan) throw new DiscoverError('changed', 409, 'The holds that reach this item changed. Look again.');
+          const gone = await orphanSources(tx, itemId);
+          if (orphanToken(gone) !== seen.orphan) throw new DiscoverError('changed', 409, 'The holds that reach this item changed. Look again.');
+          const mine = await tx.discoverCase.findUnique({ where: { number }, select: { heldRev: true } });
+          if (!coveredBy(mine?.heldRev ?? null, gone)) throw new DiscoverError('changed', 409, 'This case is about a hold that is not the hold there is now. Look again.');
           return;
         }
         await expectHoldCount(seen.holdGen)(tx, itemId);

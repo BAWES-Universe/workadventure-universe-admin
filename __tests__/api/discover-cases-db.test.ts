@@ -1,4 +1,6 @@
 // ROLES_DB_TEST=yes against a migrated throwaway PostgreSQL database. Every identity and item is invented.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
@@ -759,6 +761,36 @@ db('Pages on Discover private cases', () => {
     expect(await prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } })).toBeGreaterThan(0);
     expect((await change(appeal.number, 'release', { orphan: shown.orphan })).status).toBe(200);
     expect(await prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } })).toBe(0);
+  });
+
+  it('does not give an appeal about the item\'s own hold authority over holds from a page that is deleted later', async () => {
+    const ancestor = await page();
+    const copy = await page(false, ancestor.ref.id);
+    await prisma.artifact.update({ where: { id: copy.ref.id }, data: { copyAncestors: [ancestor.ref.id] } });
+    expect(await holdListing(ancestor.listingId, 'policy', huda.id)).toBe(true);
+    expect(await holdListing(copy.listingId, 'policy', huda.id)).toBe(true);
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+    expect(appeal.heldRev).toMatch(/^\d+$/); // opened for the copy's own hold
+    // The copy's own hold is lifted, then the page that still holds it is deleted: the case is about neither
+    expect(await releaseHold(copy.listingId, huda.id, undefined, undefined, undefined, 'own')).toBe(true);
+    await prisma.artifact.delete({ where: { id: ancestor.ref.id } });
+    const token = orphanToken(await orphanSources(prisma, copy.itemId));
+    const shown = (await (await list()).json()).cases.find((row: { number: number }) => row.number === appeal.number);
+    expect(shown).toMatchObject({ orphan: null, held: false });
+    expect((await change(appeal.number, 'release', { orphan: token })).status).toBe(409);
+    expect(await prisma.discoverHold.count({ where: { sourceId: ancestor.ref.id, releasedAt: null } })).toBeGreaterThan(0);
+    expect((await prisma.discoverCase.findUniqueOrThrow({ where: { number: appeal.number } })).closedAt).toBeNull();
+  });
+
+  it('lists open cases with the query the rollback handoff in the migration guide gives', async () => {
+    const guide = readFileSync(join(process.cwd(), 'docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
+    const found = guide.match(/\(1\) list what is open[^`]*`(SELECT [^`]+)`/);
+    expect(found).not.toBeNull();
+    const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(found![1]);
+    expect(Array.isArray(rows)).toBe(true);
+    if (rows.length) expect(Object.keys(rows[0]).sort()).toEqual(['appeal', 'created_at', 'listing_id', 'number', 'reason', 'shown_title']);
+    expect(found![1]).not.toMatch(/reporter_id|"text"/);
   });
 
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {
