@@ -50,13 +50,13 @@ function CaseList() {
       // Only the separately opened source can release its own hold. Acting on the copy never does.
       if (sourceId) {
         // The hold as the panel showed it: a hold that was lifted or replaced meanwhile is not released (409) and the list is read again.
-        const path = '/api/admin/discover/listings/' + encodeURIComponent(sourceId) + '/hold?holdGen=' + holdGen;
+        const path = '/api/admin/discover/listings/' + encodeURIComponent(sourceId) + '/hold/' + holdGen;
         const released = await authenticatedFetch(path, { method: 'DELETE' });
         if (released.status !== 409 && !check(released)) return;
       }
       if (row && action) {
         // The case as this page showed it. One that changed since (another admin, another tab) is refused, and the list below is read again.
-        const body = JSON.stringify({ action, number: row.number, reviewAt: row.reviewAt, heldAt: row.heldAt, holdGen: row.holdGen });
+        const body = JSON.stringify({ action, number: row.number, reviewAt: row.reviewAt, heldAt: row.heldAt, holdGen: row.holdGen, orphan: row.orphan });
         const done = await authenticatedFetch(url, { method: 'PATCH', body });
         if (done.status !== 404 && done.status !== 409 && !check(done)) return;
       }

@@ -126,6 +126,27 @@ function saveFactId(action: string, artifactId: string, version: number, userId:
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+/**
+ * A member's save (a page or a template). Answers whether a NEW fact was stored: false for a save of a version they had saved before, one over
+ * the minute's budget, or one the database could not take. A reversible save is something a member can undo and do again: the fact is one per
+ * member and App version whatever the number of times they save it (the key is derived, so removing and saving again finds it), and a
+ * minute's worth of them is bounded like openings are. Anything else that counts saves (the PostHog export) goes by this answer.
+ */
+export async function recordSave(event: ArtifactEvent, userId: string, occurredAt: number, via?: Pool): Promise<boolean> {
+  if (event.name !== 'discover_activity' || event.action !== 'star') return false;
+  const action = event.kind === 'brick_template' ? 'template_star' : 'star';
+  const at = new Date(occurredAt).toISOString();
+  return write(
+    `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at)
+     SELECT $1::text, $2::text, $3::text, $4::int, $5::text, $6::timestamp
+       WHERE (SELECT count(*) FROM artifact_facts
+               WHERE artifact_id = $3 AND version = $4 AND action = $2
+                 AND occurred_at >= date_trunc('minute', $6::timestamp) AND occurred_at < date_trunc('minute', $6::timestamp) + interval '1 minute') < $7::int
+     ON CONFLICT (id) DO NOTHING`,
+    [saveFactId(action, event.artifactId, event.version, userId), action, event.artifactId, event.version, userId, at, OPEN_ROWS_PER_MINUTE], lockOf(event.artifactId, event.version), via,
+  );
+}
+
 /** Called after the response. The viewer is always the Orbit account, never a guest identifier or a Brick id. */
 export async function recordFact(event: ArtifactEvent, userId: string | null, occurredAt: number, via?: Pool): Promise<void> {
   if (!('artifactId' in event)) return;
@@ -148,17 +169,7 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
           );
           return;
         }
-        // A save is something a member can undo and do again: the fact is one per member and App version whatever the number of times they
-        // save it (the key is derived, so removing and saving again finds it), and a minute's worth of them is bounded like openings are.
-        await write(
-          `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at)
-           SELECT $1::text, $2::text, $3::text, $4::int, $5::text, $6::timestamp
-             WHERE (SELECT count(*) FROM artifact_facts
-                     WHERE artifact_id = $3 AND version = $4 AND action = $2
-                       AND occurred_at >= date_trunc('minute', $6::timestamp) AND occurred_at < date_trunc('minute', $6::timestamp) + interval '1 minute') < $7::int
-           ON CONFLICT (id) DO NOTHING`,
-          [saveFactId(action, event.artifactId, event.version, userId), action, ...base, OPEN_ROWS_PER_MINUTE], lockOf(event.artifactId, event.version), via,
-        );
+        await recordSave(event, userId, occurredAt, via);
         return;
       }
       const action = event.action === 'open' ? (template ? 'template_open' : 'discover_open') : (template ? 'template_impression' : 'impression');

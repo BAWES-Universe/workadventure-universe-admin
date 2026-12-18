@@ -5,7 +5,8 @@ import * as Sentry from '@sentry/nextjs';
 import { POST as report } from '@/app/api/discover/report/route';
 import { POST as review } from '@/app/api/discover/review/route';
 import { GET, PATCH } from '@/app/api/admin/discover/cases/route';
-import { DELETE as lift } from '@/app/api/admin/discover/listings/[id]/hold/route';
+import { DELETE as liftAll } from '@/app/api/admin/discover/listings/[id]/hold/route';
+import { DELETE as lift } from '@/app/api/admin/discover/listings/[id]/hold/[holdGen]/route';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileMissing } from '@/lib/discover';
@@ -13,6 +14,7 @@ import { readArtifactDiscover } from '@/lib/artifact-service';
 import { createBrick } from '@/lib/brick-create';
 import { lookAtTemplate, shareTemplate, setTemplateDiscover, type ShareChoices } from '@/lib/brick-templates';
 import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
+import { sweepLimits } from '@/lib/discover-sweep';
 import { REPORT_LIMITS } from '@/lib/discover-cases';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -50,12 +52,12 @@ function game(body: object, user?: SessionUser) {
 const list = () => GET(new NextRequest('https://orbit.example.test/api/admin/discover/cases'));
 const read = (number: number) => prisma.discoverCase.findUniqueOrThrow({ where: { number } });
 // What the admin's tab holds for a case: what is stored now, unless the test says the tab is older (a value given here is what the tab saw).
-type Seen = { reviewAt?: string | null; heldAt?: string | null; holdGen?: number };
+type Seen = { reviewAt?: string | null; heldAt?: string | null; holdGen?: number; orphan?: string | null };
 const holdsOf = (itemId: string) => prisma.discoverEvent.count({ where: { itemId, kind: 'hold' } });
 async function change(number: number, action: string, tab: Seen | string | null = {}) {
   const row = await read(number);
   const old: Seen = typeof tab === 'object' && tab !== null ? tab : { reviewAt: tab };
-  const seen = { reviewAt: row.reviewAt?.toISOString() ?? null, heldAt: row.heldAt?.toISOString() ?? null, holdGen: await holdsOf(row.itemId), ...old };
+  const seen = { reviewAt: row.reviewAt?.toISOString() ?? null, heldAt: row.heldAt?.toISOString() ?? null, holdGen: await holdsOf(row.itemId), orphan: null, ...old };
   return PATCH(new NextRequest('https://orbit.example.test/api/admin/discover/cases', { method: 'PATCH', body: JSON.stringify({ number, action, ...seen }) }));
 }
 
@@ -95,7 +97,9 @@ db('Pages on Discover private cases', () => {
     omar = await person('Omar');
     huda = await person('Huda');
   });
-  beforeEach(() => {
+  beforeEach(async () => {
+    // Each test is a new day for the people who send many reports (the limit has its own test)
+    await prisma.discoverCase.updateMany({ where: { reporterId: { in: [omar.id, huda.id] } }, data: { createdAt: new Date(Date.now() - 25 * 3_600_000) } });
     process.env.SUPER_ADMINS = huda.email!;
     session.mockResolvedValue(huda);
     warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -217,10 +221,12 @@ db('Pages on Discover private cases', () => {
     expect((await change(appeal.number, 'release', appeal.reviewAt!.toISOString())).status).toBe(404);
     expect((await discoverStatus(original.ref)).held).toBe(true);
     await prisma.artifact.delete({ where: { id: original.ref.id } });
-    expect((await (await list()).json()).cases).toContainEqual(expect.objectContaining({
-      number: appeal.number, source: null, held: true,
-    }));
-    expect((await change(appeal.number, 'release', appeal.reviewAt!.toISOString())).status).toBe(200);
+    const orphaned = (await (await list()).json()).cases.find((row: { number: number }) => row.number === appeal.number);
+    expect(orphaned).toMatchObject({ source: null, held: true, orphan: expect.stringMatching(/^[0-9a-f]{24}$/) });
+    // A release of the holds that reach it is checked against the ones the queue showed
+    expect((await change(appeal.number, 'release', { orphan: 'f'.repeat(24) })).status).toBe(409);
+    expect((await discoverStatus(copy.ref)).held).toBe(true);
+    expect((await change(appeal.number, 'release', { orphan: orphaned.orphan })).status).toBe(200);
     expect((await discoverStatus(copy.ref)).state).toBe('checking');
   });
 
@@ -362,6 +368,8 @@ db('Pages on Discover private cases', () => {
     expect((await discoverStatus(ref)).held).toBe(true);
     expect(await read(number)).toMatchObject({ closedAt: null });
     expect(await holdsOf(itemId)).toBe(released); // nothing was written
+    // The clock cannot tell the holds apart: every hold and release event of the item has the same time.
+    await prisma.discoverEvent.updateMany({ where: { itemId, kind: 'hold' }, data: { createdAt: new Date(Date.now() - 60_000) } });
     // Even a tab that looked again cannot lift it through this case: the case is about the hold that was lifted, not the one there is now. The
     // queue no longer offers Release for it (held is false), only Hold and Close.
     const fresh = (await (await list()).json()).cases.find((row: { number: number }) => row.number === number);
@@ -445,9 +453,9 @@ db('Pages on Discover private cases', () => {
     const panel = async () => (await (await list()).json()).cases.find((row: { itemId: string }) => row.itemId === copy.itemId).source;
     const shown = await panel();
     expect(shown).toEqual({ id: original.listingId, shownTitle: title, holdGen: await holdsOf(original.itemId) });
-    const lifting = (listingId: string, holdGen?: number | string) => lift(
-      new NextRequest('https://orbit.example.test/api/admin/discover/listings/' + listingId + '/hold' + (holdGen === undefined ? '' : '?holdGen=' + holdGen), { method: 'DELETE' }),
-      { params: Promise.resolve({ id: listingId }) },
+    const lifting = (listingId: string, holdGen: number | string) => lift(
+      new NextRequest('https://orbit.example.test/api/admin/discover/listings/' + listingId + '/hold/' + holdGen, { method: 'DELETE' }),
+      { params: Promise.resolve({ id: listingId, holdGen: String(holdGen) }) },
     );
     // Another admin lifts that hold and sets a new one while the panel is open.
     expect(await releaseHold(original.listingId, huda.id)).toBe(true);
@@ -458,7 +466,7 @@ db('Pages on Discover private cases', () => {
     expect(refused.status).toBe(409);
     expect((await discoverStatus(original.ref)).held).toBe(true);
     expect(await holdsOf(original.itemId)).toBe(events);
-    expect((await lifting(original.listingId, 'x')).status).toBe(400);
+    for (const bad of ['x', '', ' ', '-1', '01', '1.5']) expect((await lifting(original.listingId, bad)).status).toBe(400);
     // Looking again shows the hold there is, and that one is lifted.
     const again = await panel();
     expect(again.holdGen).toBe(events);
@@ -522,27 +530,37 @@ db('Pages on Discover private cases', () => {
     await ready(itemId, false, new Date(Date.now() + 3_600_000));
     expect(await holdListing(listingId, 'policy', huda.id)).toBe(true);
     // The same person's new report is being written (not committed) when the maker asks.
-    let inserted!: () => void;
+    let inserted!: (pid: number) => void;
     let commit!: () => void;
-    const written = new Promise<void>((resolve) => (inserted = resolve));
+    const written = new Promise<number>((resolve) => (inserted = resolve));
     const gate = new Promise<void>((resolve) => (commit = resolve));
     const writer = prisma.$transaction(async (tx) => {
+      const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover-report-on:' + listingId}))`;
       await tx.discoverCase.create({ data: { itemId, listingId, reporterId: omar.id, reason: 'scam', text: note } });
-      inserted();
+      inserted(pid);
       await gate;
     });
-    await written;
+    const writerPid = await written;
     const asking = review(game({ itemId }, sara));
-    // Wait until it is queued behind the report (or, without the lock, behind the report's index entry)
-    for (let wait = 0; wait < 30; wait++) {
-      const [{ n }] = await prisma.$queryRaw<Array<{ n: number }>>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()`;
-      if (n) break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+    let response: Response;
+    try {
+      // The request must be waiting for the report's own lock (a connection blocked by the writer, on the listing's advisory lock), and not
+      // merely be slow, or stopped by something else, before the report commits.
+      let blocked = false;
+      for (let wait = 0; wait < 50 && !blocked; wait++) {
+        const [{ n }] = await prisma.$queryRaw<Array<{ n: number }>>`
+          SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory' AND ${writerPid}::int = ANY(pg_blocking_pids(pid))`;
+        blocked = n > 0;
+        if (!blocked) await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(blocked).toBe(true);
+    } finally {
+      commit();
+      await writer;
+      response = await asking.catch(() => new Response(null, { status: 500 }));
     }
-    commit();
-    await writer;
-    const response = await asking;
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ requested: true });
     const open = await prisma.discoverCase.findMany({ where: { itemId, closedAt: null }, orderBy: { number: 'asc' } });
@@ -580,6 +598,121 @@ db('Pages on Discover private cases', () => {
     const other = await page();
     const alone = await send(other.listingId);
     expect(await alertCases(new Date(due.getTime() + 2000), alone.number)).toBe(0); // alerted when it was reported, not due again yet
+  });
+
+  it('lifts only the item\'s own hold from a case, and leaves a hold it inherits from a page that is gone', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    const reporter = await person('Reporter');
+    expect((await report(game({ listingId: copy.listingId, reason: 'scam' }, reporter))).status).toBe(200);
+    const { number } = await prisma.discoverCase.findFirstOrThrow({ where: { listingId: copy.listingId } });
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    expect((await change(number, 'hold')).status).toBe(200); // the copy has a hold of its own, besides the one it inherits
+    await prisma.artifact.delete({ where: { id: original.ref.id } });
+    const rows = () => prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } });
+    expect(await rows()).toBeGreaterThan(0);
+    const shown = (await (await list()).json()).cases.find((row: { number: number }) => row.number === number);
+    expect(shown).toMatchObject({ held: true, orphan: null });
+    expect((await change(number, 'release')).status).toBe(200);
+    // What the case showed is lifted. The other decision stays: the copy is still held, by a hold the case did not show.
+    expect(await rows()).toBeGreaterThan(0);
+    expect((await discoverStatus(copy.ref)).held).toBe(true);
+    expect(await prisma.discoverItem.findUniqueOrThrow({ where: { id: copy.itemId } })).toMatchObject({ universeHold: null });
+  });
+
+  it('lifts an orphaned hold from its case even when the copy once had a hold of its own that was lifted', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    expect(await holdListing(copy.listingId, 'policy', huda.id)).toBe(true);
+    expect(await releaseHold(copy.listingId, huda.id)).toBe(true); // the copy's own hold is history: its last event is a release
+    await ready(copy.itemId, false, new Date(Date.now() + 3_600_000));
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    await prisma.artifact.delete({ where: { id: original.ref.id } });
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+    const shown = (await (await list()).json()).cases.find((row: { number: number }) => row.number === appeal.number);
+    expect(shown).toMatchObject({ held: true, source: null, orphan: expect.any(String) });
+    expect((await change(appeal.number, 'release', { orphan: shown.orphan })).status).toBe(200);
+    expect(await prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } })).toBe(0);
+    expect((await discoverStatus(copy.ref)).state).toBe('checking');
+  });
+
+  it('treats a hold that reaches a copy from an original that was released and held again as a new request', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    const first = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+    await prisma.discoverCase.update({ where: { number: first.number }, data: { acknowledgedAt: new Date(), nextAlertAt: null } });
+    // The same hold: a retry
+    warn.mockClear();
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    expect(await read(first.number)).toMatchObject({ reviewAt: first.reviewAt, acknowledgedAt: expect.any(Date) });
+    expect(warn).not.toHaveBeenCalled();
+    // The original is released and held again: the hold that reaches the copy is another one
+    expect(await releaseHold(original.listingId, huda.id)).toBe(true);
+    await ready(original.itemId, false, new Date(Date.now() + 3_600_000));
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    const second = await read(first.number);
+    expect(second.reviewAt!.getTime()).toBeGreaterThan(first.reviewAt!.getTime());
+    expect(second).toMatchObject({ acknowledgedAt: null, closedAt: null });
+    expect(warn).toHaveBeenCalledWith('Discover case #' + first.number);
+    expect(await prisma.discoverCase.count({ where: { itemId: copy.itemId } })).toBe(1);
+  });
+
+  it('answers a hold that was lifted as lifted when only bringing the copies in line failed, on both routes', async () => {
+    for (const route of ['plain', 'guarded'] as const) {
+      const original = await page();
+      await page(false, original.ref.id);
+      expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      let calls = 0;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => {
+        calls += 1;
+        return calls === 2 ? Promise.reject(new Error('the copies could not be reached')) : real(...args);
+      }) as never);
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        const address = 'https://orbit.example.test/api/admin/discover/listings/' + original.listingId + '/hold';
+        const gen = await holdsOf(original.itemId);
+        const response = route === 'plain'
+          ? await liftAll(new NextRequest(address, { method: 'DELETE' }), { params: Promise.resolve({ id: original.listingId }) })
+          : await lift(new NextRequest(address + '/' + gen, { method: 'DELETE' }), { params: Promise.resolve({ id: original.listingId, holdGen: String(gen) }) });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ released: true, reconciling: true });
+      } finally {
+        spy.mockRestore();
+        log.mockRestore();
+      }
+      expect((await discoverStatus(original.ref)).held).toBeUndefined();
+    }
+  });
+
+  it('does not let listings that cannot send fill the sweep batch', async () => {
+    const waiting = await page();
+    const blocked = await page();
+    await send(waiting.listingId);
+    await send(blocked.listingId);
+    const huda2 = await person('Huda2');
+    await report(game({ listingId: blocked.listingId, reason: 'other' }, huda2));
+    await prisma.discoverCase.updateMany({ where: { closedAt: null, listingId: { notIn: [waiting.listingId, blocked.listingId] } }, data: { acknowledgedAt: new Date() } });
+    const now = new Date(Date.now() + 60_000);
+    // The blocked listing: one case alerted a moment ago (still inside its interval), another due long ago. The other listing is due later.
+    const [first, second] = await prisma.discoverCase.findMany({ where: { listingId: blocked.listingId }, orderBy: { number: 'asc' } });
+    await prisma.discoverCase.update({ where: { number: first.number }, data: { alertedAt: new Date(now.getTime() - 1000), nextAlertAt: new Date(now.getTime() + ESCALATION_MS), acknowledgedAt: null } });
+    await prisma.discoverCase.update({ where: { number: second.number }, data: { alertedAt: null, nextAlertAt: new Date(now.getTime() - 3_600_000), acknowledgedAt: null } });
+    const other = await prisma.discoverCase.findFirstOrThrow({ where: { listingId: waiting.listingId } });
+    await prisma.discoverCase.update({ where: { number: other.number }, data: { alertedAt: null, nextAlertAt: new Date(now.getTime() - 1000), acknowledgedAt: null } });
+    const before = { ...sweepLimits };
+    sweepLimits.batch = 1;
+    try {
+      warn.mockClear();
+      expect(await alertCases(now)).toBe(1);
+      expect(warn.mock.calls).toEqual([['Discover case #' + other.number]]);
+    } finally {
+      Object.assign(sweepLimits, before);
+    }
   });
 
   it('opens a case of its own when the maker asks for a review and the old case cannot come back beside the reporter\'s newer one', async () => {

@@ -42,6 +42,9 @@ CREATE TABLE "discover_cases" (
     -- When an alert for this case was last sent: a listing sends one alert for all its open cases in an escalation interval.
     "alerted_at" TIMESTAMP(3),
     "held_at" TIMESTAMP(3),
+    -- Which hold the case is about (see holdRevision in lib/discover.ts): a number that only goes up for the item's own hold, or "via:" and the
+    -- sources for a hold that reaches it. A case of a hold that was lifted or replaced is not about the hold there is now.
+    "held_rev" VARCHAR(200),
     "review_at" TIMESTAMP(3),
     "acknowledged_at" TIMESTAMP(3),
     "handled_by" TEXT,

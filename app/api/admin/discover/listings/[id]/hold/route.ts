@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { DiscoverError, expectHoldCount, holdListing, releaseHold } from '@/lib/discover';
+import { committedBeforeFailure, DiscoverError, holdListing, releaseHold } from '@/lib/discover';
 import { NEEDS_CHANGES_REASONS } from '@/lib/discover-reasons';
 
 export const runtime = 'nodejs';
@@ -44,19 +44,22 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 }
 
 /**
- * DELETE /api/admin/discover/listings/:id/hold[?holdGen=N] - lifts the hold: the version is checked again like a new one. Super admin only.
- * holdGen is what the caller saw of the hold (how many holds and releases the item had had): when it is given and the hold was set, lifted or
- * replaced since, nothing is released (409) and the caller looks again.
+ * DELETE /api/admin/discover/listings/:id/hold - lifts the hold: the version is checked again like a new one. Super admin only. It lifts the
+ * item's own hold and every hold that reaches it from an item that is gone (the way to lift those from a copy), whichever hold is there now:
+ * a caller that must lift only the hold it was shown uses DELETE .../hold/:holdGen.
  */
 export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const user = await superAdmin(request);
     if (!user) return refused();
     const { id } = await params;
-    const asked = request.nextUrl.searchParams.get('holdGen');
-    const holdGen = asked === null ? undefined : z.coerce.number().pipe(z.int32().min(0)).safeParse(asked);
-    if (holdGen && !holdGen.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
-    return NextResponse.json({ released: await releaseHold(id, user.id, undefined, undefined, holdGen ? expectHoldCount(holdGen.data) : undefined) });
+    try {
+      return NextResponse.json({ released: await releaseHold(id, user.id) });
+    } catch (error) {
+      // The release committed; only bringing the items it reached in line failed (the sweep finishes it)
+      if (committedBeforeFailure(error)) return NextResponse.json({ released: true, reconciling: true });
+      throw error;
+    }
   } catch (error) {
     return failed(error, 'releasing a Discover hold');
   }

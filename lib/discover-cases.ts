@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { committedBeforeFailure, discoverListingSql, expectHoldCount, holdListing, releaseHold, reviewableListing, reviewHoldSource, type ExpectHold } from '@/lib/discover';
+import { createHash } from 'node:crypto';
+import { committedBeforeFailure, discoverListingSql, expectHoldCount, holdListing, holdRevision, orphanSources, releaseHold, reviewableListing, reviewHoldSource, type ExpectHold } from '@/lib/discover';
 import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
 import type { ReportReason } from '@/lib/discover-case-words';
 import { notFound } from '@/lib/discover-http';
@@ -60,15 +61,8 @@ export async function reportListing(listingId: string, reporterId: string, reaso
   return { reported: true };
 }
 
-/**
- * The hold an item has now, read under its lock: the latest hold or release event of the item, and whether it set a hold. A case that was
- * made for a hold carries the time of that event (heldAt), so "the hold this case is about is the hold there is" is one comparison.
- * An item whose hold has no event of its own (it came from a copy's original, or from an original that is gone) has none: null.
- */
-async function currentHold(tx: Prisma.TransactionClient, itemId: string): Promise<{ at: Date; set: boolean } | null> {
-  const event = await tx.discoverEvent.findFirst({ where: { itemId, kind: 'hold' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { createdAt: true, data: true } });
-  return event ? { at: event.createdAt, set: (event.data as { released?: boolean } | null)?.released !== true } : null;
-}
+/** What an orphan release is checked against: the sources of the holds the item inherits from items that are gone. */
+export const orphanToken = (sources: string[]) => createHash('sha256').update(sources.join(',')).digest('hex').slice(0, 24);
 
 /** No case number, reporter, reason or copy of the report crosses the maker boundary, in either direction. */
 export async function askForReview(itemId: string, ownerId: string) {
@@ -78,19 +72,20 @@ export async function askForReview(itemId: string, ownerId: string) {
     // A report of the same person on the same listing is written under this lock (see reportListing): the check below for a case that is in
     // the way sees every report that has committed, and none can commit between that check and the write.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover-report-on:' + listingId}))`;
-    const hold = await currentHold(tx, itemId);
+    // Which hold the item has now (see holdRevision): the case is made for it, and a request is a retry only while it is still the same one
+    const revision = await holdRevision(tx, itemId);
     const now = new Date();
-    const heldAt = hold?.set ? hold.at : now;
     const last = await tx.discoverCase.findFirst({
       where: { itemId, heldAt: { not: null } },
       orderBy: [{ heldAt: 'desc' }, { number: 'desc' }],
-      select: { number: true, reviewAt: true, closedAt: true, heldAt: true, reporterId: true, listingId: true },
+      select: { number: true, reviewAt: true, closedAt: true, heldRev: true, reporterId: true, listingId: true },
     });
     // A request that is open stands for the hold it was made for: a double tap or a retried request is that. A hold set again since (a release
-    // and a new hold from the listing tool, which does not touch the appeal) is a new hold and a new request.
-    const sameHold = !hold?.set || last?.heldAt?.getTime() === hold.at.getTime();
+    // and a new hold from the listing tool, which does not touch the appeal) is a new hold and a new request, and so is a hold that reaches
+    // a copy from an original that was released and held again.
+    const sameHold = revision === null || last?.heldRev === revision;
     if (last?.reviewAt && !last.closedAt && sameHold) return null;
-    const reopen = { reviewAt: now, nextAlertAt: now, closedAt: null, acknowledgedAt: null, handledBy: null, heldAt };
+    const reopen = { reviewAt: now, nextAlertAt: now, closedAt: null, acknowledgedAt: null, handledBy: null, heldAt: now, heldRev: revision };
     // An old case of a reporter cannot come back while that reporter has a newer open one on the same listing: the database allows one open
     // report per person and listing. The request then opens a case of its own (no reporter, no copy of anything they said), like any other hold.
     if (last && last.listingId !== listingId) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover-report-on:' + last.listingId}))`;
@@ -119,6 +114,8 @@ type AdminCase = {
   text: string | null;
   createdAt: Date;
   held: boolean;
+  /** Set when the case is about holds that reach the item from items that are gone: what a Release of them is checked against. */
+  orphan: string | null;
   reviewAt: Date | null;
   /** What the admin looked at: a later action on the case, or a later hold or release of the item, is refused (see handleCase). */
   heldAt: Date | null;
@@ -128,7 +125,7 @@ type AdminCase = {
 // Same page size as listOnDiscover. Cases survive a deleted item, which can still be closed.
 const PAGE = 24;
 export async function openCases(adminId: string, before?: number) {
-  const rows = await prisma.$queryRaw<AdminCase[]>`
+  const rows = await prisma.$queryRaw<Array<Omit<AdminCase, 'orphan'>>>`
     SELECT c."number", c."item_id" AS "itemId", l."shown_title" AS "title",
       -- A super admin may also be the maker. Hide both identity and free text when this is their
       -- own item, or when a deleted item no longer tells us whose it was.
@@ -137,13 +134,9 @@ export async function openCases(adminId: string, before?: number) {
       CASE WHEN COALESCE(a."owner_id", t."maker_id") <> ${adminId} THEN c."reason" END AS "reason", c."created_at" AS "createdAt",
       c."review_at" AS "reviewAt", c."held_at" AS "heldAt",
       (SELECT count(*)::int FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold') AS "holdGen",
-      (c."held_at" IS NOT NULL AND i."universe_hold" IS NOT NULL AND (h."at" IS NULL OR (h."set" AND h."at" = c."held_at"))) AS "held"
+      (c."held_rev" IS NOT NULL AND i."universe_hold" IS NOT NULL
+        AND c."held_rev" = (SELECT count(*)::text FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold')) AS "held"
     FROM "discover_cases" c
-    -- The hold this item has now: its latest hold or release event. A case is "held" only while that is the hold it was made for.
-    LEFT JOIN LATERAL (
-      SELECT e."created_at" AS "at", (e."data"->>'released') IS DISTINCT FROM 'true' AS "set" FROM "discover_events" e
-      WHERE e."item_id" = c."item_id" AND e."kind" = 'hold' ORDER BY e."created_at" DESC, e."id" DESC LIMIT 1
-    ) h ON true
     LEFT JOIN "discover_listings" l ON l."id" = c."listing_id"
     LEFT JOIN "discover_items" i ON i."id" = c."item_id"
     LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
@@ -152,15 +145,17 @@ export async function openCases(adminId: string, before?: number) {
     ORDER BY c."number" DESC LIMIT ${PAGE + 1}`;
   const cases = await Promise.all(rows.slice(0, PAGE).map(async (row) => {
     const source = row.reviewAt && !row.held ? await reviewHoldSource(row.itemId) : null;
-    return { ...row, held: row.held || source === 'orphan', source: source === 'orphan' ? null : source };
+    const gone = source && 'orphan' in source ? (source as { orphan: string[] }).orphan : [];
+    const orphan = gone.length ? orphanToken(gone) : null;
+    return { ...row, held: row.held || orphan !== null, orphan, source: source && !('orphan' in source) ? source : null };
   }));
   return { cases, next: rows.length > PAGE ? rows[PAGE - 1].number : null };
 }
 
 export type CaseAction = 'hold' | 'release' | 'close';
 
-/** What the admin's tab showed: the case's own marks and how many holds and releases the item had seen. */
-export type SeenCase = { reviewAt: Date | null; heldAt: Date | null; holdGen: number };
+/** What the admin's tab showed: the case's own marks, how many holds and releases the item had seen, and the orphan holds shown (if any). */
+export type SeenCase = { reviewAt: Date | null; heldAt: Date | null; holdGen: number; orphan: string | null };
 
 export async function handleCase(number: number, action: CaseAction, seen: SeenCase, adminId: string) {
   // The tab names the case as it read it. A case another admin held, closed or appealed since is not the same case, and neither is an item
@@ -170,13 +165,14 @@ export async function handleCase(number: number, action: CaseAction, seen: SeenC
   const found = await prisma.discoverCase.findFirst({ where, select: { listingId: true, itemId: true } });
   if (!found) throw notFound();
   const now = new Date();
-  // A hold made here is the hold the case is about: the case carries the time of that hold's own event.
-  const record = async (tx: Prisma.TransactionClient, hold?: { createdAt: Date }) => {
+  // A hold made here is the hold the case is about: the case carries its revision (how many holds and releases the item has had by then).
+  const record = async (tx: Prisma.TransactionClient) => {
+    const heldRev = action === 'hold' ? String(await tx.discoverEvent.count({ where: { itemId: found.itemId, kind: 'hold' } })) : undefined;
     const { count } = await tx.discoverCase.updateMany({
       where,
       data: {
         acknowledgedAt: now, handledBy: adminId, nextAlertAt: null,
-        ...(action === 'hold' ? { heldAt: hold?.createdAt ?? now } : { closedAt: now }),
+        ...(action === 'hold' ? { heldAt: now, heldRev } : { closedAt: now }),
       },
     });
     if (!count) throw notFound();
@@ -186,16 +182,21 @@ export async function handleCase(number: number, action: CaseAction, seen: SeenC
       // The reporter's reason and note are private. Send only the existing fixed policy code to the listing.
       await holdListing(found.listingId, 'policy', adminId, now, record, expectHoldCount(seen.holdGen));
     } else if (action === 'release') {
-      // Under the item's lock, before anything is written: the hold this tab looked at is the hold that is there now, and it is the hold this
-      // case is about. A case made for an earlier hold cannot lift a hold that replaced it, even from a tab that has just looked again.
-      const aboutThisHold: ExpectHold = async (tx, itemId) => {
-        await expectHoldCount(seen.holdGen)(tx, itemId);
-        const hold = await currentHold(tx, itemId);
-        if (hold && !(hold.set && seen.heldAt && hold.at.getTime() === seen.heldAt.getTime())) {
-          throw new DiscoverError('changed', 409, 'This case is about a hold that is not the hold there is now. Look again.');
+      // Under the item's lock, before anything is written, and for exactly what the queue showed. A case about the item's own hold lifts that
+      // hold and nothing else: it must still be the hold the case was made for (a case of a replaced hold cannot lift its replacement, even from
+      // a tab that has just looked again). A case about holds inherited from items that are gone lifts those, and only those, and only the ones
+      // the tab was shown.
+      const shown: ExpectHold = async (tx, itemId) => {
+        if (seen.orphan !== null) {
+          if (orphanToken(await orphanSources(tx, itemId)) !== seen.orphan) throw new DiscoverError('changed', 409, 'The holds that reach this item changed. Look again.');
+          return;
         }
+        await expectHoldCount(seen.holdGen)(tx, itemId);
+        const mine = await tx.discoverCase.findUnique({ where: { number }, select: { heldRev: true } });
+        const hold = await holdRevision(tx, itemId);
+        if (!mine?.heldRev || mine.heldRev !== hold) throw new DiscoverError('changed', 409, 'This case is about a hold that is not the hold there is now. Look again.');
       };
-      if (!seen.heldAt || !(await releaseHold(found.listingId, adminId, undefined, record, aboutThisHold))) throw notFound();
+      if (!seen.heldAt || !(await releaseHold(found.listingId, adminId, undefined, record, shown, seen.orphan !== null ? 'orphans' : 'own'))) throw notFound();
     } else {
       await record(prisma); // Closing a case never releases the item by itself.
     }

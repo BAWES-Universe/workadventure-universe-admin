@@ -14,7 +14,7 @@ jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => mock
 const url = '/api/admin/discover/cases';
 const row = {
   number: 8, title: 'Pixel Quiz', reason: 'scam', createdAt: '2026-12-17T09:00:00Z',
-  text: 'Private note', reporterId: 'made-up-id', held: false, reviewAt: null, heldAt: null, holdGen: 0,
+  text: 'Private note', reporterId: 'made-up-id', held: false, reviewAt: null, heldAt: null, holdGen: 0, orphan: null,
 };
 const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
 const route = '/admin/discover/cases';
@@ -51,10 +51,10 @@ describe('Pages on Discover', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Hold' }));
     const release = await screen.findByRole('button', { name: 'Release' });
     expect(screen.getByText(/Maker asked for a review/)).toBeTruthy();
-    expect(mockFetch.mock.calls[1]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'hold', number: 8, reviewAt: null, heldAt: null, holdGen: 0 }) }]);
+    expect(mockFetch.mock.calls[1]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'hold', number: 8, reviewAt: null, heldAt: null, holdGen: 0, orphan: null }) }]);
     fireEvent.click(release);
     expect(await screen.findByText('No open cases.')).toBeTruthy();
-    expect(mockFetch.mock.calls[3]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'release', number: 8, reviewAt, heldAt, holdGen: 1 }) }]);
+    expect(mockFetch.mock.calls[3]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'release', number: 8, reviewAt, heldAt, holdGen: 1, orphan: null }) }]);
   });
 
   it('shows no reason when the server redacted it, and reads the list again when the case changed under this tab', async () => {
@@ -88,7 +88,7 @@ describe('Pages on Discover', () => {
     expect(screen.getByText(source.id)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Release' }));
     expect(await screen.findByText('No open cases.')).toBeTruthy();
-    expect(mockFetch.mock.calls[1]).toEqual(['/api/admin/discover/listings/source-id/hold?holdGen=3', { method: 'DELETE' }]);
+    expect(mockFetch.mock.calls[1]).toEqual(['/api/admin/discover/listings/source-id/hold/3', { method: 'DELETE' }]);
   });
 
   it('reads the list again, with no error, when the hold the panel showed was replaced before Release', async () => {
@@ -102,8 +102,19 @@ describe('Pages on Discover', () => {
     // Back at the list, showing the hold as it is now; the next Release carries that one.
     fireEvent.click(await screen.findByRole('button', { name: source.shownTitle }));
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(mockFetch.mock.calls[1][0]).toBe('/api/admin/discover/listings/source-id/hold?holdGen=3');
+    expect(mockFetch.mock.calls[1][0]).toBe('/api/admin/discover/listings/source-id/hold/3');
     expect(mockFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('sends the orphaned holds it was shown with a Release of them', async () => {
+    const orphan = 'a'.repeat(24);
+    mockFetch.mockResolvedValueOnce(ok({ cases: [{ ...row, held: true, orphan, reviewAt: '2026-12-17T10:00:00.000Z', heldAt: '2026-12-17T10:00:00.000Z' }], next: null }))
+      .mockResolvedValueOnce(ok({ handled: true }))
+      .mockResolvedValueOnce(ok({ cases: [], next: null }));
+    render(<DiscoverCasesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Release' }));
+    expect(await screen.findByText('No open cases.')).toBeTruthy();
+    expect(JSON.parse(mockFetch.mock.calls[1][1].body)).toMatchObject({ action: 'release', orphan });
   });
 
   it('pages in Arabic, then drops the inbox immediately if a close is refused', async () => {
@@ -120,7 +131,7 @@ describe('Pages on Discover', () => {
       expect(mockFetch.mock.calls[1][0]).toBe(url + '?before=8');
       fireEvent.click(screen.getAllByRole('button', { name: 'إغلاق' })[1]);
       await waitFor(() => expect(mockReplace).toHaveBeenCalledWith('/admin'));
-      expect(JSON.parse(mockFetch.mock.calls[2][1].body)).toEqual({ action: 'close', number: 7, reviewAt: null, heldAt: null, holdGen: 0 });
+      expect(JSON.parse(mockFetch.mock.calls[2][1].body)).toEqual({ action: 'close', number: 7, reviewAt: null, heldAt: null, holdGen: 0, orphan: null });
       expect(screen.queryByText('Private note')).toBeNull();
     } finally {
       language.mockRestore();
