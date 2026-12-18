@@ -135,6 +135,14 @@ export async function openKeyForm(input: OpenKeyForm): Promise<{ id: string; rep
     throw new KeyFormError(400, 'unknown_service', 'Say which app');
   }
   const limits = await getBrickLimits();
+  // A setup a Brick wrote is never tried on Save, so the form is stored without its check: nothing in the form can send it, whichever version of Orbit
+  // reads the form. The check goes back on the stored app when the key is saved (`withDeclaredCheck`), where first use reads the statuses it declared.
+  let declaredCheck: Definition['check'];
+  if (definition.service === 'custom' && definition.check) {
+    declaredCheck = definition.check;
+    const { check: _check, ...rest } = definition;
+    definition = rest;
+  }
   const row = await prisma.appKeyRequest.create({
     data: {
       ownerId: input.ownerId,
@@ -142,6 +150,7 @@ export async function openKeyForm(input: OpenKeyForm): Promise<{ id: string; rep
       connectionId,
       definition: definition as object,
       definitionHash: hashDefinition(definition),
+      declaredCheck: declaredCheck ? (declaredCheck as object) : undefined,
       source,
       expiresAt: new Date(Date.now() + limits.keyFormMinutes * 60_000),
     },
@@ -156,6 +165,13 @@ const directKey = (service: string): string => `direct:${service}`;
 async function findExisting(ownerId: string, definition: Definition, db: Pick<typeof prisma, 'appConnection'> = prisma): Promise<AppConnection | null> {
   if (definition.service !== 'custom') return db.appConnection.findFirst({ where: { ownerId, kind: 'direct', catalogKey: directKey(definition.service) } });
   return db.appConnection.findFirst({ where: { ownerId, kind: 'direct', catalogKey: null, serverUrl: definition.origin } });
+}
+
+/** The definition to store on the app: the form's, with the check a Brick declared for it put back (see openKeyForm). */
+function withDeclaredCheck(definition: Definition, row: { declaredCheck: unknown }): Definition {
+  if (definition.service !== 'custom' || !row.declaredCheck) return definition;
+  const parsed = definitionSchema.safeParse({ ...definition, check: row.declaredCheck });
+  return parsed.success ? parsed.data : definition;
 }
 
 function readDefinition(row: { definition: unknown; definitionHash: string }): Definition {
@@ -250,7 +266,8 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   const typed = typeof input.key === 'string' ? input.key.trim() : input.key;
   if (!looksLikeAKey(typed)) throw new KeyFormError(400, 'invalid_key', 'That does not look like a key');
   const key = typed;
-  const definition = readDefinition(row);
+  // The app is stored with the check its Brick declared put back; the form itself never held it (openKeyForm)
+  const definition = withDeclaredCheck(readDefinition(row), row);
 
   // Prove the key with the definition's own non-changing request. A key the service refuses costs a try.
   // Only for a shipped service, whose check we tested ourselves. A setup a Brick wrote describes its own check, so nothing is sent on Save for it:

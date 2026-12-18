@@ -1813,6 +1813,9 @@ model AppKeyRequest {
   connectionId   String?  @map("connection_id")
   definition     Json
   definitionHash String   @map("definition_hash") @db.VarChar(64)
+  // The "not this key" check a Brick wrote for a setup it made. It is kept here, never in `definition`, so the form's own definition holds no
+  // check to send: whichever version of Orbit reads the form finds nothing to send on Save. It goes back onto the stored app when the key is saved.
+  declaredCheck  Json?    @map("declared_check")
   // Where a Brick read the service's docs, for the line "Setup prepared from ..."
   source         String?  @db.VarChar(255)
   // Keys the service refused. Tries in flight are `reservedTries`, held only for as long as a call can take (`reservedAt`), then they lapse.

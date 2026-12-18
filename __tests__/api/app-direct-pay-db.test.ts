@@ -2060,6 +2060,28 @@ run('payments for pages, in a real database', () => {
         expect((await orders(artifactId)).find((row) => row.intentId === refused)).toMatchObject({ status: 'not_paid' });
       });
 
+      it('keeps an order whose first try got no answer when the retry meets a refused key: the payment may exist, and closing it would lose its checkout link', async () => {
+        const { artifactId } = await pending();
+        const code = word();
+        const intentId = wish();
+        mockSend.current = () => {
+          throw new GuardError('timeout', 'no answer');
+        };
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        const first = (await orders(artifactId)).find((row) => row.intentId === intentId)!;
+        await prisma.appPageOrder.update({ where: { id: first.id }, data: { createdAt: new Date(Date.now() - 120_000), checkedAt: new Date(Date.now() - 120_000) } });
+        gateway({ createStatus: 401 });
+        const retried = await begin(artifactId, intentId, code);
+        expect(retried).toMatchObject({ status: 'unavailable', unsure: true });
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+        expect((await prisma.appPageOrderEvent.findMany({ where: { orderId: first.id } })).map((line) => line.reason)).toContain('start_key_refused_after_unsure');
+        // A working key saved later carries the SAME order on to its checkout
+        await prisma.appPageOrder.update({ where: { id: first.id }, data: { checkedAt: new Date(Date.now() - 120_000) } });
+        const sent = gateway();
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'ok', orderId: first.id });
+        expect(POSTS(sent)).toHaveLength(1);
+      });
+
       it('a start that failed quickly can be carried on a few seconds later, not after a whole start time, and by one request only', async () => {
         const { artifactId } = await pending();
         const code = word();

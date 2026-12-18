@@ -493,6 +493,9 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
   return runStart(order, { connection, definition, payment, origin }, { checkedAt: null }, deps);
 }
 
+/** Why an order was left open at its start because the service may have made the payment (see `unsure` in runStart). */
+const UNSURE_START_REASONS = ['start_unsure', 'start_service_trouble', 'start_unusable_answer', 'start_unreadable_answer', 'start_key_refused_after_unsure'] as const;
+
 type StartingOrder = { id: string; amountMinor: number; currency: string; mode: string | null; description: string | null };
 
 /**
@@ -571,6 +574,10 @@ async function runStart(
   if (answer.redirected || answer.truncated) return unsure('start_unusable_answer');
   if (answer.status === 401 || answer.status === 403) {
     await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, startedAt).catch(() => undefined);
+    // An earlier try at this order may have made the payment (it got no usable answer), and a key that is refused now cannot tell us: the order is kept,
+    // as for any other unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
+    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, reason: { in: [...UNSURE_START_REASONS] } } }).catch(() => 0);
+    if (earlier > 0) return unsure('start_key_refused_after_unsure');
     return fail('not_paid', 'start_key_refused');
   }
   // The service had trouble (or asked to try again): it may have made the payment before it did
