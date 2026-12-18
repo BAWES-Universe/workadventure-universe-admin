@@ -2,7 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { REPORT_STATES, reportProblem, setReportState } from '@/lib/brick-reports';
+import { VERSION, issuePreview } from '@/lib/report-codes';
+import { verifiedReportIssue } from '@/lib/report-issue';
+import { reportProblem, setReportState } from '@/lib/brick-reports';
 
 export const runtime = 'nodejs';
 
@@ -10,7 +12,7 @@ type Params = { params: Promise<{ id: string }> };
 
 const forbidden = () => NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
 
-/** GET /api/admin/brick-reports/:id - one problem: its counts, why it ranks where it does, and two notes picked at random. Super admins only. */
+/** GET /api/admin/brick-reports/:id - one problem: its counts, why it ranks where it does, and product-only occurrences. Super admins only. */
 export async function GET(request: NextRequest, { params }: Params) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return forbidden();
@@ -19,13 +21,19 @@ export async function GET(request: NextRequest, { params }: Params) {
     const problem = await reportProblem(id);
     if (!problem) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     return NextResponse.json(problem, { headers: { 'Cache-Control': 'no-store' } });
-  } catch (error) {
-    console.error('[Brick reports] Could not read a problem:', error instanceof Error ? error.message : 'unknown');
+  } catch {
+    console.error('[Brick reports] read_failed');
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
 
-const patchSchema = z.object({ state: z.enum(REPORT_STATES) }).strict();
+// A move of a case from before the cases of this change (an earlier report: no code) is just { state }, as it always was; the issue and the release
+// are what a case of this change needs.
+const patchSchema = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('new') }).strict(),
+  z.object({ state: z.literal('working'), issue: z.string().optional() }).strict(),
+  z.object({ state: z.literal('fixed'), release: z.string().regex(VERSION).optional(), since: z.string().datetime().optional() }).strict(),
+]);
 
 /** PATCH /api/admin/brick-reports/:id { state } - moves a problem to New, Working on or Fixed. Super admins only. */
 export async function PATCH(request: NextRequest, { params }: Params) {
@@ -41,10 +49,23 @@ export async function PATCH(request: NextRequest, { params }: Params) {
   const body = patchSchema.safeParse(raw);
   if (!body.success) return NextResponse.json({ error: 'Invalid body' }, { status: 400 });
   try {
-    if (!(await setReportState(id, body.data.state))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    const problem = await reportProblem(id);
+    if (!problem) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    const patch = body.data;
+    const invalid = () => NextResponse.json({ error: 'Evidence required' }, { status: 409 });
+    // An earlier report (no code) moves as it always did: any tab to any tab, with no issue and no release. The issue match and the steps are for the cases this change makes.
+    const earlier = problem.code === null;
+    const release = patch.state === 'fixed' && patch.release ? 'v' + patch.release.replace(/^v/, '') : undefined;
+    if (!earlier) {
+      if (patch.state === 'working' && (!patch.issue || problem.state !== 'new' || !(await verifiedReportIssue(user.id, patch.issue, issuePreview(problem).title)))) return invalid();
+      // Mark fixed carries the working state the operator read: another operator's move to New and a new issue since is a different state
+      if (patch.state === 'fixed' && (!release || problem.state !== 'working' || !problem.issue || !patch.since || !problem.stateAt || new Date(patch.since).getTime() !== new Date(problem.stateAt).getTime())) return invalid();
+    }
+    const evidence = patch.state === 'fixed' ? (release ? { release, ...(patch.since ? { since: new Date(patch.since) } : {}) } : undefined) : patch.state === 'working' && !earlier ? { issue: patch.issue } : undefined;
+    if (!(await setReportState(id, patch.state, new Date(), evidence, earlier))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     return NextResponse.json({ state: body.data.state });
-  } catch (error) {
-    console.error('[Brick reports] Could not move a problem:', error instanceof Error ? error.message : 'unknown');
+  } catch {
+    console.error('[Brick reports] Could not move a problem');
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

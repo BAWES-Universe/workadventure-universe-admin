@@ -35,3 +35,13 @@
 .quote { margin: 0; padding-inline-start: 9px; border-inline-start: 2px solid hsl(var(--border)); font-size: 13px; color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
 .note { font-size: 12px; color: hsl(var(--muted-foreground)); }
 .btns { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.summary b { color: hsl(var(--foreground)); }
+.trend { display: flex; gap: 3px; align-items: end; height: 30px; }
+.trend i { display: block; min-height: 2px; width: 7px; border-radius: 3px; background: var(--brand-purple); }
+.editor { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.editor input { background: transparent; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 8px; min-width: 0; flex: 1; }
+.block pre, .block code { overflow-wrap: anywhere; white-space: pre-wrap; direction: ltr; }
+.block a { text-decoration: underline; }
+.block summary { cursor: pointer; }

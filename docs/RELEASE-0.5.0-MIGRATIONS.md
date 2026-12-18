@@ -395,7 +395,10 @@ the statements it sends keep working against the new columns, which are all null
 246. `20261217080000_check_item_actions`
 247. `20261217090000_daily_publishing`
 248. `20261217100000_brick_usage_requests`
+249. `20261218120000_brick_report_cases`
 <!-- migrations:end -->
+
+**Brick reports, old and new Orbit side by side (`20261218120000_brick_report_cases`).** A case of the new kind (it has a code) is Fixed only with the issue and the release that were checked. Only the new Orbit asks for that, so the database holds the rule: a check on `brick_report_problems` refuses `fixed` for a coded case without both, and an older Orbit that moves a coded case by state alone gets an error, not a silent Fixed. If an older Orbit confirms a note's receipt it stamps the delivery only, and never takes a fixed problem back to New: the new Orbit does it the next time that problem is read (a status, words or receipt call of that note), for every note delivered after the fix was marked. A fix notice goes only for the release the bot service says it is running when it asks: a poll from an older release, or one that names none, gets none, and a fix its release no longer has stops being marked live. Matrix keeps one message for one transaction key within one chat only: the notice for one owner is sent again with the same key if its confirmation is lost, and if the Brick that sends it changes between tries (a note was taken back) it can reach the owner's other chat too. The operator page says "sent again if its confirmation is lost" for that reason.
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
 

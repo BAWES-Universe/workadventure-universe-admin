@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
+import { reasonsFor } from '@/lib/report-codes';
 import { OPERATION_PATTERN, REPORT_AREAS, REPORT_EFFECTS, REPORT_FAILURES, REPORT_KINDS, recordReportNote } from '@/lib/brick-reports';
 
 export const runtime = 'nodejs';
@@ -24,6 +25,7 @@ const bodySchema = z
     appConnectionId: z.string().uuid().optional(),
     failure: z.enum(REPORT_FAILURES),
     retried: z.boolean(),
+    code: z.string().optional(),
     /** Words the Brick drafted with the person, only when they asked: cleaned and answered back as `wordsPreview`, never kept. */
     draftWords: z.string().max(1200).optional(),
     effect: z.enum(REPORT_EFFECTS),
@@ -36,7 +38,8 @@ const bodySchema = z
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .refine((note) => note.code === undefined || reasonsFor(note.operation, note.failure).includes(note.code));
 
 /**
  * POST /api/bricks/reports - a Brick's note to the Universe team (mock "Brick reports inbox"): a step failed, it can't do something, it got
@@ -51,7 +54,7 @@ export async function POST(request: NextRequest) {
     const body = await readBody(request, bodySchema);
     if (body.response) return body.response;
     const { botId, personKey, ref, kind, area, operation, appConnectionId, failure, retried, draftWords, effect, context } = body.data;
-    const outcome = await recordReportNote({ botId, personKey: personKey ?? null, ref, kind, area, operation, appConnectionId: appConnectionId ?? null, failure, retried, draftWords, effect, context: context ?? null });
+    const outcome = await recordReportNote({ code: body.data.code, botId, personKey: personKey ?? null, ref, kind, area, operation, appConnectionId: appConnectionId ?? null, failure, retried, draftWords, effect, context: context ?? null });
     return json(request, outcome);
   });
 }

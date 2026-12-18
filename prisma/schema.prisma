@@ -2054,7 +2054,13 @@ model BrickReportProblem {
   lastSeenAt  DateTime          @default(now()) @map("last_seen_at")
   notes       BrickReportNote[]
 
-  @@unique([kind, area, operation, failure])
+  // Empty on historical groups without a reason.
+  code        String @default("")
+  issue       String?
+  release     String?
+  liveAt      DateTime? @map("live_at")
+
+  @@unique([kind, area, operation, failure, code])
   @@index([state])
   @@map("brick_report_problems")
 }
@@ -2102,6 +2108,12 @@ model BrickReportNote {
   // The day (UTC) it was sent: a Brick sends at most so many a day
   day          DateTime            @db.Date
   createdAt    DateTime            @default(now()) @map("created_at")
+
+  code          String?
+  eventKey      String? @unique @map("event_key")
+  eventLease    DateTime? @map("event_lease")
+  sentryEventId String? @unique @map("sentry_event_id")
+  ownerHash     String? @map("owner_hash")
 
   @@unique([botId, ref])
   @@index([problemId, createdAt])
@@ -5398,4 +5410,13 @@ model ArtifactRender {
   lastVerifiedNonOwnerRenderAt DateTime? @map("last_verified_non_owner_render_at")
 
   @@map("artifact_renders")
+}
+
+// The transaction key is specific to one problem, release and owner. No address or message is persisted.
+model BrickReportNotice {
+  key String @id
+  lease DateTime
+  sentAt DateTime? @map("sent_at")
+
+  @@map("brick_report_notices")
 }
