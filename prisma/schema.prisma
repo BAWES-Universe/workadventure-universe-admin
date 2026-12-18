@@ -5426,7 +5426,7 @@ model DiscoverCase {
   nextAlertAt    DateTime? @default(now()) @map("next_alert_at")
   alertedAt      DateTime? @map("alerted_at")
   heldAt         DateTime? @map("held_at")
-  heldRev        String?   @map("held_rev") @db.VarChar(200)
+  heldRev        String?   @map("held_rev")
   reviewAt       DateTime? @map("review_at")
   acknowledgedAt DateTime? @map("acknowledged_at")
   handledBy      String?   @map("handled_by")

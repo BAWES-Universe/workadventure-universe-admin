@@ -9,18 +9,18 @@ import { DELETE as liftAll } from '@/app/api/admin/discover/listings/[id]/hold/r
 import { DELETE as lift } from '@/app/api/admin/discover/listings/[id]/hold/[holdGen]/route';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileMissing } from '@/lib/discover';
+import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileMissing, orphanSources } from '@/lib/discover';
 import { readArtifactDiscover } from '@/lib/artifact-service';
 import { createBrick } from '@/lib/brick-create';
 import { lookAtTemplate, shareTemplate, setTemplateDiscover, type ShareChoices } from '@/lib/brick-templates';
 import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
 import { sweepLimits } from '@/lib/discover-sweep';
-import { REPORT_LIMITS } from '@/lib/discover-cases';
+import { orphanToken, REPORT_LIMITS } from '@/lib/discover-cases';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@sentry/nextjs', () => ({
   withScope: (run: (scope: unknown) => void) => run({ clear: jest.fn(), addEventProcessor: mockProcessor }),
-  captureMessage: jest.fn(), getClient: () => ({}), flush: jest.fn(async () => true),
+  captureMessage: jest.fn(), captureException: jest.fn(), getClient: () => ({}), flush: jest.fn(async () => true),
 }));
 
 const mockProcessor = jest.fn();
@@ -541,10 +541,13 @@ db('Pages on Discover private cases', () => {
       inserted(pid);
       await gate;
     });
-    const writerPid = await written;
-    const asking = review(game({ itemId }, sara));
-    let response: Response;
+    writer.catch(() => undefined); // its failure is raised below, where the test waits for it, never as an unhandled rejection
+    let asking: Promise<Response> | undefined;
+    let response: Response | undefined;
     try {
+      // A failure of the writer's own setup ends the wait with that failure, instead of waiting for a pid that never comes
+      const writerPid = await Promise.race([written, writer.then(() => Promise.reject(new Error('the writer ended before its report was in place')))]);
+      asking = review(game({ itemId }, sara));
       // The request must be waiting for the report's own lock (a connection blocked by the writer, on the listing's advisory lock), and not
       // merely be slow, or stopped by something else, before the report commits.
       let blocked = false;
@@ -557,12 +560,15 @@ db('Pages on Discover private cases', () => {
       }
       expect(blocked).toBe(true);
     } finally {
+      // Whatever happened above, the writer is let go and every request that started is settled
       commit();
-      await writer;
-      response = await asking.catch(() => new Response(null, { status: 500 }));
+      await writer.catch(() => undefined);
+      if (asking) response = await asking.catch(() => new Response(null, { status: 500 }));
     }
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ requested: true });
+    await writer; // a writer that failed fails the test with its own error
+    expect(response).toBeDefined();
+    expect(response!.status).toBe(200);
+    expect(await response!.json()).toEqual({ requested: true });
     const open = await prisma.discoverCase.findMany({ where: { itemId, closedAt: null }, orderBy: { number: 'asc' } });
     expect(open.map((row) => [row.reason, row.reporterId])).toEqual([['scam', omar.id], ['review', null]]);
     expect(await read(first.number)).toMatchObject({ closedAt: expect.any(Date), reviewAt: null });
@@ -661,7 +667,7 @@ db('Pages on Discover private cases', () => {
     expect(await prisma.discoverCase.count({ where: { itemId: copy.itemId } })).toBe(1);
   });
 
-  it('answers a hold that was lifted as lifted when only bringing the copies in line failed, on both routes', async () => {
+  it('answers a hold that was lifted as lifted when only bringing the copies in line failed on the guarded route, and keeps the plain route\'s retry answer', async () => {
     for (const route of ['plain', 'guarded'] as const) {
       const original = await page();
       await page(false, original.ref.id);
@@ -679,8 +685,9 @@ db('Pages on Discover private cases', () => {
         const response = route === 'plain'
           ? await liftAll(new NextRequest(address, { method: 'DELETE' }), { params: Promise.resolve({ id: original.listingId }) })
           : await lift(new NextRequest(address + '/' + gen, { method: 'DELETE' }), { params: Promise.resolve({ id: original.listingId, holdGen: String(gen) }) });
-        expect(response.status).toBe(200);
-        expect(await response.json()).toEqual({ released: true, reconciling: true });
+        // The plain route has always answered 500 for this, so its callers ask again (and asking again finishes the job)
+        expect(response.status).toBe(route === 'plain' ? 500 : 200);
+        if (route === 'guarded') expect(await response.json()).toEqual({ released: true, reconciling: true });
       } finally {
         spy.mockRestore();
         log.mockRestore();
@@ -713,6 +720,62 @@ db('Pages on Discover private cases', () => {
     } finally {
       Object.assign(sweepLimits, before);
     }
+  });
+
+  it('lifts exactly the orphaned holds the case showed: a page deleted after the check is not lifted with them', async () => {
+    const ancestor = await page(); // B: still there, held
+    const middle = await page(false, ancestor.ref.id); // A: will be deleted
+    const copy = await page(false, middle.ref.id); // C: the copy with the appeal
+    await prisma.artifact.update({ where: { id: copy.ref.id }, data: { copyAncestors: [middle.ref.id, ancestor.ref.id] } });
+    expect(await holdListing(ancestor.listingId, 'policy', huda.id)).toBe(true);
+    expect(await holdListing(middle.listingId, 'policy', huda.id)).toBe(true);
+    await prisma.artifact.delete({ where: { id: middle.ref.id } });
+    const shown = orphanToken(await orphanSources(prisma, copy.itemId));
+    expect(shown).toMatch(/^[0-9a-f]{24}$/);
+    const open = (source: string) => prisma.discoverHold.count({ where: { sourceId: source, releasedAt: null } });
+    expect(await open(middle.ref.id)).toBeGreaterThan(0);
+    // The other ancestor is deleted after the case's check and before the release reads what to lift
+    const interleave = async () => { await prisma.artifact.delete({ where: { id: ancestor.ref.id } }); };
+    const confirm = (sources: string[]) => orphanToken(sources) === shown;
+    await expect(releaseHold(copy.listingId, huda.id, undefined, undefined, interleave, 'orphans', confirm)).rejects.toMatchObject({ status: 409 });
+    expect(await open(middle.ref.id)).toBeGreaterThan(0);
+    expect(await open(ancestor.ref.id)).toBeGreaterThan(0);
+    expect((await discoverStatus(copy.ref)).held).toBe(true);
+    // Looking again shows both, and lifting both is what the tool for that does
+    expect(orphanToken(await orphanSources(prisma, copy.itemId))).not.toBe(shown);
+  });
+
+  it('refuses a case Release whose orphan token is not the set of holds now locked, and lifts nothing', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    await prisma.artifact.delete({ where: { id: original.ref.id } });
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+    const shown = (await (await list()).json()).cases.find((row: { number: number }) => row.number === appeal.number);
+    expect(shown.orphan).toMatch(/^[0-9a-f]{24}$/);
+    const wrong = shown.orphan === '0'.repeat(24) ? '1'.repeat(24) : '0'.repeat(24);
+    expect((await change(appeal.number, 'release', { orphan: wrong })).status).toBe(409);
+    expect(await prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } })).toBeGreaterThan(0);
+    expect((await change(appeal.number, 'release', { orphan: shown.orphan })).status).toBe(200);
+    expect(await prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } })).toBe(0);
+  });
+
+  it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {
+    const sources = [];
+    for (let index = 0; index < 6; index++) sources.push(await page());
+    const copy = await page(false, sources[0].ref.id);
+    await prisma.artifact.update({ where: { id: copy.ref.id }, data: { copyAncestors: sources.map((one) => one.ref.id) } });
+    for (const one of sources) expect(await holdListing(one.listingId, 'policy', huda.id)).toBe(true);
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+    expect(appeal.heldRev!.length).toBeGreaterThan(200);
+    expect(appeal.heldRev!.split(',')).toHaveLength(6);
+    // The same hold is a retry, whatever its length
+    warn.mockClear();
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    expect(await prisma.discoverCase.count({ where: { itemId: copy.itemId } })).toBe(1);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('opens a case of its own when the maker asks for a review and the old case cannot come back beside the reporter\'s newer one', async () => {

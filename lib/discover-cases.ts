@@ -196,7 +196,7 @@ export async function handleCase(number: number, action: CaseAction, seen: SeenC
         const hold = await holdRevision(tx, itemId);
         if (!mine?.heldRev || mine.heldRev !== hold) throw new DiscoverError('changed', 409, 'This case is about a hold that is not the hold there is now. Look again.');
       };
-      if (!seen.heldAt || !(await releaseHold(found.listingId, adminId, undefined, record, shown, seen.orphan !== null ? 'orphans' : 'own'))) throw notFound();
+      if (!seen.heldAt || !(await releaseHold(found.listingId, adminId, undefined, record, shown, seen.orphan !== null ? 'orphans' : 'own', seen.orphan !== null ? (sources) => orphanToken(sources) === seen.orphan : undefined))) throw notFound();
     } else {
       await record(prisma); // Closing a case never releases the item by itself.
     }

@@ -1272,7 +1272,7 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
  * lifts the hold that original left behind (the only way to lift it). Items the hold reached (copies, same-content Bricks) are brought in line
  * too, whatever this call answers, so asking again after a failure finishes the job.
  */
-export async function releaseHold(listingId: string, adminId: string, askedNow?: Date, record?: RecordCaseAction, expect?: ExpectHold, scope: ReleaseScope = 'both'): Promise<boolean> {
+export async function releaseHold(listingId: string, adminId: string, askedNow?: Date, record?: RecordCaseAction, expect?: ExpectHold, scope: ReleaseScope = 'both', confirmOrphans?: ConfirmOrphans): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
   const ref = refOf(found.item);
@@ -1284,7 +1284,7 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
   let released: boolean | null = null;
   for (let attempt = 0; released === null; attempt++) {
     try {
-      released = await releaseOnce(ref, listingId, adminId, askedNow, widened, liftedRows, (at) => (releasedAt = at), record, expect, scope);
+      released = await releaseOnce(ref, listingId, adminId, askedNow, widened, liftedRows, (at) => (releasedAt = at), record, expect, scope, confirmOrphans);
     } catch (error) {
       if (!(error instanceof WidenRelease)) throw error;
       if (attempt >= 4) throw new DiscoverError('busy', 409, 'Holds are being changed at this moment: try again.');
@@ -1301,6 +1301,8 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
 /** Thrown inside a release when the rows it took are not all the holds of items that are gone: the step is written again with these sources taken too. */
 /** What a release lifts: the item's own hold, the holds that reach it from items that are gone, or (the listing tool, a recovery) both. */
 export type ReleaseScope = 'own' | 'orphans' | 'both';
+/** Says whether these (sorted) sources are exactly the orphaned holds the caller was shown: asked of the set that is locked and about to be lifted. */
+export type ConfirmOrphans = (sources: string[]) => boolean;
 
 class WidenRelease extends Error {
   constructor(public sources: string[]) {
@@ -1308,7 +1310,7 @@ class WidenRelease extends Error {
   }
 }
 
-async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, askedNow: Date | undefined, widened: string[], liftedRows: Array<{ kind: string; key: string }>, settled: (at: Date) => void, record?: RecordCaseAction, expect?: ExpectHold, scope: ReleaseScope = 'both'): Promise<boolean> {
+async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, askedNow: Date | undefined, widened: string[], liftedRows: Array<{ kind: string; key: string }>, settled: (at: Date) => void, record?: RecordCaseAction, expect?: ExpectHold, scope: ReleaseScope = 'both', confirmOrphans?: ConfirmOrphans): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     liftedRows.length = 0;
     await lockSubject(tx, ref);
@@ -1337,6 +1339,9 @@ async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, ask
     const orphans = scope === 'own' ? [] : await orphansOf();
     const gone = [...new Set(orphans.map((row) => row.sourceId))];
     if (gone.some((source) => !taken.includes(source))) throw new WidenRelease(gone);
+    // What is lifted is what the caller was shown, judged on the very rows that are held now (a page deleted since the caller looked has joined
+    // the set, and it is not theirs to lift): nothing is written and the caller looks again
+    if (confirmOrphans && !confirmOrphans([...gone].sort())) throw new DiscoverError('changed', 409, 'The holds that reach this item changed. Look again.');
     // Nothing of this item's own to clear and nothing left that an item that is gone left behind: nothing is released, the clock does not
     // move and no release is logged
     if (!own && orphans.length === 0 && (scope === 'orphans' || !listing.heldReason)) return false;

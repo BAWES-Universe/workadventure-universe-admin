@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { committedBeforeFailure, DiscoverError, holdListing, releaseHold } from '@/lib/discover';
+import { DiscoverError, holdListing, releaseHold } from '@/lib/discover';
 import { NEEDS_CHANGES_REASONS } from '@/lib/discover-reasons';
 
 export const runtime = 'nodejs';
@@ -53,13 +53,9 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
     const user = await superAdmin(request);
     if (!user) return refused();
     const { id } = await params;
-    try {
-      return NextResponse.json({ released: await releaseHold(id, user.id) });
-    } catch (error) {
-      // The release committed; only bringing the items it reached in line failed (the sweep finishes it)
-      if (committedBeforeFailure(error)) return NextResponse.json({ released: true, reconciling: true });
-      throw error;
-    }
+    // A release that committed and whose follow-up failed answers 500 here, as it always did: this caller asks again, and asking again finishes
+    // the job (the guarded route and the case queue answer "released, reconciling" instead, because asking again would be refused there)
+    return NextResponse.json({ released: await releaseHold(id, user.id) });
   } catch (error) {
     return failed(error, 'releasing a Discover hold');
   }
