@@ -27,10 +27,12 @@ export async function GET(request: NextRequest, { params }: Params) {
   }
 }
 
+// A move of a case from before the cases of this change (an earlier report: no code) is just { state }, as it always was; the issue and the release
+// are what a case of this change needs.
 const patchSchema = z.discriminatedUnion('state', [
   z.object({ state: z.literal('new') }).strict(),
-  z.object({ state: z.literal('working'), issue: z.string() }).strict(),
-  z.object({ state: z.literal('fixed'), release: z.string().regex(VERSION) }).strict(),
+  z.object({ state: z.literal('working'), issue: z.string().optional() }).strict(),
+  z.object({ state: z.literal('fixed'), release: z.string().regex(VERSION).optional() }).strict(),
 ]);
 
 /** PATCH /api/admin/brick-reports/:id { state } - moves a problem to New, Working on or Fixed. Super admins only. */
@@ -51,10 +53,15 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     if (!problem) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     const patch = body.data;
     const invalid = () => NextResponse.json({ error: 'Evidence required' }, { status: 409 });
-    if (patch.state === 'working' && (problem.state !== 'new' || !(await verifiedReportIssue(user.id, patch.issue, issuePreview(problem).title)))) return invalid();
-    if (patch.state === 'fixed' && (problem.state !== 'working' || !problem.issue)) return invalid();
-    const evidence = patch.state === 'fixed' ? { release: 'v' + patch.release.replace(/^v/,'') } : patch.state === 'working' ? { issue: patch.issue } : undefined;
-    if (!(await setReportState(id, patch.state, new Date(), evidence))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    // An earlier report (no code) moves as it always did: any tab to any tab, with no issue and no release. The issue match and the steps are for the cases this change makes.
+    const earlier = problem.code === null;
+    const release = patch.state === 'fixed' && patch.release ? 'v' + patch.release.replace(/^v/, '') : undefined;
+    if (!earlier) {
+      if (patch.state === 'working' && (!patch.issue || problem.state !== 'new' || !(await verifiedReportIssue(user.id, patch.issue, issuePreview(problem).title)))) return invalid();
+      if (patch.state === 'fixed' && (!release || problem.state !== 'working' || !problem.issue)) return invalid();
+    }
+    const evidence = patch.state === 'fixed' ? (release ? { release } : undefined) : patch.state === 'working' && !earlier ? { issue: patch.issue } : undefined;
+    if (!(await setReportState(id, patch.state, new Date(), evidence, earlier))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     return NextResponse.json({ state: body.data.state });
   } catch {
     console.error('[Brick reports] Could not move a problem');

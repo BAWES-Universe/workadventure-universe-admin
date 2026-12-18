@@ -22,6 +22,16 @@ export function reasonsFor(operation: string, failure: string): string[] {
 }
 
 export const VERSION = /^v?\d+\.\d+\.\d+$/;
+
+/** Whether `running` is the same release as `fix` or a later one (both are major.minor.patch, with or without the v). */
+export function versionAtLeast(running: string, fix: string): boolean {
+  const parts = (version: string) => version.replace(/^v/, '').split('.').map(Number);
+  const [a, b] = [parts(running), parts(fix)];
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return true;
+}
 export const EVENT_KEY = /^[0-9a-f]{32}$/;
 
 export const REPORT_REPO = 'BAWES-Universe/workadventure-universe';

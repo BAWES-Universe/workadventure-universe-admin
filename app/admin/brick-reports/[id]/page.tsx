@@ -61,7 +61,7 @@ export default function BrickReportPage() {
       const response = await authenticatedFetch(`/api/admin/brick-reports/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: to, ...(to === 'working' ? { issue } : to === 'fixed' ? { release } : {}) }),
+        body: JSON.stringify({ state: to, ...(problem?.code === null ? {} : to === 'working' ? { issue } : to === 'fixed' ? { release } : {}) }),
       });
       if (!response.ok) throw new Error('move');
       setPreview(false);
@@ -78,6 +78,8 @@ export default function BrickReportPage() {
   if (state === 'gone') return <EmptyCard kind="bot" title={ar ? 'سُحبت البلاغات' : 'Reports withdrawn'} text="" href="/admin/brick-reports" action={title} />;
   if (state === 'loading' || !problem) return <LoadingRows label={title} rows={3} />;
   const draft = issuePreview(problem);
+  // An earlier report (no code) moves as it always did: Working on it, Mark fixed, Back to New, with no issue or release
+  const earlier = problem.code === null;
   return (
     <div lang={ar ? 'ar-SA' : 'en-US'} dir={ar ? 'rtl' : 'ltr'} className="grid min-w-0 gap-1" data-testid="brick-report-page">
       <section className={styles.block}>
@@ -92,10 +94,12 @@ export default function BrickReportPage() {
       </section>
       <section className={styles.block}>
         <div className={styles.btns}>
-          {problem.state === 'new' && <button type="button" className={styles.tab} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => setPreview(!preview)}>{ar ? 'فتح مهمة' : 'Open an issue'}</button>}
+          {problem.state === 'new' && !earlier && <button type="button" className={styles.tab} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => setPreview(!preview)}>{ar ? 'فتح مهمة' : 'Open an issue'}</button>}
           <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => setCopied(true)).catch(() => setMoveFailed(true))}>
             {copied ? ar ? 'تم النسخ' : 'Copied' : ar ? 'نسخ للمساعد' : 'Copy for an agent'}
           </button>
+          {earlier && problem.state === 'new' && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-earlier-working" onClick={() => void move('working')}>{ar ? 'قيد العمل' : 'Working on it'}</button>}
+          {earlier && problem.state !== 'fixed' && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-earlier-fixed" onClick={() => void move('fixed')}>{ar ? 'تم الإصلاح' : 'Mark fixed'}</button>}
           {problem.state !== 'new' && <button type="button" disabled={moving} className={styles.tab} onClick={() => void move('new')}>{ar ? 'إعادة إلى جديد' : 'Back to New'}</button>}
         </div>
         {preview && <div className="grid gap-2" data-testid="brick-report-preview">
@@ -107,7 +111,7 @@ export default function BrickReportPage() {
             <button disabled={moving} className={styles.tab}>{ar ? 'تحقق واربط' : 'Verify and link'}</button>
           </form>
         </div>}
-        {problem.state === 'working' && <>
+        {problem.state === 'working' && !earlier && <>
           <p>{ar ? 'يتلقى كل مالك إشعارًا واحدًا بعد التأكد من توفر الإصلاح.' : 'Each reporting owner gets one message once the fix is live.'}</p>
           <form className={styles.editor} onSubmit={(e) => { e.preventDefault(); void move('fixed'); }}>
             <label htmlFor="release">{ar ? 'إصدار الإصلاح' : 'Fix release'}</label>

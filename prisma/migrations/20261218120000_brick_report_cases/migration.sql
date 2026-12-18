@@ -1,4 +1,5 @@
 SET lock_timeout = '5s';
+BEGIN;
 ALTER TABLE "brick_report_problems" ADD COLUMN "code" TEXT NOT NULL DEFAULT '',
     ADD COLUMN "issue" TEXT, ADD COLUMN "release" TEXT, ADD COLUMN "live_at" TIMESTAMP(3);
 CREATE UNIQUE INDEX "brick_report_problems_kind_area_operation_failure_code_key"
@@ -13,4 +14,5 @@ CREATE TABLE "brick_report_notices" (
   "lease" TIMESTAMP(3) NOT NULL,
   "sent_at" TIMESTAMP(3)
 );
+COMMIT;
 RESET lock_timeout;

@@ -153,6 +153,28 @@ describe('one problem', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'working', issue }) }));
   });
 
+  it('moves an earlier report as it always did: Working on it and Mark fixed, with no issue and no release', async () => {
+    let state: ProblemRow['state'] = 'new';
+    fetchMock.mockImplementation((_url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'PATCH') {
+        state = JSON.parse(init.body ?? '{}').state;
+        return ok({ state });
+      }
+      return ok(detail({ state, code: null, operation: 'none' }));
+    });
+    render(<BrickReportPage />);
+    expect(await screen.findByText('Earlier report')).toBeTruthy();
+    expect(screen.queryByTestId('brick-report-preview-trigger')).toBeNull();
+    fireEvent.click(screen.getByTestId('brick-report-earlier-working'));
+    await waitFor(() => expect(screen.getByText('Working on')).toBeTruthy());
+    expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'working' }) }));
+    // Working on goes to Fixed with one tap: no release form for an earlier report
+    expect(screen.queryByLabelText('Fix release')).toBeNull();
+    fireEvent.click(screen.getByTestId('brick-report-earlier-fixed'));
+    await waitFor(() => expect(screen.getByText('Fixed')).toBeTruthy());
+    expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'fixed' }) }));
+  });
+
   it('a problem with no notes left says so', async () => {
     fetchMock.mockImplementation(() => ok({ error: 'Not found' }, 404));
     render(<BrickReportPage />);

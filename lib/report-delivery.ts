@@ -1,6 +1,6 @@
 import { prisma } from './db';
 import { RECEIPT_WAIT_MS, type ReportEffect } from './brick-reports';
-import { EVENT_KEY, VERSION, reportTool, reasonsFor } from './report-codes';
+import { EVENT_KEY, VERSION, reportTool, reasonsFor, versionAtLeast } from './report-codes';
 
 const active = { takenBackAt: null, deliveredAt: { not: null } };
 
@@ -36,14 +36,21 @@ export async function acknowledgeDiagnostic(key: string) {
   });
 }
 
-/** The bot service attests the exact release actually running. Later versions can drain outstanding notices.
+/** The bot service attests the release actually running: a fix is live once that release is the fix's or a later one.
  * Nothing here issues a grant, starts a job or looks up a sender from the words of the report. */
 export async function claimFixNotice(release: string | undefined, now: Date) {
   if (release && VERSION.test(release)) {
-    await prisma.brickReportProblem.updateMany({
-      where: { state: 'fixed', release, liveAt: null },
-      data: { liveAt: now },
+    // The release that runs is the fix's, or a later one: a production that jumps from v1.44.3 to v1.44.5 still has the fix entered as v1.44.4
+    const waiting = await prisma.brickReportProblem.findMany({
+      where: { state: 'fixed', liveAt: null, release: { not: null } },
+      select: { id: true, release: true },
+      take: 500,
     });
+    for (const fix of waiting) {
+      if (fix.release && VERSION.test(fix.release) && versionAtLeast(release, fix.release)) {
+        await prisma.brickReportProblem.updateMany({ where: { id: fix.id, state: 'fixed', release: fix.release, liveAt: null }, data: { liveAt: now } });
+      }
+    }
   }
   // Recheck withdrawal, deletion, ownership and live status as part of the claim itself.
   // The owner can have several Bricks, but only one transaction per problem and release.

@@ -789,9 +789,17 @@ export async function reportProblem(id: string, now: Date = new Date()): Promise
 }
 
 /** Moves a problem to another tab. Moving it to Fixed clears "came back": a note after that marks it again. */
-export async function setReportState(id: string, state: ReportState, now: Date = new Date(), evidence?: { issue?: string; release?: string }): Promise<boolean> {
-  if (state === 'working' && !evidence?.issue) return false;
-  if (state === 'fixed' && (!evidence?.release || !VERSION.test(evidence.release))) return false;
+export async function setReportState(
+  id: string,
+  state: ReportState,
+  now: Date = new Date(),
+  evidence?: { issue?: string; release?: string },
+  /** A case from before the cases of this change (no code): it moves as it always did, from any tab to any tab, with no issue or release needed. */
+  earlier = false,
+): Promise<boolean> {
+  if (!earlier && state === 'working' && !evidence?.issue) return false;
+  if (!earlier && state === 'fixed' && (!evidence?.release || !VERSION.test(evidence.release))) return false;
+  if (earlier && evidence?.release !== undefined && !VERSION.test(evidence.release)) return false;
   const problem = await prisma.brickReportProblem.findUnique({ where: { id }, select: { kind: true, area: true, operation: true, failure: true } });
   if (!problem) return false;
   return prisma.$transaction(async (tx) => {
@@ -801,10 +809,11 @@ export async function setReportState(id: string, state: ReportState, now: Date =
       where: {
         id,
         notes: { some: { takenBackAt: null, deliveredAt: { not: null } } },
-        ...(state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', issue: { not: null } } : {}),
+        // An earlier case keeps today's moves (New to Fixed, and Working on to Fixed with no issue); a case of this change needs the steps and the issue
+        ...(earlier ? { code: '' } : state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', issue: { not: null } } : {}),
       },
       // A move by hand is a person's call: taking notes back no longer puts it back to Fixed
-      data: { state, stateAt: now, issue: evidence?.issue, release: evidence?.release ?? null, liveAt: null, reopenedByNote: false, ...(state === 'fixed' ? { cameBack: false } : {}) },
+      data: { state, stateAt: now, issue: earlier ? undefined : evidence?.issue, release: evidence?.release ?? null, liveAt: null, reopenedByNote: false, ...(state === 'fixed' ? { cameBack: false } : {}) },
     });
     // Marked fixed: every note it holds now is from before this fix, so only notes that come after it can take it back to New and hold it
     if (moved.count > 0 && state === 'fixed') await tx.brickReportNote.updateMany({ where: { problemId: id, reopened: true }, data: { reopened: false } });

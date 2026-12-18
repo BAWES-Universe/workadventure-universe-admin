@@ -790,10 +790,11 @@ run('Brick reports', () => {
     expect(await reportProblem(problem)).toMatchObject({ state: 'fixed', times: 2, cameBack: false });
     await takeBackReportNote(pending.json.id as string, pending.json.takeBackKey as string);
     expect((await call({ ...claim, release: 'v1.44.3' })).notice).toBeNull();
-    const live = { ...claim, release: 'v1.44.4' };
+    // Production jumped over the fix's own release: a later one has the fix, so the notices go
+    const live = { ...claim, release: 'v1.44.5' };
     const notices = (await Promise.all([call(live), call(live)])).filter((r) => r.notice);
     expect(notices).toHaveLength(1);
-    expect(notices[0].notice).toMatchObject({ botId: brick, release: live.release });
+    expect(notices[0].notice).toMatchObject({ botId: brick, release: 'v1.44.4' });
     const key = notices[0].notice.key;
     await call({ action: 'notice', key });
     expect((await call(live)).notice).toBeNull();
@@ -803,27 +804,16 @@ run('Brick reports', () => {
     await prisma.brickReportNotice.delete({ where: { key } });
   });
 
-  it('moves a problem between tabs, and a note on a fixed problem brings it back to New', async () => {
+  it('moves an earlier report between tabs as it always did, and a note on a fixed problem brings it back to New', async () => {
     const [saraBrick, omarBrick] = await freshPair();
     const first = await send(note(saraBrick, 'memory', { area: 'memory' }));
     const problemId = await problemOf(first.json.id);
     mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
     expect((await problemPatch(request(`/api/admin/brick-reports/${problemId}`, { method: 'PATCH', body: { state: 'fixed' } }), params({ id: problemId }))).status).toBe(403);
     mockUser.current = { id: boss, email: 'boss@example.test' };
-    const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
     const patch = (body: object) => problemPatch(request('/api/admin/brick-reports/' + problemId, { method: 'PATCH', body }), params({ id: problemId }));
-    const title = issuePreview((await reportProblem(problemId))!).title;
-    const api = jest.mocked(gitHubRequest).mockResolvedValue({ ok: true, status: 200, location: null, data: { html_url: issue, title, state: 'open' } });
-    const fix = async () => {
-      if ((await reportProblem(problemId))?.state === 'new') expect((await patch({ state: 'working', issue })).status).toBe(200);
-      return patch({ state: 'fixed', release: 'v1.44.3' });
-    };
-    expect((await patch({ state: 'working', issue: 'https://example.invalid/1' })).status).toBe(409);
-    expect(api).not.toHaveBeenCalled();
-    expect((await patch({ state: 'fixed' })).status).toBe(400);
-    expect((await patch({ state: 'fixed', release: 'v1.44.3' })).status).toBe(409);
-    api.mockResolvedValueOnce({ ok: true, status: 200, location: null, data: { html_url: issue, title, state: 'open', pull_request: {} } });
-    expect((await patch({ state: 'working', issue })).status).toBe(409);
+    // A report from before the cases (it has no code) needs no issue and no release, and New goes straight to Fixed, as it always has
+    const fix = async () => patch({ state: 'fixed' });
     const moved = await fix();
     expect(moved.status).toBe(200);
     expect((await reportInbox('fixed')).problems.some((row) => row.id === problemId)).toBe(true);
@@ -848,12 +838,54 @@ run('Brick reports', () => {
     // Moved by hand after it came back: taking the note back leaves the person's call as it is
     await fix();
     const third = await send(note(saraBrick, 'memory', { area: 'memory' }));
-    await patch({ state: 'working', issue });
-    api.mockReset();
+    await patch({ state: 'working' });
     await takeBackReportNote(third.json.id as string, third.json.takeBackKey as string);
     expect(await reportProblem(problemId)).toMatchObject({ state: 'working' });
 
     const missing = await problemPatch(request(`/api/admin/brick-reports/${randomUUID()}`, { method: 'PATCH', body: { state: 'new' } }), params({ id: randomUUID() }));
     expect(missing.status).toBe(404);
+  });
+
+  it('keeps the moves of an earlier report: Working on goes to Fixed with no issue, New goes straight to Fixed, a release is optional but never a bad one', async () => {
+    const [brick] = await freshPair();
+    const first = await send(note(brick, 'memory', { area: 'memory' }));
+    const problemId = await problemOf(first.json.id);
+    mockUser.current = { id: boss, email: 'boss@example.test' };
+    const patch = (body: object) => problemPatch(request('/api/admin/brick-reports/' + problemId, { method: 'PATCH', body }), params({ id: problemId }));
+    expect((await patch({ state: 'working' })).status).toBe(200);
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'working', issue: null });
+    expect((await patch({ state: 'fixed' })).status).toBe(200);
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', release: null });
+    expect((await patch({ state: 'new' })).status).toBe(200);
+    expect((await patch({ state: 'fixed', release: 'v1.44.3' })).status).toBe(200);
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', release: 'v1.44.3' });
+    expect((await patch({ state: 'fixed', release: 'soon' })).status).toBe(400);
+    // An issue link sent for an earlier report is never kept: only an issue Orbit verified against a case of this change is
+    expect((await patch({ state: 'new' })).status).toBe(200);
+    expect((await patch({ state: 'working', issue: 'javascript:alert(1)' })).status).toBe(200);
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'working', issue: null });
+  });
+
+  it('holds a case of this change to its steps: a verified issue first, then the fixed release', async () => {
+    const [brick] = await freshPair();
+    const sent = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'stale_job' }));
+    const problemId = await problemOf(sent.json.id);
+    mockUser.current = { id: boss, email: 'boss@example.test' };
+    const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
+    const patch = (body: object) => problemPatch(request('/api/admin/brick-reports/' + problemId, { method: 'PATCH', body }), params({ id: problemId }));
+    const title = issuePreview((await reportProblem(problemId))!).title;
+    const api = jest.mocked(gitHubRequest).mockResolvedValue({ ok: true, status: 200, location: null, data: { html_url: issue, title, state: 'open' } });
+    expect((await patch({ state: 'working' })).status).toBe(409);
+    expect((await patch({ state: 'working', issue: 'https://example.invalid/1' })).status).toBe(409);
+    expect(api).not.toHaveBeenCalled();
+    expect((await patch({ state: 'fixed' })).status).toBe(409);
+    expect((await patch({ state: 'fixed', release: 'v1.44.3' })).status).toBe(409);
+    api.mockResolvedValueOnce({ ok: true, status: 200, location: null, data: { html_url: issue, title, state: 'open', pull_request: {} } });
+    expect((await patch({ state: 'working', issue })).status).toBe(409);
+    expect((await patch({ state: 'working', issue })).status).toBe(200);
+    expect((await patch({ state: 'fixed' })).status).toBe(409);
+    expect((await patch({ state: 'fixed', release: 'v1.44.3' })).status).toBe(200);
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', release: 'v1.44.3' });
+    api.mockReset();
   });
 });

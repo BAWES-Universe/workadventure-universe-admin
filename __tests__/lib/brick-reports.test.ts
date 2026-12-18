@@ -4,6 +4,7 @@
  */
 import { OPERATION_PATTERN, REPORT_AREAS, REPORT_FAILURES, TEXT_MAX, TITLE_MAX, cleanReportText, priorityOf, reportTitle } from '@/lib/brick-reports';
 import { AREA_WORDS } from '@/app/admin/brick-reports/brick-reports-words';
+import { versionAtLeast } from '@/lib/report-codes';
 
 describe('cleaning a note', () => {
   it.each([
@@ -137,5 +138,18 @@ describe('priority', () => {
       { label: '4 Bricks', points: 9 },
       { label: '4 people', points: 7 },
     ]);
+  });
+});
+
+describe('a fix is live once the running release is its release or a later one', () => {
+  it('compares major, minor and patch as numbers, with or without the v', () => {
+    expect(versionAtLeast('v1.44.4', 'v1.44.4')).toBe(true);
+    expect(versionAtLeast('v1.44.5', 'v1.44.4')).toBe(true);
+    expect(versionAtLeast('v1.45.0', 'v1.44.9')).toBe(true);
+    expect(versionAtLeast('v2.0.0', 'v1.99.99')).toBe(true);
+    expect(versionAtLeast('1.44.10', 'v1.44.9')).toBe(true);
+    expect(versionAtLeast('v1.44.3', 'v1.44.4')).toBe(false);
+    expect(versionAtLeast('v1.43.99', 'v1.44.0')).toBe(false);
+    expect(versionAtLeast('v1.9.0', 'v1.10.0')).toBe(false);
   });
 });
