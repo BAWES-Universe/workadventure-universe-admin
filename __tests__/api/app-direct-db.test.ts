@@ -639,6 +639,8 @@ run('key apps, in a real database', () => {
         ['https://other.azurestaticapps.net/keys', 'https://shiplink.azurestaticapps.net'],
         ['https://evil.ne.jp/keys', 'https://api.foo.ne.jp'],
       ]) expect((await view({ helpUrl: link }, host)).helpUrl).toBeNull();
+      // A destination that is itself a public suffix has no site of its own, so no other host shares it
+      expect((await view({ helpUrl: 'https://s3.us-east-1.amazonaws.com/keys' }, 'https://s3.amazonaws.com')).helpUrl).toBeNull();
       expect((await view({ helpUrl: 'https://docs.foo.ne.jp/keys' }, 'https://api.foo.ne.jp')).helpUrl).toBe('https://docs.foo.ne.jp/keys');
       expect((await view({ helpUrl: 'https://other.github.io/keys' }, 'https://shiplink.github.io')).helpUrl).toBeNull();
       expect((await view({ helpUrl: 'https://shiplink.github.io/keys' }, 'https://shiplink.github.io')).helpUrl).toBe('https://shiplink.github.io/keys');
