@@ -1,4 +1,9 @@
+-- Bound the wait for the lock on the existing Decisions table.
+SET lock_timeout = '5s';
+
 ALTER TABLE "decision_revisions" ADD COLUMN "voice_calibration" JSONB;
+
+RESET lock_timeout;
 
 CREATE TABLE "voice_decision_logs" (
     "id" TEXT PRIMARY KEY,
