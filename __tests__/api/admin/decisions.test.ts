@@ -33,11 +33,11 @@ describe('/api/admin/decisions', () => {
     expect(config.rollback).not.toHaveBeenCalled();
   });
 
-  it('lists both slots', async () => {
-    config.views.mockResolvedValue([{ slot: 'discover-check' }, { slot: 'picture-check' }]);
+  it('lists all three slots', async () => {
+    config.views.mockResolvedValue([{ slot: 'discover-check' }, { slot: 'picture-check' }, { slot: 'voice-check' }]);
     const response = await GET(new NextRequest('http://localhost:3333/api/admin/decisions'));
     expect(response.status).toBe(200);
-    expect((await response.json()).slots).toHaveLength(2);
+    expect((await response.json()).slots).toHaveLength(3);
   });
 
   it('reading while the settings keep moving is a plain 409 with its code, not a server error', async () => {
@@ -58,6 +58,16 @@ describe('/api/admin/decisions', () => {
     expect((await post('discover-check', { action: 'promote', evidence: 'held-out report 12' })).status).toBe(400); // and the Candidate the evidence was written for
     expect((await post('discover-check', { action: 'promote', evidence: 'x', revisionId: '' })).status).toBe(400);
     expect(config.promote).not.toHaveBeenCalled();
+  });
+
+  it('accepts the measured voice revision and rejects invalid boundaries and extra fields', async () => {
+    const voiceCalibration = { reportId: 'fake', clearAt: .1, sendAt: .9, deadlineMs: 400 };
+    const setting = { providerId: 'server', protocol: 'decision', model: 'jev-1.16.0', policyVersion: 'test', voiceCalibration };
+    expect((await post('voice-check', { action: 'save', ...setting })).status).toBe(200);
+    expect(config.save).toHaveBeenCalledWith('voice-check', setting, 'admin-1');
+    expect((await post('voice-check', { action: 'save', ...setting, voiceCalibration: { ...voiceCalibration, sendAt: .1 } })).status).toBe(400);
+    expect((await post('voice-check', { action: 'save', ...setting, line: 'extra' })).status).toBe(400);
+    expect(config.save).toHaveBeenCalledTimes(1);
   });
 
   it('saves, validates, promotes and rolls back as the signed-in super admin', async () => {

@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { VOICE_CALIBRATION } from './voice';
+import { voiceRoute, type AskVoice } from './voice-routes';
+import { usableVoiceRevision, validateVoice } from './voice-service';
 import { hasAdapter } from '@/lib/decisions/adapters';
 import { validateWithFallback } from '@/lib/decisions/validation';
 import type { DecisionEngine } from '@/lib/decisions/engine';
@@ -32,6 +35,7 @@ const id = z.string().min(1).max(100);
 export const SAVE_BODY = z
   .object({
     providerId: id,
+    voiceCalibration: VOICE_CALIBRATION.optional(),
     protocol: z.enum(PROTOCOLS),
     model: z.string().trim().min(1).max(200),
     policyVersion: z.string().trim().min(1).max(40),
@@ -58,6 +62,7 @@ export interface RevisionView {
   model: string;
   policyVersion: string;
   fallback: RevisionRecord['fallback'];
+  voiceCalibration?: RevisionRecord['voiceCalibration'];
   capabilities: RevisionRecord['capabilities'];
   validation: RevisionRecord['validation'];
   validatedAt: string | null;
@@ -74,6 +79,7 @@ const toView = (revision: RevisionRecord): RevisionView => ({
   model: revision.model,
   policyVersion: revision.policyVersion,
   fallback: revision.fallback,
+  ...(revision.slot === 'voice-check' && { voiceCalibration: revision.voiceCalibration }),
   capabilities: revision.capabilities,
   validation: revision.validation,
   validatedAt: revision.validatedAt?.toISOString() ?? null,
@@ -92,14 +98,21 @@ export interface SlotView {
   events: Array<{ id: string; action: string; revisionId: string | null; actorId: string | null; createdAt: string; evidence: unknown }>;
 }
 
-export function createConfigService(deps: { store: DecisionStore; engine: Pick<DecisionEngine, 'repinAfterChange'>; routeTimeoutMs?: number }) {
+export function createConfigService(deps: { store: DecisionStore; engine: Pick<DecisionEngine, 'repinAfterChange'>; routeTimeoutMs?: number; askVoice?: AskVoice; spendVoice?: (call: { revisionId: string | null; source: 'validate' }) => Promise<boolean> }) {
   const { store, engine } = deps;
+
+  function hasRoute(slot: DecisionSlotId, revision: RevisionRecord) {
+    if (revision.slot !== slot) return false;
+    if (slot === 'voice-check') return !!deps.askVoice && usableVoiceRevision(revision);
+    return hasAdapter(revision.protocol) && (!revision.fallback || hasAdapter(revision.fallback.protocol));
+  }
 
   /**
    * Puts jobs behind the route that is live now. The change itself is already saved, so a failure here must not turn it into an error:
    * every worker pass puts waiting jobs behind the live route again (engine.runDue), so nothing is left waiting for good.
    */
   async function repin(slot: DecisionSlotId, change: Parameters<DecisionEngine['repinAfterChange']>[1]): Promise<void> {
+    if (slot === 'voice-check') return;
     try {
       await engine.repinAfterChange(slot, change);
     } catch {
@@ -150,6 +163,13 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
   }
 
   async function save(slot: DecisionSlotId, body: SaveBody, actorId: string): Promise<RevisionRecord> {
+    if (slot === 'voice-check') {
+      if (body.fallback || !voiceRoute(body) || !VOICE_CALIBRATION.safeParse(body.voiceCalibration).success) {
+        return fail('invalid_voice_route', 400, 'Choose one supported voice route and its calibration.');
+      }
+    } else if (body.voiceCalibration !== undefined) {
+      return fail('invalid_calibration', 400, 'Only a voice route accepts this calibration.');
+    }
     await requireProvider(body.providerId);
     if (body.fallback) await requireProvider(body.fallback.providerId);
     return store.transaction(async (tx) => {
@@ -160,6 +180,7 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
         model: body.model,
         policyVersion: body.policyVersion,
         fallback: body.fallback ?? null,
+        ...(slot === 'voice-check' && { voiceCalibration: body.voiceCalibration }),
         createdById: actorId,
       });
       await tx.addEvent({ slot, revisionId: revision.id, action: 'save', actorId });
@@ -191,15 +212,18 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
     const second = revision.fallback ? await store.getUniverseAiProvider(revision.fallback.providerId) : null;
     let outcome;
     try {
-      outcome =
-        main && (!revision.fallback || second)
-          ? await validateWithFallback(
-              { slot, protocol: revision.protocol, model: revision.model, provider: main },
-              revision.fallback && second ? { slot, protocol: revision.fallback.protocol, model: revision.fallback.model, provider: second } : null,
-              revision.policyVersion,
-              deps.routeTimeoutMs,
-            )
-          : { report: { passed: false, at: new Date().toISOString(), tests: [{ name: 'provider', ok: false, code: 'provider_unavailable' }] }, capabilities: null };
+      if (!main || (revision.fallback && !second)) {
+        outcome = { report: { passed: false, at: new Date().toISOString(), tests: [{ name: 'provider', ok: false, code: 'provider_unavailable' }] }, capabilities: null };
+      } else if (slot === 'voice-check') {
+        outcome = await validateVoice(revision, deps.askVoice ?? (async () => 'unavailable' as const), deps.spendVoice);
+      } else {
+        outcome = await validateWithFallback(
+          { slot, protocol: revision.protocol, model: revision.model, provider: main },
+          revision.fallback && second ? { slot, protocol: revision.fallback.protocol, model: revision.fallback.model, provider: second } : null,
+          revision.policyVersion,
+          deps.routeTimeoutMs,
+        );
+      }
     } catch {
       outcome = { report: { passed: false, at: new Date().toISOString(), tests: [{ name: 'validation', ok: false, code: 'validation_error' }] }, capabilities: null };
     }
@@ -232,7 +256,7 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
       if (expectedRevisionId !== undefined && record.candidateRevisionId !== expectedRevisionId) return fail('candidate_changed', 409, 'The Candidate was replaced after you looked. Look at the new one and promote again.');
       const candidate = await tx.getRevision(record.candidateRevisionId);
       if (!candidate || candidate.state !== 'candidate' || !candidate.validation?.passed) return fail('not_validated', 409, 'Only a Candidate that passed its route tests can go Live.');
-      if (!hasAdapter(candidate.protocol) || (candidate.fallback && !hasAdapter(candidate.fallback.protocol))) return fail('no_adapter', 409, 'This server cannot speak that route yet.');
+      if (!hasRoute(slot, candidate)) return fail('no_adapter', 409, 'This server cannot speak that route yet.');
       const moved = await tx.setSlot(
         slot,
         { liveRevisionId: candidate.id, candidateRevisionId: null, previousLiveRevisionId: record.liveRevisionId },
@@ -254,7 +278,7 @@ export function createConfigService(deps: { store: DecisionStore; engine: Pick<D
       const record = await tx.getSlot(slot);
       if (!record.liveRevisionId || !record.previousLiveRevisionId) return fail('nothing_to_roll_back_to', 409, 'There is no earlier validated setting to go back to.');
       const previous = await tx.getRevision(record.previousLiveRevisionId);
-      if (!previous || previous.state !== 'retired' || !previous.validation?.passed || !hasAdapter(previous.protocol) || (previous.fallback && !hasAdapter(previous.fallback.protocol))) return fail('not_restorable', 409, 'The earlier setting can no longer be used.');
+      if (!previous || previous.state !== 'retired' || !previous.validation?.passed || !hasRoute(slot, previous)) return fail('not_restorable', 409, 'The earlier setting can no longer be used.');
       const moved = await tx.setSlot(slot, { liveRevisionId: previous.id, previousLiveRevisionId: null }, { liveRevisionId: record.liveRevisionId, previousLiveRevisionId: previous.id });
       if (!moved) return fail('changed', 409, 'The settings changed. Look again and roll back again.');
       // Both states move with the pointers, or nothing does (the transaction is undone)

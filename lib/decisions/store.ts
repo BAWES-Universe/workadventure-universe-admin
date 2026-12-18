@@ -21,6 +21,7 @@ export interface NewRevision {
   model: string;
   policyVersion: string;
   fallback: FallbackConfig | null;
+  voiceCalibration?: RevisionRecord['voiceCalibration'];
   createdById: string | null;
 }
 

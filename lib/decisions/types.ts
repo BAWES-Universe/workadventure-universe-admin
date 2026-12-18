@@ -1,10 +1,11 @@
 /**
- * Universe AI "Decisions": the provider-neutral shapes of the automatic Discover check and Picture check
+ * Universe AI "Decisions": the shared route lifecycle. Voice has its own synchronous shape in voice.ts.
+ * The asynchronous jobs are for the Discover and Picture checks
  * (agreed contract: discover-review-agreed-v2-1.md section 4). Nothing in this folder holds a person's content past one
  * check: the decision log keeps what was decided and by which route, never what was read.
  */
 
-export const DECISION_SLOTS = ['discover-check', 'picture-check'] as const;
+export const DECISION_SLOTS = ['discover-check', 'picture-check', 'voice-check'] as const;
 export type DecisionSlotId = (typeof DECISION_SLOTS)[number];
 export const isDecisionSlot = (value: unknown): value is DecisionSlotId => typeof value === 'string' && (DECISION_SLOTS as readonly string[]).includes(value);
 
@@ -125,6 +126,7 @@ export interface RevisionRecord {
   model: string;
   policyVersion: string;
   fallback: FallbackConfig | null;
+  voiceCalibration?: import('./voice').VoiceCalibration | null;
   capabilities: Partial<Record<Modality, boolean>> | null;
   validation: ValidationReport | null;
   createdById: string | null;

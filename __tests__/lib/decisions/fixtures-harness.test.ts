@@ -45,7 +45,10 @@ async function run(world: World, items: Item[]): Promise<Scored[]> {
   await world.engine.runDue('picture-check', 200);
   return items.map((item) => {
     const verdicts: Partial<Record<'discover-check' | 'picture-check', Verdict>> = {};
-    for (const commit of world.gate.commits.filter((entry) => entry.subjectRef === item.id)) verdicts[commit.slot] = commit.verdict;
+    for (const commit of world.gate.commits.filter((entry) => entry.subjectRef === item.id)) {
+      if (commit.slot === 'voice-check') throw new Error('Voice cannot commit a Discover verdict');
+      verdicts[commit.slot] = commit.verdict;
+    }
     return { item, verdict: combineSlotVerdicts(item.contains, verdicts) };
   });
 }
