@@ -1106,6 +1106,7 @@ model Bot {
   createdBy User? @relation("BotCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   updatedBy User? @relation("BotUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
   mcpServers BotMcpServer[]
+  mapAppConnections AppConnection[]
   accessRules BotAccessRule[]
   replyLimitHits BotReplyLimitHit[]
   files          BotFile[]
@@ -1681,7 +1682,7 @@ model BotMcpServer {
 model AppConnection {
   id          String   @id @default(uuid())
   // A person's own app has an owner and no universe. A universe's own app (a team app, #2001 step 7) has a universe and NO owner,
-  // so it stays when anyone leaves; who may manage it is the list of managers. The database holds it to exactly one of the two.
+  // so it stays when anyone leaves. An App added on a map bot belongs only to that bot, never to whoever signed in.
   ownerId     String?  @map("owner_id")
   universeId  String?  @map("universe_id")
   name        String   @db.VarChar(255)
@@ -1749,6 +1750,10 @@ model AppConnection {
   pageOrders  AppPageOrder[]
   repoKeys    GitHubRepoKey[]
 
+  mapBotId    String? @map("map_bot_id")
+  mapBot      Bot?    @relation(fields: [mapBotId], references: [id], onDelete: Cascade)
+
+  @@unique([mapBotId, requestKey])
   @@unique([ownerId, catalogKey])
   @@unique([ownerId, providerToolkit])
   @@index([providerToolkit])

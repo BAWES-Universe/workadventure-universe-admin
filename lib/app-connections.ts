@@ -72,6 +72,8 @@ export function effectiveServer<T extends ServerRow>(row: T): T {
     noAnswerAt: connection.noAnswerAt,
     reconnectedAt: connection.reconnectedAt,
     connectedById: connection.connectedById,
+    signInGeneration: connection.signInGeneration,
+    noticesPendingAt: connection.noticesPendingAt,
   };
 }
 
@@ -141,6 +143,17 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });
   const connection = row.connection;
   if (!connection) return refuse('gone');
+  // A custom map App stays with the original bot. It is neither lent nor paid for by its
+  // universe. A human sign-in is only for that authenticated person, even on a look-up.
+  if (connection.mapBotId) {
+    if (connection.mapBotId !== botId || !row.bot.roomId || row.bot.deletedAt) return refuse('gone');
+    if (!row.enabled) return refuse('off');
+    if (connection.authType === 'oauth') {
+      const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
+      if (!asker || asker.isGuest || asker.id !== connection.connectedById) return refuse('not_owner');
+    }
+    return { allowed: true, viaConnection: true };
+  }
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
   if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
 
