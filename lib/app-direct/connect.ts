@@ -5,7 +5,7 @@ import { getBrickLimits } from '@/lib/bot-limits';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { catalogDefinition } from '@/lib/app-direct/catalog';
 import { getDomain } from 'tldts';
-import { definitionSchema, hashDefinition, keyMode, normalizeOrigin, type Definition } from '@/lib/app-direct/definition';
+import { definitionSchema, hashDefinition, hashFormDefinition, keyMode, normalizeOrigin, type Definition } from '@/lib/app-direct/definition';
 import { GuardError, guardedRequest, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, RequestError } from '@/lib/app-direct/request';
 import { lastFour, scrubSecret } from '@/lib/app-direct/scrub';
@@ -135,22 +135,13 @@ export async function openKeyForm(input: OpenKeyForm): Promise<{ id: string; rep
     throw new KeyFormError(400, 'unknown_service', 'Say which app');
   }
   const limits = await getBrickLimits();
-  // A setup a Brick wrote is never tried on Save, so the form is stored without its check: nothing in the form can send it, whichever version of Orbit
-  // reads the form. The check goes back on the stored app when the key is saved (`withDeclaredCheck`), where first use reads the statuses it declared.
-  let declaredCheck: Definition['check'];
-  if (definition.service === 'custom' && definition.check) {
-    declaredCheck = definition.check;
-    const { check: _check, ...rest } = definition;
-    definition = rest;
-  }
   const row = await prisma.appKeyRequest.create({
     data: {
       ownerId: input.ownerId,
       botId: input.botId ?? null,
       connectionId,
       definition: definition as object,
-      definitionHash: hashDefinition(definition),
-      declaredCheck: declaredCheck ? (declaredCheck as object) : undefined,
+      definitionHash: hashFormDefinition(definition),
       source,
       expiresAt: new Date(Date.now() + limits.keyFormMinutes * 60_000),
     },
@@ -167,18 +158,10 @@ async function findExisting(ownerId: string, definition: Definition, db: Pick<ty
   return db.appConnection.findFirst({ where: { ownerId, kind: 'direct', catalogKey: null, serverUrl: definition.origin } });
 }
 
-/** The definition to store on the app: the form's, with the check a Brick declared for it put back (see openKeyForm). */
-function withDeclaredCheck(definition: Definition, row: { declaredCheck: unknown }): Definition {
-  if (definition.service !== 'custom' || !row.declaredCheck) return definition;
-  const parsed = definitionSchema.safeParse({ ...definition, check: row.declaredCheck });
-  // A check that no longer fits its setup is not dropped quietly: the form is no longer valid, as when its definition cannot be read
-  if (!parsed.success) throw new KeyFormError(410, 'expired', 'This form is no longer valid');
-  return parsed.data;
-}
-
 function readDefinition(row: { definition: unknown; definitionHash: string }): Definition {
   const parsed = definitionSchema.safeParse(row.definition);
-  if (!parsed.success || hashDefinition(parsed.data) !== row.definitionHash) throw new KeyFormError(410, 'expired', 'This form is no longer valid');
+  // A form of a setup a Brick wrote carries its own hash (`hashFormDefinition`); one opened before that existed carries the setup's hash, and is read as it was
+  if (!parsed.success || (hashFormDefinition(parsed.data) !== row.definitionHash && hashDefinition(parsed.data) !== row.definitionHash)) throw new KeyFormError(410, 'expired', 'This form is no longer valid');
   return parsed.data;
 }
 
@@ -268,8 +251,7 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   const typed = typeof input.key === 'string' ? input.key.trim() : input.key;
   if (!looksLikeAKey(typed)) throw new KeyFormError(400, 'invalid_key', 'That does not look like a key');
   const key = typed;
-  // The app is stored with the check its Brick declared put back; the form itself never held it (openKeyForm)
-  const definition = withDeclaredCheck(readDefinition(row), row);
+  const definition = readDefinition(row);
 
   // Prove the key with the definition's own non-changing request. A key the service refuses costs a try.
   // Only for a shipped service, whose check we tested ourselves. A setup a Brick wrote describes its own check, so nothing is sent on Save for it:

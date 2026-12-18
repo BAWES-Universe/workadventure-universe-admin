@@ -556,8 +556,12 @@ async function runStart(
 
   const startedAt = new Date();
   let answer;
+  let sentMark: string | null = null;
   try {
     const built = buildRequest(definition, operation.id, args, key);
+    // Written BEFORE the request goes out, so an attempt that is cut short (the process stops, the answer is never written down) still leaves a record that a
+    // request may be at the service. A later attempt that meets a refused key then keeps the order open instead of closing it without its checkout link.
+    sentMark = (await prisma.appPageOrderEvent.create({ data: { orderId: order.id, fromStatus: 'creating', toStatus: 'creating', reason: 'start_sent' }, select: { id: true } })).id;
     answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, deps);
   } catch (error) {
     // Never sent: nothing was made. Anything else (no connection, no answer in time, an answer too big) may have been made at the service
@@ -576,8 +580,9 @@ async function runStart(
     await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, startedAt).catch(() => undefined);
     // An earlier try at this order may have made the payment (it got no usable answer), and a key that is refused now cannot tell us: the order is kept,
     // as for any other unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
-    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, reason: { in: [...UNSURE_START_REASONS] } } }).catch(() => 0);
-    if (earlier > 0) return unsure('start_key_refused_after_unsure');
+    // A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment)
+    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), reason: { in: [...UNSURE_START_REASONS, 'start_sent'] } } }).catch(() => null);
+    if (earlier === null || earlier > 0) return unsure('start_key_refused_after_unsure');
     return fail('not_paid', 'start_key_refused');
   }
   // The service had trouble (or asked to try again): it may have made the payment before it did

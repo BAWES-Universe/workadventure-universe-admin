@@ -32,7 +32,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { connectedState, disconnect, effectiveServer, listConnections, WITH_CONNECTION } from '@/lib/app-connections';
 import { grantKeyAppToBricks } from '@/lib/app-direct/grants';
 import { openKeyForm, parseDraft, readKey, readKeyForm, submitKey, KeyFormError } from '@/lib/app-direct/connect';
-import { definitionSchema, hashDefinition } from '@/lib/app-direct/definition';
+import { definitionSchema, hashDefinition, hashFormDefinition } from '@/lib/app-direct/definition';
 import { reportConnectionSignIn } from '@/lib/tool-signin';
 import type { GuardDeps } from '@/lib/app-direct/guard';
 
@@ -668,28 +668,37 @@ run('key apps, in a real database', () => {
       expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).signInLostAt).not.toBeNull();
     });
 
-    it('keeps the check a Brick wrote off the form itself, so no version of Orbit that reads the form has one to send, and puts it back on the stored app', async () => {
+    it('gives the form of a setup a Brick wrote a hash of its own, so a version that still runs a check on Save finds it no longer valid, and keeps the setup’s own hash on the stored app', async () => {
       const { id } = await openKeyForm({ ownerId: sara, draft: draft() });
       const row = await prisma.appKeyRequest.findUniqueOrThrow({ where: { id } });
-      // What a version that still runs a form's check on Save would read: no check
-      expect((row.definition as { check?: unknown }).check).toBeUndefined();
-      expect(row.definitionHash).toBe(hashDefinition(definitionSchema.parse(row.definition)));
-      expect(row.declaredCheck).toMatchObject({ operation: 'track', rejected: [401] });
+      // What a version that still runs a form's check on Save reads: the form's hash is not the setup's, so it refuses the form and sends nothing
+      expect(row.definitionHash).not.toBe(hashDefinition(definitionSchema.parse(row.definition)));
+      expect(row.definitionHash).toBe(hashFormDefinition(parseDraft(draft())));
       recordSends();
       const done = await submitKey({ requestId: id, ownerId: sara, key: TEST_KEY });
       expect(sent).toEqual([]);
-      // On the stored app the declared check is back, with the hash of the whole setup as the Brick wrote it
+      // The stored app keeps the setup as the Brick wrote it, with its own hash (what a payment page and the owner's confirmations hold)
       const stored = await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } });
       expect(stored.definition).toMatchObject({ check: { operation: 'track', rejected: [401] } });
       expect(stored.definitionHash).toBe(hashDefinition(parseDraft(draft())));
+      // A form opened before this existed (the setup's own hash) is still read, and still sends nothing on Save
+      const old = await openKeyForm({ ownerId: sara, draft: { ...draft(), name: 'ShipLink Two', origin: 'https://api.two.example' } });
+      await prisma.appKeyRequest.update({ where: { id: old.id }, data: { definitionHash: hashDefinition(parseDraft({ ...draft(), name: 'ShipLink Two', origin: 'https://api.two.example' })) } });
+      await submitKey({ requestId: old.id, ownerId: sara, key: TEST_KEY });
+      expect(sent).toEqual([]);
     });
 
-    it('does not drop a declared check that no longer fits its setup: the form is no longer valid', async () => {
-      const { id } = await openKeyForm({ ownerId: sara, draft: draft() });
-      await prisma.appKeyRequest.update({ where: { id }, data: { declaredCheck: { operation: 'not-an-operation', arguments: {}, rejected: [401] } } });
-      await expect(submitKey({ requestId: id, ownerId: sara, key: TEST_KEY })).rejects.toMatchObject({ status: 410, code: 'expired' });
-      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
-      expect((await prisma.appKeyRequest.findUniqueOrThrow({ where: { id } })).usedAt).toBeNull();
+    it('reports a refusal for the key a call used, and a replaced key is not stopped by a refusal meant for its predecessor', async () => {
+      const first = await openKeyForm({ ownerId: sara, draft: draft() });
+      const done = await submitKey({ requestId: first.id, ownerId: sara, key: TEST_KEY });
+      const again = `sk_test_${randomUUID().replace(/-/g, '')}`;
+      await submitKey({ requestId: (await openKeyForm({ ownerId: sara, connectionId: done.id })).id, ownerId: sara, key: again });
+      const later = new Date(Date.now() + 1000);
+      // The refusal came for key version 1, after version 2 was saved
+      await reportConnectionSignIn(done.id, { state: 'expired', status: 401 }, later, 1);
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).signInLostAt).toBeNull();
+      await reportConnectionSignIn(done.id, { state: 'expired', status: 401 }, later, 2);
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).signInLostAt).not.toBeNull();
     });
 
     it('a draft for another address leaves the saved connection alone until a key is typed for that address', async () => {

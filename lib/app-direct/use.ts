@@ -3,7 +3,7 @@ import { getBrickLimits } from '@/lib/bot-limits';
 import { checkAppUse, type AppUseVerdict } from '@/lib/app-connections';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
-import { reportKeyNoAnswer, reportKeyWorked, reportToolSignIn } from '@/lib/tool-signin';
+import { reportConnectionSignIn, reportKeyNoAnswer, reportKeyWorked } from '@/lib/tool-signin';
 import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-direct/definition';
 import { operationViews, headingOf, type KeyAppOperationView } from '@/lib/app-direct/describe';
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
@@ -149,18 +149,19 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
   }
   // A setup a Brick wrote is not tried on Save, so the statuses it declares as "not this key" are read here, for the one operation it named as its
   // check and only for it: any other operation's failure is an ordinary failure, never a stopped key
-  // Only a client refusal counts (a 4xx, not "too many requests" or "request timeout", which say nothing about the key): a setup cannot make a server's trouble
-  // or a busy answer stop its owner's good key
+  // Only a client refusal counts (a 4xx, not "not found", "gone", "request timeout" or "too many requests", which say nothing about the key: a lookup's own missing
+  // thing answers 404): a setup cannot make a server's trouble, a busy answer or a missing record stop its owner's good key
   const declaredRefusal =
     definition.service === 'custom' &&
     definition.check?.operation === operation.id &&
-    answer.status >= 400 && answer.status < 500 && answer.status !== 408 && answer.status !== 429 &&
+    answer.status >= 400 && answer.status < 500 && ![404, 408, 410, 429].includes(answer.status) &&
     definition.check.rejected.includes(answer.status);
   const rejected = answer.status === 401 || answer.status === 403 || declaredRefusal;
   if (rejected) {
     await finish(input, 'rejected', answer.status);
     // "Key stopped working": one place, for every Brick that uses it, cleared by a new key or a good call
-    await reportToolSignIn(input.botId, input.serverId, { state: 'expired', status: answer.status, at: startedAt }).catch(() => undefined);
+    // For the key this call used: a refusal for a key that was replaced while the call was on its way is old news and never stops its successor
+    await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status, at: startedAt }, startedAt, connection.keyVersion).catch(() => undefined);
     return { status: 'key_rejected', httpStatus: answer.status };
   }
   const ok = answer.status >= 200 && answer.status < 300;

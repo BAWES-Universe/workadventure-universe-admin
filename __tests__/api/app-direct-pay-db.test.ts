@@ -1967,6 +1967,8 @@ run('payments for pages, in a real database', () => {
       const lines = await prisma.appPageOrderEvent.findMany({ where: { orderId: outcome.orderId }, orderBy: { createdAt: 'asc' }, select: { fromStatus: true, toStatus: true, reason: true } });
       expect(lines).toEqual([
         { fromStatus: null, toStatus: 'creating', reason: 'started' },
+        // Written before the request goes out, so a try that is cut short still leaves a record that it may have reached the service
+        { fromStatus: 'creating', toStatus: 'creating', reason: 'start_sent' },
         { fromStatus: 'creating', toStatus: 'pending', reason: 'checkout_ready' },
         { fromStatus: 'pending', toStatus: 'paid', reason: 'paid' },
       ]);
@@ -2080,6 +2082,38 @@ run('payments for pages, in a real database', () => {
         const sent = gateway();
         expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'ok', orderId: first.id });
         expect(POSTS(sent)).toHaveLength(1);
+      });
+
+      it('keeps an order open when an earlier try is only known to have been sent (its outcome never written) and the retry meets a refused key', async () => {
+        const { artifactId } = await pending();
+        const code = word();
+        const intentId = wish();
+        mockSend.current = () => {
+          throw new GuardError('timeout', 'no answer');
+        };
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        const first = (await orders(artifactId)).find((row) => row.intentId === intentId)!;
+        // The first try was cut short: only the mark that it was sent is left, never the line that says it was unsure
+        expect((await prisma.appPageOrderEvent.findMany({ where: { orderId: first.id } })).map((line) => line.reason)).toContain('start_sent');
+        await prisma.appPageOrderEvent.deleteMany({ where: { orderId: first.id, reason: { in: ['start_unsure', 'start_service_trouble', 'start_unusable_answer', 'start_unreadable_answer'] } } });
+        await prisma.appPageOrder.update({ where: { id: first.id }, data: { createdAt: new Date(Date.now() - 120_000), checkedAt: new Date(Date.now() - 120_000) } });
+        gateway({ createStatus: 401 });
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+      });
+
+      it('keeps an order open when the record of earlier tries cannot be read: "no earlier try" is never assumed', async () => {
+        const { artifactId } = await pending();
+        const code = word();
+        const intentId = wish();
+        gateway({ createStatus: 401 });
+        const spy = jest.spyOn(prisma.appPageOrderEvent, 'count').mockRejectedValueOnce(new Error('database dropped the connection'));
+        try {
+          expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        } finally {
+          spy.mockRestore();
+        }
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
       });
 
       it('a start that failed quickly can be carried on a few seconds later, not after a whole start time, and by one request only', async () => {

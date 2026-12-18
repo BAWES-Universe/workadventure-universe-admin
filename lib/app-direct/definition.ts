@@ -314,6 +314,13 @@ export function canonicalJson(value: unknown): string {
 
 export const hashDefinition = (definition: Definition): string => createHash('sha256').update(canonicalJson(definition)).digest('hex');
 
+/**
+ * The hash a key form of a setup a Brick wrote carries. It is not the setup's own hash (`hashDefinition`, which the stored app keeps), so a version of Orbit that
+ * still runs a check on Save, reading such a form, finds it no longer valid and sends nothing: Save never does more than the form this version showed.
+ */
+export const hashFormDefinition = (definition: Definition): string =>
+  definition.service === 'custom' ? createHash('sha256').update(`${canonicalJson(definition)}|key-form:saves-send-nothing:v1`).digest('hex') : hashDefinition(definition);
+
 /** The mode a key is in (`test` or `live`), when the definition can tell. */
 export function keyMode(definition: Definition, key: string): 'test' | 'live' | null {
   if (!definition.modes) return null;
