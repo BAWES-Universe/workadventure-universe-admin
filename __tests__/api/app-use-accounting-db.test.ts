@@ -267,6 +267,24 @@ run('App reservations, receipts and allowance releases', () => {
     expect(await prisma.meterEvent.findUnique({ where: previous })).toMatchObject({ detail: original });
   });
 
+  it('keeps one grant across permission races and out-of-order delivery of the unknown dispatch receipt', async () => {
+    const call = { botId, serverId: randomUUID(), callId: 'race', connectionId: null, credentialOwnerId: personId, payerPersonId: personId, payerUniverseId: null };
+    const ask = () => reserveOwnAppUse({ ...call, attemptId: randomUUID() });
+    expect((await Promise.all([ask(), ask()])).sort()).toEqual([false, true]);
+    const where = { eventId: event('race').eventId };
+    const pending = () => finishOwnAppUse({ ...call, outcome: 'unknown' });
+    expect(await pending()).toBe(true);
+    expect(await ask()).toBe(false);
+    expect(await prisma.appUseResolution.count({ where })).toBe(0);
+    expect(await finishOwnAppUse({ ...call, outcome: 'ok' })).toBe(true);
+    const decision = await prisma.appUseResolution.findUniqueOrThrow({ where });
+    expect(decision.action).toBe('settle');
+    expect(await pending()).toBe(true);
+    expect(await ask()).toBe(false);
+    expect(await prisma.appUseResolution.findUnique({ where })).toEqual(decision);
+    expect(await prisma.meterEvent.count({ where })).toBe(1);
+  });
+
   it('keeps the credential, lender, connector and unknown external cost separate and binds the report to this server', async () => {
     const request = { botId, serverId: randomUUID(), callId: 'own', connectionId: randomUUID(), credentialOwnerId: randomUUID(), payerPersonId: personId, payerUniverseId: null, tool: 'TEST_READ' };
     expect(await reserveOwnAppUse(request)).toBe(true);

@@ -46,6 +46,23 @@ export function useEvidence(result: UseResult, batch = false): Evidence {
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 
+// A stream may carry notifications and other requests. Ignore them only
+// when they are valid MCP messages rather than broken response fragments.
+function validEnvelope(message: Record<string, unknown>): boolean {
+  if (message.jsonrpc !== '2.0') return false;
+  const hasId = 'id' in message;
+  if (hasId && typeof message.id !== 'string' && !Number.isSafeInteger(message.id)) return false;
+  if ('method' in message) {
+    return typeof message.method === 'string' && !!message.method.trim()
+      && !('result' in message || 'error' in message)
+      && (!('params' in message) || record(message.params))
+      && (!hasId || !message.method.startsWith('notifications/'));
+  }
+  if (!hasId || 'params' in message || ('result' in message) === ('error' in message)) return false;
+  if ('result' in message) return record(message.result);
+  return record(message.error) && Number.isSafeInteger(message.error.code) && typeof message.error.message === 'string';
+}
+
 /** The books require exactly one response for this ID. A missing ID or a different ID type cannot settle a call. */
 function matchedReply(answer: LinkAnswer, id: unknown): Record<string, unknown> | null {
   if (typeof id !== 'string' && !Number.isSafeInteger(id)) return null;
@@ -66,7 +83,7 @@ function matchedReply(answer: LinkAnswer, id: unknown): Record<string, unknown> 
     const fields = frame.split('\n').filter(isData);
     if (!fields.length) continue;
     const message = attempt(fields.map((line) => line.slice(5)).join('\n'));
-    if (!message) return null;
+    if (!message || !validEnvelope(message)) return null;
     if (message.id !== id) continue;
     if (matched) return null;
     matched = message;
@@ -95,7 +112,7 @@ export function linkEvidence(answer: LinkAnswer, id: unknown, batch = false): Ev
   if (!message || message.jsonrpc !== '2.0' || 'method' in message) return { outcome: 'unknown', providerCallId: null };
   const providerCallId = receiptId(message.log_id);
   const pending: Evidence = { outcome: 'unknown', providerCallId };
-  if (batch || answer.status !== 200) return pending;
+  if (batch || answer.status !== 200 || !validEnvelope(message)) return pending;
   if ('error' in message) {
     const error = message.error;
     if ('result' in message || !record(error) || typeof error.message !== 'string') return pending;

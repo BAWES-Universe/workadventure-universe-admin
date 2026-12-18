@@ -65,6 +65,21 @@ describe('evidence for a single App use', () => {
 
   const stream = (body: string) => answer(body, 200, 'text/event-stream; charset=utf-8');
 
+  it('rejects malformed neighbors on either side of a matched SSE reply', () => {
+    const event = (data: object) => 'data: ' + JSON.stringify(data) + '\n\n';
+    for (const data of [
+      {}, { method: 'ping' }, { id: 4, jsonrpc: '2.0' }, { ...reply, id: null },
+      { jsonrpc: '2.0', method: 'notifications/progress', id: 2 },
+      { jsonrpc: '2.0', method: 'ping', params: 10 },
+      { jsonrpc: '2.0', id: 3, result: {}, error: {} },
+      { jsonrpc: '2.0', id: 4, error: { code: 123 } },
+    ]) {
+      expect(linkEvidence(stream(event(data) + event(reply)), 7)).toEqual(pending);
+      expect(linkEvidence(stream(event(reply) + event(data)), 7)).toEqual(pending);
+    }
+    expect(linkEvidence(stream(event({ jsonrpc: '2.0', id: 5, method: 'ping' }) + event(reply)), 7)).toEqual(ok);
+  });
+
   it.each(['\n', '\r\n', '\r'])('requires a blank line to finish an SSE reply with %p line endings', (eol) => {
     const progress = `data: {"jsonrpc":"2.0","method":"notifications/progress"}${eol}${eol}`;
     const data = 'data: ' + JSON.stringify(reply);
