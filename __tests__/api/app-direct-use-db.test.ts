@@ -615,6 +615,24 @@ run('using a key app, in a real database', () => {
     expect(await keyAppsOf(saraStudio)).toEqual([]);
   });
 
+  it('marks a setup a Brick wrote as stopped when its own check operation gets a status it declared as a refusal, and no other operation does', async () => {
+    const operation = (id: string) => ({ id, label: id, method: 'GET', path: `/v1/${id}`, params: [], returns: ['status'], category: 'lookUp' });
+    const draft = { version: 1, service: 'custom', name: 'ShipLink', short: 'ShipLink', origin: 'https://api.shiplink.com', placement: { in: 'header', name: 'X-Api-Key', scheme: 'none' }, operations: [operation('track'), operation('other')], check: { operation: 'track', arguments: {}, rejected: [400] } };
+    const form = await openKeyForm({ ownerId: sara, draft });
+    const connection = await submitKey({ requestId: form.id, ownerId: sara, key: 'shiplink-secret-123456' });
+    const [app] = await keyAppsOf(saraBrick);
+    expect(app.working).toBe(true);
+    const run = (operationId: string, callId: string) =>
+      runKeyApp({ botId: saraBrick, serverId: app.serverId, requesterKey: `sara-${tag}`, callId: `${callId}-${tag}`, operation: operationId, arguments: {}, definitionHash: app.definitionHash }, { resolve: async () => [{ address: '93.184.216.34', family: 4 }], send: async () => ({ status: 400, redirected: false, body: '{}', truncated: false, contentType: null }) });
+    // The same status from an operation that is not the check is an ordinary failure
+    expect(await run('other', 'o')).toMatchObject({ status: 'done', ok: false, httpStatus: 400 });
+    expect((await keyAppsOf(saraBrick))[0].working).toBe(true);
+    // From the check operation it is the service refusing the key
+    expect(await run('track', 't')).toEqual({ status: 'key_rejected', httpStatus: 400 });
+    expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).signInLostAt).not.toBeNull();
+    expect((await keyAppsOf(saraBrick))[0].working).toBe(false);
+  });
+
   it('is never written to a room bot, even by a direct write', async () => {
     const id = await connectGateway();
     await expect(prisma.botMcpServer.create({ data: { botId: roomBot, connectionId: id, name: 'Tap', serverUrl: '', authType: 'none', connectedById: sara } })).rejects.toThrow();

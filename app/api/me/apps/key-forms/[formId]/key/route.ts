@@ -15,9 +15,10 @@ export async function OPTIONS(request: NextRequest) {
 const bodySchema = z.object({ key: z.unknown(), confirmChange: z.boolean().optional() }).strict();
 
 /**
- * POST /api/me/apps/key-forms/:formId/key { key, confirmChange? } - the key, typed into the safe form (game #2044). It is checked with the
- * service's own non-changing request, then stored encrypted, and never read back: the answer holds the app's id and name only.
- * 422 `rejected` when the service does not accept it, 409 `mode_change` when it switches between a test and a real key (send it again with confirmChange).
+ * POST /api/me/apps/key-forms/:formId/key { key, confirmChange? } - the key, typed into the safe form (game #2044). For a shipped service it is
+ * checked with the service's own non-changing request, then stored encrypted; for a setup a Brick wrote nothing is sent and the key is stored as typed,
+ * so a success there says only that it was stored (a refusal shows on first use). It is never read back: the answer holds the app's id and name only.
+ * 422 `rejected` when a shipped service does not accept it, 409 `mode_change` when it switches between a test and a real key (send it again with confirmChange).
  * Nothing in this route logs the body, and Sentry's copy of the request is taken out (lib/sentry-private.ts).
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ formId: string }> }) {

@@ -147,7 +147,10 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     await finish(input, 'failed', answer.status);
     return { status: 'unavailable' };
   }
-  const rejected = answer.status === 401 || answer.status === 403;
+  // A setup a Brick wrote is not tried on Save, so the statuses it declares as "not this key" are read here, for the one operation it named as its
+  // check and only for it: any other operation's failure is an ordinary failure, never a stopped key
+  const declaredRefusal = definition.service === 'custom' && definition.check?.operation === operation.id && definition.check.rejected.includes(answer.status);
+  const rejected = answer.status === 401 || answer.status === 403 || declaredRefusal;
   if (rejected) {
     await finish(input, 'rejected', answer.status);
     // "Key stopped working": one place, for every Brick that uses it, cleared by a new key or a good call

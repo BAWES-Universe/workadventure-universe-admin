@@ -233,9 +233,10 @@ export interface KeyConnected {
 }
 
 /**
- * The key is typed. Checked with the definition's own look-up (never a charge or a send), then stored encrypted. Replacing is
- * atomic: the new key is checked first, and the old one stops being used in the same step the new one starts. Switching between
- * a test and a real key asks first (`mode_change`, sent again with `confirmChange`).
+ * The key is typed. For a shipped service it is checked with the service's own tested look-up (never a charge or a send), then stored encrypted. For
+ * a setup a Brick wrote nothing is sent on Save: the key is stored as typed, and Save success says only that it was stored (a service that refuses it
+ * is found on its first use, `runKeyApp`). Replacing is atomic: a shipped service's new key is checked first, and the old one stops being used in the
+ * same step the new one starts. Switching between a test and a real key asks first (`mode_change`, sent again with `confirmChange`).
  */
 export async function submitKey(input: { requestId: string; ownerId: string; key: unknown; confirmChange?: boolean }, deps: GuardDeps = {}): Promise<KeyConnected> {
   const row = await prisma.appKeyRequest.findFirst({ where: { id: input.requestId, ownerId: input.ownerId } });
