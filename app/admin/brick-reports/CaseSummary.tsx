@@ -30,13 +30,15 @@ function headline(p: ProblemRow, ar: boolean) {
     app_timed_out: ['Apps took too long to respond', 'تأخرت استجابة التطبيقات'],
     none_repeated: ['A check repeated an alert', 'كرر الفحص تنبيهًا'],
   };
-  return reasons[p.code ?? '']?.[ar ? 1 : 0] ?? (p.code ? p.code.replaceAll('_', ' ') : ar ? 'بلاغ سابق' : 'Earlier report');
+  // An earlier report has no code: its own title (built from fixed words by rowOf) says which area and failure it is; "Earlier report" is a badge beside it
+  return reasons[p.code ?? '']?.[ar ? 1 : 0] ?? (p.code ? p.code.replaceAll('_', ' ') : p.title);
 }
 export function CaseSummary({ p, ar }: { p: ProblemRow; ar: boolean }) {
   const max = Math.max(1, ...p.trend);
   return <>
     <div className={styles.meta}>
       <span className={styles.chip} data-tone={p.stoppedWork ? 'back' : undefined}>{p.stoppedWork ? ar ? 'توقف العمل' : 'Stopped work' : ar ? 'لم يتوقف العمل' : 'Work continued'}</span>
+      {p.code === null && <span className={styles.chip}>{ar ? 'بلاغ سابق' : 'Earlier report'}</span>}
       {p.cameBack && <span>{ar ? 'عادت المشكلة' : 'Came back'}</span>}
       {p.rising && <span>{ar ? 'يتزايد' : 'Rising'}</span>}
       <bdi dir="ltr">{p.operation} · {p.code ?? p.failure}</bdi>

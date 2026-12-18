@@ -14,5 +14,9 @@ CREATE TABLE "brick_report_notices" (
   "lease" TIMESTAMP(3) NOT NULL,
   "sent_at" TIMESTAMP(3)
 );
+-- A case of this change (it has a code) is Fixed only with the issue and the release that were checked. Only the new Orbit asks for that; an
+-- older Orbit still running on this database writes the state alone, and the database refuses its move instead of letting it through.
+ALTER TABLE "brick_report_problems" ADD CONSTRAINT "brick_report_problems_fixed_needs_evidence"
+    CHECK ("code" = '' OR "state" <> 'fixed' OR ("issue" IS NOT NULL AND "release" IS NOT NULL));
 COMMIT;
 RESET lock_timeout;

@@ -61,7 +61,7 @@ export default function BrickReportPage() {
       const response = await authenticatedFetch(`/api/admin/brick-reports/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: to, ...(problem?.code === null ? {} : to === 'working' ? { issue } : to === 'fixed' ? { release } : {}) }),
+        body: JSON.stringify({ state: to, ...(problem?.code === null ? {} : to === 'working' ? { issue } : to === 'fixed' ? { release, ...(problem?.stateAt ? { since: problem.stateAt } : {}) } : {}) }),
       });
       if (!response.ok) throw new Error('move');
       setPreview(false);
@@ -90,7 +90,7 @@ export default function BrickReportPage() {
           {problem.issue && <a href={problem.issue} target="_blank" rel="noreferrer">{ar ? 'المهمة' : 'Linked issue'}</a>}
         </div>
         <CaseSummary p={problem} ar={ar} />
-        {problem.state === 'fixed' && <p><bdi>{problem.release}</bdi> · {problem.live ? ar ? 'الإصلاح متاح' : 'Fix live' : ar ? 'بانتظار تأكيد الإصدار' : 'Waiting for live verification'}</p>}
+        {problem.state === 'fixed' && !earlier && <p><bdi>{problem.release}</bdi> · {problem.live ? ar ? 'الإصلاح متاح' : 'Fix live' : ar ? 'بانتظار تأكيد الإصدار' : 'Waiting for live verification'}</p>}
       </section>
       <section className={styles.block}>
         <div className={styles.btns}>
@@ -112,7 +112,7 @@ export default function BrickReportPage() {
           </form>
         </div>}
         {problem.state === 'working' && !earlier && <>
-          <p>{ar ? 'يتلقى كل مالك إشعارًا واحدًا بعد التأكد من توفر الإصلاح.' : 'Each reporting owner gets one message once the fix is live.'}</p>
+          <p>{ar ? 'يُرسل إشعار واحد إلى كل مالك بعد التأكد من توفر الإصلاح، وقد يُعاد إرساله إذا ضاع تأكيد التسليم.' : 'Each reporting owner is sent one message once the fix is live. It is sent again if its confirmation is lost.'}</p>
           <form className={styles.editor} onSubmit={(e) => { e.preventDefault(); void move('fixed'); }}>
             <label htmlFor="release">{ar ? 'إصدار الإصلاح' : 'Fix release'}</label>
             <input id="release" dir="ltr" required value={release} placeholder="v1.44.3" onChange={(e) => setRelease(e.target.value)} />

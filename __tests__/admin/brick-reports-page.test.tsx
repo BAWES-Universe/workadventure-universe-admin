@@ -29,6 +29,7 @@ const row = (over: Partial<ProblemRow> = {}): ProblemRow => ({
   issue: null,
   release: null,
   live: false,
+  stateAt: '2026-11-26T09:00:00.000Z',
   kind: 'problem',
   area: 'pages',
   operation: 'read_page',
@@ -173,6 +174,33 @@ describe('one problem', () => {
     fireEvent.click(screen.getByTestId('brick-report-earlier-fixed'));
     await waitFor(() => expect(screen.getByText('Fixed')).toBeTruthy());
     expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'fixed' }) }));
+  });
+
+  it('keeps an identifying headline for an earlier report, with "Earlier report" beside it as a badge', async () => {
+    fetchMock.mockImplementation(() => ok(detail({ code: null, operation: 'none', title: 'Pages: something failed' })));
+    render(<BrickReportPage />);
+    expect((await screen.findByRole('heading', { level: 2 })).textContent).toBe('Pages: something failed');
+    expect(screen.getByText('Earlier report')).toBeTruthy();
+  });
+
+  it('shows the release check only for a report of the new kind: an earlier fixed one has no release to verify', async () => {
+    fetchMock.mockImplementation(() => ok(detail({ state: 'fixed', code: null, operation: 'none', release: null })));
+    const first = render(<BrickReportPage />);
+    expect(await screen.findByText('Earlier report')).toBeTruthy();
+    expect(screen.queryByText(/Waiting for live verification/)).toBeNull();
+    first.unmount();
+    fetchMock.mockImplementation(() => ok(detail({ state: 'fixed', release: 'v1.44.4', live: false })));
+    render(<BrickReportPage />);
+    expect(await screen.findByText(/Waiting for live verification/)).toBeTruthy();
+  });
+
+  it('Mark fixed sends the working state it was shown, and says the notice can be sent again', async () => {
+    fetchMock.mockImplementation((_url: string, init?: { method?: string; body?: string }) => (init?.method === 'PATCH' ? ok({ state: 'fixed' }) : ok(detail({ state: 'working', issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' }))));
+    render(<BrickReportPage />);
+    expect(await screen.findByText('Each reporting owner is sent one message once the fix is live. It is sent again if its confirmation is lost.')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Fix release'), { target: { value: 'v1.44.4' } });
+    fireEvent.click(screen.getByText('Mark fixed'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'fixed', release: 'v1.44.4', since: '2026-11-26T09:00:00.000Z' }) })));
   });
 
   it('a problem with no notes left says so', async () => {

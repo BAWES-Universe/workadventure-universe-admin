@@ -26,6 +26,7 @@ import {
   forgetReportWordsOf,
   recordReportNote,
   reportInbox,
+  reportNoteStatus,
   reportProblem,
   setReportState,
   takeBackReportNote,
@@ -66,6 +67,10 @@ const keep = (problemId: string | null | undefined) => {
   if (problemId) problems.add(problemId);
 };
 const problemOf = async (id: unknown) => (await prisma.brickReportNote.findUniqueOrThrow({ where: { id: id as string }, select: { problemId: true } })).problemId!;
+
+/** Marks a case fixed the way the operator page does: with the working state it read. */
+const markFixed = async (problemId: string, release: string, now?: Date) =>
+  setReportState(problemId, 'fixed', now, { release, since: (await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: problemId }, select: { stateAt: true } })).stateAt ?? undefined });
 
 const ref = () => randomBytes(32).toString('hex');
 /** A product-only note: `step` names what ran (a tool of this run only), so each test counts into problems of its own. */
@@ -694,7 +699,7 @@ run('Brick reports', () => {
     const problemId = await problemOf(first.json.id);
     for (const takeOpenerFirst of [true, false]) {
       await setReportState(problemId, 'working', new Date(), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
-      await setReportState(problemId, 'fixed', new Date(), { release: 'v1.44.3' });
+      await markFixed(problemId, 'v1.44.3');
       const opener = await send(note(saraBrick, 'order', { area: 'memory' }));
       await new Promise((resolve) => setTimeout(resolve, 5));
       const later = await send(note(omarBrick, 'order', { area: 'memory', personKey: `person:omar-${tag}` }));
@@ -721,7 +726,7 @@ run('Brick reports', () => {
     const problemId = await problemOf(first.id);
     await confirmReportReceipts(saraBrick, [first.id]);
     await setReportState(problemId, 'working', at(0), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
-    await setReportState(problemId, 'fixed', at(1000), { release: 'v1.44.3' });
+    await markFixed(problemId, 'v1.44.3', at(1000));
     // The opener takes the lock first; the other read its clock earlier but joins after it
     const opener = await recordReportNote(idea(saraBrick, 'clock'), at(3000));
     const joined = await recordReportNote(idea(omarBrick, 'clock'), at(2000));
@@ -783,7 +788,7 @@ run('Brick reports', () => {
     await prisma.user.update({ where: { id: sara }, data: { matrixChatId: '@fixture:example.invalid' } });
     expect(await setReportState(problem, 'fixed')).toBe(false);
     await setReportState(problem, 'working', new Date(), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
-    await setReportState(problem, 'fixed', new Date(), { release: 'v1.44.4' });
+    await markFixed(problem, 'v1.44.4');
     lostReceipt = true;
     const pending = await send({ ...payload, ref: ref() });
     lostReceipt = false;
@@ -796,6 +801,17 @@ run('Brick reports', () => {
     expect(notices).toHaveLength(1);
     expect(notices[0].notice).toMatchObject({ botId: brick, release: 'v1.44.4' });
     const key = notices[0].notice.key;
+    expect(await reportProblem(problem)).toMatchObject({ live: true });
+    // The rollout is reversed: the release that runs is older again, or says nothing. The claim is for the release that asks, so the notice
+    // (its lease lapsed, nothing sent) is not offered, and the fix is not marked live any more
+    await prisma.brickReportNotice.update({ where: { key }, data: { lease: new Date(0) } });
+    expect((await call({ ...claim })).notice).toBeNull();
+    expect(await reportProblem(problem)).toMatchObject({ live: true });
+    expect((await call({ ...claim, release: 'v1.44.3' })).notice).toBeNull();
+    expect(await reportProblem(problem)).toMatchObject({ live: false });
+    // Running again the release that has it: offered again, with the same key
+    expect((await call(live)).notice).toMatchObject({ key, botId: brick, release: 'v1.44.4' });
+    expect(await reportProblem(problem)).toMatchObject({ live: true });
     await call({ action: 'notice', key });
     expect((await call(live)).notice).toBeNull();
     await takeBackReportNote(first.json.id as string, first.json.takeBackKey as string);
@@ -884,8 +900,84 @@ run('Brick reports', () => {
     expect((await patch({ state: 'working', issue })).status).toBe(409);
     expect((await patch({ state: 'working', issue })).status).toBe(200);
     expect((await patch({ state: 'fixed' })).status).toBe(409);
-    expect((await patch({ state: 'fixed', release: 'v1.44.3' })).status).toBe(200);
+    // It carries the working state the operator read: none, or another one (a second operator moved it back and linked another issue), is refused
+    const reviewed = (await reportProblem(problemId))!.stateAt;
+    expect((await patch({ state: 'fixed', release: 'v1.44.3' })).status).toBe(409);
+    expect((await patch({ state: 'fixed', release: 'v1.44.3', since: '2026-01-01T00:00:00.000Z' })).status).toBe(409);
+    expect((await patch({ state: 'fixed', release: 'v1.44.3', since: reviewed })).status).toBe(200);
     expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', release: 'v1.44.3' });
     api.mockReset();
+  });
+
+  it('Mark fixed applies to the working state that was read: after another operator moved it back and linked another issue, the first one\'s move is refused even when the route read the new state', async () => {
+    const [brick] = await freshPair();
+    const sent = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'start_failed' }));
+    const problemId = await problemOf(sent.json.id);
+    const issue = (n: number) => `https://github.com/BAWES-Universe/workadventure-universe/issues/9999999${n}`;
+    await setReportState(problemId, 'working', new Date(), { issue: issue(1) });
+    const first = (await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: problemId }, select: { stateAt: true } })).stateAt;
+    await setReportState(problemId, 'new', new Date(Date.now() + 5));
+    await setReportState(problemId, 'working', new Date(Date.now() + 10), { issue: issue(2) });
+    expect(await setReportState(problemId, 'fixed', new Date(Date.now() + 20), { release: 'v1.44.3', since: first ?? undefined })).toBe(false);
+    expect(await setReportState(problemId, 'fixed', new Date(Date.now() + 20), { release: 'v1.44.3' })).toBe(false);
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'working', issue: issue(2) });
+    expect(await markFixed(problemId, 'v1.44.3', new Date(Date.now() + 30))).toBe(true);
+  });
+
+  it('the database refuses a coded case moved to Fixed by state alone, as an older Orbit would write it', async () => {
+    const [brick] = await freshPair();
+    const sent = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'start_expired' }));
+    const problemId = await problemOf(sent.json.id);
+    await expect(prisma.brickReportProblem.update({ where: { id: problemId }, data: { state: 'fixed' } })).rejects.toThrow();
+    await expect(prisma.$executeRaw`UPDATE brick_report_problems SET state = 'fixed', issue = 'x' WHERE id = ${problemId}`).rejects.toThrow();
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'new' });
+    // An earlier case (no code) keeps moving by state alone
+    const earlier = await send(note(brick, 'earlier'));
+    const earlierId = await problemOf(earlier.json.id);
+    await prisma.brickReportProblem.update({ where: { id: earlierId }, data: { state: 'fixed' } });
+    expect(await reportProblem(earlierId)).toMatchObject({ state: 'fixed' });
+  });
+
+  it('a note an older Orbit confirmed after the fix brings the fixed problem back the next time it is read; one delivered before the fix does not', async () => {
+    const [brick] = await freshPair();
+    const sent = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'stale_job' }));
+    const problemId = await problemOf(sent.json.id);
+    await setReportState(problemId, 'working', new Date(), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
+    await markFixed(problemId, 'v1.44.4');
+    // Read after the fix: the note was delivered before it, so nothing comes back
+    expect((await reportNoteStatus(sent.json.id as string, sent.json.takeBackKey as string)).state).toBe('live');
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
+    // The new note arrives (this Orbit keeps it) and the older Orbit confirms its receipt: it stamps the delivery and nothing else
+    lostReceipt = true;
+    const late = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'stale_job' }));
+    lostReceipt = false;
+    await prisma.brickReportNote.update({ where: { id: late.json.id as string }, data: { deliveredAt: new Date(Date.now() + 5) } });
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
+    expect((await reportNoteStatus(late.json.id as string, late.json.takeBackKey as string)).state).toBe('live');
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
+    // Taking that note back puts it back to Fixed, as for any note that reopened it
+    await takeBackReportNote(late.json.id as string, late.json.takeBackKey as string);
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
+  });
+
+  it('finds a case stored under an operation nobody listed when asked for "other", and walks past a page of fixes for releases not running yet', async () => {
+    const [brick] = await freshPair();
+    const call = async (body: object) => (await work(request('/api/bricks/reports/work', { method: 'POST', token: SERVICE_TOKEN, body }))).json();
+    const odd = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'other', operation: 'run_command', code: 'other_failed' }));
+    keep(await problemOf(odd.json.id));
+    expect(await call({ action: 'case', tool: 'other', code: 'other_failed', effect: 'stopped' })).toMatchObject({ found: { tool: 'other', code: 'other_failed', effect: 'stopped' } });
+    expect(await call({ action: 'case', tool: 'use_computer', code: 'other_failed', effect: 'stopped' })).toEqual({ found: null });
+    // 501 fixes for a release that is not running yet sort before the one that is
+    const ids = Array.from({ length: 501 }, (_, i) => `aaa-${tag}-${String(i).padStart(4, '0')}`);
+    const data = ids.map((id, i) => ({ id, kind: 'problem', area: 'other', operation: `page_${tag}_${i}`, failure: 'failed', title: 'x', state: 'fixed', release: 'v9.9.9' }));
+    data.push({ id: `zzz-${tag}`, kind: 'problem', area: 'other', operation: `page_${tag}_ok`, failure: 'failed', title: 'x', state: 'fixed', release: 'v1.44.4' });
+    await prisma.brickReportProblem.createMany({ data });
+    try {
+      await call({ action: 'claim', release: 'v1.44.5' });
+      expect((await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: `zzz-${tag}` } })).liveAt).not.toBeNull();
+      expect(await prisma.brickReportProblem.count({ where: { id: { in: ids }, liveAt: { not: null } } })).toBe(0);
+    } finally {
+      await prisma.brickReportProblem.deleteMany({ where: { id: { in: [...ids, `zzz-${tag}`] } } });
+    }
   });
 });

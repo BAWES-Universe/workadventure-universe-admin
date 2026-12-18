@@ -451,10 +451,35 @@ export async function takeBackReportNote(id: string, key: string, now: Date = ne
   return { takenBack: true };
 }
 
+/**
+ * A fixed problem that holds a note delivered after the fix was marked, when nothing took it back to New: an older Orbit confirmed that note's
+ * receipt (it stamps the delivery only). Same rule as a note accepted here: delivered after the fix, so the problem comes back. Notes delivered
+ * before the fix carry an earlier time than the fix, so they never count. Under the same lock as acceptance, so it runs once.
+ */
+async function reopenAfterOldConfirmation(problemId: string, row: Pick<NoteRow, 'kind' | 'area' | 'operation' | 'failure'>, now: Date): Promise<void> {
+  const probe = await prisma.brickReportProblem.findUnique({ where: { id: problemId }, select: { state: true, stateAt: true } });
+  if (!probe || probe.state !== 'fixed' || !probe.stateAt) return;
+  if (!(await prisma.brickReportNote.count({ where: { problemId, takenBackAt: null, deliveredAt: { gt: probe.stateAt } } }))) return;
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${row.kind}:${row.area}:${row.operation}:${row.failure}`}, 0))`;
+    const problem = await tx.brickReportProblem.findUnique({ where: { id: problemId }, select: { state: true, stateAt: true } });
+    if (!problem || problem.state !== 'fixed' || !problem.stateAt) return;
+    const late = await tx.brickReportNote.updateMany({ where: { problemId, takenBackAt: null, deliveredAt: { gt: problem.stateAt } }, data: { reopened: true } });
+    if (late.count === 0) return;
+    await tx.brickReportProblem.update({ where: { id: problemId }, data: { state: 'new', cameBack: true, reopenedByNote: true, stateAt: now } });
+  });
+}
+
 // All three receipt paths converge here. The same lock as withdrawal and operator transitions
 // makes acceptance, a possible recurrence and eligibility for delivery one atomic change.
 async function acceptNote(row: NoteRow, now: Date): Promise<number> {
-  if (!row.problemId || row.takenBackAt || row.deliveredAt) return 0;
+  if (!row.problemId || row.takenBackAt) return 0;
+  // Already delivered. An older Orbit running beside this one confirms receipts too, and it only stamps the delivery: it never takes a fixed
+  // problem back to New. So a delivered note that landed after the fix still has to bring the problem back.
+  if (row.deliveredAt) {
+    await reopenAfterOldConfirmation(row.problemId, row, now);
+    return 0;
+  }
   const problemId = row.problemId;
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${row.kind}:${row.area}:${row.operation}:${row.failure}`}, 0))`;
@@ -573,6 +598,8 @@ export interface ProblemRow {
   issue: string | null;
   release: string | null;
   live: boolean;
+  /** When the problem got its current state: Mark fixed sends it back, so it only applies to the working state the operator read. */
+  stateAt: string | null;
   id: string;
   kind: ReportKind;
   area: ReportArea;
@@ -650,6 +677,7 @@ type CountRow = {
   issue: string | null;
   release: string | null;
   live_at: Date | null;
+  state_at: Date | null;
   id: string;
   kind: string;
   area: string;
@@ -674,7 +702,7 @@ async function countedProblems(where: Prisma.Sql, now: Date): Promise<CountRow[]
   const weekAgo = new Date(now.getTime() - WEEK);
   const twoWeeksAgo = new Date(now.getTime() - 2 * WEEK);
   return prisma.$queryRaw<CountRow[]>(Prisma.sql`
-    SELECT p.id, p.kind, p.area, p.operation, p.title, p.state, p.came_back, p.code, p.failure, p.issue, p.release, p.live_at,
+    SELECT p.id, p.kind, p.area, p.operation, p.title, p.state, p.came_back, p.code, p.failure, p.issue, p.release, p.live_at, p.state_at,
       MIN(n.created_at) AS first_seen_at, MAX(n.created_at) AS last_seen_at,
       COUNT(n.sentry_event_id)::int AS events,
       COUNT(*) FILTER (WHERE n.retried)::int AS retries,
@@ -722,6 +750,7 @@ function rowOf(row: CountRow, now: Date): ProblemRow {
     issue: row.issue,
     release: row.release,
     live: !!row.live_at,
+    stateAt: row.state_at?.toISOString() ?? null,
     trend: Array.from({ length: (2 * WEEK) / DAY }, (_, index) => {
       const day = dayOf(now).getTime() - (2 * WEEK - DAY) + index * DAY;
       return (row.days ?? []).filter((date) => date.getTime() === day).length;
@@ -793,12 +822,12 @@ export async function setReportState(
   id: string,
   state: ReportState,
   now: Date = new Date(),
-  evidence?: { issue?: string; release?: string },
+  evidence?: { issue?: string; release?: string; /** The working state the operator reviewed (ProblemRow.stateAt): Mark fixed applies to that and no other. */ since?: Date },
   /** A case from before the cases of this change (no code): it moves as it always did, from any tab to any tab, with no issue or release needed. */
   earlier = false,
 ): Promise<boolean> {
   if (!earlier && state === 'working' && !evidence?.issue) return false;
-  if (!earlier && state === 'fixed' && (!evidence?.release || !VERSION.test(evidence.release))) return false;
+  if (!earlier && state === 'fixed' && (!evidence?.release || !VERSION.test(evidence.release) || !evidence.since)) return false;
   if (earlier && evidence?.release !== undefined && !VERSION.test(evidence.release)) return false;
   const problem = await prisma.brickReportProblem.findUnique({ where: { id }, select: { kind: true, area: true, operation: true, failure: true } });
   if (!problem) return false;
@@ -810,7 +839,7 @@ export async function setReportState(
         id,
         notes: { some: { takenBackAt: null, deliveredAt: { not: null } } },
         // An earlier case keeps today's moves (New to Fixed, and Working on to Fixed with no issue); a case of this change needs the steps and the issue
-        ...(earlier ? { code: '' } : state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', issue: { not: null } } : {}),
+        ...(earlier ? { code: '' } : state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', issue: { not: null }, stateAt: evidence?.since } : {}),
       },
       // A move by hand is a person's call: taking notes back no longer puts it back to Fixed
       data: { state, stateAt: now, issue: earlier ? undefined : evidence?.issue, release: evidence?.release ?? null, liveAt: null, reopenedByNote: false, ...(state === 'fixed' ? { cameBack: false } : {}) },

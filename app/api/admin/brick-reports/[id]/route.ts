@@ -32,7 +32,7 @@ export async function GET(request: NextRequest, { params }: Params) {
 const patchSchema = z.discriminatedUnion('state', [
   z.object({ state: z.literal('new') }).strict(),
   z.object({ state: z.literal('working'), issue: z.string().optional() }).strict(),
-  z.object({ state: z.literal('fixed'), release: z.string().regex(VERSION).optional() }).strict(),
+  z.object({ state: z.literal('fixed'), release: z.string().regex(VERSION).optional(), since: z.string().datetime().optional() }).strict(),
 ]);
 
 /** PATCH /api/admin/brick-reports/:id { state } - moves a problem to New, Working on or Fixed. Super admins only. */
@@ -58,9 +58,10 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     const release = patch.state === 'fixed' && patch.release ? 'v' + patch.release.replace(/^v/, '') : undefined;
     if (!earlier) {
       if (patch.state === 'working' && (!patch.issue || problem.state !== 'new' || !(await verifiedReportIssue(user.id, patch.issue, issuePreview(problem).title)))) return invalid();
-      if (patch.state === 'fixed' && (!release || problem.state !== 'working' || !problem.issue)) return invalid();
+      // Mark fixed carries the working state the operator read: another operator's move to New and a new issue since is a different state
+      if (patch.state === 'fixed' && (!release || problem.state !== 'working' || !problem.issue || !patch.since || !problem.stateAt || new Date(patch.since).getTime() !== new Date(problem.stateAt).getTime())) return invalid();
     }
-    const evidence = patch.state === 'fixed' ? (release ? { release } : undefined) : patch.state === 'working' && !earlier ? { issue: patch.issue } : undefined;
+    const evidence = patch.state === 'fixed' ? (release ? { release, ...(patch.since ? { since: new Date(patch.since) } : {}) } : undefined) : patch.state === 'working' && !earlier ? { issue: patch.issue } : undefined;
     if (!(await setReportState(id, patch.state, new Date(), evidence, earlier))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     return NextResponse.json({ state: body.data.state });
   } catch {
