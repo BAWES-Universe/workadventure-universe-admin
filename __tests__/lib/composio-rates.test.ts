@@ -185,9 +185,17 @@ describe('the month’s bill', () => {
     expect(bill).toMatchObject({ freeExecutions: 100_000, paidExecutions: 10, usageMicros: 10 * 300, managedExecutions: 20_000, ownExecutions: 80_010 });
   });
 
-  it('counts the add-ons on every call they cover, free ones included, and a free lookup as no tool run', () => {
+  it('charges only direct calls above the shared monthly entitlement, then resets', () => {
+    const run = (calls: number) => event({ directCalls: calls, executions: calls });
+    const pro = { plan: 'pro', zdrOn: false } as const;
+    expect(billFrom([run(9999), run(1)], pro, '2026-11').usageMicros).toBe(0);
+    expect(billFrom([run(9999), run(4)], pro, '2026-11').usageMicros).toBe(300);
+    expect(billFrom([run(1)], pro, '2026-12').usageMicros).toBe(0);
+  });
+
+  it('keeps the included direct calls separate from sandbox and retention charges', () => {
     const bill = billFrom([event({ tier: 'own', zdrCalls: 1, directCalls: 1 }), event({ executions: 0, sandboxRuns: 1, costMicros: 100 }), event({ executions: 0, costMicros: 0, tool: 'COMPOSIO_SEARCH_TOOLS' })], { plan: 'pro', zdrOn: true }, '2026-11');
-    expect(bill).toMatchObject({ executions: 1, freeLookups: 1, sandboxRuns: 1, zdrCalls: 1, directCalls: 1, usageMicros: 100 + 100 + 100 });
+    expect(bill).toMatchObject({ executions: 1, freeLookups: 1, sandboxRuns: 1, zdrCalls: 1, directCalls: 1, usageMicros: 100 + 100 });
   });
 
   it('counts the calls priced at a figure the rate card leaves open (Google Maps), and an event from before the meter priced by app as one run', () => {
