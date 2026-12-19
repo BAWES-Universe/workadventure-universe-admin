@@ -65,6 +65,34 @@ describe('evidence for a single App use', () => {
 
   const stream = (body: string) => answer(body, 200, 'text/event-stream; charset=utf-8');
 
+  it.each([
+    { jsonrpc: '2.0', id: 7, error: { code: -32602, message: 'invalid' } },
+    { ...reply, result: { ...result, isError: true } },
+  ])('keeps the actual error visible to answer-size checks despite a same-ID ping (%#)', (failure) => {
+    const ping = 'data: {"jsonrpc":"2.0","id":7,"method":"ping"}\n\n';
+    const response = 'data: ' + JSON.stringify(failure) + '\n\n';
+    expect(linkJson(ping + response, 7)).toEqual(failure);
+    expect(linkJson(response + ping, 7)).toEqual(failure);
+    expect(linkJson(ping + response)).toEqual(failure);
+  });
+
+  it('reads a multiline error as one event and leaves the ping parameters in their request', () => {
+    const ping = 'data: {"jsonrpc":"2.0","id":7,"method":"ping","params":\r\ndata: {"id":7,"result":{}}\r\ndata: }\r\n\r\n';
+    const failure = 'data: {"jsonrpc":"2.0","id":7,\r\ndata: "error":{"code":-32602,"message":"invalid"}}\r\n\r\n';
+    expect(linkJson(ping, 7)).toBeNull();
+    expect(linkJson(ping + failure, 7)?.error).toEqual({ code: -32602, message: 'invalid' });
+    expect(linkEvidence(stream(ping + failure), 7)).toEqual({ outcome: 'failed', providerCallId: null });
+  });
+
+  it('does not use a server request as the answer when the response is absent or unbound', () => {
+    const ping = JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'ping' });
+    const request = 'data: ' + ping + '\n\n';
+    const unbound = { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid' } };
+    expect(linkJson(request, 7)).toBeNull();
+    expect(linkJson(ping, 7)).toBeNull();
+    expect(linkJson(request + 'data: ' + JSON.stringify(unbound) + '\n\n', 7)).toEqual(unbound);
+  });
+
   it('rejects malformed neighbors on either side of a matched SSE reply', () => {
     const event = (data: object) => 'data: ' + JSON.stringify(data) + '\n\n';
     for (const data of [

@@ -19,12 +19,15 @@ describe('the App spending check before starting a Computer job', () => {
         : { zdrOn: true },
     }));
   }
-  beforeEach(() => {
-    jest.clearAllMocks();
+  function connect(connectKind: 'setup' | 'key') {
     (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([{
       name: 'Notion',
-      connection: { source: 'ready_made', name: 'Notion', providerToolkit: 'notion', providerConfirmedAt: new Date(), connectKind: 'setup' },
+      connection: { source: 'ready_made', name: 'Notion', providerToolkit: 'notion', providerConfirmedAt: new Date(), connectKind },
     }]);
+  }
+  beforeEach(() => {
+    jest.clearAllMocks();
+    connect('setup');
     (prisma.$queryRaw as jest.Mock).mockResolvedValue([{ total: BigInt(0), member: BigInt(0) }]);
     (routeForRun as jest.Mock).mockResolvedValue({ provider: 'composio' });
   });
@@ -41,6 +44,26 @@ describe('the App spending check before starting a Computer job', () => {
     expect(await plan()).toEqual(app);
     limits(exposure - 1, exposure, null);
     expect(await plan()).toMatchObject({ ok: true, route: 'computer' });
+  });
+
+  it('keeps the requested computer route when the App route cannot be read', async () => {
+    (routeForRun as jest.Mock).mockRejectedValueOnce(new Error('Route unavailable'));
+    await expect(plan()).resolves.toMatchObject({ ok: true, route: 'computer' });
+    expect(routeForRun).toHaveBeenCalledTimes(1);
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('checks readiness for a key connection and exempts only the spending check', async () => {
+    connect('key');
+    limits(0, 0, null);
+    (routeForRun as jest.Mock)
+      .mockResolvedValueOnce({ provider: 'universe', own: null })
+      .mockResolvedValueOnce({ provider: 'universe', own: { topPriceMicros: 40 } });
+    expect(await plan()).toMatchObject({ ok: true, route: 'computer' });
+    expect(await plan()).toEqual(app);
+    expect(await plan()).toEqual(app);
+    expect(routeForRun).toHaveBeenCalledTimes(3);
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
   });
 
   it('checks both ceilings at the Universe rate and never tries another provider', async () => {

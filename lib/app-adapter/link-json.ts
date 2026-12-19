@@ -9,20 +9,27 @@ const attempt = (text: string) => {
   }
 };
 
+// Each event carries one message. Parsing fields separately could mistake
+// an object inside a request's parameters for a reply with the same ID.
+function eventData(frame: string): string | null {
+  const fields = frame.split('\n').filter((line) => line === 'data' || line.startsWith('data:'));
+  return fields.length ? fields.map((line) => line.slice(5)).join('\n') : null;
+}
+
 /** The JSON of an app link's answer, which may be plain JSON or an event stream holding it. */
 export function linkJson(body: string, id?: number | string): Record<string, unknown> | null {
   // An answer is for the question asked: one that carries another id is somebody else's, never taken for this one. (A reply with no id,
   // or a null one, is how a server answers a request it could not read, and is kept.)
   const answers = (message: Record<string, unknown>) => id === undefined || message.id === undefined || message.id === null || String(message.id) === String(id);
   const whole = attempt(body.trim());
-  if (whole) return answers(whole) ? whole : null;
-  // An event stream may carry notifications before the answer: the message that answers the question asked (its id) is the one wanted
+  // A server request can reuse our ID. Exclude requests and notifications before selecting a reply.
+  if (whole) return !('method' in whole) && answers(whole) ? whole : null;
   const messages: Record<string, unknown>[] = [];
-  for (const line of body.split('\n')) {
-    if (line.startsWith('data:')) {
-      const found = attempt(line.slice(5).trim());
-      if (found) messages.push(found);
-    }
+  for (const frame of body.replace(/\r\n?/g, '\n').split('\n\n')) {
+    const data = eventData(frame);
+    if (data === null) continue;
+    const found = attempt(data);
+    if (found && !('method' in found)) messages.push(found);
   }
   if (id === undefined) return messages[0] ?? null;
   return messages.find((message) => message.id !== undefined && message.id !== null && String(message.id) === String(id)) ?? messages.find((message) => (message.id === undefined || message.id === null) && 'error' in message) ?? null;
@@ -76,13 +83,11 @@ function matchedReply(answer: LinkAnswer, id: unknown): Record<string, unknown> 
   const frames = answer.body.replace(/\r\n?/g, '\n').split('\n\n');
   // Only a blank line dispatches an SSE event. Even valid JSON in the unfinished tail may have more data
   // coming, including a conflicting reply. A trailing keepalive comment carries no data.
-  const isData = (line: string) => line === 'data' || line.startsWith('data:');
-  if (frames.pop()?.split('\n').some(isData)) return null;
+  if (eventData(frames.pop() ?? '') !== null) return null;
   for (const frame of frames) {
-    // A single SSE event may span several data fields. Never inspect JSON embedded in tool output.
-    const fields = frame.split('\n').filter(isData);
-    if (!fields.length) continue;
-    const message = attempt(fields.map((line) => line.slice(5)).join('\n'));
+    const data = eventData(frame);
+    if (data === null) continue;
+    const message = attempt(data);
     if (!message || !validEnvelope(message)) return null;
     // Requests in the opposite direction have their own ID space.
     if (message.id !== id || 'method' in message) continue;

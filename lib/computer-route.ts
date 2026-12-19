@@ -152,8 +152,12 @@ export type Routed = { ok: true; route: 'computer'; expectedMicros: number } | {
 // The plan names an App and a number of steps. Estimate one paid link execution
 // per step. The actual tool and its arguments are priced again under the cap at use.
 async function appPlanFits(app: ConnectedApp, personId: string | null, steps: number, now: Date): Promise<boolean> {
-  if (!app.readyMade || app.capExempt || app.stepMicros === null) return true;
-  const route = await routeForRun(app.readyMade.toolkit);
+  if (!app.readyMade || app.stepMicros === null) return true;
+  // Only a usable App can displace the requested computer job. A key exempts
+  // the connection from spending limits, never from the route's readiness check.
+  const route = await routeForRun(app.readyMade.toolkit).catch(() => null);
+  if (!route || (route.provider === 'universe' && !route.own)) return false;
+  if (app.capExempt) return true;
   if (route.provider === 'universe') {
     const top = route.own?.topPriceMicros;
     return top != null && appUseHasRoom(personId, top * steps, now);
