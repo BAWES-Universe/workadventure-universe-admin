@@ -177,12 +177,12 @@ async function searchRows(query: { q: string; group?: string; offset: number; li
 }
 
 /** The first Apps of a search (or the most connected, with none): for a short offer in chat. Apps that need a setup are left out. Names carry what a super admin changed. */
-export async function topApps(q: string, limit: number): Promise<{ key: string; name: string }[]> {
+export async function topApps(q: string, limit: number): Promise<{ key: string; name: string; keyed: boolean }[]> {
   await ensureProviderApps(25_000);
   const overrides = await readOverrides();
   const { rows } = await searchRows({ q, offset: 0, limit, skipSetup: true }, overrides);
   return rows
-    .map((row) => ({ key: row.key, name: overrides.get(row.key)?.name ?? row.name }));
+    .map((row) => ({ key: row.key, name: overrides.get(row.key)?.name ?? row.name, keyed: row.connect === 'key' }));
 }
 
 /** How many Apps are in each group, and the most connected ones. */

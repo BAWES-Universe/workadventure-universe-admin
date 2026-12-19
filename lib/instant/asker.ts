@@ -1,7 +1,8 @@
 import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { brickOwnRowsOf, isOwnApp, ownGrantsOf, sameApp } from '@/lib/app-same';
+import { sameApp } from '@/lib/app-same';
+import { selectionForBrick } from '@/lib/app-selection';
 import { INSTANT_APPS } from '@/lib/instant/values';
 
 /**
@@ -22,18 +23,18 @@ export async function ownerAsker(botId: string, input: { forOwner?: boolean; req
 export const appKeyOf = (toolkit: string): string => toolkit.toLowerCase().replace(/[^a-z0-9]/g, '');
 
 /** The research Apps of the table (their keys, read loosely) that one of these own Apps is the same App as, by the one rule of lib/app-same.ts. */
-export function researchCoveredBy(own: readonly { name: string; serverUrl: string | null }[]): Set<string> {
+export function researchCoveredBy(own: readonly { name: string; serverUrl: string | null; key?: string | null }[]): Set<string> {
   const covered = new Set<string>();
   for (const [key, info] of Object.entries(INSTANT_APPS)) {
-    if (own.some((one) => sameApp(one, { key, name: info.name }))) covered.add(appKeyOf(key));
+    if (own.some((one) => (one.key && appKeyOf(one.key) === appKeyOf(key)) || sameApp(one, { key, name: info.name }))) covered.add(appKeyOf(key));
   }
   return covered;
 }
 
-/** An enabled own connection, including a failed one, prevents automatic use of Instant Apps. */
-export async function brickOwnResearch(botId: string): Promise<Set<string>> {
-  const [grants, rows] = await Promise.all([ownGrantsOf(botId), brickOwnRowsOf(botId)]);
-  return researchCoveredBy([...grants, ...rows]);
+/** A saved connection (including a pending selection) is never replaced by Instant Apps. */
+export async function brickOwnResearch(botId: string, ownerId?: string): Promise<Set<string>> {
+  const selection = await selectionForBrick(botId, ownerId);
+  return researchCoveredBy(selection?.routes.filter((one) => one.selected || one.failure === 'changed') ?? []);
 }
 
 /**
@@ -51,10 +52,15 @@ export async function brickApps(botId: string): Promise<Set<string>> {
  * connected themselves is listed there under Connected, so the Universe-paid version of it is not listed beside it. The same rule as above.
  */
 export async function personOwnResearch(personId: string): Promise<Set<string>> {
-  const connections = await prisma.appConnection.findMany({ where: { ownerId: personId } });
-  return researchCoveredBy(
-    connections.filter((connection) => isOwnApp(connection)).map((connection) => ({ name: connection.name, serverUrl: connection.serverUrl })),
-  );
+  const [connections, bricks] = await Promise.all([
+    prisma.appConnection.findMany({ where: { ownerId: personId }, select: { name: true, providerToolkit: true, serverUrl: true } }),
+    prisma.bot.findMany({ where: { ownerId: personId, roomId: null, deletedAt: null }, select: { id: true } }),
+  ]);
+  const covered = researchCoveredBy(connections.map((one) => ({ ...one, key: one.providerToolkit })));
+  for (const keys of await Promise.all(bricks.map(({ id }) => brickOwnResearch(id, personId)))) {
+    for (const key of keys) covered.add(key);
+  }
+  return covered;
 }
 
 /** Whether an App of the table is on for this Brick (see brickApps). */

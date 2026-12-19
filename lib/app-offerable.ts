@@ -5,7 +5,9 @@ import { getAdapter } from '@/lib/app-adapter';
 import { readyMadeToOffer } from '@/lib/provider-apps/offers';
 import { getGitHubApp } from '@/lib/github/app';
 import { GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
-import { brickOwnRowsOf, sameApp } from '@/lib/app-same';
+import { sameApp } from '@/lib/app-same';
+import { selectionForBrick } from '@/lib/app-selection';
+import { providerPause } from '@/lib/app-route-events';
 import { topicKey } from '@/lib/brick-offers';
 
 /** One app on the list as the bot server needs it to tell a Brick what it may offer its owner. Never the link or the sign-in. */
@@ -24,6 +26,10 @@ export interface OfferableApp {
   connected: boolean;
   /** This Brick already has a grant on it. */
   usable: boolean;
+  quickKey?: string;
+  keyed?: boolean;
+  payerLine?: string;
+  onHold?: string;
 }
 
 const nameKey = (name: string) => name.trim().toLowerCase();
@@ -60,16 +66,11 @@ export async function firstChatApps(viaBrickId: string, ownerId: string) {
   ]);
   // A previous suggestion (including “Not now”) is never made again without an explicit request.
   const seen = new Set(previous.map((row) => row.topic));
-  const apps = all.filter((app) => !app.usable && !seen.has(topicKey(`app ${app.key}`) ?? ''));
+  const apps = all.filter((app) => !app.usable && !app.onHold && !seen.has(topicKey(`app ${app.key}`) ?? ''));
   if (apps.length) return { apps, hasApps: true };
   // An empty offer list can also mean the person has already connected their Apps.
-  const grants = await prisma.botMcpServer.findMany({
-    where: { botId: viaBrickId, enabled: true, connection: { ownerId }, signInLostAt: null, noAnswerAt: null },
-    select: { connection: true },
-  });
-  const hasApps = grants.some(({ connection }) => connection && connectedState(connection).connected) ||
-    (await brickOwnRowsOf(viaBrickId)).length > 0;
-  return { apps, hasApps };
+  const selection = await selectionForBrick(viaBrickId, ownerId);
+  return { apps, hasApps: selection?.routes.some((one) => one.selected && !one.failure) ?? false };
 }
 
 async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string): Promise<OfferableApp[]> {
@@ -79,7 +80,6 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     getGitHubApp(),
     prisma.appConnection.findMany({
       where: { ownerId, OR: [{ catalogKey: { not: null } }, { providerToolkit: { not: null } }] },
-      include: { grants: { where: { botId: viaBrickId }, select: { id: true } } },
       orderBy: { createdAt: 'asc' },
     }),
   ]);
@@ -88,7 +88,6 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
   const readyMade = adapterOn ? await readyMadeToOffer(mine.flatMap((row) => (row.providerToolkit ? [row.providerToolkit] : [])), query) : [];
   // A refused key or an unreachable link stays in place. Recovery is a separate owner decision.
   const added = await prisma.appConnection.findMany({ where: { ownerId, OR: [{ kind: 'direct' }, { kind: 'mcp', source: { in: ['link', 'listed'] } }] } });
-  const alreadyAdded = (app: { key: string; name: string }, withListed = false) => added.some((own) => (withListed || own.source !== 'listed') && sameApp(own, app));
   // Only the connections this answer can show are asked about: a ready-made one whose app is off, or any while the adapter is
   // off, never makes the owner wait for the provider (or fail on its answer)
   const shownReadyMade = new Set(readyMade.filter((app) => app.enabled).map((app) => app.key));
@@ -107,7 +106,6 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     asked.length > 0
       ? await prisma.appConnection.findMany({
           where: { id: { in: asked }, ownerId },
-          include: { grants: { where: { botId: viaBrickId }, select: { id: true } } },
         })
       : [];
   const confirmed = confirmedFirst.flatMap((row) => {
@@ -118,11 +116,26 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
   });
   const byCatalogKey = new Map(confirmed.filter((row) => row.catalogKey).map((row) => [row.catalogKey as string, row]));
   const byToolkit = new Map(confirmed.filter((row) => row.providerToolkit).map((row) => [row.providerToolkit as string, row]));
-  const view = (row: (typeof confirmed)[number] | undefined) => ({
-    connectionId: row?.id ?? null,
-    connected: row ? connectedState(row).connected : false,
-    usable: !!row && row.grants.length > 0,
-  });
+  // Re-read the Brick after pending sign-ins. The presence of a grant alone is never evidence that it can run.
+  const selection = await selectionForBrick(viaBrickId, ownerId);
+  if (!selection) return [];
+  const paused = adapterOn && !!await providerPause();
+  const routes = selection.routes;
+  const chosen = (id?: string) => routes.find((one) => one.connectionId === id && one.selected);
+  const alreadyAdded = (app: { key: string; name: string }, withListed = false) =>
+    routes.some((one) => !one.quick && sameApp(one, app)) ||
+    added.some((own) => (withListed || own.source !== 'listed') && sameApp(own, app));
+  const view = (row: (typeof confirmed)[number] | undefined) => {
+    const selected = chosen(row?.id);
+    const connected = !!row && connectedState(row).connected && !selected?.failure;
+    return {
+      connectionId: row?.id ?? null, connected, usable: connected && !!selected,
+      ...(selected?.message ? { onHold: selected.message } : {}),
+      ...(selected?.quick ? { payerLine: selected.payer } : {}),
+    };
+  };
+  const alternative = (entry: { key: string; name: string }) => readyMade.find((app) =>
+    app.enabled && (app.key === entry.key || nameKey(app.name) === nameKey(entry.name)));
 
   const out: OfferableApp[] = [];
   // Listed apps are all offered, each once by its key (two may share a name, as "Connect another" lists them). A ready-made
@@ -141,21 +154,27 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     // An older ready-made GitHub connection that still works is the person's GitHub: they are not asked to connect a second one.
     // Never while the adapter is off: the ready-made routes answer as if it did not exist, so it could not be used.
     const older = byToolkit.get(GITHUB_ROW_KEY);
-    const own = byCatalogKey.get(GITHUB_CATALOG_KEY) ?? (adapterOn && older && connectedState(older).connected ? older : undefined);
-    addListed({ key: GITHUB_ROW_KEY, name: 'GitHub', blurb: GITHUB_BLURB, kind: 'listed', ...view(own) });
+    const own = byCatalogKey.get(GITHUB_CATALOG_KEY) ?? (adapterOn && !chosen(older?.id) && older && connectedState(older).connected ? older : undefined);
+    if (!chosen(older?.id) || chosen(own?.id)) addListed({ key: GITHUB_ROW_KEY, name: 'GitHub', blurb: GITHUB_BLURB, kind: 'listed', ...view(own) });
   }
   for (const entry of entries) {
     const own = byCatalogKey.get(entry.key);
+    const quick = alternative(entry);
+    const grant = own && routes.find((one) => one.connectionId === own.id);
+    if (grant && !grant.selected || (quick && chosen(byToolkit.get(quick.key)?.id) && !chosen(own?.id))) continue;
     // A listed App the person already connected is shown as connected; one they only have by their own link is not suggested at all
     if (!own && alreadyAdded(entry)) continue;
-    addListed({ key: entry.key, name: entry.name, blurb: entry.blurb, kind: 'listed', ...view(own) });
+    addListed({
+      key: entry.key, name: entry.name, blurb: entry.blurb, kind: 'listed', ...view(own),
+      ...(quick && !paused && !(githubApp && quick.key === GITHUB_ROW_KEY) ? { quickKey: quick.key, keyed: quick.keyed === true } : {}),
+    });
   }
   for (const app of readyMade) {
     if (!app.enabled) continue;
-    if (listedKeys.has(app.key) || listedNames.has(nameKey(app.name))) continue;
-    // One they already connected is still shown as it is; one they only have by their own link or key is not suggested
-    if (alreadyAdded(app, true)) continue;
-    out.push({ key: app.key, name: app.name, blurb: '', kind: 'readyMade', ...view(byToolkit.get(app.key)) });
+    const existing = byToolkit.get(app.key);
+    if (existing && routes.some((one) => one.connectionId === existing.id && !one.selected)) continue;
+    if (!chosen(existing?.id) && (paused || listedKeys.has(app.key) || listedNames.has(nameKey(app.name)) || alreadyAdded(app, true))) continue;
+    out.push({ key: app.key, name: app.name, blurb: '', kind: 'readyMade', keyed: app.keyed === true, ...view(existing) });
   }
   return out;
 }

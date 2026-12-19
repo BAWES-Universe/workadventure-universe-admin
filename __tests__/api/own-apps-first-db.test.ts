@@ -323,14 +323,14 @@ run('a person’s own copy of an App comes first, in a real database', () => {
   });
 
   describe('Instant', () => {
-    it('neither offers nor runs an App the Brick has the person’s own copy of, switched on', async () => {
+    it('keeps Instant from replacing a selected connection, including quick connect', async () => {
       await readyMade('exa', 'Exa');
       await readyMade('tavily', 'Tavily');
-      expect([...(await brickApps(saraBrick))].sort()).toEqual(['exa', 'tavily']);
+      expect([...(await brickApps(saraBrick))]).toEqual([]);
       const own = await ownApp('Exa', 'https://example.org/my-exa');
-      expect([...(await brickApps(saraBrick))]).toEqual(['tavily']);
+      expect([...(await brickApps(saraBrick))]).toEqual([]);
       await prisma.botMcpServer.update({ where: { id: own }, data: { enabled: false } });
-      expect([...(await brickApps(saraBrick))].sort()).toEqual(['exa', 'tavily']);
+      expect([...(await brickApps(saraBrick))]).toEqual([]);
     });
   });
 });
