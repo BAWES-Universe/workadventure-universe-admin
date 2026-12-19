@@ -1,12 +1,11 @@
-import { AppsFull, claimAppSlot } from '@/lib/bot-limits';
 import { botUniverseId } from '@/lib/app-uses';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { isReconnectRequired, parseOAuthConfig, refreshBlockedReason } from '@/lib/mcp/oauth-token';
-import { ensureFreshOAuthConfig } from '@/lib/mcp/oauth-refresh';
+import { orbitPolicy } from '@/lib/mcp/orbit-link';
 import { getSessionUser } from '@/lib/auth-session';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
-import { encryptApiKey, decryptApiKey } from '@/lib/encryption';
+import { decryptApiKey } from '@/lib/encryption';
 import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
 import { createMcpServerSchema, unsendableIssueMessage } from '@/lib/mcp/server-input';
@@ -92,9 +91,7 @@ export async function GET(
       })
     ).map((row) => effectiveServer(row));
 
-    // Transform: remove authConfig from response for security,
-    // except for internal bot-server calls authenticated via ADMIN_API_TOKEN
-    // For OAuth servers, check if connected (has accessToken) without exposing credentials
+    // Authentication stays in Orbit. For OAuth servers, check if connected (has accessToken) without exposing credentials
     // Where each grant comes from: one of the bot's own maker's apps (a Brick), a person's app lent to this bot's universe (with what the
     // lender allowed), or the universe's own app. The bot server holds the limits again at every use (POST .../use).
     const universeId = bot.roomId ? await botUniverseId(botId) : null;
@@ -117,23 +114,10 @@ export async function GET(
         // be told apart from a live connection (#186). Not secret: it is a timestamp,
         // and the token itself is never sent here.
         let oauthExpiresAt: string | null = null;
-        let authConfigToServe = s.authConfig;
+        const relay = isAdminToken ? await orbitPolicy(s) : {};
         if (s.authType === 'oauth' && s.authConfig) {
           try {
-            let config = parseOAuthConfig(decryptApiKey(s.authConfig));
-            // Internal callers (the bots) are handed the credentials, so this is where
-            // a token must be renewed before it is served. Admin reads only report
-            // state — they must not trigger a refresh on every page view (#187).
-            if (isAdminToken && selected) {
-              const outcome = await ensureFreshOAuthConfig({
-                serverId: s.id,
-                connectionId: s.connectionId,
-                authConfig: s.authConfig,
-                serverUrl: s.serverUrl,
-              });
-              if (outcome.authConfig) authConfigToServe = outcome.authConfig;
-              if (outcome.config) config = outcome.config;
-            }
+            const config = parseOAuthConfig(decryptApiKey(s.authConfig));
             // A panel read never refreshes, so the stored marker alone is not enough: a
             // connection whose token has expired and that has no refresh token is already
             // beyond automatic recovery, and calling it connected hides the Reconnect
@@ -161,10 +145,9 @@ export async function GET(
             id: s.id,
             botId: s.botId,
             name: s.name,
-            serverUrl: seesWay(s) ? s.serverUrl : '',
+            serverUrl: isAdminToken ? 'urn:orbit:app:' + s.id : seesWay(s) ? s.serverUrl : '',
             authType: s.authType,
-            // A person's GitHub (game #2041) is answered by Orbit itself: its token is never handed out, not even to the bot server
-            ...(isAdminToken && s.connection?.source !== 'github' ? { authConfig: authConfigToServe } : {}),
+            ...relay,
             oauthConnected,
             oauthExpiresAt,
             // Set when refreshing is impossible and only a human can fix it (#187).
@@ -187,9 +170,9 @@ export async function GET(
             // A server that existed before its tools were checked keeps working in text, and reads Not checked yet (#738)
             notCheckedYet: s.legacyText === true,
             policyRevision: s.policyRevision ?? 1,
-            headers: seesWay(s) ? s.headers : null,
+            headers: null,
             lastTestedAt: s.lastTestedAt,
-            lastTestResult: s.lastTestResult,
+            lastTestResult: isAdminToken ? null : s.lastTestResult,
             // What the bot server saw when it really used the server, not only the last Test (game #1819)
             signInLostAt: s.signInLostAt,
             signInLostStatus: s.signInLostStatus,
@@ -271,65 +254,12 @@ export async function POST(
 
     // Parse and validate request body
     const body = await request.json();
-    const validatedData = createMcpServerSchema.parse(body);
-
-    // Encrypt authConfig if provided (store even when authType is 'none',
-    // consistent with the PATCH handler — user explicitly provided it)
-    let encryptedAuthConfig: string | null = null;
-    if (validatedData.authConfig) {
-      try {
-        encryptedAuthConfig = encryptApiKey(validatedData.authConfig);
-      } catch (encError) {
-        console.error('Failed to encrypt authConfig:', encError);
-        return NextResponse.json(
-          { error: 'Failed to encrypt auth configuration' },
-          { status: 500, headers: corsHeaders(request) }
-        );
-      }
-    }
-
-    // Soft cap: reject if bot already has 5 servers (atomic check+create)
-    const server = await prisma.$transaction(async (tx) => {
-      await claimAppSlot(tx, botId);
-
-      return tx.botMcpServer.create({
-        data: {
-          botId,
-          // Who added it is who is told when its sign-in or key stops working (none for the admin token)
-          connectedById: userId,
-          name: validatedData.name,
-          serverUrl: validatedData.serverUrl,
-          authType: validatedData.authType,
-          authConfig: encryptedAuthConfig,
-          headers: validatedData.headers ?? undefined,
-          enabled: validatedData.enabled,
-        },
-      });
-    });
-
+    createMcpServerSchema.parse(body);
     return NextResponse.json(
-      {
-        id: server.id,
-        botId: server.botId,
-        name: server.name,
-        serverUrl: server.serverUrl,
-        authType: server.authType,
-        enabled: server.enabled,
-        headers: server.headers,
-        lastTestedAt: server.lastTestedAt,
-        lastTestResult: server.lastTestResult,
-        createdAt: server.createdAt,
-        updatedAt: server.updatedAt,
-      },
-      { status: 201, headers: corsHeaders(request) }
+      { error: 'Open Apps to check the connection before adding it.', check: '/apps/check#botId=' + encodeURIComponent(botId) },
+      { status: 409, headers: corsHeaders(request) }
     );
   } catch (error) {
-    if (error instanceof AppsFull) {
-      return NextResponse.json(
-        { error: error.message },
-        { status: 422, headers: corsHeaders(request) }
-      );
-    }
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders(request) });
     }

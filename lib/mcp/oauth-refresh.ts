@@ -34,7 +34,9 @@ import {
   type McpOAuthConfig,
   type RefreshTokenResponse,
 } from '@/lib/mcp/oauth-token';
-import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
+import { assertApprovedAddress, AddressProblem, HOLD } from './address-consent';
+import { addressFetch } from './address-metadata';
+import { MCP_REQUEST_TIMEOUT_MS } from './request-timeout';
 
 export type RefreshStatus = 'fresh' | 'refreshed' | 'reconnect_required' | 'unavailable';
 
@@ -51,7 +53,7 @@ export interface RefreshOutcome {
   reason?: string;
 }
 
-export const REFRESH_TIMEOUT_MS = 10_000;
+export const REFRESH_TIMEOUT_MS = MCP_REQUEST_TIMEOUT_MS;
 
 /**
  * How many times a refreshed pair is re-offered against the row as it changes under us.
@@ -157,6 +159,7 @@ function withRefreshedTokens(base: McpOAuthConfig, refreshed: McpOAuthConfig): M
   const next: McpOAuthConfig = {
     ...base,
     accessToken: refreshed.accessToken,
+    grantedScopes: refreshed.grantedScopes,
     refreshToken: refreshed.refreshToken,
     expiresAt: refreshed.expiresAt,
   };
@@ -171,6 +174,7 @@ function withRefreshedTokens(base: McpOAuthConfig, refreshed: McpOAuthConfig): M
  */
 function sameIssuer(a: McpOAuthConfig, b: McpOAuthConfig): boolean {
   return (
+    a.addressId === b.addressId &&
     (a.tokenUrl ?? null) === (b.tokenUrl ?? null) &&
     (a.authorizeUrl ?? null) === (b.authorizeUrl ?? null) &&
     (a.clientId ?? null) === (b.clientId ?? null)
@@ -426,20 +430,13 @@ async function performRefresh(
     );
   }
 
-  // The token endpoint receives the refresh token and the client secret, so it gets the
-  // same destination check as the connection test, including DNS resolution: the
-  // save-time check only looks at the hostname. A blocked destination is not the refresh
-  // token's fault, so the tokens are kept and nothing is marked for a human.
-  const destination = await checkOutboundUrl(config.tokenUrl);
-  if (!destination.allowed) {
-    return {
-      status: 'unavailable',
-      config,
-      authConfig: encryptedConfig,
-      reason: `The token endpoint is not an allowed destination (${destination.error ?? 'blocked'}).`,
-    };
+  try {
+    if (!serverUrl) throw new AddressProblem(HOLD);
+    await assertApprovedAddress(holder.kind === 'connection' ? { connectionId: holder.id } : { serverId: holder.id },
+      { serverUrl, authType: 'oauth', authConfig: encryptedConfig });
+  } catch (error) {
+    return { status: 'unavailable', config, authConfig: encryptedConfig, reason: error instanceof AddressProblem ? error.message : HOLD };
   }
-
   const body = new URLSearchParams();
   body.set('grant_type', 'refresh_token');
   body.set('refresh_token', refreshToken);
@@ -452,17 +449,13 @@ async function performRefresh(
 
   let response: Response;
   try {
-    response = await fetch(config.tokenUrl, {
+    response = await addressFetch(config.tokenUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json',
       },
       body: body.toString(),
-      // A redirect would carry the refresh token and client secret to a destination the
-      // check above never saw (a 307/308 re-sends the body), so it fails the request
-      // instead. It surfaces as a transport error: retryable, tokens kept (#193 review).
-      redirect: 'error',
       signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
     });
   } catch (error) {
@@ -471,7 +464,7 @@ async function performRefresh(
       status: 'unavailable',
       config,
       authConfig: encryptedConfig,
-      reason: describeTransportError(error),
+      reason: error instanceof AddressProblem ? error.message : describeTransportError(error),
     };
   }
 
@@ -479,7 +472,7 @@ async function performRefresh(
   const parsedBody = parseJsonObject(rawBody);
   const errorCode = extractTokenErrorCode(parsedBody);
 
-  if (!response.ok) {
+  if (response.status !== 200) {
     // Terminal means the refresh token itself is dead, and only a parsed error code can
     // say that: `invalid_grant` is the specified code for invalid/expired/revoked, and
     // `invalid_token` says the same. Everything else stays retryable, because a terminal
@@ -510,6 +503,7 @@ async function performRefresh(
   }
 
   const tokenResponse: RefreshTokenResponse = {
+    scope: typeof parsedBody?.scope === 'string' ? parsedBody.scope : undefined,
     access_token: typeof parsedBody?.access_token === 'string' ? parsedBody.access_token : undefined,
     refresh_token: typeof parsedBody?.refresh_token === 'string' ? parsedBody.refresh_token : undefined,
     // Numeric strings are common in the wild; dropping the duration would record no expiry
@@ -517,7 +511,7 @@ async function performRefresh(
     expires_in: normalizeExpiresIn(parsedBody?.expires_in),
   };
 
-  if (!tokenResponse.access_token) {
+  if (!tokenResponse.access_token?.trim()) {
     return markTerminal(
       holder,
       encryptedConfig,
