@@ -293,6 +293,44 @@ run('App reservations, receipts and allowance releases', () => {
       expect(mine(capture, 'receipt_collision')).toHaveLength(1);
     });
 
+    it('keeps the first alert of a day unmarked when Sentry does not confirm it, and tells it again on the next sweep', async () => {
+      const capture = Sentry.captureMessage as jest.Mock;
+      const flush = Sentry.flush as jest.Mock;
+      (Sentry.getClient as jest.Mock).mockReturnValue({});
+      capture.mockClear();
+      await pair('retry', '2037-07-01T01:00:00Z');
+      flush.mockResolvedValue(false);
+      expect(await alertReceiptCollisions(new Date('2037-07-01T05:00:00Z'), 1000)).toBe(0);
+      expect(await told('retry')).toBeNull();
+      expect(mine(capture, 'receipt_collision')).toHaveLength(1);
+      flush.mockResolvedValue(true);
+      expect(await alertReceiptCollisions(new Date('2037-07-01T06:00:00Z'), 1000)).toBe(1);
+      expect(await told('retry')).toEqual(new Date('2037-07-01T06:00:00Z'));
+      expect(mine(capture, 'receipt_collision')).toHaveLength(2);
+      // Told now: it is not told a third time
+      expect(await alertReceiptCollisions(new Date('2037-07-01T07:00:00Z'), 1000)).toBe(0);
+      expect(mine(capture, 'receipt_collision')).toHaveLength(2);
+    });
+
+    it('tells the first collision of a day once when two sweeps run at the same time (the day is locked)', async () => {
+      const capture = Sentry.captureMessage as jest.Mock;
+      const flush = Sentry.flush as jest.Mock;
+      (Sentry.getClient as jest.Mock).mockReturnValue({});
+      capture.mockClear();
+      await pair('race-a', '2037-08-01T01:00:00Z');
+      await pair('race-b', '2037-08-01T02:00:00Z');
+      // A slow confirmation keeps the first sweep's transaction open while the second one looks
+      flush.mockImplementation(() => new Promise((done) => setTimeout(() => done(true), 400)));
+      try {
+        const results = await Promise.all([alertReceiptCollisions(new Date('2037-08-01T05:00:00Z'), 1000), alertReceiptCollisions(new Date('2037-08-01T05:00:00Z'), 1000)]);
+        expect(results.reduce((sum, one) => sum + one, 0)).toBe(1);
+        expect(mine(capture, 'receipt_collision')).toHaveLength(1);
+        expect([await told('race-a'), await told('race-b')].filter((at) => at !== null)).toHaveLength(1);
+      } finally {
+        flush.mockResolvedValue(true);
+      }
+    });
+
     it('does not tell the first of a day again when a later sweep finds more of it, and a quiet day sends no summary', async () => {
       const capture = Sentry.captureMessage as jest.Mock;
       (Sentry.getClient as jest.Mock).mockReturnValue({});

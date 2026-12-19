@@ -23,7 +23,8 @@ export async function recordReceiptCollision(tx: Tx, line: { eventId: string; pr
   if (others.length === 0) return;
   const released = others.length === 1 ? await tx.appUseResolution.findMany({ where: { eventId: { in: [...others] }, evidence: 'receipt' }, select: { eventId: true } }) : [];
   const written = await tx.appUseCollision.createMany({
-    data: [{ eventId: line.eventId, provider: line.provider, otherEventIds: [...others], heldAgainEventIds: released.map((row) => row.eventId) }],
+    // The time is set here, as an instant (Prisma writes it as UTC), so the day grouping of the alerts never depends on the database's time zone
+    data: [{ eventId: line.eventId, provider: line.provider, otherEventIds: [...others], heldAgainEventIds: released.map((row) => row.eventId), recordedAt: new Date() }],
     skipDuplicates: true,
   });
   if (!written.count) return;
