@@ -54,12 +54,12 @@ function game(body: object, user?: SessionUser) {
 const list = () => GET(new NextRequest('https://orbit.example.test/api/admin/discover/cases'));
 const read = (number: number) => prisma.discoverCase.findUniqueOrThrow({ where: { number } });
 // What the admin's tab holds for a case: what is stored now, unless the test says the tab is older (a value given here is what the tab saw).
-type Seen = { reviewAt?: string | null; heldAt?: string | null; holdGen?: number; orphan?: string | null };
+type Seen = { reviewAt?: string | null; heldAt?: string | null; holdGen?: number; orphan?: string | null; listingId?: string };
 const holdsOf = (itemId: string) => prisma.discoverEvent.count({ where: { itemId, kind: 'hold' } });
 async function change(number: number, action: string, tab: Seen | string | null = {}) {
   const row = await read(number);
   const old: Seen = typeof tab === 'object' && tab !== null ? tab : { reviewAt: tab };
-  const seen = { reviewAt: row.reviewAt?.toISOString() ?? null, heldAt: row.heldAt?.toISOString() ?? null, holdGen: await holdsOf(row.itemId), orphan: null, ...old };
+  const seen = { reviewAt: row.reviewAt?.toISOString() ?? null, heldAt: row.heldAt?.toISOString() ?? null, holdGen: await holdsOf(row.itemId), orphan: null, listingId: row.reviewListingId ?? row.listingId, ...old };
   return PATCH(new NextRequest('https://orbit.example.test/api/admin/discover/cases', { method: 'PATCH', body: JSON.stringify({ number, action, ...seen }) }));
 }
 
@@ -1264,12 +1264,49 @@ db('Pages on Discover private cases', () => {
     expect(kept.alertedAt?.getTime()).toBe(appeal.alertedAt?.getTime());
     expect(warn).not.toHaveBeenCalled();
     const shown = (await (await list()).json()).cases.find((row: { number: number }) => row.number === appeal.number);
-    expect(shown).toMatchObject({ title: 'Pixel Quiz, version two' });
+    expect(shown).toMatchObject({ title: 'Pixel Quiz, version two', listingId: newer.id });
+    // A tab that still shows the older listing is refused, whatever else it read, and nothing is written
+    const linesBefore = await prisma.discoverEvent.count({ where: { itemId, kind: 'hold' } });
+    expect((await change(appeal.number, 'release', { listingId: first })).status).toBe(409);
+    expect(await prisma.discoverEvent.count({ where: { itemId, kind: 'hold' } })).toBe(linesBefore);
+    expect(await read(appeal.number)).toMatchObject({ closedAt: null, acknowledgedAt: null });
     // The rollback inventory hands over the listing and version of the appeal
     const [inventory] = (await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(queryOf('Inventory query').replace('<operator user id>', huda.id))).filter((row) => row.number === appeal.number);
     expect(inventory).toMatchObject({ listing_id: first, appeal_listing_id: newer.id, version: 2, shown_title: 'Pixel Quiz, version two' });
     expect((await change(appeal.number, 'release')).status).toBe(200);
     expect(await prisma.discoverEvent.findFirstOrThrow({ where: { itemId, kind: 'hold' }, orderBy: { createdAt: 'desc' } })).toMatchObject({ listingId: newer.id, data: { version: 2, released: true } });
+  });
+
+  it('refuses an action whose appeal was moved to a newer listing after the action had read the case, and writes nothing', async () => {
+    const { itemId, listingId: first } = await page();
+    expect(await holdListing(first, 'policy', huda.id)).toBe(true);
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    const newer = await prisma.discoverListing.create({ data: { itemId, versionNumber: 2, state: 'off', reasonCode: 'new_version', shownTitle: 'Pixel Quiz, version two' } });
+    const seen = { reviewAt: appeal.reviewAt!.toISOString(), heldAt: appeal.heldAt!.toISOString(), holdGen: await holdsOf(itemId), orphan: null, listingId: first };
+    // The maker asks again (and the appeal moves to the newer listing) right after the action read the case and before it writes
+    const read1 = prisma.discoverCase.findFirst.bind(prisma.discoverCase) as (...args: unknown[]) => Promise<unknown>;
+    let moved = false;
+    const spy = jest.spyOn(prisma.discoverCase, 'findFirst').mockImplementation(((...args: unknown[]) => {
+      return read1(...args).then(async (found) => {
+        if (!moved && found) {
+          moved = true;
+          await prisma.discoverCase.update({ where: { number: appeal.number }, data: { reviewListingId: newer.id } });
+        }
+        return found;
+      });
+    }) as never);
+    const lines = await prisma.discoverEvent.count({ where: { itemId, kind: 'hold' } });
+    try {
+      const response = await PATCH(new NextRequest('https://orbit.example.test/api/admin/discover/cases', { method: 'PATCH', body: JSON.stringify({ number: appeal.number, action: 'release', ...seen }) }));
+      expect(response.status).toBe(404);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(moved).toBe(true);
+    expect(await prisma.discoverEvent.count({ where: { itemId, kind: 'hold' } })).toBe(lines);
+    expect(await prisma.discoverItem.findUniqueOrThrow({ where: { id: itemId } })).not.toMatchObject({ universeHold: null });
+    expect(await read(appeal.number)).toMatchObject({ closedAt: null, acknowledgedAt: null });
   });
 
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {

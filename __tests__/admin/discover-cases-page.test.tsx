@@ -14,7 +14,7 @@ jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => mock
 const url = '/api/admin/discover/cases';
 const row = {
   number: 8, title: 'Pixel Quiz', reason: 'scam', createdAt: '2026-12-17T09:00:00Z',
-  text: 'Private note', reporterId: 'made-up-id', held: false, reviewAt: null, heldAt: null, holdGen: 0, orphan: null,
+  text: 'Private note', reporterId: 'made-up-id', held: false, reviewAt: null, heldAt: null, holdGen: 0, orphan: null, listingId: 'listing-8',
 };
 const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
 const route = '/admin/discover/cases';
@@ -51,10 +51,10 @@ describe('Pages on Discover', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Hold' }));
     const release = await screen.findByRole('button', { name: 'Release' });
     expect(screen.getByText(/Maker asked for a review/)).toBeTruthy();
-    expect(mockFetch.mock.calls[1]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'hold', number: 8, reviewAt: null, heldAt: null, holdGen: 0, orphan: null }) }]);
+    expect(mockFetch.mock.calls[1]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'hold', number: 8, reviewAt: null, heldAt: null, holdGen: 0, orphan: null, listingId: 'listing-8' }) }]);
     fireEvent.click(release);
     expect(await screen.findByText('No open cases.')).toBeTruthy();
-    expect(mockFetch.mock.calls[3]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'release', number: 8, reviewAt, heldAt, holdGen: 1, orphan: null }) }]);
+    expect(mockFetch.mock.calls[3]).toEqual([url, { method: 'PATCH', body: JSON.stringify({ action: 'release', number: 8, reviewAt, heldAt, holdGen: 1, orphan: null, listingId: 'listing-8' }) }]);
   });
 
   it('shows no reason when the server redacted it, and reads the list again when the case changed under this tab', async () => {
@@ -153,7 +153,7 @@ describe('Pages on Discover', () => {
       expect(mockFetch.mock.calls[1][0]).toBe(url + '?before=8');
       fireEvent.click(screen.getAllByRole('button', { name: 'إغلاق' })[1]);
       await waitFor(() => expect(mockReplace).toHaveBeenCalledWith('/admin'));
-      expect(JSON.parse(mockFetch.mock.calls[2][1].body)).toEqual({ action: 'close', number: 7, reviewAt: null, heldAt: null, holdGen: 0, orphan: null });
+      expect(JSON.parse(mockFetch.mock.calls[2][1].body)).toEqual({ action: 'close', number: 7, reviewAt: null, heldAt: null, holdGen: 0, orphan: null, listingId: 'listing-8' });
       expect(screen.queryByText('Private note')).toBeNull();
     } finally {
       language.mockRestore();

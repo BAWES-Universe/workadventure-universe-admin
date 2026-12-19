@@ -56,7 +56,7 @@ function CaseList() {
       }
       if (row && action) {
         // The case as this page showed it. One that changed since (another admin, another tab) is refused, and the list below is read again.
-        const body = JSON.stringify({ action, number: row.number, reviewAt: row.reviewAt, heldAt: row.heldAt, holdGen: row.holdGen, orphan: row.orphan });
+        const body = JSON.stringify({ action, number: row.number, reviewAt: row.reviewAt, heldAt: row.heldAt, holdGen: row.holdGen, orphan: row.orphan, listingId: row.listingId });
         const done = await authenticatedFetch(url, { method: 'PATCH', body });
         if (done.status !== 404 && done.status !== 409 && !check(done)) return;
       }

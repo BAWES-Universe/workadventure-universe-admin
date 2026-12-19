@@ -139,6 +139,8 @@ type AdminCase = {
   itemId: string;
   /** The title of the listing an action on the case is about: the appeal's listing when there is one (a newer version), else the report's. */
   title: string | null;
+  /** The listing an action on the case is about (the appeal's, else the report's): sent back with the action, so a tab that showed another one is refused. */
+  listingId: string;
   /** The report's listing title when an appeal is about another listing: shown beside the title, so the two are told apart. */
   reportedTitle: string | null;
   reporterId: string | null;
@@ -159,7 +161,7 @@ type AdminCase = {
 const PAGE = 24;
 export async function openCases(adminId: string, before?: number) {
   const rows = await prisma.$queryRaw<Array<Omit<AdminCase, 'orphan'> & { openedFor: string | null }>>`
-    SELECT c."number", c."item_id" AS "itemId", COALESCE(la."shown_title", l."shown_title") AS "title",
+    SELECT c."number", c."item_id" AS "itemId", COALESCE(c."review_listing_id", c."listing_id") AS "listingId", COALESCE(la."shown_title", l."shown_title") AS "title",
       CASE WHEN c."review_listing_id" IS NOT NULL AND c."review_listing_id" <> c."listing_id" THEN l."shown_title" END AS "reportedTitle",
       -- A super admin may also be the maker. Hide both identity and free text when this is their
       -- own item, or when a deleted item no longer tells us whose it was.
@@ -195,17 +197,21 @@ export async function openCases(adminId: string, before?: number) {
 export type CaseAction = 'hold' | 'release' | 'close';
 
 /** What the admin's tab showed: the case's own marks, how many holds and releases the item had seen, and the orphan holds shown (if any). */
-export type SeenCase = { reviewAt: Date | null; heldAt: Date | null; holdGen: number; orphan: string | null };
+export type SeenCase = { reviewAt: Date | null; heldAt: Date | null; holdGen: number; orphan: string | null; listingId: string };
 
 export async function handleCase(number: number, action: CaseAction, seen: SeenCase, adminId: string) {
   // The tab names the case as it read it. A case another admin held, closed or appealed since is not the same case, and neither is an item
   // whose hold was set, lifted or replaced since (holdGen, checked under the item's lock): nothing here is read from the database to fill in
   // what the tab did not see.
-  const where = { number, closedAt: null, reviewAt: seen.reviewAt, heldAt: seen.heldAt };
-  const asked = await prisma.discoverCase.findFirst({ where, select: { listingId: true, reviewListingId: true, itemId: true } });
+  const open = { number, closedAt: null, reviewAt: seen.reviewAt, heldAt: seen.heldAt };
+  const asked = await prisma.discoverCase.findFirst({ where: open, select: { listingId: true, reviewListingId: true, itemId: true } });
   if (!asked) throw notFound();
   // Hold and Release, and the lines they write, are about the listing the appeal was made for (a newer version has another one), not the report's
   const found = { itemId: asked.itemId, listingId: asked.reviewListingId ?? asked.listingId };
+  // The listing the tab showed is the listing the action is about: an owner who asked again after publishing a newer version moved the appeal
+  // without moving the marks above, so the target is a mark of its own (and part of every write below)
+  if (found.listingId !== seen.listingId) throw new DiscoverError('changed', 409, 'The listing this case is about changed. Look again.');
+  const where = { ...open, OR: [{ reviewListingId: seen.listingId }, { reviewListingId: null, listingId: seen.listingId }] };
   const now = new Date();
   // A hold made here is the hold the case is about: the case carries its revision (how many holds and releases the item has had by then).
   const record = async (tx: Prisma.TransactionClient) => {

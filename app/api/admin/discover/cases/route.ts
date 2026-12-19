@@ -31,7 +31,7 @@ export function GET(request: NextRequest) {
 const change = z.object({
   number: z.int32().positive(), action: z.enum(['hold', 'release', 'close']),
   // What the tab was showing, sent back as it was read
-  reviewAt: z.iso.datetime().nullable(), heldAt: z.iso.datetime().nullable(), holdGen: z.int32().min(0), orphan: z.string().regex(/^[0-9a-f]{24}$/).nullable(),
+  reviewAt: z.iso.datetime().nullable(), heldAt: z.iso.datetime().nullable(), holdGen: z.int32().min(0), orphan: z.string().regex(/^[0-9a-f]{24}$/).nullable(), listingId: z.string().min(1).max(100),
 }).strict();
 
 export function PATCH(request: NextRequest) {
@@ -39,7 +39,7 @@ export function PATCH(request: NextRequest) {
     if (request.headers.get('sec-fetch-site') === 'cross-site') return reply({ error: 'Forbidden' }, 403);
     const body = change.safeParse(await request.json().catch(() => null));
     if (!body.success) return reply({ error: 'Invalid request data' }, 400);
-    const { number, action, reviewAt, heldAt, holdGen, orphan } = body.data;
-    return reply(await handleCase(number, action, { reviewAt: reviewAt ? new Date(reviewAt) : null, heldAt: heldAt ? new Date(heldAt) : null, holdGen, orphan }, adminId));
+    const { number, action, reviewAt, heldAt, holdGen, orphan, listingId } = body.data;
+    return reply(await handleCase(number, action, { reviewAt: reviewAt ? new Date(reviewAt) : null, heldAt: heldAt ? new Date(heldAt) : null, holdGen, orphan, listingId }, adminId));
   });
 }
