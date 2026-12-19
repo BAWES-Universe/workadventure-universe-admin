@@ -735,6 +735,24 @@ run('key apps, in a real database', () => {
       await expect(openKeyForm({ ownerId: sara, draft: { ...draft(), placement: { in: 'header', name: 'X-Host', scheme: 'none' } } })).resolves.toMatchObject({ id: expect.any(String) });
     });
 
+    it('refuses a stored setup whose key would be placed in a header the transport sets itself, when it is opened for a replacement, read or saved', async () => {
+      const first = await openKeyForm({ ownerId: sara, draft: draft() });
+      const saved = await submitKey({ requestId: first.id, ownerId: sara, key: TEST_KEY });
+      const stored = (await prisma.appConnection.findUniqueOrThrow({ where: { id: saved.id } })).definition as Record<string, unknown>;
+      const reserved = { ...stored, placement: { in: 'header', name: 'Host', scheme: 'none' } };
+      await prisma.appConnection.update({ where: { id: saved.id }, data: { definition: reserved as object } });
+      // Opened for a replacement: refused, so no form that would save a key which is never sent
+      await expect(openKeyForm({ ownerId: sara, connectionId: saved.id })).rejects.toMatchObject({ status: 400, code: 'invalid_definition' });
+      // A form that was opened before: read and saved with the same refusal (the hash is that of what the form holds, so only this rule refuses it)
+      const second = await openKeyForm({ ownerId: sara, draft: draft() });
+      const definition = definitionSchema.parse({ ...(await prisma.appKeyRequest.findUniqueOrThrow({ where: { id: second.id } })).definition as object, placement: { in: 'header', name: 'Host', scheme: 'none' } });
+      await prisma.appKeyRequest.update({ where: { id: second.id }, data: { definition: definition as object, definitionHash: hashFormDefinition(definition) } });
+      await expect(readKeyForm(second.id, sara)).rejects.toMatchObject({ status: 400, code: 'invalid_definition' });
+      await expect(submitKey({ requestId: second.id, ownerId: sara, key: TEST_KEY })).rejects.toMatchObject({ status: 400, code: 'invalid_definition' });
+      // Nothing was stored over the first key
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: saved.id } })).keyVersion).toBe(1);
+    });
+
     it('never puts the key on the form view', async () => {
       const { id } = await openKeyForm({ ownerId: sara, draft: draft(), source: 'https://docs.shiplink.com/api' });
       expect(JSON.stringify(await readKeyForm(id, sara))).not.toContain(TEST_KEY);

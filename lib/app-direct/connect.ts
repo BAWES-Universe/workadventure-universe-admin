@@ -82,11 +82,19 @@ export function parseDraft(raw: unknown): Definition {
   if (Array.isArray(object.operations)) object.operations = object.operations.map((operation) => (operation && typeof operation === 'object' ? { ...(operation as object), verified: false } : operation));
   const parsed = definitionSchema.safeParse(object);
   if (!parsed.success) throw new KeyFormError(400, 'invalid_definition', 'The setup is not valid', { issues: parsed.error.issues.slice(0, 5).map((issue) => `${issue.path.join('.')}: ${issue.message}`) });
-  // The transport sets these headers itself (and drops what a request says for them), so a key placed there would never be sent: the setup is refused, so what the form shows and what is sent agree
-  if (parsed.data.placement.in === 'header' && TRANSPORT_HEADERS.includes(parsed.data.placement.name.toLowerCase())) {
+  refuseReservedPlacement(parsed.data);
+  return parsed.data;
+}
+
+/**
+ * The transport sets some headers itself (and drops what a request says for them), so a key placed there would never be sent: such a setup is refused, so what the form shows
+ * and what is sent agree. It is read for a setup a Brick wrote wherever one is opened or used (a draft, a replacement of a stored one, a save), so a setup stored before this rule
+ * existed cannot be saved without a check and then never send its key.
+ */
+function refuseReservedPlacement(definition: Definition): void {
+  if (definition.service === 'custom' && definition.placement.in === 'header' && TRANSPORT_HEADERS.includes(definition.placement.name.toLowerCase())) {
     throw new KeyFormError(400, 'invalid_definition', 'The setup is not valid', { issues: ['placement.name: The transport sets this header, so it cannot carry the key'] });
   }
-  return parsed.data;
 }
 
 /**
@@ -131,6 +139,7 @@ export async function openKeyForm(input: OpenKeyForm): Promise<{ id: string; rep
     definition = definitionSchema.parse(existing.definition);
     const fresh = definition.service === 'custom' ? null : catalogDefinition(definition.service);
     if (fresh) definition = fresh;
+    refuseReservedPlacement(definition);
   } else if (input.service) {
     const shipped = catalogDefinition(input.service);
     if (!shipped) throw new KeyFormError(404, 'unknown_service', 'App not found');
@@ -175,6 +184,7 @@ function readDefinition(row: { definition: unknown; definitionHash: string }): D
   // still runs a check on Save could take, and which this version would show without that check) is no longer valid, so what is shown and what Save does are
   // never from two versions. The owner opens the form again
   if (!parsed.success || hashFormDefinition(parsed.data) !== row.definitionHash) throw new KeyFormError(410, 'expired', 'This form is no longer valid');
+  refuseReservedPlacement(parsed.data);
   return parsed.data;
 }
 

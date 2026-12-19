@@ -10,6 +10,7 @@ import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-dir
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
+import { derivedKey } from '@/lib/encryption';
 
 /**
  * Payments for pages (game #2044, step 3). A page the owner asked a Brick to make can ask for one fixed amount, through an app of theirs
@@ -497,33 +498,55 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
 const UNSURE_START_REASONS = ['start_unsure', 'start_service_trouble', 'start_unusable_answer', 'start_unreadable_answer', 'start_key_refused_after_unsure', 'start_refused_after_unsure', 'start_key_changed'] as const;
 
 /**
- * The mark written before a start request goes out. It carries the version of the key the request is sent with (`start_sent_k3`): a later look at the order can then tell a key
- * saved AFTER the order's start from a key that merely recovered, and a retry can refuse to send under another key an order that may already have been made under the first.
+ * The mark written before a start request goes out. It carries the version of the key the request is sent with and a short identity of that key (`start_sent_k3_i0a1b2c3d4e5f`):
+ * a later look at the order can then tell a key saved AFTER the order's start from a key that merely recovered, and from the same key saved again (a Save always makes a new
+ * version, so the version alone cannot say "the key it was started with is back"). A retry refuses to send under another key an order that may already have been made under the first.
  */
 const START_SENT = 'start_sent_k';
-const startSentReason = (keyVersion: number) => `${START_SENT}${keyVersion}`;
 /** The mark written before the key version was part of it (an order started by the release before this one carries it). */
 const LEGACY_START_SENT = 'start_sent';
+/**
+ * Who a key is, without the key: a short keyed hash (made with a key of its own derived from the server's, so it cannot be tried against guesses without it). Two saves of the same
+ * key are the same identity, any other key is another. It is kept only in the mark, never shown, and never leaves the database.
+ */
+const keyIdentity = (key: string): string => createHmac('sha256', derivedKey('app-order-key-identity:v1')).update(key).digest('hex').slice(0, 12);
+const startSentReason = (keyVersion: number, identity: string) => `${START_SENT}${keyVersion}_i${identity}`;
 
-/** The versions of the key the starts of this order were sent with, or null when that cannot be read (the callers then take the careful reading). */
-async function startKeyVersions(orderId: string): Promise<number[] | null> {
+type StartMark = { version: number; identity: string | null };
+
+/** The keys the starts of this order were sent with, or null when that cannot be read (the callers then take the careful reading). */
+async function startMarks(orderId: string): Promise<StartMark[] | null> {
   try {
     const marks = await prisma.appPageOrderEvent.findMany({ where: { orderId, reason: { startsWith: START_SENT } }, select: { reason: true } });
-    return marks.map((mark) => Number(mark.reason.slice(START_SENT.length))).filter((version) => Number.isInteger(version));
+    const read: StartMark[] = [];
+    for (const mark of marks) {
+      const parts = /^start_sent_k(\d+)(?:_i([0-9a-f]{12}))?$/.exec(mark.reason);
+      if (parts) read.push({ version: Number(parts[1]), identity: parts[2] ?? null });
+    }
+    return read;
   } catch {
     return null;
   }
 }
 
+/** Is this the key an earlier start of the order was sent with? By its identity when the mark has one, else by its version. */
+const sameKeyAsMark = (mark: StartMark, key: { version: number; identity: string }) => (mark.identity ? mark.identity === key.identity : mark.version === key.version);
+
 /**
  * Was the key of a setup a Brick wrote replaced after this order's start went out? A replacement is not tried, so the new key may be for another account at the service, whose word
- * about this order's reference is not the service's word about THIS order. A key that only recovered from a refusal is the same key (its version is the same). An order with no mark
- * (made before the marks were written) or marks that cannot be read take the careful reading: the key is taken as possibly replaced when it was saved after the order was made.
+ * about this order's reference is not the service's word about THIS order. A key that only recovered from a refusal, or the same key saved again, is the same key (the same identity).
+ * An order with no mark (made before the marks were written) or marks that cannot be read take the careful reading: the key is taken as possibly replaced when it was saved after the order was
+ * made. A key that was never replaced (its version is still 1) has nothing to read, however its refusals and recoveries moved its "reconnected" time.
  */
-async function keyReplacedSince(order: { id: string; createdAt: Date }, connection: { keyVersion: number; reconnectedAt: Date | null }): Promise<boolean> {
-  const versions = await startKeyVersions(order.id);
-  if (versions && versions.length > 0) return connection.keyVersion > Math.max(...versions);
-  return !!connection.reconnectedAt && connection.reconnectedAt.getTime() > order.createdAt.getTime();
+async function keyReplacedSince(order: { id: string; createdAt: Date }, connection: { keyVersion: number; reconnectedAt: Date | null }, key: string | null): Promise<boolean> {
+  const marks = await startMarks(order.id);
+  if (marks && marks.length > 0) {
+    // A key that cannot be read has no identity: only the versions can be compared
+    if (key === null) return connection.keyVersion > Math.max(...marks.map((mark) => mark.version));
+    const current = { version: connection.keyVersion, identity: keyIdentity(key) };
+    return !marks.some((mark) => sameKeyAsMark(mark, current));
+  }
+  return connection.keyVersion > 1 && !!connection.reconnectedAt && connection.reconnectedAt.getTime() > order.createdAt.getTime();
 }
 
 /** A start attempt found, just before sending, that a later attempt had taken the order over: it sends nothing. */
@@ -584,12 +607,15 @@ async function runStart(
   }
   // A setup a Brick wrote is not tried when its key is replaced, so the new key may be for another account at the service. An order that an earlier try may already have made
   // (under the first key, with the same id as the service's idempotency key) is not sent again under another key: that could make a different payment at the other account, whose
-  // link would then be kept as the order's. It is kept open instead, until the key it was started with is back, or its own open time ends it
+  // link would then be kept as the order's. It is kept open instead, until the key it was started with is back (the same key saved again is that key), or its own open time ends it
   if (definition.service === 'custom') {
-    const versions = await startKeyVersions(order.id);
-    if (versions === null || versions.some((version) => version !== connection.keyVersion)) return unsure('start_key_changed');
+    const marks = await startMarks(order.id);
+    // A history that cannot be read is not evidence of a send: the order is kept open under a reason of its own, which a later try does not take for one (it is read again then)
+    if (marks === null) return unsure('start_history_unreadable');
+    const current = { version: connection.keyVersion, identity: keyIdentity(key) };
+    if (marks.some((mark) => !sameKeyAsMark(mark, current))) return unsure('start_key_changed');
     // An order the release before this one started carries no versioned mark: when an earlier try may have made it, the key is taken as replaced if it was saved after the order was made
-    if (versions.length === 0 && (await earlierTry()) && (await keyReplacedSince(order, connection))) return unsure('start_key_changed');
+    if (marks.length === 0 && (await earlierTry()) && (await keyReplacedSince(order, connection, key))) return unsure('start_key_changed');
   }
   const args: Record<string, unknown> = {
     [create.amount]: Number(minorToText(order.amountMinor, order.currency)),
@@ -622,7 +648,7 @@ async function runStart(
         await tx.$queryRaw`SELECT "id" FROM "app_page_orders" WHERE "id" = ${order.id} FOR UPDATE`;
         const still = await tx.appPageOrder.count({ where: { id: order.id, status: 'creating', checkedAt: lease.checkedAt } });
         if (still !== 1) return false;
-        sentMark = (await tx.appPageOrderEvent.create({ data: { orderId: order.id, fromStatus: 'creating', toStatus: 'creating', reason: startSentReason(connection.keyVersion) }, select: { id: true } })).id;
+        sentMark = (await tx.appPageOrderEvent.create({ data: { orderId: order.id, fromStatus: 'creating', toStatus: 'creating', reason: startSentReason(connection.keyVersion, keyIdentity(key)) }, select: { id: true } })).id;
         return true;
       });
     } catch {
@@ -1128,7 +1154,7 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
     if (substitute && !same) return later(view(order.status));
     // A setup a Brick wrote is not tried when its key is replaced, so a key saved after this order's start may be for another account at the service, which can answer
     // for another payment under the same reference: that is not the service's word about THIS order. Nothing is ended or marked reconciled, and it is asked again
-    if (!same && definition.service === 'custom' && (await keyReplacedSince(order, connection))) return (await endIfOutOfTime()) ?? later(view(order.status));
+    if (!same && definition.service === 'custom' && (await keyReplacedSince(order, connection, key))) return (await endIfOutOfTime()) ?? later(view(order.status));
     // Completed at the service, but not for what we asked: never counted as paid
     if (!same) {
       // A payment for something else is for a person to look at: nothing more is asked automatically
@@ -1146,7 +1172,7 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
   if (substitute) return later(view(order.status));
   const failed = typeof status === 'string' && lookup.failedStates.includes(status);
   // The same holds for a final failed state: a key saved after the order's start (a setup a Brick wrote, never tried) may be another account's, whose "failed" for this reference is not this order's
-  if (failed && definition.service === 'custom' && (await keyReplacedSince(order, connection))) return (await endIfOutOfTime()) ?? later(view(order.status));
+  if (failed && definition.service === 'custom' && (await keyReplacedSince(order, connection, key))) return (await endIfOutOfTime()) ?? later(view(order.status));
   // An order that could not be confirmed, and the service can be read again: it goes on as it would have (open while its time lasts, closed after)
   if (order.status === 'cant_confirm') {
     if (failed) {

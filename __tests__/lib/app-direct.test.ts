@@ -8,7 +8,7 @@ import { definitionSchema, hashDefinition, keyMode, normalizeOrigin, siteOf } fr
 import { catalogDefinition, listCatalog } from '@/lib/app-direct/catalog';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { lastFour, scrubDeep, scrubSecret, secretForms } from '@/lib/app-direct/scrub';
-import { GuardError, guardedRequest, isPublicAddress, targetOf } from '@/lib/app-direct/guard';
+import { GuardError, guardedRequest, isPublicAddress, serviceDidNotAnswer, targetOf } from '@/lib/app-direct/guard';
 import { looksLikeAKey, parseDraft, KeyFormError } from '@/lib/app-direct/connect';
 import { scrubKeyRequest } from '@/lib/sentry-private';
 import { EXAMPLE_GATEWAY } from '../helpers/example-gateway';
@@ -459,6 +459,26 @@ describe('the strict outgoing guard', () => {
     // A name that resolves in time leaves the request the rest of the time
     let timeLeft = 0;
     await guardedRequest({ ...request('https://api.example.com/'), timeoutMs: 1000 }, { resolve: async () => { await new Promise((resolve) => setTimeout(resolve, 150)); return [{ address: '93.184.216.34', family: 4 }]; }, send: async (target) => ((timeLeft = target.timeoutMs), answer) });
+    expect(timeLeft).toBeLessThanOrEqual(870);
+    expect(timeLeft).toBeGreaterThan(0);
+  });
+
+  it('holds the caller\'s own check before sending inside the one deadline: a slow one sends nothing and says nothing of the service, a quick one leaves the request the rest of the time', async () => {
+    const resolve = async () => [{ address: '93.184.216.34', family: 4 }];
+    let sent = false;
+    // One that never answers: the caller does not wait for it past the deadline
+    const slow = () => new Promise<void>(() => undefined);
+    const error = await guardedRequest({ ...request('https://api.example.com/'), timeoutMs: 100 }, { resolve, beforeSend: slow, send: async () => ((sent = true), answer) }).catch((caught) => caught);
+    expect(error).toBeInstanceOf(GuardError);
+    expect(error).toMatchObject({ code: 'timeout', atOurEnd: true });
+    expect(serviceDidNotAnswer(error)).toBe(false);
+    expect(sent).toBe(false);
+    // A check that fails reaches the caller as it threw it, and nothing is sent
+    await expect(guardedRequest(request('https://api.example.com/'), { resolve, beforeSend: async () => { throw new Error('taken over'); }, send: async () => ((sent = true), answer) })).rejects.toThrow('taken over');
+    expect(sent).toBe(false);
+    // A quick one: the request gets what is left after it
+    let timeLeft = 0;
+    await guardedRequest({ ...request('https://api.example.com/'), timeoutMs: 1000 }, { resolve, beforeSend: () => new Promise<void>((done) => setTimeout(done, 150)), send: async (target) => ((timeLeft = target.timeoutMs), answer) });
     expect(timeLeft).toBeLessThanOrEqual(870);
     expect(timeLeft).toBeGreaterThan(0);
   });
