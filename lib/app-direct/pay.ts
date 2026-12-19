@@ -549,6 +549,16 @@ async function keyReplacedSince(order: { id: string; createdAt: Date }, connecti
   return connection.keyVersion > 1 && !!connection.reconnectedAt && connection.reconnectedAt.getTime() > order.createdAt.getTime();
 }
 
+/**
+ * May an earlier try at this order have made the payment? Its outcome was unsure, or a mark says a request was handed on (`exceptMark` is the one this attempt wrote, so it does not
+ * count itself). A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment).
+ */
+async function anEarlierTry(orderId: string, exceptMark: string | null): Promise<boolean> {
+  // `start_sent` (no version) is the mark an earlier release wrote before it sent a start: an order it left behind is an order an earlier try may have made
+  const earlier = await prisma.appPageOrderEvent.count({ where: { orderId, ...(exceptMark ? { id: { not: exceptMark } } : {}), OR: [{ reason: { in: [...UNSURE_START_REASONS, LEGACY_START_SENT] } }, { reason: { startsWith: START_SENT } }] } }).catch(() => null);
+  return earlier === null || earlier > 0;
+}
+
 /** A start attempt found, just before sending, that a later attempt had taken the order over: it sends nothing. */
 class TakenOver extends Error {}
 
@@ -591,11 +601,7 @@ async function runStart(
   // An earlier try at this order may have made the payment (it got no usable answer), and a refusal now cannot tell us: the order is kept, as for any other
   // unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
   // A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment)
-  const earlierTry = async (): Promise<boolean> => {
-    // `start_sent` (no version) is the mark an earlier release wrote before it sent a start: an order it left behind is an order an earlier try may have made
-    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), OR: [{ reason: { in: [...UNSURE_START_REASONS, LEGACY_START_SENT] } }, { reason: { startsWith: START_SENT } }] } }).catch(() => null);
-    return earlier === null || earlier > 0;
-  };
+  const earlierTry = (): Promise<boolean> => anEarlierTry(order.id, sentMark);
   // A key that cannot be read (damaged, or sealed with a key we no longer have) is a payment that cannot start: the order is closed, never left open. Unless an
   // earlier try at it may have made the payment: that order is kept, as for a refusal
   let key: string;
@@ -781,6 +787,14 @@ async function carryOn(orderId: string, limits: Awaited<ReturnType<typeof getBri
     const found = checkoutTerms(order.job, true, 'order_made');
     const terms = found === 'not_published' || found === 'page_changed' ? null : found;
     const fail = async (reason: string) => {
+      // An earlier try may have made the payment (it got no usable answer, and its checkout link is lost): the order is kept open with nothing sent under the changed terms, and ends at
+      // its own open time. Closing it would lose that link. An order with no earlier try has nothing to protect: it is closed at once, and a new tap makes a new one.
+      if (await anEarlierTry(order.id, null)) {
+        // This attempt is over, so the next ask may carry on soon (the same pause as an unsure start); its hold (`checkedAt`) is released only if it is still this attempt's
+        const heldFor = Math.max(0, limits.keyCallSeconds * 1000 + START_GRACE_MS - UNSURE_RETRY_MS);
+        await prisma.appPageOrder.updateMany({ where: { id: order.id, status: 'creating', checkedAt: tookAt }, data: { checkedAt: new Date(Date.now() - heldFor) } }).catch(() => undefined);
+        return maybeMade;
+      }
       await moveOrder(order.id, { from: 'creating', to: 'not_paid', reason, lease: { checkedAt: tookAt }, data: { closedAt: new Date() } }).catch(() => undefined);
       return maybeMade;
     };

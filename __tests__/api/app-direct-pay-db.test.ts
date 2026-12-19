@@ -1319,6 +1319,7 @@ run('payments for pages, in a real database', () => {
       };
       const replacedOrder = await make('203.0.113.50');
       const untouchedOrder = await make('203.0.113.51');
+      const restoredOrder = await make('203.0.113.62');
       const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: connectionId } });
       const base = row.definition as { operations: Record<string, unknown>[] };
       const asCustom = definitionSchema.parse({ ...base, service: 'custom', operations: base.operations.map((operation) => ({ ...operation, verified: false })) });
@@ -1338,6 +1339,14 @@ run('payments for pages, in a real database', () => {
       await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date() } });
       expect(await settle(replacedOrder)).toMatchObject({ status: 'not_paid' });
       expect(await prisma.appPageOrderEvent.findMany({ where: { orderId: replacedOrder, reason: 'open_time_ran_out' } })).toHaveLength(1);
+      // Under the other key (version 2) an order started with the first key is still asked again; with the first key saved again (version 3, the same key) the service's word on it is its own
+      // again: a payment for another order goes to a person (the identity says it is the same key, the version alone would say it is not)
+      expect(await settle(restoredOrder)).toMatchObject({ status: 'checking' });
+      const again = await openKeyForm({ ownerId: sara, connectionId });
+      await submitKey({ requestId: again.id, ownerId: sara, key: KEY }, okCheck);
+      expect((await connectionState(connectionId)).keyVersion).toBe(3);
+      expect(await settle(restoredOrder)).toMatchObject({ status: 'cant_confirm' });
+      expect(await prisma.appPageOrderEvent.findMany({ where: { orderId: restoredOrder, reason: 'paid_for_something_else' } })).toHaveLength(1);
     });
 
     it('reads an order made before the start marks were written (no mark at all) as one whose key was replaced when the key was saved after the order was made', async () => {
@@ -2583,6 +2592,40 @@ run('payments for pages, in a real database', () => {
         const sent = gateway();
         expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'ok', orderId: first.id });
         expect(POSTS(sent)).toHaveLength(1);
+      });
+
+      it('keeps an order whose first try got no answer when the retry finds the terms changed (a live key after a test key, or another price): nothing is sent under them, and its open time ends it', async () => {
+        const { artifactId, connectionId } = await pending();
+        const code = word();
+        const intentId = wish();
+        mockSend.current = () => {
+          throw new GuardError('timeout', 'no answer');
+        };
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        const first = (await orders(artifactId)).find((row) => row.intentId === intentId)!;
+        const age = () => prisma.appPageOrder.update({ where: { id: first.id }, data: { createdAt: new Date(Date.now() - 120_000), checkedAt: new Date(Date.now() - 120_000) } });
+        const quiet = gateway();
+        const reasons = async () => (await prisma.appPageOrderEvent.findMany({ where: { orderId: first.id } })).map((line) => line.reason);
+        // A live key is saved after the test key's start got no answer
+        await prisma.appConnection.update({ where: { id: connectionId }, data: { keyMode: 'live' } });
+        await age();
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+        expect(await reasons()).not.toContain('resume_terms_changed');
+        // Another price: the same
+        await prisma.appConnection.update({ where: { id: connectionId }, data: { keyMode: 'test' } });
+        await prisma.appPageJob.update({ where: { artifactId }, data: { amountMinor: 9000 } });
+        await age();
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+        expect(await reasons()).not.toContain('resume_offer_changed');
+        expect(POSTS(quiet)).toHaveLength(0);
+        // It is held for the order's own open time only: then it ends
+        await prisma.appPageOrder.update({ where: { id: first.id }, data: { createdAt: new Date(Date.now() - 30 * 24 * 3_600_000), checkedAt: new Date(Date.now() - 120_000) } });
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'not_paid' });
+        expect(await reasons()).toContain('start_never_finished');
+        expect(POSTS(quiet)).toHaveLength(0);
       });
 
       it('does not take a history that could not be read for a send: a fresh order of a setup a Brick wrote is started once it can be read, even when a key was saved meanwhile', async () => {
