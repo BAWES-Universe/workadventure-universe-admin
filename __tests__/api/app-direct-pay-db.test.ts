@@ -1367,6 +1367,13 @@ run('payments for pages, in a real database', () => {
       await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date(Date.now() + 1000), keyVersion: 2 } });
       expect(await settle(replaced)).toMatchObject({ status: 'checking' });
       expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: replaced } })).toMatchObject({ status: 'pending', reconciled: false });
+      // The stated limit: a key replaced BEFORE the order (version 2 when it was made) that only recovers from a refusal afterwards cannot be told, with no mark, from one replaced after it:
+      // it is held (the conservative reading), and ends at its open time
+      const later = await make('203.0.113.60');
+      await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date(Date.now() + 2000) } });
+      expect(await settle(later)).toMatchObject({ status: 'checking' });
+      await prisma.appPageOrder.update({ where: { id: later }, data: { createdAt: new Date(Date.now() - 30 * 24 * 3_600_000) } });
+      expect(await settle(later)).toMatchObject({ status: 'not_paid' });
     });
 
     it('treats a key that only recovered from a refusal as the same key: a payment for something else still goes to a person, while a replaced key is asked again', async () => {
