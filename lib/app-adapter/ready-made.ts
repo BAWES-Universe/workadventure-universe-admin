@@ -304,7 +304,7 @@ async function restartIfNotSignedIn(
  * month's free calls and the plan's credit are taken off at the account level (lib/composio-billing.ts), not here. A price a super
  * admin saved (`appUseMicros`) replaces the list price of each paid step.
  */
-async function meterUse(input: { botId: string; connectionId: string; credentialOwnerId: string | null; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
+async function meterUse(input: { taskKey?: string; botId: string; connectionId: string; credentialOwnerId: string | null; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
   const [settings, app, billing] = await Promise.all([getMeterSettings(), resolveApp(input.toolkit), readComposioBilling()]);
   const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app, input.connectKind ?? null), zdrOn: billing.zdrOn, direct: input.direct === true });
   // How the connection was made decides this, not what the App's kind is now (it can change at the provider); an older connection that recorded none follows the App
@@ -348,6 +348,7 @@ async function meterUse(input: { botId: string; connectionId: string; credential
       listMicros: priced.listMicros,
       rateDate: COMPOSIO_RATES_READ_ON,
       connectionId: input.connectionId,
+      ...(input.taskKey ? {taskKey:input.taskKey} : {}),
       memberHoldMicros: exempt ? 0 : cost,
       providerExposureMicros: exposure,
       ...hostedFees(input.credentialOwnerId ? personPayer(input.credentialOwnerId) : input.connectKind === 'none' ? { kind: 'none' } : unknownPayer, exposure, 'estimated'),
@@ -402,7 +403,7 @@ async function blockedByAccount(input: { botId: string; callId: string | null })
   return { status: 'paused' } as const;
 }
 
-export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null }): Promise<ReadyMadeLinkOutcome> {
+export async function linkReadyMade(input: { taskKey?: string; botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null }): Promise<ReadyMadeLinkOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -477,7 +478,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       }
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
-    written = await meterUse({ botId: input.botId, connectionId: connection.id, credentialOwnerId: connection.providerAccountId ? connection.ownerId : null, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
+    written = await meterUse({ taskKey:input.taskKey, botId: input.botId, connectionId: connection.id, credentialOwnerId: connection.providerAccountId ? connection.ownerId : null, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
     if (!written.recorded) return { status: 'already_asked' };
   }
