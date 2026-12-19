@@ -1320,6 +1320,23 @@ run('payments for pages, in a real database', () => {
       await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date(Date.now() + 1000) } });
       expect(await settle(replacedOrder)).toMatchObject({ status: 'checking' });
       expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: replacedOrder } })).toMatchObject({ status: 'pending', reconciled: false });
+      // It is asked again, but it still ends at its open time: an answer that is not this order's payment never keeps it open for ever
+      await prisma.appPageOrder.update({ where: { id: replacedOrder }, data: { createdAt: new Date(Date.now() - 30 * 24 * 3_600_000) } });
+      await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date() } });
+      expect(await settle(replacedOrder)).toMatchObject({ status: 'not_paid' });
+      expect(await prisma.appPageOrderEvent.findMany({ where: { orderId: replacedOrder, reason: 'open_time_ran_out' } })).toHaveLength(1);
+    });
+
+    it('still ends an order for a payment that is not its own when the service is a shipped one, whatever key was saved later', async () => {
+      const { id: connectionId, serverId } = await connectGateway();
+      const artifactId = await makeArtifact();
+      await job(serverId, artifactId);
+      gateway();
+      const { orderId } = await checkout(artifactId, '203.0.113.52');
+      await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date(Date.now() + 1000) } });
+      mockSend.current = () => ({ status: 200, body: paidRecord('x', { reference: { order: 'someone-elses-order' } }) });
+      expect(await settle(orderId)).toMatchObject({ status: 'cant_confirm' });
+      expect(await prisma.appPageOrderEvent.findMany({ where: { orderId, reason: 'paid_for_something_else' } })).toHaveLength(1);
     });
 
     it('never puts the key in anything kept about the order', async () => {
@@ -2321,6 +2338,27 @@ run('payments for pages, in a real database', () => {
         gateway({ create: { transaction: { url: 'https://elsewhere.example/pay' } } });
         expect(await begin(artifactId, other, word())).toMatchObject({ status: 'unavailable' });
         expect((await orders(artifactId)).find((row) => row.intentId === other)).toMatchObject({ status: 'cant_confirm' });
+      });
+
+      it('keeps an order whose first try got no answer when the retry gets a checkout address that carries the key: the earlier try may have made the payment', async () => {
+        const { artifactId } = await pending();
+        const code = word();
+        const intentId = wish();
+        mockSend.current = () => {
+          throw new GuardError('timeout', 'no answer');
+        };
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        const first = (await orders(artifactId)).find((row) => row.intentId === intentId)!;
+        await prisma.appPageOrder.update({ where: { id: first.id }, data: { createdAt: new Date(Date.now() - 120_000), checkedAt: new Date(Date.now() - 120_000) } });
+        const carrying = { transaction: { url: `https://checkout.examplepay.com/?mode=page&token=${KEY}` } };
+        gateway({ create: carrying });
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+        // A first try with that answer has nothing earlier to protect
+        const fresh = wish();
+        gateway({ create: carrying });
+        expect(await begin(artifactId, fresh, word())).toMatchObject({ status: 'unavailable' });
+        expect((await orders(artifactId)).find((row) => row.intentId === fresh)).toMatchObject({ status: 'cant_confirm' });
       });
 
       it('keeps an order whose first try got no answer when the retry meets a refused key: the payment may exist, and closing it would lose its checkout link', async () => {

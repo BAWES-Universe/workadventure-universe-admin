@@ -1071,10 +1071,10 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
       sameMode;
     // A payment service other than the one that made the order is believed only when the reference, the amount, the currency (and the mode) all match: anything else it says
     // about this order (a payment for something else, too) ends nothing and marks nothing reconciled, so the order stays in the long wait and Check payment still asks
-    if (substitute && !same) return later(view(order.status));
+    if (substitute && !same) return (await endIfOutOfTime()) ?? later(view(order.status));
     // A setup a Brick wrote is not tried when its key is replaced, so a key saved after this order was made may be for another account at the service, which can answer
     // for another payment under the same reference: that is not the service's word about THIS order. Nothing is ended or marked reconciled, and it is asked again
-    if (!same && definition.service === 'custom' && connection.reconnectedAt && connection.reconnectedAt.getTime() > order.createdAt.getTime()) return later(view(order.status));
+    if (!same && definition.service === 'custom' && connection.reconnectedAt && connection.reconnectedAt.getTime() > order.createdAt.getTime()) return (await endIfOutOfTime()) ?? later(view(order.status));
     // Completed at the service, but not for what we asked: never counted as paid
     if (!same) {
       // A payment for something else is for a person to look at: nothing more is asked automatically
