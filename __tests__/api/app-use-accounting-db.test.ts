@@ -154,6 +154,47 @@ run('App reservations, receipts and allowance releases', () => {
     expect(await prisma.appUseResolution.count({ where: { eventId: { in: [event('a').eventId, event('b').eventId] } } })).toBe(0);
   });
 
+  it('keeps the hold when the provider log names another person than the one who held the use', async () => {
+    const receipt = randomUUID();
+    await hold('a');
+    await observe('a', 'unknown', receipt);
+    const other = { log: jest.fn(async () => ({ log: { id: receipt, status: 'failed' as const, userId: randomUUID(), tool: 'TEST_READ', atMs: month.getTime(), chargeMicros: null, credentialSource: null }, response: null })) };
+    expect(await reconcileAppUse(receipt, other)).toBe(false);
+    expect(other.log).toHaveBeenCalledWith(receipt);
+    expect(await prisma.appUseResolution.findUnique({ where: { eventId: event('a').eventId } })).toBeNull();
+    expect(await hold('b')).toMatchObject({ stopped: 'person' });
+    // The person it names is the person who held it: the same log now releases
+    expect(await reconcileAppUse(receipt, reader(receipt))).toBe(true);
+  });
+
+  it('never lets a repeated reply complete a pending outcome: only an authenticated report does', async () => {
+    const receipt = randomUUID();
+    await hold('a');
+    expect(await observe('a', 'unknown', receipt)).toBe('unknown');
+    const where = { eventId: event('a').eventId };
+    // The same call answers again with a final word (a repeated quick-connect reply): it is not an independent receipt
+    expect(await observe('a', 'failed', receipt)).toBeNull();
+    expect(await observe('a', 'ok', receipt)).toBeNull();
+    expect(await prisma.appUseOutcome.findUniqueOrThrow({ where })).toMatchObject({ outcome: 'unknown' });
+    expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    expect(await hold('b')).toMatchObject({ stopped: 'person' });
+  });
+
+  it('lets a later own report complete the pending unknown of the same call, and nothing after that change it (game #2335 relies on this)', async () => {
+    const call = { botId, serverId: randomUUID(), callId: 'inflight', connectionId: null, credentialOwnerId: personId, payerPersonId: personId, payerUniverseId: null };
+    const where = { eventId: event('inflight').eventId };
+    expect(await reserveOwnAppUse(call)).toBe(true);
+    // A scan of the game reports `unknown` while the App call is still running, then the call's own result follows
+    expect(await finishOwnAppUse({ ...call, outcome: 'unknown' })).toBe(true);
+    expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    expect(await finishOwnAppUse({ ...call, outcome: 'failed' })).toBe(true);
+    expect(await prisma.appUseResolution.findUniqueOrThrow({ where })).toMatchObject({ action: 'release', evidence: 'report' });
+    // A late `unknown` or a second final word cannot take the result back or turn it round
+    expect(await finishOwnAppUse({ ...call, outcome: 'unknown' })).toBe(true);
+    expect(await finishOwnAppUse({ ...call, outcome: 'ok' })).toBe(false);
+    expect(await prisma.appUseResolution.findUniqueOrThrow({ where })).toMatchObject({ action: 'release', evidence: 'report' });
+  });
+
   it('retries only the idempotent reply write after a transient transaction failure', async () => {
     const id = randomUUID();
     await hold('retry-write');
