@@ -103,13 +103,18 @@ export async function askForReview(itemId: string, ownerId: string) {
     const last = await tx.discoverCase.findFirst({
       where: { itemId, heldAt: { not: null } },
       orderBy: [{ heldAt: 'desc' }, { number: 'desc' }],
-      select: { number: true, reviewAt: true, closedAt: true, heldRev: true, reporterId: true, listingId: true },
+      select: { number: true, reviewAt: true, closedAt: true, heldRev: true, reporterId: true, listingId: true, reviewListingId: true },
     });
     // A request that is open stands for the hold it was made for: a double tap or a retried request is that. A hold set again since (a release
     // and a new hold from the listing tool, which does not touch the appeal) is a new hold and a new request, and so is a hold that reaches
     // a copy from an original that was released and held again.
     const sameHold = revision === null || last?.heldRev === revision;
-    if (last?.reviewAt && !last.closedAt && sameHold) return null;
+    if (last?.reviewAt && !last.closedAt && sameHold) {
+      // The same request again. If the maker published a newer version meanwhile, the appeal is about that listing now: the queue and the lines a
+      // Hold or Release writes name it. Nothing else moves (no second alert, the case stays as it was read).
+      if ((last.reviewListingId ?? last.listingId) !== listingId) await tx.discoverCase.update({ where: { number: last.number }, data: { reviewListingId: listingId } });
+      return null;
+    }
     const reopen = { reviewAt: now, nextAlertAt: now, closedAt: null, acknowledgedAt: null, handledBy: null, heldAt: now, heldRev: revision, reviewListingId: listingId };
     // An old case of a reporter cannot come back while that reporter has a newer open one on the same listing: the database allows one open
     // report per person and listing. The request then opens a case of its own (no reporter, no copy of anything they said), like any other hold.

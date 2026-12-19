@@ -837,8 +837,8 @@ db('Pages on Discover private cases', () => {
       const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(query.replace('<operator user id>', operator));
       return rows.find((row) => row.number === found.number)!;
     };
-    expect(Object.keys(await run(huda.id)).sort()).toEqual(['appeal', 'created_at', 'listing_id', 'number', 'reason', 'shown_title']);
-    expect(await run(huda.id)).toMatchObject({ reason: 'scam', listing_id: listing.listingId });
+    expect(Object.keys(await run(huda.id)).sort()).toEqual(['appeal', 'appeal_listing_id', 'created_at', 'listing_id', 'number', 'reason', 'shown_title', 'version']);
+    expect(await run(huda.id)).toMatchObject({ reason: 'scam', listing_id: listing.listingId, appeal_listing_id: listing.listingId, version: 1 });
     // sara owns the page: her own listing shows no category, and the case is still there to be handed to someone else
     expect(await run(sara.id)).toMatchObject({ reason: null, listing_id: listing.listingId });
     expect(queryOf('Count query')).toMatch(/max\("number"\)/);
@@ -1245,6 +1245,31 @@ db('Pages on Discover private cases', () => {
     // The line the release wrote names the listing and version of the appeal, not the report's
     const line = await prisma.discoverEvent.findFirstOrThrow({ where: { itemId, kind: 'hold' }, orderBy: { createdAt: 'desc' } });
     expect(line).toMatchObject({ listingId: newer.id, data: { version: 2, released: true } });
+  });
+
+  it('moves an open appeal to the newer listing when the same request is made again, without paging again, and the rollback inventory names that listing', async () => {
+    const { itemId, listingId: first } = await page();
+    expect(await holdListing(first, 'policy', huda.id)).toBe(true);
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    expect(appeal.reviewListingId).toBe(first);
+    // The maker publishes a newer version while the appeal is open and asks again: the same hold, the same request
+    const newer = await prisma.discoverListing.create({ data: { itemId, versionNumber: 2, state: 'off', reasonCode: 'new_version', shownTitle: 'Pixel Quiz, version two' } });
+    warn.mockClear();
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    const kept = await read(appeal.number);
+    expect(kept).toMatchObject({ reviewListingId: newer.id, listingId: first, closedAt: null });
+    expect(kept.reviewAt!.getTime()).toBe(appeal.reviewAt!.getTime());
+    expect(kept.nextAlertAt?.getTime()).toBe(appeal.nextAlertAt?.getTime());
+    expect(kept.alertedAt?.getTime()).toBe(appeal.alertedAt?.getTime());
+    expect(warn).not.toHaveBeenCalled();
+    const shown = (await (await list()).json()).cases.find((row: { number: number }) => row.number === appeal.number);
+    expect(shown).toMatchObject({ title: 'Pixel Quiz, version two' });
+    // The rollback inventory hands over the listing and version of the appeal
+    const [inventory] = (await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(queryOf('Inventory query').replace('<operator user id>', huda.id))).filter((row) => row.number === appeal.number);
+    expect(inventory).toMatchObject({ listing_id: first, appeal_listing_id: newer.id, version: 2, shown_title: 'Pixel Quiz, version two' });
+    expect((await change(appeal.number, 'release')).status).toBe(200);
+    expect(await prisma.discoverEvent.findFirstOrThrow({ where: { itemId, kind: 'hold' }, orderBy: { createdAt: 'desc' } })).toMatchObject({ listingId: newer.id, data: { version: 2, released: true } });
   });
 
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {
