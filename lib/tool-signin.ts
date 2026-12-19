@@ -69,7 +69,7 @@ export async function syncToolSignInNotices(botId: string, fresh?: { serverId: s
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${TOOL_SIGNIN_KIND}:${botId}`}))`;
       const bot = await tx.bot.findUnique({
         where: { id: botId },
-        select: { id: true, name: true, createdById: true, room: { select: { world: { select: { universe: { select: { name: true } } } } } } },
+        select: { id: true, name: true, createdById: true, ownerId: true, room: { select: { world: { select: { universe: { select: { name: true } } } } } } },
       });
       // A grant on a person's connection is down when its connection is: the app's own fields are the ones read (game #2001)
       const downRows = bot
@@ -112,7 +112,7 @@ export async function syncToolSignInNotices(botId: string, fresh?: { serverId: s
           })),
         };
         const words = describeToolSignIn(data);
-        const href = data.servers.some((server) => server.kind !== 'oauth' && server.kind !== 'direct') ? `/admin/bots/${botId}/mcp-servers` : null;
+        const href = bot.ownerId === userId ? `/apps/connections?botId=${encodeURIComponent(botId)}` : data.servers.some((server) => server.kind !== 'oauth' && server.kind !== 'direct') ? `/admin/bots/${botId}/mcp-servers` : null;
         const existing = open.find((notice) => notice.userId === userId);
         const fields = { title: words.title.slice(0, 200), body: words.body.slice(0, 1000), badge: words.badge, href, data: data as unknown as Prisma.InputJsonValue };
         if (existing) {

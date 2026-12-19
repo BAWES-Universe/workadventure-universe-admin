@@ -39,6 +39,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       allowed: verdict.allowed,
       ...(verdict.allowed ? {} : { reason: verdict.reason }),
       viaConnection: verdict.viaConnection,
+      ...(verdict.hold ? { hold: verdict.hold } : {}),
       ...(verdict.allowed && verdict.readyMade ? { readyMade: true } : {}),
       ...(verdict.allowed && verdict.ownUse ? { ownUse: true } : {}),
       ...(verdict.allowed && verdict.paidBy ? { paidBy: verdict.paidBy } : {}),

@@ -66,6 +66,7 @@ async function send(url: string, body: unknown): Promise<{ ok: true; data: unkno
 export function CapabilityPauses() {
   const { addToast } = useToast();
   const [rows, setRows] = useState<PauseRow[] | null>(null);
+  const [limit, setLimit] = useState<{ at: string; revision: string } | null>(null);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [ending, setEnding] = useState(false);
@@ -80,7 +81,9 @@ export function CapabilityPauses() {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch('/api/admin/capability-pause');
       if (!response.ok) throw new Error('load');
-      const next = readPauses(await response.json());
+      const data = await response.json();
+      const next = readPauses(data);
+      if (mine === latest.current) setLimit(data.providerLimit ?? null);
       if (!next) throw new Error('shape');
       if (mine === latest.current) setRows(next);
     } catch {
@@ -108,6 +111,16 @@ export function CapabilityPauses() {
     addToast({ description: `${row.name} ${action === 'pause' ? 'paused' : 'resumed'}`, variant: 'success', duration: 2500 });
   }
 
+  async function checkedBalance() {
+    if (!limit) return;
+    setBusy('account');
+    latest.current++;
+    const result = await send('/api/admin/capability-pause', { checkedProviderLimit: limit.revision });
+    setBusy(null);
+    if (!result.ok) addToast({ description: result.error, variant: 'error' });
+    void load();
+  }
+
   async function endRunning() {
     setBusy('computers');
     latest.current++;
@@ -128,6 +141,13 @@ export function CapabilityPauses() {
   return (
     <section className="grid min-w-0 gap-3" aria-labelledby="pause" data-testid="capability-pauses">
       <SectionHeader id="pause" title="Pause" />
+      {limit && (
+        <div role="alert" className="grid gap-2 rounded-xl border border-amber-500 p-4 text-sm">
+          <strong>Shared account limit reached {since(limit.at)}</strong>
+          <p>Quick connect, including personal keys, Instant Apps and code jobs are paused. Own connections still work. Check the balance before resuming.</p>
+          <Button disabled={busy !== null} onClick={() => void checkedBalance()}>Balance checked, resume these routes</Button>
+        </div>
+      )}
       {failed ? (
         <LoadError label="the pauses" retry={load} />
       ) : !rows ? (

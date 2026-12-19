@@ -279,16 +279,16 @@ run('a person’s own copy of an App comes first, in a real database', () => {
       expect((await list()).find((row) => row.id === ready)?.ownCopyServerId).toBeNull();
     });
 
-    it('never names an own copy that does not work: the ready-made App stays usable', async () => {
+    it('holds incomplete sign-in and never enables quick connect automatically', async () => {
       const ready = await readyMade('exa', 'Exa');
       // An own Exa that signs in on the App's site and is not signed in
       const connection = await createConnection(sara, { name: 'Exa', serverUrl: 'https://mcp.exa.ai/mcp', authType: 'oauth', authConfig: undefined, source: 'link' });
       await grantToBrick(sara, connection.id, saraBrick);
-      expect((await list()).find((row) => row.id === ready)?.ownCopyServerId).toBeNull();
-      expect(await checkAppUse(saraBrick, ready, { forOwner: true, callId: `c-${tag}-1` })).toMatchObject({ allowed: true });
+      expect((await list()).find((row) => row.id === ready)?.ownCopyServerId).not.toBeNull();
+      expect(await checkAppUse(saraBrick, ready, { forOwner: true, callId: `c-${tag}-1` })).toMatchObject({ allowed: false, reason: 'off' });
     });
 
-    it('never lets an own link App the bot server saw fail hide the ready-made one: a refused key, or a server that did not answer', async () => {
+    it('holds the selected connection after a refused key or unanswered call', async () => {
       const ready = await readyMade('exa', 'Exa');
       // An own Exa added by its link with a key in it: connected whatever its key does, so only what the bot server saw tells it is broken
       const own = await ownApp('My search', 'https://mcp.exa.ai/mcp');
@@ -303,10 +303,10 @@ run('a person’s own copy of an App comes first, in a real database', () => {
       let call = 0;
       for (const [why, broken, mended] of cases) {
         await broken();
-        expect({ why, ownCopy: (await list()).find((row) => row.id === ready)?.ownCopyServerId }).toEqual({ why, ownCopy: null });
-        expect({ why, use: await checkAppUse(saraBrick, ready, { forOwner: true, callId: `c-${tag}-broken-${call++}` }) }).toMatchObject({ why, use: { allowed: true } });
-        // Research Apps are on for every Brick by default: a broken own Exa hides neither
-        expect({ why, instant: [...(await brickApps(saraBrick))].sort() }).toEqual({ why, instant: ['exa', 'tavily'] });
+        expect({ why, ownCopy: (await list()).find((row) => row.id === ready)?.ownCopyServerId }).toEqual({ why, ownCopy: own });
+        expect({ why, use: await checkAppUse(saraBrick, ready, { forOwner: true, callId: `c-${tag}-broken-${call++}` }) }).toMatchObject({ why, use: { allowed: false, reason: 'off' } });
+        // A failed own connection must not fall through to Instant Apps either.
+        expect({ why, instant: [...(await brickApps(saraBrick))].sort() }).toEqual({ why, instant: ['tavily'] });
         await mended();
         expect((await list()).find((row) => row.id === ready)?.ownCopyServerId).toBe(own);
       }

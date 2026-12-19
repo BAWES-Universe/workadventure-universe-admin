@@ -1,0 +1,100 @@
+import { prisma } from '@/lib/db';
+import { choicesForOwner, pickConnection, selectionForBrick } from '@/lib/app-selection';
+import { providerPause, reportProviderLimit, resumeProvider } from '@/lib/app-route-events';
+import { createComposioAdapter } from '@/lib/app-adapter/composio';
+
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    appSetting: { findFirst: jest.fn(), create: jest.fn() },
+    bot: { findFirst: jest.fn() },
+    botMcpServer: { findMany: jest.fn() },
+    appRoute: { findMany: jest.fn() },
+    $executeRaw: jest.fn(),
+    $transaction: jest.fn(),
+  },
+}));
+
+const events: { key: string; value: unknown; updatedAt: Date }[] = [];
+const grant = (id: string, quick = false) => ({
+  id, name: 'Example', connectionId: id + '-connection', enabled: true, policyRevision: 1,
+  lookUpSetting: 'rightAway', makeSetting: 'off', changeSetting: 'asksFirst', deleteSendSetting: 'off',
+  connection: {
+    name: 'Example', serverUrl: 'https://example.test/mcp?secret=private', authType: 'none',
+    source: quick ? 'ready_made' : 'link', providerToolkit: quick ? 'example' : null,
+    providerAccountId: quick ? 'private-account' : null, providerConfirmedAt: quick ? new Date() : null,
+    connectKind: quick ? 'key' : null, signInLostAt: null as Date | null,
+  },
+});
+
+const own = grant('own');
+const quick = grant('quick', true);
+const card = async () => (await choicesForOwner('brick', 'owner'))!;
+const choice = async (serverId: string) => ({ botId: 'brick', revision: (await card()).revision, serverId });
+
+beforeEach(() => {
+  events.length = 0;
+  own.connection.signInLostAt = new Date();
+  quick.connection.signInLostAt = null;
+  quick.policyRevision = 1;
+  (prisma.$transaction as jest.Mock).mockImplementation((work) => work(prisma));
+  (prisma.appSetting.findFirst as jest.Mock).mockImplementation(({ where }) => events.find((event) => event.key.startsWith(where.key.startsWith)) ?? null);
+  (prisma.appSetting.create as jest.Mock).mockImplementation(({ data }) => events.unshift({ ...data, updatedAt: new Date() }));
+  (prisma.bot.findFirst as jest.Mock).mockImplementation(({ where }) => where.ownerId === 'stranger' ? null : { ownerId: 'owner', name: 'Helper' });
+  (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([quick, own]);
+  (prisma.appRoute.findMany as jest.Mock).mockResolvedValue([]);
+});
+
+it('holds a refusal, shows only safe recovery facts and waits for an explicit owner pick', async () => {
+  const before = await card();
+  expect(before.choices[1]).toMatchObject({ selected: true, issue: expect.stringContaining('refused') });
+  expect(before.choices[0]).toMatchObject({
+    selected: false, route: 'Quick connect', account: expect.stringContaining('unresolved'),
+    payer: expect.stringContaining('outside your allowance'), access: expect.stringContaining('Delete or send: off'),
+  });
+  expect(JSON.stringify(before)).not.toMatch(/private|https:/);
+  const input = await choice('quick');
+  expect(await pickConnection('stranger', input)).toBe(false);
+  expect(await pickConnection('owner', { ...input, serverId: 'other' })).toBe(false);
+  expect(await pickConnection('owner', await choice('own'))).toBe(false);
+  expect(events).toHaveLength(0);
+  expect(await pickConnection('owner', input)).toBe(true);
+  expect(await pickConnection('owner', input)).toBe(false);
+  expect(events).toHaveLength(1);
+  expect(JSON.stringify(events)).not.toMatch(/private|https:/);
+  own.connection.signInLostAt = null;
+  expect((await card()).choices.map((one) => one.selected)).toEqual([true, false]);
+  expect((await choicesForOwner('other-brick', 'owner'))!.choices.map((one) => one.selected)).toEqual([false, true]);
+  quick.policyRevision++;
+  expect((await card()).choices[0].issue).toMatch(/changed/);
+});
+
+it('pauses keyed quick connect, preserves independent grants and requires the current alert to resume', async () => {
+  own.connection.signInLostAt = null;
+  await reportProviderLimit();
+  await reportProviderLimit();
+  const alert = await providerPause();
+  expect(alert).not.toBeNull();
+  expect(events).toHaveLength(1);
+  const state = await selectionForBrick('brick');
+  expect(state?.routes.map((one) => one.failure)).toEqual(['paused', null]);
+  expect(await pickConnection('owner', await choice('quick'))).toBe(false);
+  (prisma.appRoute.findMany as jest.Mock).mockResolvedValue([{ appKey: 'example' }]);
+  expect((await card()).choices[0].issue).toBeNull();
+  expect(await resumeProvider('admin', 'old')).toBe(false);
+  expect(await resumeProvider('admin', alert!.revision)).toBe(true);
+  expect(await providerPause()).toBeNull();
+  expect(events).toHaveLength(2);
+});
+
+it('records a shared account refusal without replaying a tool or treating a temporary 429 as exhaustion', async () => {
+  const fetchImpl = jest.fn()
+    .mockResolvedValueOnce(new Response('{}', { status: 429 }))
+    .mockResolvedValueOnce(new Response('{}', { status: 402 }));
+  const adapter = createComposioAdapter({ apiKey: 'placeholder', fetchImpl, authConfigFor: async () => null, onAccountLimit: reportProviderLimit });
+  const use = () => adapter.use({ person: 'owner', providerAccountId: 'account', tool: 'lookup', toolkit: 'example', arguments: {}, callId: 'sample' });
+  await expect(use()).rejects.toThrow('429');
+  expect(await providerPause()).toBeNull();
+  await expect(use()).rejects.toThrow('402');
+  expect(await providerPause()).not.toBeNull();
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+});
