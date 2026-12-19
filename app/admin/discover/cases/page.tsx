@@ -124,11 +124,13 @@ function CaseList() {
             {row.text && <p dir="auto" className="whitespace-pre-wrap">{row.text}</p>}
             {row.reporterId && <p className="text-muted-foreground">{words.reporter} <bdi>{row.reporterId}</bdi></p>}
             <div className="flex flex-wrap gap-2">
-              {row.source ? (
+              {row.source && (
                 <Button variant="outline" disabled={pending} onClick={() => setSource(row.source)}>
                   <bdi>{row.source.shownTitle}</bdi>
                 </Button>
-              ) : row.title !== null && (
+              )}
+              {/* Beside a source that is still there, the holds from pages that are gone have their own Release (the source's hold stays) */}
+              {(!row.source || row.orphan !== null) && row.title !== null && (
                 <Button disabled={pending} onClick={() => request({ action: row.held ? 'release' : 'hold', row })}>
                   {row.held ? words.release : words.hold}
                 </Button>

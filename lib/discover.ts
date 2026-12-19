@@ -1526,23 +1526,28 @@ export async function listOnDiscover(options: ListOptions, now: Date = new Date(
  * ever crosses between owners. A deleted source is the one exception releaseHold handles
  * at the copy itself.
  */
-export async function reviewHoldSource(itemId: string) {
+export async function reviewHoldSource(itemId: string): Promise<{ source: { id: string; shownTitle: string | null; holdGen: number } | null; orphan: string[] } | null> {
   // One snapshot: the listing shown and the hold count it is confirmed with describe the same hold, whoever replaces it while this runs
   return prisma.$transaction(async (tx) => {
     const item = await tx.discoverItem.findUnique({ where: { id: itemId } });
     if (!item || item.universeHold) return null;
     const ref = refOf(item);
     const { rows } = await reachingHolds(tx, ref);
-    const sourceId = rows.map((row) => row.sourceId).sort()[0];
-    if (!sourceId) return null;
-    const origin = await tx.discoverItem.findUnique({
-      where: itemWhere({ kind: ref.kind, id: sourceId }),
-      select: { id: true, universeHold: true, listings: { select: { id: true, shownTitle: true }, orderBy: { updatedAt: 'desc' }, take: 1 } },
-    });
-    // The source is gone: its hold stays until somebody lifts it from a copy. The sources named are what that release is checked against.
-    if (!origin) return { orphan: await orphanSources(tx, itemId) };
-    const listing = origin.universeHold ? origin.listings[0] : null;
-    // holdGen: what the inspection panel saw of that hold, sent back with the release (see expectHoldCount)
-    return listing ? { ...listing, holdGen: await tx.discoverEvent.count({ where: { itemId: origin.id, kind: 'hold' } }) } : null;
+    // Holds from items that are gone are lifted together, whatever else reaches the item; the first source that is still there is the one to
+    // inspect. An appeal can be about both, so neither hides the other (the order the ids sort in decides nothing).
+    const orphan = await orphanSources(tx, itemId);
+    let source: { id: string; shownTitle: string | null; holdGen: number } | null = null;
+    for (const sourceId of [...new Set(rows.map((row) => row.sourceId))].sort()) {
+      const origin = await tx.discoverItem.findUnique({
+        where: itemWhere({ kind: ref.kind, id: sourceId }),
+        select: { id: true, universeHold: true, listings: { select: { id: true, shownTitle: true }, orderBy: { updatedAt: 'desc' }, take: 1 } },
+      });
+      if (!origin) continue; // gone: its hold is in the orphan set
+      const listing = origin.universeHold ? origin.listings[0] : null;
+      // holdGen: what the inspection panel saw of that hold, sent back with the release (see expectHoldCount)
+      if (listing) source = { ...listing, holdGen: await tx.discoverEvent.count({ where: { itemId: origin.id, kind: 'hold' } }) };
+      break;
+    }
+    return source || orphan.length ? { source, orphan } : null;
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }

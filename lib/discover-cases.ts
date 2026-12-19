@@ -168,14 +168,15 @@ export async function openCases(adminId: string, before?: number) {
     WHERE c."closed_at" IS NULL AND (${before ?? null}::int IS NULL OR c."number" < ${before ?? null}::int)
     ORDER BY c."number" DESC LIMIT ${PAGE + 1}`;
   const cases = await Promise.all(rows.slice(0, PAGE).map(async (row) => {
-    const source = row.reviewAt && !row.held ? await reviewHoldSource(row.itemId) : null;
-    const gone = source && 'orphan' in source ? (source as { orphan: string[] }).orphan : [];
+    const found = row.reviewAt && !row.held ? await reviewHoldSource(row.itemId) : null;
+    const gone = found?.orphan ?? [];
     // Orphaned holds are offered only to a case that was opened for holds that reached the item from those pages: an appeal about the item's own
-    // hold does not get authority over a hold from a page that is deleted later
+    // hold does not get authority over a hold from a page that is deleted later. They are offered whatever else reaches the item: a live source
+    // is inspected beside them and its hold is not touched by lifting them.
     const orphan = gone.length && (await coveredBy(prisma, row.openedFor, gone)) ? orphanToken(gone) : null;
     const shown: Omit<typeof row, 'openedFor'> & { openedFor?: string | null } = { ...row };
     delete shown.openedFor;
-    return { ...shown, held: row.held || orphan !== null, orphan, source: source && !('orphan' in source) ? source : null };
+    return { ...shown, held: row.held || orphan !== null, orphan, source: found?.source ?? null };
   }));
   return { cases, next: rows.length > PAGE ? rows[PAGE - 1].number : null };
 }

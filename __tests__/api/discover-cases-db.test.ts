@@ -22,7 +22,7 @@ import { orphanToken, REPORT_LIMITS } from '@/lib/discover-cases';
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@sentry/nextjs', () => ({
   withScope: (run: (scope: unknown) => void) => run({ clear: jest.fn(), addEventProcessor: mockProcessor }),
-  captureMessage: jest.fn(), captureException: jest.fn(), getClient: jest.fn(() => ({})), flush: jest.fn(async () => true),
+  captureMessage: jest.fn(), captureException: jest.fn(), getClient: jest.fn(() => ({ getDsn: () => ({ host: 'sentry.example.test' }) })), flush: jest.fn(async () => true),
 }));
 
 const mockProcessor = jest.fn();
@@ -258,30 +258,38 @@ db('Pages on Discover private cases', () => {
     expect((await read(row.number)).closedAt).toBeInstanceOf(Date);
   });
 
-  it('does not record an alert as sent when no alert transport is configured, and sends it once there is one', async () => {
-    const { listingId } = await page();
+  it('does not record an alert as sent when no alert transport is configured (no client, or a client with no DSN), and sends it once there is one', async () => {
     const getClient = jest.mocked(Sentry.getClient);
     const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const captured = jest.mocked(Sentry.captureMessage);
+    const withDsn = (() => ({ getDsn: () => ({ host: 'sentry.example.test' }) })) as never;
+    // Sentry.init without a DSN still makes a client: capture and flush both "succeed", and nothing is sent
+    const configs: Array<[string, never]> = [['no client', (() => undefined) as never], ['client without a DSN', (() => ({ getDsn: () => undefined, getTransport: () => undefined })) as never]];
     try {
-      getClient.mockImplementation((() => undefined) as never);
-      captured.mockClear();
-      const row = await send(listingId);
-      const due = row.nextAlertAt!;
-      expect(row.alertedAt).toBeNull();
-      expect(captured).not.toHaveBeenCalled();
-      expect(await alertCases(due, row.number)).toBe(0);
-      expect(await alertCases(new Date(due.getTime() + 1_000), row.number)).toBe(0);
-      expect(log.mock.calls.filter(([line]) => String(line).includes('no alert transport'))).toHaveLength(1);
-      const kept = await read(row.number);
-      expect(kept.alertedAt).toBeNull();
-      expect(kept.nextAlertAt!.getTime()).toBe(due.getTime());
-      // A transport comes: the case is still due and is sent at once
-      getClient.mockImplementation((() => ({})) as never);
-      expect(await alertCases(new Date(due.getTime() + 2_000), row.number)).toBe(1);
-      expect((await read(row.number)).alertedAt).toBeInstanceOf(Date);
+      for (const [turn, [, none]] of configs.entries()) {
+        const { listingId } = await page();
+        getClient.mockImplementation(none);
+        captured.mockClear();
+        log.mockClear();
+        const row = await send(listingId);
+        const due = new Date(row.nextAlertAt!.getTime() + turn * 2 * ESCALATION_MS);
+        expect(row.alertedAt).toBeNull();
+        expect(captured).not.toHaveBeenCalled();
+        expect(await alertCases(due, row.number)).toBe(0);
+        expect(await alertCases(new Date(due.getTime() + 1_000), row.number)).toBe(0);
+        expect(captured).not.toHaveBeenCalled();
+        expect(log.mock.calls.filter(([line]) => String(line).includes('no alert transport'))).toHaveLength(1);
+        const kept = await read(row.number);
+        expect(kept.alertedAt).toBeNull();
+        expect(kept.nextAlertAt!.getTime()).toBe(row.nextAlertAt!.getTime());
+        // A transport comes: the case is still due and is sent at once
+        getClient.mockImplementation(withDsn);
+        expect(await alertCases(new Date(due.getTime() + 2_000), row.number)).toBe(1);
+        expect((await read(row.number)).alertedAt).toBeInstanceOf(Date);
+        expect(captured).toHaveBeenCalledTimes(1);
+      }
     } finally {
-      getClient.mockImplementation((() => ({})) as never);
+      getClient.mockImplementation((() => ({ getDsn: () => ({ host: 'sentry.example.test' }) })) as never);
       log.mockRestore();
     }
   });
@@ -902,7 +910,7 @@ db('Pages on Discover private cases', () => {
     expect(replaced).toBe(true);
     expect(await holdsOf(original.itemId)).toBeGreaterThan(before);
     // What it showed is the hold there was when it read, with the count of that same moment
-    expect(shown).toMatchObject({ id: original.listingId, holdGen: before });
+    expect(shown?.source).toMatchObject({ id: original.listingId, holdGen: before });
   });
 
   it('does not let an appeal for one inherited hold release the hold that replaced it after the source was deleted', async () => {
@@ -923,6 +931,29 @@ db('Pages on Discover private cases', () => {
     expect((await change(appeal.number, 'release', { orphan: token })).status).toBe(409);
     expect(await prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } })).toBeGreaterThan(0);
     expect((await read(appeal.number)).closedAt).toBeNull();
+  });
+
+  it('offers the release of orphaned holds beside a live source whatever order their ids sort in, and leaves the live hold held', async () => {
+    for (const goneIsFirst of [true, false]) {
+      const first = await page();
+      const second = await page();
+      const [low, high] = [first, second].sort((a, b) => (a.ref.id < b.ref.id ? -1 : 1));
+      const [gone, live] = goneIsFirst ? [low, high] : [high, low];
+      const copy = await page(false, low.ref.id);
+      await prisma.artifact.update({ where: { id: copy.ref.id }, data: { copyAncestors: [low.ref.id, high.ref.id] } });
+      expect(await holdListing(low.listingId, 'policy', huda.id)).toBe(true);
+      expect(await holdListing(high.listingId, 'policy', huda.id)).toBe(true);
+      expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+      const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+      await prisma.artifact.delete({ where: { id: gone.ref.id } });
+      const shown = (await (await list()).json()).cases.find((row: { number: number }) => row.number === appeal.number);
+      // Both are shown: the live source to inspect and the release of what the deleted page held, with its confirmation
+      expect(shown).toMatchObject({ held: true, orphan: expect.stringMatching(/^[0-9a-f]{24}$/), source: { id: live.listingId } });
+      expect((await change(appeal.number, 'release', { orphan: shown.orphan })).status).toBe(200);
+      expect(await prisma.discoverHold.count({ where: { sourceId: gone.ref.id, releasedAt: null } })).toBe(0);
+      expect(await prisma.discoverHold.count({ where: { sourceId: live.ref.id, releasedAt: null } })).toBeGreaterThan(0);
+      expect((await discoverStatus(copy.ref)).held).toBe(true);
+    }
   });
 
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {

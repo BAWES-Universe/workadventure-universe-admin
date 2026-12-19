@@ -117,6 +117,20 @@ describe('Pages on Discover', () => {
     expect(JSON.parse(mockFetch.mock.calls[1][1].body)).toMatchObject({ action: 'release', orphan });
   });
 
+  it('shows a live source and the Release of orphaned holds side by side, and the Release sends the orphan token', async () => {
+    const orphan = 'b'.repeat(24);
+    const source = { id: 'source-id', shownTitle: 'Original quiz', holdGen: 3 };
+    mockFetch.mockResolvedValueOnce(ok({ cases: [{ ...row, held: true, orphan, source, reviewAt: '2026-12-17T10:00:00.000Z', heldAt: '2026-12-17T10:00:00.000Z' }], next: null }))
+      .mockResolvedValueOnce(ok({ handled: true }))
+      .mockResolvedValueOnce(ok({ cases: [], next: null }));
+    render(<DiscoverCasesPage />);
+    expect(await screen.findByRole('button', { name: source.shownTitle })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Release' }));
+    expect(await screen.findByText('No open cases.')).toBeTruthy();
+    expect(mockFetch.mock.calls[1][0]).toBe('/api/admin/discover/cases');
+    expect(JSON.parse(mockFetch.mock.calls[1][1].body)).toMatchObject({ action: 'release', orphan });
+  });
+
   it('pages in Arabic, then drops the inbox immediately if a close is refused', async () => {
     const language = jest.spyOn(navigator, 'language', 'get').mockReturnValue('ar-KW');
     try {
