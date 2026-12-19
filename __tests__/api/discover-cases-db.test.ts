@@ -11,7 +11,7 @@ import { DELETE as liftAll } from '@/app/api/admin/discover/listings/[id]/hold/r
 import { DELETE as lift } from '@/app/api/admin/discover/listings/[id]/hold/[holdGen]/route';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileMissing, orphanSources } from '@/lib/discover';
+import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileMissing, orphanSources, reviewHoldSource } from '@/lib/discover';
 import { readArtifactDiscover } from '@/lib/artifact-service';
 import { createBrick } from '@/lib/brick-create';
 import { lookAtTemplate, shareTemplate, setTemplateDiscover, type ShareChoices } from '@/lib/brick-templates';
@@ -783,14 +783,98 @@ db('Pages on Discover private cases', () => {
     expect((await prisma.discoverCase.findUniqueOrThrow({ where: { number: appeal.number } })).closedAt).toBeNull();
   });
 
-  it('lists open cases with the query the rollback handoff in the migration guide gives', async () => {
-    const guide = readFileSync(join(process.cwd(), 'docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
-    const found = guide.match(/\(1\) list what is open[^`]*`(SELECT [^`]+)`/);
+  const guide = () => readFileSync(join(process.cwd(), 'docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
+  const queryOf = (label: string) => {
+    const found = guide().match(new RegExp('\\*\\*' + label + ':\\*\\* `([^`]+)`'));
     expect(found).not.toBeNull();
-    const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(found![1]);
-    expect(Array.isArray(rows)).toBe(true);
-    if (rows.length) expect(Object.keys(rows[0]).sort()).toEqual(['appeal', 'created_at', 'listing_id', 'number', 'reason', 'shown_title']);
-    expect(found![1]).not.toMatch(/reporter_id|"text"/);
+    return found![1];
+  };
+
+  it('lists open cases with the inventory query of the rollback handoff, hiding the reason of the operator\'s own listings', async () => {
+    const query = queryOf('Inventory query');
+    expect(query).not.toMatch(/reporter_id|"text"/);
+    expect(query).toContain("'<operator user id>'");
+    const listing = await page();
+    expect(await (await report(game({ listingId: listing.listingId, reason: 'scam', text: note }, omar))).json()).toEqual({ reported: true });
+    const found = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: listing.itemId } });
+    const run = async (operator: string) => {
+      const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(query.replace('<operator user id>', operator));
+      return rows.find((row) => row.number === found.number)!;
+    };
+    expect(Object.keys(await run(huda.id)).sort()).toEqual(['appeal', 'created_at', 'listing_id', 'number', 'reason', 'shown_title']);
+    expect(await run(huda.id)).toMatchObject({ reason: 'scam', listing_id: listing.listingId });
+    // sara owns the page: her own listing shows no category, and the case is still there to be handed to someone else
+    expect(await run(sara.id)).toMatchObject({ reason: null, listing_id: listing.listingId });
+    expect(queryOf('Count query')).toMatch(/max\("number"\)/);
+    expect(await prisma.$queryRawUnsafe<unknown[]>(queryOf('Count query'))).toHaveLength(1);
+  });
+
+  it('expires the new Discover events with the expiry query of the rollback guide, and only those the new sweeper would', async () => {
+    const query = queryOf('Expiry query');
+    const old = new Date(Date.now() - 40 * 86_400_000);
+    const tag = 'expiry-' + id;
+    const row = (action: string, at: Date) =>
+      prisma.artifactFact.create({ data: { artifactId: tag, version: 1, action, occurredAt: at, ...(action === 'open' ? { surface: 'public', viewer: 'guest' } : {}) } });
+    try {
+      const gone = [await row('impression', old), await row('template_impression', old), await row('discover_open', old), await row('template_open', old)];
+      // a recent row, a kind of row the older sweeper already expires (and this query leaves to it), and a row that is a record
+      const kept = [await row('impression', new Date()), await row('open', old), await row('share', old)];
+      await prisma.$executeRawUnsafe(query);
+      expect(await prisma.artifactFact.count({ where: { id: { in: gone.map((one) => one.id) } } })).toBe(0);
+      expect(await prisma.artifactFact.count({ where: { id: { in: kept.map((one) => one.id) } } })).toBe(3);
+    } finally {
+      await prisma.artifactFact.deleteMany({ where: { artifactId: tag } });
+    }
+  });
+
+  it('shows the source listing and the hold count of the same hold when another admin replaces the hold while the panel reads', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    const before = await holdsOf(original.itemId);
+    const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    let reads = 0;
+    let replaced = false;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((first: unknown, ...rest: unknown[]) => {
+      if (typeof first !== 'function' || replaced) return real(first, ...rest);
+      return real(async (tx: Record<string, unknown>) => {
+        const model = tx.discoverItem as Record<string, unknown>;
+        const find = model.findUnique as (...a: unknown[]) => Promise<unknown>;
+        const wrapped = new Proxy(tx, {
+          get(target, key, receiver) {
+            if (key !== 'discoverItem') return Reflect.get(target, key, receiver);
+            return new Proxy(model, {
+              get(m, method, who) {
+                if (method !== 'findUnique') return Reflect.get(m, method, who);
+                return async (...args: unknown[]) => {
+                  const result = await find.apply(m, args);
+                  reads += 1;
+                  // The second read is the source item: right after it, another admin lifts the hold and sets it again
+                  if (reads === 2 && !replaced) {
+                    replaced = true;
+                    expect(await releaseHold(original.listingId, huda.id)).toBe(true);
+                    await ready(original.itemId, false, new Date(Date.now() + 3_600_000));
+                    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+                  }
+                  return result;
+                };
+              },
+            });
+          },
+        });
+        return (first as (t: unknown) => Promise<unknown>)(wrapped);
+      }, ...rest);
+    }) as never);
+    let shown: Awaited<ReturnType<typeof reviewHoldSource>>;
+    try {
+      shown = await reviewHoldSource(copy.itemId);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(replaced).toBe(true);
+    expect(await holdsOf(original.itemId)).toBeGreaterThan(before);
+    // What it showed is the hold there was when it read, with the count of that same moment
+    expect(shown).toMatchObject({ id: original.listingId, holdGen: before });
   });
 
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {
