@@ -1,11 +1,12 @@
+import { quickAllowance, unlinkedUses } from './app-member-usage';
 import { prisma } from '@/lib/db';
-import { getMeterSettings, getMeterSettingsStrict } from '@/lib/meter';
+import { getMeterSettingsStrict } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { openRequestFor } from '@/lib/meter-requests';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
-import { activityFor, type ActivityItem } from '@/lib/task-receipts';
+import { ACTIVITY_LISTED, activityFor, type ActivityItem } from '@/lib/task-receipts';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { creditUsage, type CreditEntry, type MoneyLine, type Unavailable } from '@/lib/credit-usage';
 
@@ -59,6 +60,7 @@ export interface ComputerBar {
 }
 
 export interface MemberUsage {
+  quickConnect?: Awaited<ReturnType<typeof quickAllowance>> | Unavailable;
   /** A stamp that only grows: the moment this was read. A reader keeps the answer with the bigger one. */
   version: number;
   chat: UsageBar;
@@ -183,5 +185,8 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     console.error('[Usage] Could not read Activity:', error instanceof Error ? error.message : 'unknown');
     return [];
   });
-  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity };
+  const quickConnect = await quickAllowance(personId, now).catch(() => ({ unavailable:true as const }));
+  const calls = await unlinkedUses(personId, ACTIVITY_LISTED).catch(() => []);
+  const receipts = [...activity, ...calls].sort((a,b) => b.at.localeCompare(a.at)).slice(0, ACTIVITY_LISTED);
+  return { quickConnect, version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity: receipts };
 }
