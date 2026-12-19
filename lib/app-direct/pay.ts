@@ -6,7 +6,7 @@ import { checkAppUse } from '@/lib/app-connections';
 import { addNotice } from '@/lib/notices';
 import { reportConnectionSignIn, reportKeyNoAnswer, reportKeyWorked } from '@/lib/tool-signin';
 import { resolveExpectedLoginOrigin } from '@/lib/auth';
-import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-direct/definition';
+import { definitionSchema, hashDefinition, isDeclaredRefusal, type Definition } from '@/lib/app-direct/definition';
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
@@ -494,7 +494,7 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
 }
 
 /** Why an order was left open at its start because the service may have made the payment (see `unsure` in runStart). */
-const UNSURE_START_REASONS = ['start_unsure', 'start_service_trouble', 'start_unusable_answer', 'start_unreadable_answer', 'start_key_refused_after_unsure'] as const;
+const UNSURE_START_REASONS = ['start_unsure', 'start_service_trouble', 'start_unusable_answer', 'start_unreadable_answer', 'start_key_refused_after_unsure', 'start_refused_after_unsure'] as const;
 
 type StartingOrder = { id: string; amountMinor: number; currency: string; mode: string | null; description: string | null };
 
@@ -557,11 +557,24 @@ async function runStart(
   const startedAt = new Date();
   let answer;
   let sentMark: string | null = null;
+  // An earlier try at this order may have made the payment (it got no usable answer), and a refusal now cannot tell us: the order is kept, as for any other
+  // unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
+  // A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment)
+  const earlierTry = async (): Promise<boolean> => {
+    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), reason: { in: [...UNSURE_START_REASONS, 'start_sent'] } } }).catch(() => null);
+    return earlier === null || earlier > 0;
+  };
   try {
     const built = buildRequest(definition, operation.id, args, key);
     // Written BEFORE the request goes out, so an attempt that is cut short (the process stops, the answer is never written down) still leaves a record that a
     // request may be at the service. A later attempt that meets a refused key then keeps the order open instead of closing it without its checkout link.
-    sentMark = (await prisma.appPageOrderEvent.create({ data: { orderId: order.id, fromStatus: 'creating', toStatus: 'creating', reason: 'start_sent' }, select: { id: true } })).id;
+    try {
+      sentMark = (await prisma.appPageOrderEvent.create({ data: { orderId: order.id, fromStatus: 'creating', toStatus: 'creating', reason: 'start_sent' }, select: { id: true } })).id;
+    } catch {
+      // Nothing is sent without the mark. An earlier try at this order may have made the payment, so the order is kept open (never closed here): it is closed
+      // by its own open time if nothing finds the payment
+      return unsure('start_unsure');
+    }
     answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, deps);
   } catch (error) {
     // Never sent: nothing was made. Anything else (no connection, no answer in time, an answer too big) may have been made at the service
@@ -578,16 +591,17 @@ async function runStart(
   if (answer.redirected || answer.truncated) return unsure('start_unusable_answer');
   if (answer.status === 401 || answer.status === 403) {
     await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, startedAt, connection.keyVersion).catch(() => undefined);
-    // An earlier try at this order may have made the payment (it got no usable answer), and a key that is refused now cannot tell us: the order is kept,
-    // as for any other unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
-    // A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment)
-    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), reason: { in: [...UNSURE_START_REASONS, 'start_sent'] } } }).catch(() => null);
-    if (earlier === null || earlier > 0) return unsure('start_key_refused_after_unsure');
+    if (await earlierTry()) return unsure('start_key_refused_after_unsure');
     return fail('not_paid', 'start_key_refused');
   }
   // The service had trouble (or asked to try again): it may have made the payment before it did
   if (answer.status >= 500 || answer.status === 408) return unsure('start_service_trouble');
-  if (answer.status < 200 || answer.status >= 300) return fail('not_paid', 'start_service_refused');
+  if (answer.status < 200 || answer.status >= 300) {
+    // A refusal of this retry is not an answer about an earlier try that may have made the payment (a replaced key the service does not like says no to
+    // everything): the order is kept, as above
+    if (await earlierTry()) return unsure('start_refused_after_unsure');
+    return fail('not_paid', 'start_service_refused');
+  }
   // The service accepted the key: a "stopped working" mark from an earlier refusal (even one for another operation) no longer holds
   await reportKeyWorked(connection.id, connection.keyVersion, startedAt).catch(() => undefined);
   let picked: unknown;
@@ -992,7 +1006,8 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
     if (error instanceof RequestError || error instanceof GuardError) return unreadable();
     throw error;
   }
-  if (answer.status === 401 || answer.status === 403) {
+  // The look-up may be the very operation a setup a Brick wrote declared as its check: its declared refusals count here too (never for any other operation)
+  if (answer.status === 401 || answer.status === 403 || isDeclaredRefusal(definition, lookup.operation, answer.status)) {
     await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, startedAt, connection.keyVersion).catch(() => undefined);
     return unreadable();
   }

@@ -598,7 +598,11 @@ run('using a key app, in a real database', () => {
     mockSend.current = () => ({ status: 404 });
     const replace = await openKeyForm({ ownerId: sara, connectionId: id });
     await submitKey({ requestId: replace.id, ownerId: sara, key: `sk_test_${randomUUID().replace(/-/g, '')}` });
-    expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
+    const replaced = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
+    expect(replaced.signInLostAt).toBeNull();
+    // The owner's "Key stopped working" card ends with it, for every Brick that uses the App: nothing is left waiting for the next report
+    expect(replaced.noticesPendingAt).toBeNull();
+    expect(await prisma.userNotice.count({ where: { userId: sara, kind: 'tool-signin', dismissedAt: null } })).toBe(0);
   });
 
   it('stops at once when it is taken away or disconnected, also for a chat that is already open', async () => {

@@ -4,7 +4,7 @@ import { checkAppUse, type AppUseVerdict } from '@/lib/app-connections';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
 import { reportConnectionSignIn, reportKeyNoAnswer, reportKeyWorked } from '@/lib/tool-signin';
-import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-direct/definition';
+import { definitionSchema, hashDefinition, isDeclaredRefusal, type Definition } from '@/lib/app-direct/definition';
 import { operationViews, headingOf, type KeyAppOperationView } from '@/lib/app-direct/describe';
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
@@ -148,14 +148,8 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     return { status: 'unavailable' };
   }
   // A setup a Brick wrote is not tried on Save, so the statuses it declares as "not this key" are read here, for the one operation it named as its
-  // check and only for it: any other operation's failure is an ordinary failure, never a stopped key
-  // Only a client refusal counts (a 4xx, not "not found", "gone", "request timeout" or "too many requests", which say nothing about the key: a lookup's own missing
-  // thing answers 404): a setup cannot make a server's trouble, a busy answer or a missing record stop its owner's good key
-  const declaredRefusal =
-    definition.service === 'custom' &&
-    definition.check?.operation === operation.id &&
-    answer.status >= 400 && answer.status < 500 && ![404, 408, 410, 429].includes(answer.status) &&
-    definition.check.rejected.includes(answer.status);
+  // check and only for it: any other operation's failure is an ordinary failure, never a stopped key (see isDeclaredRefusal)
+  const declaredRefusal = isDeclaredRefusal(definition, operation.id, answer.status);
   const rejected = answer.status === 401 || answer.status === 403 || declaredRefusal;
   if (rejected) {
     await finish(input, 'rejected', answer.status);

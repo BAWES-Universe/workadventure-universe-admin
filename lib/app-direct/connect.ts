@@ -5,6 +5,7 @@ import { getBrickLimits } from '@/lib/bot-limits';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { catalogDefinition } from '@/lib/app-direct/catalog';
 import { getDomain } from 'tldts';
+import { finishConnectionNotices } from '@/lib/tool-signin';
 import { definitionSchema, hashDefinition, hashFormDefinition, keyMode, normalizeOrigin, type Definition } from '@/lib/app-direct/definition';
 import { GuardError, guardedRequest, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, RequestError } from '@/lib/app-direct/request';
@@ -160,8 +161,10 @@ async function findExisting(ownerId: string, definition: Definition, db: Pick<ty
 
 function readDefinition(row: { definition: unknown; definitionHash: string }): Definition {
   const parsed = definitionSchema.safeParse(row.definition);
-  // A form of a setup a Brick wrote carries its own hash (`hashFormDefinition`); one opened before that existed carries the setup's hash, and is read as it was
-  if (!parsed.success || (hashFormDefinition(parsed.data) !== row.definitionHash && hashDefinition(parsed.data) !== row.definitionHash)) throw new KeyFormError(410, 'expired', 'This form is no longer valid');
+  // A form of a setup a Brick wrote carries its own hash (`hashFormDefinition`), and only that one is read: a form opened before it existed (which a version that
+  // still runs a check on Save could take, and which this version would show without that check) is no longer valid, so what is shown and what Save does are
+  // never from two versions. The owner opens the form again
+  if (!parsed.success || hashFormDefinition(parsed.data) !== row.definitionHash) throw new KeyFormError(410, 'expired', 'This form is no longer valid');
   return parsed.data;
 }
 
@@ -319,7 +322,9 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   const encrypted = encryptApiKey(key);
   const tail = lastFour(key);
 
+  let clearedLoss = false;
   const connected = await prisma.$transaction(async (tx) => {
+    clearedLoss = false;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`direct-key:${input.ownerId}:${definition.service}:${definition.origin}`}, 0))`;
     // One use of the form, whatever happens next: a second submit at the same moment finds it used
     const taken = await tx.appKeyRequest.updateMany({ where: { id: row.id, usedAt: null, expiresAt: { gt: new Date() } }, data: { usedAt: new Date() } });
@@ -350,11 +355,14 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
           signInLostAt: null,
           signInLostStatus: null,
           noAnswerAt: null,
+          // The cards of a stopped key are finished below (they are written for every Brick that uses the App)
+          ...(existing.signInLostAt ? { noticesPendingAt: new Date() } : {}),
           reconnectedAt: new Date(),
           // The new key has not worked yet: what the old one did says nothing about it
           lastWorkedAt: null,
         },
       });
+      clearedLoss = !!existing.signInLostAt;
       return { id: updated.id, name: updated.name, created: false };
     }
     const created = await tx.appConnection.create({
@@ -378,6 +386,8 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   }, { maxWait: 10_000, timeout: 30_000 });
   // Available to all the owner's Bricks as soon as it is connected (default access); a replaced key changes nobody's grants
   if (connected.created) await grantKeyAppToBricks(input.ownerId, { id: connected.id, name: connected.name });
+  // A new key ended "Key stopped working": the cards of every Brick that uses the App follow. One that cannot be finished now is finished by the next report
+  if (clearedLoss) await finishConnectionNotices(connected.id).catch(() => undefined);
   return connected;
 }
 

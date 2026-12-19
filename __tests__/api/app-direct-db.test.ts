@@ -681,11 +681,15 @@ run('key apps, in a real database', () => {
       const stored = await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } });
       expect(stored.definition).toMatchObject({ check: { operation: 'track', rejected: [401] } });
       expect(stored.definitionHash).toBe(hashDefinition(parseDraft(draft())));
-      // A form opened before this existed (the setup's own hash) is still read, and still sends nothing on Save
-      const old = await openKeyForm({ ownerId: sara, draft: { ...draft(), name: 'ShipLink Two', origin: 'https://api.two.example' } });
-      await prisma.appKeyRequest.update({ where: { id: old.id }, data: { definitionHash: hashDefinition(parseDraft({ ...draft(), name: 'ShipLink Two', origin: 'https://api.two.example' })) } });
-      await submitKey({ requestId: old.id, ownerId: sara, key: TEST_KEY });
+      // A form opened before this existed (the setup's own hash) is no longer valid, whichever version shows or saves it: what is shown and what Save does are never from
+      // two versions. Nothing is sent and no key is stored; the owner opens the form again
+      const oldSetup = { ...draft(), name: 'ShipLink Two', origin: 'https://api.two.example' };
+      const old = await openKeyForm({ ownerId: sara, draft: oldSetup });
+      await prisma.appKeyRequest.update({ where: { id: old.id }, data: { definitionHash: hashDefinition(parseDraft(oldSetup)) } });
+      await expect(readKeyForm(old.id, sara)).rejects.toMatchObject({ status: 410, code: 'expired' });
+      await expect(submitKey({ requestId: old.id, ownerId: sara, key: TEST_KEY })).rejects.toMatchObject({ status: 410, code: 'expired' });
       expect(sent).toEqual([]);
+      expect(await prisma.appConnection.count({ where: { ownerId: sara, name: 'ShipLink Two' } })).toBe(0);
     });
 
     it('reports a refusal for the key a call used, and a replaced key is not stopped by a refusal meant for its predecessor', async () => {
