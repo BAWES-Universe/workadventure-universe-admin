@@ -13,6 +13,8 @@ jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), captureException
 type Sent = { host: string; path: string; method: string; headers: Record<string, string>; body?: string };
 type Answered = { status: number; body?: unknown; redirected?: boolean };
 const mockSend: { current: ((target: Sent) => Answered | Promise<Answered>) | null } = { current: null };
+// Runs while the name is being looked up (before the request is handed on): a test uses it to make something happen in that gap
+const mockResolve: { current: (() => Promise<void>) | null } = { current: null };
 jest.mock('@/lib/app-direct/guard', () => {
   const actual = jest.requireActual('@/lib/app-direct/guard');
   return {
@@ -20,7 +22,11 @@ jest.mock('@/lib/app-direct/guard', () => {
     guardedRequest: jest.fn((request: Parameters<typeof actual.guardedRequest>[0], deps?: Parameters<typeof actual.guardedRequest>[1]) =>
       mockSend.current
         ? actual.guardedRequest(request, {
-            resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+            resolve: async () => {
+              await mockResolve.current?.();
+              return [{ address: '93.184.216.34', family: 4 }];
+            },
+            beforeSend: (deps as { beforeSend?: () => Promise<void> } | undefined)?.beforeSend,
             send: async (target: Sent) => {
               const answer = await mockSend.current!(target);
               return { status: answer.status, redirected: answer.redirected ?? false, body: JSON.stringify(answer.body ?? {}), truncated: false, contentType: 'application/json' };
@@ -2319,6 +2325,25 @@ run('payments for pages, in a real database', () => {
         const fresh = wish();
         expect(await begin(artifactId, fresh, word())).toMatchObject({ status: 'unavailable' });
         expect((await orders(artifactId)).find((row) => row.intentId === fresh)).toMatchObject({ status: 'not_paid' });
+      });
+
+      it('sends nothing when the order was taken over while its name was being looked up, after the mark was written', async () => {
+        const { artifactId } = await pending();
+        const sent = gateway();
+        mockResolve.current = async () => {
+          mockResolve.current = null;
+          await prisma.appPageOrder.updateMany({ where: { artifactId, status: 'creating' }, data: { checkedAt: new Date(Date.now() + 5_000) } });
+        };
+        try {
+          expect(await begin(artifactId, wish(), word())).toMatchObject({ status: 'unavailable', unsure: true });
+        } finally {
+          mockResolve.current = null;
+        }
+        expect(sent).toHaveLength(0);
+        const [order] = await orders(artifactId);
+        expect(order).toMatchObject({ status: 'creating', closedAt: null });
+        // The mark stays: a later try treats this order as one an earlier try may have made
+        expect(await prisma.appPageOrderEvent.count({ where: { orderId: order.id, reason: { startsWith: 'start_sent' } } })).toBe(1);
       });
 
       it('sends nothing when the order was taken over by a later attempt before this one could write its mark', async () => {

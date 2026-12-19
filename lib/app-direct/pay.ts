@@ -524,6 +524,9 @@ async function keyReplacedSince(order: { id: string; createdAt: Date }, connecti
   return !!connection.reconnectedAt && connection.reconnectedAt.getTime() > order.createdAt.getTime();
 }
 
+/** A start attempt found, just before sending, that a later attempt had taken the order over: it sends nothing. */
+class TakenOver extends Error {}
+
 type StartingOrder = { id: string; amountMinor: number; currency: string; mode: string | null; description: string | null };
 
 /**
@@ -625,8 +628,15 @@ async function runStart(
     }
     // Taken over by a later attempt (or closed): this one sends nothing and changes nothing (its lease no longer holds)
     if (!held) return { status: 'unavailable', unsure: true };
-    answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, deps);
+    // The lease is checked again right before the request is handed on (after the name was looked up, which can take most of the call's time): an attempt that was taken over
+    // while it waited sends nothing. Its mark stays, so a later try treats the order as one an earlier try may have made.
+    const stillHeld = async () => {
+      const holding = await prisma.appPageOrder.count({ where: { id: order.id, status: 'creating', checkedAt: lease.checkedAt } });
+      if (holding !== 1) throw new TakenOver();
+    };
+    answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, { ...deps, beforeSend: stillHeld });
   } catch (error) {
+    if (error instanceof TakenOver) return { status: 'unavailable', unsure: true };
     // Never sent: nothing was made. Anything else (no connection, no answer in time, an answer too big) may have been made at the service
     if (error instanceof RequestError || (error instanceof GuardError && error.code === 'blocked')) {
       // Refused before anything was sent by THIS attempt, but an earlier try may have made the payment: the order is kept, as for a refused key

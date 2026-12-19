@@ -107,6 +107,11 @@ type Send = (target: { host: string; address: string; family: number; path: stri
 export interface GuardDeps {
   resolve?: Resolve;
   send?: Send;
+  /**
+   * Called after the name is resolved and checked, in the same step as the request is handed on. A caller that holds something the request must only be sent under (an
+   * order's lease) checks it here, so a name lookup that took long cannot let a request go out after what held it was taken over. Whatever it throws reaches the caller.
+   */
+  beforeSend?: () => Promise<void>;
 }
 
 const defaultResolve: Resolve = (host) => resolveHost(host);
@@ -247,6 +252,7 @@ export async function guardedRequest(request: GuardedRequest, deps: GuardDeps = 
   // Every address, not only the one used: a name that also points inside is refused whole
   if (!addresses.every((entry) => isPublicAddress(entry.address))) throw new GuardError('blocked', 'A private place');
   const chosen = addresses[0];
+  if (deps.beforeSend) await deps.beforeSend();
   return (deps.send ?? defaultSend)({
     host,
     address: chosen.address,
