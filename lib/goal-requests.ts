@@ -63,7 +63,26 @@ export async function answerRequest(id: string, body: string) {
 
 type Reply = { id: string; botId: string; matrixUserId: string; body: string };
 
+/**
+ * An answer that can never be delivered keeps the team's words in `body` for good, because the delivery loop skips it and only the item's
+ * deletion removes the row. Retire it: clear the words and mark it ended, so the row stays as the proof that this pause was asked once (the unique
+ * key and the "asked" flag still see it) and the text does not. What ends a reply for good: the Brick is gone or deleted, is no longer a personal
+ * Brick of the owner, the item is deleted or now belongs to someone else, or the owner is a guest or has no chat to be told in.
+ * A Brick that is only switched off is NOT retired: it may come back, and the answer is told then.
+ */
+export async function retireUndeliverableReplies() {
+  return prisma.$executeRaw(Prisma.sql`
+    UPDATE goal_share_requests q SET body = NULL, told_at = ${new Date()}
+    WHERE q.answered_at IS NOT NULL AND q.told_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM brick_items i
+        JOIN bots b ON b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL AND b.deleted_at IS NULL
+        JOIN users u ON u.id = q.owner_id AND NOT u.is_guest AND u.matrix_chat_id IS NOT NULL
+        WHERE i.id = q.item_id AND i.owner_id = q.owner_id AND i.bot_id = q.bot_id AND i.state <> 'deleted')`);
+}
+
 export async function claimReplies() {
+  await retireUndeliverableReplies();
   const limits = await getBrickLimits();
   const now = new Date();
   const cutoff = new Date(now.getTime() - limits.longestRun * 60_000);
