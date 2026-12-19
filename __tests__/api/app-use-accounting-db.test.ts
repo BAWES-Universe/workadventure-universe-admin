@@ -156,7 +156,12 @@ run('App reservations, receipts and allowance releases', () => {
       const receipt = randomUUID();
       await released(receipt);
       expect(await givenBackAgainActivity(personId, 10)).toEqual([]);
+      const books = () => prisma.meterEvent.findMany({ where: { eventId: { startsWith: `app:${botId}:` } }, orderBy: { eventId: 'asc' }, select: { eventId: true, costMicros: true } });
+      const beforeWindow = await books();
       await observe('other', 'unknown', receipt);
+      // The window moves no money: no meter line is written or changed, none goes below zero, and the person's holds stay as they were
+      expect(await books()).toEqual(beforeWindow);
+      expect((await books()).every((one) => one.costMicros === null || one.costMicros >= BigInt(0))).toBe(true);
       const row = await collision('other');
       expect(row).toMatchObject({ provider: 'composio', otherEventIds: [event('first').eventId], heldAgainEventIds: [event('first').eventId], alertedAt: null });
       const lines = await givenBackAgainActivity(personId, 10);
@@ -175,6 +180,28 @@ run('App reservations, receipts and allowance releases', () => {
       expect(await activityFor(randomUUID())).toEqual([]);
       // The call that found it is checked again too, with nothing settled from the receipt
       expect(await reconcileAppUse(receipt, reader(receipt))).toBe(false);
+    });
+
+    it('logs each collision as its own error line with the provider, the day and the day’s count, and never the receipt', async () => {
+      const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        const first = await pair('log-one', new Date().toISOString());
+        const second = await pair('log-two', new Date().toISOString());
+        const lines = errors.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('[Apps] A provider receipt matched two calls.'));
+        expect(lines).toHaveLength(2);
+        const today = new Date().toISOString().slice(0, 10);
+        expect(lines[0]).toMatch(new RegExp(`^\\[Apps\\] A provider receipt matched two calls\\. provider=composio day=${today} count=\\d+$`));
+        const counts = lines.map((line) => Number(line.split('count=')[1]));
+        expect(counts[1]).toBe(counts[0] + 1);
+        expect(JSON.stringify(errors.mock.calls)).not.toContain(first);
+        expect(JSON.stringify(errors.mock.calls)).not.toContain(second);
+        // A repeated observation of the same call is not a second collision, so it is not logged again
+        const before = errors.mock.calls.length;
+        await observe('log-two-b', 'unknown', second);
+        expect(errors.mock.calls.slice(before).filter((call) => String(call[0]).includes('matched two calls'))).toHaveLength(0);
+      } finally {
+        errors.mockRestore();
+      }
     });
 
     it('says it once: a third call on a receipt that was already shared changes nothing for anyone, and a repeated observation adds nothing', async () => {

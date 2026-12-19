@@ -22,10 +22,15 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export async function recordReceiptCollision(tx: Tx, line: { eventId: string; provider: string }, others: readonly string[]): Promise<void> {
   if (others.length === 0) return;
   const released = others.length === 1 ? await tx.appUseResolution.findMany({ where: { eventId: { in: [...others] }, evidence: 'receipt' }, select: { eventId: true } }) : [];
-  await tx.appUseCollision.createMany({
+  const written = await tx.appUseCollision.createMany({
     data: [{ eventId: line.eventId, provider: line.provider, otherEventIds: [...others], heldAgainEventIds: released.map((row) => row.eventId) }],
     skipDuplicates: true,
   });
+  if (!written.count) return;
+  // Every collision is its own error line, whatever the alert says: the provider, the day and how many there have been that day. Never the receipt, a person or a reply
+  const day = new Date().toISOString().slice(0, 10);
+  const count = await tx.appUseCollision.count({ where: { recordedAt: { gte: new Date(`${day}T00:00:00.000Z`) } } });
+  console.error(`[Apps] A provider receipt matched two calls. provider=${line.provider} day=${day} count=${count}`);
 }
 
 const dayStart = (day: string) => new Date(`${day}T00:00:00.000Z`);
