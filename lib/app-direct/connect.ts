@@ -82,6 +82,10 @@ export function parseDraft(raw: unknown): Definition {
   if (Array.isArray(object.operations)) object.operations = object.operations.map((operation) => (operation && typeof operation === 'object' ? { ...(operation as object), verified: false } : operation));
   const parsed = definitionSchema.safeParse(object);
   if (!parsed.success) throw new KeyFormError(400, 'invalid_definition', 'The setup is not valid', { issues: parsed.error.issues.slice(0, 5).map((issue) => `${issue.path.join('.')}: ${issue.message}`) });
+  // The transport sets these headers itself (and drops what a request says for them), so a key placed there would never be sent: the setup is refused, so what the form shows and what is sent agree
+  if (parsed.data.placement.in === 'header' && TRANSPORT_HEADERS.includes(parsed.data.placement.name.toLowerCase())) {
+    throw new KeyFormError(400, 'invalid_definition', 'The setup is not valid', { issues: ['placement.name: The transport sets this header, so it cannot carry the key'] });
+  }
   return parsed.data;
 }
 
@@ -239,6 +243,7 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
 }
 
 const KEY_STAND_IN = 'YOUR-KEY';
+const TRANSPORT_HEADERS = ['host', 'content-length', 'transfer-encoding'];
 const KEY_SHOWN = '‹your key›';
 
 /** The exact request of a setup's own check, with a stand-in where the key goes; null when it has no check or the check cannot be built. */
@@ -289,15 +294,15 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   const definition = readDefinition(row);
   const mode = keyMode(definition, key);
 
-  // A switch between a test key and a real one is asked BEFORE anything is sent, so confirming it never sends the check a second time. The same test is made again
-  // under the lock below (the answer there is the one that counts); this read only spares the owner a request they have not yet agreed to
-  if (mode) {
-    const earlier = row.connectionId
-      ? await prisma.appConnection.findFirst({ where: { id: row.connectionId, ownerId: input.ownerId, kind: 'direct' }, select: { keyMode: true } })
-      : await findExisting(input.ownerId, definition);
-    if (earlier?.keyMode && earlier.keyMode !== mode && !input.confirmChange) {
-      throw new KeyFormError(409, 'mode_change', earlier.keyMode === 'test' ? 'This switches from a test key to a real one' : 'This switches from a real key to a test one', { from: earlier.keyMode, to: mode });
-    }
+  // What the replaced key is (a test or a real one) is settled BEFORE anything is sent: a key whose kind cannot be told, for an app that told the two apart, is refused, and a switch between
+  // a test key and a real one is asked, so confirming it never sends the check a second time. The same tests are made again under the lock below (that answer is the one that counts);
+  // this read only spares the owner a request they have not agreed to
+  const earlier = row.connectionId
+    ? await prisma.appConnection.findFirst({ where: { id: row.connectionId, ownerId: input.ownerId, kind: 'direct' }, select: { keyMode: true } })
+    : await findExisting(input.ownerId, definition);
+  if (earlier?.keyMode && !mode) throw new KeyFormError(400, 'invalid_key', 'This key does not start like a test key or a real key for this app');
+  if (earlier?.keyMode && mode && earlier.keyMode !== mode && !input.confirmChange) {
+    throw new KeyFormError(409, 'mode_change', earlier.keyMode === 'test' ? 'This switches from a test key to a real one' : 'This switches from a real key to a test one', { from: earlier.keyMode, to: mode });
   }
 
   // Prove the key with the definition's own non-changing request. A key the service refuses costs a try.

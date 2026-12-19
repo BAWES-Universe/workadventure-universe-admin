@@ -494,7 +494,35 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
 }
 
 /** Why an order was left open at its start because the service may have made the payment (see `unsure` in runStart). */
-const UNSURE_START_REASONS = ['start_unsure', 'start_service_trouble', 'start_unusable_answer', 'start_unreadable_answer', 'start_key_refused_after_unsure', 'start_refused_after_unsure'] as const;
+const UNSURE_START_REASONS = ['start_unsure', 'start_service_trouble', 'start_unusable_answer', 'start_unreadable_answer', 'start_key_refused_after_unsure', 'start_refused_after_unsure', 'start_key_changed'] as const;
+
+/**
+ * The mark written before a start request goes out. It carries the version of the key the request is sent with (`start_sent_k3`): a later look at the order can then tell a key
+ * saved AFTER the order's start from a key that merely recovered, and a retry can refuse to send under another key an order that may already have been made under the first.
+ */
+const START_SENT = 'start_sent_k';
+const startSentReason = (keyVersion: number) => `${START_SENT}${keyVersion}`;
+
+/** The versions of the key the starts of this order were sent with, or null when that cannot be read (the callers then take the careful reading). */
+async function startKeyVersions(orderId: string): Promise<number[] | null> {
+  try {
+    const marks = await prisma.appPageOrderEvent.findMany({ where: { orderId, reason: { startsWith: START_SENT } }, select: { reason: true } });
+    return marks.map((mark) => Number(mark.reason.slice(START_SENT.length))).filter((version) => Number.isInteger(version));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Was the key of a setup a Brick wrote replaced after this order's start went out? A replacement is not tried, so the new key may be for another account at the service, whose word
+ * about this order's reference is not the service's word about THIS order. A key that only recovered from a refusal is the same key (its version is the same). An order with no mark
+ * (made before the marks were written) or marks that cannot be read take the careful reading: the key is taken as possibly replaced when it was saved after the order was made.
+ */
+async function keyReplacedSince(order: { id: string; createdAt: Date }, connection: { keyVersion: number; reconnectedAt: Date | null }): Promise<boolean> {
+  const versions = await startKeyVersions(order.id);
+  if (versions && versions.length > 0) return connection.keyVersion > Math.max(...versions);
+  return !!connection.reconnectedAt && connection.reconnectedAt.getTime() > order.createdAt.getTime();
+}
 
 type StartingOrder = { id: string; amountMinor: number; currency: string; mode: string | null; description: string | null };
 
@@ -536,7 +564,7 @@ async function runStart(
   // unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
   // A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment)
   const earlierTry = async (): Promise<boolean> => {
-    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), reason: { in: [...UNSURE_START_REASONS, 'start_sent'] } } }).catch(() => null);
+    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), OR: [{ reason: { in: [...UNSURE_START_REASONS] } }, { reason: { startsWith: START_SENT } }] } }).catch(() => null);
     return earlier === null || earlier > 0;
   };
   // A key that cannot be read (damaged, or sealed with a key we no longer have) is a payment that cannot start: the order is closed, never left open. Unless an
@@ -547,6 +575,13 @@ async function runStart(
   } catch {
     if (await earlierTry()) return unsure('start_refused_after_unsure');
     return fail('not_paid', 'start_key_unreadable');
+  }
+  // A setup a Brick wrote is not tried when its key is replaced, so the new key may be for another account at the service. An order that an earlier try may already have made
+  // (under the first key, with the same id as the service's idempotency key) is not sent again under another key: that could make a different payment at the other account, whose
+  // link would then be kept as the order's. It is kept open instead, until the key it was started with is back, or its own open time ends it
+  if (definition.service === 'custom') {
+    const versions = await startKeyVersions(order.id);
+    if (versions === null || versions.some((version) => version !== connection.keyVersion)) return unsure('start_key_changed');
   }
   const args: Record<string, unknown> = {
     [create.amount]: Number(minorToText(order.amountMinor, order.currency)),
@@ -579,7 +614,7 @@ async function runStart(
         await tx.$queryRaw`SELECT "id" FROM "app_page_orders" WHERE "id" = ${order.id} FOR UPDATE`;
         const still = await tx.appPageOrder.count({ where: { id: order.id, status: 'creating', checkedAt: lease.checkedAt } });
         if (still !== 1) return false;
-        sentMark = (await tx.appPageOrderEvent.create({ data: { orderId: order.id, fromStatus: 'creating', toStatus: 'creating', reason: 'start_sent' }, select: { id: true } })).id;
+        sentMark = (await tx.appPageOrderEvent.create({ data: { orderId: order.id, fromStatus: 'creating', toStatus: 'creating', reason: startSentReason(connection.keyVersion) }, select: { id: true } })).id;
         return true;
       });
     } catch {
@@ -1073,9 +1108,9 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
     // about this order (a payment for something else, too) ends nothing and marks nothing reconciled, so the order stays in the long wait and Check payment still asks
     // (A substitute is only asked while an order is in the long wait, which never ends at an open time: there is nothing to end here)
     if (substitute && !same) return later(view(order.status));
-    // A setup a Brick wrote is not tried when its key is replaced, so a key saved after this order was made may be for another account at the service, which can answer
+    // A setup a Brick wrote is not tried when its key is replaced, so a key saved after this order's start may be for another account at the service, which can answer
     // for another payment under the same reference: that is not the service's word about THIS order. Nothing is ended or marked reconciled, and it is asked again
-    if (!same && definition.service === 'custom' && connection.reconnectedAt && connection.reconnectedAt.getTime() > order.createdAt.getTime()) return (await endIfOutOfTime()) ?? later(view(order.status));
+    if (!same && definition.service === 'custom' && (await keyReplacedSince(order, connection))) return (await endIfOutOfTime()) ?? later(view(order.status));
     // Completed at the service, but not for what we asked: never counted as paid
     if (!same) {
       // A payment for something else is for a person to look at: nothing more is asked automatically
@@ -1092,6 +1127,8 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
   // reconciled): it stays in the long wait and its age shows in the load view (`unconfirmed.oldestSeconds`) until the original service, or a person, settles it
   if (substitute) return later(view(order.status));
   const failed = typeof status === 'string' && lookup.failedStates.includes(status);
+  // The same holds for a final failed state: a key saved after the order's start (a setup a Brick wrote, never tried) may be another account's, whose "failed" for this reference is not this order's
+  if (failed && definition.service === 'custom' && (await keyReplacedSince(order, connection))) return (await endIfOutOfTime()) ?? later(view(order.status));
   // An order that could not be confirmed, and the service can be read again: it goes on as it would have (open while its time lasts, closed after)
   if (order.status === 'cant_confirm') {
     if (failed) {

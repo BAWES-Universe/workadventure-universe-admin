@@ -352,7 +352,10 @@ run('key apps, in a real database', () => {
     const form = (await openKeyForm({ ownerId: sara, connectionId: first.id })).id;
     // Neither prefix: accepting it would set the kind to nothing and quietly stop payments on pages that use this app
     const odd = `zz_${TEST_KEY.slice(8)}`;
-    await expect(submitKey({ requestId: form, ownerId: sara, key: odd, confirmChange: true }, service(404).deps)).rejects.toMatchObject({ status: 400, code: 'invalid_key' });
+    const sending = service(404);
+    await expect(submitKey({ requestId: form, ownerId: sara, key: odd, confirmChange: true }, sending.deps)).rejects.toMatchObject({ status: 400, code: 'invalid_key' });
+    // Refused before anything is sent: the check is not made for a key that is refused anyway
+    expect(sending.seen).toHaveLength(0);
     const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: first.id } });
     expect(row).toMatchObject({ keyMode: 'test', keyVersion: 1 });
     expect(readKey(row)).toBe(TEST_KEY);
@@ -723,6 +726,13 @@ run('key apps, in a real database', () => {
       await expect(readKeyForm(id, sara)).rejects.toMatchObject({ status: 410, code: 'expired' });
       await expect(submitKey({ requestId: id, ownerId: sara, key: TEST_KEY, checkNow: true }, service(404).deps)).rejects.toMatchObject({ status: 410, code: 'expired' });
       expect(await prisma.appConnection.count({ where: { ownerId: sara, name: 'ShipLink' } })).toBe(0);
+    });
+
+    it('refuses a setup whose key would be placed in a header the transport sets itself, for any spelling', async () => {
+      for (const name of ['Host', 'host', 'Content-Length', 'TRANSFER-ENCODING']) {
+        await expect(openKeyForm({ ownerId: sara, draft: { ...draft(), placement: { in: 'header', name, scheme: 'none' } } })).rejects.toMatchObject({ status: 400, code: 'invalid_definition' });
+      }
+      await expect(openKeyForm({ ownerId: sara, draft: { ...draft(), placement: { in: 'header', name: 'X-Host', scheme: 'none' } } })).resolves.toMatchObject({ id: expect.any(String) });
     });
 
     it('never puts the key on the form view', async () => {
