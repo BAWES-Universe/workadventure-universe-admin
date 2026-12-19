@@ -1107,6 +1107,130 @@ db('Pages on Discover private cases', () => {
     expect(appeal.heldRev).toMatch(new RegExp(':' + before + '$')); // the hold it read, not the one after the release
   });
 
+  // Runs the next transactions with hooks at the three places an appeal's intake reads the holds that reach the copy: right before the statement
+  // that takes the sources' rows for share, right after it, and right before the first count of a source's hold events.
+  function intakeWith(hooks: { beforeShare?: () => Promise<void>; afterShare?: () => Promise<void>; beforeCount?: () => Promise<void> }) {
+    const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    let shares = 0;
+    let counted = false;
+    return jest.spyOn(prisma, '$transaction').mockImplementation(((first: unknown, ...rest: unknown[]) => {
+      if (typeof first !== 'function') return real(first, ...rest);
+      return real(async (tx: Record<string, unknown>) => {
+        const wrapped = new Proxy(tx, {
+          get(target, key, receiver) {
+            const value = Reflect.get(target, key, receiver);
+            if (key === '$queryRaw') {
+              return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+                const share = Array.isArray(strings) && strings.join('?').includes('FOR SHARE');
+                const first = share && ++shares === 1;
+                if (first) await hooks.beforeShare?.();
+                const out = await (value as (...a: unknown[]) => Promise<unknown>).call(target, strings, ...values);
+                if (first) await hooks.afterShare?.();
+                return out;
+              };
+            }
+            if (key === 'discoverEvent') {
+              return new Proxy(value as Record<string, unknown>, {
+                get(model, method, who) {
+                  const found = Reflect.get(model, method, who);
+                  if (method !== 'count' || typeof found !== 'function') return found;
+                  return async (...args: unknown[]) => {
+                    if (!counted) {
+                      counted = true;
+                      await hooks.beforeCount?.();
+                    }
+                    return (found as (...a: unknown[]) => Promise<unknown>).apply(model, args);
+                  };
+                },
+              });
+            }
+            return value;
+          },
+        });
+        return (first as (t: unknown) => Promise<unknown>)(wrapped);
+      }, ...rest);
+    }) as never);
+  }
+  const openHolds = (source: string) => prisma.discoverHold.count({ where: { sourceId: source, releasedAt: null } });
+  async function until(done: () => Promise<boolean>, tries = 100) {
+    for (let wait = 0; wait < tries && !(await done()); wait++) await new Promise((resolve) => setTimeout(resolve, 50));
+    return done();
+  }
+
+  it('takes a source for share only when the statement returned its rows: a hold lifted and set again around it is read again, and a later lift waits', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    const pending: Array<Promise<unknown>> = [];
+    let releasedAgain = false;
+    const spy = intakeWith({
+      // The hold is lifted before the statement: it matches no row of that source
+      beforeShare: async () => {
+        pending.push(releaseHold(original.listingId, huda.id));
+        expect(await until(async () => (await openHolds(original.ref.id)) === 0)).toBe(true);
+      },
+      // ... and set again before the read that follows it: a new hold, not held by this step yet
+      afterShare: async () => {
+        await ready(original.itemId, false, new Date(Date.now() + 3_600_000));
+        pending.push(holdListing(original.listingId, 'policy', huda.id));
+        expect(await until(async () => (await openHolds(original.ref.id)) > 0)).toBe(true);
+      },
+      // The statement for the new hold has run by now (the step goes round again): this lift must wait for the appeal
+      beforeCount: async () => {
+        pending.push(releaseHold(original.listingId, huda.id));
+        releasedAgain = await until(async () => (await openHolds(original.ref.id)) === 0, 20);
+      },
+    });
+    try {
+      expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(releasedAgain).toBe(false);
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+    // events of the source: hold, lift, hold = 3 when the appeal was written (the lift that came after it is the fourth)
+    expect(appeal.heldRev).toMatch(/:3$/);
+    await Promise.allSettled(pending);
+  });
+
+  it('refuses to wait for the rows of a source that sorts below a source it already took, and answers busy', async () => {
+    const first = await page();
+    const second = await page();
+    const [low, high] = [first, second].sort((a, b) => (a.ref.id < b.ref.id ? -1 : 1));
+    const copy = await page(false, low.ref.id);
+    await prisma.artifact.update({ where: { id: copy.ref.id }, data: { copyAncestors: [low.ref.id, high.ref.id] } });
+    expect(await holdListing(high.listingId, 'policy', huda.id)).toBe(true);
+    const pending: Array<Promise<unknown>> = [];
+    const spy = intakeWith({
+      // Before the rows are taken, the lower source is held as well: the step has only taken the higher one when it sees it
+      beforeShare: async () => {
+        pending.push(holdListing(low.listingId, 'policy', huda.id));
+        expect(await until(async () => (await openHolds(low.ref.id)) > 0)).toBe(true);
+      },
+    });
+    let status: number;
+    try {
+      status = (await review(game({ itemId: copy.itemId }, omar))).status;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(status).toBe(409);
+    expect(await prisma.discoverCase.count({ where: { itemId: copy.itemId } })).toBe(0);
+    await Promise.allSettled(pending);
+  });
+
+  it('opens no case for a listing that is only held back by how it was copied, and tells the maker why', async () => {
+    const copy = await page();
+    await prisma.artifact.update({ where: { id: copy.ref.id }, data: { copyAncestors: Array.from({ length: 101 }, () => randomUUID()) } });
+    expect(await discoverStatus(copy.ref)).toMatchObject({ held: true, state: 'needs_changes' });
+    warn.mockClear();
+    const response = await review(game({ itemId: copy.itemId }, sara));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'not_reviewable', message: expect.stringContaining('too long') });
+    expect(await prisma.discoverCase.count({ where: { itemId: copy.itemId } })).toBe(0);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {
     const sources = [];
     for (let index = 0; index < 6; index++) sources.push(await page());

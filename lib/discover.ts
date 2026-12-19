@@ -1235,17 +1235,25 @@ export async function reviewableListing(tx: Db, itemId: string, ownerId: string)
   // replacing the hold that reaches it, so the rows of the sources are taken for share (the order every release takes them for update in, so
   // none can be lifted or replaced until this step ends), and the hold is read again under them. A source that turned up between the two reads
   // is taken too, and the step reads once more.
+  // A source counts as taken only when the share statement returned a row of it (a hold lifted before the statement matches nothing, and a hold
+  // set again after it is a new one that is not held yet), and the sources are taken in id order: one that sorts below a source already taken
+  // is not waited for (that would be the inverse of the order every release takes them in), the request is refused to be asked again.
   const taken = new Set<string>();
   let reaching = await reachingHolds(tx, ref);
   for (let round = 0; ; round++) {
-    const sources = [...new Set(reaching.rows.map((row) => row.sourceId))];
-    if (sources.every((source) => taken.has(source))) break;
-    if (round >= 5) throw new DiscoverError('busy', 409, 'The holds that reach this item are changing. Try again.');
-    sources.forEach((source) => taken.add(source));
-    await tx.$queryRaw`SELECT 1 FROM "discover_holds" WHERE "source_id" = ANY(${[...taken]}) AND "released_at" IS NULL ORDER BY "source_id", "kind", "key" FOR SHARE`;
+    const missing = [...new Set(reaching.rows.map((row) => row.sourceId))].filter((source) => !taken.has(source)).sort();
+    if (!missing.length) break;
+    const busy = new DiscoverError('busy', 409, 'The holds that reach this item are changing. Try again.');
+    const highest = [...taken].sort().pop();
+    if (round >= 5 || (highest !== undefined && missing[0] < highest)) throw busy;
+    const locked = await tx.$queryRaw<Array<{ source_id: string }>>`SELECT "source_id" FROM "discover_holds" WHERE "source_id" = ANY(${missing}) AND "released_at" IS NULL ORDER BY "source_id", "kind", "key" FOR SHARE`;
+    locked.forEach((row) => taken.add(row.source_id));
     reaching = await reachingHolds(tx, ref);
   }
   if (!item.universeHold && !heldBy(reaching)) return null;
+  // A listing held back only because of how it was copied (a chain longer than the limit, no hold of anybody on it) has nothing a review could
+  // lift: no case is made and nobody is paged. The maker is told why.
+  if (!item.universeHold && reaching.rows.length === 0) throw new DiscoverError('not_reviewable', 409, 'This App cannot be listed because the chain of copies it comes from is too long. A review cannot change that.');
   const listing = await tx.discoverListing.findFirst({ where: { itemId }, orderBy: { updatedAt: 'desc' }, select: { id: true } });
   return listing ? { listingId: listing.id, revision: await holdRevision(tx, itemId, reaching) } : null;
 }
