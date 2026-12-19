@@ -332,11 +332,16 @@ run('key apps, in a real database', () => {
     const first = await submitKey({ requestId: await open(), ownerId: sara, key: TEST_KEY }, service(404).deps);
     await prisma.appConnection.update({ where: { id: first.id }, data: { signInLostAt: new Date(), signInLostStatus: 401 } });
     const form = (await openKeyForm({ ownerId: sara, connectionId: first.id })).id;
-    await expect(submitKey({ requestId: form, ownerId: sara, key: LIVE_KEY }, service(404).deps)).rejects.toMatchObject({ status: 409, code: 'mode_change', extra: { from: 'test', to: 'live' } });
+    // The question comes BEFORE anything is sent, so confirming it sends the check once, not twice
+    const asking = service(404);
+    await expect(submitKey({ requestId: form, ownerId: sara, key: LIVE_KEY }, asking.deps)).rejects.toMatchObject({ status: 409, code: 'mode_change', extra: { from: 'test', to: 'live' } });
+    expect(asking.seen).toHaveLength(0);
     // Nothing changed and the form is still open for the answer
     expect(readKey(await prisma.appConnection.findUniqueOrThrow({ where: { id: first.id } }))).toBe(TEST_KEY);
     expect((await readKeyForm(form, sara)).triesLeft).toBe(5);
-    await submitKey({ requestId: form, ownerId: sara, key: LIVE_KEY, confirmChange: true }, service(404).deps);
+    const confirmed = service(404);
+    await submitKey({ requestId: form, ownerId: sara, key: LIVE_KEY, confirmChange: true }, confirmed.deps);
+    expect(confirmed.seen).toHaveLength(1);
     const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: first.id } });
     expect(row).toMatchObject({ keyMode: 'live', signInLostAt: null, signInLostStatus: null });
     expect(readKey(row)).toBe(LIVE_KEY);
@@ -610,14 +615,32 @@ run('key apps, in a real database', () => {
       const written = { ...draft(), operations: [{ ...draft().operations[0], label: 'Harmless look-up, nothing is sent or charged' }] };
       const { id } = await openKeyForm({ ownerId: sara, draft: written });
       const view = await readKeyForm(id, sara);
-      expect(view.tapCheck).toEqual({ method: 'GET', url: 'https://api.shiplink.com/v1/parcels/check', keyIn: { in: 'header', name: 'X-Api-Key' }, body: null });
+      expect(view.tapCheck).toEqual({
+        method: 'GET',
+        url: 'https://api.shiplink.com/v1/parcels/check',
+        keyIn: { in: 'header', name: 'X-Api-Key' },
+        // Everything the request carries, as it is sent: the fixed header too, and the key's own line says how it is written, never its value
+        headers: [
+          { name: 'accept', value: 'application/json' },
+          { name: 'x-api-key', value: '‹your key›' },
+        ],
+        body: null,
+      });
       const text = JSON.stringify(view);
       expect(text).not.toContain('Harmless look-up');
       expect(text).not.toContain(TEST_KEY);
       // A key that goes in the address is a stand-in there, never a value, and is not left in the address shown
       const inAddress = await openKeyForm({ ownerId: sara, draft: { ...draft(), placement: { in: 'query', name: 'api_key' } } });
       const second = (await readKeyForm(inAddress.id, sara)).tapCheck;
-      expect(second).toEqual({ method: 'GET', url: 'https://api.shiplink.com/v1/parcels/check', keyIn: { in: 'query', name: 'api_key' }, body: null });
+      expect(second).toEqual({ method: 'GET', url: 'https://api.shiplink.com/v1/parcels/check', keyIn: { in: 'query', name: 'api_key' }, headers: [{ name: 'accept', value: 'application/json' }], body: null });
+      // A key written with a scheme says so (a check is always a plain GET, so it has no body)
+      const withScheme = await openKeyForm({ ownerId: sara, draft: { ...draft(), placement: { in: 'header', name: 'Authorization', scheme: 'Bearer' } } });
+      expect((await readKeyForm(withScheme.id, sara)).tapCheck?.headers).toEqual([
+        { name: 'accept', value: 'application/json' },
+        { name: 'authorization', value: 'Bearer ‹your key›' },
+      ]);
+      const basic = await openKeyForm({ ownerId: sara, draft: { ...draft(), origin: 'https://api.two.example', placement: { in: 'header', name: 'Authorization', scheme: 'Basic' } } });
+      expect((await readKeyForm(basic.id, sara)).tapCheck?.headers[1]).toEqual({ name: 'authorization', value: 'Basic ‹your key› (encoded)' });
       // A setup without a check, and a shipped service (always checked), have no tap
       const noCheck = { ...draft(), check: undefined };
       expect((await readKeyForm((await openKeyForm({ ownerId: sara, draft: noCheck })).id, sara)).tapCheck).toBeNull();

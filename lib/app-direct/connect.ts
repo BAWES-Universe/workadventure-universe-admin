@@ -56,7 +56,7 @@ export interface KeyFormView {
    * It is sent only when the owner taps for it (`submitKey` with `checkNow`); Save alone sends nothing. Built by the form from the setup's data, never
    * the Brick's own description of it, and it never holds the key (a placeholder stands where the key goes). Null for a shipped service (always checked) and for a setup with no check.
    */
-  tapCheck: { method: string; url: string; keyIn: { in: 'header' | 'query'; name: string }; body: string | null } | null;
+  tapCheck: { method: string; url: string; keyIn: { in: 'header' | 'query'; name: string }; headers: { name: string; value: string }[]; body: string | null } | null;
   /**
    * Set when the service can take a payment for a page: where buyers are sent to pay, and the answers of the service that count as
    * paid. Shown for every setup, shipped or a Brick's draft, because confirming the form is what lets pages of this person take payments.
@@ -239,6 +239,7 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
 }
 
 const KEY_STAND_IN = 'YOUR-KEY';
+const KEY_SHOWN = '‹your key›';
 
 /** The exact request of a setup's own check, with a stand-in where the key goes; null when it has no check or the check cannot be built. */
 function tapCheckOf(definition: Definition): KeyFormView['tapCheck'] {
@@ -248,7 +249,14 @@ function tapCheckOf(definition: Definition): KeyFormView['tapCheck'] {
     const url = new URL(built.url);
     // Where the key goes is said as data (the form words it), and the key's stand-in is taken out of the address shown
     if (definition.placement.in === 'query') url.searchParams.delete(definition.placement.name);
-    return { method: built.method, url: url.toString(), keyIn: { in: definition.placement.in, name: definition.placement.name }, body: built.body ?? null };
+    // Every header the request carries, as it is sent (the fixed ones too), with the key's own line saying how the key is written (never its value)
+    const keyHeader = definition.placement.in === 'header' ? definition.placement.name.toLowerCase() : null;
+    const scheme = definition.placement.in === 'header' ? definition.placement.scheme : 'none';
+    const headers = Object.entries(built.headers).map(([name, value]) => ({
+      name,
+      value: name === keyHeader ? (scheme === 'Bearer' ? `Bearer ${KEY_SHOWN}` : scheme === 'Basic' ? `Basic ${KEY_SHOWN} (encoded)` : KEY_SHOWN) : value,
+    }));
+    return { method: built.method, url: url.toString(), keyIn: { in: definition.placement.in, name: definition.placement.name }, headers, body: built.body ?? null };
   } catch {
     return null;
   }
@@ -279,6 +287,18 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   if (!looksLikeAKey(typed)) throw new KeyFormError(400, 'invalid_key', 'That does not look like a key');
   const key = typed;
   const definition = readDefinition(row);
+  const mode = keyMode(definition, key);
+
+  // A switch between a test key and a real one is asked BEFORE anything is sent, so confirming it never sends the check a second time. The same test is made again
+  // under the lock below (the answer there is the one that counts); this read only spares the owner a request they have not yet agreed to
+  if (mode) {
+    const earlier = row.connectionId
+      ? await prisma.appConnection.findFirst({ where: { id: row.connectionId, ownerId: input.ownerId, kind: 'direct' }, select: { keyMode: true } })
+      : await findExisting(input.ownerId, definition);
+    if (earlier?.keyMode && earlier.keyMode !== mode && !input.confirmChange) {
+      throw new KeyFormError(409, 'mode_change', earlier.keyMode === 'test' ? 'This switches from a test key to a real one' : 'This switches from a real key to a test one', { from: earlier.keyMode, to: mode });
+    }
+  }
 
   // Prove the key with the definition's own non-changing request. A key the service refuses costs a try.
   // Always for a shipped service, whose check we tested ourselves. A setup a Brick wrote describes its own check, so nothing is sent on Save for it unless the
@@ -342,7 +362,6 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
     if (status >= 500) throw new KeyFormError(502, 'unreachable', 'The service could not be reached');
   }
 
-  const mode = keyMode(definition, key);
   const encrypted = encryptApiKey(key);
   const tail = lastFour(key);
 
