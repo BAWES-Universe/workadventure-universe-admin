@@ -20,7 +20,9 @@ const MAX_PENDING = 2048;
 
 // Volume limits. Opening a page (/a/:id, or a window in the game) is something anyone can script, so what it can write is bounded, in the
 // database, so every Orbit process shares the one budget. These bound rows; they are not rate limits on the page, which always opens.
-//  - OPEN_ROWS_PER_MINUTE: opening rows, per App version, in any one minute. The surplus is simply not stored (PostHog still counts the open).
+//  - OPEN_ROWS_PER_MINUTE: opening rows, per App version, in each clock (UTC) minute. The surplus is simply not stored (PostHog still counts the open).
+//    It is a bucket, not a sliding window, so a late-committing write cannot make a 121st row in its minute; across a boundary up to twice the
+//    number can be stored in a short interval (documented in docs/analytics/artifacts.md; change both together).
 //  - ANONYMOUS_RENDERS_PER_MINUTE: guest renders, per App version, in any one minute. A guest has no identity to limit, so the App is the key.
 //  - One verified render per account per App version per hour: more of them from the same account says nothing new about
 //    how many different people saw the App, and each one would move the App's "last verified render" time.

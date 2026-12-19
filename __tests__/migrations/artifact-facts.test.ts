@@ -76,6 +76,14 @@ describe('Apps on a migrated database with no PostHog key', () => {
     expect(report.limits.outOfOrder).toEqual({ impressions: OPEN_ROWS_PER_MINUTE, receipt: false, secondPath: OPEN_ROWS_PER_MINUTE, nextMinute: 1 });
   });
 
+  it('states in the operating contract that the opening budget is a clock-minute bucket and what that allows across a boundary', () => {
+    const doc = readFileSync(path.join(__dirname, '../../docs/analytics/artifacts.md'), 'utf8');
+    expect(doc).toContain(`At most ${OPEN_ROWS_PER_MINUTE} opening rows per App version in each clock minute`);
+    expect(doc).toContain(`up to ${OPEN_ROWS_PER_MINUTE * 2} opening rows in a short interval`);
+    expect(doc).toContain('cannot make a 121st row');
+    expect(doc).not.toContain('in any one minute, whether a page load');
+  });
+
   it('keeps one save fact per member and App version however often they save it again, inside the minute\'s budget', () => {
     expect(report.limits.saved).toEqual({ afterRepeats: 1, twoMembers: 2, anotherVersion: 1, template: 1, minuteBudget: OPEN_ROWS_PER_MINUTE });
   });
