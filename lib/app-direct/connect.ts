@@ -4,7 +4,9 @@ import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { catalogDefinition } from '@/lib/app-direct/catalog';
-import { definitionSchema, hashDefinition, keyMode, normalizeOrigin, siteOf, type Definition } from '@/lib/app-direct/definition';
+import { getDomain } from 'tldts';
+import { finishConnectionNotices } from '@/lib/tool-signin';
+import { definitionSchema, hashDefinition, hashFormDefinition, keyMode, normalizeOrigin, type Definition } from '@/lib/app-direct/definition';
 import { GuardError, guardedRequest, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, RequestError } from '@/lib/app-direct/request';
 import { lastFour, scrubSecret } from '@/lib/app-direct/scrub';
@@ -50,6 +52,12 @@ export interface KeyFormView {
   /** What the form will do to prove the key ("Looks up one payment"), or null when nothing is checked. */
   check: string | null;
   /**
+   * A setup a Brick wrote with a check of its own: the exact request the form would send to prove the key, shown so the owner can choose to send it.
+   * It is sent only when the owner taps for it (`submitKey` with `checkNow`); Save alone sends nothing. Built by the form from the setup's data, never
+   * the Brick's own description of it, and it never holds the key (a placeholder stands where the key goes). Null for a shipped service (always checked) and for a setup with no check.
+   */
+  tapCheck: { method: string; url: string; keyIn: { in: 'header' | 'query'; name: string }; headers: { name: string; value: string }[]; body: string | null } | null;
+  /**
    * Set when the service can take a payment for a page: where buyers are sent to pay, and the answers of the service that count as
    * paid. Shown for every setup, shipped or a Brick's draft, because confirming the form is what lets pages of this person take payments.
    */
@@ -74,15 +82,35 @@ export function parseDraft(raw: unknown): Definition {
   if (Array.isArray(object.operations)) object.operations = object.operations.map((operation) => (operation && typeof operation === 'object' ? { ...(operation as object), verified: false } : operation));
   const parsed = definitionSchema.safeParse(object);
   if (!parsed.success) throw new KeyFormError(400, 'invalid_definition', 'The setup is not valid', { issues: parsed.error.issues.slice(0, 5).map((issue) => `${issue.path.join('.')}: ${issue.message}`) });
+  refuseReservedPlacement(parsed.data);
   return parsed.data;
 }
 
-/** The host a source link names, or null. */
-function sourceHost(source: string | null | undefined): string | null {
-  if (!source) return null;
+/**
+ * The transport sets some headers itself (and drops what a request says for them), so a key placed there would never be sent: such a setup is refused, so what the form shows
+ * and what is sent agree. It is read for a setup a Brick wrote wherever one is opened or used (a draft, a replacement of a stored one, a save), so a setup stored before this rule
+ * existed cannot be saved without a check and then never send its key.
+ */
+function refuseReservedPlacement(definition: Definition): void {
+  if (definition.service === 'custom' && definition.placement.in === 'header' && TRANSPORT_HEADERS.includes(definition.placement.name.toLowerCase())) {
+    throw new KeyFormError(400, 'invalid_definition', 'The setup is not valid', { issues: ['placement.name: The transport sets this header, so it cannot carry the key'] });
+  }
+}
+
+/**
+ * A "where do I find it" link a Brick wrote is shown for its setup only when it is a secure link on the site the key is sent to: a link elsewhere
+ * is the Brick's word, and the person reading the form takes it for the form's own. "Site" is the registrable domain from the public suffix list
+ * with its private part (github.io, s3.amazonaws.com, blogspot.com, ...), so one tenant of a shared host is never the site of another.
+ */
+function helpLinkOnTheSite(helpUrl: string | undefined, host: string): string | null {
+  if (!helpUrl || !host) return null;
   try {
-    const url = new URL(source);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.hostname.toLowerCase() : null;
+    const url = new URL(helpUrl);
+    const there = url.hostname.toLowerCase();
+    if (url.protocol !== 'https:' || url.username || url.password) return null;
+    if (there === host) return helpUrl;
+    const site = getDomain(host, { allowPrivateDomains: true });
+    return site && getDomain(there, { allowPrivateDomains: true }) === site ? helpUrl : null;
   } catch {
     return null;
   }
@@ -111,6 +139,7 @@ export async function openKeyForm(input: OpenKeyForm): Promise<{ id: string; rep
     definition = definitionSchema.parse(existing.definition);
     const fresh = definition.service === 'custom' ? null : catalogDefinition(definition.service);
     if (fresh) definition = fresh;
+    refuseReservedPlacement(definition);
   } else if (input.service) {
     const shipped = catalogDefinition(input.service);
     if (!shipped) throw new KeyFormError(404, 'unknown_service', 'App not found');
@@ -132,7 +161,7 @@ export async function openKeyForm(input: OpenKeyForm): Promise<{ id: string; rep
       botId: input.botId ?? null,
       connectionId,
       definition: definition as object,
-      definitionHash: hashDefinition(definition),
+      definitionHash: hashFormDefinition(definition),
       source,
       expiresAt: new Date(Date.now() + limits.keyFormMinutes * 60_000),
     },
@@ -151,7 +180,11 @@ async function findExisting(ownerId: string, definition: Definition, db: Pick<ty
 
 function readDefinition(row: { definition: unknown; definitionHash: string }): Definition {
   const parsed = definitionSchema.safeParse(row.definition);
-  if (!parsed.success || hashDefinition(parsed.data) !== row.definitionHash) throw new KeyFormError(410, 'expired', 'This form is no longer valid');
+  // A form of a setup a Brick wrote carries its own hash (`hashFormDefinition`), and only that one is read: a form opened before it existed (which a version that
+  // still runs a check on Save could take, and which this version would show without that check) is no longer valid, so what is shown and what Save does are
+  // never from two versions. The owner opens the form again
+  if (!parsed.success || hashFormDefinition(parsed.data) !== row.definitionHash) throw new KeyFormError(410, 'expired', 'This form is no longer valid');
+  refuseReservedPlacement(parsed.data);
   return parsed.data;
 }
 
@@ -189,8 +222,9 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
   const host = origin.ok ? origin.host : '';
   const readable = domainToUnicode(host);
   const custom = definition.service === 'custom';
-  const from = sourceHost(row.source);
-  const checkOperation = definition.check ? definition.operations.find((operation) => operation.id === definition.check?.operation) : null;
+  // A setup a Brick wrote from docs is not checked on Save unless the owner taps for it (see submitKey), so the form does not describe a check for it in the Brick's words:
+  // it shows the exact request instead (`tapCheck`)
+  const checkOperation = definition.check && !custom ? definition.operations.find((operation) => operation.id === definition.check?.operation) : null;
   const replacing = row.connectionId ? await prisma.appConnection.findFirst({ where: { id: row.connectionId, ownerId }, select: { keyLast4: true, keyMode: true } }) : null;
   return {
     id: row.id,
@@ -198,19 +232,49 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
     name: definition.name,
     short: definition.short,
     keyLabel: `${definition.short} key`,
-    keyHint: definition.keyHint ?? null,
-    helpUrl: definition.helpUrl ?? null,
+    // What a Brick wrote as a hint or a link is not the form's own word, so a setup a Brick wrote shows no hint, and a link only on the site the key goes to
+    keyHint: custom ? null : (definition.keyHint ?? null),
+    helpUrl: custom ? helpLinkOnTheSite(definition.helpUrl, host) : (definition.helpUrl ?? null),
     host,
     hostReadable: readable && readable !== host ? readable : null,
-    source: custom ? (from ?? null) : null,
-    differentSite: custom && !!from && siteOf(from) !== siteOf(host),
+    // The address a Brick names as its source is the Brick's own words: nothing here records that the page was read, so it is not shown as fact.
+    // The form shows where the key will be sent instead (the part the owner can rely on).
+    source: null,
+    differentSite: false,
     check: checkOperation ? checkOperation.label : null,
-    payments: definition.payment ? { checkoutHosts: definition.payment.checkoutHosts, paidWhen: definition.payment.lookup.successStates, testAndLive: !!definition.modes } : null,
+    tapCheck: custom ? tapCheckOf(definition) : null,
+    // Where buyers pay and what counts as paid are the Brick's claim for a setup it wrote; the form does not state them as fact
+    payments: definition.payment && !custom ? { checkoutHosts: definition.payment.checkoutHosts, paidWhen: definition.payment.lookup.successStates, testAndLive: !!definition.modes } : null,
     replacing: replacing ? { keyLast4: replacing.keyLast4, mode: replacing.keyMode } : null,
     triesLeft: Math.max(0, limits.keyTries - usedTries(row, lapseCutoff(limits.keyCallSeconds))),
     checkInProgress: checkIsRunning(row, limits.keyTries, lapseCutoff(limits.keyCallSeconds)),
     expiresAt: row.expiresAt,
   };
+}
+
+const KEY_STAND_IN = 'YOUR-KEY';
+const TRANSPORT_HEADERS = ['host', 'content-length', 'transfer-encoding'];
+const KEY_SHOWN = '‹your key›';
+
+/** The exact request of a setup's own check, with a stand-in where the key goes; null when it has no check or the check cannot be built. */
+function tapCheckOf(definition: Definition): KeyFormView['tapCheck'] {
+  if (!definition.check) return null;
+  try {
+    const built = buildRequest(definition, definition.check.operation, definition.check.arguments, KEY_STAND_IN);
+    const url = new URL(built.url);
+    // Where the key goes is said as data (the form words it), and the key's stand-in is taken out of the address shown
+    if (definition.placement.in === 'query') url.searchParams.delete(definition.placement.name);
+    // Every header the request carries, as it is sent (the fixed ones too), with the key's own line saying how the key is written (never its value)
+    const keyHeader = definition.placement.in === 'header' ? definition.placement.name.toLowerCase() : null;
+    const scheme = definition.placement.in === 'header' ? definition.placement.scheme : 'none';
+    const headers = Object.entries(built.headers).map(([name, value]) => ({
+      name,
+      value: name === keyHeader ? (scheme === 'Bearer' ? `Bearer ${KEY_SHOWN}` : scheme === 'Basic' ? `Basic ${KEY_SHOWN} (encoded)` : KEY_SHOWN) : value,
+    }));
+    return { method: built.method, url: url.toString(), keyIn: { in: definition.placement.in, name: definition.placement.name }, headers, body: built.body ?? null };
+  } catch {
+    return null;
+  }
 }
 
 export interface KeyConnected {
@@ -220,11 +284,12 @@ export interface KeyConnected {
 }
 
 /**
- * The key is typed. Checked with the definition's own look-up (never a charge or a send), then stored encrypted. Replacing is
- * atomic: the new key is checked first, and the old one stops being used in the same step the new one starts. Switching between
- * a test and a real key asks first (`mode_change`, sent again with `confirmChange`).
+ * The key is typed. For a shipped service it is checked with the service's own tested look-up (never a charge or a send), then stored encrypted. For
+ * a setup a Brick wrote nothing is sent on Save unless the owner taps for the check the form showed (`checkNow`): otherwise the key is stored as typed, and Save success says only that it was stored (a service that refuses it
+ * is found on its first use, `runKeyApp`). Replacing is atomic: a shipped service's new key is checked first, and the old one stops being used in the
+ * same step the new one starts. Switching between a test and a real key asks first (`mode_change`, sent again with `confirmChange`).
  */
-export async function submitKey(input: { requestId: string; ownerId: string; key: unknown; confirmChange?: boolean }, deps: GuardDeps = {}): Promise<KeyConnected> {
+export async function submitKey(input: { requestId: string; ownerId: string; key: unknown; confirmChange?: boolean; checkNow?: boolean }, deps: GuardDeps = {}): Promise<KeyConnected> {
   const row = await prisma.appKeyRequest.findFirst({ where: { id: input.requestId, ownerId: input.ownerId } });
   if (!row) throw new KeyFormError(404, 'not_found', 'Form not found');
   if (row.usedAt) throw new KeyFormError(410, 'used', 'This form was already used');
@@ -237,9 +302,23 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   if (!looksLikeAKey(typed)) throw new KeyFormError(400, 'invalid_key', 'That does not look like a key');
   const key = typed;
   const definition = readDefinition(row);
+  const mode = keyMode(definition, key);
+
+  // What the replaced key is (a test or a real one) is settled BEFORE anything is sent: a key whose kind cannot be told, for an app that told the two apart, is refused, and a switch between
+  // a test key and a real one is asked, so confirming it never sends the check a second time. The same tests are made again under the lock below (that answer is the one that counts);
+  // this read only spares the owner a request they have not agreed to
+  const earlier = row.connectionId
+    ? await prisma.appConnection.findFirst({ where: { id: row.connectionId, ownerId: input.ownerId, kind: 'direct' }, select: { keyMode: true } })
+    : await findExisting(input.ownerId, definition);
+  if (earlier?.keyMode && !mode) throw new KeyFormError(400, 'invalid_key', 'This key does not start like a test key or a real key for this app');
+  if (earlier?.keyMode && mode && earlier.keyMode !== mode && !input.confirmChange) {
+    throw new KeyFormError(409, 'mode_change', earlier.keyMode === 'test' ? 'This switches from a test key to a real one' : 'This switches from a real key to a test one', { from: earlier.keyMode, to: mode });
+  }
 
   // Prove the key with the definition's own non-changing request. A key the service refuses costs a try.
-  if (definition.check) {
+  // Always for a shipped service, whose check we tested ourselves. A setup a Brick wrote describes its own check, so nothing is sent on Save for it unless the
+  // owner taps for the check (`checkNow`), after the form showed the exact request (`tapCheck`): its operations still wait for the owner's confirmation before they run (policy.ts).
+  if (definition.check && (definition.service !== 'custom' || input.checkNow === true)) {
     // A try is reserved BEFORE the service is asked, in one step that also holds the limit: keys sent at the same moment cannot all pass
     // a count that none of them has added to yet. It becomes a used try only when the service refuses the key, and is given back when it
     // does not. A reservation that is never released (the database failed at that moment, or the process stopped) is a try whose outcome
@@ -298,11 +377,12 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
     if (status >= 500) throw new KeyFormError(502, 'unreachable', 'The service could not be reached');
   }
 
-  const mode = keyMode(definition, key);
   const encrypted = encryptApiKey(key);
   const tail = lastFour(key);
 
+  let replaced = false;
   const connected = await prisma.$transaction(async (tx) => {
+    replaced = false;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`direct-key:${input.ownerId}:${definition.service}:${definition.origin}`}, 0))`;
     // One use of the form, whatever happens next: a second submit at the same moment finds it used
     const taken = await tx.appKeyRequest.updateMany({ where: { id: row.id, usedAt: null, expiresAt: { gt: new Date() } }, data: { usedAt: new Date() } });
@@ -328,15 +408,20 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
           keyLast4: tail,
           keyMode: mode,
           keyVersion: { increment: 1 },
-          // A new key that works ends "Key stopped working" for every Brick at once
+          // A new key ends "Key stopped working" for every Brick at once, so that it is offered again and can be used. A setup a Brick wrote is not tried on
+          // Save: a key its service refuses on first use marks the App again, as a shipped one does
           signInLostAt: null,
           signInLostStatus: null,
           noAnswerAt: null,
+          // The cards of a stopped key are finished below, for every replacement: a refusal that was written after this was read (a call made with the old key)
+          // may have made one, and what was read before the update says nothing about it
+          noticesPendingAt: new Date(),
           reconnectedAt: new Date(),
           // The new key has not worked yet: what the old one did says nothing about it
           lastWorkedAt: null,
         },
       });
+      replaced = true;
       return { id: updated.id, name: updated.name, created: false };
     }
     const created = await tx.appConnection.create({
@@ -360,6 +445,8 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   }, { maxWait: 10_000, timeout: 30_000 });
   // Available to all the owner's Bricks as soon as it is connected (default access); a replaced key changes nobody's grants
   if (connected.created) await grantKeyAppToBricks(input.ownerId, { id: connected.id, name: connected.name });
+  // A new key ends "Key stopped working": the cards of every Brick that uses the App follow. One that cannot be finished now is finished by the next report
+  if (replaced) await finishConnectionNotices(connected.id).catch(() => undefined);
   return connected;
 }
 

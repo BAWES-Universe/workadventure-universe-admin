@@ -309,11 +309,13 @@ export async function reportKeyWorked(connectionId: string, keyVersion: number, 
  * a service still down when it is tried again starts a new while. Never over a refused key, and never for a call that started before the key
  * was replaced or before a call that worked. Never throws.
  */
-export async function reportKeyNoAnswer(connectionId: string, at: Date): Promise<void> {
+export async function reportKeyNoAnswer(connectionId: string, at: Date, onlyKeyVersion?: number): Promise<void> {
   await prisma.appConnection
     .updateMany({
       where: {
         id: connectionId,
+        // The key the call used: a service that did not answer an older key's call says nothing about the key that replaced it
+        ...(onlyKeyVersion === undefined ? {} : { keyVersion: onlyKeyVersion }),
         kind: 'direct',
         signInLostAt: null,
         OR: [{ noAnswerAt: null }, { noAnswerAt: { lt: new Date(at.getTime() - KEY_NO_ANSWER_HOLDS_MS) } }],
@@ -336,24 +338,24 @@ export async function reportConnectionSignIn(connectionId: string, report: ToolS
 async function applyConnectionReport(connectionId: string, report: ToolSignInReport, at: Date, onlyKeyVersion?: number): Promise<{ changed: boolean }> {
   // A failure is old news when the tool was connected again, or a call with the current key worked, after it was seen
   const afterLastReconnect = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: at } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }] };
+  // A report that names the key it was made with is about that key only: a refusal for a key that was replaced since is old news for its successor
+  const ofKey = onlyKeyVersion === undefined ? {} : { keyVersion: onlyKeyVersion };
 
   if (report.state === 'expired') {
     const result = await prisma.appConnection.updateMany({
-      where: { id: connectionId, signInLostAt: null, ...afterLastReconnect },
+      where: { id: connectionId, ...ofKey, signInLostAt: null, ...afterLastReconnect },
       data: { signInLostAt: at, signInLostStatus: report.status ?? null, noAnswerAt: null, noticesPendingAt: new Date() },
     });
     return { changed: result.count === 1 };
   }
   if (report.state === 'no-answer') {
     const result = await prisma.appConnection.updateMany({
-      where: { id: connectionId, signInLostAt: null, noAnswerAt: null, ...afterLastReconnect },
+      where: { id: connectionId, ...ofKey, signInLostAt: null, noAnswerAt: null, ...afterLastReconnect },
       data: { noAnswerAt: at },
     });
     return { changed: result.count === 1 };
   }
-  // A success of one key says nothing about another: when it names the key it used, only that key's connection is written (the owner
-  // may have replaced it, and the new key may have a refusal of its own, since the success was read)
-  const ofKey = onlyKeyVersion === undefined ? {} : { keyVersion: onlyKeyVersion };
+  // A success of one key says nothing about another (see `ofKey` above): the owner may have replaced it, and the new key may have a refusal of its own, since the success was read
   await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: at } }] }, data: { reconnectedAt: at } });
   // A key that worked is written down as such, so a refusal seen before it that reports after it is old news
   if (onlyKeyVersion !== undefined) await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }, data: { lastWorkedAt: at } });

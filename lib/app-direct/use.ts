@@ -3,8 +3,8 @@ import { getBrickLimits } from '@/lib/bot-limits';
 import { checkAppUse, type AppUseVerdict } from '@/lib/app-connections';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
-import { reportKeyNoAnswer, reportKeyWorked, reportToolSignIn } from '@/lib/tool-signin';
-import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-direct/definition';
+import { reportConnectionSignIn, reportKeyNoAnswer, reportKeyWorked } from '@/lib/tool-signin';
+import { definitionSchema, hashDefinition, isDeclaredRefusal, type Definition } from '@/lib/app-direct/definition';
 import { operationViews, headingOf, type KeyAppOperationView } from '@/lib/app-direct/describe';
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
@@ -138,7 +138,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     // A service that did not answer is written on the App (cleared by the next good call, reportKeyWorked): a down own copy then no longer counts
     // as working for a while (lib/app-same.ts ownCopyWorks, KEY_NO_ANSWER_HOLDS_MS), so the ready-made copy of the same App is the Brick's way
     // meanwhile, never neither; after that while the own copy is tried again
-    if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt);
+    if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt, connection.keyVersion);
     if (error instanceof GuardError) return { status: 'unavailable' };
     throw error;
   }
@@ -147,11 +147,15 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     await finish(input, 'failed', answer.status);
     return { status: 'unavailable' };
   }
-  const rejected = answer.status === 401 || answer.status === 403;
+  // A setup a Brick wrote is not tried on Save, so the statuses it declares as "not this key" are read here, for the one operation it named as its
+  // check and only for it: any other operation's failure is an ordinary failure, never a stopped key (see isDeclaredRefusal)
+  const declaredRefusal = isDeclaredRefusal(definition, operation.id, answer.status);
+  const rejected = answer.status === 401 || answer.status === 403 || declaredRefusal;
   if (rejected) {
     await finish(input, 'rejected', answer.status);
     // "Key stopped working": one place, for every Brick that uses it, cleared by a new key or a good call
-    await reportToolSignIn(input.botId, input.serverId, { state: 'expired', status: answer.status, at: startedAt }).catch(() => undefined);
+    // For the key this call used: a refusal for a key that was replaced while the call was on its way is old news and never stops its successor
+    await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status, at: startedAt }, startedAt, connection.keyVersion).catch(() => undefined);
     return { status: 'key_rejected', httpStatus: answer.status };
   }
   const ok = answer.status >= 200 && answer.status < 300;
