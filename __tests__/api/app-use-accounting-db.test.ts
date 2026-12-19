@@ -1,11 +1,23 @@
 /** Synthetic reservations in a migrated throwaway database. Never contacts an App. */
+jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), getClient: jest.fn(), flush: jest.fn() }));
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => ({ id: 'admin', email: 'admin@example.com' })) }));
+jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: jest.fn(() => true) }));
+
+import * as Sentry from '@sentry/nextjs';
+import { NextRequest } from 'next/server';
+import { GET as instantAnswer } from '@/app/api/admin/instant/route';
 import { randomUUID } from 'node:crypto';
 import type { AppSetting, Prisma } from '@prisma/client';
 import type { InstantLog } from '@/lib/app-adapter/types';
 import { checkPendingAppReceipts, finishOwnAppUse, reconcileAppUse, recordAppOutcome, repairAppResolutions, reserveOwnAppUse } from '@/lib/app-use-accounting';
+import { alertReceiptCollisions, collisionActivityIdOf, givenBackAgainActivity, receiptCollisionCount, recordReceiptCollision } from '@/lib/app-use-collisions';
 import { appUseHasRoom, recordAppUseWithinCap } from '@/lib/app-use-cap';
+import type { InstantFunds } from '@/lib/instant/funds';
+import { sweepInstant } from '@/lib/instant/sweep';
 import { prisma } from '@/lib/db';
 import { recordMeterEvent } from '@/lib/meter';
+import { APP_RECEIPT_SHARED_NOTE, APP_RECEIPT_SHARED_TITLE } from '@/lib/task-receipt-words';
+import { activityFor } from '@/lib/task-receipts';
 import type { MeterEventInput } from '@/lib/meter-values';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -35,6 +47,7 @@ run('App reservations, receipts and allowance releases', () => {
   });
   afterEach(async () => {
     const where = { eventId: { startsWith: `app:${botId}:` } };
+    await prisma.appUseCollision.deleteMany({ where });
     await prisma.appUseResolution.deleteMany({ where });
     await prisma.appUseOutcome.deleteMany({ where });
     await prisma.meterEvent.deleteMany({ where });
@@ -128,6 +141,146 @@ run('App reservations, receipts and allowance releases', () => {
     expect(await prisma.meterEvent.findUnique({ where: { eventId: event('accepted').eventId } })).toMatchObject({ costMicros: BigInt(5) });
     expect(await prisma.appUseResolution.findUnique({ where })).toEqual(historical);
     expect(await reconcileAppUse(receipt, reader(receipt))).toBe(false);
+  });
+
+  describe('a receipt that matched two calls (D12 Add 1 and Add 2)', () => {
+    const collision = (call: string) => prisma.appUseCollision.findUnique({ where: { eventId: event(call).eventId } });
+    const released = async (receipt: string) => {
+      await hold('first', 15, 20);
+      await hold('other', 15, 20);
+      await observe('first', 'unknown', receipt);
+      expect(await reconcileAppUse(receipt, reader(receipt))).toBe(true);
+    };
+
+    it('shows the person one dated line when a release that rested on the receipt alone goes back on hold, and nothing is taken for it', async () => {
+      const receipt = randomUUID();
+      await released(receipt);
+      expect(await givenBackAgainActivity(personId, 10)).toEqual([]);
+      await observe('other', 'unknown', receipt);
+      const row = await collision('other');
+      expect(row).toMatchObject({ provider: 'composio', otherEventIds: [event('first').eventId], heldAgainEventIds: [event('first').eventId], alertedAt: null });
+      const lines = await givenBackAgainActivity(personId, 10);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        id: collisionActivityIdOf(event('first').eventId), title: APP_RECEIPT_SHARED_TITLE, outcomeNote: APP_RECEIPT_SHARED_NOTE, category: 'apps',
+        outcome: 'unconfirmed', spentMicros: null, actions: [], lines: [], at: row?.recordedAt.toISOString(),
+      });
+      expect(lines[0].title).toBe('Given back, now being checked again');
+      expect(lines[0].outcomeNote).toBe('The provider’s receipt matched two calls.');
+      // It is in the person's own Activity, and nobody else's
+      expect((await activityFor(personId)).map((item) => item.id)).toContain(collisionActivityIdOf(event('first').eventId));
+      expect(await givenBackAgainActivity(randomUUID(), 10)).toEqual([]);
+      expect(await activityFor(randomUUID())).toEqual([]);
+      // The call that found it is checked again too, with nothing settled from the receipt
+      expect(await reconcileAppUse(receipt, reader(receipt))).toBe(false);
+    });
+
+    it('says it once: a third call on a receipt that was already shared changes nothing for anyone, and a repeated observation adds nothing', async () => {
+      const receipt = randomUUID();
+      await released(receipt);
+      await observe('other', 'unknown', receipt);
+      await hold('third', 1, 1);
+      await observe('third', 'unknown', receipt);
+      await observe('other', 'unknown', receipt);
+      expect(await collision('third')).toMatchObject({ heldAgainEventIds: [], otherEventIds: expect.any(Array) });
+      expect((await collision('third'))?.otherEventIds).toHaveLength(2);
+      expect(await prisma.appUseCollision.count({ where: { eventId: { startsWith: `app:${botId}:` } } })).toBe(2);
+      expect(await givenBackAgainActivity(personId, 10)).toHaveLength(1);
+    });
+
+    it('counts and records a shared receipt even when nothing had been released, and shows the person no line for it', async () => {
+      const receipt = randomUUID();
+      await hold('first', 15, 20);
+      await hold('other', 15, 20);
+      await observe('first', 'unknown', receipt);
+      await observe('other', 'unknown', receipt);
+      expect(await collision('other')).toMatchObject({ heldAgainEventIds: [] });
+      expect(await givenBackAgainActivity(personId, 10)).toEqual([]);
+      expect((await receiptCollisionCount()).total).toBeGreaterThanOrEqual(1);
+    });
+
+    it('shows no line for a release that a matched reply proved on its own: it stays released', async () => {
+      const receipt = randomUUID();
+      await hold('first', 15, 20);
+      await hold('other', 15, 20);
+      await observe('first', 'failed', receipt);
+      await observe('other', 'unknown', receipt);
+      expect(await collision('other')).toMatchObject({ otherEventIds: [event('first').eventId], heldAgainEventIds: [] });
+      expect(await givenBackAgainActivity(personId, 10)).toEqual([]);
+    });
+
+    it('raises one admin alert for each collision, retried until Sentry confirms, and never names the receipt', async () => {
+      const capture = Sentry.captureMessage as jest.Mock;
+      const flush = Sentry.flush as jest.Mock;
+      (Sentry.getClient as jest.Mock).mockReturnValue({});
+      capture.mockClear();
+      const receipt = randomUUID();
+      await hold('first', 15, 20);
+      await hold('other', 15, 20);
+      await observe('first', 'unknown', receipt);
+      await observe('other', 'unknown', receipt);
+      const mine = () => prisma.appUseCollision.findMany({ where: { eventId: { startsWith: `app:${botId}:` } } });
+      // Sentry does not confirm: the mark stays unset and the next sweep tells it again
+      flush.mockResolvedValue(false);
+      expect(await alertReceiptCollisions(new Date(), 100)).toBe(0);
+      expect((await mine())[0].alertedAt).toBeNull();
+      flush.mockResolvedValue(true);
+      const told = await alertReceiptCollisions(new Date('2038-01-01T00:00:00Z'), 100);
+      expect(told).toBeGreaterThanOrEqual(1);
+      expect((await mine())[0].alertedAt).toEqual(new Date('2038-01-01T00:00:00Z'));
+      const calls = capture.mock.calls.filter((call) => JSON.stringify(call).includes(event('other').eventId));
+      expect(calls).toHaveLength(2);
+      expect(calls[1][1]).toMatchObject({ level: 'error', tags: { area: 'apps', step: 'receipt_collision', provider: 'composio' } });
+      expect(JSON.stringify(capture.mock.calls)).not.toContain(receipt);
+      // Told once: a later sweep says nothing more about it
+      capture.mockClear();
+      await alertReceiptCollisions(new Date(), 100);
+      expect(capture.mock.calls.filter((call) => JSON.stringify(call).includes(event('other').eventId))).toHaveLength(0);
+    });
+
+    it('is told by the sweep that already runs, with no provider to ask, and saving the same observation twice keeps one row', async () => {
+      const capture = Sentry.captureMessage as jest.Mock;
+      (Sentry.getClient as jest.Mock).mockReturnValue({});
+      (Sentry.flush as jest.Mock).mockResolvedValue(true);
+      const receipt = randomUUID();
+      await hold('first', 15, 20);
+      await hold('other', 15, 20);
+      await observe('first', 'unknown', receipt);
+      await observe('other', 'unknown', receipt);
+      await prisma.$transaction((tx) => recordReceiptCollision(tx, { eventId: event('other').eventId, provider: 'composio' }, [event('first').eventId]));
+      expect(await prisma.appUseCollision.count({ where: { eventId: event('other').eventId } })).toBe(1);
+      expect((await collision('other'))?.alertedAt).toBeNull();
+      capture.mockClear();
+      await sweepInstant({ funds: {} as InstantFunds, adapter: null, now: new Date('2038-01-02T00:00:00Z') });
+      expect((await collision('other'))?.alertedAt).toEqual(new Date('2038-01-02T00:00:00Z'));
+      expect(capture.mock.calls.filter((call) => JSON.stringify(call).includes(event('other').eventId))).toHaveLength(1);
+    });
+
+    it('is in the answer the admin screen reads, for super admins', async () => {
+      const receipt = randomUUID();
+      await hold('first', 15, 20);
+      await hold('other', 15, 20);
+      await observe('first', 'unknown', receipt);
+      const answer = async () => (await (await instantAnswer(new NextRequest('http://localhost/api/admin/instant'))).json()) as { receiptCollisions: { days: number; recent: number; total: number } | null };
+      const before = (await answer()).receiptCollisions;
+      expect(before).toMatchObject({ days: 30 });
+      await observe('other', 'unknown', receipt);
+      const after = (await answer()).receiptCollisions;
+      expect(after).toMatchObject({ days: 30, recent: (before?.recent ?? 0) + 1, total: (before?.total ?? 0) + 1 });
+    });
+
+    it('counts the last days apart from all of them', async () => {
+      const receipt = randomUUID();
+      await hold('first', 15, 20);
+      await hold('other', 15, 20);
+      await observe('first', 'unknown', receipt);
+      await observe('other', 'unknown', receipt);
+      const now = new Date();
+      const before = await receiptCollisionCount(now);
+      await prisma.appUseCollision.update({ where: { eventId: event('other').eventId }, data: { recordedAt: new Date(now.getTime() - 31 * 24 * 60 * 60 * 1000) } });
+      const after = await receiptCollisionCount(now);
+      expect(after).toMatchObject({ days: 30, recent: before.recent - 1, total: before.total });
+    });
   });
 
   it('retains a release proved independently by a matched reply when a receipt is later reused', async () => {

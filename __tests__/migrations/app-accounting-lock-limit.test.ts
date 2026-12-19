@@ -5,13 +5,14 @@ import { join } from 'path';
  * Migrations 249 to 251 (App accounting). 249 changes an existing table (a column and an index on `app_use_outcomes`) and 251 adds a table that
  * points at `meter_events`, the table every reply, App use and computer minute writes to: its foreign key takes a SHARE ROW EXCLUSIVE lock on it,
  * so without a limit a long transaction there makes the deploy wait with no end while every new meter write queues behind it. Both run in one
- * transaction with `SET LOCAL lock_timeout = '5s'` before the first statement, as migrations 247 and 248 do. 250 creates one table and points at nothing.
+ * transaction with `SET LOCAL lock_timeout = '5s'` before the first statement, as migrations 247 and 248 do. 250 and 252 each create one table and point at nothing.
  * No database needed.
  */
 const read = (name: string) => readFileSync(join(process.cwd(), 'prisma/migrations', name, 'migration.sql'), 'utf8');
 const RECEIPTS = '20261218180000_app_use_receipts';
 const WITHDRAWALS = '20261218181000_app_use_withdrawals';
 const CORRECTIONS = '20261218182000_instant_meter_corrections';
+const COLLISIONS = '20261218183000_app_use_collisions';
 
 /** The statements of a migration in order, with comments removed. */
 function statementsOf(text: string): string[] {
@@ -79,5 +80,14 @@ describe('migration 250 (withdrawals)', () => {
     expect(statementsOf(sql)).toHaveLength(1);
     expect(sql).toMatch(/^CREATE TABLE "app_use_withdrawals"/);
     expect(sql).not.toMatch(/REFERENCES|ALTER TABLE/i);
+  });
+});
+
+describe('migration 252 (receipt collisions)', () => {
+  it('creates one table and its date index, points at nothing, and alters no table that is in use', () => {
+    const sql = read(COLLISIONS);
+    expect(statementsOf(sql).map((statement) => statement.split(' ').slice(0, 3).join(' '))).toEqual(['CREATE TABLE "app_use_collisions"', 'CREATE INDEX "app_use_collisions_recorded_at_idx"']);
+    expect(sql).not.toMatch(/REFERENCES|ALTER TABLE/i);
+    expect(sql).toContain('DROP TABLE "app_use_collisions"');
   });
 });

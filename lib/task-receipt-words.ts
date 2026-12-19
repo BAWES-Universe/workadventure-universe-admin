@@ -49,6 +49,13 @@ export const HOLD_BEING_RELEASED = 'Hold being released';
 /** What it says once the credit books have acknowledged giving the hold back (the amount is said beside it). */
 export const HOLD_RELEASED = 'Hold released';
 
+/**
+ * What a person is shown when a release of theirs went back on hold because the provider's receipt matched a second call (D12 Add 1, accepted 19 Dec 2026).
+ * Read together: "Given back, now being checked again: the provider’s receipt matched two calls". Nothing is taken from them while it is checked.
+ */
+export const APP_RECEIPT_SHARED_TITLE = 'Given back, now being checked again';
+export const APP_RECEIPT_SHARED_NOTE = 'The provider’s receipt matched two calls.';
+
 /** What a charge the books have not acknowledged yet is called on a receipt: a run held for this may already have been debited. */
 export const SETTLEMENT_PENDING = 'Settlement pending';
 

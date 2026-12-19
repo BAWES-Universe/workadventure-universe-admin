@@ -2037,6 +2037,22 @@ model AppUseWithdrawal {
   @@map("app_use_withdrawals")
 }
 
+// One row for each observation that found its provider receipt already used by another call.
+// A provider receipt id should be unique, so a shared one points to a provider or matching fault.
+// `heldAgainEventIds` are the earlier calls whose release rested on that receipt alone: they go back
+// on hold, and their person is shown a line. `alertedAt` is set once an admin alert was handed to Sentry.
+model AppUseCollision {
+  eventId           String    @id @map("event_id") @db.VarChar(255)
+  provider          String    @db.VarChar(10)
+  otherEventIds     String[]  @map("other_event_ids")
+  heldAgainEventIds String[]  @map("held_again_event_ids")
+  recordedAt        DateTime  @default(now()) @map("recorded_at")
+  alertedAt         DateTime? @map("alerted_at")
+
+  @@index([recordedAt])
+  @@map("app_use_collisions")
+}
+
 // One definitive line per reservation. A release only returns member allowance.
 // Historical failures include timeouts and do not establish a release.
 model AppUseResolution {
