@@ -45,6 +45,10 @@ CREATE TABLE "discover_cases" (
     -- Which hold the case is about (see holdRevision in lib/discover.ts): a number that only goes up for the item's own hold, or "via:" and the
     -- sources (all of them: no length limit, the whole revision is compared) for a hold that reaches it. A case of a hold that was lifted or replaced is not about the hold there is now.
     "held_rev" TEXT,
+    -- The listing an appeal (a request for a review) is about, when it is not the listing the case was opened for: a new version has another listing,
+    -- and the appeal reopens the old case. listing_id stays the original report's listing; Hold and Release, and the audit lines they write, use
+    -- COALESCE(review_listing_id, listing_id). Null for a case that was never reopened by an appeal.
+    "review_listing_id" TEXT,
     "review_at" TIMESTAMP(3),
     "acknowledged_at" TIMESTAMP(3),
     "handled_by" TEXT,

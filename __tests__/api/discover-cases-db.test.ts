@@ -1231,6 +1231,22 @@ db('Pages on Discover private cases', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it('records the listing an appeal is about apart from the report\'s, shows both, and writes Hold and Release against the appeal\'s listing', async () => {
+    const { itemId, listingId: reported } = await page();
+    const { number } = await send(reported);
+    expect((await change(number, 'hold')).status).toBe(200); // the moderator held it for the report
+    // A new version has a listing of its own, and the maker asks for a review of what is held
+    const newer = await prisma.discoverListing.create({ data: { itemId, versionNumber: 2, state: 'off', reasonCode: 'new_version', shownTitle: 'Pixel Quiz, version two' } });
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    expect(await read(number)).toMatchObject({ listingId: reported, reviewListingId: newer.id, closedAt: null });
+    const shown = (await (await list()).json()).cases.find((row: { number: number }) => row.number === number);
+    expect(shown).toMatchObject({ title: 'Pixel Quiz, version two', reportedTitle: title });
+    expect((await change(number, 'release')).status).toBe(200);
+    // The line the release wrote names the listing and version of the appeal, not the report's
+    const line = await prisma.discoverEvent.findFirstOrThrow({ where: { itemId, kind: 'hold' }, orderBy: { createdAt: 'desc' } });
+    expect(line).toMatchObject({ listingId: newer.id, data: { version: 2, released: true } });
+  });
+
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {
     const sources = [];
     for (let index = 0; index < 6; index++) sources.push(await page());

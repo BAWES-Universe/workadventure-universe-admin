@@ -131,6 +131,14 @@ describe('Pages on Discover', () => {
     expect(JSON.parse(mockFetch.mock.calls[1][1].body)).toMatchObject({ action: 'release', orphan });
   });
 
+  it('shows the report\'s listing beside the appeal\'s when they are not the same', async () => {
+    mockFetch.mockResolvedValueOnce(ok({ cases: [{ ...row, title: 'Quiz, version two', reportedTitle: 'Quiz' }], next: null }));
+    render(<DiscoverCasesPage />);
+    expect(await screen.findByText('Quiz, version two', { exact: false })).toBeTruthy();
+    expect(screen.getByText('Reported as', { exact: false })).toBeTruthy();
+    expect(screen.getByText('Quiz')).toBeTruthy();
+  });
+
   it('pages in Arabic, then drops the inbox immediately if a close is refused', async () => {
     const language = jest.spyOn(navigator, 'language', 'get').mockReturnValue('ar-KW');
     try {

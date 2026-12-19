@@ -120,6 +120,7 @@ function CaseList() {
               <time className="text-muted-foreground" dateTime={new Date(row.createdAt).toISOString()}>{new Date(row.createdAt).toLocaleString(lang)}</time>
             </div>
             {row.reviewAt && <strong>{words.review} · {new Date(row.reviewAt).toLocaleString(lang)}</strong>}
+            {row.reportedTitle && <p className="text-muted-foreground">{words.reportedAs} <bdi>{row.reportedTitle}</bdi></p>}
             {row.reason && row.reason !== 'review' && <p>{words[row.reason]}</p>}
             {row.text && <p dir="auto" className="whitespace-pre-wrap">{row.text}</p>}
             {row.reporterId && <p className="text-muted-foreground">{words.reporter} <bdi>{row.reporterId}</bdi></p>}
