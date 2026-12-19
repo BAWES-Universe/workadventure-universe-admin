@@ -1345,7 +1345,9 @@ async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, ask
     if (confirmOrphans && !confirmOrphans([...gone].sort())) throw new DiscoverError('changed', 409, 'The holds that reach this item changed. Look again.');
     // Nothing of this item's own to clear and nothing left that an item that is gone left behind: nothing is released, the clock does not
     // move and no release is logged
-    if (!own && orphans.length === 0 && (scope === 'orphans' || !listing.heldReason)) return false;
+    // A release that is about the item's own hold (a case's, the source panel's) needs an ACTUAL own hold: a check's verdict kept on the listing
+    // is not one, and nothing is logged, closed or acknowledged for it. Only the listing tool (scope 'both') also clears that verdict.
+    if (!own && orphans.length === 0 && (scope !== 'both' || !listing.heldReason)) return false;
     if (own) await tx.discoverItem.update({ where: { id: item.id }, data: { universeHold: null } });
     // The release moves the clock one tick forward, after the rows are taken and before they are marked (the clock row stays locked until this
     // step commits, so two releases take their ticks one after the other, and a step that reads the clock before this commits reads a lower one)
@@ -1358,7 +1360,9 @@ async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, ask
       await tx.discoverHold.updateMany({ where: { sourceId: source, releasedAt: null }, data: { releasedAt: now, releasedGen: tick } });
       liftedRows.push(...rows);
     }
-    if (listing.heldReason && scope !== 'orphans') await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: null } });
+    // The check engine's verdict (heldReason) is a decision of its own, kept under a human hold: a release of the hold alone leaves it to be restored
+    // (reconcileDiscover), and only the listing tool, which says it lifts both, sends the listing for a fresh check
+    if (listing.heldReason && scope === 'both') await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: null } });
     await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, released: true } } });
     await record?.(tx);
     // What was held comes back as a new question (a hold of another page that still reaches it holds it again)

@@ -956,6 +956,48 @@ db('Pages on Discover private cases', () => {
     }
   });
 
+  it('lifts a human hold from a case without erasing the check verdict kept under it, while the listing tool lifts both', async () => {
+    const { ref, itemId, listingId } = await page(true); // a check said Needs changes
+    const verdict = async () => (await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } })).heldReason;
+    expect(await verdict()).toBe('policy');
+    expect(await holdListing(listingId, 'policy', huda.id)).toBe(true);
+    expect(await verdict()).toBe('policy');
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    expect((await change(appeal.number, 'release')).status).toBe(200);
+    // The human hold is lifted; the check's decision stays and is restored, not asked again
+    expect(await verdict()).toBe('policy');
+    expect(await prisma.discoverItem.findUniqueOrThrow({ where: { id: itemId } })).toMatchObject({ universeHold: null });
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes' });
+    // The listing tool says it lifts both: the hold and the verdict, and the version is checked again
+    expect(await holdListing(listingId, 'policy', huda.id)).toBe(true);
+    const address = 'https://orbit.example.test/api/admin/discover/listings/' + listingId + '/hold';
+    expect((await liftAll(new NextRequest(address, { method: 'DELETE' }), { params: Promise.resolve({ id: listingId }) })).status).toBe(200);
+    expect(await verdict()).toBeNull();
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'checking' });
+  });
+
+  it('refuses a case Release for an inherited appeal when the item has no hold of its own, even with a check verdict kept, and the case stays open', async () => {
+    const original = await page();
+    const copy = await page(true, original.ref.id); // the copy's check said Needs changes
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+    expect(appeal.heldRev).toMatch(/^via:/);
+    const events = () => prisma.discoverEvent.count({ where: { itemId: copy.itemId, kind: 'hold' } });
+    const before = await events();
+    expect((await change(appeal.number, 'release')).status).toBe(404);
+    expect(await events()).toBe(before);
+    expect(await read(appeal.number)).toMatchObject({ closedAt: null, acknowledgedAt: null, handledBy: null });
+    expect((await read(appeal.number)).nextAlertAt).not.toBeNull();
+    expect((await prisma.discoverListing.findUniqueOrThrow({ where: { id: copy.listingId } })).heldReason).toBe('policy');
+    // The same through the source panel's guarded route for the copy itself
+    const guarded = 'https://orbit.example.test/api/admin/discover/listings/' + copy.listingId + '/hold/' + (await holdsOf(copy.itemId));
+    const response = await lift(new NextRequest(guarded, { method: 'DELETE' }), { params: Promise.resolve({ id: copy.listingId, holdGen: String(await holdsOf(copy.itemId)) }) });
+    expect(await response.json()).toEqual({ released: false });
+    expect(await events()).toBe(before);
+  });
+
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {
     const sources = [];
     for (let index = 0; index < 6; index++) sources.push(await page());
