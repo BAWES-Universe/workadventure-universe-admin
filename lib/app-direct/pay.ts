@@ -502,6 +502,8 @@ const UNSURE_START_REASONS = ['start_unsure', 'start_service_trouble', 'start_un
  */
 const START_SENT = 'start_sent_k';
 const startSentReason = (keyVersion: number) => `${START_SENT}${keyVersion}`;
+/** The mark written before the key version was part of it (an order started by the release before this one carries it). */
+const LEGACY_START_SENT = 'start_sent';
 
 /** The versions of the key the starts of this order were sent with, or null when that cannot be read (the callers then take the careful reading). */
 async function startKeyVersions(orderId: string): Promise<number[] | null> {
@@ -527,7 +529,7 @@ async function keyReplacedSince(order: { id: string; createdAt: Date }, connecti
 /** A start attempt found, just before sending, that a later attempt had taken the order over: it sends nothing. */
 class TakenOver extends Error {}
 
-type StartingOrder = { id: string; amountMinor: number; currency: string; mode: string | null; description: string | null };
+type StartingOrder = { id: string; createdAt: Date; amountMinor: number; currency: string; mode: string | null; description: string | null };
 
 /**
  * The call that makes the payment at the service, for an order already written. The order's own amount and currency are what is sent
@@ -567,7 +569,8 @@ async function runStart(
   // unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
   // A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment)
   const earlierTry = async (): Promise<boolean> => {
-    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), OR: [{ reason: { in: [...UNSURE_START_REASONS] } }, { reason: { startsWith: START_SENT } }] } }).catch(() => null);
+    // `start_sent` (no version) is the mark an earlier release wrote before it sent a start: an order it left behind is an order an earlier try may have made
+    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), OR: [{ reason: { in: [...UNSURE_START_REASONS, LEGACY_START_SENT] } }, { reason: { startsWith: START_SENT } }] } }).catch(() => null);
     return earlier === null || earlier > 0;
   };
   // A key that cannot be read (damaged, or sealed with a key we no longer have) is a payment that cannot start: the order is closed, never left open. Unless an
@@ -585,6 +588,8 @@ async function runStart(
   if (definition.service === 'custom') {
     const versions = await startKeyVersions(order.id);
     if (versions === null || versions.some((version) => version !== connection.keyVersion)) return unsure('start_key_changed');
+    // An order the release before this one started carries no versioned mark: when an earlier try may have made it, the key is taken as replaced if it was saved after the order was made
+    if (versions.length === 0 && (await earlierTry()) && (await keyReplacedSince(order, connection))) return unsure('start_key_changed');
   }
   const args: Record<string, unknown> = {
     [create.amount]: Number(minorToText(order.amountMinor, order.currency)),
@@ -631,7 +636,10 @@ async function runStart(
     // The lease is checked again right before the request is handed on (after the name was looked up, which can take most of the call's time): an attempt that was taken over
     // while it waited sends nothing. Its mark stays, so a later try treats the order as one an earlier try may have made.
     const stillHeld = async () => {
-      const holding = await prisma.appPageOrder.count({ where: { id: order.id, status: 'creating', checkedAt: lease.checkedAt } });
+      // A read that fails sends nothing and keeps the order open: an earlier try may have made the payment, and closing the order would lose its checkout link
+      const holding = await prisma.appPageOrder.count({ where: { id: order.id, status: 'creating', checkedAt: lease.checkedAt } }).catch(() => {
+        throw new TakenOver();
+      });
       if (holding !== 1) throw new TakenOver();
     };
     answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, { ...deps, beforeSend: stillHeld });

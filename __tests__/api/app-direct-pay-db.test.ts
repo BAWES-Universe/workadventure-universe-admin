@@ -1333,6 +1333,31 @@ run('payments for pages, in a real database', () => {
       expect(await prisma.appPageOrderEvent.findMany({ where: { orderId: replacedOrder, reason: 'open_time_ran_out' } })).toHaveLength(1);
     });
 
+    it('reads an order made before the start marks were written (no mark at all) as one whose key was replaced when the key was saved after the order was made', async () => {
+      const { id: connectionId, serverId } = await connectGateway();
+      const make = async (address: string) => {
+        const artifactId = await makeArtifact();
+        await job(serverId, artifactId);
+        gateway();
+        const { orderId } = await checkout(artifactId, address);
+        await prisma.appPageOrderEvent.deleteMany({ where: { orderId, reason: { startsWith: 'start_sent' } } });
+        return orderId;
+      };
+      const replaced = await make('203.0.113.57');
+      const untouched = await make('203.0.113.58');
+      const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: connectionId } });
+      const base = row.definition as { operations: Record<string, unknown>[] };
+      const asCustom = definitionSchema.parse({ ...base, service: 'custom', operations: base.operations.map((operation) => ({ ...operation, verified: false })) });
+      await prisma.appConnection.update({ where: { id: connectionId }, data: { definition: asCustom as object, definitionHash: hashDefinition(asCustom), reconnectedAt: new Date(0) } });
+      mockSend.current = () => ({ status: 200, body: paidRecord('x', { reference: { order: 'someone-elses-order' } }) });
+      // The key was last saved before the order was made: the service's word is final
+      expect(await settle(untouched)).toMatchObject({ status: 'cant_confirm' });
+      // A key saved after it was made: with no mark to compare, it is taken as replaced, so nothing is ended or reconciled
+      await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date(Date.now() + 1000) } });
+      expect(await settle(replaced)).toMatchObject({ status: 'checking' });
+      expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: replaced } })).toMatchObject({ status: 'pending', reconciled: false });
+    });
+
     it('treats a key that only recovered from a refusal as the same key: a payment for something else still goes to a person, while a replaced key is asked again', async () => {
       const { id: connectionId, serverId } = await connectGateway();
       const artifactId = await makeArtifact();
@@ -2452,6 +2477,107 @@ run('payments for pages, in a real database', () => {
         expect((await prisma.appPageOrderEvent.findMany({ where: { orderId: first.id } })).map((line) => line.reason)).toContain('start_key_changed');
         // The key it was started with is back: the same order goes on to its checkout
         await prisma.appConnection.update({ where: { id: connectionId }, data: { keyVersion: 1 } });
+        await age();
+        const sent = gateway();
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'ok', orderId: first.id });
+        expect(POSTS(sent)).toHaveLength(1);
+      });
+
+      it('sends nothing and keeps the order open when the check that it is still held cannot be read: an earlier try may have made the payment', async () => {
+        const { artifactId } = await pending();
+        const code = word();
+        const intentId = wish();
+        mockSend.current = () => {
+          throw new GuardError('timeout', 'no answer');
+        };
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        const first = (await orders(artifactId)).find((row) => row.intentId === intentId)!;
+        await prisma.appPageOrder.update({ where: { id: first.id }, data: { createdAt: new Date(Date.now() - 120_000), checkedAt: new Date(Date.now() - 120_000) } });
+        const sent = gateway();
+        // The read right before the request is handed on fails (it is the first read of the order after the lookup of the name)
+        let spy: jest.SpyInstance | null = null;
+        mockResolve.current = async () => {
+          mockResolve.current = null;
+          spy = jest.spyOn(prisma.appPageOrder, 'count').mockRejectedValueOnce(new Error('database down'));
+        };
+        try {
+          expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        } finally {
+          mockResolve.current = null;
+          (spy as jest.SpyInstance | null)?.mockRestore();
+        }
+        expect(POSTS(sent)).toHaveLength(0);
+        // Not closed: its checkout link would be lost
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+      });
+
+      it('keeps an order open, and sends nothing, when the marks of its earlier starts cannot be read for a setup a Brick wrote', async () => {
+        const { artifactId, connectionId } = await pending();
+        const code = word();
+        const intentId = wish();
+        mockSend.current = () => {
+          throw new GuardError('timeout', 'no answer');
+        };
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        const first = (await orders(artifactId)).find((row) => row.intentId === intentId)!;
+        const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: connectionId } });
+        const base = row.definition as { operations: Record<string, unknown>[] };
+        const asCustom = definitionSchema.parse({ ...base, service: 'custom', operations: base.operations.map((operation) => ({ ...operation, verified: false })) });
+        await prisma.appConnection.update({ where: { id: connectionId }, data: { definition: asCustom as object, definitionHash: hashDefinition(asCustom) } });
+        await prisma.appPageJob.updateMany({ where: { artifactId }, data: { definitionHash: hashDefinition(asCustom) } });
+        await prisma.appPageOrder.update({ where: { id: first.id }, data: { definitionHash: hashDefinition(asCustom) } });
+        const age = () => prisma.appPageOrder.update({ where: { id: first.id }, data: { createdAt: new Date(Date.now() - 120_000), checkedAt: new Date(Date.now() - 120_000) } });
+        await age();
+        const realFind = prisma.appPageOrderEvent.findMany.bind(prisma.appPageOrderEvent) as (...a: unknown[]) => unknown;
+        const spy = jest.spyOn(prisma.appPageOrderEvent, 'findMany').mockImplementation(((...args: unknown[]) => {
+          const where = (args[0] as { where?: { reason?: { startsWith?: string } } } | undefined)?.where;
+          if (where?.reason?.startsWith === 'start_sent_k') return Promise.reject(new Error('database down'));
+          return realFind(...args);
+        }) as never);
+        const quiet = gateway();
+        try {
+          expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        } finally {
+          spy.mockRestore();
+        }
+        expect(POSTS(quiet)).toHaveLength(0);
+        expect((await orders(artifactId)).find((order) => order.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+        // Readable again, same key: the same order goes on to its checkout
+        await age();
+        const sent = gateway();
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'ok', orderId: first.id });
+        expect(POSTS(sent)).toHaveLength(1);
+      });
+
+      it('does not send an order again under a key saved after it was made when the release before wrote its start mark (no key version in it)', async () => {
+        const { artifactId, connectionId } = await pending();
+        const code = word();
+        const intentId = wish();
+        mockSend.current = () => {
+          throw new GuardError('timeout', 'no answer');
+        };
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        const first = (await orders(artifactId)).find((row) => row.intentId === intentId)!;
+        // The mark as the release before wrote it: no key version
+        await prisma.appPageOrderEvent.updateMany({ where: { orderId: first.id, reason: 'start_sent_k1' }, data: { reason: 'start_sent' } });
+        // Only that mark is left to show an earlier try (never the line that says it was unsure)
+        await prisma.appPageOrderEvent.deleteMany({ where: { orderId: first.id, reason: { in: ['start_unsure', 'start_service_trouble', 'start_unusable_answer', 'start_unreadable_answer'] } } });
+        const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: connectionId } });
+        const base = row.definition as { operations: Record<string, unknown>[] };
+        const asCustom = definitionSchema.parse({ ...base, service: 'custom', operations: base.operations.map((operation) => ({ ...operation, verified: false })) });
+        // A key saved after the order was made (another account, perhaps)
+        await prisma.appConnection.update({ where: { id: connectionId }, data: { definition: asCustom as object, definitionHash: hashDefinition(asCustom), keyVersion: 2, reconnectedAt: new Date(Date.now() + 1000) } });
+        await prisma.appPageJob.updateMany({ where: { artifactId }, data: { definitionHash: hashDefinition(asCustom) } });
+        await prisma.appPageOrder.update({ where: { id: first.id }, data: { definitionHash: hashDefinition(asCustom) } });
+        const age = () => prisma.appPageOrder.update({ where: { id: first.id }, data: { createdAt: new Date(Date.now() - 120_000), checkedAt: new Date(Date.now() - 120_000) } });
+        await age();
+        const quiet = gateway();
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        expect(POSTS(quiet)).toHaveLength(0);
+        expect((await orders(artifactId)).find((order) => order.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+        expect((await prisma.appPageOrderEvent.findMany({ where: { orderId: first.id } })).map((line) => line.reason)).toContain('start_key_changed');
+        // The key was last saved before the order was made: it is the key the order was made with, so it goes on to its checkout
+        await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date(0) } });
         await age();
         const sent = gateway();
         expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'ok', orderId: first.id });
