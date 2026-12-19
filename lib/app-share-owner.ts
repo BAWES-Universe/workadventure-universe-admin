@@ -94,7 +94,7 @@ async function ownGrant(ownerId: string, connectionId: string, botId: string): P
 /** What the app's tools take and give back, read from the app itself, or null when it cannot be reached right now. */
 async function liveShapes(connection: AppConnection): Promise<Map<string, McpToolShape> | null> {
   try {
-    const read = await testMcpConnection({ serverUrl: connection.serverUrl, authType: connection.authType, authConfig: connection.authConfig, headers: connection.headers as Record<string, string> | null });
+    const read = await testMcpConnection({ addressTarget: { connectionId: connection.id }, serverUrl: connection.serverUrl, authType: connection.authType, authConfig: connection.authConfig, headers: connection.headers as Record<string, string> | null });
     if (!read.success || !read.tools) return null;
     return new Map(read.tools.map((tool) => [tool.name, tool]));
   } catch {

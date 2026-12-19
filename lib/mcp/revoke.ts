@@ -1,5 +1,5 @@
 import { decryptApiKey } from '@/lib/encryption';
-import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
+import { pinnedFetch, checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
 
 /**
@@ -26,12 +26,11 @@ export async function revokeAtApp(connection: { authType: string; authConfig: st
     if (!(await Promise.race([checkOutboundUrl(address), late])).allowed) return false;
     const hint = config.refreshToken ? 'refresh_token' : 'access_token';
     const send = (headers: Record<string, string>, body: URLSearchParams) =>
-      fetch(address, {
+      pinnedFetch(address, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json', ...headers },
         body: body.toString(),
         // A redirect would carry the token and the client secret somewhere the check never saw
-        redirect: 'error',
         signal: deadline,
       });
     // First the client in the form body, as most apps take it

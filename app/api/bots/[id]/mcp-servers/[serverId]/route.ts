@@ -2,9 +2,8 @@ import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
-import { markToolReconnected, syncToolSignInNotices } from '@/lib/tool-signin';
+import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
-import { encryptApiKey, decryptApiKey } from '@/lib/encryption';
 import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
 import { isAllowedServerUrl } from '@/lib/mcp/outbound-guard';
@@ -129,32 +128,9 @@ async function getAuthorizedBot(botId: string, actorUserId: string): Promise<{ i
   return { id: bot.id };
 }
 
-/** How many times a save is re-merged onto a config that changed under it. */
-const SAVE_ATTEMPTS = 3;
-
-/**
- * Overlay a saved OAuth config onto the stored one (a partial update such as scopes-only
- * is supported). Changing either endpoint URL means switching providers, so the stored
- * tokens are cleared rather than carried over.
- */
-function mergeOAuthConfig(storedEncrypted: string, incomingRaw: string): string {
-  const existingParsed = JSON.parse(decryptApiKey(storedEncrypted));
-  const incomingParsed = JSON.parse(incomingRaw);
-  if (
-    (incomingParsed.authorizeUrl && incomingParsed.authorizeUrl !== existingParsed.authorizeUrl) ||
-    (incomingParsed.tokenUrl && incomingParsed.tokenUrl !== existingParsed.tokenUrl)
-  ) {
-    incomingParsed.accessToken = null;
-    incomingParsed.refreshToken = null;
-    incomingParsed.expiresAt = null;
-  }
-  const merged = { ...existingParsed, ...incomingParsed };
-  return encryptApiKey(JSON.stringify(merged));
-}
-
 /**
  * PATCH /api/bots/[id]/mcp-servers/[serverId]
- * Update an MCP server. Re-encrypts authConfig if changed.
+ * Update a name or switch. Changing a credential or destination requires Check and Connect.
  */
 export async function PATCH(
   request: NextRequest,
@@ -201,7 +177,6 @@ export async function PATCH(
 
     const body = await request.json();
     const validatedData = updateMcpServerSchema.parse(body);
-
     // A key, token or extra header with text that cannot be sent is named here, in words (the sign-in kind is the one in the save, or the stored one)
     const unsendable = headerProblem({
       authType: validatedData.authType ?? existing.authType,
@@ -224,252 +199,19 @@ export async function PATCH(
       }
     }
 
-    // Build update data
-    const updateData: Record<string, unknown> = {};
-    // Set when authConfig is a merge onto the stored OAuth config: the stored value it was
-    // merged from, which the write is then guarded on.
-    let mergedFrom: string | null = null;
-    if (validatedData.name !== undefined) updateData.name = validatedData.name;
-    if (validatedData.serverUrl !== undefined) updateData.serverUrl = validatedData.serverUrl;
-    // Determine effective auth type after update (existing + incoming changes)
-    const effectiveAuthType = validatedData.authType ?? existing.authType;
-
-    // If the effective auth type is OAuth and authConfig is being updated, validate required fields
-    // Skip full validation for partial updates on existing OAuth servers (e.g., scopes-only)
-    // — the merge logic later handles putting it together with the stored config.
-    if (
-      effectiveAuthType === 'oauth' &&
-      validatedData.authConfig !== undefined &&
-      validatedData.authConfig !== null &&
-      validatedData.authConfig.trim()
-    ) {
-      // Always parse the incoming authConfig — needed for field-level validation below.
-      let parsedConfig: Record<string, unknown>;
-      try {
-        parsedConfig = JSON.parse(validatedData.authConfig);
-      } catch {
-        return NextResponse.json(
-          { error: 'authConfig must be valid JSON for OAuth authentication' },
-          { status: 400, headers: corsHeaders(request) }
-        );
-      }
-
-      if (!(existing.authType === 'oauth' && existing.authConfig)) {
-        // Full replacement (non-OAuth→OAuth or first-time OAuth) — require all standard fields
-        const requiredFields = ['clientId', 'authorizeUrl', 'tokenUrl'];
-        for (const field of requiredFields) {
-          if (!parsedConfig[field] || typeof parsedConfig[field] !== 'string' || !parsedConfig[field].toString().trim()) {
-            return NextResponse.json(
-              { error: `OAuth '${field}' is required and must be a non-empty string` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-        }
-        // SSRF: ensure OAuth URLs don't point to internal/private addresses
-        for (const urlField of ['authorizeUrl', 'tokenUrl'] as const) {
-          if (!isAllowedServerUrl(parsedConfig[urlField] as string)) {
-            return NextResponse.json(
-              { error: `OAuth '${urlField}' must not point to internal or private addresses` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-        }
-        // clientSecret is optional — public OAuth clients (PKCE) have no secret
-        if (parsedConfig.clientSecret !== undefined && parsedConfig.clientSecret !== null) {
-          if (typeof parsedConfig.clientSecret !== 'string' || !parsedConfig.clientSecret.toString().trim()) {
-            return NextResponse.json(
-              { error: `OAuth 'clientSecret' must be a non-empty string if provided` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-        }
-      } else {
-        // Partial update on existing OAuth server — validate only provided fields
-        if (parsedConfig.authorizeUrl !== undefined) {
-          if (typeof parsedConfig.authorizeUrl !== 'string' || !parsedConfig.authorizeUrl.toString().trim()) {
-            return NextResponse.json(
-              { error: `OAuth 'authorizeUrl' must be a non-empty string` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-          try {
-            const url = new URL(parsedConfig.authorizeUrl as string);
-            if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-              throw new Error();
-            }
-          } catch {
-            return NextResponse.json(
-              { error: `OAuth 'authorizeUrl' must be a valid URL with http or https protocol` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-          if (!isAllowedServerUrl(parsedConfig.authorizeUrl as string)) {
-            return NextResponse.json(
-              { error: `OAuth 'authorizeUrl' must not point to internal or private addresses` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-        }
-        if (parsedConfig.tokenUrl !== undefined) {
-          if (typeof parsedConfig.tokenUrl !== 'string' || !parsedConfig.tokenUrl.toString().trim()) {
-            return NextResponse.json(
-              { error: `OAuth 'tokenUrl' must be a non-empty string` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-          try {
-            const url = new URL(parsedConfig.tokenUrl as string);
-            if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-              throw new Error();
-            }
-          } catch {
-            return NextResponse.json(
-              { error: `OAuth 'tokenUrl' must be a valid URL with http or https protocol` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-          if (!isAllowedServerUrl(parsedConfig.tokenUrl as string)) {
-            return NextResponse.json(
-              { error: `OAuth 'tokenUrl' must not point to internal or private addresses` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-        }
-        if (parsedConfig.clientId !== undefined) {
-          if (typeof parsedConfig.clientId !== 'string' || !parsedConfig.clientId.toString().trim()) {
-            return NextResponse.json(
-              { error: `OAuth 'clientId' must be a non-empty string` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-        }
-        if (parsedConfig.clientSecret !== undefined && parsedConfig.clientSecret !== null) {
-          if (typeof parsedConfig.clientSecret !== 'string' || !parsedConfig.clientSecret.toString().trim()) {
-            return NextResponse.json(
-              { error: `OAuth 'clientSecret' must be a non-empty string if provided` },
-              { status: 400, headers: corsHeaders(request) }
-            );
-          }
-        }
-      }
+    if (!existing.connectionId && (validatedData.serverUrl !== undefined || validatedData.authType !== undefined ||
+      validatedData.authConfig !== undefined || validatedData.headers !== undefined)) {
+      const ref = new URLSearchParams({ botId, serverId });
+      return NextResponse.json(
+        { error: 'Check and approve the new address or sign-in details in Apps.', check: '/apps/check#' + ref },
+        { status: 409, headers: corsHeaders(request) }
+      );
     }
 
-    if (validatedData.authType !== undefined) {
-      updateData.authType = validatedData.authType;
-      if (validatedData.authType === 'none') {
-        updateData.authConfig = null;
-      }
-    }
-
-    if (validatedData.enabled !== undefined) updateData.enabled = validatedData.enabled;
-
-    if (validatedData.headers !== undefined) updateData.headers = validatedData.headers;
-
-    // Handle authConfig based on effective auth type
-    if (validatedData.authConfig === undefined) {
-      // authConfig not in the request body
-      if (validatedData.authType !== undefined && validatedData.authType !== existing.authType) {
-        // Auth type changed without providing new config
-        if (validatedData.authType === 'bearer' || validatedData.authType === 'api-key' || validatedData.authType === 'oauth') {
-          return NextResponse.json(
-            { error: `authConfig is required when changing authType to '${validatedData.authType}'` },
-            { status: 400, headers: corsHeaders(request) }
-          );
-        }
-        // Switching to 'none' — clear the secret
-        updateData.authConfig = null;
-      }
-      // else: keep existing authConfig (unchanged)
-    } else if (validatedData.authConfig === null || validatedData.authConfig === '') {
-      // Explicitly clearing authConfig
-      updateData.authConfig = null;
-    } else if (effectiveAuthType !== 'none') {
-      try {
-        // For existing OAuth servers, merge partial updates with the stored config
-        // (e.g., frontend sends { scopes: "new" }, merged with existing endpoints/tokens)
-        if (existing.authConfig && existing.authType === 'oauth' && effectiveAuthType === 'oauth') {
-          updateData.authConfig = mergeOAuthConfig(existing.authConfig, validatedData.authConfig);
-          mergedFrom = existing.authConfig;
-        } else {
-          // Full replacement for non-OAuth or switching auth types
-          updateData.authConfig = encryptApiKey(validatedData.authConfig);
-        }
-      } catch (encError) {
-        console.error('Failed to encrypt authConfig:', encError);
-        return NextResponse.json(
-          { error: 'Failed to encrypt auth configuration' },
-          { status: 500, headers: corsHeaders(request) }
-        );
-      }
-    } else {
-      // authConfig provided but effectiveAuthType is 'none' — store it only
-      // if authType isn't being explicitly cleared to 'none' at the same time
-      if (validatedData.authType !== 'none') {
-        try {
-          updateData.authConfig = encryptApiKey(validatedData.authConfig);
-        } catch (encError) {
-          console.error('Failed to encrypt authConfig:', encError);
-          return NextResponse.json(
-            { error: 'Failed to encrypt auth configuration' },
-            { status: 500, headers: corsHeaders(request) }
-          );
-        }
-      }
-    }
-
-    let updated;
-    if (mergedFrom !== null) {
-      // The merge started from the stored config as it was read, tokens included. A token
-      // refresh can store a new pair in the meantime (the bots poll this connection), and an
-      // unguarded write would put the old, possibly already spent, tokens back. So the write
-      // only lands if the stored config is still the one merged from; otherwise the save is
-      // merged again onto what is there now (#193 review).
-      let expected = mergedFrom;
-      let saved = false;
-      for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
-        const result = await prisma.botMcpServer.updateMany({
-          where: { id: serverId, authConfig: expected },
-          data: updateData,
-        });
-        if (result.count === 1) {
-          saved = true;
-          break;
-        }
-        const current = await prisma.botMcpServer.findUnique({
-          where: { id: serverId },
-          select: { authType: true, authConfig: true },
-        });
-        if (!current?.authConfig || current.authType !== 'oauth') break;
-        expected = current.authConfig;
-        updateData.authConfig = mergeOAuthConfig(current.authConfig, validatedData.authConfig as string);
-      }
-      if (!saved) {
-        return NextResponse.json(
-          { error: 'This connection was changed while it was being saved. Reload it and try again.' },
-          { status: 409, headers: corsHeaders(request) }
-        );
-      }
-      updated = await prisma.botMcpServer.findUnique({ where: { id: serverId } });
-      if (!updated) {
-        return NextResponse.json({ error: 'App not found' }, { status: 404, headers: corsHeaders(request) });
-      }
-    } else {
-      updated = await prisma.botMcpServer.update({
-        where: { id: serverId },
-        data: updateData,
-      });
-    }
-
-    // A new key or token is a new connection: remember who made it and clear a lost sign-in at once (game #1819). So is
-    // pointing the tool at another address or turning its sign-in off: what failed was the old one. A save that only
-    // changes settings (a name, headers, an OAuth scope) keeps the connection, so it is not one.
-    const newKeyOrToken = effectiveAuthType !== 'oauth' && !!validatedData.authConfig;
-    const movedOrSignInChanged =
-      (validatedData.serverUrl !== undefined && validatedData.serverUrl !== existing.serverUrl) ||
-      (validatedData.authType !== undefined && validatedData.authType !== existing.authType);
-    if (newKeyOrToken || movedOrSignInChanged) {
-      await markToolReconnected(serverId, userId);
-    }
+    const updated = await prisma.botMcpServer.update({
+      where: { id: serverId },
+      data: { name: validatedData.name, enabled: validatedData.enabled },
+    });
 
     return NextResponse.json({
       id: updated.id,
