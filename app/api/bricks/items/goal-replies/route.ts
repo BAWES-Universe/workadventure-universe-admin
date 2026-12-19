@@ -6,11 +6,9 @@ import { claimReplies, confirmReply, replyStillDeliverable } from '@/lib/goal-re
 export const runtime = 'nodejs';
 /** The destination a reply was claimed for, exactly as the claim returned it. */
 const delivery = { ownerId: z.string().min(1).max(255), matrixUserId: z.string().min(1).max(255), lease: z.string().datetime() };
-const input = z.union([
-  z.object({}).strict(),
-  z.object({ check: z.string().uuid(), ...delivery }).strict(),
-  z.object({ told: z.string().uuid(), ...delivery }).strict(),
-]);
+const checkInput = z.object({ check: z.string().uuid(), ...delivery }).strict();
+const toldInput = z.object({ told: z.string().uuid(), ...delivery }).strict();
+const input = z.union([z.object({}).strict(), checkInput, toldInput]);
 
 /**
  * The contract with Game, one reply at a time:
@@ -25,13 +23,15 @@ export async function POST(request: NextRequest) {
   return serviceRoute(request, 'delivering goal replies', async () => {
     const body = await readBody(request, input);
     if (body.response) return body.response;
-    if ('check' in body.data) {
-      const { check: id, ...rest } = body.data;
-      return json(request, { ok: await replyStillDeliverable({ id, ...rest }) });
+    const check = checkInput.safeParse(body.data);
+    if (check.success) {
+      const { check: id, ownerId, matrixUserId, lease } = check.data;
+      return json(request, { ok: await replyStillDeliverable({ id, ownerId, matrixUserId, lease }) });
     }
-    if ('told' in body.data) {
-      const { told: id, ...rest } = body.data;
-      return json(request, { ok: (await confirmReply({ id, ...rest })) === 'told' });
+    const told = toldInput.safeParse(body.data);
+    if (told.success) {
+      const { told: id, ownerId, matrixUserId, lease } = told.data;
+      return json(request, { ok: (await confirmReply({ id, ownerId, matrixUserId, lease })) === 'told' });
     }
     return json(request, { replies: await claimReplies() });
   });
