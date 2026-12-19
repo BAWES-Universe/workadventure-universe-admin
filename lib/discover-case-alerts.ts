@@ -8,6 +8,15 @@ import { sweepLimits, DISCOVER_SWEEP_MS } from '@/lib/discover-sweep';
 // https://docs.pagerduty.com/incident-management/schedules/escalation-policies
 export const ESCALATION_MS = 30 * 60_000;
 
+// With no Sentry client (no DSN) nothing can be delivered. The alert is NOT recorded as sent then: the cases stay due and are sent the moment a
+// transport exists. The log line that says so is written once per escalation interval, not on every sweep.
+let silencedUntil = 0;
+function noTransport(waiting: number, now: Date) {
+  if (now.getTime() < silencedUntil) return;
+  silencedUntil = now.getTime() + ESCALATION_MS;
+  console.error('[Discover] ' + waiting + ' case(s) are waiting for a page and no alert transport (Sentry) is configured. They stay due until one is.');
+}
+
 function alertAdmin(number: number) {
   const message = 'Discover case #' + number;
   console.warn(message);
@@ -63,6 +72,10 @@ export async function alertCases(now = new Date(), only?: number): Promise<numbe
       if (pick) send.push(pick.number);
     }
     if (!send.length) return 0;
+    if (!Sentry.getClient?.()) {
+      noTransport(send.length, now);
+      return 0;
+    }
     await tellSentry(() => send.forEach(alertAdmin));
     await tx.discoverCase.updateMany({
       where: { number: { in: send } },

@@ -1187,7 +1187,7 @@ export async function orphanSources(tx: Db, itemId: string): Promise<string[]> {
  * Which hold an item is held by now, as something that changes whenever the hold is set, replaced or lifted: a number that only goes up.
  *  - its own hold: how many hold and release events the item has had (every one writes one in its own step, under the item's lock, so no two
  *    holds share a number whatever the clock says; an older Orbit writes the same events)
- *  - a hold that reaches it from another item: the same for each such item that is still there ("via:source:count,..."; one that is gone
+ *  - a hold that reaches it from another item: the same for each such item that is still there ("via:source:item:count,..."; one that is gone
  *    cannot change)
  *  - null: nothing holds it
  */
@@ -1201,7 +1201,8 @@ export async function holdRevision(tx: Db, itemId: string): Promise<string | nul
   const parts: string[] = [];
   for (const source of sources) {
     const origin = await tx.discoverItem.findUnique({ where: itemWhere({ kind: ref.kind, id: source }), select: { id: true } });
-    parts.push(source + ':' + (origin ? await tx.discoverEvent.count({ where: { itemId: origin.id, kind: 'hold' } }) : 0));
+    // The item's id is kept with its count: its events stay when it is deleted, so a case can still tell whether the hold changed since
+    parts.push(source + ':' + (origin ? origin.id : '-') + ':' + (origin ? await tx.discoverEvent.count({ where: { itemId: origin.id, kind: 'hold' } }) : 0));
   }
   return 'via:' + parts.join(',');
 }

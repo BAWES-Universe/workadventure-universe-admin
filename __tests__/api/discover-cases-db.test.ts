@@ -22,7 +22,7 @@ import { orphanToken, REPORT_LIMITS } from '@/lib/discover-cases';
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@sentry/nextjs', () => ({
   withScope: (run: (scope: unknown) => void) => run({ clear: jest.fn(), addEventProcessor: mockProcessor }),
-  captureMessage: jest.fn(), captureException: jest.fn(), getClient: () => ({}), flush: jest.fn(async () => true),
+  captureMessage: jest.fn(), captureException: jest.fn(), getClient: jest.fn(() => ({})), flush: jest.fn(async () => true),
 }));
 
 const mockProcessor = jest.fn();
@@ -256,6 +256,34 @@ db('Pages on Discover private cases', () => {
     expect((await change(row.number, 'close')).status).toBe(200);
     expect(await alertCases(new Date(later.getTime() + ESCALATION_MS), row.number)).toBe(0);
     expect((await read(row.number)).closedAt).toBeInstanceOf(Date);
+  });
+
+  it('does not record an alert as sent when no alert transport is configured, and sends it once there is one', async () => {
+    const { listingId } = await page();
+    const getClient = jest.mocked(Sentry.getClient);
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const captured = jest.mocked(Sentry.captureMessage);
+    try {
+      getClient.mockImplementation((() => undefined) as never);
+      captured.mockClear();
+      const row = await send(listingId);
+      const due = row.nextAlertAt!;
+      expect(row.alertedAt).toBeNull();
+      expect(captured).not.toHaveBeenCalled();
+      expect(await alertCases(due, row.number)).toBe(0);
+      expect(await alertCases(new Date(due.getTime() + 1_000), row.number)).toBe(0);
+      expect(log.mock.calls.filter(([line]) => String(line).includes('no alert transport'))).toHaveLength(1);
+      const kept = await read(row.number);
+      expect(kept.alertedAt).toBeNull();
+      expect(kept.nextAlertAt!.getTime()).toBe(due.getTime());
+      // A transport comes: the case is still due and is sent at once
+      getClient.mockImplementation((() => ({})) as never);
+      expect(await alertCases(new Date(due.getTime() + 2_000), row.number)).toBe(1);
+      expect((await read(row.number)).alertedAt).toBeInstanceOf(Date);
+    } finally {
+      getClient.mockImplementation((() => ({})) as never);
+      log.mockRestore();
+    }
   });
 
   it('reports a template and only its maker can ask for a review', async () => {
@@ -875,6 +903,26 @@ db('Pages on Discover private cases', () => {
     expect(await holdsOf(original.itemId)).toBeGreaterThan(before);
     // What it showed is the hold there was when it read, with the count of that same moment
     expect(shown).toMatchObject({ id: original.listingId, holdGen: before });
+  });
+
+  it('does not let an appeal for one inherited hold release the hold that replaced it after the source was deleted', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+    expect(appeal.heldRev).toMatch(/^via:[^:]+:[^:]+:\d+$/);
+    // Another admin lifts that hold and sets a new one (the source is still there), then the page is deleted: the new hold keeps reaching the copy
+    expect(await releaseHold(original.listingId, huda.id)).toBe(true);
+    await ready(original.itemId, false, new Date(Date.now() + 3_600_000));
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    await prisma.artifact.delete({ where: { id: original.ref.id } });
+    const token = orphanToken(await orphanSources(prisma, copy.itemId));
+    const shown = (await (await list()).json()).cases.find((row: { number: number }) => row.number === appeal.number);
+    expect(shown).toMatchObject({ orphan: null, held: false });
+    expect((await change(appeal.number, 'release', { orphan: token })).status).toBe(409);
+    expect(await prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } })).toBeGreaterThan(0);
+    expect((await read(appeal.number)).closedAt).toBeNull();
   });
 
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {

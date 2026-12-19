@@ -61,19 +61,31 @@ export async function reportListing(listingId: string, reporterId: string, reaso
   return { reported: true };
 }
 
-/** What an orphan release is checked against: the sources of the holds the item inherits from items that are gone. */
 /**
- * The sources an appeal was opened for when the hold that reached the item was inherited: the stored revision lists them ("via:source:count,...";
- * null when the case was opened for the item's own hold, or for none). A Release of orphaned holds may lift only holds the case was opened for.
+ * What an appeal about an inherited hold was opened for: the stored revision lists each source with the item that held it and how many hold
+ * and release events that item had ("via:source:item:count,..."; "-" and 0 when the source was already gone; null when the case was opened for
+ * the item's own hold, or for none). A Release of orphaned holds may lift only holds the case was opened for, and a hold is the one the case was
+ * opened for only while its source item has had no hold or release since: the events of a deleted item stay, so the count can still be read.
  */
-export function inheritedSources(heldRev: string | null): string[] | null {
+export function inheritedSources(heldRev: string | null): Array<{ source: string; item: string; count: number }> | null {
   if (!heldRev || !heldRev.startsWith('via:')) return null;
-  return heldRev.slice(4).split(',').filter(Boolean).map((part) => part.slice(0, part.lastIndexOf(':')));
+  return heldRev.slice(4).split(',').filter(Boolean).map((part) => {
+    const [source, item, count] = part.split(':');
+    return { source, item, count: Number(count) };
+  });
 }
-const coveredBy = (heldRev: string | null, orphans: string[]) => {
+async function coveredBy(db: Prisma.TransactionClient, heldRev: string | null, orphans: string[]) {
   const opened = inheritedSources(heldRev);
-  return opened !== null && orphans.every((source) => opened.includes(source));
-};
+  if (opened === null) return false;
+  for (const source of orphans) {
+    const one = opened.find((entry) => entry.source === source);
+    if (!one) return false;
+    // A source that was already gone when the case was opened cannot have had a hold set or lifted since; one that was there must still be at
+    // the count the case saw: a hold lifted and set again by somebody else is another hold
+    if (one.item !== '-' && (await db.discoverEvent.count({ where: { itemId: one.item, kind: 'hold' } })) !== one.count) return false;
+  }
+  return true;
+}
 export const orphanToken = (sources: string[]) => createHash('sha256').update(sources.join(',')).digest('hex').slice(0, 24);
 
 /** No case number, reporter, reason or copy of the report crosses the maker boundary, in either direction. */
@@ -160,7 +172,7 @@ export async function openCases(adminId: string, before?: number) {
     const gone = source && 'orphan' in source ? (source as { orphan: string[] }).orphan : [];
     // Orphaned holds are offered only to a case that was opened for holds that reached the item from those pages: an appeal about the item's own
     // hold does not get authority over a hold from a page that is deleted later
-    const orphan = gone.length && coveredBy(row.openedFor, gone) ? orphanToken(gone) : null;
+    const orphan = gone.length && (await coveredBy(prisma, row.openedFor, gone)) ? orphanToken(gone) : null;
     const shown: Omit<typeof row, 'openedFor'> & { openedFor?: string | null } = { ...row };
     delete shown.openedFor;
     return { ...shown, held: row.held || orphan !== null, orphan, source: source && !('orphan' in source) ? source : null };
@@ -207,7 +219,7 @@ export async function handleCase(number: number, action: CaseAction, seen: SeenC
           const gone = await orphanSources(tx, itemId);
           if (orphanToken(gone) !== seen.orphan) throw new DiscoverError('changed', 409, 'The holds that reach this item changed. Look again.');
           const mine = await tx.discoverCase.findUnique({ where: { number }, select: { heldRev: true } });
-          if (!coveredBy(mine?.heldRev ?? null, gone)) throw new DiscoverError('changed', 409, 'This case is about a hold that is not the hold there is now. Look again.');
+          if (!(await coveredBy(tx, mine?.heldRev ?? null, gone))) throw new DiscoverError('changed', 409, 'This case is about a hold that is not the hold there is now. Look again.');
           return;
         }
         await expectHoldCount(seen.holdGen)(tx, itemId);
