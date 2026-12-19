@@ -100,9 +100,9 @@ run('A question about a held goal', () => {
     expect([retry]).toEqual(expected);
     const destination = { ownerId: personId, matrixUserId, lease: retry.lease };
     // The first try's lease is gone: its late confirmation changes nothing, the second try's does
-    expect(await (await replies(request({ told: id, ...destination, lease: first.lease }))).json()).toEqual({ ok: false });
+    expect(await (await replies(request({ told: id, ...destination, lease: first.lease, eventId: '$e1:example.test' }))).json()).toEqual({ ok: false });
     expect(await (await replies(request({ check: id, ...destination }))).json()).toEqual({ ok: true });
-    expect(await (await replies(request({ told: id, ...destination }))).json()).toEqual({ ok: true });
+    expect(await (await replies(request({ told: id, ...destination, eventId: '$e1:example.test' }))).json()).toEqual({ ok: true });
     expect(await claim()).toEqual([]);
     expect(await prisma.goalShareRequest.findUnique({ where: { id } })).toMatchObject({ body: null, toldAt: expect.any(Date) });
   });

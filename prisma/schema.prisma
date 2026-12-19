@@ -5413,6 +5413,8 @@ model GoalShareRequest {
   body       String?
   claimedAt  DateTime? @map("claimed_at")
   toldAt     DateTime? @map("told_at")
+  // The Matrix event the reply went out as, kept when it is confirmed (an id, never the words)
+  toldEventId String?  @map("told_event_id")
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
 

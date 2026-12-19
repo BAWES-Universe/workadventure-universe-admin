@@ -81,6 +81,13 @@ export async function retireUndeliverableReplies() {
         WHERE i.id = q.item_id AND i.owner_id = q.owner_id AND i.bot_id = q.bot_id AND i.state <> 'deleted')`);
 }
 
+/**
+ * The owner's stored Matrix id is a private reply address only when it is theirs alone. The game saves the chat id each player's client reports,
+ * so two Orbit accounts can hold one (the same refusal as `shared_chat_id` in bot-access). A reply is neither claimed nor sent to such a link: it
+ * is kept, as for a missing link, and told once the link is the owner's alone.
+ */
+const onlyTheirs = Prisma.sql`NOT EXISTS (SELECT 1 FROM users other WHERE other.matrix_chat_id = u.matrix_chat_id AND other.id <> u.id)`;
+
 /** What Game is handed to deliver. It sends to `matrixUserId` only, checks it again right before sending, and confirms with the same four fields. */
 type Reply = { id: string; botId: string; ownerId: string; matrixUserId: string; body: string; lease: string };
 /** The destination a reply was claimed for. `lease` is the time of the claim: a second claim (after the lease runs out) has another one. */
@@ -94,7 +101,7 @@ export async function claimReplies() {
   const claimed = await prisma.$queryRaw<(Omit<Reply, 'lease'> & { lease: Date })[]>(Prisma.sql`
     WITH ready AS (
       SELECT q.id, u.matrix_chat_id ${recipients}
-      WHERE q.answered_at IS NOT NULL AND q.told_at IS NULL AND u.matrix_chat_id IS NOT NULL
+      WHERE q.answered_at IS NOT NULL AND q.told_at IS NULL AND u.matrix_chat_id IS NOT NULL AND ${onlyTheirs}
         AND (q.claimed_at IS NULL OR q.claimed_at <= ${cutoff})
       ORDER BY q.answered_at, q.id LIMIT 50 FOR UPDATE OF q SKIP LOCKED
     )
@@ -112,21 +119,26 @@ export async function replyStillDeliverable(delivery: Delivery) {
   const rows = await prisma.$queryRaw<{ ok: number }[]>(Prisma.sql`
     SELECT 1 AS ok ${recipients}
     WHERE q.id = ${delivery.id} AND q.owner_id = ${delivery.ownerId} AND q.answered_at IS NOT NULL AND q.told_at IS NULL AND q.body IS NOT NULL
-      AND q.claimed_at = ${new Date(delivery.lease)} AND u.matrix_chat_id = ${delivery.matrixUserId}`);
+      AND q.claimed_at = ${new Date(delivery.lease)} AND u.matrix_chat_id = ${delivery.matrixUserId} AND ${onlyTheirs}`);
   return rows.length === 1;
 }
 
 /**
- * Game says it sent. Recorded only for the claim and destination it was handed (same owner, same lease, the owner's link is still that Matrix id);
- * otherwise nothing changes and the reply stays claimed, so it goes to the owner's current link once the claim runs out. Already told is told.
+ * Game says it sent, and gives the Matrix event it got back. Recorded only for the claim and destination it was handed (same owner, same lease, the
+ * owner's link is still that Matrix id) and only while the owner still owns the Brick and the check, neither is deleted and the owner is not a
+ * guest. A Brick that is only switched off still confirms: the message went to the right person, and refusing would send it twice when it comes
+ * back. Anything refused changes nothing and the reply stays claimed, so it goes to the owner's current link once the claim runs out (or is retired,
+ * if the Brick or check is gone for good). Already told is told.
  */
-export async function confirmReply(delivery: Delivery): Promise<'told' | 'refused'> {
-  // Retain the deduplication key, not the team's message.
+export async function confirmReply(delivery: Delivery, eventId: string): Promise<'told' | 'refused'> {
+  // Retain the deduplication key and the event it went out as, not the team's message.
   const changed = await prisma.$executeRaw(Prisma.sql`
-    UPDATE goal_share_requests q SET told_at = ${new Date()}, body = NULL
-    FROM users u
+    UPDATE goal_share_requests q SET told_at = ${new Date()}, body = NULL, told_event_id = ${eventId}
+    FROM users u, bots b, brick_items i
     WHERE q.id = ${delivery.id} AND q.owner_id = ${delivery.ownerId} AND q.claimed_at = ${new Date(delivery.lease)} AND q.told_at IS NULL
-      AND u.id = q.owner_id AND u.matrix_chat_id = ${delivery.matrixUserId}`);
+      AND u.id = q.owner_id AND u.matrix_chat_id = ${delivery.matrixUserId} AND NOT u.is_guest
+      AND b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL AND b.deleted_at IS NULL
+      AND i.id = q.item_id AND i.owner_id = q.owner_id AND i.bot_id = q.bot_id AND i.state <> 'deleted'`);
   if (changed === 1) return 'told';
   const [row] = await prisma.$queryRaw<{ told: boolean }[]>`
     SELECT told_at IS NOT NULL AS told FROM goal_share_requests WHERE id = ${delivery.id} AND owner_id = ${delivery.ownerId}`;
