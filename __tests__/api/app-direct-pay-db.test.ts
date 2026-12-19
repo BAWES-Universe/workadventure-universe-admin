@@ -1297,6 +1297,31 @@ run('payments for pages, in a real database', () => {
       expect((await connectionState(connectionId)).signInLostAt).toBeNull();
     });
 
+    it('does not end an order for a payment found under a key saved after the order was made, for a setup a Brick wrote: it may be another account at the service', async () => {
+      const { id: connectionId, serverId } = await connectGateway();
+      const make = async (address: string) => {
+        const artifactId = await makeArtifact();
+        await job(serverId, artifactId);
+        gateway();
+        return (await checkout(artifactId, address)).orderId;
+      };
+      const replacedOrder = await make('203.0.113.50');
+      const untouchedOrder = await make('203.0.113.51');
+      const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: connectionId } });
+      const base = row.definition as { operations: Record<string, unknown>[] };
+      const asCustom = definitionSchema.parse({ ...base, service: 'custom', operations: base.operations.map((operation) => ({ ...operation, verified: false })) });
+      await prisma.appConnection.update({ where: { id: connectionId }, data: { definition: asCustom as object, definitionHash: hashDefinition(asCustom), reconnectedAt: null } });
+      // A paid record for another order under the same reference spelling: not this order's payment
+      const elsewhere = (order: string) => paidRecord(order, { reference: { order: 'someone-elses-order' } });
+      mockSend.current = () => ({ status: 200, body: elsewhere('x') });
+      // No key was saved since the order was made: the service's word is final, as it always was
+      expect(await settle(untouchedOrder)).toMatchObject({ status: 'cant_confirm' });
+      // A key saved after it was made: the answer may be another account's, so nothing is ended or marked reconciled
+      await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date(Date.now() + 1000) } });
+      expect(await settle(replacedOrder)).toMatchObject({ status: 'checking' });
+      expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: replacedOrder } })).toMatchObject({ status: 'pending', reconciled: false });
+    });
+
     it('never puts the key in anything kept about the order', async () => {
       const { artifactId } = await pending();
       gateway({ record: (order) => paidRecord(order) });
@@ -2261,6 +2286,41 @@ run('payments for pages, in a real database', () => {
         const [order] = await orders(artifactId);
         expect(order).toMatchObject({ status: 'creating', closedAt: null });
         expect(await prisma.appPageOrderEvent.count({ where: { orderId: order.id, reason: 'start_sent' } })).toBe(0);
+      });
+
+      it('keeps an order whose first try got no answer when the retry cannot read the key, or gets an answer with no usable checkout: the earlier try may have made the payment', async () => {
+        const { artifactId, connectionId } = await pending();
+        const code = word();
+        const intentId = wish();
+        const timedOut = () => {
+          mockSend.current = () => {
+            throw new GuardError('timeout', 'no answer');
+          };
+        };
+        timedOut();
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        const first = (await orders(artifactId)).find((row) => row.intentId === intentId)!;
+        const again = () => prisma.appPageOrder.update({ where: { id: first.id }, data: { createdAt: new Date(Date.now() - 120_000), checkedAt: new Date(Date.now() - 120_000) } });
+        // An answer that is not a usable checkout (an address that is not one of the service's own)
+        await again();
+        gateway({ create: { transaction: { url: 'https://elsewhere.example/pay' } } });
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+        // A key that cannot be read
+        await again();
+        const real = (await prisma.appConnection.findUniqueOrThrow({ where: { id: connectionId } })).keyCipher;
+        await prisma.appConnection.update({ where: { id: connectionId }, data: { keyCipher: 'not-a-sealed-key' } });
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        expect((await orders(artifactId)).find((row) => row.intentId === intentId)).toMatchObject({ status: 'creating', closedAt: null });
+        // A first try with the same answers has nothing earlier to protect
+        const fresh = wish();
+        expect(await begin(artifactId, fresh, word())).toMatchObject({ status: 'unavailable' });
+        expect((await orders(artifactId)).find((row) => row.intentId === fresh)).toMatchObject({ status: 'not_paid' });
+        await prisma.appConnection.update({ where: { id: connectionId }, data: { keyCipher: real } });
+        const other = wish();
+        gateway({ create: { transaction: { url: 'https://elsewhere.example/pay' } } });
+        expect(await begin(artifactId, other, word())).toMatchObject({ status: 'unavailable' });
+        expect((await orders(artifactId)).find((row) => row.intentId === other)).toMatchObject({ status: 'cant_confirm' });
       });
 
       it('keeps an order whose first try got no answer when the retry meets a refused key: the payment may exist, and closing it would lose its checkout link', async () => {

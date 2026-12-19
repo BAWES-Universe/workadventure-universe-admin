@@ -530,11 +530,22 @@ async function runStart(
   const { create } = payment;
   const operation = definition.operations.find((candidate) => candidate.id === create.operation);
   if (!operation) return fail('not_paid', 'start_no_operation');
-  // A key that cannot be read (damaged, or sealed with a key we no longer have) is a payment that cannot start: the order is closed, never left open
+  // The mark this attempt wrote before sending (see below), so that it does not count itself as an earlier try
+  let sentMark: string | null = null;
+  // An earlier try at this order may have made the payment (it got no usable answer), and a refusal now cannot tell us: the order is kept, as for any other
+  // unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
+  // A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment)
+  const earlierTry = async (): Promise<boolean> => {
+    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), reason: { in: [...UNSURE_START_REASONS, 'start_sent'] } } }).catch(() => null);
+    return earlier === null || earlier > 0;
+  };
+  // A key that cannot be read (damaged, or sealed with a key we no longer have) is a payment that cannot start: the order is closed, never left open. Unless an
+  // earlier try at it may have made the payment: that order is kept, as for a refusal
   let key: string;
   try {
     key = readKey(connection);
   } catch {
+    if (await earlierTry()) return unsure('start_refused_after_unsure');
     return fail('not_paid', 'start_key_unreadable');
   }
   const args: Record<string, unknown> = {
@@ -556,14 +567,6 @@ async function runStart(
 
   const startedAt = new Date();
   let answer;
-  let sentMark: string | null = null;
-  // An earlier try at this order may have made the payment (it got no usable answer), and a refusal now cannot tell us: the order is kept, as for any other
-  // unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
-  // A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment)
-  const earlierTry = async (): Promise<boolean> => {
-    const earlier = await prisma.appPageOrderEvent.count({ where: { orderId: order.id, ...(sentMark ? { id: { not: sentMark } } : {}), reason: { in: [...UNSURE_START_REASONS, 'start_sent'] } } }).catch(() => null);
-    return earlier === null || earlier > 0;
-  };
   try {
     const built = buildRequest(definition, operation.id, args, key);
     // Written BEFORE the request goes out, so an attempt that is cut short (the process stops, the answer is never written down) still leaves a record that a
@@ -630,8 +633,15 @@ async function runStart(
   const where = valueAt(picked, create.checkoutUrlPath);
   const checkoutUrl = typeof where === 'string' ? safeCheckoutUrl(where, payment.checkoutHosts) : null;
   // An address that carries the key is never kept or given out, and never rewritten either (it may be signed): the checkout is not used
-  if (checkoutUrl && carriesKey(checkoutUrl, key)) return fail('cant_confirm', 'start_address_carries_key');
-  if (typeof providerRef !== 'string' || !providerRef || providerRef.length > 255 || !checkoutUrl) return fail('cant_confirm', 'start_no_checkout');
+  // An answer with no usable checkout is not the end of an order an earlier try may have made: it is kept, as for any answer that cannot be used
+  if (checkoutUrl && carriesKey(checkoutUrl, key)) {
+    if (await earlierTry()) return unsure('start_unusable_answer');
+    return fail('cant_confirm', 'start_address_carries_key');
+  }
+  if (typeof providerRef !== 'string' || !providerRef || providerRef.length > 255 || !checkoutUrl) {
+    if (await earlierTry()) return unsure('start_unusable_answer');
+    return fail('cant_confirm', 'start_no_checkout');
+  }
   // Kept so a blocked pop-up can go on with the SAME order, and so a later look can find the payment
   const kept = await moveOrder(order.id, { from: 'creating', to: 'pending', reason: 'checkout_ready', lease, data: { providerRef, checkoutUrl } });
   // Closed by someone else while the service was being asked (a sweep that gave up on it), or taken over by a later attempt, which saves the
@@ -1062,6 +1072,9 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
     // A payment service other than the one that made the order is believed only when the reference, the amount, the currency (and the mode) all match: anything else it says
     // about this order (a payment for something else, too) ends nothing and marks nothing reconciled, so the order stays in the long wait and Check payment still asks
     if (substitute && !same) return later(view(order.status));
+    // A setup a Brick wrote is not tried when its key is replaced, so a key saved after this order was made may be for another account at the service, which can answer
+    // for another payment under the same reference: that is not the service's word about THIS order. Nothing is ended or marked reconciled, and it is asked again
+    if (!same && definition.service === 'custom' && connection.reconnectedAt && connection.reconnectedAt.getTime() > order.createdAt.getTime()) return later(view(order.status));
     // Completed at the service, but not for what we asked: never counted as paid
     if (!same) {
       // A payment for something else is for a person to look at: nothing more is asked automatically
