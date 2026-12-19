@@ -91,13 +91,14 @@ export const orphanToken = (sources: string[]) => createHash('sha256').update(so
 /** No case number, reporter, reason or copy of the report crosses the maker boundary, in either direction. */
 export async function askForReview(itemId: string, ownerId: string) {
   const opened = await prisma.$transaction(async (tx) => {
-    const listingId = await reviewableListing(tx, itemId, ownerId);
-    if (!listingId) throw notFound();
+    const reviewable = await reviewableListing(tx, itemId, ownerId);
+    if (!reviewable) throw notFound();
+    const { listingId, revision } = reviewable;
     // A report of the same person on the same listing is written under this lock (see reportListing): the check below for a case that is in
     // the way sees every report that has committed, and none can commit between that check and the write.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover-report-on:' + listingId}))`;
-    // Which hold the item has now (see holdRevision): the case is made for it, and a request is a retry only while it is still the same one
-    const revision = await holdRevision(tx, itemId);
+    // Which hold the item has now (see holdRevision) came from the same read as "a hold reaches it" (reviewableListing, under the sources' rows):
+    // the case is made for it, and a request is a retry only while it is still the same one
     const now = new Date();
     const last = await tx.discoverCase.findFirst({
       where: { itemId, heldAt: { not: null } },

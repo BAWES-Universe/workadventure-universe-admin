@@ -858,6 +858,17 @@ db('Pages on Discover private cases', () => {
       await prisma.$executeRawUnsafe(query);
       expect(await prisma.artifactFact.count({ where: { id: { in: gone.map((one) => one.id) } } })).toBe(0);
       expect(await prisma.artifactFact.count({ where: { id: { in: kept.map((one) => one.id) } } })).toBe(3);
+      // The verification query counts what is left and what is past the window, and reaches zero after the expiry query ran
+      const verify = queryOf('Verification query');
+      const mine = async () => {
+        const [row] = await prisma.$queryRawUnsafe<Array<{ past_window: bigint; left: bigint }>>(verify);
+        return { past: Number(row.past_window), left: Number(row.left) };
+      };
+      const stale = await row('impression', old);
+      expect((await mine()).past).toBeGreaterThan(0);
+      await prisma.$executeRawUnsafe(query);
+      expect((await mine()).past).toBe(0);
+      expect(await prisma.artifactFact.count({ where: { id: stale.id } })).toBe(0);
     } finally {
       await prisma.artifactFact.deleteMany({ where: { artifactId: tag } });
     }
@@ -996,6 +1007,104 @@ db('Pages on Discover private cases', () => {
     const response = await lift(new NextRequest(guarded, { method: 'DELETE' }), { params: Promise.resolve({ id: copy.listingId, holdGen: String(await holdsOf(copy.itemId)) }) });
     expect(await response.json()).toEqual({ released: false });
     expect(await events()).toBe(before);
+  });
+
+  it('takes eligibility and the hold revision of an appeal from one read: a hold lifted between the two reads cannot leave a case with no revision', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    let fired = false;
+    let lifting: Promise<boolean> | undefined;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((first: unknown, ...rest: unknown[]) => {
+      if (typeof first !== 'function') return real(first, ...rest);
+      return real(async (tx: Record<string, unknown>) => {
+        const holds = tx.discoverHold as Record<string, unknown>;
+        const find = holds.findMany as (...a: unknown[]) => Promise<unknown>;
+        const wrapped = new Proxy(tx, {
+          get(target, key, receiver) {
+            if (key !== 'discoverHold') return Reflect.get(target, key, receiver);
+            return new Proxy(holds, {
+              get(model, method, who) {
+                if (method !== 'findMany') return Reflect.get(model, method, who);
+                return async (...args: unknown[]) => {
+                  const result = await find.apply(model, args);
+                  if (!fired) {
+                    fired = true;
+                    // A moderator of the source lifts the hold right after the first read of the holds that reach the copy (not awaited: bringing
+                    // the copy in line waits for the copy's lock, which this step holds)
+                    lifting = releaseHold(original.listingId, huda.id);
+                    for (let wait = 0; wait < 100 && (await prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } })) > 0; wait++) await new Promise((done) => setTimeout(done, 50));
+                  }
+                  return result;
+                };
+              },
+            });
+          },
+        });
+        return (first as (t: unknown) => Promise<unknown>)(wrapped);
+      }, ...rest);
+    }) as never);
+    try {
+      expect((await review(game({ itemId: copy.itemId }, omar))).status).toBe(404);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fired).toBe(true);
+    expect(await lifting).toBe(true);
+    expect(await prisma.discoverCase.count({ where: { itemId: copy.itemId } })).toBe(0);
+  });
+
+  it('keeps a source from lifting the hold that reaches a copy until the appeal for it is written, and stores the revision it read', async () => {
+    const original = await page();
+    const copy = await page(false, original.ref.id);
+    expect(await holdListing(original.listingId, 'policy', huda.id)).toBe(true);
+    const before = await holdsOf(original.itemId);
+    const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    let reads = 0;
+    let lifting: Promise<boolean> | undefined;
+    let releasedEarly = false;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((first: unknown, ...rest: unknown[]) => {
+      if (typeof first !== 'function') return real(first, ...rest);
+      return real(async (tx: Record<string, unknown>) => {
+        const holds = tx.discoverHold as Record<string, unknown>;
+        const find = holds.findMany as (...a: unknown[]) => Promise<unknown>;
+        const wrapped = new Proxy(tx, {
+          get(target, key, receiver) {
+            if (key !== 'discoverHold') return Reflect.get(target, key, receiver);
+            return new Proxy(holds, {
+              get(model, method, who) {
+                if (method !== 'findMany') return Reflect.get(model, method, who);
+                return async (...args: unknown[]) => {
+                  const result = await find.apply(model, args);
+                  reads += 1;
+                  // After the read the appeal is decided on (the second one: the first only finds which rows to take), the source's moderator lifts the hold
+                  if (reads === 2) {
+                    lifting = releaseHold(original.listingId, huda.id);
+                    // It waits for the rows this step holds for share: it must not get through while the appeal is being written
+                    for (let wait = 0; wait < 20 && !releasedEarly; wait++) {
+                      releasedEarly = (await prisma.discoverHold.count({ where: { sourceId: original.ref.id, releasedAt: null } })) === 0;
+                      if (!releasedEarly) await new Promise((done) => setTimeout(done, 50));
+                    }
+                  }
+                  return result;
+                };
+              },
+            });
+          },
+        });
+        return (first as (t: unknown) => Promise<unknown>)(wrapped);
+      }, ...rest);
+    }) as never);
+    try {
+      expect(await (await review(game({ itemId: copy.itemId }, omar))).json()).toEqual({ requested: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(releasedEarly).toBe(false);
+    expect(await lifting).toBe(true); // it went on once the appeal was written
+    const appeal = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: copy.itemId } });
+    expect(appeal.heldRev).toMatch(new RegExp(':' + before + '$')); // the hold it read, not the one after the release
   });
 
   it('keeps the whole revision of a hold that reaches a copy from many pages, and asks for a review with it', async () => {

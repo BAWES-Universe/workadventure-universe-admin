@@ -1191,12 +1191,12 @@ export async function orphanSources(tx: Db, itemId: string): Promise<string[]> {
  *    cannot change)
  *  - null: nothing holds it
  */
-export async function holdRevision(tx: Db, itemId: string): Promise<string | null> {
+export async function holdRevision(tx: Db, itemId: string, known?: Reaching): Promise<string | null> {
   const item = await tx.discoverItem.findUnique({ where: { id: itemId } });
   if (!item) return null;
   if (item.universeHold) return String(await tx.discoverEvent.count({ where: { itemId, kind: 'hold' } }));
   const ref = refOf(item);
-  const sources = [...new Set((await reachingHolds(tx, ref)).rows.map((row) => row.sourceId))].sort();
+  const sources = [...new Set((known ?? (await reachingHolds(tx, ref))).rows.map((row) => row.sourceId))].sort();
   if (!sources.length) return null;
   const parts: string[] = [];
   for (const source of sources) {
@@ -1223,16 +1223,31 @@ async function afterCommit<T>(follow: Promise<T>): Promise<T> {
 }
 
 /** Serialize the maker's request with a hold/release. A failed check is not a human hold. */
-export async function reviewableListing(tx: Db, itemId: string, ownerId: string): Promise<string | null> {
+export async function reviewableListing(tx: Db, itemId: string, ownerId: string): Promise<{ listingId: string; revision: string | null } | null> {
   const where = { id: itemId, OR: [{ artifact: { ownerId } }, { brickTemplate: { makerId: ownerId } }] };
   const found = await tx.discoverItem.findFirst({ where });
   if (!found) return null;
   const ref = refOf(found);
   await lockSubject(tx, ref);
   const item = await tx.discoverItem.findFirst({ where });
-  if (!item || (!item.universeHold && !heldBy(await reachingHolds(tx, ref)))) return null;
+  if (!item) return null;
+  // Whether a hold reaches the item and WHICH hold it is are one read: the copy's lock does not stop the moderator of a source from lifting or
+  // replacing the hold that reaches it, so the rows of the sources are taken for share (the order every release takes them for update in, so
+  // none can be lifted or replaced until this step ends), and the hold is read again under them. A source that turned up between the two reads
+  // is taken too, and the step reads once more.
+  const taken = new Set<string>();
+  let reaching = await reachingHolds(tx, ref);
+  for (let round = 0; ; round++) {
+    const sources = [...new Set(reaching.rows.map((row) => row.sourceId))];
+    if (sources.every((source) => taken.has(source))) break;
+    if (round >= 5) throw new DiscoverError('busy', 409, 'The holds that reach this item are changing. Try again.');
+    sources.forEach((source) => taken.add(source));
+    await tx.$queryRaw`SELECT 1 FROM "discover_holds" WHERE "source_id" = ANY(${[...taken]}) AND "released_at" IS NULL ORDER BY "source_id", "kind", "key" FOR SHARE`;
+    reaching = await reachingHolds(tx, ref);
+  }
+  if (!item.universeHold && !heldBy(reaching)) return null;
   const listing = await tx.discoverListing.findFirst({ where: { itemId }, orderBy: { updatedAt: 'desc' }, select: { id: true } });
-  return listing?.id ?? null;
+  return listing ? { listingId: listing.id, revision: await holdRevision(tx, itemId, reaching) } : null;
 }
 
 /**
