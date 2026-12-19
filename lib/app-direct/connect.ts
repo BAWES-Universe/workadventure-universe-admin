@@ -52,6 +52,12 @@ export interface KeyFormView {
   /** What the form will do to prove the key ("Looks up one payment"), or null when nothing is checked. */
   check: string | null;
   /**
+   * A setup a Brick wrote with a check of its own: the exact request the form would send to prove the key, shown so the owner can choose to send it.
+   * It is sent only when the owner taps for it (`submitKey` with `checkNow`); Save alone sends nothing. Built by the form from the setup's data, never
+   * the Brick's own description of it, and it never holds the key (a placeholder stands where the key goes). Null for a shipped service (always checked) and for a setup with no check.
+   */
+  tapCheck: { method: string; url: string; keyIn: { in: 'header' | 'query'; name: string }; body: string | null } | null;
+  /**
    * Set when the service can take a payment for a page: where buyers are sent to pay, and the answers of the service that count as
    * paid. Shown for every setup, shipped or a Brick's draft, because confirming the form is what lets pages of this person take payments.
    */
@@ -202,7 +208,8 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
   const host = origin.ok ? origin.host : '';
   const readable = domainToUnicode(host);
   const custom = definition.service === 'custom';
-  // A setup a Brick wrote from docs is never checked on Save (see submitKey), so the form does not describe a check for it
+  // A setup a Brick wrote from docs is not checked on Save unless the owner taps for it (see submitKey), so the form does not describe a check for it in the Brick's words:
+  // it shows the exact request instead (`tapCheck`)
   const checkOperation = definition.check && !custom ? definition.operations.find((operation) => operation.id === definition.check?.operation) : null;
   const replacing = row.connectionId ? await prisma.appConnection.findFirst({ where: { id: row.connectionId, ownerId }, select: { keyLast4: true, keyMode: true } }) : null;
   return {
@@ -221,6 +228,7 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
     source: null,
     differentSite: false,
     check: checkOperation ? checkOperation.label : null,
+    tapCheck: custom ? tapCheckOf(definition) : null,
     // Where buyers pay and what counts as paid are the Brick's claim for a setup it wrote; the form does not state them as fact
     payments: definition.payment && !custom ? { checkoutHosts: definition.payment.checkoutHosts, paidWhen: definition.payment.lookup.successStates, testAndLive: !!definition.modes } : null,
     replacing: replacing ? { keyLast4: replacing.keyLast4, mode: replacing.keyMode } : null,
@@ -228,6 +236,22 @@ export async function readKeyForm(requestId: string, ownerId: string): Promise<K
     checkInProgress: checkIsRunning(row, limits.keyTries, lapseCutoff(limits.keyCallSeconds)),
     expiresAt: row.expiresAt,
   };
+}
+
+const KEY_STAND_IN = 'YOUR-KEY';
+
+/** The exact request of a setup's own check, with a stand-in where the key goes; null when it has no check or the check cannot be built. */
+function tapCheckOf(definition: Definition): KeyFormView['tapCheck'] {
+  if (!definition.check) return null;
+  try {
+    const built = buildRequest(definition, definition.check.operation, definition.check.arguments, KEY_STAND_IN);
+    const url = new URL(built.url);
+    // Where the key goes is said as data (the form words it), and the key's stand-in is taken out of the address shown
+    if (definition.placement.in === 'query') url.searchParams.delete(definition.placement.name);
+    return { method: built.method, url: url.toString(), keyIn: { in: definition.placement.in, name: definition.placement.name }, body: built.body ?? null };
+  } catch {
+    return null;
+  }
 }
 
 export interface KeyConnected {
@@ -238,11 +262,11 @@ export interface KeyConnected {
 
 /**
  * The key is typed. For a shipped service it is checked with the service's own tested look-up (never a charge or a send), then stored encrypted. For
- * a setup a Brick wrote nothing is sent on Save: the key is stored as typed, and Save success says only that it was stored (a service that refuses it
+ * a setup a Brick wrote nothing is sent on Save unless the owner taps for the check the form showed (`checkNow`): otherwise the key is stored as typed, and Save success says only that it was stored (a service that refuses it
  * is found on its first use, `runKeyApp`). Replacing is atomic: a shipped service's new key is checked first, and the old one stops being used in the
  * same step the new one starts. Switching between a test and a real key asks first (`mode_change`, sent again with `confirmChange`).
  */
-export async function submitKey(input: { requestId: string; ownerId: string; key: unknown; confirmChange?: boolean }, deps: GuardDeps = {}): Promise<KeyConnected> {
+export async function submitKey(input: { requestId: string; ownerId: string; key: unknown; confirmChange?: boolean; checkNow?: boolean }, deps: GuardDeps = {}): Promise<KeyConnected> {
   const row = await prisma.appKeyRequest.findFirst({ where: { id: input.requestId, ownerId: input.ownerId } });
   if (!row) throw new KeyFormError(404, 'not_found', 'Form not found');
   if (row.usedAt) throw new KeyFormError(410, 'used', 'This form was already used');
@@ -257,9 +281,9 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   const definition = readDefinition(row);
 
   // Prove the key with the definition's own non-changing request. A key the service refuses costs a try.
-  // Only for a shipped service, whose check we tested ourselves. A setup a Brick wrote describes its own check, so nothing is sent on Save for it:
-  // its operations still wait for the owner's confirmation before they run (policy.ts).
-  if (definition.check && definition.service !== 'custom') {
+  // Always for a shipped service, whose check we tested ourselves. A setup a Brick wrote describes its own check, so nothing is sent on Save for it unless the
+  // owner taps for the check (`checkNow`), after the form showed the exact request (`tapCheck`): its operations still wait for the owner's confirmation before they run (policy.ts).
+  if (definition.check && (definition.service !== 'custom' || input.checkNow === true)) {
     // A try is reserved BEFORE the service is asked, in one step that also holds the limit: keys sent at the same moment cannot all pass
     // a count that none of them has added to yet. It becomes a used try only when the service refuses the key, and is given back when it
     // does not. A reservation that is never released (the database failed at that moment, or the process stopped) is a try whose outcome

@@ -4,7 +4,7 @@
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest --runInBand __tests__/api/app-direct-db.test.ts
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 
 const mockUser: { current: { id: string; isGuest?: boolean } | null } = { current: null };
@@ -32,7 +32,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { connectedState, disconnect, effectiveServer, listConnections, WITH_CONNECTION } from '@/lib/app-connections';
 import { grantKeyAppToBricks } from '@/lib/app-direct/grants';
 import { openKeyForm, parseDraft, readKey, readKeyForm, submitKey, KeyFormError } from '@/lib/app-direct/connect';
-import { definitionSchema, hashDefinition, hashFormDefinition } from '@/lib/app-direct/definition';
+import { canonicalJson, definitionSchema, hashDefinition, hashFormDefinition } from '@/lib/app-direct/definition';
 import { reportConnectionSignIn } from '@/lib/tool-signin';
 import type { GuardDeps } from '@/lib/app-direct/guard';
 
@@ -605,6 +605,103 @@ run('key apps, in a real database', () => {
       expect((stored.definition as { operations: { verified: boolean }[] }).operations.every((operation) => operation.verified === false)).toBe(true);
     });
 
+    it('shows the exact request of the setup’s own check, never the key and never the Brick’s own words for it, and sends nothing to show it', async () => {
+      recordSends();
+      const written = { ...draft(), operations: [{ ...draft().operations[0], label: 'Harmless look-up, nothing is sent or charged' }] };
+      const { id } = await openKeyForm({ ownerId: sara, draft: written });
+      const view = await readKeyForm(id, sara);
+      expect(view.tapCheck).toEqual({ method: 'GET', url: 'https://api.shiplink.com/v1/parcels/check', keyIn: { in: 'header', name: 'X-Api-Key' }, body: null });
+      const text = JSON.stringify(view);
+      expect(text).not.toContain('Harmless look-up');
+      expect(text).not.toContain(TEST_KEY);
+      // A key that goes in the address is a stand-in there, never a value, and is not left in the address shown
+      const inAddress = await openKeyForm({ ownerId: sara, draft: { ...draft(), placement: { in: 'query', name: 'api_key' } } });
+      const second = (await readKeyForm(inAddress.id, sara)).tapCheck;
+      expect(second).toEqual({ method: 'GET', url: 'https://api.shiplink.com/v1/parcels/check', keyIn: { in: 'query', name: 'api_key' }, body: null });
+      // A setup without a check, and a shipped service (always checked), have no tap
+      const noCheck = { ...draft(), check: undefined };
+      expect((await readKeyForm((await openKeyForm({ ownerId: sara, draft: noCheck })).id, sara)).tapCheck).toBeNull();
+      expect((await readKeyForm(await open(), sara)).tapCheck).toBeNull();
+      expect(sent).toEqual([]);
+    });
+
+    it('checks the key once, only when the owner taps for it: a refusal stores nothing and costs a try, an answer stores the key', async () => {
+      const { id } = await openKeyForm({ ownerId: sara, draft: draft() });
+      const refused = service(401);
+      await expect(submitKey({ requestId: id, ownerId: sara, key: TEST_KEY, checkNow: true }, refused.deps)).rejects.toMatchObject({ status: 422, code: 'rejected' });
+      expect(refused.seen).toHaveLength(1);
+      expect(refused.seen[0]).toMatchObject({ method: 'GET', path: '/v1/parcels/check' });
+      expect(await prisma.appConnection.count({ where: { ownerId: sara, name: 'ShipLink' } })).toBe(0);
+      expect((await readKeyForm(id, sara)).triesLeft).toBe(4);
+      const accepted = service(404);
+      const done = await submitKey({ requestId: id, ownerId: sara, key: TEST_KEY, checkNow: true }, accepted.deps);
+      expect(accepted.seen).toHaveLength(1);
+      expect(accepted.seen[0].headers['x-api-key']).toBe(TEST_KEY);
+      expect(decryptApiKey((await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).keyCipher!)).toBe(TEST_KEY);
+    });
+
+    it('does not check on Save when the owner did not tap (checkNow absent or false), whatever the setup says', async () => {
+      const untouched = service(401);
+      const first = await submitKey({ requestId: (await openKeyForm({ ownerId: sara, draft: draft() })).id, ownerId: sara, key: TEST_KEY }, untouched.deps);
+      const second = await submitKey({ requestId: (await openKeyForm({ ownerId: sara, draft: { ...draft(), origin: 'https://api.two.example' } })).id, ownerId: sara, key: TEST_KEY, checkNow: false }, untouched.deps);
+      expect(untouched.seen).toEqual([]);
+      expect([first.created, second.created]).toEqual([true, true]);
+    });
+
+    it('a tap for a setup with no check sends nothing, and a tap on a shipped service never checks it twice', async () => {
+      const noCheck = { ...draft(), check: undefined };
+      const quiet = service(401);
+      await submitKey({ requestId: (await openKeyForm({ ownerId: sara, draft: noCheck })).id, ownerId: sara, key: TEST_KEY, checkNow: true }, quiet.deps);
+      expect(quiet.seen).toEqual([]);
+      const shipped = service(404);
+      await submitKey({ requestId: await open(), ownerId: sara, key: TEST_KEY, checkNow: true }, shipped.deps);
+      expect(shipped.seen).toHaveLength(1);
+    });
+
+    it('a replacement key for a setup a Brick wrote is checked on a tap only, and a key the service refuses leaves the old one working', async () => {
+      const first = await openKeyForm({ ownerId: sara, draft: draft() });
+      const done = await submitKey({ requestId: first.id, ownerId: sara, key: TEST_KEY });
+      const again = `sk_test_${randomUUID().replace(/-/g, '')}`;
+      const form = await openKeyForm({ ownerId: sara, connectionId: done.id });
+      expect((await readKeyForm(form.id, sara)).tapCheck).toMatchObject({ method: 'GET', url: 'https://api.shiplink.com/v1/parcels/check' });
+      await expect(submitKey({ requestId: form.id, ownerId: sara, key: again, checkNow: true }, service(401).deps)).rejects.toMatchObject({ code: 'rejected' });
+      const kept = await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } });
+      expect(kept).toMatchObject({ keyVersion: 1, keyLast4: TEST_KEY.slice(-4) });
+      expect(decryptApiKey(kept.keyCipher!)).toBe(TEST_KEY);
+      await submitKey({ requestId: form.id, ownerId: sara, key: again, checkNow: true }, service(404).deps);
+      expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).toMatchObject({ keyVersion: 2, keyLast4: again.slice(-4) });
+    });
+
+    it('takes the tap through the route as a plain yes or no, and refuses anything else in its place', async () => {
+      mockUser.current = { id: sara };
+      const route = (formId: string, body: unknown) => sendKey(request(`/api/me/apps/key-forms/${formId}/key`, body), params({ formId }));
+      const { id } = await openKeyForm({ ownerId: sara, draft: draft() });
+      expect((await route(id, { key: TEST_KEY, checkNow: 'yes' })).status).toBe(400);
+      expect((await route(id, { key: TEST_KEY, checkNow: 1 })).status).toBe(400);
+      expect(sent).toEqual([]);
+      mockSend.current = (target) => {
+        sent.push(target.path);
+        return 401;
+      };
+      const refused = await route(id, { key: TEST_KEY, checkNow: true });
+      expect(refused.status).toBe(422);
+      expect(await refused.json()).toMatchObject({ code: 'rejected' });
+      expect(sent).toEqual(['/v1/parcels/check']);
+      mockSend.current = () => 404;
+      expect((await route(id, { key: TEST_KEY, checkNow: true })).status).toBe(201);
+    });
+
+    it('a form opened by an earlier version (which showed no tap, or checked on Save) is no longer valid', async () => {
+      const { id } = await openKeyForm({ ownerId: sara, draft: draft() });
+      const definition = parseDraft(draft());
+      const earlier = createHash('sha256').update(`${canonicalJson(definition)}|key-form:saves-send-nothing:v1`).digest('hex');
+      expect(earlier).not.toBe(hashFormDefinition(definition));
+      await prisma.appKeyRequest.update({ where: { id }, data: { definitionHash: earlier } });
+      await expect(readKeyForm(id, sara)).rejects.toMatchObject({ status: 410, code: 'expired' });
+      await expect(submitKey({ requestId: id, ownerId: sara, key: TEST_KEY, checkNow: true }, service(404).deps)).rejects.toMatchObject({ status: 410, code: 'expired' });
+      expect(await prisma.appConnection.count({ where: { ownerId: sara, name: 'ShipLink' } })).toBe(0);
+    });
+
     it('never puts the key on the form view', async () => {
       const { id } = await openKeyForm({ ownerId: sara, draft: draft(), source: 'https://docs.shiplink.com/api' });
       expect(JSON.stringify(await readKeyForm(id, sara))).not.toContain(TEST_KEY);
@@ -668,7 +765,7 @@ run('key apps, in a real database', () => {
       expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: done.id } })).signInLostAt).not.toBeNull();
     });
 
-    it('gives the form of a setup a Brick wrote a hash of its own, so a version that still runs a check on Save finds it no longer valid, and keeps the setup’s own hash on the stored app', async () => {
+    it('gives the form of a setup a Brick wrote a hash of its own, so a version that checks on Save, or has no tap, finds it no longer valid, and keeps the setup’s own hash on the stored app', async () => {
       const { id } = await openKeyForm({ ownerId: sara, draft: draft() });
       const row = await prisma.appKeyRequest.findUniqueOrThrow({ where: { id } });
       // What a version that still runs a form's check on Save reads: the form's hash is not the setup's, so it refuses the form and sends nothing

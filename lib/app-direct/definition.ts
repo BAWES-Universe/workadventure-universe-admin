@@ -319,7 +319,7 @@ export const hashDefinition = (definition: Definition): string => createHash('sh
  * still runs a check on Save, reading such a form, finds it no longer valid and sends nothing: Save never does more than the form this version showed.
  */
 export const hashFormDefinition = (definition: Definition): string =>
-  definition.service === 'custom' ? createHash('sha256').update(`${canonicalJson(definition)}|key-form:saves-send-nothing:v1`).digest('hex') : hashDefinition(definition);
+  definition.service === 'custom' ? createHash('sha256').update(`${canonicalJson(definition)}|key-form:check-on-tap:v1`).digest('hex') : hashDefinition(definition);
 
 /** The mode a key is in (`test` or `live`), when the definition can tell. */
 export function keyMode(definition: Definition, key: string): 'test' | 'live' | null {
