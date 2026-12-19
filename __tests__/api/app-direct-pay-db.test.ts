@@ -137,6 +137,16 @@ const settle = async (orderId: string) => {
   await prisma.appPageOrder.update({ where: { id: orderId }, data: { checkedAt: new Date(Date.now() - 24 * 3_600_000) } });
   return verifyOrder(orderId);
 };
+/**
+ * The key is replaced after a call read it but before the call's start stamp, so the replacement is not "newer" than the call by the clock alone:
+ * only the key's version says that the answer is about the old key. Runs inside the service's answer, once (what the replacement sends is not asked).
+ */
+async function replaceKeyBeforeTheStamp(connectionId: string, ownerId = sara): Promise<void> {
+  const form = await openKeyForm({ ownerId, connectionId });
+  await submitKey({ requestId: form.id, ownerId, key: `sk_test_${randomUUID().replace(/-/g, '')}` }, okCheck);
+  await prisma.appConnection.update({ where: { id: connectionId }, data: { reconnectedAt: new Date(0) } });
+}
+const connectionState = (id: string) => prisma.appConnection.findUniqueOrThrow({ where: { id } });
 const notices = () => prisma.userNotice.findMany({ where: { userId: sara, kind: 'page_payment' } });
 
 run('payments for pages, in a real database', () => {
@@ -1218,6 +1228,41 @@ run('payments for pages, in a real database', () => {
       expect((await prisma.appPageOrder.findUniqueOrThrow({ where: { id: orderId } })).status).toBe('pending');
     });
 
+    it('never lets a lookup refused for the old key stop the key that replaced it, or a lookup that got no answer mark it, whatever the clocks say', async () => {
+      const { artifactId, connectionId } = await pending();
+      gateway();
+      const { orderId } = await checkout(artifactId);
+      let swapped = false;
+      let inside = false;
+      mockSend.current = async () => {
+        // What the replacement itself sends (its check on Save) is not the call under test
+        if (inside) return { status: 404, body: {} };
+        if (!swapped) {
+          swapped = true;
+          inside = true;
+          await replaceKeyBeforeTheStamp(connectionId);
+          inside = false;
+        }
+        return { status: 401, body: {} };
+      };
+      expect(await settle(orderId)).toMatchObject({ status: 'checking' });
+      expect((await connectionState(connectionId)).signInLostAt).toBeNull();
+      // No answer for the old key's lookup: the same
+      swapped = false;
+      mockSend.current = async () => {
+        if (inside) return { status: 404, body: {} };
+        if (!swapped) {
+          swapped = true;
+          inside = true;
+          await replaceKeyBeforeTheStamp(connectionId);
+          inside = false;
+        }
+        throw new GuardError('timeout', 'no answer');
+      };
+      await settle(orderId);
+      expect((await connectionState(connectionId)).noAnswerAt).toBeNull();
+    });
+
     it('never puts the key in anything kept about the order', async () => {
       const { artifactId } = await pending();
       gateway({ record: (order) => paidRecord(order) });
@@ -2060,6 +2105,32 @@ run('payments for pages, in a real database', () => {
         expect(clear.status).toBe('unavailable');
         expect(clear).not.toHaveProperty('unsure');
         expect((await orders(artifactId)).find((row) => row.intentId === refused)).toMatchObject({ status: 'not_paid' });
+      });
+
+      it('never lets a checkout refused for the old key stop the key that replaced it, or one that got no answer mark it, whatever the clocks say', async () => {
+        const { artifactId, connectionId } = await pending();
+        let swapped = false;
+        let inside = false;
+        const replacedThen = (answer: () => Promise<{ status: number; body?: unknown }>) => async () => {
+          // What the replacement itself sends (its check on Save) is not the call under test
+          if (inside) return { status: 404, body: {} };
+          if (!swapped) {
+            swapped = true;
+            inside = true;
+            await replaceKeyBeforeTheStamp(connectionId);
+            inside = false;
+          }
+          return answer();
+        };
+        mockSend.current = replacedThen(async () => ({ status: 401, body: {} }));
+        await begin(artifactId, wish(), word());
+        expect((await connectionState(connectionId)).signInLostAt).toBeNull();
+        swapped = false;
+        mockSend.current = replacedThen(async () => {
+          throw new GuardError('timeout', 'no answer');
+        });
+        await begin(artifactId, wish(), word());
+        expect((await connectionState(connectionId)).noAnswerAt).toBeNull();
       });
 
       it('keeps an order whose first try got no answer when the retry meets a refused key: the payment may exist, and closing it would lose its checkout link', async () => {

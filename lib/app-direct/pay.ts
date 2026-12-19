@@ -568,7 +568,7 @@ async function runStart(
     if (error instanceof RequestError || (error instanceof GuardError && error.code === 'blocked')) return fail('not_paid', 'start_refused');
     if (error instanceof GuardError) {
       // The service did not answer: written on the App, as for a Brick's call (lib/app-direct/use.ts), until a good call clears it
-      if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt);
+      if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt, connection.keyVersion);
       return unsure('start_unsure');
     }
     // Anything else is ours to look at, but the order is not left open on the way out
@@ -577,7 +577,7 @@ async function runStart(
   }
   if (answer.redirected || answer.truncated) return unsure('start_unusable_answer');
   if (answer.status === 401 || answer.status === 403) {
-    await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, startedAt).catch(() => undefined);
+    await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, startedAt, connection.keyVersion).catch(() => undefined);
     // An earlier try at this order may have made the payment (it got no usable answer), and a key that is refused now cannot tell us: the order is kept,
     // as for any other unsure start, so its checkout link can still be found once a working key is saved. Closing it here would lose that link.
     // A count that cannot be read is not "no earlier try": the order stays open (it is closed by its own open time if nothing finds the payment)
@@ -988,12 +988,12 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
     const built = buildRequest(definition, lookup.operation, { [lookup.idParam]: order.providerRef }, key as string);
     answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, deps);
   } catch (error) {
-    if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt);
+    if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt, connection.keyVersion);
     if (error instanceof RequestError || error instanceof GuardError) return unreadable();
     throw error;
   }
   if (answer.status === 401 || answer.status === 403) {
-    await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, startedAt).catch(() => undefined);
+    await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, startedAt, connection.keyVersion).catch(() => undefined);
     return unreadable();
   }
   if (answer.redirected || answer.truncated || answer.status < 200 || answer.status >= 300) return unreadable();

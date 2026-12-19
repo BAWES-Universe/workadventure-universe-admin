@@ -309,11 +309,13 @@ export async function reportKeyWorked(connectionId: string, keyVersion: number, 
  * a service still down when it is tried again starts a new while. Never over a refused key, and never for a call that started before the key
  * was replaced or before a call that worked. Never throws.
  */
-export async function reportKeyNoAnswer(connectionId: string, at: Date): Promise<void> {
+export async function reportKeyNoAnswer(connectionId: string, at: Date, onlyKeyVersion?: number): Promise<void> {
   await prisma.appConnection
     .updateMany({
       where: {
         id: connectionId,
+        // The key the call used: a service that did not answer an older key's call says nothing about the key that replaced it
+        ...(onlyKeyVersion === undefined ? {} : { keyVersion: onlyKeyVersion }),
         kind: 'direct',
         signInLostAt: null,
         OR: [{ noAnswerAt: null }, { noAnswerAt: { lt: new Date(at.getTime() - KEY_NO_ANSWER_HOLDS_MS) } }],

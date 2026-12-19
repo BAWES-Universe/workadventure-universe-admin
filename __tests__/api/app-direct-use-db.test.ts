@@ -720,6 +720,43 @@ run('using a key app, in a real database', () => {
       expect((await keyAppsOf(saraBrick))[0].working).toBe(true);
     });
 
+    // The key was replaced after this call read it but before the request's start stamp, so the replacement is not "newer" than the call by time
+    // alone: only the key's version tells the call's answer is about the old key
+    const replacedBeforeTheStamp = async (id: string) => {
+      const form = await openKeyForm({ ownerId: sara, connectionId: id });
+      await submitKey({ requestId: form.id, ownerId: sara, key: `sk_test_${randomUUID().replace(/-/g, '')}` }, okCheck);
+      await prisma.appConnection.update({ where: { id }, data: { reconnectedAt: new Date(0) } });
+    };
+
+    it('never lets a refusal for the old key stop the new one, even when the replacement is older than the call by the clock', async () => {
+      const id = await connectGateway();
+      const [app] = await keyAppsOf(saraBrick);
+      let swapped = false;
+      mockSend.current = async () => {
+        if (swapped) return { status: 404 };
+        swapped = true;
+        await replacedBeforeTheStamp(id);
+        return { status: 401 };
+      };
+      expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(502);
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
+      expect((await keyAppsOf(saraBrick))[0].working).toBe(true);
+    });
+
+    it('never lets a service that did not answer the old key mark the new one as not answering', async () => {
+      const id = await connectGateway();
+      const [app] = await keyAppsOf(saraBrick);
+      let swapped = false;
+      mockSend.current = async () => {
+        if (swapped) return { status: 404 };
+        swapped = true;
+        await replacedBeforeTheStamp(id);
+        throw new GuardError('timeout', 'No answer in time');
+      };
+      expect((await (await call(saraBrick, app.serverId, app.definitionHash)).json()).code).toBe('unavailable');
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).noAnswerAt).toBeNull();
+    });
+
     it('clears a refusal another call reported while this one was out, and never one for a key that was replaced', async () => {
       const id = await connectGateway();
       const [app] = await keyAppsOf(saraBrick);

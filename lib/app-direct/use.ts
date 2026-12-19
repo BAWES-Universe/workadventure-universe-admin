@@ -138,7 +138,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     // A service that did not answer is written on the App (cleared by the next good call, reportKeyWorked): a down own copy then no longer counts
     // as working for a while (lib/app-same.ts ownCopyWorks, KEY_NO_ANSWER_HOLDS_MS), so the ready-made copy of the same App is the Brick's way
     // meanwhile, never neither; after that while the own copy is tried again
-    if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt);
+    if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt, connection.keyVersion);
     if (error instanceof GuardError) return { status: 'unavailable' };
     throw error;
   }
