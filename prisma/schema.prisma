@@ -1375,6 +1375,7 @@ model BrickItem {
   parent BrickItem?     @relation("BrickItemChecks", fields: [parentId], references: [id], onDelete: Cascade)
   checks BrickItem[]    @relation("BrickItemChecks")
   runs   BrickItemRun[]
+  goalRequests GoalShareRequest[]
   records BrickCheckRecord[]
 
   @@index([ownerId, state])
@@ -5398,4 +5399,25 @@ model ArtifactRender {
   lastVerifiedNonOwnerRenderAt DateTime? @map("last_verified_non_owner_render_at")
 
   @@map("artifact_renders")
+}
+
+// A request for the team to answer in the same Brick conversation. Never an allowance or grant.
+model GoalShareRequest {
+  id         String    @id @default(uuid())
+  itemId     String    @map("item_id")
+  heldSince  DateTime  @map("held_since")
+  ownerId    String    @map("owner_id")
+  botId      String    @map("bot_id")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  answeredAt DateTime? @map("answered_at")
+  body       String?
+  claimedAt  DateTime? @map("claimed_at")
+  toldAt     DateTime? @map("told_at")
+
+  item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, heldSince])
+  @@index([answeredAt, createdAt])
+  @@index([toldAt, claimedAt])
+  @@map("goal_share_requests")
 }
