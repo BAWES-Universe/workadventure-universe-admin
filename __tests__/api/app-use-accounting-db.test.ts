@@ -166,7 +166,9 @@ run('App reservations, receipts and allowance releases', () => {
         outcome: 'unconfirmed', spentMicros: null, actions: [], lines: [], at: row?.recordedAt.toISOString(),
       });
       expect(lines[0].title).toBe('Given back, now being checked again');
-      expect(lines[0].outcomeNote).toBe('The provider’s receipt matched two calls.');
+      // Plain words only: the technical reason is for the admin screen
+      expect(JSON.stringify(lines[0])).not.toMatch(/receipt|provider|two calls/i);
+      expect(lines[0].outcomeNote).toBe('Nothing more is taken from you while we check.');
       // It is in the person's own Activity, and nobody else's
       expect((await activityFor(personId)).map((item) => item.id)).toContain(collisionActivityIdOf(event('first').eventId));
       expect(await givenBackAgainActivity(randomUUID(), 10)).toEqual([]);
@@ -209,33 +211,77 @@ run('App reservations, receipts and allowance releases', () => {
       expect(await givenBackAgainActivity(personId, 10)).toEqual([]);
     });
 
-    it('raises one admin alert for each collision, retried until Sentry confirms, and never names the receipt', async () => {
+    // A pair of calls that share a receipt: the second one is the collision, recorded at the given time
+    const pair = async (tag: string, at: string) => {
+      const receipt = randomUUID();
+      await hold(`${tag}-a`, 1, 1);
+      await hold(`${tag}-b`, 1, 1);
+      await observe(`${tag}-a`, 'unknown', receipt);
+      await observe(`${tag}-b`, 'unknown', receipt);
+      await prisma.appUseCollision.update({ where: { eventId: event(`${tag}-b`).eventId }, data: { recordedAt: new Date(at) } });
+      return receipt;
+    };
+    const told = (tag: string) => prisma.appUseCollision.findUniqueOrThrow({ where: { eventId: event(`${tag}-b`).eventId } }).then((row) => row.alertedAt);
+    const mine = (capture: jest.Mock, step: string) => capture.mock.calls.filter((call) => call[1]?.tags?.step === step);
+
+    it('alerts admins once at the first collision of a day and sends the rest as one summary after the day is over, retried until Sentry confirms, never naming the receipt', async () => {
       const capture = Sentry.captureMessage as jest.Mock;
       const flush = Sentry.flush as jest.Mock;
       (Sentry.getClient as jest.Mock).mockReturnValue({});
-      capture.mockClear();
-      const receipt = randomUUID();
-      await hold('first', 15, 20);
-      await hold('other', 15, 20);
-      await observe('first', 'unknown', receipt);
-      await observe('other', 'unknown', receipt);
-      const mine = () => prisma.appUseCollision.findMany({ where: { eventId: { startsWith: `app:${botId}:` } } });
-      // Sentry does not confirm: the mark stays unset and the next sweep tells it again
-      flush.mockResolvedValue(false);
-      expect(await alertReceiptCollisions(new Date(), 100)).toBe(0);
-      expect((await mine())[0].alertedAt).toBeNull();
       flush.mockResolvedValue(true);
-      const told = await alertReceiptCollisions(new Date('2038-01-01T00:00:00Z'), 100);
-      expect(told).toBeGreaterThanOrEqual(1);
-      expect((await mine())[0].alertedAt).toEqual(new Date('2038-01-01T00:00:00Z'));
-      const calls = capture.mock.calls.filter((call) => JSON.stringify(call).includes(event('other').eventId));
-      expect(calls).toHaveLength(2);
-      expect(calls[1][1]).toMatchObject({ level: 'error', tags: { area: 'apps', step: 'receipt_collision', provider: 'composio' } });
-      expect(JSON.stringify(capture.mock.calls)).not.toContain(receipt);
-      // Told once: a later sweep says nothing more about it
       capture.mockClear();
-      await alertReceiptCollisions(new Date(), 100);
-      expect(capture.mock.calls.filter((call) => JSON.stringify(call).includes(event('other').eventId))).toHaveLength(0);
+      const receipts = [await pair('one', '2037-05-01T01:00:00Z'), await pair('two', '2037-05-01T02:00:00Z'), await pair('three', '2037-05-01T03:00:00Z')];
+      const sweep = (at: string) => alertReceiptCollisions(new Date(at), 1000);
+      // The first collision of the day is told; the others wait for the summary, and every one is still counted
+      expect(await sweep('2037-05-01T12:00:00Z')).toBe(1);
+      expect(await told('one')).toEqual(new Date('2037-05-01T12:00:00Z'));
+      expect(await told('two')).toBeNull();
+      expect(await told('three')).toBeNull();
+      expect(mine(capture, 'receipt_collision')).toHaveLength(1);
+      expect(mine(capture, 'receipt_collision')[0][1]).toMatchObject({ level: 'error', tags: { area: 'apps', provider: 'composio' }, extra: { day: '2037-05-01', eventId: event('one-b').eventId } });
+      // Later the same day: still nothing more, the day is not over
+      expect(await sweep('2037-05-01T23:59:00Z')).toBe(0);
+      expect(capture).toHaveBeenCalledTimes(1);
+      // Sentry does not confirm the summary: nothing is marked, and the next sweep tells it again
+      flush.mockResolvedValue(false);
+      expect(await sweep('2037-05-02T00:30:00Z')).toBe(0);
+      expect(await told('two')).toBeNull();
+      expect(await told('three')).toBeNull();
+      flush.mockResolvedValue(true);
+      expect(await sweep('2037-05-02T00:45:00Z')).toBe(1);
+      const summary = mine(capture, 'receipt_collision_summary').at(-1)!;
+      expect(summary[1]).toMatchObject({ level: 'warning', extra: { day: '2037-05-01', count: 2, heldAgain: 0 } });
+      expect(await told('two')).toEqual(new Date('2037-05-02T00:45:00Z'));
+      expect(await told('three')).toEqual(new Date('2037-05-02T00:45:00Z'));
+      expect(await told('one')).toEqual(new Date('2037-05-01T12:00:00Z'));
+      // Neither alert carries a receipt
+      for (const receipt of receipts) expect(JSON.stringify(capture.mock.calls)).not.toContain(receipt);
+      // Told: nothing more is said about that day
+      capture.mockClear();
+      expect(await sweep('2037-05-03T00:00:00Z')).toBe(0);
+      expect(capture).not.toHaveBeenCalled();
+      // The next day has its own first
+      await pair('four', '2037-05-02T05:00:00Z');
+      expect(await sweep('2037-05-02T06:00:00Z')).toBe(1);
+      expect(mine(capture, 'receipt_collision')).toHaveLength(1);
+    });
+
+    it('does not tell the first of a day again when a later sweep finds more of it, and a quiet day sends no summary', async () => {
+      const capture = Sentry.captureMessage as jest.Mock;
+      (Sentry.getClient as jest.Mock).mockReturnValue({});
+      (Sentry.flush as jest.Mock).mockResolvedValue(true);
+      capture.mockClear();
+      await pair('solo', '2037-06-01T01:00:00Z');
+      expect(await alertReceiptCollisions(new Date('2037-06-03T00:00:00Z'), 1000)).toBe(1);
+      expect(mine(capture, 'receipt_collision_summary')).toHaveLength(0);
+      await pair('late', '2037-06-01T02:00:00Z');
+      await pair('next', '2037-06-02T01:00:00Z');
+      // The summary of one day holds that day's collisions only; the next day has its own first
+      expect(await alertReceiptCollisions(new Date('2037-06-03T00:00:00Z'), 1000)).toBe(2);
+      expect(mine(capture, 'receipt_collision')).toHaveLength(2);
+      expect(mine(capture, 'receipt_collision_summary')).toHaveLength(1);
+      expect(mine(capture, 'receipt_collision_summary')[0][1]).toMatchObject({ extra: { day: '2037-06-01', count: 1 } });
+      expect(await told('next')).toEqual(new Date('2037-06-03T00:00:00Z'));
     });
 
     it('is told by the sweep that already runs, with no provider to ask, and saving the same observation twice keeps one row', async () => {

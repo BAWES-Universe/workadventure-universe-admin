@@ -1272,11 +1272,11 @@ export function readReceiptCollisions(answer: unknown): ReceiptCollisions | null
   return found && whole(found.days) && whole(found.recent) && whole(found.total) ? { days: found.days, recent: found.recent, total: found.total } : null;
 }
 
-/** The line under the Instant ceiling: a provider receipt id should name one call, so each one that named two is shown and raised an admin alert. */
+/** The line under the Instant ceiling: a provider receipt id should name one call, so each one that named two is counted, and admins are alerted at the first of a day. */
 export function collisionStatus(found: ReceiptCollisions | null | undefined): string | undefined {
   if (!found) return undefined;
   const times = (count: number) => (count === 1 ? '1 receipt' : `${count} receipts`);
-  return `${times(found.recent)} matched two calls in the last ${found.days} days (${found.total} in all). Each one raised an admin alert.`;
+  return `${times(found.recent)} matched two calls in the last ${found.days} days (${found.total} in all). Admins are alerted at the first one each day, with one summary of the rest.`;
 }
 
 export function instantLimits(views: InstantLimitViews, usedMicros: number | null = null, collisions: ReceiptCollisions | null = null): Limit[] {

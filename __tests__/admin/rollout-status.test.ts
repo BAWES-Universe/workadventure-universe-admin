@@ -57,14 +57,14 @@ describe('the Instant ceiling row', () => {
   });
 
   it('shows how many provider receipts matched two calls beside the ceiling, with and without the figure for what is used (D12 Add 2)', () => {
-    expect(collisionStatus({ days: 30, recent: 2, total: 5 })).toBe('2 receipts matched two calls in the last 30 days (5 in all). Each one raised an admin alert.');
-    expect(collisionStatus({ days: 30, recent: 1, total: 1 })).toBe('1 receipt matched two calls in the last 30 days (1 in all). Each one raised an admin alert.');
-    expect(collisionStatus({ days: 30, recent: 0, total: 0 })).toBe('0 receipts matched two calls in the last 30 days (0 in all). Each one raised an admin alert.');
+    expect(collisionStatus({ days: 30, recent: 2, total: 5 })).toBe('2 receipts matched two calls in the last 30 days (5 in all). Admins are alerted at the first one each day, with one summary of the rest.');
+    expect(collisionStatus({ days: 30, recent: 1, total: 1 })).toBe('1 receipt matched two calls in the last 30 days (1 in all). Admins are alerted at the first one each day, with one summary of the rest.');
+    expect(collisionStatus({ days: 30, recent: 0, total: 0 })).toBe('0 receipts matched two calls in the last 30 days (0 in all). Admins are alerted at the first one each day, with one summary of the rest.');
     expect(collisionStatus(null)).toBeUndefined();
     const found = { days: 30, recent: 2, total: 5 };
     const ceiling = (used: number | null) => instantLimits(views, used, found).find((row) => row.id === 'exposureCeilingMicros')?.status;
-    expect(ceiling(50_000_000)).toBe('Used $50.00 of $200.00 this month, $150.00 left. 2 receipts matched two calls in the last 30 days (5 in all). Each one raised an admin alert.');
-    expect(ceiling(null)).toBe('2 receipts matched two calls in the last 30 days (5 in all). Each one raised an admin alert.');
+    expect(ceiling(50_000_000)).toBe('Used $50.00 of $200.00 this month, $150.00 left. 2 receipts matched two calls in the last 30 days (5 in all). Admins are alerted at the first one each day, with one summary of the rest.');
+    expect(ceiling(null)).toBe('2 receipts matched two calls in the last 30 days (5 in all). Admins are alerted at the first one each day, with one summary of the rest.');
     expect(instantLimits(views, 50_000_000, found).find((row) => row.id === 'maxRunMicros')?.status).toBeUndefined();
     expect(readReceiptCollisions({ receiptCollisions: found })).toEqual(found);
     expect(readReceiptCollisions({ receiptCollisions: null })).toBeNull();

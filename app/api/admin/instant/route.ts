@@ -45,7 +45,7 @@ async function answer() {
   return {
     limits: shape(limits),
     exposure: await exposure(),
-    // How many provider receipts matched two calls (each one also raised an admin alert): a receipt id should be unique, so any is a provider or matching fault
+    // How many provider receipts matched two calls (admins are alerted at the first one each day and sent a summary of the rest): a receipt id should be unique, so any is a provider or matching fault
     receiptCollisions: await receiptCollisionCount().catch((error) => {
       console.error('[Instant] Could not count shared receipts:', error instanceof Error ? error.message : 'unknown');
       return null;

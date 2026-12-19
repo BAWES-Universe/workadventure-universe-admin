@@ -284,7 +284,7 @@ describe('Universe AI limits', () => {
     answer();
     render(<UniverseAiLimits />);
     const row = await screen.findByTestId('limit-exposureCeilingMicros');
-    await waitFor(() => expect(row.textContent).toContain('2 receipts matched two calls in the last 30 days (5 in all). Each one raised an admin alert.'));
+    await waitFor(() => expect(row.textContent).toContain('2 receipts matched two calls in the last 30 days (5 in all). Admins are alerted at the first one each day, with one summary of the rest.'));
     expect(row.textContent).toContain('Used $50.00 of $200.00 this month');
   });
 

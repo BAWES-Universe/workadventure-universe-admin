@@ -28,31 +28,53 @@ export async function recordReceiptCollision(tx: Tx, line: { eventId: string; pr
   });
 }
 
+const dayStart = (day: string) => new Date(`${day}T00:00:00.000Z`);
+
 /**
- * Tells admins about each collision once. The row is locked (FOR UPDATE SKIP LOCKED) in a transaction, Sentry is told inside it and flushed, and `alerted_at` is set
- * before the commit (the shape of lib/computer-alerts): a capture that fails rolls back and the next sweep tells it again. Neither the receipt nor the provider's reply is sent.
+ * Every collision is recorded and counted, but admins are alerted once at the first collision of a UTC day, and the rest of that day comes as one daily summary
+ * once the day is over (not one alert each: a provider fault can repeat many times). Each day is handled under its own advisory lock, so two sweeps never both
+ * tell the first one. Sentry is told inside the transaction and flushed, and `alerted_at` is set before the commit (the shape of lib/computer-alerts): a capture
+ * that fails rolls back and the next sweep tells it again. Neither the receipt nor the provider's reply is sent. Returns how many alerts were handed over.
  */
-export async function alertReceiptCollisions(now: Date = new Date(), batch = 20): Promise<number> {
-  const waiting = await prisma.appUseCollision.findMany({ where: { alertedAt: null }, orderBy: { recordedAt: 'asc' }, take: batch });
+export async function alertReceiptCollisions(now: Date = new Date(), days = 10): Promise<number> {
+  const waiting = await prisma.$queryRaw<Array<{ day: string }>>(Prisma.sql`
+    SELECT to_char("recorded_at", 'YYYY-MM-DD') AS day FROM "app_use_collisions" WHERE "alerted_at" IS NULL GROUP BY 1 ORDER BY 1 LIMIT ${days}`);
   let told = 0;
-  for (const one of waiting) {
+  for (const { day } of waiting) {
+    const from = dayStart(day);
+    const to = new Date(from.getTime() + DAY_MS);
     try {
-      const done = await prisma.$transaction(async (tx) => {
-        const locked = await tx.$queryRaw<Array<{ event_id: string }>>(Prisma.sql`SELECT "event_id" FROM "app_use_collisions" WHERE "event_id" = ${one.eventId} AND "alerted_at" IS NULL FOR UPDATE SKIP LOCKED`);
-        if (locked.length !== 1) return false;
+      told += await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`app-collisions:${day}`}, 0))`;
+        const range = { recordedAt: { gte: from, lt: to } };
+        const open = await tx.appUseCollision.findMany({ where: { ...range, alertedAt: null }, orderBy: [{ recordedAt: 'asc' }, { eventId: 'asc' }] });
+        if (open.length === 0) return 0;
+        if ((await tx.appUseCollision.count({ where: { ...range, alertedAt: { not: null } } })) === 0) {
+          const first = open[0];
+          await tellSentry(() =>
+            Sentry.captureMessage('A provider receipt matched two App calls: nothing is settled from it until a person-confirmed report or the provider log says which', {
+              level: 'error',
+              tags: { area: 'apps', step: 'receipt_collision', provider: first.provider },
+              extra: { day, eventId: first.eventId, otherEventIds: first.otherEventIds, heldAgain: first.heldAgainEventIds.length, at: first.recordedAt.toISOString() },
+            }),
+          );
+          await tx.appUseCollision.update({ where: { eventId: first.eventId }, data: { alertedAt: now } });
+          return 1;
+        }
+        // The first of the day was told: the rest wait for the summary, sent once the day is over
+        if (to > now) return 0;
         await tellSentry(() =>
-          Sentry.captureMessage('A provider receipt matched two App calls: nothing is settled from it until a person-confirmed report or the provider log says which', {
-            level: 'error',
-            tags: { area: 'apps', step: 'receipt_collision', provider: one.provider },
-            extra: { eventId: one.eventId, otherEventIds: one.otherEventIds, heldAgain: one.heldAgainEventIds.length, at: one.recordedAt.toISOString() },
+          Sentry.captureMessage(`More provider receipts matched two App calls on ${day}: ${open.length}`, {
+            level: 'warning',
+            tags: { area: 'apps', step: 'receipt_collision_summary' },
+            extra: { day, count: open.length, heldAgain: open.reduce((sum, row) => sum + row.heldAgainEventIds.length, 0), providers: [...new Set(open.map((row) => row.provider))] },
           }),
         );
-        await tx.appUseCollision.update({ where: { eventId: one.eventId }, data: { alertedAt: now } });
-        return true;
+        await tx.appUseCollision.updateMany({ where: { eventId: { in: open.map((row) => row.eventId) }, alertedAt: null }, data: { alertedAt: now } });
+        return 1;
       }, ALERT_TRANSACTION_OPTIONS);
-      if (done) told++;
     } catch (error) {
-      console.error('[Apps] Could not tell Sentry about a shared receipt (the next sweep tells it):', error instanceof Error ? error.message : 'unknown');
+      console.error('[Apps] Could not tell Sentry about shared receipts (the next sweep tells it):', error instanceof Error ? error.message : 'unknown');
     }
   }
   return told;
