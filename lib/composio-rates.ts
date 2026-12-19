@@ -3,7 +3,7 @@
  * turns a call into a price. No database in here, so the meter, the account's monthly bill and the tests read the same numbers.
  *
  * Source: Composio's own rate card, composio.dev/pricing.md (the machine-readable twin of composio.dev/pricing/platform; the two
- * agree), read 14 Nov 2026. Money is in millionths of a dollar ("micros"): $0.0005 is 500. After the 20K free managed calls a
+ * agree), read 19 Dec 2026. Money is in millionths of a dollar ("micros"): $0.0005 is 500. After the 20K free managed calls a
  * month, per tool call on Composio's own sign-in:
  *  - $0.01: Salesforce, YouTube, Reddit, Google Ads, QuickBooks, LinkedIn, Zoho Books, Gong, Zoho Inventory, Google Photos, Zoho
  *    Invoice, Moneybird, Blackbaud.
@@ -13,7 +13,7 @@
  *  - Google Maps: from $0.01, charged from the first call and outside the free 20K; the page says it varies by API and resources
  *    used, so $0.01 is a floor.
  * Our own sign-in or an API key is $0.0003 on Pro. Add-ons on Pro, per call: direct execution (a tool run outside a Session)
- * +$0.0001, sandbox execution +$0.0001, zero data retention +$0.0001. "Meta tools such as tool search are free."
+ * +$0.0001 after 10,000 per month, sandbox execution +$0.0001, zero data retention +$0.0001. "Meta tools such as tool search are free."
  *
  * HISTORY: the text of /pricing/platform lists the apps and the price labels without saying which label belongs to which list, and
  * this file was once held at the "higher reading" of it. That moved the other managed apps to $0.01 wrongly; pricing.md states each
@@ -31,7 +31,7 @@
  *    the tools inside are priced.
  */
 
-export const COMPOSIO_RATES_READ_ON = '2026-11-14';
+export const COMPOSIO_RATES_READ_ON = '2026-12-19';
 export const COMPOSIO_RATES_SOURCE = 'composio.dev/pricing.md';
 
 export type RateTier = 'own' | 'managed_other' | 'managed_listed' | 'managed_premium' | 'managed_maps';
@@ -55,6 +55,14 @@ export const ZDR_ADD_ON_MICROS = 100;
 export const SANDBOX_RUN_MICROS = 100;
 /** Running a tool outside a Session (Orbit's single app step), per run on Pro. */
 export const DIRECT_EXECUTION_MICROS = 100;
+// Dated plan terms, pricing.md, "Ways a tool call can run" and "Managed apps".
+export const DIRECT_INCLUDED_PER_MONTH = 10_000;
+export const MANAGED_ACCOUNTS_INCLUDED = 1_000;
+export const MANAGED_ACCOUNT_MICROS = 100_000;
+export const HOBBY_INSTANT_MICROS = 2_000_000;
+export function paidDirectCalls(before: number, calls: number) {
+  return Math.max(0, before + calls - DIRECT_INCLUDED_PER_MONTH) - Math.max(0, before - DIRECT_INCLUDED_PER_MONTH);
+}
 
 /** Free each month: 100,000 tool calls in all, of which at most 20,000 on Composio's own sign-in apps. Pro adds a monthly credit that does not roll over. */
 export const FREE_TOOL_CALLS_PER_MONTH = 100_000;
