@@ -1,3 +1,4 @@
+import { withAppLimits } from './app-limit-history';
 import { createHash } from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
@@ -17,7 +18,7 @@ const SETTING_KEY = 'meter';
 export async function getMeterSettings(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<MeterSettings> {
   try {
     const row = await db.appSetting.findUnique({ where: { key: SETTING_KEY } });
-    return readMeterSettings(row?.value);
+    return withAppLimits(db, readMeterSettings(row?.value));
   } catch (error) {
     console.error('[Meter] Could not read the settings:', error instanceof Error ? error.message : 'unknown');
     return readMeterSettings(null);
@@ -30,7 +31,7 @@ export async function getMeterSettings(db: Pick<typeof prisma, 'appSetting'> = p
  */
 export async function getMeterSettingsStrict(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<MeterSettings> {
   const row = await db.appSetting.findUnique({ where: { key: SETTING_KEY } });
-  return readMeterSettings(row?.value);
+  return withAppLimits(db, readMeterSettings(row?.value));
 }
 
 /** Saves a super admin's change on top of what is saved (only the names it carries change) and returns all of them. */

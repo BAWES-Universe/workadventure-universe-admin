@@ -1,3 +1,4 @@
+import { appMeterKeys } from '@/lib/app-limit-values';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
@@ -46,6 +47,9 @@ export async function PATCH(request: NextRequest) {
   }
   const checked = checkMeterSettings(body);
   if (!checked.ok) return NextResponse.json({ error: checked.error }, { status: 400 });
+  if (appMeterKeys.some(key => key in checked.value)) {
+    return NextResponse.json({ error: 'Use Apps in Limits to confirm the funding and effective date.' }, { status: 409 });
+  }
   try {
     const settings = await saveMeterSettings(checked.value, user.id);
     return NextResponse.json({ settings, missing: missingSettings(settings), ranges: METER_RANGES, rollout: await rollout() });
