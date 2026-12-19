@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { providerPause } from '@/lib/app-route-events';
 import { getAdapter } from '@/lib/app-adapter';
 
 /**
@@ -15,7 +16,7 @@ export async function confirmReadyMade(
   if (connection.source !== 'ready_made') return null;
   if (connection.providerConfirmedAt) return connection.providerConfirmedAt;
   const adapter = getAdapter();
-  if (!adapter || !connection.providerAccountId) return null;
+  if (!adapter || !connection.providerAccountId || await providerPause(db)) return null;
   try {
     if ((await adapter.connectionStatus({ providerAccountId: connection.providerAccountId })) !== 'active') return null;
   } catch {

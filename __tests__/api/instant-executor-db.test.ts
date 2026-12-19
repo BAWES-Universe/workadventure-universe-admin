@@ -2,6 +2,7 @@
  * The bounded Instant executor (spec O2, acceptance tests 5, 6, 9, 10), against a real database, a FAKE credit source and a FAKE
  * provider. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database. Composio is never called.
  */
+import { providerPause, resumeProvider } from '@/lib/app-route-events';
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { NextRequest } from 'next/server';
@@ -774,7 +775,13 @@ run('the bounded Instant executor, in a real database', () => {
       const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
       expect(row).toMatchObject({ providerState: 'settled', customerState: 'released' });
       expect(Number(row.providerMicros)).toBe(0);
-      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'provider_empty' });
+      const limit = await providerPause();
+      expect(limit).not.toBeNull();
+      try {
+        expect(await runInstant(ask(), { adapter: p.adapter, funds: f.funds })).toMatchObject({ reason: 'paused' });
+      } finally {
+        await resumeProvider(sara, limit!.revision);
+      }
     });
 
     it("Instant not switched on for the tool reads as off, and nothing is charged", async () => {
@@ -1314,7 +1321,7 @@ run('the bounded Instant executor, in a real database', () => {
       await prisma.appConnection.deleteMany({ where: { ownerId: sara } });
     });
 
-    it('their own App named Exa behind a company proxy wins by its name; their Off still counts as theirs; switched off, a lost sign-in or another person’s Exa do not hide Universe’s; nothing is held while theirs wins', async () => {
+    it('their own App named Exa behind a company proxy wins by its name; their Off still counts as theirs; a lost sign-in still holds the App; nothing is held while theirs wins', async () => {
       await setLimits();
       setInstantFunds(fakeFunds(1_000_000).funds);
       const p = fakeProvider();
@@ -1342,10 +1349,10 @@ run('the bounded Instant executor, in a real database', () => {
         // Switched off for this Brick: Universe's Exa is back
         await prisma.botMcpServer.update({ where: { id: grant.id }, data: { enabled: false } });
         expect(await toolNames()).toEqual(all);
-        // On again, but its sign-in was refused: it does not work, so Universe's Exa stays
+        // On again, but its sign-in was refused: hold this step
         await prisma.botMcpServer.update({ where: { id: grant.id }, data: { enabled: true } });
         await prisma.appConnection.update({ where: { id: own.id }, data: { signInLostAt: new Date(), signInLostStatus: 401 } });
-        expect(await toolNames()).toEqual(all);
+        expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
         // Mended: hers wins again
         await prisma.appConnection.update({ where: { id: own.id }, data: { signInLostAt: null, signInLostStatus: null } });
         expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
@@ -1354,7 +1361,7 @@ run('the bounded Instant executor, in a real database', () => {
       }
     });
 
-    it('an App added straight on the Brick (no App connection) that works is their own copy too: Universe’s is neither offered nor run, nothing is held, until it stops working', async () => {
+    it('an App added straight on a Brick continues to block Instant after failure', async () => {
       await setLimits();
       setInstantFunds(fakeFunds(1_000_000).funds);
       const p = fakeProvider();
@@ -1370,19 +1377,19 @@ run('the bounded Instant executor, in a real database', () => {
         expect(await runInstant(ask({ tool: 'EXA_SEARCH' }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'not_offered' });
         expect(f.funds.reserve).not.toHaveBeenCalled();
         expect(p.instant.run).not.toHaveBeenCalled();
-        // Its key refused: it no longer works, so Universe's Exa is back
+        // Its key refused: no change of route
         await prisma.botMcpServer.update({ where: { id: row.id }, data: { signInLostAt: new Date(), signInLostStatus: 401 } });
-        expect(await toolNames()).toEqual(all);
-        // One that signs in on the App's site and was never signed in does not count either
+        expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
+        // One that signs in on the App's site and was never signed in keeps its selection
         await prisma.botMcpServer.update({ where: { id: row.id }, data: { signInLostAt: null, signInLostStatus: null, authType: 'oauth', authConfig: null } });
-        expect(await toolNames()).toEqual(all);
+        expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
         // ...nor sign-in settings saved with no access token (the Brick's call would stop at "reconnect"), nor settings that cannot be read
         const { encryptApiKey } = await import('@/lib/encryption');
         process.env.ENCRYPTION_KEY = keyBefore || 'a'.repeat(64);
         await prisma.botMcpServer.update({ where: { id: row.id }, data: { authConfig: encryptApiKey(JSON.stringify({ clientId: 'c', tokenEndpoint: 'https://mcp.exa.ai/token' })) } });
-        expect(await toolNames()).toEqual(all);
+        expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
         await prisma.botMcpServer.update({ where: { id: row.id }, data: { authConfig: 'not-something-we-wrote' } });
-        expect(await toolNames()).toEqual(all);
+        expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
         // A stored sign-in with its access token: theirs again
         await prisma.botMcpServer.update({ where: { id: row.id }, data: { authConfig: encryptApiKey(JSON.stringify({ accessToken: 'tok', clientId: 'c' })) } });
         expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
@@ -1396,13 +1403,13 @@ run('the bounded Instant executor, in a real database', () => {
       }
     });
 
-    it('their own App only wins where it can work: switched off for this Brick, only on another Brick, a sign-in not finished or refused all leave the Universe-paid one on', async () => {
+    it('a refused sign-in holds the selected route even with another connection', async () => {
       await setLimits();
       setInstantFunds(fakeFunds(1_000_000).funds);
       const p = fakeProvider();
       liveTools(p);
       setAdapterForTests(p.adapter);
-      const all = ['EXA_GET_CONTENTS_ACTION', 'EXA_ANSWER', 'EXA_SEARCH', 'TAVILY_SEARCH'];
+
       const other = (await prisma.bot.create({ data: { name: `Other ${tag}`, ownerId: sara, roomId: null } as never })).id;
       try {
         await ownLink(brick, sara, 'https://mcp.exa.ai/mcp', {}, { enabled: false });
@@ -1411,10 +1418,10 @@ run('the bounded Instant executor, in a real database', () => {
         // A ready-made sign-in that was never finished, and a link whose sign-in the App refused
         await giveApp(brick, sara, 'exa');
         await ownLink(brick, sara, 'https://mcp.exa.ai/mcp?login', { signInLostAt: new Date() });
-        expect(await toolNames()).toEqual(all);
+        expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
         // A ready-made one that finishes its sign-in is not their own copy (Universe pays for it too, lib/app-same.ts): nothing changes
         await prisma.appConnection.updateMany({ where: { ownerId: sara, source: 'ready_made' }, data: { providerConfirmedAt: new Date(), providerToolkit: 'EXA' } });
-        expect(await toolNames()).toEqual(all);
+        expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
         // Their own Exa that works, on this Brick: now Exa is theirs here, and the Universe-paid one is not offered
         await ownLink(brick, sara, 'https://mcp.exa.ai/mcp');
         expect(await toolNames()).toEqual(['TAVILY_SEARCH']);

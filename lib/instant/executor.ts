@@ -1,3 +1,4 @@
+import { providerPause, reportProviderLimit } from '@/lib/app-route-events';
 import { createHash } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
@@ -144,7 +145,7 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
   if (!instant) return refuse('not_set');
   const limits = await getInstantLimits();
   if (missingInstantLimits(limits).length > 0) return refuse('not_set');
-  if ((await getInstantPause()).paused) return refuse('paused');
+  if ((await getInstantPause()).paused || await providerPause()) return refuse('paused');
 
   const admitted = admitInstantTool(input.tool, input.arguments);
   if (!admitted.ok) return refuse(admitted.reason);
@@ -181,7 +182,7 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
       // It is only handed back from here: looking it up at Composio waits on the network, never under this lock
       const again = await tx.instantRun.findUnique({ where: { runKey } });
       if (again) return { kind: 'known', run: again };
-      if ((await getInstantPause(tx)).paused) return { kind: 'refused', outcome: refuse('paused') };
+      if ((await getInstantPause(tx)).paused || await providerPause(tx)) return { kind: 'refused', outcome: refuse('paused') };
       // Two asks that arrive together with different call ids both passed the check above: only one gets past this one
       const sameAsk = await openTwin(tx, input.personId, fingerprint);
       if (sameAsk) return { kind: 'refused', outcome: refuse('already_checking', { runId: sameAsk }) };
@@ -412,7 +413,7 @@ async function finishCall(runId: string, call: InstantCall, ctx: Ctx): Promise<I
         // Nothing ran, so there is no call fee either: it is settled at nothing owed
         await settleProvider({ ...run, state: 'failed' }, tx, 0, 'measured', ctx.now, { nothingRan: true });
         // Composio's balance is empty: every run would fail the same way, so Instant stops until a super admin has looked
-        if (reason === 'provider_empty') await pauseInstant('provider_empty', null, tx);
+        if (reason === 'provider_empty') await reportProviderLimit(tx);
         return { status: 'failed', runId: run.id, reason, message: REASON_WORDS[reason] };
       }
       case 'invalid': {

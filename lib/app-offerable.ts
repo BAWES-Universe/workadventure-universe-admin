@@ -5,7 +5,7 @@ import { getAdapter } from '@/lib/app-adapter';
 import { readyMadeToOffer } from '@/lib/provider-apps/offers';
 import { getGitHubApp } from '@/lib/github/app';
 import { GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
-import { brickOwnRowsOf, ownCopyWorks, sameApp } from '@/lib/app-same';
+import { brickOwnRowsOf, sameApp } from '@/lib/app-same';
 import { topicKey } from '@/lib/brick-offers';
 
 /** One app on the list as the bot server needs it to tell a Brick what it may offer its owner. Never the link or the sign-in. */
@@ -86,13 +86,8 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
   // The ready-made Apps to offer: the ones the person has, and the most connected in Universe (or the first matches of what they look for), at
   // most a short list, never the two thousand there are. Read by key from the cached list. None while the adapter is off.
   const readyMade = adapterOn ? await readyMadeToOffer(mine.flatMap((row) => (row.providerToolkit ? [row.providerToolkit] : [])), query) : [];
-  // The Apps the person added themselves, by their link or with their key, that work: a listed or ready-made App that is the same App (lib/app-same.ts) is
-  // never suggested, so the Brick never pushes another copy (one Universe may pay for) of an App the person already has
-  // Only one that works counts (ownCopyWorks): a signed-out link, a key the service stopped taking or a server that stopped answering
-  // never hides a working way to the same App
-  // A listed App they connected counts against a ready-made copy too, the same own copies the bot server's list gives way to (lib/app-same.ts
-  // isOwnApp); a listed entry is only checked against their links and keys, since their listed connections are already shown as theirs
-  const added = (await prisma.appConnection.findMany({ where: { ownerId, OR: [{ kind: 'direct' }, { kind: 'mcp', source: { in: ['link', 'listed'] } }] } })).filter((own) => ownCopyWorks(connectedState(own).connected, own));
+  // A refused key or an unreachable link stays in place. Recovery is a separate owner decision.
+  const added = await prisma.appConnection.findMany({ where: { ownerId, OR: [{ kind: 'direct' }, { kind: 'mcp', source: { in: ['link', 'listed'] } }] } });
   const alreadyAdded = (app: { key: string; name: string }, withListed = false) => added.some((own) => (withListed || own.source !== 'listed') && sameApp(own, app));
   // Only the connections this answer can show are asked about: a ready-made one whose app is off, or any while the adapter is
   // off, never makes the owner wait for the provider (or fail on its answer)
@@ -159,7 +154,7 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     if (!app.enabled) continue;
     if (listedKeys.has(app.key) || listedNames.has(nameKey(app.name))) continue;
     // One they already connected is still shown as it is; one they only have by their own link or key is not suggested
-    if (!byToolkit.get(app.key) && alreadyAdded(app, true)) continue;
+    if (alreadyAdded(app, true)) continue;
     out.push({ key: app.key, name: app.name, blurb: '', kind: 'readyMade', ...view(byToolkit.get(app.key)) });
   }
   return out;

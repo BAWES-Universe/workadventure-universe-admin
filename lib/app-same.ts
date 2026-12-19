@@ -1,27 +1,18 @@
 import type { AppConnection } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
-import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
+import { parseOAuthConfig, isReconnectRequired, refreshBlockedReason } from '@/lib/mcp/oauth-token';
 
 /**
- * A person's own copy of an App comes first (Khalid, 26 Nov 2026): when a Brick has the person's own Exa (added by its link, or with their
- * key) and the ready-made Exa too, the ready-made one is not offered, not suggested and not picked, so their own account and free plan is
- * what runs and Universe never pays for, counts or limits it. This file is the ONE rule for "the same App", used by Orbit everywhere
- * (suggestions, the list the bot server reads, Instant, the computer's route) so no two places decide it differently.
- *
- * Own: an App that costs Universe nothing to use: added by its link (`source: link`), from the list a super admin keeps (`listed`) or with
- * the person's key (`kind: direct`). Universe's own GitHub (`github`) and a ready-made App (`ready_made`) are not.
- *
- * Two Apps are the same when:
+ * A name or a registrable address can suggest an App match. This is never evidence
+ * about the identity of the user, the workspace or the authenticity of an address.
+ * Candidates match when:
  *  - their names are the same, read loosely ("Google Calendar", "google_calendar" and "googlecalendar" are one), or
  *  - the other App's key or name is the name the own App's address is registered under ("https://mcp.exa.ai/mcp" is Exa, "api.tavily.com" is
  *    Tavily). Only that one whole name counts: never a part of the host before it ("slack.mycorp.com" is mycorp, not Slack), never a part of
  *    a name with a hyphen ("linear-algebra.example.com" is example), never the address's ending, a word every address has ("mcp", "api") or a
  *    name shorter than 3 letters. An address on a hosting service ("my-tool.vercel.app", "user.github.io", "x.supabase.co") is registered
  *    under the name before the service's, never the service's own ("mytool", not Vercel).
- *
- * Only an own copy that works counts (connected, switched on for this Brick, the Brick owner's own): a broken own copy never hides the
- * ready-made one, so the Brick is never left with neither.
  */
 
 /** A name read loosely: lower case, letters and digits only. */
@@ -106,35 +97,20 @@ interface SeenByBotServer {
   noAnswerAt?: Date | null;
 }
 
-/**
- * How long a key App that did not answer gives way (the same 5 minutes the bot server waits before it reads a link App that did not answer again) to the ready-made copy of the same App. Nothing but a call to it can tell it answers again
- * (the bot server does not look at a key App between calls, as it does for a link App, whose mark it clears itself), so after this the person's own copy is the way again: if it is still down, that
- * call fails, is written again (lib/tool-signin.ts reportKeyNoAnswer), and the ready-made copy takes over for another while. The Brick is never
- * moved to a copy Universe pays for for good because of one bad moment.
- */
+/** After this wait a new request may try the same key again. No request is replayed. */
 export const KEY_NO_ANSWER_HOLDS_MS = 5 * 60_000;
 
 const stillNoAnswer = (one: SeenByBotServer, now: number): boolean =>
   !!one.noAnswerAt && (one.kind !== 'direct' || now - one.noAnswerAt.getTime() < KEY_NO_ANSWER_HOLDS_MS);
 
-/**
- * The ONE rule for "the person's own copy works", used by every place that lets a ready-made copy give way to it: it is connected
- * (`connectedState(...).connected`, lib/app-connections.ts, passed in so this file needs nothing of it) and the bot server has not seen it
- * fail since (a refused sign-in or key, or a server that did not answer), on the App or on its grant on the Brick. A key App's "did not
- * answer" holds for KEY_NO_ANSWER_HOLDS_MS, then its next call tries it again. A link App with a key
- * counts as connected whatever its key does, so what the bot server saw is what tells a broken one: the Brick is never left with neither.
- */
+/** Health only. An unhealthy grant still occupies its place in the route selection. */
 export const ownCopyWorks = (connected: boolean, ...seen: (SeenByBotServer | null | undefined)[]): boolean => {
   const now = Date.now();
   return connected && seen.every((one) => !one || (!one.signInLostAt && !stillNoAnswer(one, now)));
 };
 
-/**
- * The Brick owner's own Apps that are switched on for their Brick and work (ownCopyWorks): what a ready-made copy of the same App gives
- * way to. None for a room bot (an App lent to a universe, or a universe's own, is not a person's own copy there) and none for an own App
- * whose sign-in or key stopped working or whose server stopped answering. `connected` is the caller's `connectedState(...).connected`.
- */
-export async function ownGrantsOf(botId: string, connected: (connection: AppConnection) => boolean): Promise<OwnGrant[]> {
+/** All enabled own grants, including failed ones. */
+export async function ownGrantsOf(botId: string): Promise<OwnGrant[]> {
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true } });
   if (!bot?.ownerId || bot.roomId !== null || bot.deletedAt !== null) return [];
   const rows = await prisma.botMcpServer.findMany({
@@ -143,16 +119,11 @@ export async function ownGrantsOf(botId: string, connected: (connection: AppConn
     orderBy: { createdAt: 'asc' },
   });
   return rows.flatMap((row) =>
-    row.connection && isOwnApp(row.connection) && ownCopyWorks(connected(row.connection), row.connection, row) ? [{ serverId: row.id, name: row.connection.name || row.name, serverUrl: row.connection.serverUrl }] : [],
+    row.connection && isOwnApp(row.connection) ? [{ serverId: row.id, name: row.connection.name || row.name, serverUrl: row.connection.serverUrl }] : [],
   );
 }
 
-/**
- * The Brick owner's Apps added straight on their Brick (Brick Tools > Add in the game: a row with no App connection, which the bot server
- * uses like any other), switched on and working by the same rule (ownCopyWorks): no refused sign-in or key and no server that did not answer
- * seen on it, and a stored sign-in when it signs in on the App's site. They cost Universe nothing, so they are the person's own copy too. None
- * for a room bot or a deleted Brick.
- */
+/** Enabled connections added straight on a Brick also hold their place when they fail. */
 export async function brickOwnRowsOf(botId: string): Promise<OwnGrant[]> {
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true } });
   if (!bot?.ownerId || bot.roomId !== null || bot.deletedAt !== null) return [];
@@ -161,19 +132,32 @@ export async function brickOwnRowsOf(botId: string): Promise<OwnGrant[]> {
     select: { id: true, name: true, serverUrl: true, authType: true, authConfig: true, signInLostAt: true, noAnswerAt: true },
     orderBy: { createdAt: 'asc' },
   });
-  return rows.flatMap((row) => (ownCopyWorks(rowSignedIn(row), row) ? [{ serverId: row.id, name: row.name, serverUrl: row.serverUrl }] : []));
+  return rows.map((row) => ({ serverId: row.id, name: row.name, serverUrl: row.serverUrl }));
 }
 
-/**
- * Whether a row added straight on a Brick can sign in: always for a key or no sign-in, and for a sign-in on the App's site only when its stored
- * sign-in holds an access token (the same test the Brick's call makes before it reaches the App). Settings saved with no token, or that cannot be
- * read, are not a working copy, so the ready-made one is not held back for them.
- */
-function rowSignedIn(row: { authType: string; authConfig: string | null }): boolean {
+export function connectedState(connection: AppConnection): { connected: boolean; reconnectRequired: boolean } {
+  // A ready-made app is connected only once the provider confirmed the sign-in (lib/app-adapter/confirm.ts), never from the tap
+  if (connection.source === 'ready_made') return { connected: !!connection.providerConfirmedAt && !connection.signInLostAt, reconnectRequired: false };
+  // A key app is connected while its key works: the call route marks it lost when the service stops accepting it, and a new key clears that
+  if (connection.kind === 'direct') return { connected: !connection.signInLostAt, reconnectRequired: !!connection.signInLostAt };
+  if (connection.authType !== 'oauth') return { connected: true, reconnectRequired: false };
+  if (!connection.authConfig) return { connected: false, reconnectRequired: false };
+  try {
+    const config = parseOAuthConfig(decryptApiKey(connection.authConfig));
+    if (!config?.accessToken) return { connected: false, reconnectRequired: false };
+    const needsHuman = isReconnectRequired(config) || !!config.reconnectRequired || !!refreshBlockedReason(config);
+    return { connected: !needsHuman && !connection.signInLostAt, reconnectRequired: needsHuman };
+  } catch {
+    return { connected: false, reconnectRequired: false };
+  }
+}
+
+export function rowSignedIn(row: { authType: string; authConfig: string | null }): boolean {
   if (row.authType !== 'oauth') return true;
   if (!row.authConfig) return false;
   try {
-    return !!parseOAuthConfig(decryptApiKey(row.authConfig))?.accessToken;
+    const config = parseOAuthConfig(decryptApiKey(row.authConfig));
+    return !!config?.accessToken && !isReconnectRequired(config) && !config.reconnectRequired && !refreshBlockedReason(config);
   } catch {
     return false;
   }
