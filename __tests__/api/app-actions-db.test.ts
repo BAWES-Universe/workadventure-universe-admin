@@ -75,7 +75,7 @@ function fake(list: () => ProviderAction[] = GMAIL_LIKE) {
     callLink: jest.fn(
       async (_input: { url: string; message: Record<string, unknown>; sessionId: string | null }): Promise<LinkAnswer> => ({ status: 200, contentType: 'application/json', sessionId: 'mcp-1', body: '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{}"}]}}' }),
     ),
-    use: jest.fn(async () => ({ ok: true, data: { done: true }, error: null, providerCallId: 'log_1' })),
+    use: jest.fn(async () => ({ ok: true, data: { done: true }, error: null, providerCallId: randomUUID() })),
     actions: jest.fn(async (_toolkit: string) => list()),
   } satisfies ReadyMadeAdapter;
   return adapter;

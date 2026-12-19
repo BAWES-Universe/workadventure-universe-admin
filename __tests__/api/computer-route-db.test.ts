@@ -15,6 +15,7 @@ import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { giveComputer, reviewAppSteps, startJob, startWindDown } from '@/lib/computer';
 import { connectedApp } from '@/lib/computer-route';
+import { RATE_MICROS } from '@/lib/composio-rates';
 import { freezeConnectKinds } from '@/lib/provider-apps/connect-kind';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -199,6 +200,33 @@ run('choosing the way by expected cost, in a real database', () => {
     // No Limit set at all: nothing is let through, so nothing is sent to an App
     await saveMeterSettings({ memberAllowanceMicros: 1_000_000, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10, appUseCeilingMicros: null, appUseMemberCeilingMicros: null }, 'admin');
     expect((await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).ok).toBe(true);
+  });
+
+  it('checks the member override and the full provider estimate independently before preferring the App', async () => {
+    const person = await sara();
+    await connect(person.id, person.brickId, { connectKind: 'signIn' });
+    const plan = { app: 'Notion', steps: 3 };
+    const start = () => startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW);
+    const exposure = RATE_MICROS.managed_other * plan.steps;
+    const app = { ok: false, reason: 'cheaper_route', app: 'Notion' };
+    await saveMeterSettings({ appUseCeilingMicros: exposure, appUseMemberCeilingMicros: 30, appUseMicros: 10 }, 'admin');
+    expect(await start()).toEqual(app);
+    await saveMeterSettings({ appUseMemberCeilingMicros: 0, appUseMicros: 0 }, 'admin');
+    expect(await start()).toEqual(app);
+    expect(woke()).toBe(0);
+    expect(await prisma.meterEvent.count({})).toBe(0);
+    // A free member allowance still consumes the provider budget.
+    await saveMeterSettings({ appUseCeilingMicros: exposure - 1 }, 'admin');
+    expect(await start()).toMatchObject({ ok: true });
+  });
+
+  it('keeps the authorized computer job when the member override alone would exceed the limit', async () => {
+    const person = await sara();
+    await connect(person.id, person.brickId, { connectKind: 'signIn' });
+    const plan = { app: 'Notion', steps: 3 };
+    const exposure = RATE_MICROS.managed_other * plan.steps;
+    await saveMeterSettings({ appUseCeilingMicros: exposure, appUseMemberCeilingMicros: exposure, appUseMicros: RATE_MICROS.managed_other + 1 }, 'admin');
+    expect(await startJob({ botId: person.brickId, personId: person.id, title: 'Add a page', plan }, NOW)).toMatchObject({ ok: true });
   });
 
   it('does not hold an App on the person’s own key to the spending stop (it is exempt), and does hold one on a super admin’s sign-in setup, by how the connection was made', async () => {

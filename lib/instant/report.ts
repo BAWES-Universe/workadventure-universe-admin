@@ -3,6 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { recordMeterEvent, type RecordedEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
+import { fee, hostedFees, personPayer, platform } from '@/lib/app-fees';
 import { INSTANT_PROVIDER, isUnconfirmedRun } from '@/lib/instant/values';
 
 /**
@@ -57,6 +58,8 @@ export function instantEventOf(run: Row): MeterEventInput | null {
     sourceRef: `instant_runs:${run.id}`,
     detail: {
       instant: true,
+      providerCallId: run.providerLogId,
+      ...hostedFees(platform, micros, basisOf(run), fee(personPayer(run.personId), customerAmountOf(run), customerAmountOf(run) === null ? 'unknown' : 'measured')),
       provider: INSTANT_PROVIDER,
       ...(run.taskKey ? { taskKey: run.taskKey } : {}),
       tool: run.toolSlug,
@@ -85,10 +88,9 @@ export type ReportResult = 'written' | 'corrected' | 'same' | 'skipped';
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
- * Makes the event of this run say what the run says: writes it when it is missing, corrects it when its amounts differ. A correction keeps what the event
- * said before in its own detail (`corrections`, the latest few), so it stays auditable. Safe to say twice and from two places at once: the event row is
- * held while it is compared, and a second say finds nothing to change. The run is locked and read again first, so a charge the books confirmed in the meantime is never written over. It touches only the event: no App is called, nothing is debited, and a use is counted once
- * (the event id is the run's own).
+ * Write a missing event once. Later amounts, acknowledgments and receipts are
+ * complete snapshots in their own sequence. Readers use current_meter_events
+ * to count that use once, on its original day. The run lock serializes repairs.
  */
 export async function reportInstantRun(run: Pick<Row, 'id'>, now: Date = new Date()): Promise<ReportResult> {
   return prisma.$transaction((tx) => reportInstantRunIn(tx, run.id, now));
@@ -111,7 +113,7 @@ export async function reportInstantRunIn(tx: Prisma.TransactionClient, runId: st
   if (!first) {
     if (opts.insertIsBestEffort) {
       // A settlement writer (the run's charge, a cost found late): an event that is missing and cannot be written now never undoes what the books confirmed. It is written
-      // inside a savepoint, and the repair writes it later from the run's own rows. An event that exists and cannot be updated is another matter (below): that one is thrown.
+      // inside a savepoint, and the repair writes it later from the run's own rows. A failed correction to an existing event still aborts the transaction.
       await tx.$executeRaw`SAVEPOINT instant_event_insert`;
       try {
         const done: RecordedEvent = await recordMeterEvent(wanted, tx);
@@ -128,19 +130,25 @@ export async function reportInstantRunIn(tx: Prisma.TransactionClient, runId: st
     }
   }
   await tx.$queryRaw`SELECT 1 FROM meter_events WHERE event_id = ${wanted.eventId} FOR UPDATE`;
-  const event = await tx.meterEvent.findUnique({ where: { eventId: wanted.eventId } });
-  if (!event) return 'skipped' as const;
+  const [event] = await tx.$queryRaw<{ detail: Prisma.JsonValue; costMicros: bigint | null; basis: string }[]>`
+    SELECT detail, cost_micros AS "costMicros", basis FROM current_meter_events
+    WHERE event_id = ${wanted.eventId} AND kind = 'app_use' AND route = 'instant'`;
+  if (!event || current.providerMicros === null) return 'skipped' as const;
   const detail = isRecord(event.detail) ? event.detail : {};
   const was = { customerMicros: typeof detail.customerMicros === 'number' ? detail.customerMicros : null, costMicros: event.costMicros === null ? null : Number(event.costMicros), basis: event.basis };
   const becomes = { customerMicros: customerAmountOf(current), costMicros: wanted.costMicros, basis: wanted.basis };
-  if (was.customerMicros === becomes.customerMicros && was.costMicros === becomes.costMicros && was.basis === becomes.basis) return 'same' as const;
+  const sameReceipt = !('fees' in detail) || (detail.providerCallId ?? null) === current.providerLogId;
+  if (sameReceipt && was.customerMicros === becomes.customerMicros && was.costMicros === becomes.costMicros && was.basis === becomes.basis) return 'same' as const;
   // The books saying what the person was charged, where the event said pending, is the event being filled in; anything else that changes is a correction and is kept
   const fillingIn = was.customerMicros === null && was.costMicros === becomes.costMicros && was.basis === becomes.basis;
   const before = Array.isArray(detail.corrections) ? detail.corrections.slice(-4) : [];
-  await tx.meterEvent.update({
-    where: { eventId: wanted.eventId },
+  // The inline list is a short display history. Every full snapshot survives
+  // in the original event and correction rows, including pending charges.
+  await tx.instantMeterCorrection.create({
     data: {
-      costMicros: wanted.costMicros === null ? null : BigInt(wanted.costMicros),
+      eventId: wanted.eventId,
+      recordedAt: now,
+      costMicros: current.providerMicros,
       basis: wanted.basis,
       detail: { ...detail, ...(wanted.detail ?? {}), ...(fillingIn ? (before.length > 0 ? { corrections: before } : {}) : { corrections: [...before, { at: now.toISOString(), was, now: becomes }] }) } as Prisma.InputJsonValue,
     },
@@ -154,12 +162,13 @@ export async function reportInstantRunIn(tx: Prisma.TransactionClient, runId: st
  */
 const BASIS_SQL = Prisma.sql`(CASE WHEN r.provider_basis = 'measured' THEN 'measured' ELSE 'estimated' END)`;
 const gapsSql = Prisma.sql`
-  FROM instant_runs r LEFT JOIN meter_events e ON e.event_id = 'instant:' || r.id
+  FROM instant_runs r LEFT JOIN current_meter_events e ON e.event_id = 'instant:' || r.id
   WHERE r.provider_state = 'settled' AND r.provider_micros IS NOT NULL AND r.finished_at IS NOT NULL
     AND (
       e.id IS NULL
       OR e.cost_micros IS DISTINCT FROM r.provider_micros
       OR e.basis IS DISTINCT FROM ${BASIS_SQL}
+      OR (e.detail ? 'fees' AND (e.detail->>'providerCallId') IS DISTINCT FROM r.provider_log_id)
       OR (e.detail->>'customerMicros') IS DISTINCT FROM (CASE WHEN r.customer_state = 'charged' AND r.customer_micros IS NOT NULL THEN r.customer_micros::text WHEN r.customer_state = 'released' OR (r.state = 'failed' AND r.customer_state <> 'held') THEN '0' ELSE NULL END)
     )`;
 

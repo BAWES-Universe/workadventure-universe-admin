@@ -53,6 +53,11 @@ jest.mock('@/lib/app-direct/guard', () => {
 });
 
 import { prisma } from '@/lib/db';
+import { recordMeterEvent } from '@/lib/meter';
+jest.mock('@/lib/meter', () => {
+  const actual = jest.requireActual('@/lib/meter');
+  return { ...actual, recordMeterEvent: jest.fn(actual.recordMeterEvent) };
+});
 import { createBrick } from '@/lib/brick-create';
 import { checkAppUse, disconnect, removeGrant, grantToBrick } from '@/lib/app-connections';
 import { GuardError } from '@/lib/app-direct/guard';
@@ -138,6 +143,9 @@ run('using a key app, in a real database', () => {
     await prisma.appConnection.deleteMany({ where: { ownerId: { in: [sara, omar] } } });
     await prisma.botMcpServer.deleteMany({ where: { botId: { in: [saraBrick, saraStudio, omarBrick, roomBot] } } });
     await prisma.userNotice.deleteMany({ where: { userId: { in: [sara, omar] } } });
+    const where = { OR: [saraBrick, saraStudio, omarBrick].map((botId) => ({ eventId: { startsWith: `app:${botId}:` } })) };
+    await prisma.appUseResolution.deleteMany({ where });
+    await prisma.appUseOutcome.deleteMany({ where });
     await prisma.meterEvent.deleteMany({ where: { botId: { in: [saraBrick, saraStudio, omarBrick] } } });
     await prisma.appSetting.deleteMany({ where: { key: 'bot-limits' } });
   });
@@ -434,6 +442,20 @@ run('using a key app, in a real database', () => {
     expect(sent).toBe(0);
   });
 
+  it('can accept the same request after the meter failed before dispatch', async () => {
+    await connectGateway();
+    const [app] = await keyAppsOf(saraBrick);
+    let sent = 0;
+    mockSend.current = () => ((sent += 1), { status: 200, body: '{"id":"a"}' });
+    const callId = `before-send-${tag}`;
+    jest.mocked(recordMeterEvent).mockRejectedValueOnce(new Error('unavailable'));
+    expect((await call(saraBrick, app.serverId, app.definitionHash, { callId })).status).toBe(502);
+    expect(sent).toBe(0);
+    expect(await prisma.appKeyCall.count({ where: { botId: saraBrick, callId } })).toBe(0);
+    expect((await call(saraBrick, app.serverId, app.definitionHash, { callId })).status).toBe(200);
+    expect(sent).toBe(1);
+  });
+
   it('sends one call id once: a retry is refused before anything is sent', async () => {
     await connectGateway();
     const [app] = await keyAppsOf(saraBrick);
@@ -444,6 +466,11 @@ run('using a key app, in a real database', () => {
     const again = await call(saraBrick, app.serverId, app.definitionHash, { callId });
     expect(again.status).toBe(409);
     expect((await again.json()).code).toBe('already_asked');
+    // The durable reservation still wins after the short-lived cache has been pruned.
+    const where = { botId: saraBrick, callId };
+    await prisma.appKeyCall.deleteMany({ where });
+    expect((await call(saraBrick, app.serverId, app.definitionHash, { callId })).status).toBe(409);
+    expect(await prisma.appKeyCall.count({ where })).toBe(0);
     const both = await Promise.all([call(saraBrick, app.serverId, app.definitionHash, { callId: `race-${tag}` }), call(saraBrick, app.serverId, app.definitionHash, { callId: `race-${tag}` })]);
     expect(both.map((response) => response.status).sort()).toEqual([200, 409]);
     expect(sent).toBe(2);
@@ -561,12 +588,48 @@ run('using a key app, in a real database', () => {
     expect(await readyUse()).toMatchObject({ allowed: true });
   });
 
-  it('cuts a long answer and gives back nothing from it, rather than half of it', async () => {
+  it.each([
+    { reason: 'a truncated body', status: 200, body: '{"id":"cut', truncated: true },
+    { reason: 'a parseable prefix of a truncated body', status: 200, body: '{"id":"partial"}', truncated: true },
+    { reason: 'malformed JSON', status: 200, body: '{"id":"broken"', truncated: false },
+    { reason: 'an unexpectedly empty reply', status: 200, body: '', truncated: false },
+    { reason: 'a request accepted for later', status: 202, body: '{"id":"queued"}', truncated: false },
+    { reason: 'partial content', status: 206, body: '{"id":"partial"}', truncated: false },
+    { reason: 'data on a no-content status', status: 204, body: '{"id":"unexpected"}', truncated: false },
+  ])('keeps a key call pending after $reason and never sends it twice', async ({ status, body, truncated }) => {
     await connectGateway();
     const [app] = await keyAppsOf(saraBrick);
-    mockSend.current = () => ({ status: 200, body: '{"id":"cut', truncated: true });
-    const response = await call(saraBrick, app.serverId, app.definitionHash);
-    expect(await response.json()).toEqual({ ok: true, httpStatus: 200, data: null, truncated: true });
+    const callId = randomUUID();
+    const eventId = `app:${saraBrick}:${callId}`;
+    const send = jest.fn(() => ({ status, body, truncated }));
+    mockSend.current = send;
+    const use = () => call(saraBrick, app.serverId, app.definitionHash, { callId });
+    const response = await use();
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ code: 'unavailable', error: 'The app could not be reached' });
+    expect(await prisma.appUseOutcome.findUnique({ where: { eventId } })).toMatchObject({ provider: 'own', appKey: 'key-app', outcome: 'unknown' });
+    expect(await prisma.appUseResolution.findUnique({ where: { eventId } })).toBeNull();
+    // The meter reservation survives even after the short-lived key call is pruned.
+    await prisma.appKeyCall.deleteMany({ where: { botId: saraBrick, callId } });
+    expect((await use()).status).toBe(409);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { status: 200, body: '{"id":"complete","private":"hidden"}', data: { id: 'complete' } },
+    { status: 201, body: '[]', data: {} },
+    { status: 204, body: '', data: null },
+    { status: 205, body: '', data: null },
+  ])('settles a complete $status key reply once', async ({ status, body, data }) => {
+    await connectGateway();
+    const [app] = await keyAppsOf(saraBrick);
+    const callId = randomUUID();
+    const eventId = `app:${saraBrick}:${callId}`;
+    mockSend.current = () => ({ status, body });
+    const response = await call(saraBrick, app.serverId, app.definitionHash, { callId });
+    expect(await response.json()).toEqual({ ok: true, httpStatus: status, data, truncated: false });
+    expect(await prisma.appUseOutcome.findUnique({ where: { eventId } })).toMatchObject({ outcome: 'ok' });
+    expect(await prisma.appUseResolution.findUnique({ where: { eventId } })).toMatchObject({ action: 'settle' });
   });
 
   it('marks the key stopped working when the service refuses it, for every Brick at once, tells the owner once, and a good call or a new key ends it', async () => {

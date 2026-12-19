@@ -218,14 +218,14 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
         (COUNT(*) FILTER (WHERE payer_kind = 'universe' AND basis = 'estimated'))::int AS estimated,
         (COUNT(*) FILTER (WHERE payer_kind = 'universe' AND cost_micros IS NULL))::int AS unpriced,
         (COUNT(*) FILTER (WHERE payer_kind <> 'universe'))::int AS others
-      FROM meter_events WHERE ${inRange} GROUP BY kind, instant`),
+      FROM current_meter_events WHERE ${inRange} GROUP BY kind, instant`),
     prisma.$queryRaw<{ people: number; guests: number; bricks: number; computers: number }[]>(Prisma.sql`
       SELECT
         (COUNT(DISTINCT person_key) FILTER (WHERE person_key LIKE 'person:%'))::int AS people,
         (COUNT(DISTINCT person_key) FILTER (WHERE person_key LIKE 'guest:%'))::int AS guests,
         (COUNT(DISTINCT bot_id) FILTER (WHERE brick IS TRUE))::int AS bricks,
         (COUNT(DISTINCT bot_id) FILTER (WHERE pool = 'computer' AND brick IS TRUE))::int AS computers
-      FROM meter_events WHERE ${inRange}`),
+      FROM current_meter_events WHERE ${inRange}`),
     prisma.$queryRaw<{ person_id: string; cost: bigint; bricks: number; replies: number; uses: bigint; seconds: bigint }[]>(Prisma.sql`
       SELECT person_id,
         COALESCE(SUM(cost_micros) FILTER (WHERE payer_kind = 'universe'), 0)::bigint AS cost,
@@ -233,7 +233,7 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
         (COUNT(*) FILTER (WHERE kind = 'model_call' AND COALESCE(detail->>'error', 'false') <> 'true' AND COALESCE(detail->>'greeting', 'false') <> 'true' AND COALESCE(detail->>'imageRead', 'false') <> 'true'))::int AS replies,
         COALESCE(SUM(quantity) FILTER (WHERE kind = 'app_use'), 0)::bigint AS uses,
         COALESCE(SUM(CASE unit WHEN 'second' THEN quantity WHEN 'minute' THEN quantity * 60 ELSE 0 END) FILTER (WHERE kind = 'computer_time'), 0)::bigint AS seconds
-      FROM meter_events WHERE ${inRange} AND person_id IS NOT NULL GROUP BY person_id ORDER BY cost DESC, person_id`),
+      FROM current_meter_events WHERE ${inRange} AND person_id IS NOT NULL GROUP BY person_id ORDER BY cost DESC, person_id`),
     prisma.$queryRaw<{ bot_id: string; cost: bigint; replies: number; uses: bigint; seconds: bigint; own: number; measured: number; estimated: number; unpriced: number; others: number }[]>(Prisma.sql`
       SELECT bot_id,
         COALESCE(SUM(cost_micros) FILTER (WHERE payer_kind = 'universe'), 0)::bigint AS cost,
@@ -245,7 +245,7 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
         (COUNT(*) FILTER (WHERE payer_kind = 'universe' AND basis = 'estimated'))::int AS estimated,
         (COUNT(*) FILTER (WHERE payer_kind = 'universe' AND cost_micros IS NULL))::int AS unpriced,
         (COUNT(*) FILTER (WHERE payer_kind <> 'universe'))::int AS others
-      FROM meter_events WHERE ${inRange} AND brick IS TRUE AND bot_id IS NOT NULL GROUP BY bot_id ORDER BY cost DESC, bot_id`),
+      FROM current_meter_events WHERE ${inRange} AND brick IS TRUE AND bot_id IS NOT NULL GROUP BY bot_id ORDER BY cost DESC, bot_id`),
     prisma.$queryRaw<{ kind: string; cost: bigint; events: number; uses: bigint; jobs: number; seconds: bigint }[]>(Prisma.sql`
       SELECT kind,
         COALESCE(SUM(cost_micros) FILTER (WHERE payer_kind = 'universe'), 0)::bigint AS cost,
@@ -253,7 +253,7 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
         COALESCE(SUM(quantity), 0)::bigint AS uses,
         (COUNT(DISTINCT job_id))::int AS jobs,
         COALESCE(SUM(CASE unit WHEN 'second' THEN quantity WHEN 'minute' THEN quantity * 60 ELSE 0 END), 0)::bigint AS seconds
-      FROM meter_events WHERE ${inRange} AND brick IS TRUE AND kind IN ('model_call', 'app_use', 'computer_time') GROUP BY kind`),
+      FROM current_meter_events WHERE ${inRange} AND brick IS TRUE AND kind IN ('model_call', 'app_use', 'computer_time') GROUP BY kind`),
     prisma.$queryRaw<{ universe_key: string; guests: number; replies: number; cost: bigint }[]>(Prisma.sql`
       SELECT universe_key, (COUNT(DISTINCT guest_key))::int AS guests, (COUNT(*))::int AS replies, COALESCE(SUM(cost_micros), 0)::bigint AS cost
       FROM guest_brick_replies WHERE failed = false AND created_at >= ${from} AND created_at < ${until}
@@ -262,7 +262,7 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
       SELECT date_trunc('day', occurred_at) AS day,
         (COUNT(DISTINCT person_key) FILTER (WHERE person_key LIKE 'person:%'))::int AS people,
         COALESCE(SUM(cost_micros) FILTER (WHERE payer_kind = 'universe'), 0)::bigint AS cost
-      FROM meter_events WHERE ${inRange} GROUP BY 1 ORDER BY 1 DESC`),
+      FROM current_meter_events WHERE ${inRange} GROUP BY 1 ORDER BY 1 DESC`),
     // Guests of a Brick are paid for from their own table, so their days are added to the daily figures as well
     prisma.$queryRaw<{ day: Date; cost: bigint }[]>(Prisma.sql`
       SELECT date_trunc('day', created_at) AS day, COALESCE(SUM(cost_micros), 0)::bigint AS cost

@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import { AdapterError, type ReadyMadeAdapter, type WorkbenchAdapter } from '@/lib/app-adapter/types';
+import { hostedFees, platform } from '@/lib/app-fees';
 import { SANDBOX_RUN_MICROS } from '@/lib/composio-rates';
 import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
@@ -690,7 +691,7 @@ async function settle(jobId: string, now: () => Date): Promise<void> {
     basis: 'estimated',
     sourceRef: `codejob:${row.id}`,
     // What ran, never what it was given or printed
-    detail: { kind: 'code_job', provider: CODE_JOB_PROVIDER, state: row.state, runs: cells, stepRuns: row.cellsRun, steps: row.steps, nestedCalls: row.nestedCalls, listMicrosPerRun: cells > 0 ? Math.round(cost / cells) : null },
+    detail: { kind: 'code_job', provider: CODE_JOB_PROVIDER, ...hostedFees(platform, cost, 'estimated'), state: row.state, runs: cells, stepRuns: row.cellsRun, steps: row.steps, nestedCalls: row.nestedCalls, listMicrosPerRun: cells > 0 ? Math.round(cost / cells) : null },
   });
   await prisma.codeJob.updateMany({ where: { id: jobId, meteredAt: null }, data: { meteredAt: now() } });
 }

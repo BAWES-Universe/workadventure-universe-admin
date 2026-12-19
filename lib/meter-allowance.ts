@@ -166,7 +166,9 @@ export async function envelopeIn(tx: Tx, now: Date, settings: MeterSettings): Pr
     tx.meterEvent.aggregate({ where: { ...universeComputer, settledAt: { not: null } }, _sum: { costMicros: true } }),
     tx.meterEvent.aggregate({ where: { ...universeComputer, settledAt: null }, _sum: { costMicros: true } }),
     tx.meterEvent.count({ where: { ...universeComputer, costMicros: null } }),
-    tx.meterEvent.aggregate({ where: { pool: 'chat', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } }, _sum: { costMicros: true } }),
+    tx.$queryRaw<{ cost: bigint | null }[]>`
+      SELECT SUM(cost_micros)::bigint AS cost FROM current_meter_events
+      WHERE pool = 'chat' AND payer_kind = 'universe' AND occurred_at >= ${month.start} AND occurred_at < ${month.end}`,
     tx.meterReservation.findMany({ where: stillCounts(now), select: { amountMicros: true, expiresAt: true, reservationKey: true } }),
     // The newest size recorded for each bot: a disk is a level, not something that adds up
     tx.$queryRaw<{ bytes: bigint | null }[]>`
@@ -202,7 +204,7 @@ export async function envelopeIn(tx: Tx, now: Date, settings: MeterSettings): Pr
     reserveMicros,
     totalMicros: committedMicros + reserved + unsettledMicros + keptStorageMicros + reserveMicros,
     unknownEvents: unknown,
-    chatMicros: asNumber(chat._sum.costMicros),
+    chatMicros: asNumber(chat[0]?.cost),
     // The room held for one model call inside a job is not another job running
     jobsRunning: held.filter((row) => row.expiresAt > now && !isNoJob(row.reservationKey)).length,
     lapsed: { count: lapsedCount, micros: lapsed, oldestLapsedAt },

@@ -55,7 +55,7 @@ const fake = () =>
     connectionStatus: jest.fn(async (): Promise<'active' | 'pending' | 'failed'> => 'active'),
     appLink: jest.fn(async () => ({ url: `https://mcp.example/${tag}/mcp` })),
     callLink: jest.fn(async (): Promise<LinkAnswer> => ({ status: 200, contentType: 'application/json', sessionId: 'mcp-1', body: '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}' })),
-    use: jest.fn(async () => ({ ok: true, data: { free: ['10:00'] }, error: null, providerCallId: 'log_1' })),
+    use: jest.fn(async () => ({ ok: true, data: { free: ['10:00'] }, error: null, providerCallId: randomUUID() })),
   }) satisfies ReadyMadeAdapter;
 
 const asBoss = () => (mockUser.current = { id: boss, email: 'boss@example.test' });

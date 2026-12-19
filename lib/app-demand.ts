@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
+import { currentAppResolutions } from '@/lib/app-use-resolution';
 import { prisma } from '@/lib/db';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { readOverrides, readReadyMadeApps } from '@/lib/app-adapter/settings';
@@ -135,23 +136,28 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
         (COUNT(*) FILTER (WHERE e.cost_micros IS NOT NULL))::int AS priced,
         (COUNT(*) FILTER (WHERE e.cost_micros IS NULL))::int AS unpriced,
         COALESCE(BOOL_OR(e.detail->>'instant' = 'true'), FALSE) AS instant,
-        (COUNT(o.event_id))::int AS ended,
-        (COUNT(o.event_id) FILTER (WHERE o.outcome = 'failed'))::int AS failed,
-        SUM(o.refunded_micros) FILTER (WHERE o.outcome = 'failed')::bigint AS refunded,
-        (COUNT(o.event_id) FILTER (WHERE o.outcome = 'failed' AND o.refunded_micros IS NOT NULL))::int AS failed_refunded,
+        (COUNT(o.event_id) FILTER (WHERE o.outcome IN ('ok', 'failed') OR r.action IS NOT NULL))::int AS ended,
+        (COUNT(o.event_id) FILTER (WHERE (o.outcome = 'failed' OR r.action = 'release')))::int AS failed,
+        SUM(o.refunded_micros) FILTER (WHERE (o.outcome = 'failed' OR r.action = 'release'))::bigint AS refunded,
+        (COUNT(o.event_id) FILTER (WHERE (o.outcome = 'failed' OR r.action = 'release') AND o.refunded_micros IS NOT NULL))::int AS failed_refunded,
         COALESCE(SUM(e.quantity) FILTER (WHERE COALESCE(e.detail->>'provider', 'composio') = 'composio'), 0)::bigint AS composio_uses,
         SUM(e.cost_micros) FILTER (WHERE COALESCE(e.detail->>'provider', 'composio') = 'composio')::bigint AS composio_cost,
         (COUNT(*) FILTER (WHERE COALESCE(e.detail->>'provider', 'composio') = 'composio' AND e.cost_micros IS NULL))::int AS composio_unpriced,
         COALESCE(SUM(e.quantity) FILTER (WHERE e.detail->>'provider' = 'universe'), 0)::bigint AS universe_uses,
         SUM(e.cost_micros) FILTER (WHERE e.detail->>'provider' = 'universe')::bigint AS universe_cost,
         (COUNT(*) FILTER (WHERE e.detail->>'provider' = 'universe' AND e.cost_micros IS NULL))::int AS universe_unpriced
-      FROM meter_events e LEFT JOIN app_use_outcomes o ON o.event_id = e.event_id
+      FROM current_meter_events e
+      LEFT JOIN ${currentAppResolutions} r ON r.event_id = e.event_id
+      -- A saved reply can still be waiting for the uniqueness check. Only
+      -- historical uses without a fee snapshot ended on the reply alone.
+      LEFT JOIN app_use_outcomes o ON o.event_id = e.event_id
+        AND (r.action IS NOT NULL OR jsonb_typeof(e.detail->'fees') IS DISTINCT FROM 'object')
       WHERE e.kind = 'app_use' AND e.quantity > 0 AND e.detail->>'toolkit' IS NOT NULL AND ${inRange}
       GROUP BY e.detail->>'toolkit'`);
         const all = await tx.$queryRaw<{ uses: bigint; people: number; cost: bigint; unpriced: number; estimated: number }[]>(Prisma.sql`
       SELECT COALESCE(SUM(e.quantity), 0)::bigint AS uses, (COUNT(DISTINCT e.person_key))::int AS people, COALESCE(SUM(e.cost_micros), 0)::bigint AS cost,
         (COUNT(*) FILTER (WHERE e.cost_micros IS NULL))::int AS unpriced, (COUNT(*) FILTER (WHERE e.cost_micros IS NOT NULL AND e.basis = 'estimated'))::int AS estimated
-      FROM meter_events e WHERE e.kind = 'app_use' AND e.quantity > 0 AND ${inRange}`);
+      FROM current_meter_events e WHERE e.kind = 'app_use' AND e.quantity > 0 AND ${inRange}`);
         // Instant runs the books do not hold (yet) or hold wrongly: an event no row can show is missing from the count above, so it is looked for in the runs themselves
         const missing = await instantReportingGaps({ from, to: now }, tx);
         const waiting = await instantRunsUnsettled({ from, to: now }, tx);

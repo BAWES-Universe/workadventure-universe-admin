@@ -34,8 +34,10 @@ export interface UseResult {
   data: unknown;
   /** Shown to nobody: kept for the books and for finding a fault. */
   error: string | null;
-  /** The provider's own id for this call, kept in the meter event's detail. */
+  /** The provider's execution receipt, when its own response included one. */
   providerCallId: string | null;
+  /** No conclusive outcome. The caller must not count ok: false as a confirmed failure in this case. */
+  unknown?: true;
 }
 
 /** How one Instant run came back (see `InstantAdapter.run`). */
@@ -213,7 +215,7 @@ export interface ReadyMadeAdapter {
    * is the link's own session header from an earlier answer, when it gave one.
    */
   callLink(input: { url: string; message: Record<string, unknown>; sessionId: string | null }): Promise<LinkAnswer>;
-  /** One use of one app tool for one person. `callId` makes a retry the same call. */
+  /** One use of one App tool. The local callId deduplicates reservations. It offers no provider replay guarantee. */
   use(input: { person: string; toolkit: string; tool: string; arguments: Record<string, unknown>; providerAccountId: string | null; callId: string;
     /** An App that needs no sign-in has no account: the run is sent with no account named. Never set for any other App. */
     noAccount?: boolean }): Promise<UseResult>;

@@ -140,12 +140,13 @@ const LOG_TAIL = 30_000;
 export interface ToolResult {
   text: string;
   isError: boolean;
+  /** GitHub did not confirm the whole result. A partial read can still contain useful data. */
+  unconfirmed?: true;
   /** GitHub refused the token itself: the person must sign in again. */
   unauthorized?: boolean;
   /**
    * Certain that nothing changed on GitHub: no change was sent (a read, answered or not), or GitHub turned down every change it was
-   * sent. Only then may the same call be asked again; after a change GitHub made or did not answer (a timeout, a 5xx) it may have
-   * happened.
+   * sent. This tells the person whether a fresh request is safe. A read can still be unconfirmed, and its call ID stays used.
    */
   changedNothing?: boolean;
   /** GitHub refused the call on the repository (403, or 404 that may be one): Universe looks at why, for the person's card. */
@@ -248,7 +249,39 @@ const refPath = (ref: string) => {
 
 const cut = (value: string, max = MAX_TEXT) => (value.length > max ? `${value.slice(0, max)}\n… (cut: ${value.length - max} more characters)` : value);
 
-const out = (value: unknown): ToolResult => ({ text: cut(typeof value === 'string' ? value : JSON.stringify(value, null, 2)), isError: false });
+const out = (value: unknown, complete = true): ToolResult => ({
+  text: cut(typeof value === 'string' ? value : JSON.stringify(value, null, 2)),
+  isError: false,
+  ...(!complete ? { unconfirmed: true as const } : {}),
+});
+
+// GitHub may have accepted a write even if its reply was truncated or unreadable. A successful HTTP status alone
+// is evidence only where the endpoint explicitly answers without a body.
+class UnconfirmedReply extends Error {}
+
+function confirmReply(valid: unknown): asserts valid {
+  if (!valid) throw new UnconfirmedReply();
+}
+
+const named = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+const positiveId = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+const gitHubUrl = (value: unknown): value is string => typeof value === 'string' && /^https:\/\/github\.com\/[^\s]+$/.test(value);
+const gitSha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
+const validLabels = (labels: unknown): boolean => Array.isArray(labels) && labels.every((label) => named(label?.name));
+const validAuthor = (user: { login: string } | null | undefined): boolean => user == null || named(user.login);
+
+function matchesPage(url: unknown, repo: unknown, number: number, kind: 'issues' | 'pull' | 'either' | 'comment'): boolean {
+  if (!gitHubUrl(url) || typeof repo !== 'string' || !positiveId(number)) return false;
+  const page = kind === 'comment' ? url.replace(/#issuecomment-[1-9]\d*$/, '') : url;
+  if (kind === 'comment' && page === url) return false;
+  return ['issues', 'pull'].some((part) => (kind === 'either' || kind === 'comment' || kind === part)
+    && page.toLowerCase() === `https://github.com/${repo.trim().toLowerCase()}/${part}/${number}`);
+}
+
+function confirmRef(answer: GitHubAnswer, made: boolean, branch: string, sha: string): void {
+  const data = answer.data as { ref?: unknown; object?: { sha?: unknown } } | null;
+  confirmReply(answer.status === (made ? 201 : 200) && data?.ref === `refs/heads/${branch}` && data.object?.sha === sha);
+}
 
 /** What GitHub's refusal means, in words a Brick can pass on. */
 function refusal(answer: GitHubAnswer, what: string): ToolResult {
@@ -360,17 +393,24 @@ async function startOf(request: Request, repo: string, args: Record<string, unkn
   return (await headOf(request, repo, from)) ?? (await shaOf(request, repo, from));
 }
 
+// Only an explicit rejection confirms failure. A redirect, timeout or gateway response can leave a read unconfirmed too.
+const EXPLICIT_REFUSALS = new Set([400, 401, 403, 404, 405, 406, 409, 410, 412, 413, 415, 422, 429, 451]);
+
 export async function runGitHubTool(token: string, name: string, args: Record<string, unknown>, fetchImpl: FetchLike = fetch, options: RunOptions = {}): Promise<ToolResult> {
   // Whether a change may have happened: set once a change is sent and GitHub does not plainly turn it down
   let mayHaveChanged = false;
+  let unconfirmed = false;
   const request: Request = async <T = unknown>(path: string, init?: { method?: string; body?: unknown; accept?: string }) => {
     const changes = isChange(path, init?.method);
     try {
       const answer = await gitHubRequest<T>(token, path, init ?? {}, fetchImpl);
-      // A 3xx or 4xx is GitHub saying no: nothing was done. Anything else may have done it.
+      const logRedirect = name === 'github_ci_job_log' && answer.status === 302 && answer.location;
+      if (!answer.ok && !logRedirect && !EXPLICIT_REFUSALS.has(answer.status)) unconfirmed = true;
       if (changes && (answer.ok || answer.status >= 500)) mayHaveChanged = true;
+      if (answer.ok && !init?.method) confirmReply(answer.status === 200);
       return answer;
     } catch (error) {
+      unconfirmed = true;
       if (changes) mayHaveChanged = true;
       throw error;
     }
@@ -379,7 +419,9 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   try {
     result = await run(request, name, args ?? {}, fetchImpl, options);
   } catch (error) {
-    if (error instanceof ToolError) {
+    if (error instanceof UnconfirmedReply) {
+      result = { text: 'GitHub returned an incomplete answer. The result could not be confirmed.', isError: true, unconfirmed: true };
+    } else if (error instanceof ToolError) {
       result = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
       if (error.denied) result.denied = error.denied;
     }
@@ -390,13 +432,15 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
           ? 'GitHub did not answer in time, so this may or may not have happened. Check on GitHub before asking for it again.'
           : 'GitHub could not be reached just now. Try again in a moment.',
         isError: true,
+        unconfirmed: true,
       };
     }
   }
   if (result.isError && mayHaveChanged && !result.text.includes('Check on GitHub')) {
     result = { ...result, text: `${result.text} It may still have happened: check on GitHub before asking for it again.` };
   }
-  // A read, or a change GitHub turned down: whatever the answer, running it again changes nothing either
+  // Even when one of two reads returns an explicit refusal, the other may still be unconfirmed.
+  if (unconfirmed) result = { ...result, unconfirmed: true };
   return mayHaveChanged ? result : { ...result, changedNothing: true };
 }
 
@@ -426,22 +470,35 @@ async function bothRead<A extends GitHubAnswer | null, B extends GitHubAnswer | 
   return [one.value, two.value];
 }
 
+/** Keep the refusal for access handling even when another read returned malformed data. */
+function pairedReadError(refusedRead: GitHubAnswer | undefined, what: string, validReplies: boolean): ToolResult | undefined {
+  if (refusedRead) {
+    const result = refusal(refusedRead, what);
+    return validReplies ? result : { ...result, unconfirmed: true };
+  }
+  confirmReply(validReplies);
+  return undefined;
+}
+
 async function defaultBranch(request: Request, repo: string): Promise<string> {
   const answer = await request<{ default_branch?: string }>(repo);
-  if (!answer.ok || !answer.data.default_branch) refused(answer, 'reading the repository');
+  if (!answer.ok) refused(answer, 'reading the repository');
+  confirmReply(named(answer.data?.default_branch));
   return answer.data.default_branch;
 }
 
 async function headOf(request: Request, repo: string, branch: string): Promise<string | null> {
   const answer = await request<{ object?: { sha?: string } }>(`${repo}/git/ref/heads/${refPath(branch)}`);
   if (answer.status === 404) return null;
-  if (!answer.ok || !answer.data.object?.sha) refused(answer, `reading branch ${branch}`);
+  if (!answer.ok) refused(answer, `reading branch ${branch}`);
+  confirmReply(named(answer.data?.object?.sha));
   return answer.data.object.sha;
 }
 
 async function shaOf(request: Request, repo: string, ref: string): Promise<string> {
   const answer = await request<{ sha?: string }>(`${repo}/commits/${refPath(ref)}`);
-  if (!answer.ok || !answer.data.sha) refused(answer, `finding ${ref}`);
+  if (!answer.ok) refused(answer, `finding ${ref}`);
+  confirmReply(named(answer.data?.sha));
   return answer.data.sha;
 }
 
@@ -449,6 +506,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
   switch (name) {
     case 'github_whoami': {
       const answer = await request<{ login?: string; name?: string; html_url?: string }>('/user');
+      if (answer.ok) confirmReply(named(answer.data?.login));
       return answer.ok ? out({ login: answer.data.login, name: answer.data.name, url: answer.data.html_url }) : refusal(answer, 'saying who this is');
     }
     case 'github_list_repos': {
@@ -456,12 +514,14 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       type Repo = { full_name: string; private: boolean; default_branch: string; description: string | null; pushed_at: string };
       const answer = await request<Repo[]>('/user/repos?per_page=100&sort=pushed');
       if (!answer.ok) return refusal(answer, 'listing repositories');
+      confirmReply(Array.isArray(answer.data) && answer.data.every((row) => named(row?.full_name)));
       // A name looked for is looked for beyond the first hundred (up to five pages): GitHub gives at most a hundred at a time
       const all: Repo[] = [...answer.data];
       for (let page = 2; query && page <= 5 && all.length === (page - 1) * 100; page += 1) {
         const more = await request<Repo[]>(`/user/repos?per_page=100&sort=pushed&page=${page}`);
         // A page that could not be read is an unavailable search, never "nothing matches" from the pages that were read
         if (!more.ok) return refusal(more, 'listing repositories');
+        confirmReply(Array.isArray(more.data) && more.data.every((row) => named(row?.full_name)));
         all.push(...more.data);
       }
       const rows = all.filter((repo) => !query || repo.full_name.toLowerCase().includes(query));
@@ -471,21 +531,30 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const answer = await request<Record<string, unknown>>(repoPath(args.repo));
       if (!answer.ok) return refusal(answer, 'reading the repository');
       const repo = answer.data;
+      confirmReply(named(repo?.full_name) && REPO_RE.test(repo.full_name));
       return out({ repo: repo.full_name, private: repo.private, defaultBranch: repo.default_branch, description: repo.description, url: repo.html_url, openIssues: repo.open_issues_count, permissions: repo.permissions });
     }
     case 'github_list_branches': {
       const answer = await request<{ name: string; protected: boolean }[]>(`${repoPath(args.repo)}/branches?per_page=100`);
+      if (answer.ok) confirmReply(Array.isArray(answer.data) && answer.data.every((branch) => named(branch?.name)));
       return answer.ok ? out(answer.data.map((branch) => ({ name: branch.name, protected: branch.protected }))) : refusal(answer, 'listing branches');
     }
     case 'github_read_file': {
       const ref = text(args.ref, 'ref', false);
       const answer = await request<unknown>(`${repoPath(args.repo)}/contents/${filePath(text(args.path, 'path') as string)}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`);
       if (!answer.ok) return refusal(answer, 'reading the file');
-      if (Array.isArray(answer.data)) return out((answer.data as { name: string; type: string; path: string }[]).map((entry) => ({ path: entry.path, type: entry.type })));
+      if (Array.isArray(answer.data)) {
+        confirmReply(answer.data.every((entry) => named(entry?.type) && named(entry.path)));
+        return out(answer.data.map((entry) => ({ path: entry.path, type: entry.type })));
+      }
       const file = answer.data as { type?: string; encoding?: string; content?: string; size?: number; sha?: string };
+      confirmReply(named(file?.type) && ['file', 'dir', 'symlink', 'submodule'].includes(file.type));
       if (file.type !== 'file') return out({ type: file.type });
-      if (file.encoding !== 'base64' || typeof file.content !== 'string') return { text: `This file is too big to read here (${file.size ?? '?'} bytes).`, isError: true };
-      return out(Buffer.from(file.content, 'base64').toString('utf8'));
+      confirmReply(named(file.encoding) && typeof file.content === 'string');
+      if (file.encoding !== 'base64') return { text: `This file is too big to read here (${file.size ?? '?'} bytes).`, isError: true };
+      const decoded = Buffer.from(file.content, 'base64');
+      confirmReply(decoded.toString('base64') === file.content.replace(/\s/g, ''));
+      return out(decoded.toString('utf8'));
     }
     case 'github_list_pull_requests': {
       const state = text(args.state, 'state', false) ?? 'open';
@@ -493,6 +562,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         `${repoPath(args.repo)}/pulls?state=${encodeURIComponent(state)}&per_page=50&sort=updated&direction=desc`,
       );
       if (!answer.ok) return refusal(answer, 'listing pull requests');
+      confirmReply(Array.isArray(answer.data) && answer.data.every((pr) => positiveId(pr?.number) && named(pr.head?.ref) && named(pr.base?.ref) && validAuthor(pr.user)));
       return out(answer.data.map((pr) => ({ number: pr.number, title: pr.title, state: pr.state, draft: pr.draft, by: pr.user?.login, head: pr.head.ref, base: pr.base.ref, url: pr.html_url, updated: pr.updated_at })));
     }
     case 'github_get_pull_request': {
@@ -501,9 +571,11 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const answer = await request<Record<string, unknown> & { head: { ref: string; sha: string }; base: { ref: string }; user: { login: string } | null }>(`${repo}/pulls/${number}`);
       if (!answer.ok) return refusal(answer, 'reading the pull request');
       const pr = answer.data;
+      confirmReply(pr?.number === number && named(pr.head?.ref) && named(pr.base?.ref) && validAuthor(pr.user));
       const files = await request<{ filename: string; status: string; additions: number; deletions: number }[]>(`${repo}/pulls/${number}/files?per_page=100`);
       // A token GitHub turns away part way is turned away, so a refused key is forgotten now (any other failed part is just "not read")
       if (files.status === 401) return refusal(files, 'reading the pull request');
+      if (files.ok) confirmReply(Array.isArray(files.data) && files.data.every((file) => named(file?.filename)));
       return out({
         number: pr.number,
         title: pr.title,
@@ -519,7 +591,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         url: pr.html_url,
         body: pr.body,
         files: files.ok ? files.data.map((file) => ({ path: file.filename, status: file.status, added: file.additions, removed: file.deletions })) : 'not read',
-      });
+      }, files.ok);
     }
     case 'github_list_issues': {
       const state = text(args.state, 'state', false) ?? 'open';
@@ -528,6 +600,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         `${repoPath(args.repo)}/issues?state=${encodeURIComponent(state)}&per_page=50${labels ? `&labels=${encodeURIComponent(labels)}` : ''}`,
       );
       if (!answer.ok) return refusal(answer, 'listing issues');
+      confirmReply(Array.isArray(answer.data) && answer.data.every((issue) => positiveId(issue?.number) && validLabels(issue.labels) && validAuthor(issue.user)));
       return out(answer.data.filter((issue) => !issue.pull_request).map((issue) => ({ number: issue.number, title: issue.title, state: issue.state, labels: issue.labels.map((label) => label.name), by: issue.user?.login, url: issue.html_url })));
     }
     case 'github_get_issue': {
@@ -536,6 +609,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const answer = await request<{ number: number; title: string; state: string; body: string | null; labels: { name: string }[]; user: { login: string } | null; html_url: string; comments: number }>(`${repo}/issues/${number}`);
       if (!answer.ok) return refusal(answer, 'reading the issue');
       const issue = answer.data;
+      confirmReply(issue?.number === number && validLabels(issue.labels) && validAuthor(issue.user) && Number.isSafeInteger(issue.comments) && issue.comments >= 0);
       // The latest 30 comments: the last page of 30, and the one before it when the last is short
       type Comment = { user: { login: string } | null; body: string; created_at: string };
       const last = Math.max(1, Math.ceil(issue.comments / 30));
@@ -545,8 +619,10 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       if (issue.comments) {
         const [before, end] = await bothRead(last > 1 && issue.comments % 30 !== 0 ? pageOf(last - 1) : null, pageOf(last));
         // A token GitHub turns away part way is turned away (so a refused key is forgotten now); any other failed page is "unavailable"
-        const turnedAway = [before, end].find((page) => page?.status === 401);
-        if (turnedAway) return refusal(turnedAway, 'reading the issue');
+        const pages = [before, end];
+        const valid = pages.every((page) => !page?.ok || (Array.isArray(page.data) && page.data.every((comment) => typeof comment?.body === 'string' && validAuthor(comment.user))));
+        const error = pairedReadError(pages.find((page) => page?.status === 401) ?? undefined, 'reading the issue', valid);
+        if (error) return error;
         comments = { complete: end.ok && (before === null || before.ok), data: [...(before?.ok ? before.data : []), ...(end.ok ? end.data : [])].slice(-30) };
       }
       return out({
@@ -560,7 +636,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         comments: comments ? comments.data.map((comment) => ({ by: comment.user?.login, at: comment.created_at, body: comment.body })) : [],
         // Comments that could not be read, in whole or in part, are not an issue with none (or with only some)
         ...(comments && !comments.complete ? { commentsUnavailable: true } : {}),
-      });
+      }, comments?.complete ?? true);
     }
     case 'github_ci_status': {
       const repo = repoPath(args.repo);
@@ -571,13 +647,16 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       );
       // A token GitHub turned away on either read is turned away (so a refused key is forgotten), before any other failure
       const turnedAway = [checks, statuses].find((answer) => answer.status === 401);
-      if (turnedAway) return refusal(turnedAway, 'reading CI');
-      if (!checks.ok) return refusal(checks, 'reading CI');
+      const validChecks = !checks.ok || (Array.isArray(checks.data?.check_runs) && checks.data.check_runs.every((run) => positiveId(run?.id)));
+      const validStatuses = !statuses.ok || (Array.isArray(statuses.data?.statuses) && statuses.data.statuses.every((status) => named(status?.context)));
+      const error = pairedReadError(turnedAway ?? (checks.ok ? undefined : checks), 'reading CI', validChecks && validStatuses);
+      if (error) return error;
       return out({
         checks: (checks.data.check_runs ?? []).map((run) => ({ jobId: run.id, name: run.name, status: run.status, result: run.conclusion, url: run.html_url })),
         statuses: statuses.ok ? (statuses.data.statuses ?? []).map((status) => ({ name: status.context, state: status.state, url: status.target_url })) : [],
         overall: statuses.ok ? statuses.data.state : undefined,
-      });
+        ...(!statuses.ok ? { statusesUnavailable: true } : {}),
+      }, statuses.ok);
     }
     case 'github_list_ci_runs': {
       const branch = text(args.branch, 'branch', false);
@@ -585,16 +664,22 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         `${repoPath(args.repo)}/actions/runs?per_page=20${branch ? `&branch=${encodeURIComponent(branch)}` : ''}`,
       );
       if (!answer.ok) return refusal(answer, 'listing CI runs');
+      confirmReply(Array.isArray(answer.data?.workflow_runs) && answer.data.workflow_runs.every((run) => positiveId(run?.id)));
       return out((answer.data.workflow_runs ?? []).map((run) => ({ runId: run.id, name: run.name, branch: run.head_branch, sha: run.head_sha, status: run.status, result: run.conclusion, url: run.html_url, started: run.created_at })));
     }
     case 'github_ci_job_log': {
       const answer = await request(`${repoPath(args.repo)}/actions/jobs/${whole(args.job_id, 'job_id')}/logs`);
-      if (answer.status !== 302 || !answer.location) return answer.ok && typeof answer.data === 'string' ? out(answer.data.slice(-LOG_TAIL)) : refusal(answer, 'reading the log');
+      if (answer.status !== 302 || !answer.location) {
+        if (!answer.ok) return refusal(answer, 'reading the log');
+        confirmReply(typeof answer.data === 'string');
+        return out(answer.data.slice(-LOG_TAIL));
+      }
       // The log is kept elsewhere for a minute, at an address that needs no token: fetched without one
       const location = new URL(answer.location);
-      if (location.protocol !== 'https:') return { text: 'The log could not be read.', isError: true };
+      if (location.protocol !== 'https:') return { text: 'The log could not be read.', isError: true, unconfirmed: true };
       const log = await fetchImpl(location.toString(), { redirect: 'follow', signal: AbortSignal.timeout(20_000) });
-      if (!log.ok) return { text: `The log could not be read (${log.status}).`, isError: true };
+      if (!log.ok) return { text: `The log could not be read (${log.status}).`, isError: true, ...(!EXPLICIT_REFUSALS.has(log.status) ? { unconfirmed: true as const } : {}) };
+      confirmReply(log.status === 200);
       const body = await log.text();
       return { text: body.length > LOG_TAIL ? `… (only the end)\n${body.slice(-LOG_TAIL)}` : body, isError: false };
     }
@@ -604,9 +689,12 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       // Private unless the Brick says otherwise in so many words
       const body = { name: text(args.name, 'name'), private: args.private !== false, description: text(args.description, 'description', false), auto_init: true };
       const me = owner ? await request<{ login?: string }>('/user') : null;
+      if (me && !me.ok) return refusal(me, 'reading the repository owner');
+      if (me) confirmReply(named(me.data?.login));
       const toOrg = owner && me?.data.login?.toLowerCase() !== owner.toLowerCase();
       const answer = await request<{ full_name: string; html_url: string; default_branch: string }>(toOrg ? `/orgs/${encodeURIComponent(owner as string)}/repos` : '/user/repos', { method: 'POST', body });
       if (!answer.ok) return refusal(answer, 'making the repository');
+      confirmReply(answer.status === 201 && named(answer.data?.full_name) && REPO_RE.test(answer.data.full_name) && gitHubUrl(answer.data.html_url) && named(answer.data.default_branch));
       return out({ repo: answer.data.full_name, url: answer.data.html_url, defaultBranch: answer.data.default_branch });
     }
     case 'github_fork_repo': {
@@ -614,6 +702,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const name = text(args.name, 'name', false)?.trim();
       if (name !== undefined && !/^[A-Za-z0-9._-]{1,100}$/.test(name)) throw new ToolError('A name may hold letters, digits, dots, dashes and underscores only.');
       const answer = await request<{ full_name?: string; html_url?: string }>(`${repo}/forks`, { method: 'POST', body: { default_branch_only: true, ...(name ? { name } : {}) } });
+      if (answer.ok) confirmReply(answer.status === 202 && named(answer.data?.full_name) && REPO_RE.test(answer.data.full_name) && gitHubUrl(answer.data.html_url));
       return answer.ok ? out({ repo: answer.data.full_name, url: answer.data.html_url, note: 'The copy may take a few seconds before it can be written to.' }) : refusal(answer, 'making a copy');
     }
     case 'github_create_branch': {
@@ -630,6 +719,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       }
       if (options.stillApproved && !(await options.stillApproved())) return { text: APPROVAL_RAN_OUT, isError: true };
       const answer = await request(`${repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${branch}`, sha } });
+      if (answer.ok) confirmRef(answer, true, branch, sha);
       return answer.ok ? out({ branch, from, sha }) : refusal(answer, `making branch ${branch}`);
     }
     case 'github_write_files':
@@ -641,15 +731,19 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         method: 'POST',
         body: { head: text(args.head, 'head'), base, title: text(args.title, 'title'), body: text(args.body, 'body', false), draft: args.draft === true },
       });
+      if (answer.ok) confirmReply(answer.status === 201 && matchesPage(answer.data?.html_url, args.repo, answer.data?.number, 'pull'));
       return answer.ok ? out({ number: answer.data.number, url: answer.data.html_url }) : refusal(answer, 'opening the pull request');
     }
     case 'github_create_issue': {
       const labels = labelList(args.labels);
       const answer = await request<{ number: number; html_url: string }>(`${repoPath(args.repo)}/issues`, { method: 'POST', body: { title: text(args.title, 'title'), body: text(args.body, 'body', false), labels } });
+      if (answer.ok) confirmReply(answer.status === 201 && matchesPage(answer.data?.html_url, args.repo, answer.data?.number, 'issues'));
       return answer.ok ? out({ number: answer.data.number, url: answer.data.html_url }) : refusal(answer, 'opening the issue');
     }
     case 'github_comment': {
-      const answer = await request<{ html_url: string }>(`${repoPath(args.repo)}/issues/${whole(args.number, 'number')}/comments`, { method: 'POST', body: { body: text(args.body, 'body') } });
+      const number = whole(args.number, 'number');
+      const answer = await request<{ html_url: string }>(`${repoPath(args.repo)}/issues/${number}/comments`, { method: 'POST', body: { body: text(args.body, 'body') } });
+      if (answer.ok) confirmReply(answer.status === 201 && matchesPage(answer.data?.html_url, args.repo, number, 'comment'));
       return answer.ok ? out({ url: answer.data.html_url }) : refusal(answer, 'commenting');
     }
     case 'github_merge_pull_request': {
@@ -664,10 +758,12 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         const repo = repoPath(args.repo);
         const pull = await request<{ base?: { ref?: string } }>(`${repo}/pulls/${whole(args.number, 'number')}`);
         if (!pull.ok) return refusal(pull, 'reading the pull request');
-        if (pull.data.base?.ref !== options.pins.base.ref || (await headOf(request, repo, options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
+        confirmReply(named(pull.data?.base?.ref));
+        if (pull.data.base.ref !== options.pins.base.ref || (await headOf(request, repo, options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
       }
       if (options.stillApproved && !(await options.stillApproved())) return { text: APPROVAL_RAN_OUT, isError: true };
       const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body });
+      if (answer.ok) confirmReply(answer.status === 200 && answer.data?.merged === true && gitSha(answer.data.sha));
       return answer.ok ? out({ merged: answer.data.merged, sha: answer.data.sha }) : refusal(answer, 'merging');
     }
     case 'github_update_issue': {
@@ -679,7 +775,9 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       const labels = labelList(args.labels);
       if (labels) body.labels = labels;
       if (Object.keys(body).length === 0) throw new ToolError('Say what to change: title, body, state or labels.');
-      const answer = await request<{ number: number; html_url: string; state: string }>(`${repoPath(args.repo)}/issues/${whole(args.number, 'number')}`, { method: 'PATCH', body });
+      const number = whole(args.number, 'number');
+      const answer = await request<{ number: number; html_url: string; state: string }>(`${repoPath(args.repo)}/issues/${number}`, { method: 'PATCH', body });
+      if (answer.ok) confirmReply(answer.status === 200 && answer.data?.number === number && ['open', 'closed'].includes(answer.data.state) && matchesPage(answer.data.html_url, args.repo, number, 'either'));
       return answer.ok ? out({ number: answer.data.number, state: answer.data.state, url: answer.data.html_url }) : refusal(answer, 'changing it');
     }
     case 'github_rerun_ci': {
@@ -688,9 +786,14 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         // Only a run known not to be started by hand is run again here: one that cannot be read is not run
         const found = await request<{ event?: string }>(run);
         if (!found.ok) return refusal(found, 'reading the run');
+        confirmReply(named(found.data?.event));
         if (found.data.event === 'workflow_dispatch') return { text: options.handStartedRerun, isError: true };
       }
       const answer = await request(`${run}/${args.all === true ? 'rerun' : 'rerun-failed-jobs'}`, { method: 'POST', body: {} });
+      if (answer.ok) {
+        const data = answer.data;
+        confirmReply(answer.status === 201 && (data === '' || (data && typeof data === 'object' && !Array.isArray(data) && !Object.keys(data).length)));
+      }
       return answer.ok ? out({ started: true }) : refusal(answer, 'running the checks again');
     }
     case 'github_run_workflow': {
@@ -702,6 +805,7 @@ async function run(request: Request, name: string, args: Record<string, unknown>
       if (!answer.ok) return refusal(answer, `running workflow ${String(args.workflow).trim()}`);
       // GitHub answers 204 with nothing, or (newer) the run it started: said when it is there, else the Brick looks with List workflow runs
       const run = typeof answer.data === 'object' && answer.data ? answer.data : {};
+      confirmReply(answer.status === 204 || (answer.status === 200 && positiveId(run.workflow_run_id) && (run.html_url === undefined || gitHubUrl(run.html_url))));
       return out({ started: true, workflow: String(args.workflow).trim(), branch: ref, ...(run.workflow_run_id ? { runId: run.workflow_run_id } : {}), ...(run.html_url ? { url: run.html_url } : {}) });
     }
     default:
@@ -711,7 +815,19 @@ async function run(request: Request, name: string, args: Record<string, unknown>
 
 const FILE_MODES = new Set(['100644', '100755', '120000']);
 
-type TreeEntry = { path?: string; mode?: string; type?: string; sha?: string };
+type TreeEntry = { path: string; mode: string; type: string; sha?: string };
+type TreeReply = { tree?: TreeEntry[]; truncated?: boolean };
+
+// A missing mode could silently turn a script into a plain file. An unreadable folder must never look empty.
+function confirmTree(data: TreeReply): asserts data is TreeReply & { tree: TreeEntry[] } {
+  confirmReply(Array.isArray(data?.tree) && (data.truncated === undefined || typeof data.truncated === 'boolean'));
+  for (const entry of data.tree) {
+    confirmReply(named(entry?.path));
+    if (entry.type === 'blob') confirmReply(FILE_MODES.has(entry.mode));
+    else if (entry.type === 'tree') confirmReply(entry.mode === '040000' && named(entry.sha));
+    else confirmReply(entry.type === 'commit' && entry.mode === '160000');
+  }
+}
 
 /**
  * The mode (100644, 100755 or 120000) of each of these paths that is already in the tree; a path not there is new. The whole tree
@@ -722,20 +838,22 @@ async function modesOf(request: Request, repo: string, treeSha: string, paths: s
   const wanted = new Set(paths);
   const modes = new Map<string, string>();
   const keep = (path: string, entry: TreeEntry) => {
-    if (entry.type === 'blob' && typeof entry.mode === 'string' && FILE_MODES.has(entry.mode)) modes.set(path, entry.mode);
+    if (entry.type === 'blob') modes.set(path, entry.mode);
   };
-  const whole = await request<{ tree?: TreeEntry[]; truncated?: boolean }>(`${repo}/git/trees/${treeSha}?recursive=1`);
-  if (!whole.ok || !Array.isArray(whole.data.tree)) refused(whole, 'reading the files already there');
+  const whole = await request<TreeReply>(`${repo}/git/trees/${treeSha}?recursive=1`);
+  if (!whole.ok) refused(whole, 'reading the files already there');
+  confirmTree(whole.data);
   if (!whole.data.truncated) {
-    for (const entry of whole.data.tree) if (typeof entry.path === 'string' && wanted.has(entry.path)) keep(entry.path, entry);
+    for (const entry of whole.data.tree) if (wanted.has(entry.path)) keep(entry.path, entry);
     return modes;
   }
   const folders = new Map<string, TreeEntry[]>();
   const folder = async (sha: string): Promise<TreeEntry[]> => {
     const known = folders.get(sha);
     if (known) return known;
-    const answer = await request<{ tree?: TreeEntry[]; truncated?: boolean }>(`${repo}/git/trees/${sha}`);
-    if (!answer.ok || !Array.isArray(answer.data.tree)) refused(answer, 'reading the files already there');
+    const answer = await request<TreeReply>(`${repo}/git/trees/${sha}`);
+    if (!answer.ok) refused(answer, 'reading the files already there');
+    confirmTree(answer.data);
     if (answer.data.truncated) throw new ToolError('This folder is too big for GitHub to list, so the files cannot be written safely.');
     folders.set(sha, answer.data.tree);
     return answer.data.tree;
@@ -787,7 +905,8 @@ async function writeFiles(request: Request, args: Record<string, unknown>, optio
     made = true;
   }
   const commit = await request<{ tree?: { sha?: string } }>(`${repo}/git/commits/${parent}`);
-  if (!commit.ok || !commit.data.tree?.sha) return refusal(commit, 'reading the branch');
+  if (!commit.ok) return refusal(commit, 'reading the branch');
+  confirmReply(named(commit.data?.tree?.sha));
 
   // A file that is already there keeps its mode (a script stays executable, a link stays a link); a new one is a plain file
   const modes = await modesOf(request, repo, commit.data.tree.sha, files.map((file) => file.path));
@@ -797,9 +916,11 @@ async function writeFiles(request: Request, args: Record<string, unknown>, optio
     return { path: file.path, mode: file.executable ? '100755' : mode, type: 'blob', content: file.content };
   });
   const newTree = await request<{ sha?: string }>(`${repo}/git/trees`, { method: 'POST', body: { base_tree: commit.data.tree.sha, tree } });
-  if (!newTree.ok || !newTree.data.sha) return refusal(newTree, 'writing the files');
+  if (!newTree.ok) return refusal(newTree, 'writing the files');
+  confirmReply(newTree.status === 201 && gitSha(newTree.data?.sha));
   const newCommit = await request<{ sha?: string; html_url?: string }>(`${repo}/git/commits`, { method: 'POST', body: { message, tree: newTree.data.sha, parents: [parent] } });
-  if (!newCommit.ok || !newCommit.data.sha) return refusal(newCommit, 'making the commit');
+  if (!newCommit.ok) return refusal(newCommit, 'making the commit');
+  confirmReply(newCommit.status === 201 && gitSha(newCommit.data?.sha));
   // The last step before the branch moves: an approval that ran out while the files were being made moves nothing. What was made so far
   // (the files' objects and this commit) belongs to no branch, so nothing is visible on GitHub
   if (options.stillApproved && !(await options.stillApproved())) return { text: `${APPROVAL_RAN_OUT} The commit was prepared (${newCommit.data.sha.slice(0, 7)}) but no branch was moved to it.`, isError: true };
@@ -808,5 +929,6 @@ async function writeFiles(request: Request, args: Record<string, unknown>, optio
     : // Never forced: if someone pushed to the branch meanwhile, GitHub refuses and nothing of theirs is lost
       await request(`${repo}/git/refs/heads/${refPath(branch)}`, { method: 'PATCH', body: { sha: newCommit.data.sha, force: false } });
   if (!moved.ok) return refusal(moved, `moving branch ${branch}`);
+  confirmRef(moved, made, branch, newCommit.data.sha);
   return out({ branch, commit: newCommit.data.sha, url: newCommit.data.html_url, newBranch: made, files: files.length });
 }
