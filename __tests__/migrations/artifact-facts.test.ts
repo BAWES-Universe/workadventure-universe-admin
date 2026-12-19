@@ -76,12 +76,17 @@ describe('Apps on a migrated database with no PostHog key', () => {
     expect(report.limits.outOfOrder).toEqual({ impressions: OPEN_ROWS_PER_MINUTE, receipt: false, secondPath: OPEN_ROWS_PER_MINUTE, nextMinute: 1 });
   });
 
-  it('states in the operating contract that the opening budget is a clock-minute bucket and what that allows across a boundary', () => {
+  it('states in the operating contract that the opening budget is a clock-minute bucket per kind of row and what that allows across a boundary', () => {
     const doc = readFileSync(path.join(__dirname, '../../docs/analytics/artifacts.md'), 'utf8');
-    expect(doc).toContain(`At most ${OPEN_ROWS_PER_MINUTE} opening rows per App version in each clock minute`);
-    expect(doc).toContain(`up to ${OPEN_ROWS_PER_MINUTE * 2} opening rows in a short interval`);
+    expect(doc).toContain(`At most ${OPEN_ROWS_PER_MINUTE} rows of each kind per App version in each clock minute`);
+    expect(doc).toContain(`up to ${OPEN_ROWS_PER_MINUTE * 2} rows of one kind in a short interval`);
     expect(doc).toContain('cannot make a 121st row');
     expect(doc).not.toContain('in any one minute, whether a page load');
+    expect(doc).not.toContain('The same bucket bounds');
+  });
+
+  it('gives each kind of row its own minute budget for an App version: openings, Discover impressions, Discover openings and saves do not take each other\'s room', () => {
+    expect(report.limits.perKind).toEqual({ impression: OPEN_ROWS_PER_MINUTE, discoverOpen: OPEN_ROWS_PER_MINUTE, star: OPEN_ROWS_PER_MINUTE, open: OPEN_ROWS_PER_MINUTE });
   });
 
   it('keeps one save fact per member and App version however often they save it again, inside the minute\'s budget', () => {

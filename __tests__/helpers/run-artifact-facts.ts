@@ -104,6 +104,17 @@ async function volumeLimits(pool: Pool, workers: { url: string } | null) {
     minuteBudget: await saves('star', 7),
   };
 
+  // The budget is kept per KIND of row: for one App version in one minute, page openings, Discover impressions, Discover openings and saves each
+  // have their own OPEN_ROWS_PER_MINUTE, so a flood of one kind never takes the room of another (docs/analytics/artifacts.md says the same).
+  const mixedMinute = minute + 2 * 60_000;
+  const mixedWhere = (action: string) => rows("artifact_id = 'other' AND version = 8 AND action = $1 AND occurred_at >= $2 AND occurred_at < $3", action, new Date(mixedMinute).toISOString(), new Date(mixedMinute + 60_000).toISOString());
+  const mixedEvent = (action: 'impression' | 'open', i: number) => recordFact({ name: 'discover_activity', artifactId: 'other', version: 8, kind: 'artifact', action }, null, mixedMinute + 1_000 + i);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 5; i++) await mixedEvent('impression', i);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 5; i++) await mixedEvent('open', i);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 5; i++) await recordFact({ name: 'discover_activity', artifactId: 'other', version: 8, kind: 'artifact', action: 'star' }, 'mixed-' + i, mixedMinute + 1_000 + i);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 5; i++) await recordOpen(opening({ artifactId: 'other', version: 8, viewer: 'guest', userId: null, surface: 'public', openedAt: mixedMinute + 1_000 + i }));
+  const perKind = { impression: await mixedWhere('impression'), discoverOpen: await mixedWhere('discover_open'), star: await mixedWhere('star'), open: await mixedWhere('open') };
+
   // A receipt that would CREATE an opening row is held to the same budget; one whose opening row is stored is only updated, whatever the budget.
   const longAgo = now() - 3 * 3_600_000;
   const guestOpen = (values: Partial<Opening> = {}) => opening({ viewer: 'guest', userId: null, surface: 'public', version: 2, openedAt: longAgo, ...values });
@@ -148,7 +159,7 @@ async function volumeLimits(pool: Pool, workers: { url: string } | null) {
   const named = await rows("user_id = 'extra2'");
   const erased = await eraseFactsOfPerson('extra2');
   const erasure = { named, erased, left: await rows("user_id = 'extra2'"), others: await rows("user_id = 'extra'") };
-  return { flooded, outOfOrder, saved, nextMinute, otherApp, receiptCap, anonymous, guestRenders, account, retention, erasure, race: workers ? await races(pool, workers.url) : null };
+  return { flooded, outOfOrder, saved, perKind, nextMinute, otherApp, receiptCap, anonymous, guestRenders, account, retention, erasure, race: workers ? await races(pool, workers.url) : null };
 }
 
 // Separate Orbit workers, each with its own connection, all at once. The shared limits must hold across them: a check and the write
