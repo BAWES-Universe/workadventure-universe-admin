@@ -1,3 +1,4 @@
+import { holdMonthly } from '../usage-waits';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter, AdapterError, type LinkAnswer } from '@/lib/app-adapter';
@@ -363,6 +364,7 @@ async function meterUse(input: { taskKey?: string; botId: string; connectionId: 
       ...(Object.keys(priced.inner).length > 0 ? { inner: priced.inner } : {}),
     },
   }, occurredAt, { exempt });
+  if (recorded.stopped === 'person') await holdMonthly(input.ownerId,input.botId,'apps');
   return { ...recorded, eventId, provider: provider as 'composio' | 'universe', batch: priced.kind === 'batch' };
 }
 
@@ -512,7 +514,7 @@ export async function linkReadyMade(input: { taskKey?: string; botId: string; co
 
 /** The answer of a link to a call that was held back: a tool result that says so (an error the Brick reads and tells the person), as the link itself would send one. */
 function stoppedAnswer(id: unknown, why: string): LinkAnswer {
-  const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: heldWords(why) }], isError: true } };
+  const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: why === 'person' ? 'Nothing ran. A separate notice shows the person their options. Do not repeat the notice or quote amounts.' : heldWords(why) }], isError: true } };
   return { status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify(body) };
 }
 
@@ -663,7 +665,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   }
 
   const written = await meterUse({ botId: input.botId, connectionId: connection.id, credentialOwnerId: connection.providerAccountId ? connection.ownerId : null, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
-  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
+  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: written.stopped === 'person' ? 'Nothing ran. A separate notice shows the person their options. Do not repeat the notice or quote amounts.' : APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {

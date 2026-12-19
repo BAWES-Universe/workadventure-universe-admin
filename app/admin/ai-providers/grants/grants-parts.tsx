@@ -191,7 +191,7 @@ export const draftOfAudience = (audience: AudienceView): RecipientDraft => ({
 type Match = { id: string; name: string; woka?: string[]; detail?: string };
 
 /** Search by name, one search at a time: only the latest answer shows. */
-function Finder({ kind, onPick, picked }: { kind: 'people' | 'universes'; onPick: (match: Match) => void; picked: string[] }) {
+export function Finder({ kind, onPick, picked }: { kind: 'people' | 'universes'; onPick: (match: Match) => void; picked: string[] }) {
   const [q, setQ] = useState('');
   // The results are kept with the search they answer: after typing on, the rows of the earlier search are not offered
   // A search that failed is kept the same way (no rows), so it is only said while it is the search now made

@@ -409,6 +409,7 @@ the statements it sends keep working against the new columns, which are all null
 250. `20261218181000_app_use_withdrawals`
 251. `20261218182000_instant_meter_corrections`
 252. `20261219110000_app_address_approvals`
+253. `20261219143000_usage_waits`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

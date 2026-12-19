@@ -589,6 +589,11 @@ export async function createGift(input: GrantInput, issuer: Issuer, now: Date = 
   return save('gift', input, issuer, now);
 }
 
+/** Let the caller save a gift and issue its lots in one transaction. */
+export async function createGiftIn(tx: Tx, input: GrantInput, issuer: Issuer, now: Date): Promise<ProgramView> {
+  return saveIn(tx, 'gift', input, issuer, now);
+}
+
 /** Ends a program: nothing new is issued under it, the credit already given stays until it ends, and its history stays. */
 export async function endProgram(programId: string, issuer: Issuer, now: Date = new Date()): Promise<'ended' | 'already_ended' | 'not_found'> {
   return prisma.$transaction((tx) => endProgramIn(tx, programId, issuer, now));

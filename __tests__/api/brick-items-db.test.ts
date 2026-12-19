@@ -1052,8 +1052,9 @@ run('goals and tasks, in a real database', () => {
       expect(mineIn(first, watch.id, briefing.id)).toEqual([]);
       // A reminder is fixed text with no AI: it still comes
       expect(mineIn(first, reminder.id)).toHaveLength(1);
-      expect(first.held.filter((one) => one.userId === gsbea.uuid).map((one) => one.itemId).sort()).toEqual([watch.id, briefing.id].sort());
-      expect(first.held.find((one) => one.itemId === watch.id)).toMatchObject({ kind: 'watch', brickId: gsbea.brickId, resumesAt: WINDOW_ENDS.toISOString(), timeZone: expect.any(String) });
+      const notices = first.held.filter(one => one.userId === gsbea.uuid);
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({type:'held', product:'goals',words:'Your routines',brickId:gsbea.brickId,resumesAt:WINDOW_ENDS.toISOString(),timeZone:'Asia/Kuwait'});
       expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ state: 'on', nextDueAt: WINDOW_ENDS });
       expect(await runsOf(watch.id)).toHaveLength(0);
       // Asked again soon, before anything confirmed it: nothing runs and the same notice is not handed out twice in a row
@@ -1062,23 +1063,28 @@ run('goals and tasks, in a real database', () => {
       expect(soon.held.filter((one) => one.userId === gsbea.uuid)).toEqual([]);
       // The answer never reached the bot server and nothing was confirmed: after the retry interval it is handed out again, never lost
       const retry = await claimWork(at(HOUR + 13 * MIN));
-      expect(retry.held.filter((one) => one.userId === gsbea.uuid).map((one) => one.itemId).sort()).toEqual([watch.id, briefing.id].sort());
+      expect(retry.held.filter(one=>one.userId===gsbea.uuid)).toEqual(notices);
       expect(mineIn(retry, watch.id, briefing.id)).toEqual([]);
-      const offered = retry.held.find((one) => one.itemId === watch.id)!;
+      const offered = notices[0];
       // The resent notice carries the item's time zone too (the retry path reads it again)
-      expect(offered.timeZone).toBe(first.held.find((one) => one.itemId === watch.id)!.timeZone);
-      expect(offered.waitId).toBe(first.held.find((one) => one.itemId === watch.id)!.waitId);
+      expect(offered.timeZone).toBe(notices[0].timeZone);
+      expect(offered.waitId).toBe(retry.held.find(one => one.userId === gsbea.uuid)!.waitId);
       // A confirm for another wait marks nothing; the right one keeps it, and it is not handed out again for this wait
       expect(await markHeldTold(watch.id, new Date(0).toISOString())).toEqual({ ok: true, told: false });
-      expect(await markHeldTold('00000000-0000-4000-8000-000000000000', offered.waitId)).toMatchObject({ ok: false, status: 404 });
-      expect(await markHeldTold(watch.id, offered.waitId)).toEqual({ ok: true, told: true });
-      expect(await markHeldTold(watch.id, offered.waitId)).toEqual({ ok: true, told: false });
+      expect(await markHeldTold('00000000-0000-4000-8000-000000000000', offered.waitId)).toEqual({ok:true,told:false});
+      expect(await markHeldTold(offered.itemId, offered.waitId)).toEqual({ ok: true, told: true });
+      expect(await markHeldTold(offered.itemId, offered.waitId)).toEqual({ ok: true, told: false });
       const after = await claimWork(at(2 * HOUR));
       expect(mineIn(after, watch.id, briefing.id)).toEqual([]);
-      expect(after.held.filter((one) => one.userId === gsbea.uuid).map((one) => one.itemId)).toEqual([briefing.id]);
+      expect(after.held.filter((one) => one.userId === gsbea.uuid).map((one) => one.itemId)).toEqual([]);
       // The window ends: they carry on, as ordinary runs, and nothing is marked late
       const back = await claimWork(at(5 * HOUR + MIN));
       expect(mineIn(back, watch.id, briefing.id)).toHaveLength(2);
+      const summary = back.held.filter(one => one.userId === gsbea.uuid);
+      expect(summary).toHaveLength(1);
+      expect(summary[0]).toMatchObject({type:'back',skipped:8,words:'Your routines'});
+      expect(await markHeldTold(summary[0].itemId,summary[0].waitId)).toEqual({ok:true,told:true});
+      expect((await claimWork(at(5 * HOUR + 20 * MIN))).held.filter(one=>one.userId===gsbea.uuid)).toEqual([]);
       expect(mineIn(back, watch.id)[0]).toMatchObject({ late: false, fresh: false });
       expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: null, heldToldAt: null, heldNoticeAt: null });
     });
@@ -1212,7 +1218,7 @@ run('goals and tasks, in a real database', () => {
       for (const words of ['A', 'B', 'C']) items.push(await set(gspart, { kind: 'watch', words, condition: 'It drops', cadence: { type: 'every', minutes: 60 } }));
       await usage(gspart, 9, 'task');
       const first = await claimWork(at(HOUR + 2 * MIN));
-      expect(first.held.filter((one) => one.userId === gspart.uuid)).toHaveLength(3);
+      expect(first.held.filter((one) => one.userId === gspart.uuid)).toHaveLength(1);
       // The bot server told them all
       for (const note of first.held.filter((one) => one.userId === gspart.uuid)) expect(await markHeldTold(note.itemId, note.waitId)).toEqual({ ok: true, told: true });
       const before = await prisma.brickItem.findMany({ where: { id: { in: items.map((one) => one.id) } } });
@@ -1284,6 +1290,7 @@ run('goals and tasks, in a real database', () => {
           return text.includes('reply_windows') ? [{ started_at: at(HOUR) }] : [{ counted: BigInt(3), counted_tasks: BigInt(3), in_flight: BigInt(0) }];
         },
         replyWindow: { findUnique: async () => (seen.push('window') as unknown, { startedAt: at(0) }) },
+        appSetting: { findMany: async () => (seen.push('goals gift') as unknown, []) },
         meterGrant: { findMany: async () => (seen.push('extra usage') as unknown, []) },
       };
       // The global client must not be touched by either
@@ -1291,7 +1298,7 @@ run('goals and tasks, in a real database', () => {
       try {
         expect(await goalsRoom(gstx.id, at(HOUR), db as never, settings)).toEqual({ ok: true });
         expect(await windowStart(`ua:person:${gstx.id}`, 5, at(HOUR), db as never)).toEqual(at(HOUR));
-        expect(seen.sort()).toEqual(['extra usage', 'usage', 'window', 'window start']);
+        expect(seen.sort()).toEqual(['extra usage', 'goals gift', 'usage', 'window', 'window start']);
         for (const spy of spies) expect(spy).not.toHaveBeenCalled();
       } finally {
         for (const spy of spies) spy.mockRestore();

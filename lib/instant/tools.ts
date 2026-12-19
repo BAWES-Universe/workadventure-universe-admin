@@ -1,3 +1,4 @@
+import { holdMonthly } from '../usage-waits';
 import { providerPause } from '@/lib/app-route-events';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
@@ -149,6 +150,7 @@ export async function offeredInstantTools(botId: string | null): Promise<Instant
   if (offered.tools.length === 0 || !ownerId) return offered;
   // No credit that pays for even the cheapest run: nothing is offered (every search would be refused), and the Brick is told why, once
   const research = await researchStanding(ownerId, offered.tools);
+  if (botId && research?.state === 'used_up' && research.renewsAt && offered.tools.some(t=>t.kind==='research')) await holdMonthly(ownerId,botId,'instant',research.renewsAt);
   if (research) return { ...offered, tools: [], research };
   const used = await appsUsedBy(ownerId);
   return { ...offered, tools: offered.tools.map((tool) => ({ ...tool, firstUse: !used.has(tool.toolkit) })) };

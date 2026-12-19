@@ -8,6 +8,7 @@ datasource db {
 
 // Users
 model User {
+  usageWaits UsageWait[]
   addressApprovals AppAddressApproval[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
@@ -5455,4 +5456,32 @@ model AppAddressApproval {
   @@index([connectionId, approvedAt(sort: Desc)], map: "app_address_approvals_connection")
   @@index([serverId, approvedAt(sort: Desc)], map: "app_address_approvals_server")
   @@map("app_address_approvals")
+}
+
+// Operational delivery state. The partial indexes are in the SQL migration.
+model UsageWait {
+  id            String @id
+  personId      String @map("person_id")
+  person        User @relation(fields: [personId], references: [id], onDelete: Cascade)
+  product       String
+  botId         String @map("bot_id")
+  itemId        String @map("item_id")
+  kind          String
+  zone          String
+  startedAt     DateTime @map("started_at") @db.Timestamptz(6)
+  resumesAt     DateTime @map("resumes_at") @db.Timestamptz(6)
+  endedAt       DateTime? @map("ended_at") @db.Timestamptz(6)
+  endedBy       String? @map("ended_by")
+  occurrences   Json @default("{}")
+  offeredAt     DateTime? @map("offered_at") @db.Timestamptz(6)
+  toldAt        DateTime? @map("told_at") @db.Timestamptz(6)
+  backOfferedAt DateTime? @map("back_offered_at") @db.Timestamptz(6)
+  backToldAt    DateTime? @map("back_told_at") @db.Timestamptz(6)
+  @@map("usage_waits")
+}
+
+model UsageGiftDelivery {
+  giftId String @id @map("gift_id")
+  offeredAt DateTime @map("offered_at") @db.Timestamptz(6)
+  @@map("usage_gift_delivery")
 }
