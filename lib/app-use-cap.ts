@@ -1,3 +1,4 @@
+import { extraRoom } from './extra-room';
 import { prisma } from '@/lib/db';
 import { currentAppResolutions } from '@/lib/app-use-resolution';
 import { getMeterSettings, recordMeterEvent, type RecordedEvent } from '@/lib/meter';
@@ -69,7 +70,11 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, amount
       AND e.occurred_at >= ${month.start} AND e.occurred_at < ${month.end}
       AND COALESCE(e.detail->>'capExempt', 'false') <> 'true'`;
   if (exposure > 0 && Number(row.total) + exposure > (settings.appUseCeilingMicros ?? 0)) return 'month';
-  if (price > 0 && personId && Number(row.member) + price > (settings.appUseMemberCeilingMicros ?? 0)) return 'person';
+  if (price > 0 && personId) {
+    const short = Number(row.member) + price - (settings.appUseMemberCeilingMicros ?? 0);
+    // A gift only extends the person's share. The platform ceiling above still applies.
+    if (short > 0 && short > await extraRoom(tx, personId, 'apps', now)) return 'person';
+  }
   return null;
 }
 

@@ -5,7 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 
 /**
  * The Grants page (spec v3 O3): the defaults for Universe AI, Instant Apps and computers, the exceptions, the gifts, and the
- * three-part preview before anything is saved. Every amount here is typed in the test: the page has no built-in value.
+ * three-part preview before manual changes. One-month gifts use the server's starting values.
  */
 
 const fetchMock = jest.fn();
@@ -58,6 +58,20 @@ beforeEach(() => {
     const method = init?.method ?? 'GET';
     const ok = (data: unknown, status = 200) => Promise.resolve({ ok: true, status, json: () => Promise.resolve(data) });
     if (url === '/api/admin/grants' && method === 'GET') return ok(overview);
+    if (url === '/api/admin/grants/more' && method === 'GET') return ok({ requests: [] });
+    if (url === '/api/admin/app-limits') {
+      const active = { instantMonthlyMicros: overview.money.instant_apps.amountMicros, noticeDays: 30, rolloutBudgetMicros: null, appUseMemberCeilingMicros: null };
+      return ok({
+        version: { active, revision: 1, pending: [] }, recommended: { instantMonthlyMicros: 2_000_000 }, history: [],
+        card: {
+          month: '2026-12', patch: {}, alerts: [], collisions: [], directCalls: 0,
+          room: { hobby: true, allocation: 0, beforeMoney: 0, underLimit: 0, remaining: 0, extra: 0 },
+          plan: { issued: 0, replacements: 0, budget: 0, eligible: 0 },
+          credit: { instant: 0, computers: 0, flexible: 0, combined: 0, appsMax: 0, appsGap: 0, computersMax: 0, computerGap: 0 },
+          quick: 0, instant: 0, keyed: 0, accounts: 0,
+        },
+      });
+    }
     if (url === '/api/admin/grants/preview') return ok(preview);
     if (url.startsWith('/api/admin/grants/find')) return ok({ results: [{ id: 'omar', name: 'Omar', woka: [] }, { id: 'noor', name: 'Noor', woka: [] }] });
     return ok({ ok: true }, 201);
@@ -65,18 +79,19 @@ beforeEach(() => {
 });
 
 describe('the defaults', () => {
-  it('says Not set and what that means, and shows no number the admin did not type', async () => {
+  it('separates one-month gifts from the current and starting defaults', async () => {
     render(<GrantsPage />);
-    expect(await screen.findByTestId('grants-instant_apps')).toHaveTextContent('Not set');
-    expect(screen.getByTestId('grants-instant_apps')).toHaveTextContent('Nobody gets Instant Apps credit yet');
+    expect(await screen.findByText('No requests waiting.')).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Give extra any time' })).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: 'Instant Apps grant' })).toHaveTextContent('Current Not set · Starting $2');
     expect(screen.getByTestId('grants-computers')).toHaveTextContent('Computer jobs are refused until you set it');
-    expect(screen.getByTestId('grants-instant_apps')).toHaveTextContent('Set');
+    expect(screen.getByTestId('grants-computers')).toHaveTextContent('Set');
   });
 
   it('shows the set defaults, the exception and the gift in the mock’s words', async () => {
     overview = set;
     render(<GrantsPage />);
-    expect(await screen.findByTestId('grants-instant_apps')).toHaveTextContent('$2 once, when someone joins');
+    expect(await screen.findByRole('region', { name: 'Instant Apps grant' })).toHaveTextContent('Current $2.00 · Starting $2.00');
     expect(screen.getByTestId('grants-computers')).toHaveTextContent('$10 a month, renews on the 1st');
     expect(screen.getByTestId('grants-exception')).toHaveTextContent('Omar');
     expect(screen.getByTestId('grants-exception')).toHaveTextContent('Instant Apps $10 a month');
@@ -93,16 +108,16 @@ describe('the defaults', () => {
 
   it('keeps Save shut until an amount is typed, then previews and saves exactly what was typed', async () => {
     render(<GrantsPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Set', hidden: false, description: undefined }).catch(() => within(screen.getByTestId('grants-instant_apps')).getByRole('button')));
+    fireEvent.click(within(await screen.findByTestId('grants-computers')).getByRole('button', { name: 'Set' }));
     const save = await screen.findByTestId('grants-save');
     expect(save).toBeDisabled();
     fireEvent.change(screen.getByTestId('grants-amount'), { target: { value: '2.50' } });
     await waitFor(() => expect(calls('POST', '/preview').length).toBeGreaterThan(0));
-    expect(body(calls('POST', '/preview').at(-1)!)).toMatchObject({ what: 'default', category: 'instant_apps', amountMicros: 2_500_000, interval: 'once', recipients: { kind: 'all' } });
+    expect(body(calls('POST', '/preview').at(-1)!)).toMatchObject({ what: 'default', category: 'computers', amountMicros: 2_500_000, interval: 'monthly', startsOn: 'next', recipients: { kind: 'all' } });
     expect(await screen.findByTestId('grants-preview')).toHaveTextContent('Most credit issued');
     fireEvent.click(screen.getByTestId('grants-save'));
-    await waitFor(() => expect(calls('PUT', '/defaults/instant_apps')).toHaveLength(1));
-    expect(body(calls('PUT', '/defaults/instant_apps')[0])).toEqual({ amountMicros: 2_500_000, interval: 'once', recipients: { kind: 'all' } });
+    await waitFor(() => expect(calls('PUT', '/defaults/computers')).toHaveLength(1));
+    expect(body(calls('PUT', '/defaults/computers')[0])).toEqual({ amountMicros: 2_500_000, interval: 'monthly', startsOn: 'next', recipients: { kind: 'all' } });
   });
 
   it('refuses an amount that is not dollars and sends nothing', async () => {

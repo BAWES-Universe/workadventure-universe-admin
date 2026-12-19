@@ -125,7 +125,7 @@ export async function ownsBrickNow(brickId: string, userId: string): Promise<boo
 export async function changeFromScreen(ownerId: string, brickId: string, itemId: string, input: Omit<z.infer<typeof itemActionSchema>, 'userId'>): Promise<{ ok: true; item: ItemView; run?: RunNowInfo } | Refused> {
   const owner = await prisma.user.findUnique({ where: { id: ownerId }, select: { uuid: true } });
   if (!owner) return { ok: false, status: 404, error: 'Brick not found' };
-  return changeItem(brickId, itemId, { ...input, userId: owner.uuid });
+  return changeItem(brickId, itemId, { ...input, userId: owner.uuid }, new Date(), 'screen');
 }
 
 /** One item for the owner's own screen. */
