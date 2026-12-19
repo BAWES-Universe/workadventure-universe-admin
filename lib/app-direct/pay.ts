@@ -568,17 +568,33 @@ async function runStart(
     const built = buildRequest(definition, operation.id, args, key);
     // Written BEFORE the request goes out, so an attempt that is cut short (the process stops, the answer is never written down) still leaves a record that a
     // request may be at the service. A later attempt that meets a refused key then keeps the order open instead of closing it without its checkout link.
+    // Written under the order's lock and only while this attempt still holds the order (its `checkedAt` is the one it took): an attempt that stalled before this and was
+    // taken over by a later one sends nothing, so a closed or moved order is never given a payment it cannot take
+    let held: boolean;
     try {
-      sentMark = (await prisma.appPageOrderEvent.create({ data: { orderId: order.id, fromStatus: 'creating', toStatus: 'creating', reason: 'start_sent' }, select: { id: true } })).id;
+      held = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "app_page_orders" WHERE "id" = ${order.id} FOR UPDATE`;
+        const still = await tx.appPageOrder.count({ where: { id: order.id, status: 'creating', checkedAt: lease.checkedAt } });
+        if (still !== 1) return false;
+        sentMark = (await tx.appPageOrderEvent.create({ data: { orderId: order.id, fromStatus: 'creating', toStatus: 'creating', reason: 'start_sent' }, select: { id: true } })).id;
+        return true;
+      });
     } catch {
       // Nothing is sent without the mark. An earlier try at this order may have made the payment, so the order is kept open (never closed here): it is closed
       // by its own open time if nothing finds the payment
+      sentMark = null;
       return unsure('start_unsure');
     }
+    // Taken over by a later attempt (or closed): this one sends nothing and changes nothing (its lease no longer holds)
+    if (!held) return { status: 'unavailable', unsure: true };
     answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, deps);
   } catch (error) {
     // Never sent: nothing was made. Anything else (no connection, no answer in time, an answer too big) may have been made at the service
-    if (error instanceof RequestError || (error instanceof GuardError && error.code === 'blocked')) return fail('not_paid', 'start_refused');
+    if (error instanceof RequestError || (error instanceof GuardError && error.code === 'blocked')) {
+      // Refused before anything was sent by THIS attempt, but an earlier try may have made the payment: the order is kept, as for a refused key
+      if (await earlierTry()) return unsure('start_refused_after_unsure');
+      return fail('not_paid', 'start_refused');
+    }
     if (error instanceof GuardError) {
       // The service did not answer: written on the App, as for a Brick's call (lib/app-direct/use.ts), until a good call clears it
       if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt, connection.keyVersion);

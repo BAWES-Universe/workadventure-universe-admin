@@ -322,9 +322,9 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   const encrypted = encryptApiKey(key);
   const tail = lastFour(key);
 
-  let clearedLoss = false;
+  let replaced = false;
   const connected = await prisma.$transaction(async (tx) => {
-    clearedLoss = false;
+    replaced = false;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`direct-key:${input.ownerId}:${definition.service}:${definition.origin}`}, 0))`;
     // One use of the form, whatever happens next: a second submit at the same moment finds it used
     const taken = await tx.appKeyRequest.updateMany({ where: { id: row.id, usedAt: null, expiresAt: { gt: new Date() } }, data: { usedAt: new Date() } });
@@ -355,14 +355,15 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
           signInLostAt: null,
           signInLostStatus: null,
           noAnswerAt: null,
-          // The cards of a stopped key are finished below (they are written for every Brick that uses the App)
-          ...(existing.signInLostAt ? { noticesPendingAt: new Date() } : {}),
+          // The cards of a stopped key are finished below, for every replacement: a refusal that was written after this was read (a call made with the old key)
+          // may have made one, and what was read before the update says nothing about it
+          noticesPendingAt: new Date(),
           reconnectedAt: new Date(),
           // The new key has not worked yet: what the old one did says nothing about it
           lastWorkedAt: null,
         },
       });
-      clearedLoss = !!existing.signInLostAt;
+      replaced = true;
       return { id: updated.id, name: updated.name, created: false };
     }
     const created = await tx.appConnection.create({
@@ -386,8 +387,8 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
   }, { maxWait: 10_000, timeout: 30_000 });
   // Available to all the owner's Bricks as soon as it is connected (default access); a replaced key changes nobody's grants
   if (connected.created) await grantKeyAppToBricks(input.ownerId, { id: connected.id, name: connected.name });
-  // A new key ended "Key stopped working": the cards of every Brick that uses the App follow. One that cannot be finished now is finished by the next report
-  if (clearedLoss) await finishConnectionNotices(connected.id).catch(() => undefined);
+  // A new key ends "Key stopped working": the cards of every Brick that uses the App follow. One that cannot be finished now is finished by the next report
+  if (replaced) await finishConnectionNotices(connected.id).catch(() => undefined);
   return connected;
 }
 

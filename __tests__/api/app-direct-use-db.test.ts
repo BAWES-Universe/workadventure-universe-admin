@@ -605,6 +605,20 @@ run('using a key app, in a real database', () => {
     expect(await prisma.userNotice.count({ where: { userId: sara, kind: 'tool-signin', dismissedAt: null } })).toBe(0);
   });
 
+  it('finishes the stopped-key card of every replacement, not only one that found the key stopped when it was read', async () => {
+    const id = await connectGateway();
+    const [app] = await keyAppsOf(saraBrick);
+    mockSend.current = () => ({ status: 401 });
+    expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(502);
+    expect(await prisma.userNotice.count({ where: { userId: sara, kind: 'tool-signin', dismissedAt: null } })).toBeGreaterThan(0);
+    // What a replacement that read the connection before that refusal was written sees: nothing stopped, while the card is there
+    await prisma.appConnection.update({ where: { id }, data: { signInLostAt: null, signInLostStatus: null, noticesPendingAt: null } });
+    mockSend.current = () => ({ status: 404 });
+    const form = await openKeyForm({ ownerId: sara, connectionId: id });
+    await submitKey({ requestId: form.id, ownerId: sara, key: `sk_test_${randomUUID().replace(/-/g, '')}` });
+    expect(await prisma.userNotice.count({ where: { userId: sara, kind: 'tool-signin', dismissedAt: null } })).toBe(0);
+  });
+
   it('stops at once when it is taken away or disconnected, also for a chat that is already open', async () => {
     const id = await connectGateway();
     const [app] = await keyAppsOf(saraBrick);
