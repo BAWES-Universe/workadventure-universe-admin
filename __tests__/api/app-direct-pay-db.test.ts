@@ -1263,32 +1263,25 @@ run('payments for pages, in a real database', () => {
       expect((await connectionState(connectionId)).noAnswerAt).toBeNull();
     });
 
-    it('reads the statuses a setup a Brick wrote declared as a refusal when its payment look-up is its check, and no other status', async () => {
+    it('never reads a status a setup a Brick wrote declared for its check as a refusal of the key when its payment look-up is that check: the look-up asks about one order', async () => {
       const { id: connectionId, serverId } = await connectGateway();
-      // One open order on each of three pages (a page has one open order at a time)
-      const orderFor: Record<number, string> = {};
-      for (const [index, status] of [404, 409, 422].entries()) {
-        const artifactId = await makeArtifact();
-        await job(serverId, artifactId);
-        gateway();
-        orderFor[status] = (await checkout(artifactId, `203.0.113.${40 + index}`)).orderId;
-      }
-      // The same setup, as a Brick wrote it: it names the look-up as its check and declares 404, 409 (not declared below) and 422 as "not this key"
+      const artifactId = await makeArtifact();
+      await job(serverId, artifactId);
+      gateway();
+      const { orderId } = await checkout(artifactId, '203.0.113.40');
+      // The same setup, as a Brick wrote it: it names the look-up as its check and declares 422 as "not this key"
       const row = await prisma.appConnection.findUniqueOrThrow({ where: { id: connectionId } });
       const base = row.definition as { operations: Record<string, unknown>[] };
-      const asCustom = definitionSchema.parse({ ...base, service: 'custom', operations: base.operations.map((operation) => ({ ...operation, verified: false })), check: { operation: 'lookUpPayment', arguments: { chargeId: 'chg_1' }, rejected: [400, 404, 422] } });
+      const asCustom = definitionSchema.parse({ ...base, service: 'custom', operations: base.operations.map((operation) => ({ ...operation, verified: false })), check: { operation: 'lookUpPayment', arguments: { chargeId: 'chg_1' }, rejected: [400, 422] } });
       await prisma.appConnection.update({ where: { id: connectionId }, data: { definition: asCustom as object, definitionHash: hashDefinition(asCustom) } });
-      // Not a refusal of a key: "not found" (a look-up's own missing record, which ends that order), and a status the setup did not declare
-      for (const status of [404, 409]) {
-        mockSend.current = () => ({ status, body: {} });
-        await settle(orderFor[status]);
-        expect((await connectionState(connectionId)).signInLostAt).toBeNull();
-      }
-      // A declared client refusal stops the key, and the order is still "checking", never paid or unpaid
       mockSend.current = () => ({ status: 422, body: {} });
-      expect(await settle(orderFor[422])).toMatchObject({ status: 'checking' });
+      await settle(orderId);
+      // A 422 about one order says nothing about the owner's key: it is not marked stopped for every Brick that uses the App
+      expect((await connectionState(connectionId)).signInLostAt).toBeNull();
+      // A refusal of the key itself still is
+      mockSend.current = () => ({ status: 401, body: {} });
+      await settle(orderId);
       expect((await connectionState(connectionId)).signInLostAt).not.toBeNull();
-      expect((await prisma.appPageOrder.findUniqueOrThrow({ where: { id: orderFor[422] } })).status).toBe('pending');
     });
 
     it('never reads a declared status as a refusal for a shipped service', async () => {

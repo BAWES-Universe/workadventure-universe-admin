@@ -6,7 +6,7 @@ import { checkAppUse } from '@/lib/app-connections';
 import { addNotice } from '@/lib/notices';
 import { reportConnectionSignIn, reportKeyNoAnswer, reportKeyWorked } from '@/lib/tool-signin';
 import { resolveExpectedLoginOrigin } from '@/lib/auth';
-import { definitionSchema, hashDefinition, isDeclaredRefusal, type Definition } from '@/lib/app-direct/definition';
+import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-direct/definition';
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
@@ -1006,8 +1006,9 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
     if (error instanceof RequestError || error instanceof GuardError) return unreadable();
     throw error;
   }
-  // The look-up may be the very operation a setup a Brick wrote declared as its check: its declared refusals count here too (never for any other operation)
-  if (answer.status === 401 || answer.status === 403 || isDeclaredRefusal(definition, lookup.operation, answer.status)) {
+  // Only 401 and 403: this look-up always asks about ONE order (never with the check's own arguments), so a status a setup declared for its check says something about that order,
+  // never about the key
+  if (answer.status === 401 || answer.status === 403) {
     await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, startedAt, connection.keyVersion).catch(() => undefined);
     return unreadable();
   }
