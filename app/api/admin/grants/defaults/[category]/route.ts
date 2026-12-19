@@ -13,6 +13,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
   if (!admin) return refuseUnauthorized();
   const { category } = await params;
   if (!isMoney(category)) return NextResponse.json({ error: 'category must be instant_apps or computers' }, { status: 404 });
+  if (category === 'instant_apps') return NextResponse.json({ error: 'Use the dated Instant Apps grant on Grants.' }, { status: 409 });
   const body = await readBody(request);
   if (!body) return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   const checked = readRequest('default', body, category);
