@@ -91,12 +91,18 @@ run('A question about a held goal', () => {
     await prisma.bot.updateMany({ where: { id: botId }, data: { enabled: false } });
     expect(await claim()).toEqual([]);
     await prisma.bot.updateMany({ where: { id: botId }, data: { enabled: true } });
-    const expected = [{ id, botId, matrixUserId, body }];
-    expect(await claim()).toEqual(expected);
+    const expected = [{ id, botId, ownerId: personId, matrixUserId, body, lease: expect.any(String) }];
+    const [first] = await claim();
+    expect([first]).toEqual(expected);
     expect(await claim()).toEqual([]);
     await prisma.goalShareRequest.updateMany({ where: { id }, data: { claimedAt: new Date(0) } });
-    expect(await claim()).toEqual(expected);
-    expect(await (await replies(request({ told: id }))).json()).toEqual({ ok: true });
+    const [retry] = await claim();
+    expect([retry]).toEqual(expected);
+    const destination = { ownerId: personId, matrixUserId, lease: retry.lease };
+    // The first try's lease is gone: its late confirmation changes nothing, the second try's does
+    expect(await (await replies(request({ told: id, ...destination, lease: first.lease }))).json()).toEqual({ ok: false });
+    expect(await (await replies(request({ check: id, ...destination }))).json()).toEqual({ ok: true });
+    expect(await (await replies(request({ told: id, ...destination }))).json()).toEqual({ ok: true });
     expect(await claim()).toEqual([]);
     expect(await prisma.goalShareRequest.findUnique({ where: { id } })).toMatchObject({ body: null, toldAt: expect.any(Date) });
   });

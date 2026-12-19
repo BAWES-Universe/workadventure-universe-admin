@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
-import { answerRequest, claimReplies, goalRequest, retireUndeliverableReplies } from '@/lib/goal-requests';
+import { answerRequest, claimReplies, confirmReply, goalRequest, replyStillDeliverable, retireUndeliverableReplies } from '@/lib/goal-requests';
 import { POST as replies } from '@/app/api/bricks/items/goal-replies/route';
 
 jest.mock('@/lib/bot-limits', () => ({ getBrickLimits: async () => ({ longestRun: 10 }) }));
@@ -50,6 +50,11 @@ const answered = (w: World, over: object = {}) =>
     data: { id: randomUUID(), itemId: w.itemId, heldSince: w.heldSince, ownerId: w.ownerId, botId: w.botId, answeredAt: new Date(), body: 'We saw it.', ...over },
   });
 const mine = async (w: World) => (await claimReplies()).filter((r) => r.botId === w.botId);
+/** What Game sends back for a claim: the destination exactly as it was handed out. */
+const sent = (claim: { id: string; ownerId: string; matrixUserId: string; lease: string }) => ({ id: claim.id, ownerId: claim.ownerId, matrixUserId: claim.matrixUserId, lease: claim.lease });
+/** The same without the reply id, as the route takes it next to `told` or `check`. */
+const dest = (claim: { ownerId: string; matrixUserId: string; lease: string }) => ({ ownerId: claim.ownerId, matrixUserId: claim.matrixUserId, lease: claim.lease });
+const claimOf = (w: World, q: { id: string }, over: object = {}) => ({ id: q.id, ownerId: w.ownerId, matrixUserId: w.matrixUserId, lease: expect.stringMatching(/^\d{4}-/), botId: w.botId, body: 'We saw it.', ...over });
 const post = (data: object) =>
   replies(new NextRequest('http://localhost/api/test', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(data) }));
 
@@ -168,8 +173,9 @@ run('Goal-share request guards', () => {
     it('does not claim a told answer again, even after the lease has run out', async () => {
       const w = await world();
       const q = await answered(w);
-      expect(await mine(w)).toEqual([{ id: q.id, botId: w.botId, matrixUserId: w.matrixUserId, body: 'We saw it.' }]);
-      expect(await (await post({ told: q.id })).json()).toEqual({ ok: true });
+      const [claim] = await mine(w);
+      expect(claim).toEqual(claimOf(w, q));
+      expect(await (await post({ told: q.id, ...dest(claim) })).json()).toEqual({ ok: true });
       // The lease of the first claim is long past: only `told_at IS NULL` stops a second delivery
       await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(0) } });
       expect(await mine(w)).toEqual([]);
@@ -188,7 +194,8 @@ run('Goal-share request guards', () => {
     it('confirms nothing for an answer that was never claimed, and keeps its words', async () => {
       const w = await world();
       const q = await answered(w);
-      expect(await (await post({ told: q.id })).json()).toEqual({ ok: true });
+      // Nothing was claimed, so there is no lease to confirm: a made-up one confirms nothing
+      expect(await (await post({ told: q.id, ownerId: w.ownerId, matrixUserId: w.matrixUserId, lease: new Date().toISOString() })).json()).toEqual({ ok: false });
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null, claimedAt: null });
       expect(await mine(w)).toHaveLength(1);
     });
@@ -196,11 +203,11 @@ run('Goal-share request guards', () => {
     it('confirms once: a second confirmation does not move the time', async () => {
       const w = await world();
       const q = await answered(w);
-      await mine(w);
-      await post({ told: q.id });
+      const [claim] = await mine(w);
+      expect(await (await post({ told: q.id, ...dest(claim) })).json()).toEqual({ ok: true });
       const first = (await prisma.goalShareRequest.findUnique({ where: { id: q.id } }))!.toldAt;
       await new Promise((resolve) => setTimeout(resolve, 5));
-      await post({ told: q.id });
+      expect(await (await post({ told: q.id, ...dest(claim) })).json()).toEqual({ ok: true });
       expect((await prisma.goalShareRequest.findUnique({ where: { id: q.id } }))!.toldAt).toEqual(first);
     });
   });
@@ -209,7 +216,6 @@ run('Goal-share request guards', () => {
     it.each([
       ['the Brick was deleted', (w: World) => prisma.bot.update({ where: { id: w.botId }, data: gone() })],
       ['the item was deleted', (w: World) => prisma.brickItem.update({ where: { id: w.itemId }, data: { state: 'deleted', nextDueAt: null } })],
-      ['the owner has no chat to be told in', (w: World) => prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: null } })],
       ['the owner is a guest', (w: World) => prisma.user.update({ where: { id: w.ownerId }, data: { isGuest: true } })],
       ['the Brick belongs to someone else now', async (w: World) => prisma.bot.update({ where: { id: w.botId }, data: { ownerId: (await world()).ownerId } })],
     ])('clears the words when %s, and keeps the row as the proof it was asked', async (_name, change) => {
@@ -229,7 +235,7 @@ run('Goal-share request guards', () => {
       expect(await mine(w)).toEqual([]);
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null });
       await prisma.bot.update({ where: { id: w.botId }, data: { enabled: true } });
-      expect(await mine(w)).toEqual([{ id: q.id, botId: w.botId, matrixUserId: w.matrixUserId, body: 'We saw it.' }]);
+      expect(await mine(w)).toEqual([claimOf(w, q)]);
     });
 
     it('leaves an answer that can be told, and one already told, as they are', async () => {
@@ -249,13 +255,134 @@ run('Goal-share request guards', () => {
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ answeredAt: null, toldAt: null });
     });
 
-    it('also does not ask again for the same pause after it was retired', async () => {
+    it('keeps the row as the proof, so the same pause cannot be recorded twice', async () => {
       const w = await world();
       await answered(w);
-      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: null } });
+      await prisma.bot.update({ where: { id: w.botId }, data: gone() });
       await mine(w);
-      expect(await ask(w)).toMatchObject({ status: 'held', asked: true, created: false });
+      await expect(answered(w, { answeredAt: null, body: null })).rejects.toThrow();
       expect(await rowsOf(w)).toHaveLength(1);
+    });
+  });
+
+  describe('an owner whose chat link is missing keeps the answer until the link comes back (CodeRabbit on #1189, Major)', () => {
+    it('keeps the words and does not claim while the link is missing, then tells them at the new link', async () => {
+      const w = await world();
+      const q = await answered(w);
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: null } });
+      expect(await mine(w)).toEqual([]);
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null, claimedAt: null });
+      const relinked = `@again-${w.ownerId}:example.test`;
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked } });
+      // Never through the old link: the claim carries the link the owner has now
+      expect(await mine(w)).toEqual([claimOf(w, q, { matrixUserId: relinked })]);
+    });
+
+    it('takes an answer while the link is missing, and still tells it after the link comes back (nothing erased, the admin is not left with a lost "queued")', async () => {
+      const w = await world();
+      const q = await answered(w, { answeredAt: null, body: null });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: null } });
+      expect(await answerRequest(q.id, 'Hello')).toBe(true);
+      expect(await mine(w)).toEqual([]);
+      expect(await mine(w)).toEqual([]);
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'Hello', toldAt: null });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: w.matrixUserId } });
+      expect(await mine(w)).toEqual([claimOf(w, q, { body: 'Hello' })]);
+    });
+  });
+
+  describe('a claim stays bound to the person and link it was made for, through the send and the confirmation (CodeRabbit on #1189, Minor)', () => {
+    const claimed = async () => {
+      const w = await world();
+      const q = await answered(w);
+      const [claim] = await mine(w);
+      return { w, q, claim };
+    };
+
+    it('lets a send go ahead for the current claim at the same link', async () => {
+      const { claim } = await claimed();
+      expect(await replyStillDeliverable(sent(claim))).toBe(true);
+    });
+
+    it('refuses the send when the link moved to another account after the claim', async () => {
+      const { w, claim } = await claimed();
+      const other = await world({ user: { matrixChatId: null } });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: null } });
+      await prisma.user.update({ where: { id: other.ownerId }, data: { matrixChatId: w.matrixUserId } });
+      expect(await replyStillDeliverable(sent(claim))).toBe(false);
+    });
+
+    it('refuses the send when the link was cleared, or changed to another id, after the claim', async () => {
+      const first = await claimed();
+      await prisma.user.update({ where: { id: first.w.ownerId }, data: { matrixChatId: null } });
+      expect(await replyStillDeliverable(sent(first.claim))).toBe(false);
+      const second = await claimed();
+      await prisma.user.update({ where: { id: second.w.ownerId }, data: { matrixChatId: `@moved-${second.w.ownerId}:example.test` } });
+      expect(await replyStillDeliverable(sent(second.claim))).toBe(false);
+    });
+
+    it('refuses the send for another owner, another lease, a reply nobody claimed, a told reply, and a Brick that changed hands', async () => {
+      const { w, q, claim } = await claimed();
+      expect(await replyStillDeliverable({ ...sent(claim), ownerId: (await world()).ownerId })).toBe(false);
+      expect(await replyStillDeliverable({ ...sent(claim), lease: new Date(0).toISOString() })).toBe(false);
+      const unclaimed = await world();
+      const row = await answered(unclaimed);
+      expect(await replyStillDeliverable({ id: row.id, ownerId: unclaimed.ownerId, matrixUserId: unclaimed.matrixUserId, lease: new Date().toISOString() })).toBe(false);
+      await prisma.bot.update({ where: { id: w.botId }, data: { ownerId: (await world()).ownerId } });
+      expect(await replyStillDeliverable(sent(claim))).toBe(false);
+      await prisma.bot.update({ where: { id: w.botId }, data: { ownerId: w.ownerId } });
+      expect(await replyStillDeliverable(sent(claim))).toBe(true);
+      expect(await confirmReply(sent(claim))).toBe('told');
+      expect(await replyStillDeliverable(sent(claim))).toBe(false);
+      expect(q.id).toBe(claim.id);
+    });
+
+    it('refuses the send for a told reply even if its words were kept, and for a reply with no words', async () => {
+      const { q, claim } = await claimed();
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { toldAt: new Date() } });
+      expect(await replyStillDeliverable(sent(claim))).toBe(false);
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { toldAt: null, body: null } });
+      expect(await replyStillDeliverable(sent(claim))).toBe(false);
+    });
+
+    it('refuses the send after the claim ran out and another delivery took over', async () => {
+      const { w, q, claim } = await claimed();
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
+      const [again] = await mine(w);
+      expect(again.id).toBe(q.id);
+      expect(await replyStillDeliverable(sent(claim))).toBe(false);
+      expect(await replyStillDeliverable(sent(again))).toBe(true);
+    });
+
+    it('refuses the confirmation when the link moved, keeps the words, and hands the reply out again to the current link once the claim runs out', async () => {
+      const { w, q, claim } = await claimed();
+      const moved = `@moved-${w.ownerId}:example.test`;
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: moved } });
+      expect(await confirmReply(sent(claim))).toBe('refused');
+      expect(await (await post({ told: q.id, ...dest(claim) })).json()).toEqual({ ok: false });
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null });
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
+      expect(await mine(w)).toEqual([claimOf(w, q, { matrixUserId: moved })]);
+    });
+
+    it('refuses a confirmation for another owner, or with another lease, and keeps the words', async () => {
+      const { w, q, claim } = await claimed();
+      expect(await confirmReply({ ...sent(claim), ownerId: (await world()).ownerId })).toBe('refused');
+      expect(await confirmReply({ ...sent(claim), lease: new Date(0).toISOString() })).toBe('refused');
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null });
+      expect(await confirmReply(sent(claim))).toBe('told');
+      expect(await confirmReply(sent(claim))).toBe('told');
+      expect(w.ownerId).toBe(claim.ownerId);
+    });
+
+    it('serves the check and the confirmation only with the whole destination', async () => {
+      const { w, q, claim } = await claimed();
+      expect((await post({ told: q.id })).status).toBe(400);
+      expect((await post({ check: q.id })).status).toBe(400);
+      expect((await post({ check: q.id, ...dest(claim), extra: 1 })).status).toBe(400);
+      expect(await (await post({ check: q.id, ...dest(claim) })).json()).toEqual({ ok: true });
+      expect(await (await post({ check: q.id, ...dest(claim), matrixUserId: '@someone-else:example.test' })).json()).toEqual({ ok: false });
+      expect(w.matrixUserId).toBe(claim.matrixUserId);
     });
   });
 });
