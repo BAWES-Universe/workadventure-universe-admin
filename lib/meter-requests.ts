@@ -16,20 +16,32 @@ export interface OpenRequest {
   personId: string;
   what: string;
   createdAt: Date;
+  askedByBrickId?: string | null;
 }
 
+export class BrickAskDenied extends Error {}
+
 /** Asks for more. Returns the open request and whether this call made it (a second ask while one waits makes nothing new). */
-export async function askForMore(personId: string, now: Date = new Date(), what: AskedFor = 'computer'): Promise<{ request: OpenRequest; created: boolean }> {
+export async function askForMore(personId: string, now: Date = new Date(), what: AskedFor = 'computer', viaBrickId: string | null = null): Promise<{ request: OpenRequest; created: boolean }> {
   // One request is open per person. Asks from the same person take turns (a lock held for the length of this one write), so two
   // taps at the same moment make one request on any database, also one built from the schema alone, where the partial unique
   // index (made by the migration) does not exist. If an admin answers the open one between the insert finding it and our read of
   // it, the next round simply asks again.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const result = await prisma.$transaction(async (tx) => {
+      if (viaBrickId !== null) {
+        // A transfer, switch-off or deletion between reading usage and writing the ask cannot act for a former owner.
+        const owner = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+          SELECT b.id FROM bots b JOIN users u ON u.id = b.owner_id
+          WHERE b.id = ${viaBrickId} AND b.owner_id = ${personId} AND b.room_id IS NULL
+            AND b.enabled AND b.deleted_at IS NULL AND NOT u.is_guest
+          FOR SHARE OF b, u`);
+        if (!owner.length) throw new BrickAskDenied();
+      }
       await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
       const made = await tx.$queryRaw<{ id: string; person_id: string; what: string; created_at: Date }[]>(Prisma.sql`
-        INSERT INTO "meter_requests" ("id", "person_id", "what", "created_at")
-        SELECT ${randomUUID()}::text, ${personId}::text, ${what}::text, ${now}::timestamp
+        INSERT INTO "meter_requests" ("id", "person_id", "what", "created_at", "asked_by_brick_id")
+        SELECT ${randomUUID()}::text, ${personId}::text, ${what}::text, ${now}::timestamp, ${viaBrickId}::text
         WHERE NOT EXISTS (SELECT 1 FROM "meter_requests" WHERE "person_id" = ${personId} AND "what" = ${what} AND "answered_at" IS NULL)
         ON CONFLICT DO NOTHING
         RETURNING "id", "person_id", "what", "created_at"`);
@@ -45,7 +57,7 @@ export async function askForMore(personId: string, now: Date = new Date(), what:
 /** The request a person has open, if any. */
 export async function openRequestFor(personId: string, what?: AskedFor, db: Pick<typeof prisma, 'meterRequest'> = prisma): Promise<OpenRequest | null> {
   const open = await db.meterRequest.findFirst({ where: { personId, answeredAt: null, ...(what ? { what } : {}) }, orderBy: { createdAt: 'desc' } });
-  return open ? { id: open.id, personId: open.personId, what: open.what, createdAt: open.createdAt } : null;
+  return open ? { id: open.id, personId: open.personId, what: open.what, createdAt: open.createdAt, askedByBrickId: open.askedByBrickId } : null;
 }
 
 /** Everyone waiting, oldest first. */
@@ -69,4 +81,19 @@ export async function answerRequests(personId: string, grantKey: string, now: Da
   };
   // Inside the grant's own transaction the answer is saved with the grant or not at all, so a grant that is saved never leaves an ask it answered open
   return within ? answer(within) : prisma.$transaction(answer);
+}
+
+/** The two team views name the Brick from its owner’s current list, never from words supplied by the caller. */
+export async function askingBricks(rows: { personId: string; askedByBrickId?: string | null }[], db: Pick<typeof prisma, 'bot'> = prisma) {
+  const ids = rows.flatMap((row) => row.askedByBrickId ? [row.askedByBrickId] : []);
+  const found = ids.length ? await db.bot.findMany({
+    where: { id: { in: ids }, roomId: null, deletedAt: null },
+    select: { id: true, ownerId: true, name: true },
+  }) : [];
+  const byId = new Map(found.map((brick) => [brick.id, brick]));
+  return (row: { personId: string; askedByBrickId?: string | null }) => {
+    if (!row.askedByBrickId) return {};
+    const brick = byId.get(row.askedByBrickId);
+    return { askedByBrick: brick?.ownerId === row.personId ? brick.name : 'Brick' };
+  };
 }

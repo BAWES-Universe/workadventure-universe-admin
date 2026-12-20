@@ -40,6 +40,20 @@ export async function register() {
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    try {
+      const { startDiscoverCaseAlerts } = await import("./lib/discover-case-alerts");
+      startDiscoverCaseAlerts();
+    } catch {
+      console.error("[Discover] Could not start case alerts.");
+    }
+    // The files of deleted team copies and Universes (and of team copies whose write never landed) leave the bucket by this timer, not only
+    // when somebody next deletes something. A failure here never takes the server down.
+    try {
+      const { startLibrarySweep } = await import("./lib/library-sweep");
+      startLibrarySweep();
+    } catch (error) {
+      console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
     // Decisions have their own clock. A delayed or unavailable check cannot delay publishing or the repair sweep.
     try {
       const { startDecisionRunner } = await import("./lib/decisions/runner");

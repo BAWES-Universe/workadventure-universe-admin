@@ -1,3 +1,4 @@
+import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { randomBytes } from 'crypto';
 import { Prisma, type AppConnection, type BotMcpServer } from '@prisma/client';
 import { z } from 'zod';
@@ -479,6 +480,7 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
   const removed = await prisma.$transaction(async (tx) => {
     const row = await tx.botMcpServer.findFirst({ where: { botId, connectionId }, select: { id: true } });
     if (!row) return false;
+    await clearAppCheckReferences(tx, [{ id: row.id, botId }]);
     await endApprovalsForServers(tx, [row.id]);
     await tx.botMcpServer.delete({ where: { id: row.id } });
     return true;
@@ -502,7 +504,10 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
     connection = await getManagedConnection(connectionId, ownerId);
     if (!connection) return false;
     bots = await prisma.$transaction(async (tx) => {
+      // A concurrent grant must finish before we list the references to erase, or wait until its App is gone.
+      await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${connectionId} FOR UPDATE`;
       const rows = await tx.botMcpServer.findMany({ where: { connectionId }, select: { id: true, botId: true } });
+      await clearAppCheckReferences(tx, rows);
       await endApprovalsForServers(tx, rows.map((row) => row.id));
       // The rows go with it (onDelete cascade); the connection is gone in the same statement as the rows are
       await tx.appConnection.delete({ where: { id: connectionId } });

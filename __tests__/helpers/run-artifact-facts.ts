@@ -66,6 +66,55 @@ async function volumeLimits(pool: Pool, workers: { url: string } | null) {
   await recordOpen(opening({ viewer: 'guest', userId: null, surface: 'public', openedAt: at }));
   const otherApp = await rows("artifact_id = 'app' AND occurred_at = $1", new Date(at).toISOString());
 
+  // The budget is the minute on the clock, whatever order the writes commit in: 120 rows made for the END of a minute, then one for an EARLIER
+  // moment of the same minute (a write that was held up), is the 121st of that minute and is not stored. The same for each way a row is made.
+  const minute = Math.floor((now() - 5 * 3_600_000) / 60_000) * 60_000;
+  const late = { artifactId: 'other', version: 3 };
+  const lateRows = (where: string) => rows(`artifact_id = 'other' AND version = 3 AND ${where} AND occurred_at >= $1 AND occurred_at < $2`, new Date(minute).toISOString(), new Date(minute + 60_000).toISOString());
+  const impression = (openedAt: number) => recordFact({ name: 'discover_activity', ...late, kind: 'artifact', action: 'impression' }, null, openedAt);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE; i++) await impression(minute + 50_000 + i);
+  await impression(minute + 10_000);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE; i++) await recordOpen(opening({ ...late, version: 1, viewer: 'guest', userId: null, surface: 'public', openedAt: minute + 50_000 + i }));
+  await recordOpen(opening({ ...late, version: 1, viewer: 'guest', userId: null, surface: 'public', openedAt: minute + 10_000 }));
+  const received = await acceptRender(opening({ ...late, version: 1, viewer: 'guest', userId: null, surface: 'public', openedAt: minute + 20_000 }));
+  const outOfOrder = {
+    impressions: await lateRows("action = 'impression'"),
+    receipt: received,
+    secondPath: await rows("artifact_id = 'other' AND version = 1 AND action = 'open' AND occurred_at >= $1 AND occurred_at < $2", new Date(minute).toISOString(), new Date(minute + 60_000).toISOString()),
+    nextMinute: await (async () => { await impression(minute + 61_000); return rows("artifact_id = 'other' AND version = 3 AND action = 'impression' AND occurred_at >= $1", new Date(minute + 60_000).toISOString()); })(),
+  };
+
+  // A save can be undone and done again, so it is one fact for a member and an App version however many times they save it, and a minute's
+  // worth of them is bounded like openings are. A person's other save, another version and a template's save are their own facts.
+  const save = (userId: string, values: { version?: number; kind?: 'artifact' | 'brick_template'; at?: number } = {}) =>
+    recordFact({ name: 'discover_activity', artifactId: 'other', version: values.version ?? 5, kind: values.kind ?? 'artifact', action: 'star' }, userId, values.at ?? minute + 5_000);
+  const saves = (action: string, version = 5) => rows("artifact_id = 'other' AND version = $1 AND action = $2", version, action);
+  for (let i = 0; i < 3; i++) await save('extra');
+  const afterRepeats = await saves('star');
+  await save('extra2');
+  await save('extra', { version: 6 });
+  await save('extra', { kind: 'brick_template' });
+  await save('extra', { kind: 'brick_template', at: minute + 6_000 });
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 20; i++) await save('crowd-' + i, { version: 7 });
+  const saved = {
+    afterRepeats,
+    twoMembers: await saves('star'),
+    anotherVersion: await saves('star', 6),
+    template: await saves('template_star'),
+    minuteBudget: await saves('star', 7),
+  };
+
+  // The budget is kept per KIND of row: for one App version in one minute, page openings, Discover impressions, Discover openings and saves each
+  // have their own OPEN_ROWS_PER_MINUTE, so a flood of one kind never takes the room of another (docs/analytics/artifacts.md says the same).
+  const mixedMinute = minute + 2 * 60_000;
+  const mixedWhere = (action: string) => rows("artifact_id = 'other' AND version = 8 AND action = $1 AND occurred_at >= $2 AND occurred_at < $3", action, new Date(mixedMinute).toISOString(), new Date(mixedMinute + 60_000).toISOString());
+  const mixedEvent = (action: 'impression' | 'open', i: number) => recordFact({ name: 'discover_activity', artifactId: 'other', version: 8, kind: 'artifact', action }, null, mixedMinute + 1_000 + i);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 5; i++) await mixedEvent('impression', i);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 5; i++) await mixedEvent('open', i);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 5; i++) await recordFact({ name: 'discover_activity', artifactId: 'other', version: 8, kind: 'artifact', action: 'star' }, 'mixed-' + i, mixedMinute + 1_000 + i);
+  for (let i = 0; i < OPEN_ROWS_PER_MINUTE + 5; i++) await recordOpen(opening({ artifactId: 'other', version: 8, viewer: 'guest', userId: null, surface: 'public', openedAt: mixedMinute + 1_000 + i }));
+  const perKind = { impression: await mixedWhere('impression'), discoverOpen: await mixedWhere('discover_open'), star: await mixedWhere('star'), open: await mixedWhere('open') };
+
   // A receipt that would CREATE an opening row is held to the same budget; one whose opening row is stored is only updated, whatever the budget.
   const longAgo = now() - 3 * 3_600_000;
   const guestOpen = (values: Partial<Opening> = {}) => opening({ viewer: 'guest', userId: null, surface: 'public', version: 2, openedAt: longAgo, ...values });
@@ -110,7 +159,7 @@ async function volumeLimits(pool: Pool, workers: { url: string } | null) {
   const named = await rows("user_id = 'extra2'");
   const erased = await eraseFactsOfPerson('extra2');
   const erasure = { named, erased, left: await rows("user_id = 'extra2'"), others: await rows("user_id = 'extra'") };
-  return { flooded, nextMinute, otherApp, receiptCap, anonymous, guestRenders, account, retention, erasure, race: workers ? await races(pool, workers.url) : null };
+  return { flooded, outOfOrder, saved, perKind, nextMinute, otherApp, receiptCap, anonymous, guestRenders, account, retention, erasure, race: workers ? await races(pool, workers.url) : null };
 }
 
 // Separate Orbit workers, each with its own connection, all at once. The shared limits must hold across them: a check and the write
