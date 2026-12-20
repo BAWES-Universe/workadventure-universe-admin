@@ -178,6 +178,31 @@ async function choose(tx: Tx, row: DiscoverCollection, command: Choosing, viewer
   return decide(tx, row, command, viewer);
 }
 
+/**
+ * What publishing writes for the saved references, or the refusal. A private save can predate the item's first listing: Make public can
+ * select that first listing. An existing public selection only changes via the explicit replacement action, never via reorder or
+ * republication. Takes no lock.
+ */
+async function settle(tx: Tx, row: DiscoverCollection, saved: Choice[]): Promise<Choice[]> {
+  let next = saved;
+  if (row.state === 'private' && !row.curated) {
+    const current = new Map((await listed(tx, { refs: next })).map(item => [key(item), item]));
+    // A selection the owner saved with a listing (and kept through a withdrawal) is theirs to change: if that listing has moved on (a new
+    // version, another listing or a new epoch), publishing again asks for an explicit choice (Replace, or remove and add) and does not
+    // quietly put the current listing in its place. Only a save that predates the item's first listing takes the listing that is there.
+    next = next.map(one => {
+      const item = current.get(key(one)) ?? failGate();
+      if (one.listingId !== null && !same(one, item)) throw new GalleryError('changed');
+      // A save with no listing is one of two things: made before the page's first listing (the version it names is the one now listed), or a draft
+      // version the owner can open that is not listed at all. The second is not the listed version: it is never swapped for it.
+      if (one.listingId === null && one.version !== item.version) throw new GalleryError('changed');
+      return choice(item);
+    });
+  }
+  if (!await candidate(tx, row, next)) failGate();
+  return next;
+}
+
 async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, command: Edit) {
   const result = async (row: Collection) => ({ collection: (await hydrate(tx, [row], { viewer }))[0] });
   if (command.action === 'create') {
@@ -228,25 +253,12 @@ async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, c
 
   const publishing = command.action === 'publish' || command.action === 'pin';
   if (publishing) {
-    // A private save can predate the item's first listing. Make public can
-    // select that first listing. An existing public selection only changes
-    // via the explicit replacement action, never via reorder or republication.
+    // What may be published is decided first from a read that takes no lock: a saved reference that can no longer be published is refused
+    // before anyone is made to wait for its publication or its listing (the page's owner updating or deleting it would otherwise queue behind
+    // a request that is about to fail). Only a selection that passes takes the locks, and it is decided again under them (only that decides).
+    await settle(tx, row, next);
     await lockItems(tx, next);
-    if (row.state === 'private' && !row.curated) {
-      const current = new Map((await listed(tx, { refs: next })).map(item => [key(item), item]));
-      // A selection the owner saved with a listing (and kept through a withdrawal) is theirs to change: if that listing has moved on (a new
-      // version, another listing or a new epoch), publishing again asks for an explicit choice (Replace, or remove and add) and does not
-      // quietly put the current listing in its place. Only a save that predates the item's first listing takes the listing that is there.
-      next = next.map(saved => {
-        const item = current.get(key(saved)) ?? failGate();
-        if (saved.listingId !== null && !same(saved, item)) throw new GalleryError('changed');
-        // A save with no listing is one of two things: made before the page's first listing (the version it names is the one now listed), or a draft
-        // version the owner can open that is not listed at all. The second is not the listed version: it is never swapped for it.
-        if (saved.listingId === null && saved.version !== item.version) throw new GalleryError('changed');
-        return choice(item);
-      });
-    }
-    if (!await candidate(tx, row, next)) failGate();
+    next = await settle(tx, row, next);
     if (row.state !== 'private') return result(row);
   }
   // An edit to public content takes it back to checking in this transaction.

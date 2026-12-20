@@ -40,6 +40,8 @@ it('states in the release guide that an Orbit from before 253 still hides a publ
   expect(guide).toContain('filters every collection by its owner\'s account, curated shelves too');
   expect(guide).toContain('**in the public state** whose recorded creator is banned or deleted is hidden from visitors');
   // A handle that was given up stays the account's own, and what an older Orbit does meanwhile is said
+  expect(guide).toContain('while a handle stays reserved for its account, its maker address must not show another account');
+  expect(guide).not.toContain('must never start to show another account');
   expect(guide).toContain('a claim of a handle that is kept for another account is refused (`handle_taken`)');
   expect(guide).toContain('an Orbit from before 254 neither writes nor checks these rows');
   // No manual undo that would let a deleted creator take their curated shelves with them
@@ -763,6 +765,28 @@ run('Discover collections and makers', () => {
     }, () => collection({ action: 'add', id, ...ref(hidden) }));
     expect(response.status).toBe(404);
     expect(waited).toBe(false);
+  });
+
+  it('refuses publishing a saved page that can no longer be published before anyone is made to wait for the page\u2019s locks, and still waits for a page that can', async () => {
+    const gone = await page(sara), kept = await page(sara), id = await create();
+    await add(id, gone);
+    await add(id, kept);
+    // The first page is withdrawn from the link, so it can no longer be published
+    await prisma.artifact.update({ where: { id: gone }, data: { openScope: 'me' } });
+    const holding = (target: string) => async (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => {
+      // The page's owner has the page's row (as an update or a delete would) and its listing step open; nothing about the page changes
+      await tx.$queryRaw`SELECT 1 AS one FROM artifacts WHERE id = ${target} FOR NO KEY UPDATE`;
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + target})) IS NULL AS held`;
+    };
+    const refused = await waitsFor(holding(kept), () => collection({ action: 'publish', id }));
+    expect(refused.response.status).toBeGreaterThanOrEqual(400);
+    expect(refused.waited).toBe(false);
+    // A collection whose saved pages can all be published does wait for the locks of the page its owner is writing to
+    const second = await create('Second');
+    await add(second, kept);
+    const published = await waitsFor(holding(kept), () => collection({ action: 'publish', id: second }));
+    expect(published.waited).toBe(true);
+    expect(published.response.status).toBe(200);
   });
 
   it('keeps the handle on opt-out and serializes mixed-case claims', async () => {
