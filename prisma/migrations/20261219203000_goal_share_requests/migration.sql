@@ -21,5 +21,6 @@ CREATE INDEX "goal_share_requests_answered_at_created_at_idx" ON "goal_share_req
 CREATE INDEX "goal_share_requests_told_at_claimed_at_idx" ON "goal_share_requests" ("told_at", "claimed_at");
 -- A nullable column with no default: a metadata-only change in Postgres 16 (no rewrite, no row touched). An older Orbit never names it.
 -- Links saved before it get no value: Orbit cannot tell whether they belong to the person, so they count as unchecked until the game next vouches for them.
-ALTER TABLE "users" ADD COLUMN "matrix_chat_verified_at" TIMESTAMP(3);
+-- `matrix_chat_verified_id` is the Matrix id that check vouched for: a stamp counts only while it equals `matrix_chat_id`.
+ALTER TABLE "users" ADD COLUMN "matrix_chat_verified_at" TIMESTAMP(3), ADD COLUMN "matrix_chat_verified_id" TEXT;
 COMMIT;

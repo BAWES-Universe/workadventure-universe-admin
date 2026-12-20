@@ -4,6 +4,14 @@ import { prisma } from '@/lib/db';
 import { isMatrixUserId } from '@/lib/matrix-id';
 import { CHAT_LINK_ISSUED_AT_HEADER, CHAT_LINK_SIGNATURE_HEADER, chatLinkProofIsValid } from '@/lib/chat-link-proof';
 
+const MAX_ATTEMPTS = 4;
+
+/** Postgres aborted one of two transactions that waited on each other (40P01), or Prisma says a write conflict or deadlock ended it (P2034). */
+function isDeadlock(error: unknown): boolean {
+  const e = error as { code?: string; meta?: { code?: string }; message?: string } | null;
+  return e?.code === 'P2034' || e?.meta?.code === '40P01' || e?.code === '40P01' || /\b40P01\b|deadlock detected/i.test(e?.message ?? '');
+}
+
 export async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ memberUUID: string }> }
@@ -89,29 +97,52 @@ export async function PUT(
     // Two requests for the same Matrix id on different accounts must not both pass the "nobody else holds it" step before either has written (each
     // would see no holder, and no unique index backs this column). Transaction-scoped advisory locks on the Matrix ids make the second wait for the
     // first to commit, and then take the id off it: the last request to commit holds the link alone. Both the new id and the id the account holds
-    // now are locked, in one fixed order for every request, so two accounts swapping ids (A: Y to X while B: X to Y) cannot each wait on the
-    // other's row. The locks are released with the transaction.
-    const outcome = await prisma.$transaction(async (tx) => {
-      const keys = [...new Set([chatId, user.matrixChatId].filter((id): id is string => !!id))].sort();
-      for (const key of keys) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
-      // A request with no valid proof proves nothing about the id it names, so it must not take a link away from an account whose link the game
-      // has checked: the real owner's answers would wait until they next sign in. (A signed request is the game's own word and does move it.)
-      if (!verified) {
-        const checkedHolder = await tx.user.count({ where: { matrixChatId: chatId, id: { not: user.id }, matrixChatVerifiedAt: { not: null } } });
-        if (checkedHolder > 0) return 'held_by_checked_link' as const;
+    // now are locked, in one fixed order for every request, so two accounts swapping ids cannot each wait on the other's row. The account's own row
+    // is then read FOR UPDATE: that read is what the stamp decision and the write rest on, and it must be the id the advisory locks were taken for.
+    // If it is not (another request moved the account between the first look and the locks), the transaction ends and starts again with a fresh
+    // look; a deadlock Postgres still finds (40P01) is retried the same way, a few times, and then answered as a retryable 503.
+    // The stamp itself is bound to the id it vouches for (`matrix_chat_verified_id`), so no race or older writer can make it authorize another one.
+    let outcome: 'saved' | 'held_by_checked_link' | 'busy' = 'busy';
+    for (let attempt = 0; attempt < MAX_ATTEMPTS && outcome === 'busy'; attempt++) {
+      const seen = attempt === 0 ? user : await prisma.user.findUnique({ where: { id: user.id } });
+      if (!seen) break;
+      try {
+        outcome = await prisma.$transaction(async (tx) => {
+          const keys = [...new Set([chatId, seen.matrixChatId].filter((id): id is string => !!id))].sort();
+          for (const key of keys) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+          const [current] = await tx.$queryRaw<{ matrix_chat_id: string | null }[]>`SELECT matrix_chat_id FROM users WHERE id = ${user.id} FOR UPDATE`;
+          if (!current || (current.matrix_chat_id ?? null) !== (seen.matrixChatId ?? null)) return 'busy' as const;
+          // A request with no valid proof proves nothing about the id it names, so it must not take a link away from an account whose link the game
+          // has checked for exactly that id: the real owner's answers would wait until they next sign in. (A signed request is the game's own word
+          // and does move it.)
+          if (!verified) {
+            const checkedHolder = await tx.user.count({ where: { matrixChatId: chatId, id: { not: user.id }, matrixChatVerifiedAt: { not: null }, matrixChatVerifiedId: chatId } });
+            if (checkedHolder > 0) return 'held_by_checked_link' as const;
+          }
+          await tx.user.updateMany({
+            where: { matrixChatId: chatId, id: { not: user.id } },
+            data: { matrixChatId: null, matrixChatVerifiedAt: null, matrixChatVerifiedId: null },
+          });
+          // Signed: stamped for this id. Unsigned: an id that is not the one on file loses any stamp; the same id keeps the one it has (which
+          // counts only if it vouches for this very id).
+          const same = current.matrix_chat_id === chatId;
+          await tx.user.update({
+            where: { id: user.id },
+            data: {
+              matrixChatId: chatId,
+              ...(verified ? { matrixChatVerifiedAt: new Date(), matrixChatVerifiedId: chatId } : same ? {} : { matrixChatVerifiedAt: null, matrixChatVerifiedId: null }),
+            },
+          });
+          return 'saved' as const;
+        });
+      } catch (error) {
+        if (!isDeadlock(error)) throw error;
+        outcome = 'busy';
       }
-      const [current] = await tx.$queryRaw<{ matrix_chat_id: string | null }[]>`SELECT matrix_chat_id FROM users WHERE id = ${user.id}`;
-      const stamp = verified ? new Date() : current?.matrix_chat_id === chatId ? undefined : null;
-      await tx.user.updateMany({
-        where: { matrixChatId: chatId, id: { not: user.id } },
-        data: { matrixChatId: null, matrixChatVerifiedAt: null },
-      });
-      await tx.user.update({
-        where: { id: user.id },
-        data: { matrixChatId: chatId, ...(stamp === undefined ? {} : { matrixChatVerifiedAt: stamp }) },
-      });
-      return 'saved' as const;
-    });
+    }
+    if (outcome === 'busy') {
+      return NextResponse.json({ error: 'The chat link was changing at the same time; try again' }, { status: 503, headers: { 'Retry-After': '1' } });
+    }
     if (outcome === 'held_by_checked_link') {
       return NextResponse.json(
         { error: 'This chat ID is checked for another account; only a signed request from the game can move it' },

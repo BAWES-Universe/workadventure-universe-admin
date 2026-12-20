@@ -23,11 +23,12 @@ export function goalRequest(botId: string, ownerId: string, input: z.infer<typeo
         AND NOT u.is_guest AND ${input.personId.includes('@') ? Prisma.sql`u.email` : Prisma.sql`u.uuid`} = ${input.personId}
       FOR SHARE OF b, u`);
     if (!owner) return { status: 'not_owner' };
-    const [item] = await tx.$queryRaw<{ id: string }[]>`
-      SELECT id FROM brick_items WHERE id = ${input.itemId} AND owner_id = ${ownerId} AND bot_id = ${botId}
-        AND state = 'on' AND kind <> 'reminder' AND held_since = ${heldSince} AND next_due_at > ${new Date()}
+    const [item] = await tx.$queryRaw<{ id: string; next_due_at: Date | null }[]>`
+      SELECT id, next_due_at FROM brick_items WHERE id = ${input.itemId} AND owner_id = ${ownerId} AND bot_id = ${botId}
+        AND state = 'on' AND kind <> 'reminder' AND held_since = ${heldSince}
       FOR UPDATE`;
-    if (!item) return { status: 'not_held' };
+    // The clock is read after the lock: a wait for another writer must not leave a due time that passed meanwhile looking like the future.
+    if (!item || !item.next_due_at || item.next_due_at <= new Date()) return { status: 'not_held' };
     const canRaiseGoalsShare = isSuperAdmin(owner.email);
     const [prior] = await tx.$queryRaw<{ id: string }[]>`
       SELECT id FROM goal_share_requests WHERE item_id = ${item.id} AND held_since = ${heldSince}
@@ -84,8 +85,10 @@ const onlyTheirs = Prisma.sql`NOT EXISTS (SELECT 1 FROM users other WHERE other.
  * A link Game checked with the Matrix server (see PUT /api/members/:id/chatId, which stamps `matrix_chat_verified_at` each time Game vouches for
  * an id). A link saved before that stamp existed has none, and the migration does not guess one: Orbit cannot tell whether such a link belongs to
  * the person, so a reply is neither claimed nor sent to it. It is kept, and told after the owner next signs in to the game, which verifies the link.
+ * The stamp is bound to the address it vouches for (`matrix_chat_verified_id`) and counts only while that is the link now: a stamp that a racing
+ * request, or an older Orbit that replaced the id without clearing it, left behind never authorizes a different address.
  */
-const verifiedLink = Prisma.sql`u.matrix_chat_id IS NOT NULL AND u.matrix_chat_verified_at IS NOT NULL AND ${onlyTheirs}`;
+const verifiedLink = Prisma.sql`u.matrix_chat_id IS NOT NULL AND u.matrix_chat_verified_at IS NOT NULL AND u.matrix_chat_verified_id = u.matrix_chat_id AND ${onlyTheirs}`;
 
 /**
  * Why an answer cannot go out right now, for the admin (a code, never words: there is no screen yet). `brick_undo`: its Brick is deleted and the

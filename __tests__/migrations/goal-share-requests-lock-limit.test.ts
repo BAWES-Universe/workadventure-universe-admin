@@ -54,8 +54,8 @@ describe(`migration ${NAME} lock limit`, () => {
     expect(locking.some((statement) => /^CREATE UNIQUE INDEX "goal_share_requests_item_id_held_since_key"/.test(statement))).toBe(true);
   });
 
-  it('creates its own table and indexes, and changes no table that is already in use except one nullable column on users, inside the limit', () => {
-    expect(statementsOf(sql).filter((statement) => /^ALTER\b/i.test(statement))).toEqual(['ALTER TABLE "users" ADD COLUMN "matrix_chat_verified_at" TIMESTAMP(3);']);
+  it('creates its own table and indexes, and changes no table that is already in use except two nullable columns on users, inside the limit', () => {
+    expect(statementsOf(sql).filter((statement) => /^ALTER\b/i.test(statement))).toEqual(['ALTER TABLE "users" ADD COLUMN "matrix_chat_verified_at" TIMESTAMP(3), ADD COLUMN "matrix_chat_verified_id" TEXT;']);
     const created = statementsOf(sql).filter((statement) => /^CREATE\b/i.test(statement)).map((statement) => statement.match(/^CREATE (?:UNIQUE )?(?:TABLE|INDEX) "[a-z_]+"/)?.[0]);
     expect(created).toEqual([
       'CREATE TABLE "goal_share_requests"',

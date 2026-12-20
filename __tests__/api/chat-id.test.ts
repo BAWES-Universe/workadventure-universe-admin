@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    user: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn(), count: jest.fn() },
+    user: { findFirst: jest.fn(), findMany: jest.fn(), findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn(), count: jest.fn() },
     world: { findFirst: jest.fn() },
     $transaction: jest.fn(),
   },
@@ -63,6 +63,7 @@ beforeEach(() => {
   tx.user = db.user;
   tx.$executeRaw.mockResolvedValue(1);
   tx.$queryRaw.mockResolvedValue([{ matrix_chat_id: null }]);
+  db.user.findUnique.mockResolvedValue(ALICE);
   db.$transaction.mockImplementation((work: (t: typeof tx) => Promise<unknown>) => work(tx));
   db.user.updateMany.mockResolvedValue({ count: 0 });
   db.user.count.mockResolvedValue(0);
@@ -83,11 +84,11 @@ describe('PUT /api/members/:id/chatId', () => {
     expect(tx.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.user.updateMany.mock.invocationCallOrder[0]);
     expect(db.user.updateMany).toHaveBeenCalledWith({
       where: { matrixChatId: '@alice:matrix.example.test', id: { not: 'id-alice' } },
-      data: { matrixChatId: null, matrixChatVerifiedAt: null },
+      data: { matrixChatId: null, matrixChatVerifiedAt: null, matrixChatVerifiedId: null },
     });
     expect(db.user.update).toHaveBeenCalledWith({
       where: { id: 'id-alice' },
-      data: { matrixChatId: '@alice:matrix.example.test', matrixChatVerifiedAt: null },
+      data: { matrixChatId: '@alice:matrix.example.test', matrixChatVerifiedAt: null, matrixChatVerifiedId: null },
     });
   });
 
@@ -100,12 +101,12 @@ describe('PUT /api/members/:id/chatId', () => {
     try {
       const response = await putChatId(ALICE.email, { chatId }, true, { 'x-chat-link-issued-at': issuedAt, 'x-chat-link-signature': signature });
       expect(await response.json()).toEqual({ success: true, verified: true });
-      expect(db.user.update).toHaveBeenCalledWith({ where: { id: 'id-alice' }, data: { matrixChatId: chatId, matrixChatVerifiedAt: expect.any(Date) } });
+      expect(db.user.update).toHaveBeenCalledWith({ where: { id: 'id-alice' }, data: { matrixChatId: chatId, matrixChatVerifiedAt: expect.any(Date), matrixChatVerifiedId: chatId } });
 
       db.user.update.mockClear();
       const forged = await putChatId(ALICE.email, { chatId }, true, { 'x-chat-link-issued-at': issuedAt, 'x-chat-link-signature': signature.replace(/^./, signature[0] === 'a' ? 'b' : 'a') });
       expect(await forged.json()).toEqual({ success: true, verified: false });
-      expect(db.user.update).toHaveBeenCalledWith({ where: { id: 'id-alice' }, data: { matrixChatId: chatId, matrixChatVerifiedAt: null } });
+      expect(db.user.update).toHaveBeenCalledWith({ where: { id: 'id-alice' }, data: { matrixChatId: chatId, matrixChatVerifiedAt: null, matrixChatVerifiedId: null } });
     } finally {
       delete process.env.CHAT_LINK_PROOF_SECRET;
     }
@@ -118,7 +119,7 @@ describe('PUT /api/members/:id/chatId', () => {
     const response = await putChatId(ALICE.email, { chatId: '@bob:matrix.example.test' });
 
     expect(response.status).toBe(409);
-    expect(db.user.count).toHaveBeenCalledWith({ where: { matrixChatId: '@bob:matrix.example.test', id: { not: 'id-alice' }, matrixChatVerifiedAt: { not: null } } });
+    expect(db.user.count).toHaveBeenCalledWith({ where: { matrixChatId: '@bob:matrix.example.test', id: { not: 'id-alice' }, matrixChatVerifiedAt: { not: null }, matrixChatVerifiedId: '@bob:matrix.example.test' } });
     expect(db.user.updateMany).not.toHaveBeenCalled();
     expect(db.user.update).not.toHaveBeenCalled();
   });
@@ -143,12 +144,52 @@ describe('PUT /api/members/:id/chatId', () => {
     const locks = async (current: string, next: string) => {
       tx.$executeRaw.mockClear();
       db.user.findMany.mockResolvedValue([{ ...ALICE, matrixChatId: current }]);
+      tx.$queryRaw.mockResolvedValue([{ matrix_chat_id: current }]);
       await putChatId(ALICE.email, { chatId: next });
       return tx.$executeRaw.mock.calls.map((call) => call[1]);
     };
     expect(await locks('@y:matrix.example.test', '@x:matrix.example.test')).toEqual(['@x:matrix.example.test', '@y:matrix.example.test']);
     expect(await locks('@x:matrix.example.test', '@y:matrix.example.test')).toEqual(['@x:matrix.example.test', '@y:matrix.example.test']);
     expect(await locks('@x:matrix.example.test', '@x:matrix.example.test')).toEqual(['@x:matrix.example.test']);
+  });
+
+  it('reads the account row FOR UPDATE after the locks, and starts again with a fresh look when the account moved meanwhile', async () => {
+    db.user.findMany.mockResolvedValue([ALICE]);
+    // First look says the account holds nothing; once its row is locked it holds @moved. The lock keys were taken for the wrong ids: end and retry.
+    tx.$queryRaw.mockResolvedValueOnce([{ matrix_chat_id: '@moved:matrix.example.test' }]);
+    db.user.findUnique.mockResolvedValueOnce({ ...ALICE, matrixChatId: '@moved:matrix.example.test' });
+    tx.$queryRaw.mockResolvedValueOnce([{ matrix_chat_id: '@moved:matrix.example.test' }]);
+
+    const response = await putChatId(ALICE.email, { chatId: '@alice:matrix.example.test' });
+
+    expect(response.status).toBe(200);
+    expect(db.$transaction).toHaveBeenCalledTimes(2);
+    expect(String(tx.$queryRaw.mock.calls[0][0].join(' '))).toContain('FOR UPDATE');
+    // Nothing was written by the first, stale try; the second took both ids it needed (sorted) and wrote once.
+    expect(db.user.update).toHaveBeenCalledTimes(1);
+    expect(db.user.update).toHaveBeenCalledWith({ where: { id: 'id-alice' }, data: { matrixChatId: '@alice:matrix.example.test', matrixChatVerifiedAt: null, matrixChatVerifiedId: null } });
+  });
+
+  it('retries a transaction Postgres aborted for a deadlock, a few times, and then answers 503 with a retry hint', async () => {
+    db.user.findMany.mockResolvedValue([ALICE]);
+    const deadlock = Object.assign(new Error('Transaction failed due to a write conflict or a deadlock. Please retry your transaction'), { code: 'P2034' });
+    db.$transaction.mockRejectedValueOnce(deadlock);
+    expect((await putChatId(ALICE.email, { chatId: '@alice:matrix.example.test' })).status).toBe(200);
+    expect(db.$transaction).toHaveBeenCalledTimes(2);
+
+    db.$transaction.mockReset();
+    db.$transaction.mockRejectedValue(deadlock);
+    const busy = await putChatId(ALICE.email, { chatId: '@alice:matrix.example.test' });
+    expect(busy.status).toBe(503);
+    expect(busy.headers.get('Retry-After')).toBe('1');
+    expect(db.$transaction).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not hide a failure that is not a deadlock', async () => {
+    db.user.findMany.mockResolvedValue([ALICE]);
+    db.$transaction.mockRejectedValueOnce(new Error('connection lost'));
+    expect((await putChatId(ALICE.email, { chatId: '@alice:matrix.example.test' })).status).toBe(500);
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
   });
 
   it('leaves an existing stamp alone when an unsigned request repeats the id on file', async () => {

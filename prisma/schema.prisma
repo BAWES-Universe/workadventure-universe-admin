@@ -16,6 +16,9 @@ model User {
   matrixChatId String?  @map("matrix_chat_id") // Matrix ID: "@user:matrix.org"
   // When the game last checked that id with the Matrix server (set with it by PUT /api/members/:id/chatId). Empty for a link saved before this existed.
   matrixChatVerifiedAt DateTime? @map("matrix_chat_verified_at")
+  // The Matrix id that check vouched for. A stamp counts only while it equals matrixChatId, so a stamp left behind by a write that changed the id
+  // (an older Orbit, a racing request) never vouches for a different address.
+  matrixChatVerifiedId String? @map("matrix_chat_verified_id")
   // The companion they wear now, in every world (null = none). Changed only by their own pick.
   companionTextureId String? @map("companion_texture_id")
   lastIpAddress String? @map("last_ip_address") // Last known IP address

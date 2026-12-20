@@ -25,13 +25,15 @@ const request = (data: object = {}, key: string = token) => new NextRequest('htt
   method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(data),
 });
 const post = async (input = {}) => (await goals(request({ ...ask, ...input }), context)).json();
-const previous = { BOT_SERVICE_TOKEN: process.env.BOT_SERVICE_TOKEN, SUPER_ADMINS: process.env.SUPER_ADMINS };
+const previous = { BOT_SERVICE_TOKEN: process.env.BOT_SERVICE_TOKEN, SUPER_ADMINS: process.env.SUPER_ADMINS, CHAT_LINK_PROOF_SECRET: process.env.CHAT_LINK_PROOF_SECRET };
 
 run('A question about a held goal', () => {
   beforeAll(async () => {
     process.env.BOT_SERVICE_TOKEN = token;
     process.env.SUPER_ADMINS = '';
-    await prisma.user.create({ data: { id: personId, uuid: personId, email, matrixChatId: matrixUserId, matrixChatVerifiedAt: new Date() }, select: { id: true } });
+    // The admin answer reports the proof setup: start from no secret whatever the developer's environment holds.
+    delete process.env.CHAT_LINK_PROOF_SECRET;
+    await prisma.user.create({ data: { id: personId, uuid: personId, email, matrixChatId: matrixUserId, matrixChatVerifiedAt: new Date(), matrixChatVerifiedId: matrixUserId }, select: { id: true } });
     await prisma.bot.create({ data: { id: botId, ownerId: personId, name: 'Fig' }, select: { id: true } });
     await prisma.brickItem.create({
       data: {

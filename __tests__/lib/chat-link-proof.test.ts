@@ -12,6 +12,16 @@ const signed = (over: Partial<{ identifier: string; chatId: string; issuedAt: st
 const valid = (input: Parameters<typeof chatLinkProofIsValid>[0], secret: string | undefined = SECRET, now = NOW) => chatLinkProofIsValid(input, secret, now);
 
 describe('the chat-link proof', () => {
+  const previousSecret = process.env.CHAT_LINK_PROOF_SECRET;
+  // Each test starts with no secret in the environment (whatever the developer has set) and leaves the environment as it found it.
+  beforeEach(() => {
+    delete process.env.CHAT_LINK_PROOF_SECRET;
+  });
+  afterEach(() => {
+    if (previousSecret === undefined) delete process.env.CHAT_LINK_PROOF_SECRET;
+    else process.env.CHAT_LINK_PROOF_SECRET = previousSecret;
+  });
+
   it('has the documented string to sign and a known answer', () => {
     expect(chatLinkSigningString('m', '@a:b', '1')).toBe('chat-link-v1\nm\n@a:b\n1');
     // A fixed vector the game's own test can check against: HMAC-SHA256, hex
@@ -57,10 +67,13 @@ describe('the chat-link proof', () => {
     expect(valid({ identifier: 'member-uuid-1', chatId: '@alice:matrix.example.test', issuedAt, signature: forged })).toBe(false);
   });
 
-  it('names why nothing can be verified, as a code and never the value', () => {
+  it('names why nothing can be verified, as a code and never the value (and reads the environment when given no secret)', () => {
+    expect(chatLinkProofSetup()).toBe('proof_secret_missing');
     expect(chatLinkProofSetup(undefined)).toBe('proof_secret_missing');
     expect(chatLinkProofSetup('')).toBe('proof_secret_missing');
     expect(chatLinkProofSetup('x'.repeat(MIN_SECRET_LENGTH - 1))).toBe('proof_secret_too_short');
     expect(chatLinkProofSetup('x'.repeat(MIN_SECRET_LENGTH))).toBeNull();
+    process.env.CHAT_LINK_PROOF_SECRET = SECRET;
+    expect(chatLinkProofSetup()).toBeNull();
   });
 });

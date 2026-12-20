@@ -37,7 +37,7 @@ async function world(over: { user?: object; bot?: object; item?: object } = {}):
   people.push(ownerId);
   bots.push(botId);
   items.push(itemId);
-  await prisma.user.create({ data: { id: ownerId, uuid: ownerId, email: `${ownerId}@example.test`, matrixChatId: matrixUserId, matrixChatVerifiedAt: new Date(), ...over.user }, select: { id: true } });
+  await prisma.user.create({ data: { id: ownerId, uuid: ownerId, email: `${ownerId}@example.test`, matrixChatId: matrixUserId, matrixChatVerifiedAt: new Date(), matrixChatVerifiedId: matrixUserId, ...over.user }, select: { id: true } });
   await prisma.bot.create({ data: { id: botId, ownerId, name: 'Fig', ...over.bot }, select: { id: true } });
   await prisma.brickItem.create({
     data: { id: itemId, botId, ownerId, kind: 'watch', words: 'Private words', cadence: {}, timeZone: 'UTC', heldSince, nextDueAt: new Date(Date.now() + 3_600_000), ...over.item },
@@ -93,6 +93,29 @@ run('Goal-share request guards', () => {
       const w = await world();
       expect(await ask(w)).toEqual({ status: 'held', canRaiseGoalsShare: false, asked: true, created: true });
       expect(await rowsOf(w)).toHaveLength(1);
+    });
+
+    it('judges the due time after the wait for the check\u2019s row, not before it (CodeRabbit on #1189 round 6, row 5)', async () => {
+      const w = await world();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let locked!: () => void;
+      const hasLock = new Promise<void>((resolve) => { locked = resolve; });
+      const blocker = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM brick_items WHERE id = ${w.itemId} FOR UPDATE`;
+        locked();
+        await held;
+        // Due soon (still ahead of the clock the asker read before it began waiting), and gone by the time it gets the row
+        await tx.$executeRaw`UPDATE brick_items SET next_due_at = ${new Date(Date.now() + 300)} WHERE id = ${w.itemId}`;
+        await new Promise((resolve) => setTimeout(resolve, 700));
+      });
+      await hasLock;
+      const asked = ask(w);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      release();
+      await blocker;
+      expect(await asked).toEqual({ status: 'not_held' });
+      expect(await rowsOf(w)).toHaveLength(0);
     });
 
     it('refuses when the Brick changed owner: the owner given no longer owns it', async () => {
@@ -286,7 +309,7 @@ run('Goal-share request guards', () => {
       expect(await mine(w)).toEqual([]);
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null, claimedAt: null });
       const relinked = `@again-${w.ownerId}:example.test`;
-      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked } });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked, matrixChatVerifiedId: relinked } });
       // Never through the old link: the claim carries the link the owner has now
       expect(await mine(w)).toEqual([claimOf(w, q, { matrixUserId: relinked })]);
     });
@@ -370,7 +393,7 @@ run('Goal-share request guards', () => {
     it('records a send that really happened to the claimed address although the owner relinked afterwards, and never hands the answer out again (CodeRabbit on #1189 round 5, row 6)', async () => {
       const { w, q, claim } = await claimed();
       const moved = `@moved-${w.ownerId}:example.test`;
-      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: moved } });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: moved, matrixChatVerifiedId: moved } });
       // The check before a send would now refuse (the link moved), but a send that was already made is recorded, with its event and without the words.
       expect(await replyStillDeliverable(sent(claim))).toBe(false);
       expect(await (await post({ told: q.id, ...dest(claim), eventId: EVENT })).json()).toEqual({ ok: true });
@@ -382,7 +405,7 @@ run('Goal-share request guards', () => {
     it('still refuses a confirmation that names another address than the claim stored, even for the owner\u2019s current link', async () => {
       const { w, q, claim } = await claimed();
       const moved = `@moved-${w.ownerId}:example.test`;
-      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: moved } });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: moved, matrixChatVerifiedId: moved } });
       expect(await confirmReply({ ...sent(claim), matrixUserId: moved }, EVENT)).toBe('refused');
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null });
       await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
@@ -488,7 +511,7 @@ run('Goal-share request guards', () => {
       const q = await answered(w);
       expect(await mine(w)).toEqual([]);
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null, retiredAt: null, claimedAt: null });
-      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatVerifiedAt: new Date() } });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatVerifiedAt: new Date(), matrixChatVerifiedId: w.matrixUserId } });
       expect(await mine(w)).toEqual([claimOf(w, q)]);
     });
 
@@ -500,6 +523,28 @@ run('Goal-share request guards', () => {
       await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatVerifiedAt: null } });
       expect(await replyStillDeliverable(sent(claim))).toBe(false);
       expect(await (await post({ check: q.id, ...dest(claim) })).json()).toEqual({ ok: false });
+    });
+  });
+
+  describe('a stamp counts only for the address it vouches for (CodeRabbit on #1189 round 6, rows 4, 7 and 8)', () => {
+    it('keeps the answer and claims nothing while the stamp vouches for another address than the link now, then tells it once the game vouches for this one', async () => {
+      // What a racing request, or an older Orbit that replaced the id without clearing the stamp, leaves behind
+      const w = await world({ user: { matrixChatVerifiedId: '@someone-elses-before:example.test' } });
+      const q = await answered(w);
+      expect(await mine(w)).toEqual([]);
+      expect(await pendingRequests().then((rows) => rows.filter((r) => r.personId === w.ownerId))).toEqual([expect.objectContaining({ answered: true, waiting: 'chat_link' })]);
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', claimedAt: null });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatVerifiedId: w.matrixUserId } });
+      expect(await mine(w)).toEqual([claimOf(w, q)]);
+    });
+
+    it('refuses the send when an older Orbit replaced the address after the claim and left the stamp as it was', async () => {
+      const w = await world();
+      await answered(w);
+      const [claim] = await mine(w);
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: `@replaced-${w.ownerId}:example.test` } });
+      expect(await replyStillDeliverable(sent(claim))).toBe(false);
+      expect(await replyStillDeliverable({ ...sent(claim), matrixUserId: `@replaced-${w.ownerId}:example.test` })).toBe(false);
     });
   });
 
@@ -687,7 +732,7 @@ run('Goal-share request guards', () => {
       const [claim] = await mine(w);
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ claimedMatrixId: w.matrixUserId });
       const relinked = `@again-${w.ownerId}:example.test`;
-      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked, matrixChatVerifiedAt: new Date() } });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked, matrixChatVerifiedAt: new Date(), matrixChatVerifiedId: relinked } });
       // The original lease with the replacement address: refused, though the owner's current link is that address
       expect(await replyStillDeliverable({ ...sent(claim), matrixUserId: relinked })).toBe(false);
       expect(await confirmReply({ ...sent(claim), matrixUserId: relinked }, EVENT)).toBe('refused');
@@ -700,7 +745,7 @@ run('Goal-share request guards', () => {
       const [claim] = await mine(w);
       expect(await confirmReply(sent(claim), EVENT)).toBe('told');
       const relinked = `@again-${w.ownerId}:example.test`;
-      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked } });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked, matrixChatVerifiedId: relinked } });
       expect(await confirmReply({ ...sent(claim), matrixUserId: relinked }, EVENT)).toBe('refused');
       expect(await confirmReply({ ...sent(claim), matrixUserId: '@someone:example.test' }, EVENT)).toBe('refused');
       expect(q.id).toBe(claim.id);
@@ -711,7 +756,7 @@ run('Goal-share request guards', () => {
       const q = await answered(w);
       const [first] = await mine(w);
       const relinked = `@again-${w.ownerId}:example.test`;
-      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked } });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked, matrixChatVerifiedId: relinked } });
       await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
       const [second] = await mine(w);
       expect(second).toEqual(claimOf(w, q, { matrixUserId: relinked }));
@@ -882,6 +927,31 @@ run('Goal-share request guards', () => {
       await other;
       expect((await request).status).toBe(200);
       expect(await linkOf(mover.ownerId)).toEqual({ matrixChatId: target, matrixChatVerifiedAt: expect.any(Date) });
+    });
+
+    it('reads the account row after locking it: a signed save that commits first is seen, and an unsigned save of the old id leaves no stamp behind (CodeRabbit on #1189 round 6, row 4)', async () => {
+      const u = await world({ user: { matrixChatVerifiedAt: null, matrixChatVerifiedId: null } });
+      const other = `@signed-${u.ownerId}:example.test`;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let locked!: () => void;
+      const hasLock = new Promise<void>((resolve) => { locked = resolve; });
+      const blocker = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${u.ownerId} FOR UPDATE`;
+        locked();
+        await held;
+        // A signed save for another id commits while the unsigned save for the id on file waits for the row
+        await tx.$executeRaw`UPDATE users SET matrix_chat_id = ${other}, matrix_chat_verified_at = now(), matrix_chat_verified_id = ${other} WHERE id = ${u.ownerId}`;
+      });
+      await hasLock;
+      let done = false;
+      const request = put(u.ownerId, u.matrixUserId).then((res) => { done = true; return res; });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(done).toBe(false);
+      release();
+      await blocker;
+      expect((await request).status).toBe(200);
+      expect(await prisma.user.findUnique({ where: { id: u.ownerId }, select: { matrixChatId: true, matrixChatVerifiedAt: true, matrixChatVerifiedId: true } })).toEqual({ matrixChatId: u.matrixUserId, matrixChatVerifiedAt: null, matrixChatVerifiedId: null });
     });
 
     it('two accounts swapping Matrix ids at the same time both get an answer, and neither id ends up held twice', async () => {
