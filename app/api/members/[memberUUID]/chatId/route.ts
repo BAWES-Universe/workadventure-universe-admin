@@ -69,11 +69,11 @@ export async function PUT(
     await prisma.$transaction([
       prisma.user.updateMany({
         where: { matrixChatId: chatId, id: { not: user.id } },
-        data: { matrixChatId: null },
+        data: { matrixChatId: null, matrixChatVerifiedAt: null },
       }),
       prisma.user.update({
         where: { id: user.id },
-        data: { matrixChatId: chatId },
+        data: { matrixChatId: chatId, matrixChatVerifiedAt: new Date() },
       }),
     ]);
     

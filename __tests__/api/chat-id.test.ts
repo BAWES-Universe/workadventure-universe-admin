@@ -72,11 +72,11 @@ describe('PUT /api/members/:id/chatId', () => {
     expect(db.$transaction).toHaveBeenCalledTimes(1);
     expect(db.user.updateMany).toHaveBeenCalledWith({
       where: { matrixChatId: '@alice:matrix.example.test', id: { not: 'id-alice' } },
-      data: { matrixChatId: null },
+      data: { matrixChatId: null, matrixChatVerifiedAt: null },
     });
     expect(db.user.update).toHaveBeenCalledWith({
       where: { id: 'id-alice' },
-      data: { matrixChatId: '@alice:matrix.example.test' },
+      data: { matrixChatId: '@alice:matrix.example.test', matrixChatVerifiedAt: expect.any(Date) },
     });
   });
 

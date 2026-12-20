@@ -30,7 +30,7 @@ async function world(over: { user?: object; bot?: object; item?: object } = {}):
   people.push(ownerId);
   bots.push(botId);
   items.push(itemId);
-  await prisma.user.create({ data: { id: ownerId, uuid: ownerId, email: `${ownerId}@example.test`, matrixChatId: matrixUserId, ...over.user }, select: { id: true } });
+  await prisma.user.create({ data: { id: ownerId, uuid: ownerId, email: `${ownerId}@example.test`, matrixChatId: matrixUserId, matrixChatVerifiedAt: new Date(), ...over.user }, select: { id: true } });
   await prisma.bot.create({ data: { id: botId, ownerId, name: 'Fig', ...over.bot }, select: { id: true } });
   await prisma.brickItem.create({
     data: { id: itemId, botId, ownerId, kind: 'watch', words: 'Private words', cadence: {}, timeZone: 'UTC', heldSince, nextDueAt: new Date(Date.now() + 3_600_000), ...over.item },
@@ -40,7 +40,10 @@ async function world(over: { user?: object; bot?: object; item?: object } = {}):
 }
 
 /** What a deleted Brick looks like (the database requires all three together). */
-const gone = () => ({ deletedAt: new Date(), goneAt: new Date(), enabled: false });
+const gone = () => ({ deletedAt: new Date(Date.now() - 86_400_000), goneAt: new Date(Date.now() - 1_000), enabled: false });
+/** A deletion the owner can still Undo (the Undo days are not over). */
+const deleting = () => ({ deletedAt: new Date(), goneAt: new Date(Date.now() + 86_400_000), enabledBeforeDelete: true, enabled: false });
+const undone = () => ({ deletedAt: null, goneAt: null, enabledBeforeDelete: null, enabled: true });
 const ask = (w: World, over: Record<string, unknown> = {}) =>
   goalRequest(w.botId, w.ownerId, { personId: w.ownerId, itemId: w.itemId, waitId: w.heldSince.toISOString(), action: 'ask', ...over } as Parameters<typeof goalRequest>[2]);
 const rowsOf = (w: World) => prisma.goalShareRequest.findMany({ where: { itemId: w.itemId } });
@@ -225,7 +228,7 @@ run('Goal-share request guards', () => {
       const q = await answered(w);
       await change(w);
       expect(await mine(w)).toEqual([]);
-      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, toldAt: expect.any(Date), answeredAt: expect.any(Date) });
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, toldAt: null, retiredAt: expect.any(Date), answeredAt: expect.any(Date) });
       // Still one question for this pause: the unique key and the "asked" flag see it
       expect(await rowsOf(w)).toHaveLength(1);
     });
@@ -455,7 +458,89 @@ run('Goal-share request guards', () => {
       expect(await confirmReply(sent(claim), EVENT)).toBe('refused');
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.' });
       await mine(w);
-      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, toldAt: expect.any(Date) });
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, toldAt: null, retiredAt: expect.any(Date) });
+    });
+  });
+
+  describe('a link nobody has checked is not a reply address (CodeRabbit on #1189 round 3, Major)', () => {
+    it('keeps the answer and claims nothing while the link has no check stamp, then tells it once the game vouches for the link', async () => {
+      const w = await world({ user: { matrixChatVerifiedAt: null } });
+      const q = await answered(w);
+      expect(await mine(w)).toEqual([]);
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null, retiredAt: null, claimedAt: null });
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatVerifiedAt: new Date() } });
+      expect(await mine(w)).toEqual([claimOf(w, q)]);
+    });
+
+    it('refuses the send when the stamp is gone after the claim, and when the link is taken off the owner', async () => {
+      const w = await world();
+      const q = await answered(w);
+      const [claim] = await mine(w);
+      expect(await replyStillDeliverable(sent(claim))).toBe(true);
+      await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatVerifiedAt: null } });
+      expect(await replyStillDeliverable(sent(claim))).toBe(false);
+      expect(await (await post({ check: q.id, ...dest(claim) })).json()).toEqual({ ok: false });
+    });
+  });
+
+  describe('a Brick whose deletion can still be Undone keeps its answer (CodeRabbit on #1189 round 3, Minor)', () => {
+    it('keeps the words while Undo is possible, tells them after Undo, and retires them once the deletion is final', async () => {
+      const w = await world();
+      const q = await answered(w);
+      await prisma.bot.update({ where: { id: w.botId }, data: deleting() });
+      expect(await mine(w)).toEqual([]);
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null, retiredAt: null });
+      await prisma.bot.update({ where: { id: w.botId }, data: undone() });
+      expect(await mine(w)).toEqual([claimOf(w, q)]);
+
+      const f = await world();
+      const row = await answered(f);
+      await prisma.bot.update({ where: { id: f.botId }, data: deleting() });
+      await mine(f);
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: row.id } })).toMatchObject({ body: 'We saw it.', retiredAt: null });
+      await prisma.bot.update({ where: { id: f.botId }, data: { goneAt: new Date(Date.now() - 1_000) } });
+      await mine(f);
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: row.id } })).toMatchObject({ body: null, toldAt: null, retiredAt: expect.any(Date) });
+    });
+  });
+
+  describe('a confirmation tells a recorded send from a retired reply (CodeRabbit on #1189 round 3, Minor)', () => {
+    it('does not call a retired reply told, and records no send or event for it', async () => {
+      const w = await world();
+      const q = await answered(w);
+      const [claim] = await mine(w);
+      // Game sent, then the Brick's deletion became final and a poll retired the reply before Game reported the event
+      await prisma.bot.update({ where: { id: w.botId }, data: gone() });
+      await mine(w);
+      expect(await confirmReply(sent(claim), EVENT)).toBe('retired');
+      expect(await (await post({ told: q.id, ...dest(claim), eventId: EVENT })).json()).toEqual({ ok: false });
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, toldAt: null, toldEventId: null, retiredAt: expect.any(Date) });
+    });
+
+    it('never claims, checks or confirms a row marked retired, even if it still looks deliverable', async () => {
+      const w = await world();
+      const lease = new Date(Date.now() - 60_000);
+      const q = await answered(w, { retiredAt: new Date(), claimedAt: lease });
+      const unclaimed = await world();
+      await answered(unclaimed, { retiredAt: new Date() });
+      expect(await mine(unclaimed)).toEqual([]);
+      expect(await mine(w)).toEqual([]);
+      const claim = { id: q.id, ownerId: w.ownerId, matrixUserId: w.matrixUserId, lease: lease.toISOString() };
+      expect(await replyStillDeliverable(claim)).toBe(false);
+      expect(await confirmReply(claim, EVENT)).toBe('retired');
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ toldAt: null, toldEventId: null });
+    });
+
+    it('answers a repeat of a recorded confirmation as told, but only for the same claim and event', async () => {
+      const w = await world();
+      const q = await answered(w);
+      const [claim] = await mine(w);
+      expect(await confirmReply(sent(claim), EVENT)).toBe('told');
+      expect(await confirmReply(sent(claim), EVENT)).toBe('told');
+      expect(await confirmReply(sent(claim), '$another-event:example.test')).toBe('refused');
+      expect(await confirmReply({ ...sent(claim), lease: new Date(0).toISOString() }, EVENT)).toBe('refused');
+      expect(await confirmReply({ ...sent(claim), ownerId: (await world()).ownerId }, EVENT)).toBe('refused');
+      expect(q.id).toBe(claim.id);
     });
   });
 });

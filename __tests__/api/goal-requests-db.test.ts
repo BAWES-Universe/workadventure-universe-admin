@@ -31,7 +31,7 @@ run('A question about a held goal', () => {
   beforeAll(async () => {
     process.env.BOT_SERVICE_TOKEN = token;
     process.env.SUPER_ADMINS = '';
-    await prisma.user.create({ data: { id: personId, uuid: personId, email, matrixChatId: matrixUserId }, select: { id: true } });
+    await prisma.user.create({ data: { id: personId, uuid: personId, email, matrixChatId: matrixUserId, matrixChatVerifiedAt: new Date() }, select: { id: true } });
     await prisma.bot.create({ data: { id: botId, ownerId: personId, name: 'Fig' }, select: { id: true } });
     await prisma.brickItem.create({
       data: {

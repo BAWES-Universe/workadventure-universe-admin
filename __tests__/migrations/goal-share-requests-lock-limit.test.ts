@@ -5,7 +5,7 @@ import { join } from 'path';
  * Migration 20261219203000_goal_share_requests (the "Ask for more" queue of a paused check). It creates one table whose foreign key points at
  * `brick_items`, the table every check and reminder writes to: the foreign key takes a SHARE ROW EXCLUSIVE lock on it, so without a limit a long
  * transaction there makes the deploy wait with no end while every new write to `brick_items` queues behind it. It therefore runs in one
- * transaction with `SET LOCAL lock_timeout = '5s'` before its first statement, as migrations 247 to 251 do. It alters no table that exists. No database needed.
+ * transaction with `SET LOCAL lock_timeout = '5s'` before its first statement, as migrations 247 to 251 do. Its one change to an existing table is a nullable column on `users` (a metadata-only change in Postgres 16), inside the same limit. No database needed.
  */
 const NAME = '20261219203000_goal_share_requests';
 const sql = readFileSync(join(process.cwd(), 'prisma/migrations', NAME, 'migration.sql'), 'utf8');
@@ -54,8 +54,8 @@ describe(`migration ${NAME} lock limit`, () => {
     expect(locking.some((statement) => /^CREATE UNIQUE INDEX "goal_share_requests_item_id_held_since_key"/.test(statement))).toBe(true);
   });
 
-  it('creates only its own table and indexes, and alters no table that is already in use', () => {
-    expect(statementsOf(sql).filter((statement) => /^ALTER\b/i.test(statement))).toEqual([]);
+  it('creates its own table and indexes, and changes no table that is already in use except one nullable column on users, inside the limit', () => {
+    expect(statementsOf(sql).filter((statement) => /^ALTER\b/i.test(statement))).toEqual(['ALTER TABLE "users" ADD COLUMN "matrix_chat_verified_at" TIMESTAMP(3);']);
     const created = statementsOf(sql).filter((statement) => /^CREATE\b/i.test(statement)).map((statement) => statement.match(/^CREATE (?:UNIQUE )?(?:TABLE|INDEX) "[a-z_]+"/)?.[0]);
     expect(created).toEqual([
       'CREATE TABLE "goal_share_requests"',

@@ -14,6 +14,8 @@ model User {
   email        String?  @unique
   name         String?
   matrixChatId String?  @map("matrix_chat_id") // Matrix ID: "@user:matrix.org"
+  // When the game last checked that id with the Matrix server (set with it by PUT /api/members/:id/chatId). Empty for a link saved before this existed.
+  matrixChatVerifiedAt DateTime? @map("matrix_chat_verified_at")
   // The companion they wear now, in every world (null = none). Changed only by their own pick.
   companionTextureId String? @map("companion_texture_id")
   lastIpAddress String? @map("last_ip_address") // Last known IP address
@@ -5415,6 +5417,8 @@ model GoalShareRequest {
   toldAt     DateTime? @map("told_at")
   // The Matrix event the reply went out as, kept when it is confirmed (an id, never the words)
   toldEventId String?  @map("told_event_id")
+  // Set when the words were cleared because the reply can never be told (never set together with toldAt)
+  retiredAt   DateTime? @map("retired_at")
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
 
