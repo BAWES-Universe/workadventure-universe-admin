@@ -6,6 +6,7 @@ import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { retryOnDeadlock } from '@/lib/deadlock';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
@@ -1425,7 +1426,10 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
   const who = await whoIsLooking(artifact, viewer);
   requireOpen(artifact, who, ctx.now);
   requireOwner(artifact, who);
-  const keys = await prisma.$transaction(async (tx) => {
+  // The deletion holds the page's row and its item's lock, then updates the pages that are copies of it; a collection that selects the page and
+  // one of those copies takes their rows in the other order. The database ends one of the two in a deadlock: when it is this one, nothing was
+  // written, and the whole deletion is made again (a few times at most).
+  const keys = await retryOnDeadlock(() => prisma.$transaction(async (tx) => {
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
     const versions = await tx.artifactVersion.findMany({ where: { artifactId: artifact.id } });
@@ -1433,7 +1437,7 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
     await retireDiscoverOf(tx, { kind: 'artifact', id: artifact.id }, ctx.now);
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
     return keysOf(versions);
-  });
+  }));
   await removeFiles(ctx, keys);
   return { deleted: true };
 }

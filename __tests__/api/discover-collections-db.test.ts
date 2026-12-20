@@ -9,6 +9,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { acceptCheckResult, reconcileDiscover, setOnDiscover, type ItemRef } from '@/lib/discover';
 import { createBrick } from '@/lib/brick-create';
+import { deleteArtifact } from '@/lib/artifact-service';
 import { acceptCollectionCheck, collectionCheckSubject, COLLECTION_SIZE, MAX_COLLECTIONS } from '@/lib/discover-collections';
 import { handle } from '@/lib/discover-makers';
 import { POST as collectionRoute } from '@/app/api/collections/route';
@@ -32,6 +33,12 @@ it('changes only the trigger function in migration 253, so it needs no lock wind
   expect(sql).toMatch(/^CREATE OR REPLACE FUNCTION "remove_discover_galleries"\(\)/);
   expect(sql.match(/\b(ALTER|DROP|INSERT|UPDATE)\b/g)).toBeNull();
   expect(sql).toContain('AND NOT "curated"');
+});
+
+it('states in the release guide that an Orbit from before 253 still hides a public curated shelf of a banned or deleted creator', () => {
+  const guide = readFileSync('docs/RELEASE-0.5.0-MIGRATIONS.md', 'utf8');
+  expect(guide).toContain('filters every collection by its owner\'s account, curated shelves too');
+  expect(guide).toContain('**in the public state** whose recorded creator is banned or deleted is hidden from visitors');
 });
 
 it('keeps one full Discover page, with a database guard on positions', () => {
@@ -390,15 +397,33 @@ run('Discover collections and makers', () => {
     await answer(collection({ action: 'replace', id, ...ref(a), version: 2 }, author));
     expect((await answer(collection({ action: 'publish', id }, author))).collection.state).toBe('checking');
     expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(a) } } })).version).toBe(2);
-    // A save made before the item had any listing takes the first listing that is there.
+    // A save made before the item had any listing takes the first listing that is there, when it is the version that was saved (the latest, 2).
     const early = await page(author, false);
     const other = await createFor(author);
     await answer(collection({ action: 'add', id: other, ...ref(early) }, author));
     expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: other } })).listingId).toBeNull();
-    await prisma.artifact.update({ where: { id: early }, data: { openScope: 'link', publishedVersion: 1, publishedTitle: 'Now public' } });
+    await prisma.artifact.update({ where: { id: early }, data: { openScope: 'link', publishedVersion: 2, publishedTitle: 'Now public' } });
     await list({ kind: 'artifact', id: early }, author);
     expect((await answer(collection({ action: 'publish', id: other }, author))).collection.state).toBe('checking');
     expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: other } })).listingId).not.toBeNull();
+  });
+
+  it('keeps the draft version the owner saved: publishing never swaps it for the listed version, and an explicit choice works', async () => {
+    const author = await makePerson('Dana');
+    const id = await createFor(author), pageId = await page(author);
+    // Version 1 is listed; the owner saves their draft version 2, which has no listing.
+    await answer(collection({ action: 'add', id, ...ref(pageId), version: 2 }, author));
+    const saved = () => prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } });
+    expect(await saved()).toMatchObject({ version: 2, listingId: null });
+    await answer(collection({ action: 'publish', id }, author), 409);
+    expect(await saved()).toMatchObject({ version: 2, listingId: null });
+    expect((await prisma.discoverCollection.findUniqueOrThrow({ where: { id } })).state).toBe('private');
+    // Choosing the listed version is an explicit step, and then publishing works.
+    await answer(collection({ action: 'remove', id, ...ref(pageId) }, author));
+    await answer(collection({ action: 'add', id, ...ref(pageId), version: 1 }, author));
+    expect((await answer(collection({ action: 'publish', id }, author))).collection.state).toBe('checking');
+    expect(await saved()).toMatchObject({ version: 1 });
+    expect((await saved()).listingId).not.toBeNull();
   });
 
   /**
@@ -477,37 +502,82 @@ run('Discover collections and makers', () => {
     expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).version).toBe(1);
   });
 
-  it('makes the edit again when it is the one the database ends in a deadlock with a legacy copy\u2019s deletion', async () => {
-    const id = await create(), copy = await page(sara), original = await page(sara);
+  const deadlocks = async () => Number((await prisma.$queryRaw<{ n: bigint }[]>`SELECT deadlocks AS n FROM pg_stat_database WHERE datname = current_database()`)[0].n);
+  /** Waits until another session is blocked by the one with this backend id (false when nobody was within five seconds). */
+  async function blockedBy(pid: number) {
+    for (let i = 0; i < 200; i++) {
+      const rows = await prisma.$queryRaw<unknown[]>`
+        SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND ${pid} = ANY(pg_blocking_pids(pid))`;
+      if (rows.length) return true;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    return false;
+  }
+  /** A private collection with a page and a copy of it that an older Orbit saved (it names its source and has no list of ancestors). */
+  async function legacyCopy() {
+    const id = await create(), original = await page(sara), copy = await page(sara);
     await prisma.artifact.update({ where: { id: copy }, data: { copiedFromId: original, copyAncestors: [] } });
     await add(id, copy);
     await add(id, original);
-    const deadlocks = async () => Number((await prisma.$queryRaw<{ n: bigint }[]>`SELECT deadlocks AS n FROM pg_stat_database WHERE datname = current_database()`)[0].n);
+    return { id, original, copy };
+  }
+  // The database ends the transaction that waited LONGEST for its deadlock (the one whose deadlock_timeout runs out first). Each test lets the
+  // side it is about wait a good while before the other side asks for its second lock, so that side is the one that is ended.
+  const later400 = () => new Promise(resolve => setTimeout(resolve, 400));
+
+  it('makes the edit again when it is the one the database ends in a deadlock with a legacy copy\u2019s deletion', async () => {
+    const { id, original, copy } = await legacyCopy();
     const before = await deadlocks();
     // What retireDiscoverOf does for a page being deleted: the original's lock first, then the pages that name it as their source.
-    let done!: () => void;
-    const finish = new Promise<void>(resolve => { done = resolve; });
-    let ownPid = 0, locked!: () => void;
+    let locked!: () => void;
     const taken = new Promise<void>(resolve => { locked = resolve; });
     const deleting = prisma.$transaction(async tx => {
-      ownPid = Number((await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0].pid);
+      const pid = Number((await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0].pid);
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + original})) IS NULL AS held`;
       locked();
-      // Wait until the publication of the collection has the copy's row and waits for the original's lock; then ask for the copy's row.
-      for (let i = 0; i < 400; i++) {
-        const blocked = await tx.$queryRaw<unknown[]>`
-          SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND ${ownPid} = ANY(pg_blocking_pids(pid))`;
-        if (blocked.length) break;
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
+      // The publication holds the copy's row and waits for the original's lock; only then is the copy's row asked for.
+      expect(await blockedBy(pid)).toBe(true);
+      await later400();
       await tx.artifact.updateMany({ where: { id: copy }, data: { copyAncestors: [original] } });
-      done();
     }, { timeout: 30000 });
+    // A rejection of the deletion is looked at below, never left unhandled (and never waited for in vain).
+    const deletion = deleting.then(() => null, (error: unknown) => error);
     await taken;
     const publishing = collection({ action: 'publish', id });
-    await finish.then(() => deleting);
+    const ended = await deletion;
     const result = await answer(publishing);
+    expect(ended).toBeNull();
     expect(result.collection.state).toBe('checking');
+    expect(await deadlocks()).toBe(before + 1);
+  });
+
+  it('makes the deletion of a page again when it is the one the database ends in a deadlock with a collection that selects the page and its legacy copy', async () => {
+    const { original, copy } = await legacyCopy();
+    const before = await deadlocks();
+    // What a publication does: the copy's row first, then the original's.
+    let locked!: () => void, proceed!: () => void;
+    const taken = new Promise<void>(resolve => { locked = resolve; });
+    const go = new Promise<void>(resolve => { proceed = resolve; });
+    let pid = 0;
+    const holding = prisma.$transaction(async tx => {
+      pid = Number((await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0].pid);
+      await tx.$queryRaw`SELECT 1 AS one FROM artifacts WHERE id = ${copy} FOR SHARE`;
+      locked();
+      await go;
+      await tx.$queryRaw`SELECT 1 AS one FROM artifacts WHERE id = ${original} FOR SHARE`;
+    }, { timeout: 30000 });
+    const holder = holding.then(() => null, (error: unknown) => error);
+    await taken;
+    const viewer = { person: { signedIn: true as const, identifier: sara.uuid, name: sara.uuid }, inChat: false };
+    const deleting = deleteArtifact(original, viewer, { files: { remove: async () => undefined } as never, now: new Date() });
+    const deletion = deleting.then(value => value, (error: unknown) => error);
+    // The deletion has the original's row and waits for the copy's row (held by the publication); only then does the publication ask for the original's.
+    expect(await blockedBy(pid)).toBe(true);
+    await later400();
+    proceed();
+    expect(await holder).toBeNull();
+    expect(await deletion).toEqual({ deleted: true });
+    expect(await prisma.artifact.findUnique({ where: { id: original } })).toBeNull();
     expect(await deadlocks()).toBe(before + 1);
   });
 

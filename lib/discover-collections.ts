@@ -2,6 +2,7 @@ import type { DiscoverCollection, DiscoverCollectionEntry, Prisma } from '@prism
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { lockForSelection } from '@/lib/discover';
+import { retryOnDeadlock } from '@/lib/deadlock';
 import { activeAccount, description, GalleryError, id, invalid, signedIn, snapshot, title, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { choice, entry, key, listed, missing, privateItems, type Choice, type Selection } from './discover-selection';
 
@@ -219,6 +220,9 @@ async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, c
       next = next.map(saved => {
         const item = current.get(key(saved)) ?? failGate();
         if (saved.listingId !== null && !same(saved, item)) throw new GalleryError('changed');
+        // A save with no listing is one of two things: made before the page's first listing (the version it names is the one now listed), or a draft
+        // version the owner can open that is not listed at all. The second is not the listed version: it is never swapped for it.
+        if (saved.listingId === null && saved.version !== item.version) throw new GalleryError('changed');
         return choice(item);
       });
     }
@@ -269,29 +273,16 @@ export async function collections(viewer: Viewer, input: unknown, adminId?: stri
     return { collections: await hydrate(tx, rows, { viewer }) };
   });
   // The locks that keep a selection valid until it is written can meet another writer's locks in the opposite order (a legacy copy's deletion
-  // takes an item's lock and then updates its copies' pages, retireDiscoverOf). The database ends one of the two with a deadlock; when that is
-  // this one, nothing was written, and the whole edit (every read and check) is made again, up to three more times.
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await prisma.$transaction(async tx => {
-        const ownerId = adminId ?? await signedIn(tx, viewer);
-        if (adminId) {
-          const present = await tx.$queryRaw`SELECT id FROM users WHERE id = ${adminId} FOR KEY SHARE`;
-          if (!Array.isArray(present) || !present.length) unavailable();
-        }
-        return change(tx, ownerId, viewer, !!adminId, command);
-      });
-    } catch (error) {
-      if (attempt >= 3 || !deadlocked(error)) throw error;
-      await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+  // takes an item's lock and then updates its copies' pages, retireDiscoverOf). The database ends one of the two with a deadlock (the deletion
+  // repeats itself in the same way); when it is this one, nothing was written, and the whole edit (every read and check) is made again.
+  return retryOnDeadlock(() => prisma.$transaction(async tx => {
+    const ownerId = adminId ?? await signedIn(tx, viewer);
+    if (adminId) {
+      const present = await tx.$queryRaw`SELECT id FROM users WHERE id = ${adminId} FOR KEY SHARE`;
+      if (!Array.isArray(present) || !present.length) unavailable();
     }
-  }
-}
-
-/** PostgreSQL's 40P01 (deadlock_detected), as Prisma reports it for a transaction or a raw query. */
-function deadlocked(error: unknown): boolean {
-  const { code, meta, message } = (error ?? {}) as { code?: string; meta?: { code?: string; message?: string }; message?: string };
-  return code === 'P2034' || (code === 'P2010' && meta?.code === '40P01') || /deadlock detected/i.test(`${message ?? ''} ${meta?.message ?? ''}`);
+    return change(tx, ownerId, viewer, !!adminId, command);
+  }));
 }
 
 export function adminCollections(userId: string, input: unknown) {
