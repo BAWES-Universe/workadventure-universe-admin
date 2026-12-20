@@ -1,4 +1,4 @@
-import { chatLinkProofIsValid, chatLinkSigningString, MAX_SKEW_SECONDS, MIN_SECRET_LENGTH, signChatLink } from '@/lib/chat-link-proof';
+import { chatLinkProofIsValid, chatLinkProofSetup, chatLinkSigningString, MAX_SKEW_SECONDS, MIN_SECRET_LENGTH, signChatLink } from '@/lib/chat-link-proof';
 
 /** The signing contract for a chat link (see lib/chat-link-proof.ts). Game signs the same way; nothing here needs a database. */
 const SECRET = 'a-shared-secret-of-at-least-32-chars!!';
@@ -55,5 +55,12 @@ describe('the chat-link proof', () => {
   it('does not let a field slide into the next (a newline in the identifier cannot forge another chat id)', () => {
     const forged = signChatLink(SECRET, 'member-uuid-1\n@alice:matrix.example.test', '1766199600', '1766199600');
     expect(valid({ identifier: 'member-uuid-1', chatId: '@alice:matrix.example.test', issuedAt, signature: forged })).toBe(false);
+  });
+
+  it('names why nothing can be verified, as a code and never the value', () => {
+    expect(chatLinkProofSetup(undefined)).toBe('proof_secret_missing');
+    expect(chatLinkProofSetup('')).toBe('proof_secret_missing');
+    expect(chatLinkProofSetup('x'.repeat(MIN_SECRET_LENGTH - 1))).toBe('proof_secret_too_short');
+    expect(chatLinkProofSetup('x'.repeat(MIN_SECRET_LENGTH))).toBeNull();
   });
 });

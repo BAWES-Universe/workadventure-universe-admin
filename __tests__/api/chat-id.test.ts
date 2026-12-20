@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    user: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+    user: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn(), count: jest.fn() },
     world: { findFirst: jest.fn() },
     $transaction: jest.fn(),
   },
@@ -65,6 +65,7 @@ beforeEach(() => {
   tx.$queryRaw.mockResolvedValue([{ matrix_chat_id: null }]);
   db.$transaction.mockImplementation((work: (t: typeof tx) => Promise<unknown>) => work(tx));
   db.user.updateMany.mockResolvedValue({ count: 0 });
+  db.user.count.mockResolvedValue(0);
   db.user.update.mockImplementation(({ data }: { data: object }) => Promise.resolve({ ...ALICE, ...data }));
 });
 
@@ -108,6 +109,46 @@ describe('PUT /api/members/:id/chatId', () => {
     } finally {
       delete process.env.CHAT_LINK_PROOF_SECRET;
     }
+  });
+
+  it('answers 409 and saves nothing when an unsigned request names an id another account has had checked', async () => {
+    db.user.findMany.mockResolvedValue([ALICE]);
+    db.user.count.mockResolvedValue(1);
+
+    const response = await putChatId(ALICE.email, { chatId: '@bob:matrix.example.test' });
+
+    expect(response.status).toBe(409);
+    expect(db.user.count).toHaveBeenCalledWith({ where: { matrixChatId: '@bob:matrix.example.test', id: { not: 'id-alice' }, matrixChatVerifiedAt: { not: null } } });
+    expect(db.user.updateMany).not.toHaveBeenCalled();
+    expect(db.user.update).not.toHaveBeenCalled();
+  });
+
+  it('does not ask about checked holders for a signed request, which moves the link', async () => {
+    db.user.findMany.mockResolvedValue([ALICE]);
+    db.user.count.mockResolvedValue(1);
+    process.env.CHAT_LINK_PROOF_SECRET = 'a-shared-secret-of-at-least-32-chars!!';
+    const issuedAt = String(Math.floor(Date.now() / 1000));
+    const chatId = '@bob:matrix.example.test';
+    try {
+      const response = await putChatId(ALICE.email, { chatId }, true, { 'x-chat-link-issued-at': issuedAt, 'x-chat-link-signature': signChatLink(process.env.CHAT_LINK_PROOF_SECRET, ALICE.email, chatId, issuedAt) });
+      expect(response.status).toBe(200);
+      expect(db.user.count).not.toHaveBeenCalled();
+      expect(db.user.updateMany).toHaveBeenCalled();
+    } finally {
+      delete process.env.CHAT_LINK_PROOF_SECRET;
+    }
+  });
+
+  it('locks the new id and the id the account holds now, in sorted order whichever way the swap goes', async () => {
+    const locks = async (current: string, next: string) => {
+      tx.$executeRaw.mockClear();
+      db.user.findMany.mockResolvedValue([{ ...ALICE, matrixChatId: current }]);
+      await putChatId(ALICE.email, { chatId: next });
+      return tx.$executeRaw.mock.calls.map((call) => call[1]);
+    };
+    expect(await locks('@y:matrix.example.test', '@x:matrix.example.test')).toEqual(['@x:matrix.example.test', '@y:matrix.example.test']);
+    expect(await locks('@x:matrix.example.test', '@y:matrix.example.test')).toEqual(['@x:matrix.example.test', '@y:matrix.example.test']);
+    expect(await locks('@x:matrix.example.test', '@x:matrix.example.test')).toEqual(['@x:matrix.example.test']);
   });
 
   it('leaves an existing stamp alone when an unsigned request repeats the id on file', async () => {

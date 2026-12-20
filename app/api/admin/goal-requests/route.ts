@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
+import { chatLinkProofSetup } from '@/lib/chat-link-proof';
 import { answerRequest, pendingRequests } from '@/lib/goal-requests';
 
 export const runtime = 'nodejs';
@@ -11,7 +12,8 @@ const send = (data: unknown, status = 200) => NextResponse.json(data, { status, 
 /** Same authority as /api/admin/bot-limits. Team replies do not change the share or grant anything. */
 export async function GET(request: NextRequest) {
   if (!(await getSessionUser(request))?.isSuperAdmin) return send({ error: 'Forbidden' }, 403);
-  return send({ requests: await pendingRequests() });
+  // `setup` is a machine code (no screen yet): null, or why no chat link can be verified on this Orbit (see chatLinkProofSetup).
+  return send({ requests: await pendingRequests(), setup: chatLinkProofSetup() });
 }
 
 export async function POST(request: NextRequest) {
@@ -22,5 +24,5 @@ export async function POST(request: NextRequest) {
   const taken = await answerRequest(read.data.id, read.data.body);
   if (!taken) return send({ error: 'Request is no longer open.' }, 409);
   // `waiting` is a code: null (nothing stops it, Game tells it on its next poll), chat_link, brick_undo or switched_off. The answer is kept either way.
-  return send({ queued: true, waiting: taken.waiting });
+  return send({ queued: true, waiting: taken.waiting, setup: chatLinkProofSetup() });
 }

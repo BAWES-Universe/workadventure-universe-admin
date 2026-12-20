@@ -87,10 +87,19 @@ export async function PUT(
       signature: request.headers.get(CHAT_LINK_SIGNATURE_HEADER),
     });
     // Two requests for the same Matrix id on different accounts must not both pass the "nobody else holds it" step before either has written (each
-    // would see no holder, and no unique index backs this column). A transaction-scoped advisory lock on the Matrix id makes the second wait for the
-    // first to commit, and then take the id off it: the last request to commit holds the link alone. The lock is released with the transaction.
-    await prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${chatId}, 0))`;
+    // would see no holder, and no unique index backs this column). Transaction-scoped advisory locks on the Matrix ids make the second wait for the
+    // first to commit, and then take the id off it: the last request to commit holds the link alone. Both the new id and the id the account holds
+    // now are locked, in one fixed order for every request, so two accounts swapping ids (A: Y to X while B: X to Y) cannot each wait on the
+    // other's row. The locks are released with the transaction.
+    const outcome = await prisma.$transaction(async (tx) => {
+      const keys = [...new Set([chatId, user.matrixChatId].filter((id): id is string => !!id))].sort();
+      for (const key of keys) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+      // A request with no valid proof proves nothing about the id it names, so it must not take a link away from an account whose link the game
+      // has checked: the real owner's answers would wait until they next sign in. (A signed request is the game's own word and does move it.)
+      if (!verified) {
+        const checkedHolder = await tx.user.count({ where: { matrixChatId: chatId, id: { not: user.id }, matrixChatVerifiedAt: { not: null } } });
+        if (checkedHolder > 0) return 'held_by_checked_link' as const;
+      }
       const [current] = await tx.$queryRaw<{ matrix_chat_id: string | null }[]>`SELECT matrix_chat_id FROM users WHERE id = ${user.id}`;
       const stamp = verified ? new Date() : current?.matrix_chat_id === chatId ? undefined : null;
       await tx.user.updateMany({
@@ -101,7 +110,14 @@ export async function PUT(
         where: { id: user.id },
         data: { matrixChatId: chatId, ...(stamp === undefined ? {} : { matrixChatVerifiedAt: stamp }) },
       });
+      return 'saved' as const;
     });
+    if (outcome === 'held_by_checked_link') {
+      return NextResponse.json(
+        { error: 'This chat ID is checked for another account; only a signed request from the game can move it' },
+        { status: 409 }
+      );
+    }
 
     return NextResponse.json({ success: true, verified });
   } catch (error) {

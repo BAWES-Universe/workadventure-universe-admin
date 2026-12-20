@@ -657,7 +657,7 @@ run('Goal-share request guards', () => {
       (getSessionUser as jest.Mock).mockResolvedValue({ isSuperAdmin: true });
       const res = await answerRoute(asAdmin({ id: q.id, body: 'Hello' }));
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ queued: true, waiting: 'chat_link' });
+      expect(await res.json()).toEqual({ queued: true, waiting: 'chat_link', setup: null });
       const { requests } = await (await inbox(asAdmin())).json();
       expect(requests.filter((r: { personId: string }) => r.personId === w.ownerId)).toEqual([{ id: q.id, personId: w.ownerId, name: null, createdAt: expect.any(String), answered: true, waiting: 'chat_link' }]);
       const again = await answerRoute(asAdmin({ id: q.id, body: 'Hello' }));
@@ -832,12 +832,66 @@ run('Goal-share request guards', () => {
       }
     });
 
-    it('takes the id and the stamp off another account, whether or not the request is signed', async () => {
+    it('a signed request takes the id and the stamp off another account', async () => {
       const holder = await world();
+      const taker = await world({ user: { matrixChatId: null, matrixChatVerifiedAt: null } });
+      expect((await put(taker.ownerId, holder.matrixUserId, {})).status).toBe(200);
+      expect(await linkOf(holder.ownerId)).toEqual({ matrixChatId: null, matrixChatVerifiedAt: null });
+      expect(await linkOf(taker.ownerId)).toEqual({ matrixChatId: holder.matrixUserId, matrixChatVerifiedAt: expect.any(Date) });
+    });
+
+    it('an unsigned request takes the id off an account whose link nobody checked, and never stamps', async () => {
+      const holder = await world({ user: { matrixChatVerifiedAt: null } });
       const taker = await world({ user: { matrixChatId: null, matrixChatVerifiedAt: null } });
       expect((await put(taker.ownerId, holder.matrixUserId)).status).toBe(200);
       expect(await linkOf(holder.ownerId)).toEqual({ matrixChatId: null, matrixChatVerifiedAt: null });
       expect(await linkOf(taker.ownerId)).toEqual({ matrixChatId: holder.matrixUserId, matrixChatVerifiedAt: null });
+    });
+
+    it('an unsigned request cannot take a checked link off another account: 409, nothing saved, and the owner\u2019s answer still goes out (Opus delta read of #1189, L1)', async () => {
+      const holder = await world();
+      const q = await answered(holder);
+      const taker = await world({ user: { matrixChatId: null, matrixChatVerifiedAt: null } });
+      for (const proof of [undefined, { signature: 'f'.repeat(64) }]) {
+        const res = await put(taker.ownerId, holder.matrixUserId, proof);
+        expect(res.status).toBe(409);
+      }
+      expect(await linkOf(holder.ownerId)).toEqual({ matrixChatId: holder.matrixUserId, matrixChatVerifiedAt: expect.any(Date) });
+      expect(await linkOf(taker.ownerId)).toEqual({ matrixChatId: null, matrixChatVerifiedAt: null });
+      expect(await mine(holder)).toEqual([claimOf(holder, q)]);
+    });
+
+    it('waits for a request holding the lock on the id the account holds now, not only the new id (a swap of two ids cannot cross)', async () => {
+      const mover = await world();
+      const target = `@target-${mover.ownerId}:example.test`;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let locked!: () => void;
+      const hasLock = new Promise<void>((resolve) => { locked = resolve; });
+      const other = prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${mover.matrixUserId}, 0))`;
+        locked();
+        await held;
+      });
+      await hasLock;
+      let done = false;
+      const request = put(mover.ownerId, target, {}).then((res) => { done = true; return res; });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(done).toBe(false);
+      release();
+      await other;
+      expect((await request).status).toBe(200);
+      expect(await linkOf(mover.ownerId)).toEqual({ matrixChatId: target, matrixChatVerifiedAt: expect.any(Date) });
+    });
+
+    it('two accounts swapping Matrix ids at the same time both get an answer, and neither id ends up held twice', async () => {
+      for (let round = 0; round < 8; round++) {
+        const a = await world();
+        const b = await world();
+        const results = await Promise.all([put(a.ownerId, b.matrixUserId, {}), put(b.ownerId, a.matrixUserId, {})]);
+        expect(results.map((res) => res.status)).toEqual([200, 200]);
+        for (const id of [a.matrixUserId, b.matrixUserId]) expect(await prisma.user.count({ where: { matrixChatId: id } })).toBeLessThanOrEqual(1);
+      }
     });
 
     it('an answer waits for a link that was saved without a proof, and goes out once a signed request stamps it', async () => {

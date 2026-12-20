@@ -87,7 +87,7 @@ run('A question about a held goal', () => {
     expect((await answer(request({ id, body: ' ' }))).status).toBe(400);
     const taken = await answer(request({ id, body }));
     expect(taken.status).toBe(200);
-    expect(await taken.json()).toEqual({ queued: true, waiting: null });
+    expect(await taken.json()).toEqual({ queued: true, waiting: null, setup: 'proof_secret_missing' });
     expect((await answer(request({ id, body }))).status).toBe(409);
     const claim = async () => (await (await replies(request())).json()).replies.filter((r: { id: string }) => r.id === id);
     await prisma.bot.updateMany({ where: { id: botId }, data: { enabled: false } });

@@ -42,3 +42,15 @@ export function chatLinkProofIsValid(
   const given = Buffer.from(signature, 'hex');
   return expected.length === given.length && timingSafeEqual(expected, given);
 }
+
+/**
+ * Whether this Orbit can verify a chat link at all, as a machine code (never the value): null when the secret is set and long enough,
+ * `proof_secret_missing` when it is unset, `proof_secret_too_short` when it is shorter than MIN_SECRET_LENGTH. Either way nothing is ever
+ * stamped and every answer waits as `chat_link`. (A secret that differs from the game pusher's cannot be seen from here: the deploy check in the
+ * migration notes, one signed PUT that returns `verified: true`, covers it.)
+ */
+export type ProofSetup = 'proof_secret_missing' | 'proof_secret_too_short' | null;
+export function chatLinkProofSetup(secret: string | undefined = process.env.CHAT_LINK_PROOF_SECRET): ProofSetup {
+  if (!secret) return 'proof_secret_missing';
+  return secret.length < MIN_SECRET_LENGTH ? 'proof_secret_too_short' : null;
+}

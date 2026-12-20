@@ -24,3 +24,23 @@ it('logs one missing-key notice at startup, never the key', async () => {
     process.env = env;
   }
 });
+
+it('warns at startup when the chat-link proof secret is missing or short, never printing it, and stays quiet when it is set', async () => {
+  const env = process.env;
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    process.env = { ...env, NEXT_RUNTIME: 'nodejs', POSTHOG_API_KEY: 'made-up-key', CHAT_LINK_PROOF_SECRET: 'x'.repeat(40) };
+    await register();
+    expect(warn).not.toHaveBeenCalled();
+    delete process.env.CHAT_LINK_PROOF_SECRET;
+    await register();
+    expect(warn).toHaveBeenLastCalledWith(expect.stringContaining('proof_secret_missing'));
+    process.env.CHAT_LINK_PROOF_SECRET = 'short-secret-value';
+    await register();
+    expect(warn).toHaveBeenLastCalledWith(expect.stringContaining('proof_secret_too_short'));
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('short-secret-value');
+  } finally {
+    warn.mockRestore();
+    process.env = env;
+  }
+});
