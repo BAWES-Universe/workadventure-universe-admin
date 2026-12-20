@@ -42,6 +42,7 @@ it('states in the release guide that an Orbit from before 253 still hides a publ
   // A handle that was given up stays the account's own, and what an older Orbit does meanwhile is said
   expect(guide).toContain('while a handle stays reserved for its account, its maker address must not show another account');
   expect(guide).not.toContain('must never start to show another account');
+  expect(guide).toContain('it never takes a live page away from an account to give it back');
   expect(guide).toContain('a claim of a handle that is kept for another account is refused (`handle_taken`)');
   expect(guide).toContain('an Orbit from before 254 neither writes nor checks these rows');
   // No manual undo that would let a deleted creator take their curated shelves with them
@@ -787,6 +788,60 @@ run('Discover collections and makers', () => {
     const published = await waitsFor(holding(kept), () => collection({ action: 'publish', id: second }));
     expect(published.waited).toBe(true);
     expect(published.response.status).toBe(200);
+  });
+
+  it('refuses a person who may not edit a collection before its owner is made to wait for the write lock', async () => {
+    const id = await create();
+    const holding = async (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => {
+      await tx.$queryRaw`SELECT id FROM discover_collections WHERE id = ${id} FOR UPDATE`;
+    };
+    for (const action of [{ action: 'rename', id, title: 'Mine now' }, { action: 'delete', id }]) {
+      const stranger = await waitsFor(holding, () => collection(action, omar));
+      expect(stranger.response.status).toBe(404);
+      expect(stranger.waited).toBe(false);
+    }
+    // The owner's own edit does wait for it, and then succeeds
+    const owner = await waitsFor(holding, () => collection({ action: 'rename', id, title: 'Renamed' }));
+    expect(owner.waited).toBe(true);
+    expect(owner.response.status).toBe(200);
+    // A curated shelf is not a member's to edit either way
+    jest.mocked(getSessionUser).mockResolvedValue({ ...sara, isSuperAdmin: true, tags: [] } as never);
+    const shelf = (await answer(admin({ action: 'create', title: 'Universe picks' }))).collection.id as string;
+    const lockedShelf = async (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => {
+      await tx.$queryRaw`SELECT id FROM discover_collections WHERE id = ${shelf} FOR UPDATE`;
+    };
+    const member = await waitsFor(lockedShelf, () => collection({ action: 'rename', id: shelf, title: 'Mine' }));
+    expect(member.response.status).toBe(404);
+    expect(member.waited).toBe(false);
+    await answer(admin({ action: 'delete', id: shelf }));
+  });
+
+  it('lets an account that holds a reserved handle keep it, and leaves the reservation to the account it belongs to', async () => {
+    const first = await makePerson('Reserve6'), holder = await makePerson('Reserve7');
+    const save = (name: string, person: Person) => maker({ action: 'save', name: 'Artist ' + name, enabled: true, handle: name + '-' + tag }, person);
+    await answer(save('shared', first));
+    await answer(save('moved', first));
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'shared-' + tag } })).toMatchObject({ userId: first.id });
+    // An Orbit from before reservations let another account claim it: the row is written with no check, the reservation is still there
+    await prisma.discoverMaker.create({ data: { userId: holder.id, handle: 'shared-' + tag, name: 'Holder', enabled: true } });
+    // The account that holds it can still edit its page, and cannot be refused its own address
+    expect((await answer(save('shared', holder))).profile).toMatchObject({ handle: 'shared-' + tag, name: 'Artist shared' });
+    // The account it was kept for cannot take a handle another account serves
+    await answer(save('shared', first), 409);
+    // When the holder gives it up, the reservation stays the first account's (it does not pass to the holder), so the first account takes it back
+    await answer(save('holder-new', holder));
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'shared-' + tag } })).toMatchObject({ userId: first.id });
+    await answer(save('shared', first));
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'shared-' + tag } })).toBeNull();
+    // The same when the holder's account is deleted while it holds a handle that is kept for another account
+    const third = await makePerson('Reserve8'), fourth = await makePerson('Reserve9');
+    await answer(save('lent', third));
+    await answer(save('lent-moved', third));
+    await prisma.discoverMaker.create({ data: { userId: fourth.id, handle: 'lent-' + tag, name: 'Holder', enabled: true } });
+    await prisma.user.delete({ where: { id: fourth.id } });
+    people.splice(people.indexOf(fourth.id), 1);
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'lent-' + tag } })).toMatchObject({ userId: third.id });
+    await answer(save('lent', third));
   });
 
   it('keeps the handle on opt-out and serializes mixed-case claims', async () => {

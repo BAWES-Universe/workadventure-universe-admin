@@ -215,8 +215,12 @@ async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, c
     const data = { ownerId, curated: admin, title: command.title, intro: command.intro ?? '' };
     return result(await tx.discoverCollection.create({ data, include }));
   }
+  // Whose collection it is, from a read that takes no lock: a person who may not edit it is refused before the owner is made to wait for the
+  // write lock; the row is read again under the lock, and only that decides.
+  const mayEdit = (found: { curated: boolean; ownerId: string } | null) => !!found && found.curated === admin && (admin || found.ownerId === ownerId);
+  if (!mayEdit(await tx.discoverCollection.findUnique({ where: { id: command.id }, select: { curated: true, ownerId: true } }))) unavailable();
   const row = await lock(tx, command.id);
-  if (!row || row.curated !== admin || (!admin && row.ownerId !== ownerId)) unavailable();
+  if (!row || !mayEdit(row)) unavailable();
   const where = { id: row.id };
   if (command.action === 'delete') {
     await tx.discoverCollection.delete({ where });

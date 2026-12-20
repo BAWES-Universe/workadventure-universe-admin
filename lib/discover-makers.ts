@@ -100,8 +100,10 @@ export async function makers(viewer: Viewer, input: unknown) {
       const taken = await tx.discoverMaker.findUnique({ where: { handle: command.handle }, select: { userId: true } });
       if (taken && taken.userId !== userId) throw new GalleryError('handle_taken');
       const kept = await tx.discoverHandleReservation.findUnique({ where: { handle: command.handle }, select: { userId: true } });
-      // A handle an account gave up is its own to take back, and nobody else's
-      if (kept && kept.userId !== userId) throw new GalleryError('handle_taken');
+      // A handle an account gave up is its own to take back, and nobody else's. An account that already holds the handle keeps holding it (an
+      // Orbit from before reservations can have let it claim a handle that was kept for another account): it can still edit its page, and the
+      // reservation stays as it is for the account it belongs to.
+      if (kept && kept.userId !== userId && current?.handle !== command.handle) throw new GalleryError('handle_taken');
       if (kept) await tx.discoverHandleReservation.deleteMany({ where: { handle: command.handle, userId } });
       const data = { handle: command.handle, name: command.name, bio: command.bio ?? '', enabled: command.enabled };
       const profile = await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select });
@@ -110,7 +112,7 @@ export async function makers(viewer: Viewer, input: unknown) {
         // clock, never equal to another), under this account's lock, so a save that began earlier but finished later cannot be taken for older
         const stamp = Prisma.sql`GREATEST(clock_timestamp()::timestamp(3), COALESCE((SELECT max(retired_at) + interval '1 millisecond' FROM discover_handle_reservations WHERE user_id = ${userId}), '-infinity'::timestamp))`;
         await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${current.handle}, ${userId}, ${stamp})
-          ON CONFLICT (handle) DO UPDATE SET user_id = EXCLUDED.user_id, retired_at = EXCLUDED.retired_at`;
+          ON CONFLICT (handle) DO NOTHING`;
         // An account keeps only its latest few given-up handles: renaming over and over cannot hold an unlimited number of names
         await tx.$executeRaw`DELETE FROM discover_handle_reservations WHERE user_id = ${userId} AND handle NOT IN (
           SELECT handle FROM discover_handle_reservations WHERE user_id = ${userId} ORDER BY retired_at DESC, handle LIMIT ${MAX_RESERVED_HANDLES})`;
