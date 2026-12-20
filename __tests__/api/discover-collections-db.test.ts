@@ -52,10 +52,15 @@ it('adds only a table nothing else points at and replaces the trigger function i
   expect(sql.match(/\b(ALTER|DROP|UPDATE|DELETE FROM "discover_handle)\b/g)).toBeNull();
   expect(sql).not.toMatch(/REFERENCES|lock_timeout/i);
   expect(sql.match(/CREATE TABLE "([a-z_]+)"/g)).toEqual(['CREATE TABLE "discover_handle_reservations"']);
-  // The function is the one of 253 with the reservation written first, nothing else
+  // The function is the one of 253 with the reservation written first and the same limit applied, nothing else
   const body = (text: string) => text.replace(/--[^\n]*/g, '').match(/\$\$([\s\S]*?)\$\$/)![1].replace(/\s+/g, ' ').trim();
   const before = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8');
-  expect(body(sql).replace(/INSERT INTO "discover_handle_reservations".*?ON CONFLICT \("handle"\) DO NOTHING; /, '')).toBe(body(before));
+  const withoutReservations = body(sql)
+    .replace(/INSERT INTO "discover_handle_reservations".*?ON CONFLICT \("handle"\) DO NOTHING; /, '')
+    .replace(/DELETE FROM "discover_handle_reservations".*?LIMIT \d+\); /, '');
+  expect(withoutReservations).toBe(body(before));
+  // The limit the function applies is the one the application applies
+  expect(Number(body(sql).match(/LIMIT (\d+)\)/)![1])).toBe(MAX_RESERVED_HANDLES);
 });
 
 it('keeps one full Discover page, with a database guard on positions', () => {
@@ -689,6 +694,36 @@ run('Discover collections and makers', () => {
     expect(kept).toEqual(names.slice(1, -1).map(name => name + '-' + tag).sort());
     await answer(save(names[1], other), 409);
     await answer(save(names[0], other));
+    // Deleting the account reserves its active handle too, and the same limit applies: the oldest one that was kept is free again
+    await prisma.user.delete({ where: { id: owner.id } });
+    people.splice(people.indexOf(owner.id), 1);
+    const afterDeletion = (await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id } })).map(r => r.handle).sort();
+    expect(afterDeletion).toEqual(names.slice(2).map(name => name + '-' + tag).sort());
+    await answer(save(names[2], other), 409);
+    await answer(save(names[1], other));
+  });
+
+  it('puts the handle given up last as the newest, even when an earlier save was stamped later by the clock', async () => {
+    const owner = await makePerson('Reserve5');
+    const save = (name: string) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, owner);
+    // Kept handles that look newer than the clock (as the effect of a save that began earlier and finished later would be)
+    const far = new Date(Date.now() + 86_400_000);
+    await answer(save('ord0'));
+    await answer(save('ord1'));
+    await prisma.discoverHandleReservation.update({ where: { handle: 'ord0-' + tag }, data: { retiredAt: far } });
+    await answer(save('ord2'));
+    const rows = await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id }, orderBy: { retiredAt: 'asc' } });
+    expect(rows.map(r => r.handle)).toEqual(['ord0-' + tag, 'ord1-' + tag]);
+    expect(rows[1].retiredAt.getTime()).toBeGreaterThan(rows[0].retiredAt.getTime());
+    // With the limit reached, the handle given up now is the newest, and the oldest by that order (ord0, which looked newest by the clock) is the one released
+    for (const name of ['ord3', 'ord4', 'ord5', 'ord6']) await answer(save(name));
+    const kept = (await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id } })).map(r => r.handle).sort();
+    expect(kept).toEqual(['ord1', 'ord2', 'ord3', 'ord4', 'ord5'].map(name => name + '-' + tag));
+    // The same when the account is deleted: its active handle (ord6) is stamped as the newest, and the oldest by that order is released
+    await prisma.user.delete({ where: { id: owner.id } });
+    people.splice(people.indexOf(owner.id), 1);
+    const rest = await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id }, orderBy: { retiredAt: 'asc' } });
+    expect(rest.map(r => r.handle)).toEqual(['ord2', 'ord3', 'ord4', 'ord5', 'ord6'].map(name => name + '-' + tag));
   });
 
   it('migration 254 writes the reservation of a deleted account\u2019s handle and keeps the rest of the trigger function as it was', async () => {
@@ -703,9 +738,13 @@ run('Discover collections and makers', () => {
         await tx.$executeRawUnsafe(replacing);
         await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, enabled) VALUES (${author.id}, ${name}, 'Gone', true)`;
         await tx.$executeRaw`INSERT INTO discover_collections (id, owner_id, title, curated) VALUES (${shelf}, ${author.id}, 'Shelf', true), (${mineId}, ${author.id}, 'Mine', false)`;
+        // A handle this account kept earlier that looks newer than the clock: the one given up by the deletion is still stamped after it
+        await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${'seed' + run + '-' + tag}, ${author.id}, NOW() + interval '1 day')`;
         await tx.$executeRaw`DELETE FROM users WHERE id = ${author.id}`;
         // The handle is reserved for the account, the maker row and the account's own collection are gone, the curated shelf stays
         expect(await tx.$queryRaw`SELECT handle, user_id FROM discover_handle_reservations WHERE handle = ${name}`).toEqual([{ handle: name, user_id: author.id }]);
+        expect(await tx.$queryRaw`SELECT (SELECT retired_at FROM discover_handle_reservations WHERE handle = ${name}) > (SELECT retired_at FROM discover_handle_reservations WHERE handle = ${'seed' + run + '-' + tag}) AS later`).toEqual([{ later: true }]);
+        await tx.$executeRaw`DELETE FROM discover_handle_reservations WHERE user_id = ${author.id}`;
         expect(await tx.$queryRaw`SELECT 1 FROM discover_makers WHERE user_id = ${author.id}`).toEqual([]);
         expect((await tx.$queryRaw<{ id: string }[]>`SELECT id FROM discover_collections WHERE id IN (${shelf}, ${mineId})`).map(r => r.id)).toEqual([shelf]);
         await tx.$executeRaw`DELETE FROM discover_collections WHERE id = ${shelf}`;
@@ -713,6 +752,17 @@ run('Discover collections and makers', () => {
       }
       throw rollback;
     })).rejects.toBe(rollback);
+  });
+
+  it('refuses a person who cannot open the page before anyone is made to wait for the page\u2019s locks', async () => {
+    const hidden = await page(omar, false), id = await create();
+    // The page's owner is writing to it and has its listing step open: both locks are held
+    const { waited, response } = await waitsFor(async tx => {
+      await tx.artifact.update({ where: { id: hidden }, data: { publishedTitle: 'Held row' } });
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + hidden})) IS NULL AS held`;
+    }, () => collection({ action: 'add', id, ...ref(hidden) }));
+    expect(response.status).toBe(404);
+    expect(waited).toBe(false);
   });
 
   it('keeps the handle on opt-out and serializes mixed-case claims', async () => {

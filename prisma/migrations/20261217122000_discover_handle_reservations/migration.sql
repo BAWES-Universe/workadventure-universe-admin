@@ -11,13 +11,18 @@ CREATE TABLE "discover_handle_reservations" (
 
 CREATE INDEX "discover_handle_reservations_user_id_retired_at_idx" ON "discover_handle_reservations" ("user_id", "retired_at");
 
--- The trigger function of migration 253 plus the reservation of the deleted account's handle (written before its row goes). Replacing a
--- function changes no table and takes no lock on one; running it again changes nothing.
+-- The trigger function of migration 253 plus the reservation of the deleted account's handle (written before its row goes, stamped later than
+-- every handle the account kept, so it is the newest) and the same limit the application applies: the latest five handles stay, the rest are
+-- free again. Replacing a function changes no table and takes no lock on one; running it again changes nothing.
 CREATE OR REPLACE FUNCTION "remove_discover_galleries"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    INSERT INTO "discover_handle_reservations" ("handle", "user_id")
-        SELECT "handle", "user_id" FROM "discover_makers" WHERE "user_id" = OLD."id"
+    INSERT INTO "discover_handle_reservations" ("handle", "user_id", "retired_at")
+        SELECT m."handle", m."user_id", GREATEST(clock_timestamp()::timestamp(3),
+            COALESCE((SELECT max(r."retired_at") + interval '1 millisecond' FROM "discover_handle_reservations" r WHERE r."user_id" = OLD."id"), '-infinity'::timestamp))
+        FROM "discover_makers" m WHERE m."user_id" = OLD."id"
         ON CONFLICT ("handle") DO NOTHING;
+    DELETE FROM "discover_handle_reservations" WHERE "user_id" = OLD."id" AND "handle" NOT IN (
+        SELECT "handle" FROM "discover_handle_reservations" WHERE "user_id" = OLD."id" ORDER BY "retired_at" DESC, "handle" LIMIT 5);
     DELETE FROM "discover_makers" WHERE "user_id" = OLD."id";
     DELETE FROM "discover_collections" WHERE "owner_id" = OLD."id" AND NOT "curated";
     RETURN OLD;

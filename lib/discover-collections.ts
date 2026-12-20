@@ -152,9 +152,10 @@ async function lockItems(tx: Tx, refs: Pick<Choice, 'kind' | 'subjectId'>[]) {
     kind === 'artifact' ? { kind: 'artifact', id: subjectId } : { kind: 'brick_template', id: subjectId }));
 }
 
-async function choose(tx: Tx, row: DiscoverCollection, command: Extract<Edit, { action: 'replace' | 'add' }>, viewer: Viewer): Promise<Choice> {
-  // The listing that is validated here is the one the write below stores: a publication change or a listing step waits for this transaction.
-  await lockItems(tx, [command]);
+type Choosing = Extract<Edit, { action: 'replace' | 'add' }>;
+
+/** What may be selected by this command, from what is there now. Takes no lock. */
+async function decide(tx: Tx, row: DiscoverCollection, command: Choosing, viewer: Viewer): Promise<Choice> {
   const [item] = await listed(tx, { refs: [command] });
   const strict = row.curated || row.state !== 'private';
   if (strict && (!item || !permitted(row, item))) failGate();
@@ -165,6 +166,16 @@ async function choose(tx: Tx, row: DiscoverCollection, command: Extract<Edit, { 
   if (!selected) unavailable();
   if (command.version !== undefined && command.version !== selected.version) failGate();
   return choice(selected);
+}
+
+async function choose(tx: Tx, row: DiscoverCollection, command: Choosing, viewer: Viewer): Promise<Choice> {
+  // Access comes first, from a read that takes no lock: a person who may not select the page is refused before anyone is made to wait for
+  // its publication or its listing (the owner's own write to it would otherwise queue behind a request that is about to fail).
+  await decide(tx, row, command, viewer);
+  // The listing that is validated below is the one the write stores: a publication change or a listing step waits for this transaction. What
+  // was read above is read again under the locks, and only that decides.
+  await lockItems(tx, [command]);
+  return decide(tx, row, command, viewer);
 }
 
 async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, command: Edit) {
