@@ -5,9 +5,12 @@
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
-import { answerRequest, claimReplies, confirmReply, goalRequest, replyStillDeliverable, retireUndeliverableReplies } from '@/lib/goal-requests';
+import { getSessionUser } from '@/lib/auth-session';
+import { answerRequest, claimReplies, confirmReply, goalRequest, pendingRequests, replyStillDeliverable, retireUndeliverableReplies } from '@/lib/goal-requests';
+import { GET as inbox, POST as answerRoute } from '@/app/api/admin/goal-requests/route';
 import { POST as replies } from '@/app/api/bricks/items/goal-replies/route';
 
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/bot-limits', () => ({ getBrickLimits: async () => ({ longestRun: 10 }) }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -154,7 +157,7 @@ run('Goal-share request guards', () => {
     it('answers an unanswered question of a valid recipient (the control)', async () => {
       const w = await world();
       const q = await answered(w, { answeredAt: null, body: null });
-      expect(await answerRequest(q.id, 'Hello')).toBe(true);
+      expect(await answerRequest(q.id, 'Hello')).toEqual({ waiting: null });
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'Hello', answeredAt: expect.any(Date) });
     });
 
@@ -162,7 +165,7 @@ run('Goal-share request guards', () => {
       const w = await world();
       const q = await answered(w, { answeredAt: null, body: null });
       await change(w);
-      expect(await answerRequest(q.id, 'Hello')).toBe(false);
+      expect(await answerRequest(q.id, 'Hello')).toBeNull();
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, answeredAt: null });
     });
 
@@ -287,7 +290,7 @@ run('Goal-share request guards', () => {
       const w = await world();
       const q = await answered(w, { answeredAt: null, body: null });
       await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: null } });
-      expect(await answerRequest(q.id, 'Hello')).toBe(true);
+      expect(await answerRequest(q.id, 'Hello')).toEqual({ waiting: 'chat_link' });
       expect(await mine(w)).toEqual([]);
       expect(await mine(w)).toEqual([]);
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'Hello', toldAt: null });
@@ -541,6 +544,97 @@ run('Goal-share request guards', () => {
       expect(await confirmReply({ ...sent(claim), lease: new Date(0).toISOString() }, EVENT)).toBe('refused');
       expect(await confirmReply({ ...sent(claim), ownerId: (await world()).ownerId }, EVENT)).toBe('refused');
       expect(q.id).toBe(claim.id);
+    });
+  });
+
+  describe('the admin is told what an answer waits for, and a stuck answer stays listed (Opus delta read of #1189, L2)', () => {
+    const listed = async (w: World) => (await pendingRequests()).filter((r) => r.personId === w.ownerId);
+    const asAdmin = (data?: object) => new NextRequest('http://localhost/api/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data ?? {}) });
+
+    it('says nothing waits (null) for an answer Game can tell, and keeps it listed until it is told', async () => {
+      const w = await world();
+      const q = await answered(w, { answeredAt: null, body: null });
+      expect(await listed(w)).toEqual([{ id: q.id, personId: w.ownerId, name: null, createdAt: expect.any(Date), answered: false, waiting: null }]);
+      expect(await answerRequest(q.id, 'Hello')).toEqual({ waiting: null });
+      expect(await listed(w)).toEqual([expect.objectContaining({ id: q.id, answered: true, waiting: null })]);
+      const [claim] = await mine(w);
+      expect(await listed(w)).toEqual([expect.objectContaining({ id: q.id, answered: true, waiting: null })]);
+      expect(await confirmReply(sent(claim), EVENT)).toBe('told');
+      expect(await listed(w)).toEqual([]);
+    });
+
+    it.each([
+      ['the link was never checked by the game', { matrixChatVerifiedAt: null }, 'chat_link'],
+      ['the owner has no chat link', { matrixChatId: null, matrixChatVerifiedAt: null }, 'chat_link'],
+    ])('answers "waiting: chat_link" when %s, and lists the answer with that reason', async (_name, user, reason) => {
+      const w = await world({ user });
+      const q = await answered(w, { answeredAt: null, body: null });
+      expect(await answerRequest(q.id, 'Hello')).toEqual({ waiting: reason });
+      expect(await listed(w)).toEqual([expect.objectContaining({ id: q.id, answered: true, waiting: reason })]);
+    });
+
+    it('answers "waiting: chat_link" when another account holds the same Matrix id', async () => {
+      const w = await world();
+      await world({ user: { matrixChatId: w.matrixUserId } });
+      const q = await answered(w, { answeredAt: null, body: null });
+      expect(await answerRequest(q.id, 'Hello')).toEqual({ waiting: 'chat_link' });
+    });
+
+    it('lists an answer whose Brick is switched off, or being deleted with Undo still possible, with its reason, and drops it once the deletion is final', async () => {
+      const off = await world();
+      const offRow = await answered(off);
+      await prisma.bot.update({ where: { id: off.botId }, data: { enabled: false } });
+      expect(await listed(off)).toEqual([expect.objectContaining({ id: offRow.id, answered: true, waiting: 'switched_off' })]);
+      const undo = await world();
+      const undoRow = await answered(undo);
+      await prisma.bot.update({ where: { id: undo.botId }, data: deleting() });
+      expect(await listed(undo)).toEqual([expect.objectContaining({ id: undoRow.id, answered: true, waiting: 'brick_undo' })]);
+      await prisma.bot.update({ where: { id: undo.botId }, data: { goneAt: new Date(Date.now() - 1_000) } });
+      await mine(undo);
+      expect(await listed(undo)).toEqual([]);
+    });
+
+    it('does not list a question whose Brick is switched off or deleted, or a guest\u2019s, and never shows the answer text', async () => {
+      const w = await world({ bot: { enabled: false } });
+      await answered(w, { answeredAt: null, body: null });
+      expect(await listed(w)).toEqual([]);
+      const open = await world();
+      await answered(open);
+      expect(JSON.stringify(await listed(open))).not.toContain('We saw it.');
+    });
+
+    it('does not list a reply marked retired, even if its recipient still looks valid', async () => {
+      const w = await world();
+      await answered(w, { retiredAt: new Date() });
+      expect(await listed(w)).toEqual([]);
+    });
+
+    it('returns the reason from the admin route, and lists the stuck answer through it', async () => {
+      const w = await world({ user: { matrixChatVerifiedAt: null } });
+      const q = await answered(w, { answeredAt: null, body: null });
+      (getSessionUser as jest.Mock).mockResolvedValue({ isSuperAdmin: true });
+      const res = await answerRoute(asAdmin({ id: q.id, body: 'Hello' }));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ queued: true, waiting: 'chat_link' });
+      const { requests } = await (await inbox(asAdmin())).json();
+      expect(requests.filter((r: { personId: string }) => r.personId === w.ownerId)).toEqual([{ id: q.id, personId: w.ownerId, name: null, createdAt: expect.any(String), answered: true, waiting: 'chat_link' }]);
+      const again = await answerRoute(asAdmin({ id: q.id, body: 'Hello' }));
+      expect(again.status).toBe(409);
+    });
+  });
+
+  describe('a Brick deleted between the check and the send is not told twice after Undo (Opus delta read of #1189, L1)', () => {
+    it('records the send while Undo is still possible, so nothing goes out again after Undo', async () => {
+      const w = await world();
+      const q = await answered(w);
+      const [claim] = await mine(w);
+      expect(await replyStillDeliverable(sent(claim))).toBe(true);
+      await prisma.bot.update({ where: { id: w.botId }, data: deleting() });
+      expect(await confirmReply(sent(claim), EVENT)).toBe('told');
+      await prisma.bot.update({ where: { id: w.botId }, data: undone() });
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(0) } });
+      expect(await mine(w)).toEqual([]);
+      expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, toldEventId: EVENT });
     });
   });
 });

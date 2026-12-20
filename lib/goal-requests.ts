@@ -49,18 +49,6 @@ const recipients = Prisma.sql`
   JOIN bots b ON b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL AND b.enabled AND b.deleted_at IS NULL
   JOIN users u ON u.id = q.owner_id AND NOT u.is_guest`;
 
-export function pendingRequests() {
-  return prisma.$queryRaw<{ id: string; personId: string; name: string | null; createdAt: Date }[]>(Prisma.sql`
-    SELECT q.id, u.uuid AS "personId", u.name, q.created_at AS "createdAt" ${recipients}
-    WHERE q.answered_at IS NULL ORDER BY q.created_at, q.id`);
-}
-
-export async function answerRequest(id: string, body: string) {
-  return (await prisma.$executeRaw(Prisma.sql`
-    UPDATE goal_share_requests SET body = ${body}, answered_at = ${new Date()}
-    WHERE id = ${id} AND answered_at IS NULL AND EXISTS (SELECT 1 ${recipients} WHERE q.id = ${id})`)) === 1;
-}
-
 /**
  * An answer that can never be delivered keeps the team's words in `body` for good, because the delivery loop skips it and only the item's
  * deletion removes the row. Retire it: clear the words and set `retired_at`, so the row stays as the proof that this pause was asked once (the
@@ -96,6 +84,44 @@ const onlyTheirs = Prisma.sql`NOT EXISTS (SELECT 1 FROM users other WHERE other.
  * the person, so a reply is neither claimed nor sent to it. It is kept, and told after the owner next signs in to the game, which verifies the link.
  */
 const verifiedLink = Prisma.sql`u.matrix_chat_id IS NOT NULL AND u.matrix_chat_verified_at IS NOT NULL AND ${onlyTheirs}`;
+
+/**
+ * Why an answer cannot go out right now, for the admin (a code, never words: there is no screen yet). `brick_undo`: its Brick is deleted and the
+ * owner can still Undo. `chat_link`: the owner's link is missing, was never checked by the game, or two accounts hold it (the owner signs in to the
+ * game to fix it). `switched_off`: the Brick is off. NULL: nothing stops it, it waits for Game's next delivery poll.
+ */
+const waitingReason = Prisma.sql`CASE
+  WHEN b.deleted_at IS NOT NULL THEN 'brick_undo'
+  WHEN NOT (${verifiedLink}) THEN 'chat_link'
+  WHEN NOT b.enabled THEN 'switched_off'
+  ELSE NULL END`;
+
+export type Waiting = 'brick_undo' | 'chat_link' | 'switched_off' | null;
+
+/** Open questions, and answers not yet told or retired, each with what it waits for. A retired or told row is gone from the list. */
+export function pendingRequests() {
+  const now = new Date();
+  return prisma.$queryRaw<{ id: string; personId: string; name: string | null; createdAt: Date; answered: boolean; waiting: Waiting }[]>(Prisma.sql`
+    SELECT q.id, u.uuid AS "personId", u.name, q.created_at AS "createdAt", (q.answered_at IS NOT NULL) AS answered, ${waitingReason} AS waiting
+    FROM goal_share_requests q
+    JOIN brick_items i ON i.id = q.item_id AND i.owner_id = q.owner_id AND i.bot_id = q.bot_id AND i.state <> 'deleted'
+    JOIN bots b ON b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL
+    JOIN users u ON u.id = q.owner_id AND NOT u.is_guest
+    WHERE q.told_at IS NULL AND q.retired_at IS NULL
+      AND ((q.answered_at IS NULL AND b.enabled AND b.deleted_at IS NULL) OR (q.answered_at IS NOT NULL AND (b.deleted_at IS NULL OR b.gone_at > ${now})))
+    ORDER BY q.created_at, q.id`);
+}
+
+/** Takes the answer for an open question of a recipient who can still be told, and says what it waits for (null: nothing, Game's next poll). */
+export async function answerRequest(id: string, body: string): Promise<{ waiting: Waiting } | null> {
+  const taken = await prisma.$executeRaw(Prisma.sql`
+    UPDATE goal_share_requests SET body = ${body}, answered_at = ${new Date()}
+    WHERE id = ${id} AND answered_at IS NULL AND EXISTS (SELECT 1 ${recipients} WHERE q.id = ${id})`);
+  if (taken !== 1) return null;
+  const [row] = await prisma.$queryRaw<{ waiting: Waiting }[]>(Prisma.sql`
+    SELECT ${waitingReason} AS waiting FROM goal_share_requests q JOIN bots b ON b.id = q.bot_id JOIN users u ON u.id = q.owner_id WHERE q.id = ${id}`);
+  return { waiting: row?.waiting ?? null };
+}
 
 /** What Game is handed to deliver. It sends to `matrixUserId` only, checks it again right before sending, and confirms with the same four fields. */
 type Reply = { id: string; botId: string; ownerId: string; matrixUserId: string; body: string; lease: string };
@@ -135,20 +161,21 @@ export async function replyStillDeliverable(delivery: Delivery) {
 /**
  * Game says it sent, and gives the Matrix event it got back. Recorded only for the claim and destination it was handed (same owner, same lease, the
  * owner's link is still that Matrix id) and only while the owner still owns the Brick and the check, neither is deleted and the owner is not a
- * guest. A Brick that is only switched off still confirms: the message went to the right person, and refusing would send it twice when it comes
- * back. Anything refused changes nothing and the reply stays claimed, so it goes to the owner's current link once the claim runs out (or is retired,
+ * guest. A Brick that is only switched off, or deleted with Undo still possible, still confirms: the message went to the right person, and
+ * refusing would send it twice when it comes back. Anything refused changes nothing and the reply stays claimed, so it goes to the owner's current link once the claim runs out (or is retired,
  * if the Brick or check is gone for good).
  * 'told': the send is recorded (now, or by an earlier identical confirmation: same reply, owner, lease and event). 'retired': the reply was
  * retired before Game reported, so nothing is recorded as a send. 'refused': anything else.
  */
 export async function confirmReply(delivery: Delivery, eventId: string): Promise<'told' | 'retired' | 'refused'> {
+  const now = new Date();
   // Retain the deduplication key and the event it went out as, not the team's message.
   const changed = await prisma.$executeRaw(Prisma.sql`
-    UPDATE goal_share_requests q SET told_at = ${new Date()}, body = NULL, told_event_id = ${eventId}
+    UPDATE goal_share_requests q SET told_at = ${now}, body = NULL, told_event_id = ${eventId}
     FROM users u, bots b, brick_items i
     WHERE q.id = ${delivery.id} AND q.owner_id = ${delivery.ownerId} AND q.claimed_at = ${new Date(delivery.lease)} AND q.told_at IS NULL AND q.retired_at IS NULL
       AND u.id = q.owner_id AND u.matrix_chat_id = ${delivery.matrixUserId} AND NOT u.is_guest
-      AND b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL AND b.deleted_at IS NULL
+      AND b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL AND (b.deleted_at IS NULL OR b.gone_at > ${now})
       AND i.id = q.item_id AND i.owner_id = q.owner_id AND i.bot_id = q.bot_id AND i.state <> 'deleted'`);
   if (changed === 1) return 'told';
   // Not recorded now. Say "told" only to a repeat of the confirmation that was recorded: the same claim and the same event. A reply that was

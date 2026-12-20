@@ -19,6 +19,8 @@ export async function POST(request: NextRequest) {
   if (!request.headers.get('content-type')?.startsWith('application/json')) return send({ error: 'Expected JSON' }, 415);
   const read = answer.safeParse(await request.json().catch(() => null));
   if (!read.success) return send({ error: 'Expected a request id and plain text reply.' }, 400);
-  if (!await answerRequest(read.data.id, read.data.body)) return send({ error: 'Request is no longer open.' }, 409);
-  return send({ queued: true });
+  const taken = await answerRequest(read.data.id, read.data.body);
+  if (!taken) return send({ error: 'Request is no longer open.' }, 409);
+  // `waiting` is a code: null (nothing stops it, Game tells it on its next poll), chat_link, brick_undo or switched_off. The answer is kept either way.
+  return send({ queued: true, waiting: taken.waiting });
 }

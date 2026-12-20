@@ -81,11 +81,13 @@ run('A question about a held goal', () => {
     session.mockResolvedValue({ isSuperAdmin: true });
     const { requests } = await (await inbox(request())).json();
     const pending = requests.filter((q: { personId: string }) => q.personId === personId);
-    expect(pending).toEqual([{ id: expect.any(String), personId, name: null, createdAt: expect.any(String) }]);
+    expect(pending).toEqual([{ id: expect.any(String), personId, name: null, createdAt: expect.any(String), answered: false, waiting: null }]);
     const { id } = pending[0];
     const body = 'We have seen your question.';
     expect((await answer(request({ id, body: ' ' }))).status).toBe(400);
-    expect((await answer(request({ id, body }))).status).toBe(200);
+    const taken = await answer(request({ id, body }));
+    expect(taken.status).toBe(200);
+    expect(await taken.json()).toEqual({ queued: true, waiting: null });
     expect((await answer(request({ id, body }))).status).toBe(409);
     const claim = async () => (await (await replies(request())).json()).replies.filter((r: { id: string }) => r.id === id);
     await prisma.bot.updateMany({ where: { id: botId }, data: { enabled: false } });
