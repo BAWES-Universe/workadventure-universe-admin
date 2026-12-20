@@ -96,11 +96,13 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/github-app', title: 'GitHub for Universe', parent: '/admin' },
   { pattern: '/admin/ai-providers/new', title: 'New provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/usage', title: 'AI usage', parent: '/admin/ai-providers' },
+  { pattern: '/admin/decisions', title: 'Decisions', parent: '/admin' },
   { pattern: '/admin/ai-providers/grants', title: 'Grants', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/voice/new', title: 'New voice provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/voice/[id]', title: 'Voice provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/[id]', title: 'Provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/[id]/edit', title: 'Edit provider', parent: '/admin/ai-providers/[id]' },
+  { pattern: '/admin/discover/collections', title: 'Collections on Discover', parent: '/admin' },
 
   { pattern: '/admin/login', title: 'Sign in', parent: null },
 ];
