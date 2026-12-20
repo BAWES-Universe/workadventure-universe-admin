@@ -285,6 +285,16 @@ async function lockPublication(tx: Db, ref: ItemRef): Promise<void> {
   await tx.$queryRaw`SELECT 1 AS "one" FROM "brick_templates" WHERE "id" = ${ref.id} FOR SHARE`;
 }
 
+/**
+ * Hold an item still while something else reads it and then writes what it read (a collection that selects a listing): the publication rows
+ * FOR SHARE first, then the item's lock, the order every writer of a listing uses. Until the caller's transaction ends, no publication change
+ * and no listing step for the item can commit, so what was read is still true when the write lands. Held in the caller's transaction.
+ */
+export async function lockForSelection(tx: Db, ref: ItemRef): Promise<void> {
+  await lockPublication(tx, ref);
+  await lockSubject(tx, ref);
+}
+
 /** The tick the question the listing asks (or the approval it carries) belongs to: the clock when it was asked, never lower than a release it saw. */
 function askedAtTick(clock: number, released: ReachingHold[]): number {
   return Math.max(clock, ...released.map((row) => row.releasedGen ?? 1));

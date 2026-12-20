@@ -27,6 +27,15 @@ it('keeps locking statements inside the 5 second migration window', () => {
   expect(sql.match(/lock_timeout/g)).toHaveLength(2);
 });
 
+it('keeps the curated-owner migration inside the 5 second window and writes it so that running it again changes nothing', () => {
+  const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_curated_owner/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
+  expect(sql).toMatch(/^SET lock_timeout = '5s';/);
+  expect(sql).toMatch(/RESET lock_timeout;$/);
+  expect(sql.match(/lock_timeout/g)).toHaveLength(2);
+  expect(sql).toContain('ADD COLUMN IF NOT EXISTS "created_by"');
+  expect(sql).toContain('DROP CONSTRAINT IF EXISTS "curated_has_no_owner"');
+});
+
 it('keeps one full Discover page, with a database guard on positions', () => {
   expect(COLLECTION_SIZE).toBe(100);
   expect(readFileSync('prisma/migrations/20261217120000_discover_collections/migration.sql', 'utf8'))
@@ -198,10 +207,16 @@ run('Discover collections and makers', () => {
     // and title), when it is read straight away and again later, and does not turn into the listed version 1 and its published title.
     expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
     expect((await answer(collection({ action: 'get', id }))).collection.entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
-    // Saving the listed version shows the listing as before.
+    // The owner's openable draft wins whatever version was saved: saving the listed version 1 still shows what the owner opens now (version 2) ...
     await answer(collection({ action: 'remove', id, ...ref(own) }));
     await answer(collection({ action: 'add', id, ...ref(own), version: 1 }));
-    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 1, title: 'Pixel Quiz' });
+    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
+    expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(own) } } })).version).toBe(1);
+    // ... and when the page moves on to version 3, the same: the stored reference stays, the owner sees the draft they can open.
+    await prisma.artifactVersion.create({ data: { artifactId: own, number: 3, fileKey: randomUUID(), sizeBytes: 10 } });
+    await prisma.artifact.update({ where: { id: own }, data: { latestVersion: 3 } });
+    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 3, title: 'Draft title' });
+    expect((await answer(collection({ action: 'get', id }))).collection.entries[1]).toMatchObject({ version: 3 });
   });
 
   it('refuses another maker’s listed work, unlisted work, empty publication and ordinary pinning', async () => {
@@ -331,6 +346,99 @@ run('Discover collections and makers', () => {
     expect((await curated()).entries).toHaveLength(1);
     await answer(admin({ action: 'delete', id }));
     process.env.SUPER_ADMINS = admins;
+  });
+
+  it('hands curated shelves made before the ownership migration to Universe (maker kept as creator), and a second run changes nothing', async () => {
+    const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_curated_owner/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+    const statements = sql.split(';').map(statement => statement.trim()).filter(Boolean);
+    const oldShelf = randomUUID(), mine = randomUUID();
+    const rollback = new Error('rollback');
+    await expect(prisma.$transaction(async tx => {
+      // The shape migration 252 gave the table: an owner is required and there is no creator column.
+      await tx.$executeRawUnsafe('ALTER TABLE discover_collections DROP CONSTRAINT curated_has_no_owner');
+      await tx.$executeRawUnsafe('ALTER TABLE discover_collections DROP COLUMN created_by');
+      await tx.$executeRawUnsafe('DELETE FROM discover_collections WHERE owner_id IS NULL');
+      await tx.$executeRawUnsafe('ALTER TABLE discover_collections ALTER COLUMN owner_id SET NOT NULL');
+      await tx.$executeRaw`INSERT INTO discover_collections (id, owner_id, title, curated) VALUES (${oldShelf}, ${sara.id}, 'Old shelf', true), (${mine}, ${sara.id}, 'Mine', false)`;
+      const state = () => tx.$queryRaw<{ id: string; owner_id: string | null; created_by: string | null }[]>`
+        SELECT id, owner_id, created_by FROM discover_collections WHERE id IN (${oldShelf}, ${mine}) ORDER BY title`;
+      for (let run = 0; run < 2; run++) {
+        for (const statement of statements) await tx.$executeRawUnsafe(statement);
+        expect(await state()).toEqual([
+          { id: mine, owner_id: sara.id, created_by: null },
+          { id: oldShelf, owner_id: null, created_by: sara.id },
+        ]);
+      }
+      throw rollback;
+    })).rejects.toBe(rollback);
+  });
+
+  it('keeps the owner\u2019s saved listing through a withdrawal: publishing again asks for an explicit choice when it moved, and takes the first listing when there was none', async () => {
+    const author = await makePerson('Withdrawer');
+    const a = await page(author);
+    const id = await createFor(author);
+    await answer(collection({ action: 'add', id, ...ref(a) }, author));
+    await answer(collection({ action: 'publish', id }, author));
+    expect(await pass(id, await revision(id))).toBe(true);
+    const saved = await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(a) } } });
+    expect(saved.listingId).not.toBeNull();
+    await answer(collection({ action: 'private', id }, author)); // withdraw
+    await publish(a, 2); // the page moves on and is listed again, as a new listing
+    await list({ kind: 'artifact', id: a }, author);
+    await answer(collection({ action: 'publish', id }, author), 409);
+    const kept = await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(a) } } });
+    expect(kept).toMatchObject({ listingId: saved.listingId, epoch: saved.epoch, version: saved.version });
+    expect(await prisma.discoverCollection.findUniqueOrThrow({ where: { id } })).toMatchObject({ state: 'private' });
+    // An explicit choice of the listing that is there now, then publishing works.
+    await answer(collection({ action: 'replace', id, ...ref(a), version: 2 }, author));
+    expect((await answer(collection({ action: 'publish', id }, author))).collection.state).toBe('checking');
+    expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(a) } } })).version).toBe(2);
+    // A save made before the item had any listing takes the first listing that is there.
+    const early = await page(author, false);
+    const other = await createFor(author);
+    await answer(collection({ action: 'add', id: other, ...ref(early) }, author));
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: other } })).listingId).toBeNull();
+    await prisma.artifact.update({ where: { id: early }, data: { openScope: 'link', publishedVersion: 1, publishedTitle: 'Now public' } });
+    await list({ kind: 'artifact', id: early }, author);
+    expect((await answer(collection({ action: 'publish', id: other }, author))).collection.state).toBe('checking');
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: other } })).listingId).not.toBeNull();
+  });
+
+  it('holds the publication and the listing still between validating a replacement and writing it', async () => {
+    const id = await create(), first = await page(sara), second = await page(sara);
+    await add(id, first);
+    await add(id, second);
+    await answer(collection({ action: 'publish', id }));
+    expect(await pass(id, await revision(id))).toBe(true);
+    await publish(first, 2);
+    await list({ kind: 'artifact', id: first }, sara);
+    const shown = (await mine(id)).entries.find((e: { subjectId: string }) => e.subjectId === first);
+    expect(shown).toMatchObject({ reviewReplacement: true, version: 2 });
+    // The page is published at version 1 again in a transaction that has not committed yet; the replacement reviewed at version 2 meets it.
+    let release!: () => void, started!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const writer = prisma.$transaction(async tx => {
+      await tx.artifact.update({ where: { id: first }, data: { publishedVersion: 1, publishedTitle: 'Game 1' } });
+      await reconcileDiscover(tx, { kind: 'artifact', id: first }, { now: new Date() });
+      started();
+      await hold;
+    });
+    await ready;
+    const replacing = collection({ action: 'replace', id, ...ref(first), version: 2, listingId: shown.listingId, epoch: shown.epoch });
+    try {
+      for (let i = 0; i < 200; i++) {
+        const waiting = await prisma.$queryRaw<unknown[]>`
+          SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%FOR SHARE%'`;
+        if (waiting.length) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    } finally {
+      release();
+      await writer;
+    }
+    await answer(await replacing, 409);
+    expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).version).toBe(1);
   });
 
   it('lets the database refuse a curated shelf with an owner and a member collection without one', async () => {

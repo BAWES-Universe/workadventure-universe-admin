@@ -1,8 +1,9 @@
 import type { DiscoverCollection, DiscoverCollectionEntry, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
+import { lockForSelection } from '@/lib/discover';
 import { activeAccount, description, GalleryError, id, invalid, signedIn, snapshot, title, unavailable, type Tx, type Viewer } from './discover-gallery';
-import { choice, entry, key, listed, missing, privateItems, type Choice, type Selection } from './discover-selection';
+import { choice, entry, key, listed, missing, privateItems, type Choice, type Ref, type Selection } from './discover-selection';
 
 // One atomic, ordered selection fits one full listOnDiscover page. This is also
 // GitHub REST's standard maximum page size (github/docs, using-pagination-in-the-rest-api).
@@ -63,7 +64,7 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
     const entries = row.entries.flatMap(saved => {
       const requiresListing = row.curated || row.state !== 'private';
       const own = !requiresListing ? fallback.get(key(saved)) : undefined;
-      if (own && own.ownerId === row.ownerId && own.version === saved.version) return [entry(own)];
+      if (own && own.ownerId === row.ownerId) return [entry(own)];
       const item = current.get(key(saved));
       if (item && (!requiresListing || permitted(row, item))) {
         const moved = requiresListing && !same(saved, item);
@@ -137,7 +138,16 @@ export async function acceptCollectionCheck(tx: Tx, id: string, revision: number
   return result.count === 1;
 }
 
+/** Hold the items still, in one order for every caller, until the transaction that validates and writes a selection ends. */
+async function lockItems(tx: Tx, refs: Ref[]) {
+  for (const ref of [...new Map(refs.map(r => [key(r), r])).values()].sort((a, b) => key(a).localeCompare(key(b)))) {
+    await lockForSelection(tx, ref.kind === 'artifact' ? { kind: 'artifact', id: ref.subjectId } : { kind: 'brick_template', id: ref.subjectId });
+  }
+}
+
 async function choose(tx: Tx, row: DiscoverCollection, command: Extract<Edit, { action: 'replace' | 'add' }>, viewer: Viewer): Promise<Choice> {
+  // The listing that is validated here is the one the write below stores: a publication change or a listing step waits for this transaction.
+  await lockItems(tx, [command]);
   const [item] = await listed(tx, { refs: [command] });
   const strict = row.curated || row.state !== 'private';
   if (strict && (!item || !permitted(row, item))) failGate();
@@ -203,9 +213,17 @@ async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, c
     // A private save can predate the item's first listing. Make public can
     // select that first listing. An existing public selection only changes
     // via the explicit replacement action, never via reorder or republication.
+    await lockItems(tx, next);
     if (row.state === 'private' && !row.curated) {
       const current = new Map((await listed(tx, { refs: next })).map(item => [key(item), item]));
-      next = next.map(ref => choice(current.get(key(ref)) ?? failGate()));
+      // A selection the owner saved with a listing (and kept through a withdrawal) is theirs to change: if that listing has moved on (a new
+      // version, another listing or a new epoch), publishing again asks for an explicit choice (Replace, or remove and add) and does not
+      // quietly put the current listing in its place. Only a save that predates the item's first listing takes the listing that is there.
+      next = next.map(saved => {
+        const item = current.get(key(saved)) ?? failGate();
+        if (saved.listingId !== null && !same(saved, item)) throw new GalleryError('changed');
+        return choice(item);
+      });
     }
     if (!await candidate(tx, row, next)) failGate();
     if (row.state !== 'private') return result(row);

@@ -13,10 +13,7 @@ CREATE UNIQUE INDEX "discover_makers_handle_key" ON "discover_makers" ("handle")
 
 CREATE TABLE "discover_collections" (
     "id" TEXT PRIMARY KEY,
-    -- A member's collection has an owner. A curated shelf belongs to Universe (no owner): deleting or banning the account that made it
-    -- must not remove or hide it. "created_by" is attribution only, with no link to the account.
-    "owner_id" TEXT,
-    "created_by" TEXT,
+    "owner_id" TEXT NOT NULL,
     "title" VARCHAR(120) NOT NULL,
     "intro" VARCHAR(280) NOT NULL DEFAULT '',
     "state" VARCHAR(20) NOT NULL DEFAULT 'private' CHECK ("state" IN ('private', 'checking', 'public', 'needs_changes', 'cant_verify')),
@@ -24,8 +21,7 @@ CREATE TABLE "discover_collections" (
     "pinned" BOOLEAN NOT NULL DEFAULT FALSE,
     "revision" INTEGER NOT NULL DEFAULT 1 CHECK ("revision" > 0),
     "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT "only_curated_pinned" CHECK (NOT "pinned" OR "curated"),
-    CONSTRAINT "curated_has_no_owner" CHECK ("curated" = ("owner_id" IS NULL))
+    CONSTRAINT "only_curated_pinned" CHECK (NOT "pinned" OR "curated")
 );
 
 CREATE INDEX "discover_collections_owner_id_curated_idx" ON "discover_collections" ("owner_id", "curated");
