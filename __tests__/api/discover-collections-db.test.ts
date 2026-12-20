@@ -39,6 +39,9 @@ it('states in the release guide that an Orbit from before 253 still hides a publ
   const guide = readFileSync('docs/RELEASE-0.5.0-MIGRATIONS.md', 'utf8');
   expect(guide).toContain('filters every collection by its owner\'s account, curated shelves too');
   expect(guide).toContain('**in the public state** whose recorded creator is banned or deleted is hidden from visitors');
+  // No manual undo that would let a deleted creator take their curated shelves with them
+  expect(guide).toContain('Do **not** put 252\'s function body back by hand while any curated shelf exists');
+  expect(guide).not.toMatch(/To undo it by hand, run the function body of 252/);
 });
 
 it('keeps one full Discover page, with a database guard on positions', () => {
@@ -212,16 +215,16 @@ run('Discover collections and makers', () => {
     // and title), when it is read straight away and again later, and does not turn into the listed version 1 and its published title.
     expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
     expect((await answer(collection({ action: 'get', id }))).collection.entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
-    // The owner's openable draft wins whatever version was saved: saving the listed version 1 still shows what the owner opens now (version 2) ...
+    // Saving the listed version 1 shows version 1 (the one recorded, and the one Make public would send), with the newer version the owner can open said next to it ...
     await answer(collection({ action: 'remove', id, ...ref(own) }));
     await answer(collection({ action: 'add', id, ...ref(own), version: 1 }));
-    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
+    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 1, title: 'Pixel Quiz', newerVersion: 2 });
     expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(own) } } })).version).toBe(1);
-    // ... and when the page moves on to version 3, the same: the stored reference stays, the owner sees the draft they can open.
+    // ... and when the page moves on to version 3, the same: the stored reference stays, and the newer version is the latest one.
     await prisma.artifactVersion.create({ data: { artifactId: own, number: 3, fileKey: randomUUID(), sizeBytes: 10 } });
     await prisma.artifact.update({ where: { id: own }, data: { latestVersion: 3 } });
-    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 3, title: 'Draft title' });
-    expect((await answer(collection({ action: 'get', id }))).collection.entries[1]).toMatchObject({ version: 3 });
+    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 1, title: 'Pixel Quiz', newerVersion: 3 });
+    expect((await answer(collection({ action: 'get', id }))).collection.entries[1]).toMatchObject({ version: 1, newerVersion: 3 });
   });
 
   it('refuses another maker’s listed work, unlisted work, empty publication and ordinary pinning', async () => {
@@ -406,6 +409,29 @@ run('Discover collections and makers', () => {
     await list({ kind: 'artifact', id: early }, author);
     expect((await answer(collection({ action: 'publish', id: other }, author))).collection.state).toBe('checking');
     expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: other } })).listingId).not.toBeNull();
+  });
+
+  it('shows the owner the version they saved, and says when they can open a newer one', async () => {
+    const author = await makePerson('Rana');
+    const id = await createFor(author), pageId = await page(author);
+    const read = async () => (await answer(collection({ id, action: 'get' }, author))).collection.entries[0];
+    // Version 1 is listed and the owner can open their draft version 2; they save the listed one.
+    const added = (await answer(collection({ action: 'add', id, ...ref(pageId), version: 1 }, author))).collection.entries[0];
+    for (const shown of [added, await read()]) {
+      expect(shown).toMatchObject({ version: 1, title: 'Pixel Quiz', newerVersion: 2 });
+      expect(shown.savedVersion).toBeUndefined();
+    }
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } })).listingId).not.toBeNull();
+    // A draft the owner saved is shown as it is (no extra field) until they open another version.
+    const other = await createFor(author);
+    await answer(collection({ action: 'add', id: other, ...ref(pageId), version: 2 }, author));
+    const draft = (await answer(collection({ id: other, action: 'get' }, author))).collection.entries[0];
+    expect(draft).toMatchObject({ version: 2, title: 'Draft title' });
+    expect(draft.newerVersion).toBeUndefined();
+    expect(draft.savedVersion).toBeUndefined();
+    await prisma.artifact.update({ where: { id: pageId }, data: { latestVersion: 3, versions: { create: { number: 3, fileKey: randomUUID(), sizeBytes: 10 } } } });
+    const moved = (await answer(collection({ id: other, action: 'get' }, author))).collection.entries[0];
+    expect(moved).toMatchObject({ version: 3, savedVersion: 2 });
   });
 
   it('keeps the draft version the owner saved: publishing never swaps it for the listed version, and an explicit choice works', async () => {
