@@ -14,14 +14,24 @@ export const runtime = 'nodejs';
 
 const PRIVATE: Pick<Metadata, 'robots' | 'referrer'> = { robots: { index: false, follow: false }, referrer: 'no-referrer' };
 
+type Search = Promise<{ v?: string | string[] }> | undefined;
+/** /a/:id?v=3 asks for version 3 (what a Discover card was approved at). 0 when nothing is asked, -1 when it is not a plain version number. */
+async function askedVersion(search: Search): Promise<number> {
+  const raw = (await search)?.v;
+  if (raw === undefined) return 0;
+  return typeof raw === 'string' && /^[1-9][0-9]{0,8}$/.test(raw) ? Number(raw) : -1;
+}
+
 /**
  * /a/:id — the page "Anyone with the link" opens (Orbit #650, #711). No sign-in: the latest version filling the window,
  * view only, and a small floating "Made with Universe" pill. Not shared by link, run out, deleted or never there: "This
  * link is not available".
  */
-const load = cache(async (id: string): Promise<PublicView | 'gone' | 'broken'> => {
+const load = cache(async (id: string, version: number): Promise<PublicView | 'gone' | 'broken'> => {
+  // 0: no version asked for. -1: a version that is not a version number: not available, like any other link that is not.
+  if (version < 0) return 'gone';
   try {
-    return await openByLink(id);
+    return await (version === 0 ? openByLink(id) : openByLink(id, undefined, version));
   } catch (error) {
     if (error instanceof ArtifactError && error.code === 'not_found') return 'gone';
     // Never the content: only that it broke
@@ -36,9 +46,9 @@ const load = cache(async (id: string): Promise<PublicView | 'gone' | 'broken'> =
  * artifact shared by link gets them, which is what anyone with the address sees anyway; every other link keeps the plain
  * "Universe", so a preview never tells that an artifact is there.
  */
-export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
+export async function generateMetadata({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Search }): Promise<Metadata> {
   const { id } = await params;
-  const found = await load(id);
+  const found = await load(id, await askedVersion(searchParams));
   if (typeof found !== 'object') return { title: 'Universe', ...PRIVATE };
   const description = `${artifactKindName(found.kind)} by ${found.makerName}`;
   return {
@@ -49,10 +59,10 @@ export async function generateMetadata({ params }: { params: Promise<{ id: strin
   };
 }
 
-export default async function PublicArtifactPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function PublicArtifactPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Search }) {
   const { id } = await params;
   const universeUrl = getPlayOrigin();
-  const found = await load(id);
+  const found = await load(id, await askedVersion(searchParams));
   const opening = await measurePublicPage(id, typeof found === 'object' ? found.version : found);
   if (found === 'gone') return <LinkNotAvailable universeUrl={universeUrl} />;
   if (found === 'broken') return <LinkNotAvailable universeUrl={universeUrl} tryAgain />;

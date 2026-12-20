@@ -9,7 +9,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { acceptCheckResult, reconcileDiscover, setOnDiscover, type ItemRef } from '@/lib/discover';
 import { createBrick } from '@/lib/brick-create';
-import { deleteArtifact } from '@/lib/artifact-service';
+import { deleteArtifact, openByLink } from '@/lib/artifact-service';
 import { acceptCollectionCheck, collectionCheckSubject, COLLECTION_SIZE, MAX_COLLECTIONS } from '@/lib/discover-collections';
 import { handle } from '@/lib/discover-makers';
 import { POST as collectionRoute } from '@/app/api/collections/route';
@@ -434,6 +434,38 @@ run('Discover collections and makers', () => {
     expect(moved).toMatchObject({ version: 3, savedVersion: 2 });
   });
 
+  it('shows the saved version when its first listing appears after the save, with the newer draft said next to it', async () => {
+    const author = await makePerson('Samar');
+    const id = await createFor(author), pageId = await page(author, false);
+    // Unlisted version 2 is saved (a draft, no listing) ...
+    await answer(collection({ action: 'add', id, ...ref(pageId), version: 2 }, author));
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } })).listingId).toBeNull();
+    // ... then version 2 is listed ... and then the owner starts a draft version 3.
+    await prisma.artifact.update({ where: { id: pageId }, data: { openScope: 'link', publishedVersion: 2, publishedTitle: 'Listed two' } });
+    await list({ kind: 'artifact', id: pageId }, author);
+    await prisma.artifact.update({ where: { id: pageId }, data: { latestVersion: 3, versions: { create: { number: 3, fileKey: randomUUID(), sizeBytes: 10 } } } });
+    const shown = (await answer(collection({ id, action: 'get' }, author))).collection.entries[0];
+    expect(shown).toMatchObject({ version: 2, title: 'Listed two', newerVersion: 3 });
+    expect(shown.savedVersion).toBeUndefined();
+    // Make public sends exactly that version
+    expect((await answer(collection({ action: 'publish', id }, author))).collection.entries[0]).toMatchObject({ version: 2 });
+    expect(await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } })).toMatchObject({ version: 2 });
+  });
+
+  it('opens a page by link at the version a card names or not at all, and never another version', async () => {
+    const files = { urlFor: (fileKey: string) => 'https://bucket.test/' + fileKey, get: async () => '' } as never;
+    const pageId = await page(sara);
+    const at = (version: number | null) => openByLink(pageId, { files, now: new Date() }, version);
+    expect((await at(null)).version).toBe(1);
+    expect((await at(1)).version).toBe(1);
+    // Version 2 exists as a draft, but the link shows version 1: asking for 2 is not a way to see it
+    await expect(at(2)).rejects.toMatchObject({ code: 'not_found' });
+    await publish(pageId, 2);
+    await expect(at(1)).rejects.toMatchObject({ code: 'not_found' });
+    expect((await at(2)).version).toBe(2);
+    await expect(at(3)).rejects.toMatchObject({ code: 'not_found' });
+  });
+
   it('keeps the draft version the owner saved: publishing never swaps it for the listed version, and an explicit choice works', async () => {
     const author = await makePerson('Dana');
     const id = await createFor(author), pageId = await page(author);
@@ -669,6 +701,8 @@ run('Discover collections and makers', () => {
     expect(html).toContain('dir="rtl"');
     expect(html).toContain('&lt;img onerror=');
     expect(html).not.toContain('<img onerror=');
+    // A card opens the version it was approved at (listed version 1), not whatever the link shows later
+    expect(html).toContain(`href="/a/${artifactId}?v=1"`);
     await prisma.brickTemplate.update({ where: { id: tpl.id }, data: { audience: 'link' } });
     expect((await answer(maker(get, null))).maker.items).toMatchObject([{ brickName: null }]);
     await prisma.artifact.update({ where: { id: artifactId }, data: { openScope: 'me' } });

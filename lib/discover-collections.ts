@@ -70,7 +70,9 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
         // What the owner can open now is not the version they saved. The saved one is shown when it is still the listing they chose (with the
         // newer version they could open said next to it); otherwise what can be opened is shown with the version that was saved said next to it.
         // Publishing uses the saved version either way, so the owner is never shown one version and sent another.
-        if (saved.listingId !== null && item && same(saved, item)) return [{ ...entry(item), newerVersion: own.version }];
+        // A save that has no listing yet (made before the page's first listing) stands for the listing of the version it names, once there is one:
+        // that is what Make public sends; a save that has a listing stands for exactly that listing and epoch.
+        if (item && (saved.listingId !== null ? same(saved, item) : saved.version === item.version)) return [{ ...entry(item), newerVersion: own.version }];
         return [{ ...entry(own), savedVersion: saved.version }];
       }
       if (item && (!requiresListing || permitted(row, item))) {

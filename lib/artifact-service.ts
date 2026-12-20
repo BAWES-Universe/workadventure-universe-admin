@@ -1518,12 +1518,15 @@ export interface PublicView {
  * with nothing published is not available. One answer for every other case (not there, run out, shared only with its
  * chat, a published version that is gone), so the page tells nobody which of them it is.
  */
-export async function openByLink(id: string, ctx: Context = defaultContext()): Promise<PublicView> {
+export async function openByLink(id: string, ctx: Context = defaultContext(), version: number | null = null): Promise<PublicView> {
   const { files, now } = ctx;
   pruneSometimes(ctx);
   const artifact = await loadArtifact(id, now);
   if (!isOpenByLink(artifact)) throw new ArtifactError('not_found', 404, 'No such artifact.');
   const shown = shownTo(artifact, { userId: null, inChat: false });
+  // A link that names a version (a Discover card, which was approved at that version) opens that version or nothing: the version the link shows
+  // is never swapped for it, and no other version is ever reachable this way. The same answer as any other link that is not available.
+  if (version !== null && version !== shown.number) throw new ArtifactError('not_found', 404, 'No such artifact.');
   return viewOfVersion(artifact, shown, await findShown(artifact, shown), files);
 }
 
