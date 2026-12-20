@@ -18,6 +18,7 @@ jest.mock('@/lib/discord', () => ({ notifyRoomAccess: jest.fn() }));
 import { prisma } from '@/lib/db';
 import { authenticateRequest } from '@/lib/oidc';
 import { PUT } from '@/app/api/members/[memberUUID]/chatId/route';
+import { signChatLink } from '@/lib/chat-link-proof';
 import { GET as roomAccess } from '@/app/api/room/access/route';
 
 const db = prisma as unknown as {
@@ -36,8 +37,8 @@ const ALICE = {
   isGuest: false,
 };
 
-function putChatId(identifier: string, body: unknown, authorized = true) {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+function putChatId(identifier: string, body: unknown, authorized = true, extra: Record<string, string> = {}) {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', ...extra };
   if (authorized) headers.Authorization = process.env.ADMIN_API_TOKEN as string;
   return PUT(
     new NextRequest(`http://localhost:3333/api/members/${encodeURIComponent(identifier)}/chatId`, {
@@ -76,8 +77,36 @@ describe('PUT /api/members/:id/chatId', () => {
     });
     expect(db.user.update).toHaveBeenCalledWith({
       where: { id: 'id-alice' },
-      data: { matrixChatId: '@alice:matrix.example.test', matrixChatVerifiedAt: expect.any(Date) },
+      data: { matrixChatId: '@alice:matrix.example.test', matrixChatVerifiedAt: null },
     });
+  });
+
+  it('stamps the link only for a request signed with the shared secret, and says so', async () => {
+    db.user.findMany.mockResolvedValue([ALICE]);
+    process.env.CHAT_LINK_PROOF_SECRET = 'a-shared-secret-of-at-least-32-chars!!';
+    const issuedAt = String(Math.floor(Date.now() / 1000));
+    const chatId = '@alice:matrix.example.test';
+    const signature = signChatLink(process.env.CHAT_LINK_PROOF_SECRET, ALICE.email, chatId, issuedAt);
+    try {
+      const response = await putChatId(ALICE.email, { chatId }, true, { 'x-chat-link-issued-at': issuedAt, 'x-chat-link-signature': signature });
+      expect(await response.json()).toEqual({ success: true, verified: true });
+      expect(db.user.update).toHaveBeenCalledWith({ where: { id: 'id-alice' }, data: { matrixChatId: chatId, matrixChatVerifiedAt: expect.any(Date) } });
+
+      db.user.update.mockClear();
+      const forged = await putChatId(ALICE.email, { chatId }, true, { 'x-chat-link-issued-at': issuedAt, 'x-chat-link-signature': signature.replace(/^./, signature[0] === 'a' ? 'b' : 'a') });
+      expect(await forged.json()).toEqual({ success: true, verified: false });
+      expect(db.user.update).toHaveBeenCalledWith({ where: { id: 'id-alice' }, data: { matrixChatId: chatId, matrixChatVerifiedAt: null } });
+    } finally {
+      delete process.env.CHAT_LINK_PROOF_SECRET;
+    }
+  });
+
+  it('leaves an existing stamp alone when an unsigned request repeats the id on file', async () => {
+    db.user.findMany.mockResolvedValue([{ ...ALICE, matrixChatId: '@alice:matrix.example.test' }]);
+
+    await putChatId(ALICE.email, { chatId: '@alice:matrix.example.test' });
+
+    expect(db.user.update).toHaveBeenCalledWith({ where: { id: 'id-alice' }, data: { matrixChatId: '@alice:matrix.example.test' } });
   });
 
   it.each([

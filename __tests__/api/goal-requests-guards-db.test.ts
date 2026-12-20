@@ -9,6 +9,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { answerRequest, claimReplies, confirmReply, goalRequest, pendingRequests, replyStillDeliverable, retireUndeliverableReplies } from '@/lib/goal-requests';
 import { GET as inbox, POST as answerRoute } from '@/app/api/admin/goal-requests/route';
 import { PUT as chatIdRoute } from '@/app/api/members/[memberUUID]/chatId/route';
+import { signChatLink } from '@/lib/chat-link-proof';
 import { POST as replies } from '@/app/api/bricks/items/goal-replies/route';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -16,6 +17,8 @@ jest.mock('@/lib/bot-limits', () => ({ getBrickLimits: async () => ({ longestRun
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const token = randomUUID();
+const PROOF_SECRET = 'a-shared-secret-of-at-least-32-chars!!';
+const previousProof = process.env.CHAT_LINK_PROOF_SECRET;
 const previousToken = process.env.BOT_SERVICE_TOKEN;
 const previousAdmins = process.env.SUPER_ADMINS;
 const people: string[] = [];
@@ -70,12 +73,13 @@ const post = (data: object) =>
 run('Goal-share request guards', () => {
   beforeAll(() => {
     process.env.ADMIN_API_TOKEN = process.env.ADMIN_API_TOKEN || 'admin-test-token';
+    process.env.CHAT_LINK_PROOF_SECRET = PROOF_SECRET;
     process.env.BOT_SERVICE_TOKEN = token;
     process.env.SUPER_ADMINS = '';
   });
 
   afterAll(async () => {
-    for (const [name, value] of Object.entries({ BOT_SERVICE_TOKEN: previousToken, SUPER_ADMINS: previousAdmins })) {
+    for (const [name, value] of Object.entries({ BOT_SERVICE_TOKEN: previousToken, SUPER_ADMINS: previousAdmins, CHAT_LINK_PROOF_SECRET: previousProof })) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
@@ -706,10 +710,20 @@ run('Goal-share request guards', () => {
   });
 
   describe('the chat-link route saves a link only for one account (CodeRabbit on #1189 round 4, Major)', () => {
-    const put = (identifier: string, chatId: string) => chatIdRoute(
-      new NextRequest(`http://localhost/api/members/${encodeURIComponent(identifier)}/chatId`, { method: 'PUT', headers: { authorization: process.env.ADMIN_API_TOKEN as string, 'content-type': 'application/json' }, body: JSON.stringify({ chatId }) }),
-      { params: Promise.resolve({ memberUUID: encodeURIComponent(identifier) }) }
-    );
+    const put = (identifier: string, chatId: string, proof?: { issuedAt?: string; signature?: string | null; secret?: string; identifier?: string; chatId?: string }) => {
+      const issuedAt = proof?.issuedAt ?? String(Math.floor(Date.now() / 1000));
+      const headers: Record<string, string> = { authorization: process.env.ADMIN_API_TOKEN as string, 'content-type': 'application/json' };
+      if (proof) {
+        headers['x-chat-link-issued-at'] = issuedAt;
+        const signature = proof.signature === undefined ? signChatLink(proof.secret ?? PROOF_SECRET, proof.identifier ?? identifier, proof.chatId ?? chatId, issuedAt) : proof.signature;
+        if (signature !== null) headers['x-chat-link-signature'] = signature;
+      }
+      return chatIdRoute(
+        new NextRequest(`http://localhost/api/members/${encodeURIComponent(identifier)}/chatId`, { method: 'PUT', headers, body: JSON.stringify({ chatId }) }),
+        { params: Promise.resolve({ memberUUID: encodeURIComponent(identifier) }) }
+      );
+    };
+    const linkOf = (id: string) => prisma.user.findUnique({ where: { id }, select: { matrixChatId: true, matrixChatVerifiedAt: true } });
 
     it('rejects an identifier that is one person\u2019s uuid and another\u2019s email, and stamps neither', async () => {
       const a = await world({ user: { matrixChatId: null, matrixChatVerifiedAt: null } });
@@ -721,11 +735,72 @@ run('Goal-share request guards', () => {
       for (const id of [a.ownerId, b.ownerId]) expect(await prisma.user.findUnique({ where: { id }, select: { matrixChatId: true, matrixChatVerifiedAt: true } })).toEqual({ matrixChatId: null, matrixChatVerifiedAt: null });
     });
 
-    it('stamps the one account an identifier names', async () => {
+    it('stamps the one account an identifier names, when the request carries a valid proof', async () => {
       const a = await world({ user: { matrixChatId: null, matrixChatVerifiedAt: null } });
-      const res = await put(a.ownerId, `@new-${a.ownerId}:example.test`);
+      const chatId = `@new-${a.ownerId}:example.test`;
+      const res = await put(a.ownerId, chatId, {});
       expect(res.status).toBe(200);
-      expect(await prisma.user.findUnique({ where: { id: a.ownerId }, select: { matrixChatId: true, matrixChatVerifiedAt: true } })).toEqual({ matrixChatId: `@new-${a.ownerId}:example.test`, matrixChatVerifiedAt: expect.any(Date) });
+      expect(await res.json()).toEqual({ success: true, verified: true });
+      expect(await linkOf(a.ownerId)).toEqual({ matrixChatId: chatId, matrixChatVerifiedAt: expect.any(Date) });
+    });
+
+    it.each([
+      ['no proof at all', undefined],
+      ['a signature made with another secret', { secret: 'another-secret-of-at-least-32-chars!' }],
+      ['a signature made for another member', { identifier: 'someone-else' }],
+      ['a signature made for another chat id', { chatId: '@someone:example.test' }],
+      ['a signature that expired', { issuedAt: String(Math.floor(Date.now() / 1000) - 600) }],
+      ['a missing signature', { signature: null }],
+      ['a malformed signature', { signature: 'nope' }],
+    ])('saves the link but never stamps it for %s', async (_name, proof) => {
+      const a = await world({ user: { matrixChatId: null, matrixChatVerifiedAt: null } });
+      const chatId = `@new-${a.ownerId}:example.test`;
+      const res = await put(a.ownerId, chatId, proof);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ success: true, verified: false });
+      expect(await linkOf(a.ownerId)).toEqual({ matrixChatId: chatId, matrixChatVerifiedAt: null });
+    });
+
+    it('never stamps when the secret is not set on Orbit, even for a signature made with the usual one', async () => {
+      const a = await world({ user: { matrixChatId: null, matrixChatVerifiedAt: null } });
+      const chatId = `@new-${a.ownerId}:example.test`;
+      delete process.env.CHAT_LINK_PROOF_SECRET;
+      try {
+        const res = await put(a.ownerId, chatId, {});
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ success: true, verified: false });
+        expect(await linkOf(a.ownerId)).toEqual({ matrixChatId: chatId, matrixChatVerifiedAt: null });
+      } finally {
+        process.env.CHAT_LINK_PROOF_SECRET = PROOF_SECRET;
+      }
+    });
+
+    it('clears an old stamp when an unsigned request changes the id, and keeps it when the id is the one on file', async () => {
+      const a = await world();
+      const stamped = (await linkOf(a.ownerId))!;
+      expect(stamped.matrixChatVerifiedAt).toEqual(expect.any(Date));
+      expect((await put(a.ownerId, a.matrixUserId)).status).toBe(200);
+      expect(await linkOf(a.ownerId)).toEqual(stamped);
+      expect((await put(a.ownerId, `@other-${a.ownerId}:example.test`)).status).toBe(200);
+      expect(await linkOf(a.ownerId)).toEqual({ matrixChatId: `@other-${a.ownerId}:example.test`, matrixChatVerifiedAt: null });
+    });
+
+    it('takes the id and the stamp off another account, whether or not the request is signed', async () => {
+      const holder = await world();
+      const taker = await world({ user: { matrixChatId: null, matrixChatVerifiedAt: null } });
+      expect((await put(taker.ownerId, holder.matrixUserId)).status).toBe(200);
+      expect(await linkOf(holder.ownerId)).toEqual({ matrixChatId: null, matrixChatVerifiedAt: null });
+      expect(await linkOf(taker.ownerId)).toEqual({ matrixChatId: holder.matrixUserId, matrixChatVerifiedAt: null });
+    });
+
+    it('an answer waits for a link that was saved without a proof, and goes out once a signed request stamps it', async () => {
+      const w = await world({ user: { matrixChatId: null, matrixChatVerifiedAt: null } });
+      const q = await answered(w);
+      const chatId = `@new-${w.ownerId}:example.test`;
+      await put(w.ownerId, chatId);
+      expect(await mine(w)).toEqual([]);
+      await put(w.ownerId, chatId, {});
+      expect(await mine(w)).toEqual([claimOf(w, q, { matrixUserId: chatId })]);
     });
   });
 });

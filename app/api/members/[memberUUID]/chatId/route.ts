@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { isMatrixUserId } from '@/lib/matrix-id';
+import { CHAT_LINK_ISSUED_AT_HEADER, CHAT_LINK_SIGNATURE_HEADER, chatLinkProofIsValid } from '@/lib/chat-link-proof';
 
 export async function PUT(
   request: NextRequest,
@@ -74,8 +75,18 @@ export async function PUT(
       );
     }
     
-    // The game only calls this with a chat ID it confirmed with the Matrix server, so this account owns it. Any
-    // other account still holding it got it from an older, unchecked claim: take it off them.
+    // The link is saved as before: the game only calls this with a chat ID it checked with the Matrix server, so this account owns it, and any
+    // other account still holding it got it from an older, unchecked claim: take it off them (stamp and all).
+    // It is stamped as verified only for a request signed with the secret the game and Orbit share (lib/chat-link-proof.ts): the admin credential
+    // this route takes is shared by everything that talks to Orbit and does not show that the game made the check. Without a valid proof the stamp
+    // is not written, and an old stamp is cleared when the id changes (a stamp belongs to the id it was written for).
+    const verified = chatLinkProofIsValid({
+      identifier: userIdentifier,
+      chatId,
+      issuedAt: request.headers.get(CHAT_LINK_ISSUED_AT_HEADER),
+      signature: request.headers.get(CHAT_LINK_SIGNATURE_HEADER),
+    });
+    const stamp = verified ? new Date() : user.matrixChatId === chatId ? undefined : null;
     await prisma.$transaction([
       prisma.user.updateMany({
         where: { matrixChatId: chatId, id: { not: user.id } },
@@ -83,11 +94,11 @@ export async function PUT(
       }),
       prisma.user.update({
         where: { id: user.id },
-        data: { matrixChatId: chatId, matrixChatVerifiedAt: new Date() },
+        data: { matrixChatId: chatId, ...(stamp === undefined ? {} : { matrixChatVerifiedAt: stamp }) },
       }),
     ]);
-    
-    return NextResponse.json({ success: true });
+
+    return NextResponse.json({ success: true, verified });
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json(
