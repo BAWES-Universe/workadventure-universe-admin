@@ -11,7 +11,7 @@ import { acceptCheckResult, reconcileDiscover, setOnDiscover, type ItemRef } fro
 import { createBrick } from '@/lib/brick-create';
 import { deleteArtifact, openByLink } from '@/lib/artifact-service';
 import { acceptCollectionCheck, collectionCheckSubject, COLLECTION_SIZE, MAX_COLLECTIONS } from '@/lib/discover-collections';
-import { handle } from '@/lib/discover-makers';
+import { handle, MAX_RESERVED_HANDLES } from '@/lib/discover-makers';
 import { POST as collectionRoute } from '@/app/api/collections/route';
 import { POST as makerRoute } from '@/app/api/makers/route';
 import { POST as adminRoute } from '@/app/api/admin/discover/collections/route';
@@ -39,9 +39,23 @@ it('states in the release guide that an Orbit from before 253 still hides a publ
   const guide = readFileSync('docs/RELEASE-0.5.0-MIGRATIONS.md', 'utf8');
   expect(guide).toContain('filters every collection by its owner\'s account, curated shelves too');
   expect(guide).toContain('**in the public state** whose recorded creator is banned or deleted is hidden from visitors');
+  // A handle that was given up stays the account's own, and what an older Orbit does meanwhile is said
+  expect(guide).toContain('a claim of a handle that is kept for another account is refused (`handle_taken`)');
+  expect(guide).toContain('an Orbit from before 254 neither writes nor checks these rows');
   // No manual undo that would let a deleted creator take their curated shelves with them
   expect(guide).toContain('Do **not** put 252\'s function body back by hand while any curated shelf exists');
   expect(guide).not.toMatch(/To undo it by hand, run the function body of 252/);
+});
+
+it('adds only a table nothing else points at and replaces the trigger function in migration 254, so it locks nothing in use', () => {
+  const sql = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+  expect(sql.match(/\b(ALTER|DROP|UPDATE|DELETE FROM "discover_handle)\b/g)).toBeNull();
+  expect(sql).not.toMatch(/REFERENCES|lock_timeout/i);
+  expect(sql.match(/CREATE TABLE "([a-z_]+)"/g)).toEqual(['CREATE TABLE "discover_handle_reservations"']);
+  // The function is the one of 253 with the reservation written first, nothing else
+  const body = (text: string) => text.replace(/--[^\n]*/g, '').match(/\$\$([\s\S]*?)\$\$/)![1].replace(/\s+/g, ' ').trim();
+  const before = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8');
+  expect(body(sql).replace(/INSERT INTO "discover_handle_reservations".*?ON CONFLICT \("handle"\) DO NOTHING; /, '')).toBe(body(before));
 });
 
 it('keeps one full Discover page, with a database guard on positions', () => {
@@ -147,6 +161,7 @@ run('Discover collections and makers', () => {
     process.env = before;
     await prisma.bot.deleteMany({ where: { id: { in: bots } } });
     await prisma.user.deleteMany({ where: { id: { in: people } } });
+    await prisma.discoverHandleReservation.deleteMany({ where: { OR: [{ userId: { in: people } }, { handle: { endsWith: tag } }] } });
     await prisma.discoverEvent.deleteMany({ where: { itemId: { in: itemIds } } });
     await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...subjects, ...bots] } } });
     await prisma.$disconnect();
@@ -639,6 +654,67 @@ run('Discover collections and makers', () => {
     expect(await deadlocks()).toBe(before + 1);
   });
 
+  it('reserves a handle an account gave up for that account: a rename or a deletion cannot hand a shared address to someone else', async () => {
+    const owner = await makePerson('Reserve1'), other = await makePerson('Reserve2');
+    const save = (name: string, person: Person) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, person);
+    await answer(save('old', owner));
+    await answer(save('new', owner));
+    // The old address shows nobody, and another account cannot claim it (a different account's own handle is still refused as before)
+    await answer(maker({ action: 'get', handle: 'old-' + tag }, null), 404);
+    await answer(save('old', other), 409);
+    await answer(save('new', other), 409);
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'old-' + tag } })).toMatchObject({ userId: owner.id });
+    // The account that gave it up takes it back, and then it is the other handle that is kept
+    await answer(save('old', owner));
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'old-' + tag } })).toBeNull();
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'new-' + tag } })).toMatchObject({ userId: owner.id });
+    await answer(maker({ action: 'get', handle: 'old-' + tag }, null));
+    // A deleted account's handle stays reserved for it, so nobody else can take the address
+    await prisma.user.delete({ where: { id: owner.id } });
+    people.splice(people.indexOf(owner.id), 1);
+    expect(await prisma.discoverMaker.findUnique({ where: { userId: owner.id } })).toBeNull();
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'old-' + tag } })).toMatchObject({ userId: owner.id });
+    await answer(save('old', other), 409);
+    await answer(maker({ action: 'get', handle: 'old-' + tag }, null), 404);
+    await answer(save('free', other));
+  });
+
+  it('keeps only the latest few handles an account gave up, so renaming over and over cannot hold unlimited names', async () => {
+    const owner = await makePerson('Reserve3'), other = await makePerson('Reserve4');
+    const save = (name: string, person: Person) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, person);
+    const names = Array.from({ length: MAX_RESERVED_HANDLES + 2 }, (_, i) => 'cap' + i);
+    for (const name of names) await answer(save(name, owner));
+    // The last one is in use; of the others the latest MAX_RESERVED_HANDLES are kept, so the oldest is free again
+    const kept = (await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id } })).map(r => r.handle).sort();
+    expect(kept).toEqual(names.slice(1, -1).map(name => name + '-' + tag).sort());
+    await answer(save(names[1], other), 409);
+    await answer(save(names[0], other));
+  });
+
+  it('migration 254 writes the reservation of a deleted account\u2019s handle and keeps the rest of the trigger function as it was', async () => {
+    const earlier = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+    const full = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+    const replacing = full.slice(full.indexOf('CREATE OR REPLACE FUNCTION'));
+    const author = await makePerson('Gone2'), shelf = randomUUID(), mineId = randomUUID(), name = 'gone-' + tag;
+    const rollback = new Error('rollback');
+    await expect(prisma.$transaction(async tx => {
+      await tx.$executeRawUnsafe(earlier);
+      for (let run = 0; run < 2; run++) {
+        await tx.$executeRawUnsafe(replacing);
+        await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, enabled) VALUES (${author.id}, ${name}, 'Gone', true)`;
+        await tx.$executeRaw`INSERT INTO discover_collections (id, owner_id, title, curated) VALUES (${shelf}, ${author.id}, 'Shelf', true), (${mineId}, ${author.id}, 'Mine', false)`;
+        await tx.$executeRaw`DELETE FROM users WHERE id = ${author.id}`;
+        // The handle is reserved for the account, the maker row and the account's own collection are gone, the curated shelf stays
+        expect(await tx.$queryRaw`SELECT handle, user_id FROM discover_handle_reservations WHERE handle = ${name}`).toEqual([{ handle: name, user_id: author.id }]);
+        expect(await tx.$queryRaw`SELECT 1 FROM discover_makers WHERE user_id = ${author.id}`).toEqual([]);
+        expect((await tx.$queryRaw<{ id: string }[]>`SELECT id FROM discover_collections WHERE id IN (${shelf}, ${mineId})`).map(r => r.id)).toEqual([shelf]);
+        await tx.$executeRaw`DELETE FROM discover_collections WHERE id = ${shelf}`;
+        await tx.$executeRaw`INSERT INTO users (id, uuid, name, email, updated_at) VALUES (${author.id}, ${author.uuid}, ${author.name}, ${author.email}, NOW())`;
+      }
+      throw rollback;
+    })).rejects.toBe(rollback);
+  });
+
   it('keeps the handle on opt-out and serializes mixed-case claims', async () => {
     const one = await makePerson('Ali'), two = await makePerson('Huda');
     const save = { action: 'save', name: 'Artist', bio: 'Games', enabled: true, handle: 'Artist-' + tag };
@@ -701,8 +777,8 @@ run('Discover collections and makers', () => {
     expect(html).toContain('dir="rtl"');
     expect(html).toContain('&lt;img onerror=');
     expect(html).not.toContain('<img onerror=');
-    // A card opens the version it was approved at (listed version 1), not whatever the link shows later
-    expect(html).toContain(`href="/a/${artifactId}?v=1"`);
+    // A card opens the version it was approved at (listed version 1), not whatever the link shows later; the version is in the path, which an older Orbit does not have
+    expect(html).toContain(`href="/a/${artifactId}/v/1"`);
     await prisma.brickTemplate.update({ where: { id: tpl.id }, data: { audience: 'link' } });
     expect((await answer(maker(get, null))).maker.items).toMatchObject([{ brickName: null }]);
     await prisma.artifact.update({ where: { id: artifactId }, data: { openScope: 'me' } });

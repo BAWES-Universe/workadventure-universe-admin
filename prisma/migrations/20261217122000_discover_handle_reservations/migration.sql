@@ -1,0 +1,25 @@
+-- A maker's address (/makers/<handle>) must never start to show another account's profile. Until now saving a new handle freed the old one
+-- at once, and deleting an account removed its handle row, so a different account could publish at an address that was shared before and
+-- the old links would show the new person. A handle an account gives up, by changing it or by being deleted, is now kept here for that
+-- account: it can take it back, nobody else can claim it. There is no foreign key (a deleted account's row must stay) and no existing table
+-- is altered, so this takes no lock on anything in use.
+CREATE TABLE "discover_handle_reservations" (
+    "handle" VARCHAR(39) PRIMARY KEY CHECK ("handle" COLLATE "C" ~ '^[a-z0-9]+(-[a-z0-9]+)*$'),
+    "user_id" TEXT NOT NULL,
+    "retired_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX "discover_handle_reservations_user_id_retired_at_idx" ON "discover_handle_reservations" ("user_id", "retired_at");
+
+-- The trigger function of migration 253 plus the reservation of the deleted account's handle (written before its row goes). Replacing a
+-- function changes no table and takes no lock on one; running it again changes nothing.
+CREATE OR REPLACE FUNCTION "remove_discover_galleries"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO "discover_handle_reservations" ("handle", "user_id")
+        SELECT "handle", "user_id" FROM "discover_makers" WHERE "user_id" = OLD."id"
+        ON CONFLICT ("handle") DO NOTHING;
+    DELETE FROM "discover_makers" WHERE "user_id" = OLD."id";
+    DELETE FROM "discover_collections" WHERE "owner_id" = OLD."id" AND NOT "curated";
+    RETURN OLD;
+END;
+$$;

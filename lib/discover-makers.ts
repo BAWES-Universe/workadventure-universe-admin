@@ -15,6 +15,9 @@ const reserved = new Set([
   'staff', 'static', 'support', 'system', 'team', 'terms', 'user', 'users', 'webmaster', 'www',
   'abuse', 'bawes', 'brick', 'bricks', 'collections', 'discover', 'library', 'makers', 'moderator', 'orbit', 'universe',
 ]);
+/** How many handles an account keeps for itself after giving them up (the latest ones). */
+export const MAX_RESERVED_HANDLES = 5;
+
 export const handle = z.string().trim().max(39).regex(/^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$/)
   .transform(value => value.toLowerCase()).refine(value => !reserved.has(value));
 
@@ -83,13 +86,33 @@ export async function makers(viewer: Viewer, input: unknown) {
     const where = { userId };
     const select = { handle: true, name: true, bio: true, enabled: true };
     if (command.action === 'save') {
-      // Serialize claims before checking, so neither a duplicate handle nor
-      // a losing request's private profile reaches a database error message.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle'), hashtext(${command.handle}))`;
+      // One person's saves one at a time (so the handle they hold is the one that is read below), then the handles this save touches (the new
+      // one, and the one it gives up) in one sorted order: serialized before checking, so neither a duplicate handle nor a losing request's
+      // private profile reaches a database error message.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle-owner'), hashtext(${userId}))`;
+      const current = await tx.discoverMaker.findUnique({ where, select: { handle: true } });
+      for (const name of [...new Set([command.handle, current?.handle ?? command.handle])].sort()) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle'), hashtext(${name}))`;
+      }
+      // The maker row is read before the reservation: a save that gives a handle up writes the reservation in the same transaction that frees
+      // the handle, so one of the two reads always sees it.
       const taken = await tx.discoverMaker.findUnique({ where: { handle: command.handle }, select: { userId: true } });
       if (taken && taken.userId !== userId) throw new GalleryError('handle_taken');
+      const kept = await tx.discoverHandleReservation.findUnique({ where: { handle: command.handle }, select: { userId: true } });
+      // A handle an account gave up is its own to take back, and nobody else's
+      if (kept && kept.userId !== userId) throw new GalleryError('handle_taken');
+      if (kept) await tx.discoverHandleReservation.deleteMany({ where: { handle: command.handle, userId } });
       const data = { handle: command.handle, name: command.name, bio: command.bio ?? '', enabled: command.enabled };
-      return { profile: await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select }) };
+      const profile = await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select });
+      if (current && current.handle !== command.handle) {
+        await tx.discoverHandleReservation.upsert({
+          where: { handle: current.handle }, create: { handle: current.handle, userId }, update: { userId, retiredAt: new Date() },
+        });
+        // An account keeps only its latest few given-up handles: renaming over and over cannot hold an unlimited number of names
+        await tx.$executeRaw`DELETE FROM discover_handle_reservations WHERE user_id = ${userId} AND handle NOT IN (
+          SELECT handle FROM discover_handle_reservations WHERE user_id = ${userId} ORDER BY retired_at DESC, handle LIMIT ${MAX_RESERVED_HANDLES})`;
+      }
+      return { profile };
     }
     if (command.action === 'disable') await tx.discoverMaker.updateMany({ where, data: { enabled: false } });
     return { profile: await tx.discoverMaker.findUnique({ where, select }) };

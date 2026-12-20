@@ -31,9 +31,9 @@ type Words = typeof headings.en;
 function card(w: Words, kind: string, id: string, version: number, title: string, credit?: string | null) {
   const tile = kind === 'brick_template' || kind === 'app' || kind === 'markdown' || kind === 'svg' ? kind : 'page';
   const content = `<div class="tile ${tile}">${w[tile]}</div><strong dir="auto">${escape(title)}</strong>`;
-  // Public pages have the existing /a address, with the version the card was approved at: the link opens that version, or says it is not
-  // available any more. Templates open in the game's authenticated look-before-use flow, never via a running Brick's address.
-  const target = tile === 'brick_template' ? content : `<a href="/a/${encodeURIComponent(id)}?v=${encodeURIComponent(String(version))}">${content}</a>`;
+  // Public pages open at the version the card was approved at: the link opens that version, or says it is not available any more. The version
+  // is in the PATH so that an Orbit from before it answers 404 (a query it does not know it would ignore, and open another version). Templates open in the game's authenticated look-before-use flow, never via a running Brick's address.
+  const target = tile === 'brick_template' ? content : `<a href="/a/${encodeURIComponent(id)}/v/${encodeURIComponent(String(version))}">${content}</a>`;
   return `<article>${target}${credit ? `<small dir="auto">${escape(credit)}</small>` : ''}</article>`;
 }
 

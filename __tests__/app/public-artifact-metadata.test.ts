@@ -1,4 +1,5 @@
 import { generateMetadata } from '@/app/a/[id]/page';
+import { generateMetadata as versionMetadata } from '@/app/a/[id]/v/[version]/page';
 import { ArtifactError } from '@/lib/artifacts';
 import { openByLink, type PublicView } from '@/lib/artifact-service';
 
@@ -39,16 +40,17 @@ describe('what a pasted artifact link previews as', () => {
     expect((await metadataFor('broken')).title).toBe('Universe');
   });
 
-  it('opens the version a card names, or nothing, and treats anything else in ?v as a link that is not available', async () => {
+  it('opens the version a card names in the path, or nothing, and treats anything else there as a link that is not available', async () => {
     opened.mockResolvedValue(page);
-    expect((await generateMetadata({ params: Promise.resolve({ id: 'ver-3' }), searchParams: Promise.resolve({ v: '3' }) })).title).toBe('Dubai trip, day 3');
+    const forVersion = (id: string, version: string) => versionMetadata({ params: Promise.resolve({ id, version }) });
+    expect((await forVersion('ver-3', '3')).title).toBe('Dubai trip, day 3');
     expect(opened).toHaveBeenLastCalledWith('ver-3', undefined, 3);
-    await metadataFor('ver-none');
+    // The plain address has no version, and a query on it does not give it one
+    await generateMetadata({ params: Promise.resolve({ id: 'ver-none' }), searchParams: Promise.resolve({ v: '3' }) } as never);
     expect(opened).toHaveBeenLastCalledWith('ver-none');
     opened.mockClear();
-    for (const [index, v] of ['abc', '0', '01', '-1', '2.5', '1e3', '9999999999', ['1', '2']].entries()) {
-      const metadata = await generateMetadata({ params: Promise.resolve({ id: `ver-bad-${index}` }), searchParams: Promise.resolve({ v }) });
-      expect(metadata).toEqual({ title: 'Universe', robots: { index: false, follow: false }, referrer: 'no-referrer' });
+    for (const [index, version] of ['abc', '0', '01', '-1', '2.5', '1e3', '9999999999', '1%2F2'].entries()) {
+      expect(await forVersion(`ver-bad-${index}`, version)).toEqual({ title: 'Universe', robots: { index: false, follow: false }, referrer: 'no-referrer' });
     }
     expect(opened).not.toHaveBeenCalled();
   });
