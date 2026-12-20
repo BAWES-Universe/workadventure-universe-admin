@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { wokaLayersFor } from '@/lib/woka-avatar';
-import { activeAccount, description, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Viewer } from './discover-gallery';
+import { publicPins } from '@/lib/daily-publishing/read';
+import { activeAccount, description, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { entry, listed } from './discover-selection';
 import { publicCollections } from './discover-collections';
 
@@ -26,30 +27,13 @@ const requests = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('save'), handle, name: displayName, bio: description.optional(), enabled: z.boolean() }),
 ]);
 
-// #1138 owns permission, withdrawal and the pin. Its response is ordered by
-// artifact id. Keep one public pin, dropping all unrelated fields (including
-// the underlying Brick's private name). Never send a service token to a URL
-// derived from the request, and never follow a redirect with it.
-const publicPin = z.object({
-  artifactId: id, version: z.int32().positive(), title: z.string(), kind: z.string(), why: z.string().nullable(),
-});
-async function pinFor(userId: string) {
-  const configured = process.env.ADMIN_API_URL || process.env.NEXT_PUBLIC_API_URL;
-  if (!configured || !process.env.ADMIN_API_TOKEN) return null;
-  try {
-    const url = new URL('/api/daily-publishing/profile', configured);
-    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && process.env.NODE_ENV !== 'production')) return null;
-    const response = await fetch(url, {
-      method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(2_500), // live-presence.ts read budget
-      headers: { Authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId }),
-    });
-    if (!response.ok) return null;
-    const parsed = z.object({ pins: z.array(publicPin) }).safeParse(await response.json());
-    return parsed.success ? parsed.data.pins[0] ?? null : null;
-  } catch {
-    return null;
-  }
+// #1138 owns permission, withdrawal and the pin (publicPins). It is read here in the same snapshot as the rest of the page, so the pin shown
+// is the one Orbit's own eligibility decision gives at that moment: still chosen for the publication it was made for (a withdrawal and a new
+// publication drop it), not under a ban or a moderation hold, and open by link or publicly. Only the fields below leave this boundary; the
+// underlying Brick's private name never does.
+async function pinFor(tx: Tx, userId: string) {
+  const [pin] = (await publicPins(tx, userId)).pins;
+  return pin ? { artifactId: pin.artifactId, version: pin.version, title: pin.title, kind: pin.kind, why: pin.why ?? null } : null;
 }
 
 const safePicture = (layer: string) => {
@@ -60,9 +44,8 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
   const profile = await prisma.discoverMaker.findUnique({ where, select: { userId: true, enabled: true } });
   if (!profile || (!preview && !profile.enabled)) unavailable();
   const { userId } = profile;
-  // No open connection while waiting for Orbit's profile route. Re-read the
-  // opt-in and the handle after these requests, even in the visitor preview.
-  const [picture, pin] = await Promise.all([wokaLayersFor(userId), pinFor(userId)]);
+  // No open connection while the picture is read. Re-read the opt-in and the handle after it, even in the visitor preview.
+  const picture = await wokaLayersFor(userId);
   return snapshot(async tx => {
     const live = await tx.discoverMaker.findFirst({
       where: { ...where, userId, ...(preview ? {} : { enabled: true }) }, select: { handle: true, name: true, bio: true },
@@ -70,12 +53,8 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
     if (!live || !await activeAccount(tx, userId)) unavailable();
     const items = (await listed(tx, { maker: userId })).map(item => entry({ ...item, makerName: live.name, makerHandle: live.handle }));
     const collections = await publicCollections(tx, { maker: userId });
-    // A pin can be withdrawn from publication while its read is in flight.
-    const currentPin = pin && await tx.artifact.findFirst({
-      where: { id: pin.artifactId, ownerId: userId, publishedVersion: pin.version, openScope: { in: ['link', 'public'] },
-        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }, select: { id: true },
-    });
-    return { ...live, picture: picture.filter(safePicture), items, collections, pin: currentPin ? pin : null };
+    const pin = await pinFor(tx, userId);
+    return { ...live, picture: picture.filter(safePicture), items, collections, pin };
   });
 }
 

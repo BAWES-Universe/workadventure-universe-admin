@@ -23,13 +23,13 @@ export function choice({ kind, subjectId, version, listingId, epoch }: Selection
 
 /** Only public fields. Neither the Orbit identity nor a reference to a running Brick leaves this boundary. */
 export function entry(item: Selection, reviewReplacement = false) {
-  const { kind, subjectId, version, title, listingId, artifactKind, makerName, makerHandle, brickName } = item;
-  return { kind, subjectId, version, title, listingId, artifactKind, makerName, makerHandle, brickName, reviewReplacement, unavailable: false };
+  const { kind, subjectId, version, title, listingId, epoch, artifactKind, makerName, makerHandle, brickName } = item;
+  return { kind, subjectId, version, title, listingId, epoch, artifactKind, makerName, makerHandle, brickName, reviewReplacement, unavailable: false };
 }
 
 export function missing(item: Choice, reviewReplacement: boolean) {
   return {
-    kind: item.kind, subjectId: item.subjectId, version: item.version, title: '', listingId: null,
+    kind: item.kind, subjectId: item.subjectId, version: item.version, title: '', listingId: null, epoch: null,
     artifactKind: null, makerName: null, makerHandle: null, brickName: null, reviewReplacement, unavailable: true,
   };
 }

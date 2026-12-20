@@ -99,6 +99,16 @@ async function page(owner: Person, listed = true, makerBotId = 'not-public-' + t
   if (listed) await list({ kind: 'artifact', id: row.id }, owner);
   return row.id;
 }
+/** The maker chooses one of their published pages as their pin (what Orbit's daily publishing pin route stores). */
+async function choosePin(owner: Person, artifactId: string, why = 'An example') {
+  const page = await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } });
+  await prisma.dailyPublisher.upsert({ where: { userId: owner.id }, create: { userId: owner.id, timeZone: 'UTC' }, update: {} });
+  await prisma.dailyProfilePin.upsert({
+    where: { userId_artifactId: { userId: owner.id, artifactId } },
+    create: { userId: owner.id, artifactId, version: page.publishedVersion!, why, publishedAt: page.publishedAt },
+    update: { version: page.publishedVersion!, why, publishedAt: page.publishedAt },
+  });
+}
 async function publish(id: string, publishedVersion: number) {
   await prisma.$transaction(async tx => {
     await tx.artifact.update({ where: { id }, data: { publishedVersion, publishedTitle: 'Game ' + publishedVersion } });
@@ -184,7 +194,14 @@ run('Discover collections and makers', () => {
     expect((await mine(id)).entries[0]).toMatchObject({ title: 'Shared', version: 1 });
     const own = await page(sara);
     await answer(collection({ action: 'add', id, ...ref(own), version: 2 }));
-    expect((await mine(id)).entries[1].subjectId).toBe(own);
+    // The owner's own page is listed at version 1 and has a draft version 2. Saving version 2 keeps the draft the owner can open (its version
+    // and title), when it is read straight away and again later, and does not turn into the listed version 1 and its published title.
+    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
+    expect((await answer(collection({ action: 'get', id }))).collection.entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
+    // Saving the listed version shows the listing as before.
+    await answer(collection({ action: 'remove', id, ...ref(own) }));
+    await answer(collection({ action: 'add', id, ...ref(own), version: 1 }));
+    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 1, title: 'Pixel Quiz' });
   });
 
   it('refuses another maker’s listed work, unlisted work, empty publication and ordinary pinning', async () => {
@@ -244,8 +261,16 @@ run('Discover collections and makers', () => {
       where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } },
     });
     expect((await prisma.discoverListing.findUniqueOrThrow({ where: { id: old.listingId! } })).epoch).not.toBe(old.epoch);
-    await answer(collection({ action: 'replace', id, ...ref(first), version: 2 }), 409);
-    const result = await answer(collection({ action: 'replace', id, ...ref(first), version: 1 }));
+    const shown = (await mine(id)).entries.find((e: { subjectId: string }) => e.subjectId === first);
+    const same = { listingId: shown.listingId, epoch: shown.epoch };
+    expect(same).toEqual({ listingId: old.listingId, epoch: expect.any(Number) });
+    await answer(collection({ action: 'replace', id, ...ref(first), version: 2, ...same }), 409);
+    // The curator confirmed one exact listing: the listing as it stood before (same version, an older epoch), another listing, or no listing at all is refused
+    await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: old.listingId, epoch: shown.epoch + 1 }), 409);
+    await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: 'another-listing', epoch: shown.epoch }), 409);
+    await answer(collection({ action: 'replace', id, ...ref(first), version: 1 }), 409);
+    expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).epoch).toBe(old.epoch);
+    const result = await answer(collection({ action: 'replace', id, ...ref(first), version: 1, ...same }));
     expect(result.collection.state).toBe('checking');
     expect(await pass(id, await revision(id))).toBe(true);
     expect((await live(id)).entries.map((e: { title: string }) => e.title)).toEqual(['Game 1', 'Pixel Quiz']);
@@ -272,6 +297,45 @@ run('Discover collections and makers', () => {
     expect((await curated()).entries).toHaveLength(1);
     await answer(admin({ action: 'pin', id, pinned: false }));
     expect(await curated()).toBeUndefined();
+  });
+
+  it('keeps a curated shelf for Universe: a ban on, or the deletion of, the admin who made it neither hides nor removes it, and another admin keeps it', async () => {
+    const first = await makePerson('Curator1'), second = await makePerson('Curator2');
+    const admins = process.env.SUPER_ADMINS;
+    process.env.SUPER_ADMINS = [admins, first.email, second.email].join(',');
+    const as = (person: Person) => jest.mocked(getSessionUser).mockResolvedValue({ ...person, isSuperAdmin: true, tags: [] } as never);
+    as(first);
+    const a = await page(omar);
+    const { id } = (await answer(admin({ action: 'create', title: 'Universe picks' }))).collection;
+    await answer(admin({ action: 'add', id, ...ref(a) }));
+    await answer(admin({ action: 'pin', id, pinned: true }));
+    expect(await pass(id, await revision(id))).toBe(true);
+    const row = await prisma.discoverCollection.findUniqueOrThrow({ where: { id } });
+    expect(row).toMatchObject({ ownerId: null, createdBy: first.id, curated: true });
+    const curated = async () => (await answer(collection({ action: 'curated' }, null))).collections.find((c: { id: string }) => c.id === id);
+    expect((await curated()).entries).toHaveLength(1);
+    // A ban on the account that made it does not hide the shelf.
+    const ban = await prisma.ban.create({ data: { userId: first.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+    try {
+      expect((await curated()).entries).toHaveLength(1);
+    } finally {
+      await prisma.ban.delete({ where: { id: ban.id } });
+    }
+    // Another admin maintains it, and it survives the creator's account being deleted.
+    as(second);
+    await answer(admin({ action: 'rename', id, title: 'Universe picks, kept' }));
+    expect(await pass(id, await revision(id))).toBe(true);
+    await prisma.user.delete({ where: { id: first.id } });
+    people.splice(people.indexOf(first.id), 1);
+    expect(await prisma.discoverCollection.findUnique({ where: { id } })).toMatchObject({ title: 'Universe picks, kept', createdBy: first.id });
+    expect((await curated()).entries).toHaveLength(1);
+    await answer(admin({ action: 'delete', id }));
+    process.env.SUPER_ADMINS = admins;
+  });
+
+  it('lets the database refuse a curated shelf with an owner and a member collection without one', async () => {
+    await expect(prisma.discoverCollection.create({ data: { ownerId: omar.id, title: 'Owned shelf', curated: true } })).rejects.toThrow();
+    await expect(prisma.discoverCollection.create({ data: { ownerId: null, title: 'Ownerless', curated: false } })).rejects.toThrow();
   });
 
   it('keeps the handle on opt-out and serializes mixed-case claims', async () => {
@@ -311,20 +375,15 @@ run('Discover collections and makers', () => {
     } } } });
     subjects.push(tpl.id);
     await list({ kind: 'brick_template', id: tpl.id }, author);
-    process.env.ADMIN_API_URL = 'https://orbit.example.test';
     const pin = { artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: 'An example' };
-    const fetcher = jest.spyOn(global, 'fetch').mockImplementation(async () =>
-      Response.json({ pins: [{ ...pin, makerName: 'Private Brick' }, { ...pin, why: 'Not the first' }] }));
+    await choosePin(author, artifactId);
     const { maker: visitor } = await answer(maker(get, null));
-    expect(fetcher).toHaveBeenCalledWith(new URL('https://orbit.example.test/api/daily-publishing/profile'), expect.objectContaining({
-      method: 'POST', redirect: 'error', body: JSON.stringify({ userId: author.id }),
-    }));
     expect(Object.keys(visitor).sort()).toEqual(['bio', 'collections', 'handle', 'items', 'name', 'picture', 'pin']);
     expect(visitor.picture.length).toBeGreaterThan(0);
     expect(visitor.pin).toEqual(pin);
     expect(visitor.items).toHaveLength(2);
     expect(visitor.items.map((e: { brickName: string }) => e.brickName)).toEqual(['Public recipe', 'Public recipe']);
-    expect(Object.keys(visitor.items[0]).sort()).toEqual(['artifactKind', 'brickName', 'kind', 'listingId', 'makerHandle', 'makerName', 'reviewReplacement', 'subjectId', 'title', 'unavailable', 'version']);
+    expect(Object.keys(visitor.items[0]).sort()).toEqual(['artifactKind', 'brickName', 'epoch', 'kind', 'listingId', 'makerHandle', 'makerName', 'reviewReplacement', 'subjectId', 'title', 'unavailable', 'version']);
     expect(visitor.collections).toHaveLength(1);
     expect(Object.keys(visitor.collections[0]).sort()).toEqual(['curated', 'entries', 'id', 'intro', 'state', 'title']);
     for (const field of [author.id, author.uuid, author.email, secret, 'Private', 'Draft title', brick.id]) {
@@ -347,7 +406,6 @@ run('Discover collections and makers', () => {
     expect((await answer(maker(get, null))).maker).toMatchObject({ pin: null, items: [], collections: [{ entries: [] }] });
     await answer(maker({ action: 'disable' }, author));
     expect((await render()).status).toBe(404);
-    delete process.env.ADMIN_API_URL;
   });
 
   it('erases galleries on account deletion', async () => {
@@ -384,27 +442,79 @@ run('Discover collections and makers', () => {
     expect((await live(id)).entries).toHaveLength(1);
   });
 
-  it('serves a pin only while it is the published version the maker still has open', async () => {
+  it('serves a pin only while it is the published version the maker still has open, chosen for this publication', async () => {
     const author = await makePerson('Pinner');
     const artifactId = await page(author);
     const name = 'pinner-' + tag;
     await answer(maker({ action: 'save', handle: name, name: 'Pinner', enabled: true }, author));
-    process.env.ADMIN_API_URL = 'https://orbit.example.test';
-    const pin = { artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: null };
-    jest.spyOn(global, 'fetch').mockImplementation(async () => Response.json({ pins: [pin] }));
+    const pin = { artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: 'An example' };
+    await choosePin(author, artifactId);
+    const get = { action: 'get', handle: name };
+    const shown = async () => (await answer(maker(get, null))).maker.pin;
+    expect(await shown()).toEqual(pin);
+    await publish(artifactId, 2); // the pin names version 1, which is no longer the published one
+    expect(await shown()).toBeNull();
+    await publish(artifactId, 1);
+    const republished = { ...pin, title: 'Game 1' }; // publishing again sets the published title
+    expect(await shown()).toEqual(republished);
+    // The same version withdrawn and published again is a new publication: the old pin stays withdrawn until the maker chooses again.
+    await prisma.artifact.update({ where: { id: artifactId }, data: { publishedAt: new Date('2027-01-02T00:00:00Z') } });
+    expect(await shown()).toBeNull();
+    await choosePin(author, artifactId);
+    expect(await shown()).toEqual(republished);
+    // A moderation hold on the page changes none of its fields, and takes the pin away; so does the maker unpinning it.
+    await prisma.discoverItem.update({ where: { artifactId }, data: { universeHold: 'policy' } });
+    expect(await shown()).toBeNull();
+    await prisma.discoverItem.update({ where: { artifactId }, data: { universeHold: null } });
+    expect(await shown()).toEqual(republished);
+    await prisma.dailyProfilePin.deleteMany({ where: { userId: author.id } });
+    expect(await shown()).toBeNull();
+    await choosePin(author, artifactId);
+    const stranger = await makePerson('Stranger');
+    await prisma.artifact.update({ where: { id: artifactId }, data: { ownerId: stranger.id } });
+    expect(await shown()).toBeNull();
+  });
+
+  it('decides the pin in the same snapshot as the rest of the page, so a withdrawal that lands between two reads cannot show an old pin', async () => {
+    const author = await makePerson('Racer');
+    const artifactId = await page(author);
+    const name = 'racer-' + tag;
+    await answer(maker({ action: 'save', handle: name, name: 'Racer', enabled: true }, author));
+    await choosePin(author, artifactId);
+    const get = { action: 'get', handle: name };
+    // Republish the same version right after the page's pin is first looked at: one snapshot gives one answer (the old publication's pin,
+    // whole, or none), never a pin that mixes the read from before with the page from after.
+    const original = prisma.$transaction.bind(prisma);
+    let republished = false;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((run: unknown, ...rest: unknown[]) => {
+      if (typeof run !== 'function' || republished) return (original as (...args: unknown[]) => unknown)(run, ...rest);
+      return (original as (...args: unknown[]) => unknown)(async (tx: { dailyProfilePin: { findMany: (...args: unknown[]) => Promise<unknown> } }) => {
+        const wrapped = new Proxy(tx, { get(target, property, receiver) {
+          const value = Reflect.get(target, property, receiver);
+          if (property !== 'dailyProfilePin') return value;
+          return new Proxy(value as object, { get(delegate, method) {
+            const call = Reflect.get(delegate, method);
+            if (method !== 'findMany') return call;
+            return async (...args: unknown[]) => {
+              const rows = await (call as (...a: unknown[]) => Promise<unknown>).apply(delegate, args);
+              if (!republished) {
+                republished = true;
+                await prisma.artifact.update({ where: { id: artifactId }, data: { publishedAt: new Date('2027-02-03T00:00:00Z') } });
+              }
+              return rows;
+            };
+          } });
+        } });
+        return (run as (tx: unknown) => Promise<unknown>)(wrapped);
+      }, ...rest);
+    }) as never);
     try {
-      const get = { action: 'get', handle: name };
-      expect((await answer(maker(get, null))).maker.pin).toEqual(pin);
-      await publish(artifactId, 2); // the pin names version 1, which is no longer the published one
-      expect((await answer(maker(get, null))).maker.pin).toBeNull();
-      await publish(artifactId, 1);
-      expect((await answer(maker(get, null))).maker.pin).toEqual(pin);
-      const stranger = await makePerson('Stranger');
-      await prisma.artifact.update({ where: { id: artifactId }, data: { ownerId: stranger.id } });
-      expect((await answer(maker(get, null))).maker.pin).toBeNull();
+      expect((await answer(maker(get, null))).maker.pin).toEqual({ artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: 'An example' });
     } finally {
-      delete process.env.ADMIN_API_URL;
+      spy.mockRestore();
     }
+    expect(republished).toBe(true);
+    expect((await answer(maker(get, null))).maker.pin).toBeNull();
   });
 
   it('credits a Brick template only when the same maker shared it', async () => {
@@ -456,24 +566,19 @@ run('Discover collections and makers', () => {
     await page(author);
     const name = 'optout-' + tag;
     await answer(maker({ action: 'save', handle: name, name: 'Optout', enabled: false }, author));
-    process.env.ADMIN_API_URL = 'https://orbit.example.test';
     const get = { action: 'get', handle: name };
-    const fetcher = jest.spyOn(global, 'fetch').mockImplementation(async () => Response.json({ pins: [] }));
-    try {
-      // Not opted in: no request for the pin is even made.
-      await answer(maker(get, null), 404);
-      expect(fetcher).not.toHaveBeenCalled();
-      // Opted in, then out while the pin read is in flight: the page is not served.
-      await answer(maker({ action: 'save', handle: name, name: 'Optout', enabled: true }, author));
-      fetcher.mockImplementation(async () => {
-        await prisma.discoverMaker.update({ where: { userId: author.id }, data: { enabled: false } });
-        return Response.json({ pins: [] });
-      });
-      await answer(maker(get, null), 404);
-      expect(fetcher).toHaveBeenCalledTimes(1);
-    } finally {
-      delete process.env.ADMIN_API_URL;
-    }
+    // Not opted in: not served.
+    await answer(maker(get, null), 404);
+    // Opted in, then out after the opt-in was first read (while the picture is read): the page is not served.
+    await answer(maker({ action: 'save', handle: name, name: 'Optout', enabled: true }, author));
+    const lookup = prisma.discoverMaker.findUnique.bind(prisma.discoverMaker);
+    const spy = jest.spyOn(prisma.discoverMaker, 'findUnique').mockImplementationOnce(((args: never) =>
+      lookup(args).then(async (row: unknown) => {
+        await prisma.discoverMaker.updateMany({ where: { userId: author.id }, data: { enabled: false } });
+        return row;
+      })) as never);
+    await answer(maker(get, null), 404);
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 
   it('limits how many collections one member can make, but not another member or a curator', async () => {
@@ -489,7 +594,7 @@ run('Discover collections and makers', () => {
     await createFor(omar);
     // Curated rows belong to Universe: they never use up a member's places ...
     const curator = await makePerson('Curator');
-    await prisma.discoverCollection.createMany({ data: Array.from({ length: MAX_COLLECTIONS }, (_, index) => ({ id: randomUUID(), ownerId: curator.id, title: 'Curated ' + index, curated: true })) });
+    await prisma.discoverCollection.createMany({ data: Array.from({ length: MAX_COLLECTIONS }, (_, index) => ({ id: randomUUID(), ownerId: null, createdBy: curator.id, title: 'Curated ' + index, curated: true })) });
     await createFor(curator);
     // ... and a curator whose own collections are full can still curate.
     await prisma.discoverCollection.createMany({ data: Array.from({ length: MAX_COLLECTIONS }, (_, index) => ({ id: randomUUID(), ownerId: sara.id, title: 'Mine ' + index })) });

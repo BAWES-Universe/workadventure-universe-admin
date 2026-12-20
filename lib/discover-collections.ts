@@ -16,7 +16,7 @@ const edits = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('create'), title, intro: description.optional() }),
   z.strictObject({ action: z.literal('rename'), id, title, intro: description.optional() }),
   z.strictObject({ action: z.literal('add'), id, ...ref, version: version.optional() }),
-  z.strictObject({ action: z.literal('replace'), id, ...ref, version }),
+  z.strictObject({ action: z.literal('replace'), id, ...ref, version, listingId: id.optional(), epoch: z.int32().positive().optional() }),
   z.strictObject({ action: z.literal('remove'), id, ...ref }),
   z.strictObject({ action: z.literal('reorder'), id, order: z.array(z.strictObject(ref)).max(COLLECTION_SIZE) }),
   z.strictObject({ action: z.literal('publish'), id }),
@@ -51,14 +51,20 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
   const current = new Map((await listed(tx, { refs })).map(item => [key(item), item]));
   const fallback = new Map<string, Selection>();
   if (owner) {
-    const privateRefs = rows.filter(row => !row.curated && row.state === 'private')
-      .flatMap(row => row.entries).filter(ref => !current.has(key(ref)));
-    for (const item of await privateItems(tx, privateRefs, rows[0].ownerId, owner.viewer)) fallback.set(key(item), item);
+    // A member's own private entry is shown the way that member can open it (a draft they saved keeps its draft title and version), even
+    // when the item is also listed (another maker's page always shows as its listing does). A listing only stands in for the version they saved when they can no longer open it themselves.
+    const mine = rows.filter(row => !row.curated && row.state === 'private');
+    const privateRefs = mine.flatMap(row => row.entries);
+    if (mine.length && mine[0].ownerId) {
+      for (const item of await privateItems(tx, privateRefs, mine[0].ownerId, owner.viewer)) fallback.set(key(item), item);
+    }
   }
   return rows.map(row => {
     const entries = row.entries.flatMap(saved => {
-      const item = current.get(key(saved));
       const requiresListing = row.curated || row.state !== 'private';
+      const own = !requiresListing ? fallback.get(key(saved)) : undefined;
+      if (own && own.ownerId === row.ownerId && own.version === saved.version) return [entry(own)];
+      const item = current.get(key(saved));
       if (item && (!requiresListing || permitted(row, item))) {
         const moved = requiresListing && !same(saved, item);
         if (!moved || owner) return [entry(item, moved)];
@@ -66,8 +72,7 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
       // A missing item reveals no old title, identity or version update to a
       // visitor. The saved reference stays only for its curator to act on.
       if (!owner) return [];
-      const accessible = !requiresListing && fallback.get(key(saved));
-      return [accessible ? entry(accessible) : missing(saved, requiresListing)];
+      return [own ? entry(own) : missing(saved, requiresListing)];
     });
     const { id, title, intro, state, curated } = row;
     return { id, title, intro, state, curated, entries, ...(owner && curated ? { pinned: row.pinned } : {}) };
@@ -78,13 +83,16 @@ export async function publicCollections(tx: Tx, filter: { maker: string } | { id
   const where = 'maker' in filter ? { ownerId: filter.maker, curated: false } : 'id' in filter ? { id: filter.id } : { curated: true, pinned: true };
   const rows = await tx.discoverCollection.findMany({ where: { ...where, state: 'public' }, include, orderBy: { updatedAt: 'desc' } });
   if (!rows.length) return [];
+  // A curated shelf belongs to Universe, not to the account that made it: its owner is empty, so a ban on, or the deletion of, that account
+  // never hides or removes it. Only a member's own collection depends on its owner's account.
+  const owners = rows.flatMap(row => row.ownerId ? [row.ownerId] : []);
   const accounts = await tx.user.findMany({
-    where: { id: { in: rows.map(row => row.ownerId) }, isGuest: false,
+    where: { id: { in: owners }, isGuest: false,
       bans: { none: { isActive: true, worldId: null, universeId: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] } } },
     select: { id: true },
   });
   const allowed = new Set(accounts.map(a => a.id));
-  return hydrate(tx, rows.filter(row => allowed.has(row.ownerId)));
+  return hydrate(tx, rows.filter(row => row.ownerId === null || allowed.has(row.ownerId)));
 }
 
 export async function publicCollection(id: string) {
@@ -97,7 +105,7 @@ async function lock(tx: Tx, id: string) {
 }
 
 async function candidate(tx: Tx, row: DiscoverCollection, saved: Choice[]) {
-  if (!saved.length || !await activeAccount(tx, row.ownerId)) return null;
+  if (!saved.length || (row.ownerId !== null && !await activeAccount(tx, row.ownerId))) return null;
   const live = new Map((await listed(tx, { refs: saved })).map(item => [key(item), item]));
   const picked: Selection[] = [];
   for (const ref of saved) {
@@ -133,8 +141,10 @@ async function choose(tx: Tx, row: DiscoverCollection, command: Extract<Edit, { 
   const [item] = await listed(tx, { refs: [command] });
   const strict = row.curated || row.state !== 'private';
   if (strict && (!item || !permitted(row, item))) failGate();
+  // What a curator confirmed is one exact listing: another listing, or a new epoch of the same one at the same version, is a new review.
+  if (strict && command.action === 'replace' && (!item || command.listingId !== item.listingId || command.epoch !== item.epoch)) failGate();
   const selected = item && (strict || command.version === undefined || command.version === item.version)
-    ? item : (await privateItems(tx, [command], row.ownerId, viewer))[0];
+    ? item : (await privateItems(tx, [command], row.ownerId ?? unavailable(), viewer))[0];
   if (!selected) unavailable();
   if (command.version !== undefined && command.version !== selected.version) failGate();
   return choice(selected);
@@ -148,7 +158,8 @@ async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, c
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-collections'), hashtext(${ownerId}))`;
       if (await tx.discoverCollection.count({ where: { ownerId, curated: false } }) >= MAX_COLLECTIONS) throw new GalleryError('too_many');
     }
-    const data = { ownerId, curated: admin, title: command.title, intro: command.intro ?? '' };
+    // Curated shelves keep who made them (attribution only, no link to the account) and have no owner.
+    const data = { ...(admin ? { ownerId: null, createdBy: ownerId } : { ownerId }), curated: admin, title: command.title, intro: command.intro ?? '' };
     return result(await tx.discoverCollection.create({ data, include }));
   }
   const row = await lock(tx, command.id);
