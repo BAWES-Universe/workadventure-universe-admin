@@ -31,8 +31,8 @@ run('A question about a held goal', () => {
   beforeAll(async () => {
     process.env.BOT_SERVICE_TOKEN = token;
     process.env.SUPER_ADMINS = '';
-    // The admin answer reports the proof setup: start from no secret whatever the developer's environment holds.
-    delete process.env.CHAT_LINK_PROOF_SECRET;
+    // Delivery needs a valid proof secret on Orbit (the missing case is tested in the guards suite): set one, whatever the developer's environment holds.
+    process.env.CHAT_LINK_PROOF_SECRET = 'a-shared-secret-of-at-least-32-chars!!';
     await prisma.user.create({ data: { id: personId, uuid: personId, email, matrixChatId: matrixUserId, matrixChatVerifiedAt: new Date(), matrixChatVerifiedId: matrixUserId }, select: { id: true } });
     await prisma.bot.create({ data: { id: botId, ownerId: personId, name: 'Fig' }, select: { id: true } });
     await prisma.brickItem.create({
@@ -89,7 +89,7 @@ run('A question about a held goal', () => {
     expect((await answer(request({ id, body: ' ' }))).status).toBe(400);
     const taken = await answer(request({ id, body }));
     expect(taken.status).toBe(200);
-    expect(await taken.json()).toEqual({ queued: true, waiting: null, setup: 'proof_secret_missing' });
+    expect(await taken.json()).toEqual({ queued: true, waiting: null, setup: null });
     expect((await answer(request({ id, body }))).status).toBe(409);
     const claim = async () => (await (await replies(request())).json()).replies.filter((r: { id: string }) => r.id === id);
     await prisma.bot.updateMany({ where: { id: botId }, data: { enabled: false } });
@@ -99,7 +99,7 @@ run('A question about a held goal', () => {
     const [first] = await claim();
     expect([first]).toEqual(expected);
     expect(await claim()).toEqual([]);
-    await prisma.goalShareRequest.updateMany({ where: { id }, data: { claimedAt: new Date(0) } });
+    await prisma.goalShareRequest.updateMany({ where: { id }, data: { claimedAt: new Date(0), claimExpiresAt: new Date(1000) } });
     const [retry] = await claim();
     expect([retry]).toEqual(expected);
     const destination = { ownerId: personId, matrixUserId, lease: retry.lease };

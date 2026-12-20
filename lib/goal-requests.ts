@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { ownerBody } from '@/lib/brick-usage';
+import { chatLinkProofSetup } from '@/lib/chat-link-proof';
 import { prisma } from '@/lib/db';
 import { isSuperAdmin } from '@/lib/super-admin';
 
@@ -103,10 +104,13 @@ const waitingReason = Prisma.sql`CASE
 
 export type Waiting = 'brick_undo' | 'chat_link' | 'switched_off' | null;
 
+/** With no valid proof secret on this Orbit nothing is claimed or checked ok, so an answer that would otherwise go out (or wait for a switched-off Brick) waits as `chat_link`. */
+const withProofSecret = (waiting: Waiting): Waiting => (waiting === null || waiting === 'switched_off') && chatLinkProofSetup() ? 'chat_link' : waiting;
+
 /** Open questions, and answers not yet told or retired, each with what it waits for. A retired or told row is gone from the list. */
-export function pendingRequests() {
+export async function pendingRequests() {
   const now = new Date();
-  return prisma.$queryRaw<{ id: string; personId: string; name: string | null; createdAt: Date; answered: boolean; waiting: Waiting }[]>(Prisma.sql`
+  const rows = await prisma.$queryRaw<{ id: string; personId: string; name: string | null; createdAt: Date; answered: boolean; waiting: Waiting }[]>(Prisma.sql`
     SELECT q.id, u.uuid AS "personId", u.name, q.created_at AS "createdAt", (q.answered_at IS NOT NULL) AS answered, ${waitingReason} AS waiting
     FROM goal_share_requests q
     JOIN brick_items i ON i.id = q.item_id AND i.owner_id = q.owner_id AND i.bot_id = q.bot_id AND i.state <> 'deleted'
@@ -115,6 +119,7 @@ export function pendingRequests() {
     WHERE q.told_at IS NULL AND q.retired_at IS NULL
       AND ((q.answered_at IS NULL AND b.enabled AND b.deleted_at IS NULL) OR (q.answered_at IS NOT NULL AND (b.deleted_at IS NULL OR b.gone_at > ${now})))
     ORDER BY q.created_at, q.id`);
+  return rows.map((row) => ({ ...row, waiting: row.answered ? withProofSecret(row.waiting) : row.waiting }));
 }
 
 /** Takes the answer for an open question of a recipient who can still be told, and says what it waits for (null: nothing, Game's next poll). */
@@ -125,7 +130,7 @@ export async function answerRequest(id: string, body: string): Promise<{ waiting
   if (taken !== 1) return null;
   const [row] = await prisma.$queryRaw<{ waiting: Waiting }[]>(Prisma.sql`
     SELECT ${waitingReason} AS waiting FROM goal_share_requests q JOIN bots b ON b.id = q.bot_id JOIN users u ON u.id = q.owner_id WHERE q.id = ${id}`);
-  return { waiting: row?.waiting ?? null };
+  return { waiting: withProofSecret(row?.waiting ?? null) };
 }
 
 /** What Game is handed to deliver. It sends to `matrixUserId` only, checks it again right before sending, and confirms with the same four fields. */
@@ -135,17 +140,21 @@ export type Delivery = { id: string; ownerId: string; matrixUserId: string; leas
 
 export async function claimReplies() {
   await retireUndeliverableReplies();
+  // Without the proof secret nothing can be verified, so nothing is handed out (answers wait as `chat_link`; the admin's `setup` says why).
+  if (chatLinkProofSetup()) return [];
   const limits = await getBrickLimits();
   const now = new Date();
-  const cutoff = new Date(now.getTime() - limits.longestRun * 60_000);
+  // The claim's end is fixed here, with the claim, from the length in force now. Later polls compare with this stored end and never with the live
+  // setting, so lowering the setting (or failing to read it) cannot end a claim that is already out.
+  const expires = new Date(now.getTime() + limits.longestRun * 60_000);
   const claimed = await prisma.$queryRaw<(Omit<Reply, 'lease'> & { lease: Date })[]>(Prisma.sql`
     WITH ready AS (
       SELECT q.id, u.matrix_chat_id ${recipients}
       WHERE q.answered_at IS NOT NULL AND q.told_at IS NULL AND q.retired_at IS NULL AND ${verifiedLink}
-        AND (q.claimed_at IS NULL OR q.claimed_at <= ${cutoff})
+        AND (q.claimed_at IS NULL OR q.claim_expires_at IS NULL OR q.claim_expires_at <= ${now})
       ORDER BY q.answered_at, q.id LIMIT 50 FOR UPDATE OF q SKIP LOCKED
     )
-    UPDATE goal_share_requests q SET claimed_at = ${now}, claimed_matrix_id = ready.matrix_chat_id FROM ready WHERE q.id = ready.id
+    UPDATE goal_share_requests q SET claimed_at = ${now}, claim_expires_at = ${expires}, claimed_matrix_id = ready.matrix_chat_id FROM ready WHERE q.id = ready.id
     RETURNING q.id, q.bot_id AS "botId", q.owner_id AS "ownerId", ready.matrix_chat_id AS "matrixUserId", q.body, q.claimed_at AS lease`);
   return claimed.map((reply): Reply => ({ ...reply, lease: reply.lease.toISOString() }));
 }
@@ -156,6 +165,8 @@ export async function claimReplies() {
  * Game must not send on false. (A link can still move in the moments between this answer and the send; confirm refuses that case after it.)
  */
 export async function replyStillDeliverable(delivery: Delivery) {
+  // The same rule as the claim: no valid proof secret on this Orbit, no send (a confirmation of a send already made is still recorded).
+  if (chatLinkProofSetup()) return false;
   const rows = await prisma.$queryRaw<{ ok: number }[]>(Prisma.sql`
     SELECT 1 AS ok ${recipients}
     WHERE q.id = ${delivery.id} AND q.owner_id = ${delivery.ownerId} AND q.answered_at IS NOT NULL AND q.told_at IS NULL AND q.retired_at IS NULL AND q.body IS NOT NULL

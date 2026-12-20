@@ -13,7 +13,8 @@ import { signChatLink } from '@/lib/chat-link-proof';
 import { POST as replies } from '@/app/api/bricks/items/goal-replies/route';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
-jest.mock('@/lib/bot-limits', () => ({ getBrickLimits: async () => ({ longestRun: 10 }) }));
+const mockLimits = { longestRun: 10 };
+jest.mock('@/lib/bot-limits', () => ({ getBrickLimits: async () => mockLimits }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const token = randomUUID();
@@ -214,7 +215,7 @@ run('Goal-share request guards', () => {
       expect(claim).toEqual(claimOf(w, q));
       expect(await (await post({ told: q.id, ...dest(claim), eventId: EVENT })).json()).toEqual({ ok: true });
       // The lease of the first claim is long past: only `told_at IS NULL` stops a second delivery
-      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(0) } });
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(0), claimExpiresAt: new Date(1000) } });
       expect(await mine(w)).toEqual([]);
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, toldAt: expect.any(Date) });
     });
@@ -224,7 +225,7 @@ run('Goal-share request guards', () => {
       const q = await answered(w);
       expect(await mine(w)).toHaveLength(1);
       expect(await mine(w)).toEqual([]);
-      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000), claimExpiresAt: new Date(Date.now() - 60_000) } });
       expect(await mine(w)).toHaveLength(1);
     });
 
@@ -383,7 +384,7 @@ run('Goal-share request guards', () => {
 
     it('refuses the send after the claim ran out and another delivery took over', async () => {
       const { w, q, claim } = await claimed();
-      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000), claimExpiresAt: new Date(Date.now() - 60_000) } });
       const [again] = await mine(w);
       expect(again.id).toBe(q.id);
       expect(await replyStillDeliverable(sent(claim))).toBe(false);
@@ -398,7 +399,7 @@ run('Goal-share request guards', () => {
       expect(await replyStillDeliverable(sent(claim))).toBe(false);
       expect(await (await post({ told: q.id, ...dest(claim), eventId: EVENT })).json()).toEqual({ ok: true });
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, toldAt: expect.any(Date), toldEventId: EVENT, claimedMatrixId: w.matrixUserId });
-      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000), claimExpiresAt: new Date(Date.now() - 60_000) } });
       expect(await mine(w)).toEqual([]);
     });
 
@@ -408,7 +409,7 @@ run('Goal-share request guards', () => {
       await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: moved, matrixChatVerifiedId: moved } });
       expect(await confirmReply({ ...sent(claim), matrixUserId: moved }, EVENT)).toBe('refused');
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: 'We saw it.', toldAt: null });
-      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000), claimExpiresAt: new Date(Date.now() - 60_000) } });
       expect(await mine(w)).toEqual([claimOf(w, q, { matrixUserId: moved })]);
     });
 
@@ -523,6 +524,60 @@ run('Goal-share request guards', () => {
       await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatVerifiedAt: null } });
       expect(await replyStillDeliverable(sent(claim))).toBe(false);
       expect(await (await post({ check: q.id, ...dest(claim) })).json()).toEqual({ ok: false });
+    });
+  });
+
+  describe('a claim keeps the end it was given, and delivery needs the proof secret (CodeRabbit on #1189 round 7, rows 2 and 4)', () => {
+    it('stores the end of the claim with the claim: the lease length in force then', async () => {
+      const w = await world();
+      const q = await answered(w);
+      await mine(w);
+      const row = await prisma.goalShareRequest.findUniqueOrThrow({ where: { id: q.id } });
+      expect(row.claimExpiresAt!.getTime() - row.claimedAt!.getTime()).toBe(10 * 60_000);
+    });
+
+    it('does not end a claim early when the setting is lowered afterwards, and hands it out again once its own end has passed', async () => {
+      const w = await world();
+      const q = await answered(w);
+      const [claim] = await mine(w);
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 3 * 60_000), claimExpiresAt: new Date(Date.now() + 7 * 60_000) } });
+      mockLimits.longestRun = 1;
+      try {
+        expect(await mine(w)).toEqual([]);
+        expect(await replyStillDeliverable({ ...sent(claim), lease: new Date(Date.now() - 3 * 60_000).toISOString() })).toBe(false);
+        await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimExpiresAt: new Date(Date.now() - 1000) } });
+        expect(await mine(w)).toEqual([claimOf(w, q)]);
+      } finally {
+        mockLimits.longestRun = 10;
+      }
+    });
+
+    it('hands nothing out, and passes no send, while this Orbit has no valid proof secret; the answer waits as chat_link and goes out when it is set', async () => {
+      const w = await world();
+      const q = await answered(w);
+      const [claim] = await mine(w);
+      const secret = process.env.CHAT_LINK_PROOF_SECRET;
+      const second = await world();
+      const sq = await answered(second);
+      (getSessionUser as jest.Mock).mockResolvedValue({ isSuperAdmin: true });
+      try {
+        for (const value of [undefined, 'too-short']) {
+          if (value === undefined) delete process.env.CHAT_LINK_PROOF_SECRET;
+          else process.env.CHAT_LINK_PROOF_SECRET = value;
+          expect(await mine(second)).toEqual([]);
+          expect(await replyStillDeliverable(sent(claim))).toBe(false);
+          expect(await (await post({ check: q.id, ...dest(claim) })).json()).toEqual({ ok: false });
+          const listed = (await pendingRequests()).filter((r) => r.personId === second.ownerId);
+          expect(listed).toEqual([expect.objectContaining({ answered: true, waiting: 'chat_link' })]);
+          expect(await prisma.goalShareRequest.findUnique({ where: { id: sq.id } })).toMatchObject({ body: 'We saw it.', claimedAt: null });
+        }
+        // A send that was already made is still recorded
+        delete process.env.CHAT_LINK_PROOF_SECRET;
+        expect(await confirmReply(sent(claim), EVENT)).toBe('told');
+      } finally {
+        process.env.CHAT_LINK_PROOF_SECRET = secret;
+      }
+      expect(await mine(second)).toEqual([claimOf(second, sq)]);
     });
   });
 
@@ -719,7 +774,7 @@ run('Goal-share request guards', () => {
       await prisma.bot.update({ where: { id: w.botId }, data: deleting() });
       expect(await confirmReply(sent(claim), EVENT)).toBe('told');
       await prisma.bot.update({ where: { id: w.botId }, data: undone() });
-      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(0) } });
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(0), claimExpiresAt: new Date(1000) } });
       expect(await mine(w)).toEqual([]);
       expect(await prisma.goalShareRequest.findUnique({ where: { id: q.id } })).toMatchObject({ body: null, toldEventId: EVENT });
     });
@@ -757,7 +812,7 @@ run('Goal-share request guards', () => {
       const [first] = await mine(w);
       const relinked = `@again-${w.ownerId}:example.test`;
       await prisma.user.update({ where: { id: w.ownerId }, data: { matrixChatId: relinked, matrixChatVerifiedId: relinked } });
-      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000) } });
+      await prisma.goalShareRequest.update({ where: { id: q.id }, data: { claimedAt: new Date(Date.now() - 11 * 60_000), claimExpiresAt: new Date(Date.now() - 60_000) } });
       const [second] = await mine(w);
       expect(second).toEqual(claimOf(w, q, { matrixUserId: relinked }));
       expect(await replyStillDeliverable(sent(first))).toBe(false);

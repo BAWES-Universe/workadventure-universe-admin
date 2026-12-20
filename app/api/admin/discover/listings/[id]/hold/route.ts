@@ -43,12 +43,18 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
   }
 }
 
-/** DELETE /api/admin/discover/listings/:id/hold - lifts the hold: the version is checked again like a new one. Super admin only. */
+/**
+ * DELETE /api/admin/discover/listings/:id/hold - lifts the hold: the version is checked again like a new one. Super admin only. It lifts the
+ * item's own hold and every hold that reaches it from an item that is gone (the way to lift those from a copy), whichever hold is there now:
+ * a caller that must lift only the hold it was shown uses DELETE .../hold/:holdGen.
+ */
 export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const user = await superAdmin(request);
     if (!user) return refused();
     const { id } = await params;
+    // A release that committed and whose follow-up failed answers 500 here, as it always did: this caller asks again, and asking again finishes
+    // the job (the guarded route and the case queue answer "released, reconciling" instead, because asking again would be refused there)
     return NextResponse.json({ released: await releaseHold(id, user.id) });
   } catch (error) {
     return failed(error, 'releasing a Discover hold');

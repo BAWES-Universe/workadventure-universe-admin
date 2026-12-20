@@ -14,6 +14,7 @@ CREATE TABLE "goal_share_requests" (
     "told_event_id" TEXT,
     "retired_at" TIMESTAMP(3),
     "claimed_matrix_id" TEXT,
+    "claim_expires_at" TIMESTAMP(3),
     CONSTRAINT "goal_share_requests_item_id_fkey" FOREIGN KEY ("item_id") REFERENCES "brick_items"("id") ON DELETE CASCADE ON UPDATE CASCADE
 );
 CREATE UNIQUE INDEX "goal_share_requests_item_id_held_since_key" ON "goal_share_requests" ("item_id", "held_since");
