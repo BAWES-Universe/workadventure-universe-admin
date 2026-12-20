@@ -20,7 +20,8 @@ const input = z.union([z.object({}).strict(), checkInput, toldInput]);
  *     owner, at this link. On { ok: false } do not send.
  *  3. Send to `matrixUserId` only, with the stable id of the reply (a retry is the same message).
  *  4. POST { told: id, ownerId, matrixUserId, lease, eventId } after sending, with the Matrix event the send returned: { ok: true } when
- *     recorded (or already told), { ok: false } when refused because the link no longer belongs to that owner or the owner no longer owns the Brick. A refused reply is claimed again after the lease and goes to the owner's current link.
+ *     recorded (or already told), { ok: false } when refused because this is not the current claim or its stored address, or the owner no longer owns the Brick. A send
+ *     that really went to the claimed address is recorded even if the owner relinked since. A refused reply is claimed again after the lease and goes to the owner's current link.
  */
 export async function POST(request: NextRequest) {
   return serviceRoute(request, 'delivering goal replies', async () => {

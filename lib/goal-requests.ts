@@ -161,10 +161,14 @@ export async function replyStillDeliverable(delivery: Delivery) {
 }
 
 /**
- * Game says it sent, and gives the Matrix event it got back. Recorded only for the claim and destination it was handed (same owner, same lease, the
- * owner's link is still that Matrix id) and only while the owner still owns the Brick and the check, neither is deleted and the owner is not a
- * guest. A Brick that is only switched off, or deleted with Undo still possible, still confirms: the message went to the right person, and
- * refusing would send it twice when it comes back. Anything refused changes nothing and the reply stays claimed, so it goes to the owner's current link once the claim runs out (or is retired,
+ * Game says it sent, and gives the Matrix event it got back. Recorded for the claim and destination it was handed (same owner, same lease, same
+ * Matrix id as the claim stored) and only while the owner still owns the Brick and the check, neither is deleted and the owner is not a guest.
+ * The owner's link is NOT compared again here: the claim was made, and the check passed, for a stamped link that was the owner's alone, and the
+ * message went to exactly that address. If the owner relinked after Matrix accepted the send, refusing would leave the answer to be claimed again
+ * for the new address and told a second time to a different one; the send that really happened is recorded instead (and the answer is not
+ * handed out again). A confirmation that names another address than the claim stored is still refused. A Brick that is only switched off, or deleted
+ * with Undo still possible, also still confirms: the message went to the right person, and refusing would send it twice when it comes back.
+ * Anything refused changes nothing and the reply stays claimed, so it goes to the owner's current link once the claim runs out (or is retired,
  * if the Brick or check is gone for good).
  * 'told': the send is recorded (now, or by an earlier identical confirmation: same reply, owner, lease and event). 'retired': the reply was
  * retired before Game reported, so nothing is recorded as a send. 'refused': anything else.
@@ -176,7 +180,7 @@ export async function confirmReply(delivery: Delivery, eventId: string): Promise
     UPDATE goal_share_requests q SET told_at = ${now}, body = NULL, told_event_id = ${eventId}
     FROM users u, bots b, brick_items i
     WHERE q.id = ${delivery.id} AND q.owner_id = ${delivery.ownerId} AND q.claimed_at = ${new Date(delivery.lease)} AND q.claimed_matrix_id = ${delivery.matrixUserId} AND q.told_at IS NULL AND q.retired_at IS NULL
-      AND u.id = q.owner_id AND u.matrix_chat_id = ${delivery.matrixUserId} AND NOT u.is_guest
+      AND u.id = q.owner_id AND NOT u.is_guest
       AND b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL AND (b.deleted_at IS NULL OR b.gone_at > ${now})
       AND i.id = q.item_id AND i.owner_id = q.owner_id AND i.bot_id = q.bot_id AND i.state <> 'deleted'`);
   if (changed === 1) return 'told';

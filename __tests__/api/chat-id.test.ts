@@ -26,6 +26,8 @@ const db = prisma as unknown as {
   world: Record<string, jest.Mock>;
   $transaction: jest.Mock;
 };
+// What the route's transaction callback is handed: the same user mocks, a lock statement, and the account's link as it is when the lock is held.
+const tx = { user: undefined as unknown as Record<string, jest.Mock>, $executeRaw: jest.fn(), $queryRaw: jest.fn() };
 const authenticate = authenticateRequest as unknown as jest.Mock;
 
 const ALICE = {
@@ -58,7 +60,10 @@ function roomAccessRequest(query: Record<string, string>) {
 
 beforeEach(() => {
   jest.clearAllMocks();
-  db.$transaction.mockImplementation((operations: unknown[]) => Promise.all(operations));
+  tx.user = db.user;
+  tx.$executeRaw.mockResolvedValue(1);
+  tx.$queryRaw.mockResolvedValue([{ matrix_chat_id: null }]);
+  db.$transaction.mockImplementation((work: (t: typeof tx) => Promise<unknown>) => work(tx));
   db.user.updateMany.mockResolvedValue({ count: 0 });
   db.user.update.mockImplementation(({ data }: { data: object }) => Promise.resolve({ ...ALICE, ...data }));
 });
@@ -71,6 +76,10 @@ describe('PUT /api/members/:id/chatId', () => {
 
     expect(response.status).toBe(200);
     expect(db.$transaction).toHaveBeenCalledTimes(1);
+    // The Matrix id is locked (transaction-scoped advisory lock) before any other holder is looked for.
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(String(tx.$executeRaw.mock.calls[0][0])).toContain('pg_advisory_xact_lock');
+    expect(tx.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.user.updateMany.mock.invocationCallOrder[0]);
     expect(db.user.updateMany).toHaveBeenCalledWith({
       where: { matrixChatId: '@alice:matrix.example.test', id: { not: 'id-alice' } },
       data: { matrixChatId: null, matrixChatVerifiedAt: null },
@@ -103,6 +112,7 @@ describe('PUT /api/members/:id/chatId', () => {
 
   it('leaves an existing stamp alone when an unsigned request repeats the id on file', async () => {
     db.user.findMany.mockResolvedValue([{ ...ALICE, matrixChatId: '@alice:matrix.example.test' }]);
+    tx.$queryRaw.mockResolvedValue([{ matrix_chat_id: '@alice:matrix.example.test' }]);
 
     await putChatId(ALICE.email, { chatId: '@alice:matrix.example.test' });
 

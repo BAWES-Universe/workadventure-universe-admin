@@ -86,17 +86,22 @@ export async function PUT(
       issuedAt: request.headers.get(CHAT_LINK_ISSUED_AT_HEADER),
       signature: request.headers.get(CHAT_LINK_SIGNATURE_HEADER),
     });
-    const stamp = verified ? new Date() : user.matrixChatId === chatId ? undefined : null;
-    await prisma.$transaction([
-      prisma.user.updateMany({
+    // Two requests for the same Matrix id on different accounts must not both pass the "nobody else holds it" step before either has written (each
+    // would see no holder, and no unique index backs this column). A transaction-scoped advisory lock on the Matrix id makes the second wait for the
+    // first to commit, and then take the id off it: the last request to commit holds the link alone. The lock is released with the transaction.
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${chatId}, 0))`;
+      const [current] = await tx.$queryRaw<{ matrix_chat_id: string | null }[]>`SELECT matrix_chat_id FROM users WHERE id = ${user.id}`;
+      const stamp = verified ? new Date() : current?.matrix_chat_id === chatId ? undefined : null;
+      await tx.user.updateMany({
         where: { matrixChatId: chatId, id: { not: user.id } },
         data: { matrixChatId: null, matrixChatVerifiedAt: null },
-      }),
-      prisma.user.update({
+      });
+      await tx.user.update({
         where: { id: user.id },
         data: { matrixChatId: chatId, ...(stamp === undefined ? {} : { matrixChatVerifiedAt: stamp }) },
-      }),
-    ]);
+      });
+    });
 
     return NextResponse.json({ success: true, verified });
   } catch (error) {
