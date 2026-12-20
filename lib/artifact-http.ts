@@ -49,15 +49,19 @@ interface Body {
  * images or videos comes as multipart/form-data instead: the same JSON in a `request` part, and one `media` part per
  * file, named as the page uses it (`song.mp3`). Only routes that take media accept the form.
  */
-async function readBody(request: NextRequest, takesMedia: boolean): Promise<Body> {
-  const limits = (await getServerLimits()).artifacts;
-  const maxBytes = artifactBytes(limits);
-  const maxMediaBytes = artifactMediaBytes(limits);
+async function readBody(request: NextRequest, takesMedia: boolean, bodyBytes?: number): Promise<Body> {
+  // A route whose body is a few short text fields names its own room: it never reads a page's worth of bytes
+  const limits = bodyBytes === undefined ? (await getServerLimits()).artifacts : undefined;
+  const maxBytes = limits ? artifactBytes(limits) : 0;
+  const maxMediaBytes = limits ? artifactMediaBytes(limits) : 0;
   const contentType = request.headers.get('content-type') ?? '';
-  const isForm = takesMedia && /^multipart\/form-data/i.test(contentType);
-  const room = maxBytes * BODY_ROOM + (isForm ? maxMediaBytes + FORM_ROOM : 0);
+  const isForm = bodyBytes === undefined && takesMedia && /^multipart\/form-data/i.test(contentType);
+  const room = bodyBytes ?? maxBytes * BODY_ROOM + (isForm ? maxMediaBytes + FORM_ROOM : 0);
   // A form that is too big may be over on its page or on its media: the answer names both limits
-  const over = () => (isForm && maxMediaBytes > 0 ? new ArtifactError('too_large', 413, `${tooLarge(maxBytes).message} ${tooMuchMedia(maxMediaBytes).message}`) : tooLarge(maxBytes));
+  const over = () => {
+    if (bodyBytes !== undefined) return new ArtifactError('too_large', 413, 'That request is too large.');
+    return isForm && maxMediaBytes > 0 ? new ArtifactError('too_large', 413, `${tooLarge(maxBytes).message} ${tooMuchMedia(maxMediaBytes).message}`) : tooLarge(maxBytes);
+  };
   if (Number(request.headers.get('content-length')) > room) throw over();
   if (!request.body) return { json: null, media: [] };
   const reader = request.body.getReader();
@@ -101,18 +105,19 @@ function parseJson(text: string): unknown {
 /**
  * Wraps one artifact route: the caller's token, the JSON body, and the answer for each way it can end. A route that
  * passes `{ media: true }` also takes songs, images and videos as a form (see readBody); its handler gets them third.
+ * `{ bodyBytes }` is the most bytes the JSON body may carry, for a route of short text fields (it replaces the room of a page).
  */
 export function artifactRoute<B extends z.ZodType>(
   name: string,
   caller: ArtifactCaller,
   bodySchema: B,
   handler: (body: z.infer<B>, params: Record<string, string>, media: MediaUpload[]) => Promise<unknown>,
-  options: { media?: boolean } = {},
+  options: { media?: boolean; bodyBytes?: number } = {},
 ) {
   return async (request: NextRequest, context?: { params: Params }) => {
     try {
       if (!authorised(request, caller)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-      const body = await readBody(request, options.media === true);
+      const body = await readBody(request, options.media === true, options.bodyBytes);
       const parsed = bodySchema.safeParse(body.json);
       if (!parsed.success) return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues.map((issue) => ({ path: issue.path, message: issue.message })) }, { status: 400 });
       const answer = await handler(parsed.data, context ? await context.params : {}, body.media);
@@ -164,7 +169,7 @@ export const makeSchema = z
 
 /** A version number fits the database's 32-bit column, so a bigger one is turned down here instead of failing there. */
 const MAX_VERSION_NUMBER = 2147483647;
-const versionNumber = z.number().int().min(1).max(MAX_VERSION_NUMBER);
+export const versionNumber = z.number().int().min(1).max(MAX_VERSION_NUMBER);
 
 /**
  * The artifacts the person pointed at in their own message (game #1781): the one way a bot reaches another bot's work.

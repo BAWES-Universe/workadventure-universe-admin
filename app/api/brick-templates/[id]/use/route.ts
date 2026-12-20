@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { brickJson, brickOwner, newBricksAnswer } from '@/lib/brick-api';
+import { recordTemplateUse } from '@/lib/discover-measure';
 import { NewBricksLimit } from '@/lib/brick-new-limit';
 import { corsHeaders } from '@/lib/cors';
 import { fromTemplateSchema, makeBrickFromTemplate } from '@/lib/brick-template-use';
@@ -39,6 +40,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!parsed.success) return brickJson(request, { error: 'Invalid input data', details: z.treeifyError(parsed.error) }, 400);
     const used = await makeBrickFromTemplate(owner.userId, id, parsed.data);
     if (!used.ok) return brickJson(request, { error: used.error }, used.status);
+    recordTemplateUse(id, used.madeFrom.version, owner.userId, request.headers);
     return brickJson(request, { brick: used.brick, madeFrom: used.madeFrom, setup: used.setup, routines: used.routines }, 201);
   } catch (error) {
     // Over "New Bricks per hour": nothing was made (the transaction rolled back), and the kind line says when

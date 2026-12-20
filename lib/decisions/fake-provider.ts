@@ -1,3 +1,4 @@
+import { fixtureAdapter } from '@/lib/decisions/spending';
 import { AdapterError, registerAdapter } from '@/lib/decisions/adapters';
 import type { AdapterContext } from '@/lib/decisions/adapters';
 import type { DecisionAdapter, DecisionInput, Modality, PolicyAnswer, RawAnswer } from '@/lib/decisions/types';
@@ -71,7 +72,7 @@ export class FakeRoutes {
 
   private adapter(context: AdapterContext): DecisionAdapter {
     const route = FakeRoutes.key(context.provider.name, context.model);
-    return {
+    return fixtureAdapter({
       protocol: context.protocol,
       capabilities: { ...this.behaviour(context.provider.name, context.model).capabilities },
       decide: async (input, options): Promise<RawAnswer> => {
@@ -104,7 +105,7 @@ export class FakeRoutes {
           usage,
         };
       },
-    };
+    });
   }
 
   /** Registers both protocol shapes with the fake routes. Tests only. */

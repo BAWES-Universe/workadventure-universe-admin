@@ -27,6 +27,7 @@ import { GIVEN_RECENT, costsReport, readDay } from '@/lib/meter-costs';
 import { checkReplyAllowance } from '@/lib/reply-limits';
 import { readMeterEvent, type MeterEventInput } from '@/lib/meter-values';
 import { GET as usageGet } from '@/app/api/me/usage/route';
+import { POST as askThroughBrick } from '@/app/api/bricks/[id]/usage/ask-for-more/route';
 import { POST as askPost } from '@/app/api/me/usage/ask-for-more/route';
 import { GET as costsGet } from '@/app/api/admin/meter-costs/route';
 import { GET as personGet, PATCH as personPatch, POST as personPost } from '@/app/api/admin/users/[id]/extra-usage/route';
@@ -299,6 +300,25 @@ run('usage for people, and cost for us, in a real database', () => {
   });
 
   describe('Ask for more', () => {
+    it('uses the actual computer allowance for the Brick and shares the same request with the owner', async () => {
+      await setUp();
+      const sara = await person('sara');
+      const throughBrick = async () => {
+        const request = body('POST', '/api/test', { personId: sara.uuid, category: 'computer' });
+        return (await askThroughBrick(request, { params: Promise.resolve({ id: sara.brickId }) })).json();
+      };
+      await spendComputer(sara, 300, new Date());
+      expect(await throughBrick()).toEqual({ status: 'not_used_up' });
+      await spendComputer(sara, 700, new Date());
+      const result = await throughBrick();
+      expect(result).toEqual({ status: 'asked', created: true, askedAt: expect.any(String) });
+      session.mockResolvedValue({ id: sara.id, email: 'sara@example.test' });
+      const tap = await askPost(body('POST', '/api/me/usage/ask-for-more', {}));
+      expect(tap.status).toBe(200);
+      expect(await tap.json()).toEqual({ asked: true, created: false, askedAt: result.askedAt });
+      expect((await personUsage(sara.id)).asked).toEqual({ at: result.askedAt, askedByBrick: "sara's Brick" });
+    });
+
     it('is only a request: once while it waits, no grant, no debt, and nothing billed', async () => {
       await setUp();
       const sara = await person('sara');

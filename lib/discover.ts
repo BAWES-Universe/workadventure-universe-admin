@@ -100,7 +100,7 @@ async function bannedEverywhere(tx: Db, userId: string, now: Date): Promise<bool
 }
 
 /** The same rule as `bannedEverywhere`, for the SQL that lists and sweeps: true for a maker who is banned from everywhere now. */
-function bannedSql(userId: Prisma.Sql, now: Date): Prisma.Sql {
+export function bannedSql(userId: Prisma.Sql, now: Date): Prisma.Sql {
   return Prisma.sql`EXISTS (SELECT 1 FROM "bans" bn WHERE bn."user_id" = ${userId} AND bn."is_active" AND bn."world_id" IS NULL AND bn."universe_id" IS NULL AND (bn."expires_at" IS NULL OR bn."expires_at" > ${now}))`;
 }
 
@@ -787,6 +787,8 @@ export async function unlockShelf(itemId: string, adminId: string): Promise<void
 // ---- What the maker sees -------------------------------------------------------------------------------------------
 
 export interface DiscoverStatus {
+  /** A hold by Universe, distinct from an automatic verdict. No case details leave the admin queue. */
+  held?: true;
   /** The Discover item (null until the setting or the shelf was first set): what an admin lock names. */
   itemId: string | null;
   /** The maker's setting. */
@@ -879,7 +881,7 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
   // listing carries (a legacy writer may have ended and restored the publication again since) and even when the version has no listing at all (a legacy writer published a new version after the repair): the lists and the
   // queue already leave a held item out, so it is "needs changes" with the hold's reason, never "Checking" for a check nobody will be asked, and never "not listed" without the reason. A listing that is off from an earlier time (a version
   // that was published before, then ended, and published again by a legacy writer) is no exception: what it says is the old state, and the maker is told why the item is held.
-  if (hold) return { itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf };
+  if (hold) return { held: true, itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf };
   // Only a listing that is there says where it stands; a version with none (and no hold) is simply not listed (never "Checking" with nothing queued)
   if (!listing) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
   // The listing and the counter come from one snapshot: a listing made under another counter than the publication has now (its publication was ended and restored by something that did not tell
@@ -1003,7 +1005,7 @@ export async function reconcileMissingBatch(limit = 100, now: Date = new Date(),
  * The sweep does not depend on this being called: Orbit runs it by itself (lib/discover-sweep.ts, started in instrumentation.ts), so what a failed
  * hold or release left half done is finished whether or not anything is reading the queue.
  */
-export async function listChecking(limit = 50, now: Date = new Date()): Promise<CheckRequest[]> {
+export async function listChecking(limit = 50, now: Date = new Date(), after?: { queuedAt: Date; listingId: string }): Promise<CheckRequest[]> {
   await reconcileMissing(100, now);
   // Only jobs that are still about what the item allows now (the same test as the lists), before the batch is cut: a job for something an older
   // Orbit unpublished or renamed meanwhile never takes the place of a real one
@@ -1018,6 +1020,7 @@ export async function listChecking(limit = 50, now: Date = new Date()): Promise<
       AND ${stillEligibleSql(now)}
       AND ${notHeldSql()}
       AND NOT ${staleSql()}
+    ${after ? Prisma.sql`AND (l."check_queued_at", l."id") > (${after.queuedAt}, ${after.listingId})` : Prisma.empty}
     ORDER BY l."check_queued_at" ASC, l."id" ASC
     LIMIT ${Math.max(1, Math.min(limit, 500))}`);
   return rows.map((row) => {
@@ -1052,12 +1055,16 @@ function checkedOutcome(outcome: unknown): CheckOutcome {
  * else is dropped as stale (and the item is brought in line with what it allows, as every write does). A pass lists the version in New and may
  * set the automatic shelf; it never touches a Pick, the maker's choice or Universe's lock. "Needs changes" sticks to this version and title.
  */
-export async function acceptCheckResult(input: { listingId: string; epoch: number; outcome: CheckOutcome }, askedNow?: Date): Promise<Accepted> {
+export async function acceptCheckResult(input: { listingId: string; epoch: number; outcome: CheckOutcome }, askedNow?: Date, handover?: {
+  tx: Db;
+  // A replacement can only supersede this same job's applied receipt, on the same question.
+  replace?: { jobId: string; claim: number; fingerprint: string; waitForPicture: boolean };
+}): Promise<Accepted> {
   const outcome = checkedOutcome(input.outcome);
-  const found = await prisma.discoverListing.findUnique({ where: { id: input.listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
+  const found = await (handover?.tx ?? prisma).discoverListing.findUnique({ where: { id: input.listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) return { accepted: false, why: 'stale' };
   const ref = refOf(found.item);
-  return prisma.$transaction(async (tx) => {
+  const apply = async (tx: Db): Promise<Accepted> => {
     // The publication is held still first (see lockPublication): an older Orbit that ends and restores it waits until this answer is written, so an answer is never written
     // for a question that belongs to a publication that is gone, and a verdict written before such a change stands
     await lockPublication(tx, ref);
@@ -1071,13 +1078,38 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: input.listingId } });
     // Only the question that is open AND due: a check that was held back (recheckDelayMs) cannot be answered early either
-    if (!listing || listing.state !== 'checking' || listing.epoch !== input.epoch || !listing.checkQueuedAt || listing.checkQueuedAt > now) return { accepted: false as const, why: 'stale' as const };
+    const stale = { accepted: false, why: 'stale' } as const;
+    if (!listing || listing.epoch !== input.epoch) return stale;
+    const replacement = handover?.replace;
+    if (replacement) {
+      if (listing.state !== 'on_discover' && !(listing.state === 'needs_changes' && listing.heldReason)) return stale;
+      const prior = await tx.decisionReceipt.findUnique({ where: { jobId: replacement.jobId } });
+      if (!prior?.applied || prior.subjectRef !== 'l:' + listing.id || prior.fingerprint !== replacement.fingerprint || prior.claim >= replacement.claim) return stale;
+    } else if (listing.state !== 'checking' || !listing.checkQueuedAt || listing.checkQueuedAt > now) return stale;
     // One more look at what reaches the item, now that the answer is about to be written: a hold of a page it was copied from that was put on and
     // released while this step ran has committed its own rows by now, and the question it answers is not the open one any more
     await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
     const open = await tx.discoverListing.findUnique({ where: { id: input.listingId }, select: { state: true, epoch: true } });
-    if (!open || open.state !== 'checking' || open.epoch !== input.epoch) return { accepted: false as const, why: 'stale' as const };
+    if (!open || open.state !== listing.state || open.epoch !== input.epoch) return stale;
+    if (handover) {
+      // In particular, a ban hides an otherwise current version without changing its state.
+      const eligible = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+        SELECT l.id FROM discover_listings l JOIN discover_items i ON i.id = l.item_id AND i.on_discover
+        LEFT JOIN artifacts a ON a.id = i.artifact_id
+        LEFT JOIN brick_templates t ON t.id = i.brick_template_id LEFT JOIN bots b ON b.id = t.bot_id
+        WHERE l.id = ${listing.id} AND ${stillEligibleSql(now)} AND ${notHeldSql()} AND NOT ${staleSql()}`);
+      if (!eligible.length) return stale;
+    }
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
+    if (replacement?.waitForPicture) {
+      // A refusal was superseded before the other slot had a chance to run. Keep the same
+      // epoch and the answered slot, without treating the missing evidence as a pass.
+      await tx.discoverListing.update({ where: { id: listing.id }, data: {
+        state: 'checking', reasonCode: null, heldReason: null, checkQueuedAt: now, askedGen: clock, listedAt: null,
+      } });
+      await logListing(tx, item, listing, listing.state, 'checking', null, null);
+      return { accepted: true, state: 'checking' };
+    }
     if (outcome.kind === 'pass') {
       // A shelf is optional: one that was retired since the check began is simply not used (the version is listed in New). One that is not there,
       // or does not fit the item, is still refused
@@ -1090,12 +1122,12 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
         assertShelfFits(asked, ref.kind);
         if (asked.retiredAt) autoShelf = null;
       }
-      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
+      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
       if (outcome.shelfId !== undefined) {
         const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf } });
         await logShelf(tx, item, saved, 'auto', null);
       }
-      await logListing(tx, item, listing, 'checking', 'on_discover', null, null);
+      await logListing(tx, item, listing, listing.state, 'on_discover', null, null);
       return { accepted: true as const, state: 'on_discover' as const };
     }
     const state: ListingState = outcome.kind;
@@ -1103,9 +1135,10 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
       where: { id: listing.id },
       data: { state, reasonCode: outcome.reason, checkQueuedAt: null, askedGen: null, listedAt: null, ...(outcome.kind === 'needs_changes' ? { heldReason: outcome.reason } : {}) },
     });
-    await logListing(tx, item, listing, 'checking', state, outcome.reason, null);
+    await logListing(tx, item, listing, listing.state, state, outcome.reason, null);
     return { accepted: true as const, state };
-  });
+  };
+  return handover ? apply(handover.tx) : prisma.$transaction(apply);
 }
 
 /**
@@ -1114,7 +1147,7 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
  * is too large (asking again would end the same way; a smaller version is a new version); a listing that needs changes waits for a new
  * version, as the maker is told. The wait grows each time (recheckDelayMs).
  */
-export async function recheckListing(listingId: string, askedNow?: Date): Promise<boolean> {
+export async function recheckListing(listingId: string, askedNow?: Date, expected?: { epoch: number; reason: 'check_unavailable' | 'coverage_missing' }): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) return false;
   const ref = refOf(found.item);
@@ -1128,6 +1161,7 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing || listing.state !== 'cant_verify' || listing.reasonCode === 'too_large') return false;
+    if (expected && (listing.epoch !== expected.epoch || listing.reasonCode !== expected.reason)) return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
     const epoch = listing.epoch + 1;
     // A new question, asked now: it belongs to the clock as read, or to a release that committed since and that this step can see (the same
@@ -1149,6 +1183,113 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
 
 // ---- Universe takes a version off -------------------------------------------------------------------------------------
 
+/** A moderator action and its private case transition must either both commit or both roll back. */
+type RecordCaseAction = (tx: Db) => Promise<void>;
+/** Looks at the item under its lock, before anything is written, and throws to refuse. */
+export type ExpectHold = (tx: Db, itemId: string) => Promise<void>;
+
+/**
+ * "The hold I looked at is the hold that is there": the number of hold and release events the item has had. Every hold and every release writes
+ * one in the step that makes it, so a count that moved means somebody held, released or replaced a hold since. 409 when it did.
+ */
+export const expectHoldCount = (holdGen: number): ExpectHold => async (tx, itemId) => {
+  if ((await tx.discoverEvent.count({ where: { itemId, kind: 'hold' } })) !== holdGen) {
+    throw new DiscoverError('changed', 409, 'The hold changed since you looked. Look again.');
+  }
+};
+
+/** The holds that reach this item from an item that no longer exists (nobody else can lift those), as the rows, in the order they are read. */
+async function orphanRows(tx: Db, ref: ItemRef): Promise<ReachingHold[]> {
+  const found: ReachingHold[] = [];
+  for (const row of (await reachingHolds(tx, ref)).rows) {
+    const there = row.kind === 'artifact' ? await tx.artifact.findUnique({ where: { id: row.sourceId }, select: { id: true } }) : await tx.brickTemplate.findUnique({ where: { id: row.sourceId }, select: { id: true } });
+    if (!there) found.push(row);
+  }
+  return found;
+}
+
+/** The sources of the holds that reach this item from an item that is gone, sorted: what an orphan release is checked against. */
+export async function orphanSources(tx: Db, itemId: string): Promise<string[]> {
+  const item = await tx.discoverItem.findUnique({ where: { id: itemId } });
+  if (!item) return [];
+  return [...new Set((await orphanRows(tx, refOf(item))).map((row) => row.sourceId))].sort();
+}
+
+/**
+ * Which hold an item is held by now, as something that changes whenever the hold is set, replaced or lifted: a number that only goes up.
+ *  - its own hold: how many hold and release events the item has had (every one writes one in its own step, under the item's lock, so no two
+ *    holds share a number whatever the clock says; an older Orbit writes the same events)
+ *  - a hold that reaches it from another item: the same for each such item that is still there ("via:source:item:count,..."; one that is gone
+ *    cannot change)
+ *  - null: nothing holds it
+ */
+export async function holdRevision(tx: Db, itemId: string, known?: Reaching): Promise<string | null> {
+  const item = await tx.discoverItem.findUnique({ where: { id: itemId } });
+  if (!item) return null;
+  if (item.universeHold) return String(await tx.discoverEvent.count({ where: { itemId, kind: 'hold' } }));
+  const ref = refOf(item);
+  const sources = [...new Set((known ?? (await reachingHolds(tx, ref))).rows.map((row) => row.sourceId))].sort();
+  if (!sources.length) return null;
+  const parts: string[] = [];
+  for (const source of sources) {
+    const origin = await tx.discoverItem.findUnique({ where: itemWhere({ kind: ref.kind, id: source }), select: { id: true } });
+    // The item's id is kept with its count: its events stay when it is deleted, so a case can still tell whether the hold changed since
+    parts.push(source + ':' + (origin ? origin.id : '-') + ':' + (origin ? await tx.discoverEvent.count({ where: { itemId: origin.id, kind: 'hold' } }) : 0));
+  }
+  return 'via:' + parts.join(',');
+}
+
+// A hold or a release whose step committed and whose follow-up (bringing the items it reached in line) failed afterwards: the move stands, the
+// caller must not report it as failed or ask for it again. The error is still raised, unchanged, for the callers that only ask again.
+const raisedAfterCommit = new WeakSet<object>();
+export function committedBeforeFailure(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && raisedAfterCommit.has(error);
+}
+async function afterCommit<T>(follow: Promise<T>): Promise<T> {
+  try {
+    return await follow;
+  } catch (error) {
+    if (typeof error === 'object' && error !== null) raisedAfterCommit.add(error);
+    throw error;
+  }
+}
+
+/** Serialize the maker's request with a hold/release. A failed check is not a human hold. */
+export async function reviewableListing(tx: Db, itemId: string, ownerId: string): Promise<{ listingId: string; revision: string | null } | null> {
+  const where = { id: itemId, OR: [{ artifact: { ownerId } }, { brickTemplate: { makerId: ownerId } }] };
+  const found = await tx.discoverItem.findFirst({ where });
+  if (!found) return null;
+  const ref = refOf(found);
+  await lockSubject(tx, ref);
+  const item = await tx.discoverItem.findFirst({ where });
+  if (!item) return null;
+  // Whether a hold reaches the item and WHICH hold it is are one read: the copy's lock does not stop the moderator of a source from lifting or
+  // replacing the hold that reaches it, so the rows of the sources are taken for share (the order every release takes them for update in, so
+  // none can be lifted or replaced until this step ends), and the hold is read again under them. A source that turned up between the two reads
+  // is taken too, and the step reads once more.
+  // A source counts as taken only when the share statement returned a row of it (a hold lifted before the statement matches nothing, and a hold
+  // set again after it is a new one that is not held yet), and the sources are taken in id order: one that sorts below a source already taken
+  // is not waited for (that would be the inverse of the order every release takes them in), the request is refused to be asked again.
+  const taken = new Set<string>();
+  let reaching = await reachingHolds(tx, ref);
+  for (let round = 0; ; round++) {
+    const missing = [...new Set(reaching.rows.map((row) => row.sourceId))].filter((source) => !taken.has(source)).sort();
+    if (!missing.length) break;
+    const busy = new DiscoverError('busy', 409, 'The holds that reach this item are changing. Try again.');
+    const highest = [...taken].sort().pop();
+    if (round >= 5 || (highest !== undefined && missing[0] < highest)) throw busy;
+    const locked = await tx.$queryRaw<Array<{ source_id: string }>>`SELECT "source_id" FROM "discover_holds" WHERE "source_id" = ANY(${missing}) AND "released_at" IS NULL ORDER BY "source_id", "kind", "key" FOR SHARE`;
+    locked.forEach((row) => taken.add(row.source_id));
+    reaching = await reachingHolds(tx, ref);
+  }
+  if (!item.universeHold && !heldBy(reaching)) return null;
+  // A listing held back only because of how it was copied (a chain longer than the limit, no hold of anybody on it) has nothing a review could
+  // lift: no case is made and nobody is paged. The maker is told why.
+  if (!item.universeHold && reaching.rows.length === 0) throw new DiscoverError('not_reviewable', 409, 'This App cannot be listed because the chain of copies it comes from is too long. A review cannot change that.');
+  const listing = await tx.discoverListing.findFirst({ where: { itemId }, orderBy: { updatedAt: 'desc' }, select: { id: true } });
+  return listing ? { listingId: listing.id, revision: await holdRevision(tx, itemId, reaching) } : null;
+}
+
 /**
  * Universe takes an item off Discover (an upheld report, something a check let through): the version that is published now becomes "needs
  * changes" with a fixed reason, whatever it was, and a pending check for it can never land. The hold is on the ITEM, so it lasts through a
@@ -1157,7 +1298,7 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
  * item, not on the version the listing names: Universe's tool should say so. Logged with who did it. Returns whether the listing it was asked
  * about is held now.
  */
-export async function holdListing(listingId: string, reason: NeedsChangesReason, adminId: string, now: Date = new Date()): Promise<boolean> {
+export async function holdListing(listingId: string, reason: NeedsChangesReason, adminId: string, now: Date = new Date(), record?: RecordCaseAction, expect?: ExpectHold): Promise<boolean> {
   if (!isNeedsChangesReason(reason)) throw new DiscoverError('invalid_reason', 422, 'That is not a reason Discover knows.');
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
@@ -1166,16 +1307,18 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
     await lockSubject(tx, ref);
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing) throw new DiscoverError('not_found', 404, 'Not found.');
+    await expect?.(tx, listing.itemId);
     const item = await tx.discoverItem.update({ where: { id: listing.itemId }, data: { universeHold: reason } });
     await rememberHold(tx, ref, reason);
     await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, reason } } });
     // The published version (if any) is held now, in this step
     await reconcileDiscover(tx, ref, { now, actorId: adminId });
+    await record?.(tx);
     const after = await tx.discoverListing.findUnique({ where: { id: listingId } });
     return after?.state === 'needs_changes';
   });
   // The copies of a page and the templates with the same content are held in steps of their own
-  await reachOthers(ref, now, adminId);
+  await afterCommit(reachOthers(ref, now, adminId));
   return held;
 }
 
@@ -1185,7 +1328,7 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
  * lifts the hold that original left behind (the only way to lift it). Items the hold reached (copies, same-content Bricks) are brought in line
  * too, whatever this call answers, so asking again after a failure finishes the job.
  */
-export async function releaseHold(listingId: string, adminId: string, askedNow?: Date): Promise<boolean> {
+export async function releaseHold(listingId: string, adminId: string, askedNow?: Date, record?: RecordCaseAction, expect?: ExpectHold, scope: ReleaseScope = 'both', confirmOrphans?: ConfirmOrphans): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) throw new DiscoverError('not_found', 404, 'Not found.');
   const ref = refOf(found.item);
@@ -1197,7 +1340,7 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
   let released: boolean | null = null;
   for (let attempt = 0; released === null; attempt++) {
     try {
-      released = await releaseOnce(ref, listingId, adminId, askedNow, widened, liftedRows, (at) => (releasedAt = at));
+      released = await releaseOnce(ref, listingId, adminId, askedNow, widened, liftedRows, (at) => (releasedAt = at), record, expect, scope, confirmOrphans);
     } catch (error) {
       if (!(error instanceof WidenRelease)) throw error;
       if (attempt >= 4) throw new DiscoverError('busy', 409, 'Holds are being changed at this moment: try again.');
@@ -1206,19 +1349,24 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
   }
   // Items the hold reached are brought in line too, whatever this call answers, so asking again after a failure finishes the job. A release that
   // released something raises a failure of that (the caller asks again); one that released nothing answers "not released" whatever the look finds
-  if (released) await reachOthers(ref, releasedAt, adminId, liftedRows);
+  if (released) await afterCommit(reachOthers(ref, releasedAt, adminId, liftedRows));
   else await reachOthers(ref, releasedAt, adminId, liftedRows).catch((error) => console.error('[Discover] Could not bring the items a hold reached in line after a release that released nothing:', error instanceof Error ? error.message : 'unknown'));
   return released;
 }
 
 /** Thrown inside a release when the rows it took are not all the holds of items that are gone: the step is written again with these sources taken too. */
+/** What a release lifts: the item's own hold, the holds that reach it from items that are gone, or (the listing tool, a recovery) both. */
+export type ReleaseScope = 'own' | 'orphans' | 'both';
+/** Says whether these (sorted) sources are exactly the orphaned holds the caller was shown: asked of the set that is locked and about to be lifted. */
+export type ConfirmOrphans = (sources: string[]) => boolean;
+
 class WidenRelease extends Error {
   constructor(public sources: string[]) {
     super('widen');
   }
 }
 
-async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, askedNow: Date | undefined, widened: string[], liftedRows: Array<{ kind: string; key: string }>, settled: (at: Date) => void): Promise<boolean> {
+async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, askedNow: Date | undefined, widened: string[], liftedRows: Array<{ kind: string; key: string }>, settled: (at: Date) => void, record?: RecordCaseAction, expect?: ExpectHold, scope: ReleaseScope = 'both', confirmOrphans?: ConfirmOrphans): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     liftedRows.length = 0;
     await lockSubject(tx, ref);
@@ -1229,45 +1377,49 @@ async function releaseOnce(ref: ItemRef, listingId: string, adminId: string, ask
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing) return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
+    // What the caller says it looked at is still what is there, under the lock and before anything is written (a release for a hold that is not the one it saw changes nothing)
+    await expect?.(tx, item.id);
     // Holds that reach it from an item that no longer exists: nobody else can lift those
-    const orphansOf = async (): Promise<ReachingHold[]> => {
-      const found: ReachingHold[] = [];
-      for (const row of (await reachingHolds(tx, ref)).rows) {
-        const there = row.kind === 'artifact' ? await tx.artifact.findUnique({ where: { id: row.sourceId }, select: { id: true } }) : await tx.brickTemplate.findUnique({ where: { id: row.sourceId }, select: { id: true } });
-        if (!there) found.push(row);
-      }
-      return found;
-    };
-    const own = item.universeHold !== null;
+    const orphansOf = () => orphanRows(tx, ref);
+    const own = scope !== 'orphans' && item.universeHold !== null;
     // Everything an item that is gone left behind is released, not only the row that reached this item: its copies that were deleted before it
     // left rows of their own under the same source, and what those reached is held by nothing now. Rows of other sources stay.
-    // All the rows are taken in ONE statement, in one order for every step that takes some (lockHoldRows), before any is marked
-    const taken = [...new Set([ref.id, ...(await orphansOf()).map((row) => row.sourceId), ...widened])];
+    // All the rows are taken in ONE statement, in one order for every step that takes some (lockHoldRows), before any is marked.
+    // A release that is only about the item's own hold (a case's) takes and lifts nothing else.
+    const taken = scope === 'own' ? [ref.id] : [...new Set([ref.id, ...(await orphansOf()).map((row) => row.sourceId), ...widened])];
     await lockHoldRows(tx, taken);
     // The rows are looked at AGAIN now that they are held: another release of the same orphan hold (from a copy of the same page: it takes a
     // different item's lock) may have taken some and committed while this step waited, and a page may have been deleted meanwhile, which makes
     // its hold an orphan's that this step does not hold. The decision and the update are about the rows that are live in what is held: when
     // a source turned up that is not held, the step starts again with it taken too (it takes nothing it did not decide on)
-    const orphans = await orphansOf();
+    const orphans = scope === 'own' ? [] : await orphansOf();
     const gone = [...new Set(orphans.map((row) => row.sourceId))];
     if (gone.some((source) => !taken.includes(source))) throw new WidenRelease(gone);
+    // What is lifted is what the caller was shown, judged on the very rows that are held now (a page deleted since the caller looked has joined
+    // the set, and it is not theirs to lift): nothing is written and the caller looks again
+    if (confirmOrphans && !confirmOrphans([...gone].sort())) throw new DiscoverError('changed', 409, 'The holds that reach this item changed. Look again.');
     // Nothing of this item's own to clear and nothing left that an item that is gone left behind: nothing is released, the clock does not
     // move and no release is logged
-    if (!own && !listing.heldReason && orphans.length === 0) return false;
+    // A release that is about the item's own hold (a case's, the source panel's) needs an ACTUAL own hold: a check's verdict kept on the listing
+    // is not one, and nothing is logged, closed or acknowledged for it. Only the listing tool (scope 'both') also clears that verdict.
+    if (!own && orphans.length === 0 && (scope !== 'both' || !listing.heldReason)) return false;
     if (own) await tx.discoverItem.update({ where: { id: item.id }, data: { universeHold: null } });
     // The release moves the clock one tick forward, after the rows are taken and before they are marked (the clock row stays locked until this
     // step commits, so two releases take their ticks one after the other, and a step that reads the clock before this commits reads a lower one)
     // A released hold keeps its row, with the time: what it reached must not go back to an approval older than this, even if the step that
     // brings it in line (below) fails or never runs
     const tick = await tickClock(tx);
-    await tx.discoverHold.updateMany({ where: { sourceId: ref.id, releasedAt: null }, data: { releasedAt: now, releasedGen: tick } });
+    if (scope !== 'orphans') await tx.discoverHold.updateMany({ where: { sourceId: ref.id, releasedAt: null }, data: { releasedAt: now, releasedGen: tick } });
     for (const source of gone) {
       const rows = await tx.discoverHold.findMany({ where: { sourceId: source, releasedAt: null }, select: { kind: true, key: true } });
       await tx.discoverHold.updateMany({ where: { sourceId: source, releasedAt: null }, data: { releasedAt: now, releasedGen: tick } });
       liftedRows.push(...rows);
     }
-    if (listing.heldReason) await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: null } });
+    // The check engine's verdict (heldReason) is a decision of its own, kept under a human hold: a release of the hold alone leaves it to be restored
+    // (reconcileDiscover), and only the listing tool, which says it lifts both, sends the listing for a fresh check
+    if (listing.heldReason && scope === 'both') await tx.discoverListing.update({ where: { id: listing.id }, data: { heldReason: null } });
     await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, released: true } } });
+    await record?.(tx);
     // What was held comes back as a new question (a hold of another page that still reaches it holds it again)
     await reconcileDiscover(tx, ref, { now, actorId: adminId });
     return true;
@@ -1300,7 +1452,7 @@ export interface ListOptions {
  * a template: shared with everyone, not stopped, its Brick not deleted, its current version), and the maker is not banned from everywhere.
  * Aliases: l listing, i item, a artifact, t template, b its Brick. Shared by the lists, the check queue and the sweep, so they never disagree.
  */
-function stillEligibleSql(now: Date): Prisma.Sql {
+export function stillEligibleSql(now: Date): Prisma.Sql {
   return eligibleSql(now, true);
 }
 
@@ -1367,7 +1519,7 @@ function reachedSql(pick: Prisma.Sql, tooDeep: boolean): Prisma.Sql {
  * The SQL that says no hold of Universe's holds the item (aliases as above): not held itself, and no hold that has not been released reaches it
  * (reachedSql, a chain too deep included).
  */
-function notHeldSql(): Prisma.Sql {
+export function notHeldSql(): Prisma.Sql {
   return Prisma.sql`(i."universe_hold" IS NULL AND NOT ${reachedSql(Prisma.sql`h."released_at" IS NULL`, true)})`;
 }
 
@@ -1377,22 +1529,13 @@ function notHeldSql(): Prisma.Sql {
  * lists, the check queue and the sweep). Such a listing is never shown and never asked of the check engine;
  * reconcileDiscover makes it a new question.
  */
-function staleSql(): Prisma.Sql {
+export function staleSql(): Prisma.Sql {
   return Prisma.sql`(l."state" IN ('on_discover', 'checking') AND ${reachedSql(Prisma.sql`h."released_at" IS NOT NULL AND COALESCE(h."released_gen", 1) > COALESCE(l."asked_gen", 0)`, false)})`;
 }
 
-/**
- * What is On Discover, newest first, for New or for one shelf. The item is read AGAIN here: a listing is shown only while its version is the
- * published one, the setting is on, and the item is open (an artifact: owned by a person, open by link or Public, its version there, not run
- * out; a template: shared with everyone, not stopped, its Brick not deleted, its current version). So a listing that ever outlived the step
- * that should have taken it off is still never shown. A retired shelf lists nothing; its items are in New.
- */
-export async function listOnDiscover(options: ListOptions, now: Date = new Date()): Promise<{ items: ListedItem[]; next: { listedAt: Date; listingId: string } | null }> {
-  const limit = Math.max(1, Math.min(options.limit ?? 24, 100));
-  const onShelf = options.shelf === 'new' ? Prisma.empty : Prisma.sql`AND sh."id" = ${options.shelf}`;
-  const after = options.after ? Prisma.sql`AND (l."listed_at", l."id") < (${options.after.listedAt}, ${options.after.listingId})` : Prisma.empty;
-  const rows = await prisma.$queryRaw<Array<{ listing_id: string; artifact_id: string | null; brick_template_id: string | null; version_number: number; listed_at: Date; shelf_id: string | null }>>(Prisma.sql`
-    SELECT l."id" AS listing_id, i."artifact_id", i."brick_template_id", l."version_number", l."listed_at", sh."id" AS shelf_id
+/** Shared read guard for listings, card hydration and collection entries. Add projections, never loosen these checks. */
+export function discoverListingSql(now: Date): Prisma.Sql {
+  return Prisma.sql`
     FROM "discover_listings" l
     JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover"
     LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
@@ -1402,8 +1545,24 @@ export async function listOnDiscover(options: ListOptions, now: Date = new Date(
     WHERE l."state" = 'on_discover' AND l."listed_at" IS NOT NULL
       AND ${stillEligibleSql(now)}
       AND ${notHeldSql()}
-      AND NOT ${staleSql()}
+      AND NOT ${staleSql()}`;
+}
+
+/**
+ * What is On Discover, newest first, for New or for one shelf. The item is read AGAIN here: a listing is shown only while its version is the
+ * published one, the setting is on, and the item is open (an artifact: owned by a person, open by link or Public, its version there, not run
+ * out; a template: shared with everyone, not stopped, its Brick not deleted, its current version). So a listing that ever outlived the step
+ * that should have taken it off is still never shown. A retired shelf lists nothing; its items are in New.
+ */
+export async function listOnDiscover(options: ListOptions, now: Date = new Date(), filter: Prisma.Sql = Prisma.empty): Promise<{ items: ListedItem[]; next: { listedAt: Date; listingId: string } | null }> {
+  const limit = Math.max(1, Math.min(options.limit ?? 24, 100));
+  const onShelf = options.shelf === 'new' ? Prisma.empty : Prisma.sql`AND sh."id" = ${options.shelf}`;
+  const after = options.after ? Prisma.sql`AND (l."listed_at", l."id") < (${options.after.listedAt}, ${options.after.listingId})` : Prisma.empty;
+  const rows = await prisma.$queryRaw<Array<{ listing_id: string; artifact_id: string | null; brick_template_id: string | null; version_number: number; listed_at: Date; shelf_id: string | null }>>(Prisma.sql`
+    SELECT l."id" AS listing_id, i."artifact_id", i."brick_template_id", l."version_number", l."listed_at", sh."id" AS shelf_id
+    ${discoverListingSql(now)}
       ${onShelf}
+      ${filter}
       ${after}
     ORDER BY l."listed_at" DESC, l."id" DESC
     LIMIT ${limit + 1}`);
@@ -1418,4 +1577,36 @@ export async function listOnDiscover(options: ListOptions, now: Date = new Date(
   }));
   const last = page[page.length - 1];
   return { items, next: rows.length > limit && last ? { listedAt: last.listed_at, listingId: last.listing_id } : null };
+}
+
+/**
+ * A copy may be restricted because of another page or a template with the same content.
+ * For a super admin only, identify the separate listing to inspect. No case or identity
+ * ever crosses between owners. A deleted source is the one exception releaseHold handles
+ * at the copy itself.
+ */
+export async function reviewHoldSource(itemId: string): Promise<{ source: { id: string; shownTitle: string | null; holdGen: number } | null; orphan: string[] } | null> {
+  // One snapshot: the listing shown and the hold count it is confirmed with describe the same hold, whoever replaces it while this runs
+  return prisma.$transaction(async (tx) => {
+    const item = await tx.discoverItem.findUnique({ where: { id: itemId } });
+    if (!item || item.universeHold) return null;
+    const ref = refOf(item);
+    const { rows } = await reachingHolds(tx, ref);
+    // Holds from items that are gone are lifted together, whatever else reaches the item; the first source that is still there is the one to
+    // inspect. An appeal can be about both, so neither hides the other (the order the ids sort in decides nothing).
+    const orphan = await orphanSources(tx, itemId);
+    let source: { id: string; shownTitle: string | null; holdGen: number } | null = null;
+    for (const sourceId of [...new Set(rows.map((row) => row.sourceId))].sort()) {
+      const origin = await tx.discoverItem.findUnique({
+        where: itemWhere({ kind: ref.kind, id: sourceId }),
+        select: { id: true, universeHold: true, listings: { select: { id: true, shownTitle: true }, orderBy: { updatedAt: 'desc' }, take: 1 } },
+      });
+      if (!origin) continue; // gone: its hold is in the orphan set
+      const listing = origin.universeHold ? origin.listings[0] : null;
+      // holdGen: what the inspection panel saw of that hold, sent back with the release (see expectHoldCount)
+      if (listing) source = { ...listing, holdGen: await tx.discoverEvent.count({ where: { itemId: origin.id, kind: 'hold' } }) };
+      break;
+    }
+    return source || orphan.length ? { source, orphan } : null;
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }
