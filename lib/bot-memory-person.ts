@@ -1,3 +1,4 @@
+import { clearOwnerCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
@@ -172,6 +173,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     }
     // What the Brick kept of a long file review (notes it wrote about their files) is something it remembers about them too: it goes with the rest. The files themselves stay
     await tx.fileReview.deleteMany({ where: { botId, personId: who.userId } });
+    await clearOwnerCheckReferences(tx, botId, who.userId);
     return count;
   });
 }
