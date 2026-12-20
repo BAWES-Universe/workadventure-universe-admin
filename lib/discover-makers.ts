@@ -109,10 +109,12 @@ export async function makers(viewer: Viewer, input: unknown) {
       const profile = await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select });
       if (current && current.handle !== command.handle) {
         // The order handles were given up in is explicit: each one is stamped later than every other this account kept (never earlier than the
-        // clock, never equal to another), under this account's lock, so a save that began earlier but finished later cannot be taken for older
+        // clock, never equal to another), under this account's lock, so a save that began earlier but finished later cannot be taken for older.
+        // A reservation this account already has for the handle (an older Orbit let it hold the handle again without removing it) is stamped again,
+        // so it counts from now; one that belongs to another account stays exactly as it is.
         const stamp = Prisma.sql`GREATEST(clock_timestamp()::timestamp(3), COALESCE((SELECT max(retired_at) + interval '1 millisecond' FROM discover_handle_reservations WHERE user_id = ${userId}), '-infinity'::timestamp))`;
         await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${current.handle}, ${userId}, ${stamp})
-          ON CONFLICT (handle) DO NOTHING`;
+          ON CONFLICT (handle) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE discover_handle_reservations.user_id = EXCLUDED.user_id`;
         // An account keeps only its latest few given-up handles: renaming over and over cannot hold an unlimited number of names
         await tx.$executeRaw`DELETE FROM discover_handle_reservations WHERE user_id = ${userId} AND handle NOT IN (
           SELECT handle FROM discover_handle_reservations WHERE user_id = ${userId} ORDER BY retired_at DESC, handle LIMIT ${MAX_RESERVED_HANDLES})`;

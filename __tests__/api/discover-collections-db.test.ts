@@ -844,6 +844,41 @@ run('Discover collections and makers', () => {
     await answer(save('lent', third));
   });
 
+  it('counts a handle from the moment it is given up again, also when an older Orbit let the account hold it again without removing its reservation', async () => {
+    const owner = await makePerson('Reserve10'), other = await makePerson('Reserve11');
+    const save = (name: string, person: Person = owner) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, person);
+    for (let i = 0; i <= MAX_RESERVED_HANDLES; i++) await answer(save('own' + i));
+    // An older Orbit changes the handle back to the first one without touching the reservation (which stays)
+    await prisma.discoverMaker.update({ where: { userId: owner.id }, data: { handle: 'own0-' + tag } });
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'own0-' + tag } })).toMatchObject({ userId: owner.id });
+    await answer(save('own6'));
+    await answer(save('own7'));
+    // own0 was given up again after own1 to own4, so it is own1 that is released, not own0
+    const kept = (await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id } })).map(r => r.handle).sort();
+    expect(kept).toEqual(['own0', 'own2', 'own3', 'own4', 'own6'].map(name => name + '-' + tag));
+    await answer(save('own0', other), 409);
+    await answer(save('own1', other));
+  });
+
+  it('does not make another maker\u2019s publication changes wait for a private save that stands for no listing', async () => {
+    const id = await create();
+    const open = await page(omar, false);
+    await prisma.artifact.update({ where: { id: open }, data: { openScope: 'link', publishedVersion: 1, publishedTitle: 'Open, not on Discover' } });
+    const holding = (target: string) => async (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => {
+      await tx.$queryRaw`SELECT 1 AS one FROM artifacts WHERE id = ${target} FOR NO KEY UPDATE`;
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + target})) IS NULL AS held`;
+    };
+    const draft = await waitsFor(holding(open), () => collection({ action: 'add', id, ...ref(open) }));
+    expect(draft.response.status).toBe(200);
+    expect(draft.waited).toBe(false);
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } })).listingId).toBeNull();
+    // A save that stands for a listing still holds the listing still while it is written
+    const listedPage = await page(omar), other = await create('Other');
+    const listing = await waitsFor(holding(listedPage), () => collection({ action: 'add', id: other, ...ref(listedPage) }));
+    expect(listing.waited).toBe(true);
+    expect(listing.response.status).toBe(200);
+  });
+
   it('keeps the handle on opt-out and serializes mixed-case claims', async () => {
     const one = await makePerson('Ali'), two = await makePerson('Huda');
     const save = { action: 'save', name: 'Artist', bio: 'Games', enabled: true, handle: 'Artist-' + tag };

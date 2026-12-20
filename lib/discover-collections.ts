@@ -171,7 +171,11 @@ async function decide(tx: Tx, row: DiscoverCollection, command: Choosing, viewer
 async function choose(tx: Tx, row: DiscoverCollection, command: Choosing, viewer: Viewer): Promise<Choice> {
   // Access comes first, from a read that takes no lock: a person who may not select the page is refused before anyone is made to wait for
   // its publication or its listing (the owner's own write to it would otherwise queue behind a request that is about to fail).
-  await decide(tx, row, command, viewer);
+  const first = await decide(tx, row, command, viewer);
+  // A save that stands for no listing (a draft, or work that is open but not on Discover) holds no listing still, so nothing is locked for it: it
+  // is private, never confers access, and is read again from what is there whenever it is shown or published. Another maker's publication
+  // changes are not made to wait for it.
+  if (first.listingId === null) return first;
   // The listing that is validated below is the one the write stores: a publication change or a listing step waits for this transaction. What
   // was read above is read again under the locks, and only that decides.
   await lockItems(tx, [command]);
