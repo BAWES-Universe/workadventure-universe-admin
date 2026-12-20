@@ -31,16 +31,26 @@ export async function PUT(
       );
     }
     
-    // Find user by UUID or email
-    const user = await prisma.user.findFirst({
+    // Find user by UUID or email. The identifier must name exactly one account: a value that is one person's uuid and another's email would
+    // otherwise let either be picked, and this route saves (and now vouches for) a chat link on the one it picks.
+    const matches = await prisma.user.findMany({
       where: {
         OR: [
           { uuid: userIdentifier },
           { email: userIdentifier },
         ],
       },
+      take: 2,
     });
-    
+    if (matches.length > 1) {
+      console.error(`[chatId PUT] More than one account matches identifier: ${userIdentifier}`);
+      return NextResponse.json(
+        { error: 'More than one account matches this identifier' },
+        { status: 409 }
+      );
+    }
+    const user = matches[0];
+
     if (!user) {
       // Log for debugging
       console.error(`[chatId PUT] User not found for identifier: ${userIdentifier} (raw: ${userIdentifierRaw})`);

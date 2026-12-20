@@ -64,7 +64,7 @@ beforeEach(() => {
 
 describe('PUT /api/members/:id/chatId', () => {
   it('saves the chat ID on the account and takes it off any other account, in one transaction', async () => {
-    db.user.findFirst.mockResolvedValue(ALICE);
+    db.user.findMany.mockResolvedValue([ALICE]);
 
     const response = await putChatId(ALICE.email, { chatId: '@alice:matrix.example.test' });
 
@@ -92,7 +92,7 @@ describe('PUT /api/members/:id/chatId', () => {
   ])(
     'refuses %p, which is not a Matrix user ID',
     async (chatId) => {
-      db.user.findFirst.mockResolvedValue(ALICE);
+      db.user.findMany.mockResolvedValue([ALICE]);
 
       const response = await putChatId(ALICE.email, { chatId });
 
@@ -108,8 +108,19 @@ describe('PUT /api/members/:id/chatId', () => {
     expect(db.$transaction).not.toHaveBeenCalled();
   });
 
+  it('answers 409 and saves nothing when the identifier names more than one account (one person\u2019s uuid is another\u2019s email)', async () => {
+    db.user.findMany.mockResolvedValue([ALICE, { ...ALICE, id: 'id-bob', uuid: 'bob-uuid', email: ALICE.uuid }]);
+
+    const response = await putChatId(ALICE.uuid, { chatId: '@alice:matrix.example.test' });
+
+    expect(response.status).toBe(409);
+    expect(db.user.findMany).toHaveBeenCalledWith(expect.objectContaining({ take: 2 }));
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.user.update).not.toHaveBeenCalled();
+    expect(db.user.updateMany).not.toHaveBeenCalled();
+  });
+
   it('answers 404 for an unknown account', async () => {
-    db.user.findFirst.mockResolvedValue(null);
     db.user.findMany.mockResolvedValue([]);
 
     const response = await putChatId('nobody@example.test', { chatId: '@nobody:matrix.example.test' });

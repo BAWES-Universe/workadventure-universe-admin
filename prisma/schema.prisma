@@ -5419,6 +5419,8 @@ model GoalShareRequest {
   toldEventId String?  @map("told_event_id")
   // Set when the words were cleared because the reply can never be told (never set together with toldAt)
   retiredAt   DateTime? @map("retired_at")
+  // The Matrix id the reply was handed out for, kept with the claim time: a check or confirmation must name both
+  claimedMatrixId String? @map("claimed_matrix_id")
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
 

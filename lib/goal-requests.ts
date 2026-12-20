@@ -53,20 +53,22 @@ const recipients = Prisma.sql`
  * An answer that can never be delivered keeps the team's words in `body` for good, because the delivery loop skips it and only the item's
  * deletion removes the row. Retire it: clear the words and set `retired_at`, so the row stays as the proof that this pause was asked once (the
  * unique key and the "asked" flag still see it) and the text does not. `told_at` is never set here: it means "Game recorded a send" and nothing else.
- * What ends a reply for good: the Brick is gone (its deletion is final: Undo ended at `gone_at`, or the row is purged) or no longer a personal
- * Brick of the owner, the item is deleted or now belongs to someone else, or the owner is a guest or gone.
- * NOT retired, because it can come back: a Brick whose deletion the owner can still Undo (it is kept, and told after Undo, or retired once the
- * deletion is final), an owner with no verified chat link right now (the person can sign in to the game again, which verifies it), and a Brick
- * that is only switched off. Until then the claim skips the row, so it is never sent through a missing, unchecked or stale link.
+ * What ends a reply for good: the Brick row is gone or is no longer a personal Brick of the owner, the item is deleted or now belongs to someone
+ * else, or the owner is a guest or gone.
+ * A deleted Brick is NOT retired by this, even when its Undo days are over: Undo and the purge sweep race for the Brick's row under the database's
+ * own row locks (Undo's update and the purge's delete each re-check their condition after the other commits), and this poll would be a third
+ * judge reading a snapshot that can be older than a commit in flight. The reply is kept, never claimed (a deleted Brick is not a recipient), and the
+ * purge removes it with the Brick (the foreign keys cascade through the check). If Undo wins, the answer is told after Undo.
+ * Also NOT retired, because it can come back: an owner with no verified chat link right now (the person can sign in to the game again, which
+ * verifies it) and a Brick that is only switched off. Until then the claim skips the row, so it is never sent through a missing, unchecked or stale link.
  */
 export async function retireUndeliverableReplies() {
-  const now = new Date();
   return prisma.$executeRaw(Prisma.sql`
-    UPDATE goal_share_requests q SET body = NULL, retired_at = ${now}
+    UPDATE goal_share_requests q SET body = NULL, retired_at = ${new Date()}
     WHERE q.answered_at IS NOT NULL AND q.told_at IS NULL AND q.retired_at IS NULL
       AND NOT EXISTS (
         SELECT 1 FROM brick_items i
-        JOIN bots b ON b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL AND (b.deleted_at IS NULL OR b.gone_at > ${now})
+        JOIN bots b ON b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL
         JOIN users u ON u.id = q.owner_id AND NOT u.is_guest
         WHERE i.id = q.item_id AND i.owner_id = q.owner_id AND i.bot_id = q.bot_id AND i.state <> 'deleted')`);
 }
@@ -140,7 +142,7 @@ export async function claimReplies() {
         AND (q.claimed_at IS NULL OR q.claimed_at <= ${cutoff})
       ORDER BY q.answered_at, q.id LIMIT 50 FOR UPDATE OF q SKIP LOCKED
     )
-    UPDATE goal_share_requests q SET claimed_at = ${now} FROM ready WHERE q.id = ready.id
+    UPDATE goal_share_requests q SET claimed_at = ${now}, claimed_matrix_id = ready.matrix_chat_id FROM ready WHERE q.id = ready.id
     RETURNING q.id, q.bot_id AS "botId", q.owner_id AS "ownerId", ready.matrix_chat_id AS "matrixUserId", q.body, q.claimed_at AS lease`);
   return claimed.map((reply): Reply => ({ ...reply, lease: reply.lease.toISOString() }));
 }
@@ -154,7 +156,7 @@ export async function replyStillDeliverable(delivery: Delivery) {
   const rows = await prisma.$queryRaw<{ ok: number }[]>(Prisma.sql`
     SELECT 1 AS ok ${recipients}
     WHERE q.id = ${delivery.id} AND q.owner_id = ${delivery.ownerId} AND q.answered_at IS NOT NULL AND q.told_at IS NULL AND q.retired_at IS NULL AND q.body IS NOT NULL
-      AND q.claimed_at = ${new Date(delivery.lease)} AND u.matrix_chat_id = ${delivery.matrixUserId} AND ${verifiedLink}`);
+      AND q.claimed_at = ${new Date(delivery.lease)} AND q.claimed_matrix_id = ${delivery.matrixUserId} AND u.matrix_chat_id = ${delivery.matrixUserId} AND ${verifiedLink}`);
   return rows.length === 1;
 }
 
@@ -173,15 +175,15 @@ export async function confirmReply(delivery: Delivery, eventId: string): Promise
   const changed = await prisma.$executeRaw(Prisma.sql`
     UPDATE goal_share_requests q SET told_at = ${now}, body = NULL, told_event_id = ${eventId}
     FROM users u, bots b, brick_items i
-    WHERE q.id = ${delivery.id} AND q.owner_id = ${delivery.ownerId} AND q.claimed_at = ${new Date(delivery.lease)} AND q.told_at IS NULL AND q.retired_at IS NULL
+    WHERE q.id = ${delivery.id} AND q.owner_id = ${delivery.ownerId} AND q.claimed_at = ${new Date(delivery.lease)} AND q.claimed_matrix_id = ${delivery.matrixUserId} AND q.told_at IS NULL AND q.retired_at IS NULL
       AND u.id = q.owner_id AND u.matrix_chat_id = ${delivery.matrixUserId} AND NOT u.is_guest
       AND b.id = q.bot_id AND b.owner_id = q.owner_id AND b.room_id IS NULL AND (b.deleted_at IS NULL OR b.gone_at > ${now})
       AND i.id = q.item_id AND i.owner_id = q.owner_id AND i.bot_id = q.bot_id AND i.state <> 'deleted'`);
   if (changed === 1) return 'told';
-  // Not recorded now. Say "told" only to a repeat of the confirmation that was recorded: the same claim and the same event. A reply that was
+  // Not recorded now. Say "told" only to a repeat of the confirmation that was recorded: the same claim, destination and event. A reply that was
   // retired (no send recorded, no event) is never "told".
   const [row] = await prisma.$queryRaw<{ told: boolean; retired: boolean }[]>(Prisma.sql`
-    SELECT (told_at IS NOT NULL AND told_event_id = ${eventId} AND claimed_at = ${new Date(delivery.lease)}) AS told, retired_at IS NOT NULL AS retired
+    SELECT (told_at IS NOT NULL AND told_event_id = ${eventId} AND claimed_at = ${new Date(delivery.lease)} AND claimed_matrix_id = ${delivery.matrixUserId}) AS told, retired_at IS NOT NULL AS retired
     FROM goal_share_requests WHERE id = ${delivery.id} AND owner_id = ${delivery.ownerId}`);
   if (row?.told) return 'told';
   return row?.retired ? 'retired' : 'refused';
