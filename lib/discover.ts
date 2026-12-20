@@ -286,13 +286,15 @@ async function lockPublication(tx: Db, ref: ItemRef): Promise<void> {
 }
 
 /**
- * Hold an item still while something else reads it and then writes what it read (a collection that selects a listing): the publication rows
- * FOR SHARE first, then the item's lock, the order every writer of a listing uses. Until the caller's transaction ends, no publication change
- * and no listing step for the item can commit, so what was read is still true when the write lands. Held in the caller's transaction.
+ * Hold items still while something else reads them and then writes what it read (a collection that selects listings): the publication rows
+ * FOR SHARE first, then the items' locks, the order every writer of a listing uses (and never an item's lock while a publication row is still
+ * to be waited for). Until the caller's transaction ends, no publication change and no listing step for these items can commit, so what was
+ * read is still true when the write lands. The refs are taken in one sorted order. Held in the caller's transaction.
  */
-export async function lockForSelection(tx: Db, ref: ItemRef): Promise<void> {
-  await lockPublication(tx, ref);
-  await lockSubject(tx, ref);
+export async function lockForSelection(tx: Db, refs: ItemRef[]): Promise<void> {
+  const sorted = [...refs].sort((a, b) => `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`));
+  for (const ref of sorted) await lockPublication(tx, ref);
+  for (const ref of sorted) await lockSubject(tx, ref);
 }
 
 /** The tick the question the listing asks (or the approval it carries) belongs to: the clock when it was asked, never lower than a release it saw. */

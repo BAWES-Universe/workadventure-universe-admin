@@ -174,7 +174,7 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261217121000_discover_collections_curated_owner",
+    "lastMigration": "20261217121000_discover_collections_keep_curated",
     "count": 253,
     "migrations": [
       "20251205145742_init",
@@ -429,7 +429,7 @@
       "20261217111000_discover_facts_actions",
       "20261217112000_discover_facts_actions_validate",
       "20261217120000_discover_collections",
-      "20261217121000_discover_collections_curated_owner"
+      "20261217121000_discover_collections_keep_curated"
     ]
   }
 }

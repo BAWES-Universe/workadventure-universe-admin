@@ -5456,10 +5456,7 @@ model DiscoverMaker {
 
 model DiscoverCollection {
   id        String   @id @default(uuid())
-  // A member's collection has an owner. A curated shelf belongs to Universe: no owner, so deleting or banning the account that made it
-  // changes nothing, and any super admin can keep it. createdBy only says who made it (no link to the account).
-  ownerId   String?  @map("owner_id")
-  createdBy String?  @map("created_by")
+  ownerId   String   @map("owner_id")
   title     String   @db.VarChar(120)
   intro     String   @default("") @db.VarChar(280)
   state     String   @default("private") @db.VarChar(20)

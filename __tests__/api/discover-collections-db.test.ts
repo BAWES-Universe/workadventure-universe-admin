@@ -27,13 +27,11 @@ it('keeps locking statements inside the 5 second migration window', () => {
   expect(sql.match(/lock_timeout/g)).toHaveLength(2);
 });
 
-it('keeps the curated-owner migration inside the 5 second window and writes it so that running it again changes nothing', () => {
-  const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_curated_owner/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
-  expect(sql).toMatch(/^SET lock_timeout = '5s';/);
-  expect(sql).toMatch(/RESET lock_timeout;$/);
-  expect(sql.match(/lock_timeout/g)).toHaveLength(2);
-  expect(sql).toContain('ADD COLUMN IF NOT EXISTS "created_by"');
-  expect(sql).toContain('DROP CONSTRAINT IF EXISTS "curated_has_no_owner"');
+it('changes only the trigger function in migration 253, so it needs no lock window and touches no table', () => {
+  const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
+  expect(sql).toMatch(/^CREATE OR REPLACE FUNCTION "remove_discover_galleries"\(\)/);
+  expect(sql.match(/\b(ALTER|DROP|INSERT|UPDATE)\b/g)).toBeNull();
+  expect(sql).toContain('AND NOT "curated"');
 });
 
 it('keeps one full Discover page, with a database guard on positions', () => {
@@ -315,7 +313,7 @@ run('Discover collections and makers', () => {
   });
 
   it('keeps a curated shelf for Universe: a ban on, or the deletion of, the admin who made it neither hides nor removes it, and another admin keeps it', async () => {
-    const first = await makePerson('Curator1'), second = await makePerson('Curator2');
+    const first = await makePerson('Curator1'), second = await makePerson('Curator2'), member = await makePerson('Member1');
     const admins = process.env.SUPER_ADMINS;
     process.env.SUPER_ADMINS = [admins, first.email, second.email].join(',');
     const as = (person: Person) => jest.mocked(getSessionUser).mockResolvedValue({ ...person, isSuperAdmin: true, tags: [] } as never);
@@ -325,8 +323,8 @@ run('Discover collections and makers', () => {
     await answer(admin({ action: 'add', id, ...ref(a) }));
     await answer(admin({ action: 'pin', id, pinned: true }));
     expect(await pass(id, await revision(id))).toBe(true);
-    const row = await prisma.discoverCollection.findUniqueOrThrow({ where: { id } });
-    expect(row).toMatchObject({ ownerId: null, createdBy: first.id, curated: true });
+    // The owner column only records who made it
+    expect(await prisma.discoverCollection.findUniqueOrThrow({ where: { id } })).toMatchObject({ ownerId: first.id, curated: true });
     const curated = async () => (await answer(collection({ action: 'curated' }, null))).collections.find((c: { id: string }) => c.id === id);
     expect((await curated()).entries).toHaveLength(1);
     // A ban on the account that made it does not hide the shelf.
@@ -336,38 +334,37 @@ run('Discover collections and makers', () => {
     } finally {
       await prisma.ban.delete({ where: { id: ban.id } });
     }
-    // Another admin maintains it, and it survives the creator's account being deleted.
+    // Another admin maintains it, and it survives the creator's account being deleted, while a member's own collection goes with the member.
     as(second);
     await answer(admin({ action: 'rename', id, title: 'Universe picks, kept' }));
     expect(await pass(id, await revision(id))).toBe(true);
+    const mineId = await createFor(member);
     await prisma.user.delete({ where: { id: first.id } });
     people.splice(people.indexOf(first.id), 1);
-    expect(await prisma.discoverCollection.findUnique({ where: { id } })).toMatchObject({ title: 'Universe picks, kept', createdBy: first.id });
+    expect(await prisma.discoverCollection.findUnique({ where: { id } })).toMatchObject({ title: 'Universe picks, kept', ownerId: first.id });
     expect((await curated()).entries).toHaveLength(1);
+    await prisma.user.delete({ where: { id: member.id } });
+    people.splice(people.indexOf(member.id), 1);
+    expect(await prisma.discoverCollection.findUnique({ where: { id: mineId } })).toBeNull();
     await answer(admin({ action: 'delete', id }));
     process.env.SUPER_ADMINS = admins;
   });
 
-  it('hands curated shelves made before the ownership migration to Universe (maker kept as creator), and a second run changes nothing', async () => {
-    const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_curated_owner/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
-    const statements = sql.split(';').map(statement => statement.trim()).filter(Boolean);
-    const oldShelf = randomUUID(), mine = randomUUID();
+  it('migration 253 replaces the trigger function only: a deleted account keeps its curated shelf, loses its own collections, and a second run changes nothing', async () => {
+    const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+    const author = await makePerson('Gone'), shelf = randomUUID(), mineId = randomUUID();
     const rollback = new Error('rollback');
     await expect(prisma.$transaction(async tx => {
-      // The shape migration 252 gave the table: an owner is required and there is no creator column.
-      await tx.$executeRawUnsafe('ALTER TABLE discover_collections DROP CONSTRAINT curated_has_no_owner');
-      await tx.$executeRawUnsafe('ALTER TABLE discover_collections DROP COLUMN created_by');
-      await tx.$executeRawUnsafe('DELETE FROM discover_collections WHERE owner_id IS NULL');
-      await tx.$executeRawUnsafe('ALTER TABLE discover_collections ALTER COLUMN owner_id SET NOT NULL');
-      await tx.$executeRaw`INSERT INTO discover_collections (id, owner_id, title, curated) VALUES (${oldShelf}, ${sara.id}, 'Old shelf', true), (${mine}, ${sara.id}, 'Mine', false)`;
-      const state = () => tx.$queryRaw<{ id: string; owner_id: string | null; created_by: string | null }[]>`
-        SELECT id, owner_id, created_by FROM discover_collections WHERE id IN (${oldShelf}, ${mine}) ORDER BY title`;
+      // The function migration 252 made: it deleted every collection of the account, curated ones too.
+      await tx.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION "remove_discover_galleries"() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN DELETE FROM "discover_makers" WHERE "user_id" = OLD."id"; DELETE FROM "discover_collections" WHERE "owner_id" = OLD."id"; RETURN OLD; END; $$`);
       for (let run = 0; run < 2; run++) {
-        for (const statement of statements) await tx.$executeRawUnsafe(statement);
-        expect(await state()).toEqual([
-          { id: mine, owner_id: sara.id, created_by: null },
-          { id: oldShelf, owner_id: null, created_by: sara.id },
-        ]);
+        await tx.$executeRawUnsafe(sql);
+        await tx.$executeRaw`INSERT INTO discover_collections (id, owner_id, title, curated) VALUES (${shelf}, ${author.id}, 'Shelf', true), (${mineId}, ${author.id}, 'Mine', false)`;
+        await tx.$executeRaw`DELETE FROM users WHERE id = ${author.id}`;
+        expect(await tx.$queryRaw<{ id: string }[]>`SELECT id FROM discover_collections WHERE id IN (${shelf}, ${mineId})`).toEqual([{ id: shelf }]);
+        await tx.$executeRaw`DELETE FROM discover_collections WHERE id = ${shelf}`;
+        await tx.$executeRaw`INSERT INTO users (id, uuid, name, email, updated_at) VALUES (${author.id}, ${author.uuid}, ${author.name}, ${author.email}, NOW())`;
       }
       throw rollback;
     })).rejects.toBe(rollback);
@@ -404,7 +401,38 @@ run('Discover collections and makers', () => {
     expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: other } })).listingId).not.toBeNull();
   });
 
-  it('holds the publication and the listing still between validating a replacement and writing it', async () => {
+  /**
+   * Runs `work` in a transaction that stays open, starts `request`, and reports whether the request's own database session was waiting
+   * for that transaction (pg_blocking_pids names the writer's backend) before the transaction was allowed to end.
+   */
+  async function waitsFor(work: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<void>, request: () => Promise<Response>) {
+    let release!: () => void, started!: () => void, pid = 0;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const writer = prisma.$transaction(async tx => {
+      pid = Number((await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0].pid);
+      await work(tx);
+      started();
+      await hold;
+    }, { timeout: 30000 });
+    await ready;
+    let settled = false, waited = false;
+    const pending = request().finally(() => { settled = true; });
+    try {
+      for (let i = 0; i < 200 && !settled && !waited; i++) {
+        const blocked = await prisma.$queryRaw<unknown[]>`
+          SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND ${pid} = ANY(pg_blocking_pids(pid))`;
+        waited = blocked.length > 0;
+        if (!waited) await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    } finally {
+      release();
+      await writer;
+    }
+    return { waited, response: await pending };
+  }
+
+  async function replacement() {
     const id = await create(), first = await page(sara), second = await page(sara);
     await add(id, first);
     await add(id, second);
@@ -414,36 +442,73 @@ run('Discover collections and makers', () => {
     await list({ kind: 'artifact', id: first }, sara);
     const shown = (await mine(id)).entries.find((e: { subjectId: string }) => e.subjectId === first);
     expect(shown).toMatchObject({ reviewReplacement: true, version: 2 });
+    return { id, first, replace: () => collection({ action: 'replace', id, ...ref(first), version: 2, listingId: shown.listingId, epoch: shown.epoch }) };
+  }
+
+  it('waits for the publication row of the item it replaces, even when nobody holds the item\u2019s own lock', async () => {
+    const { first, replace } = await replacement();
+    // Only the publication row is held (the row an older Orbit changes to end or restore a publication).
+    const { waited, response } = await waitsFor(async tx => {
+      await tx.artifact.update({ where: { id: first }, data: { publishedTitle: 'Held row' } });
+    }, replace);
+    expect(waited).toBe(true);
+    await response.json();
+  });
+
+  it('waits for the item\u2019s own lock, even when nobody holds its publication row', async () => {
+    const { first, replace } = await replacement();
+    // Only the item's lock is held (a listing step is in progress).
+    const { waited, response } = await waitsFor(async tx => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + first})) IS NULL AS held`;
+    }, replace);
+    expect(waited).toBe(true);
+    expect(response.status).toBe(200);
+  });
+
+  it('holds the publication and the listing still between validating a replacement and writing it', async () => {
+    const { id, first, replace } = await replacement();
     // The page is published at version 1 again in a transaction that has not committed yet; the replacement reviewed at version 2 meets it.
-    let release!: () => void, started!: () => void;
-    const hold = new Promise<void>(resolve => { release = resolve; });
-    const ready = new Promise<void>(resolve => { started = resolve; });
-    const writer = prisma.$transaction(async tx => {
+    const { waited, response } = await waitsFor(async tx => {
       await tx.artifact.update({ where: { id: first }, data: { publishedVersion: 1, publishedTitle: 'Game 1' } });
       await reconcileDiscover(tx, { kind: 'artifact', id: first }, { now: new Date() });
-      started();
-      await hold;
-    });
-    await ready;
-    const replacing = collection({ action: 'replace', id, ...ref(first), version: 2, listingId: shown.listingId, epoch: shown.epoch });
-    try {
-      for (let i = 0; i < 200; i++) {
-        const waiting = await prisma.$queryRaw<unknown[]>`
-          SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%FOR SHARE%'`;
-        if (waiting.length) break;
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-    } finally {
-      release();
-      await writer;
-    }
-    await answer(await replacing, 409);
+    }, replace);
+    expect(waited).toBe(true);
+    await answer(Promise.resolve(response), 409);
     expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).version).toBe(1);
   });
 
-  it('lets the database refuse a curated shelf with an owner and a member collection without one', async () => {
-    await expect(prisma.discoverCollection.create({ data: { ownerId: omar.id, title: 'Owned shelf', curated: true } })).rejects.toThrow();
-    await expect(prisma.discoverCollection.create({ data: { ownerId: null, title: 'Ownerless', curated: false } })).rejects.toThrow();
+  it('makes the edit again when it is the one the database ends in a deadlock with a legacy copy\u2019s deletion', async () => {
+    const id = await create(), copy = await page(sara), original = await page(sara);
+    await prisma.artifact.update({ where: { id: copy }, data: { copiedFromId: original, copyAncestors: [] } });
+    await add(id, copy);
+    await add(id, original);
+    const deadlocks = async () => Number((await prisma.$queryRaw<{ n: bigint }[]>`SELECT deadlocks AS n FROM pg_stat_database WHERE datname = current_database()`)[0].n);
+    const before = await deadlocks();
+    // What retireDiscoverOf does for a page being deleted: the original's lock first, then the pages that name it as their source.
+    let done!: () => void;
+    const finish = new Promise<void>(resolve => { done = resolve; });
+    let ownPid = 0, locked!: () => void;
+    const taken = new Promise<void>(resolve => { locked = resolve; });
+    const deleting = prisma.$transaction(async tx => {
+      ownPid = Number((await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0].pid);
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + original})) IS NULL AS held`;
+      locked();
+      // Wait until the publication of the collection has the copy's row and waits for the original's lock; then ask for the copy's row.
+      for (let i = 0; i < 400; i++) {
+        const blocked = await tx.$queryRaw<unknown[]>`
+          SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND ${ownPid} = ANY(pg_blocking_pids(pid))`;
+        if (blocked.length) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      await tx.artifact.updateMany({ where: { id: copy }, data: { copyAncestors: [original] } });
+      done();
+    }, { timeout: 30000 });
+    await taken;
+    const publishing = collection({ action: 'publish', id });
+    await finish.then(() => deleting);
+    const result = await answer(publishing);
+    expect(result.collection.state).toBe('checking');
+    expect(await deadlocks()).toBe(before + 1);
   });
 
   it('keeps the handle on opt-out and serializes mixed-case claims', async () => {
@@ -702,7 +767,7 @@ run('Discover collections and makers', () => {
     await createFor(omar);
     // Curated rows belong to Universe: they never use up a member's places ...
     const curator = await makePerson('Curator');
-    await prisma.discoverCollection.createMany({ data: Array.from({ length: MAX_COLLECTIONS }, (_, index) => ({ id: randomUUID(), ownerId: null, createdBy: curator.id, title: 'Curated ' + index, curated: true })) });
+    await prisma.discoverCollection.createMany({ data: Array.from({ length: MAX_COLLECTIONS }, (_, index) => ({ id: randomUUID(), ownerId: curator.id, title: 'Curated ' + index, curated: true })) });
     await createFor(curator);
     // ... and a curator whose own collections are full can still curate.
     await prisma.discoverCollection.createMany({ data: Array.from({ length: MAX_COLLECTIONS }, (_, index) => ({ id: randomUUID(), ownerId: sara.id, title: 'Mine ' + index })) });

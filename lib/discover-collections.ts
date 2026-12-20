@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { lockForSelection } from '@/lib/discover';
 import { activeAccount, description, GalleryError, id, invalid, signedIn, snapshot, title, unavailable, type Tx, type Viewer } from './discover-gallery';
-import { choice, entry, key, listed, missing, privateItems, type Choice, type Ref, type Selection } from './discover-selection';
+import { choice, entry, key, listed, missing, privateItems, type Choice, type Selection } from './discover-selection';
 
 // One atomic, ordered selection fits one full listOnDiscover page. This is also
 // GitHub REST's standard maximum page size (github/docs, using-pagination-in-the-rest-api).
@@ -55,9 +55,8 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
     // A member's own private entry is shown the way that member can open it (a draft they saved keeps its draft title and version), even
     // when the item is also listed (another maker's page always shows as its listing does). A listing only stands in for the version they saved when they can no longer open it themselves.
     const mine = rows.filter(row => !row.curated && row.state === 'private');
-    const privateRefs = mine.flatMap(row => row.entries);
-    if (mine.length && mine[0].ownerId) {
-      for (const item of await privateItems(tx, privateRefs, mine[0].ownerId, owner.viewer)) fallback.set(key(item), item);
+    if (mine.length) {
+      for (const item of await privateItems(tx, mine.flatMap(row => row.entries), mine[0].ownerId, owner.viewer)) fallback.set(key(item), item);
     }
   }
   return rows.map(row => {
@@ -84,16 +83,15 @@ export async function publicCollections(tx: Tx, filter: { maker: string } | { id
   const where = 'maker' in filter ? { ownerId: filter.maker, curated: false } : 'id' in filter ? { id: filter.id } : { curated: true, pinned: true };
   const rows = await tx.discoverCollection.findMany({ where: { ...where, state: 'public' }, include, orderBy: { updatedAt: 'desc' } });
   if (!rows.length) return [];
-  // A curated shelf belongs to Universe, not to the account that made it: its owner is empty, so a ban on, or the deletion of, that account
-  // never hides or removes it. Only a member's own collection depends on its owner's account.
-  const owners = rows.flatMap(row => row.ownerId ? [row.ownerId] : []);
+  // A curated shelf belongs to Universe, not to the account that made it (its owner column only says who made it): a ban on, or the deletion
+  // of, that account never hides or removes it. Only a member's own collection depends on its owner's account.
   const accounts = await tx.user.findMany({
-    where: { id: { in: owners }, isGuest: false,
+    where: { id: { in: rows.filter(row => !row.curated).map(row => row.ownerId) }, isGuest: false,
       bans: { none: { isActive: true, worldId: null, universeId: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] } } },
     select: { id: true },
   });
   const allowed = new Set(accounts.map(a => a.id));
-  return hydrate(tx, rows.filter(row => row.ownerId === null || allowed.has(row.ownerId)));
+  return hydrate(tx, rows.filter(row => row.curated || allowed.has(row.ownerId)));
 }
 
 export async function publicCollection(id: string) {
@@ -106,7 +104,7 @@ async function lock(tx: Tx, id: string) {
 }
 
 async function candidate(tx: Tx, row: DiscoverCollection, saved: Choice[]) {
-  if (!saved.length || (row.ownerId !== null && !await activeAccount(tx, row.ownerId))) return null;
+  if (!saved.length || (!row.curated && !await activeAccount(tx, row.ownerId))) return null;
   const live = new Map((await listed(tx, { refs: saved })).map(item => [key(item), item]));
   const picked: Selection[] = [];
   for (const ref of saved) {
@@ -138,11 +136,10 @@ export async function acceptCollectionCheck(tx: Tx, id: string, revision: number
   return result.count === 1;
 }
 
-/** Hold the items still, in one order for every caller, until the transaction that validates and writes a selection ends. */
-async function lockItems(tx: Tx, refs: Ref[]) {
-  for (const ref of [...new Map(refs.map(r => [key(r), r])).values()].sort((a, b) => key(a).localeCompare(key(b)))) {
-    await lockForSelection(tx, ref.kind === 'artifact' ? { kind: 'artifact', id: ref.subjectId } : { kind: 'brick_template', id: ref.subjectId });
-  }
+/** Hold the items still until the transaction that validates and writes a selection ends. */
+async function lockItems(tx: Tx, refs: Pick<Choice, 'kind' | 'subjectId'>[]) {
+  await lockForSelection(tx, [...new Map(refs.map(r => [key(r), r])).values()].map(({ kind, subjectId }) =>
+    kind === 'artifact' ? { kind: 'artifact', id: subjectId } : { kind: 'brick_template', id: subjectId }));
 }
 
 async function choose(tx: Tx, row: DiscoverCollection, command: Extract<Edit, { action: 'replace' | 'add' }>, viewer: Viewer): Promise<Choice> {
@@ -154,7 +151,7 @@ async function choose(tx: Tx, row: DiscoverCollection, command: Extract<Edit, { 
   // What a curator confirmed is one exact listing: another listing, or a new epoch of the same one at the same version, is a new review.
   if (strict && command.action === 'replace' && (!item || command.listingId !== item.listingId || command.epoch !== item.epoch)) failGate();
   const selected = item && (strict || command.version === undefined || command.version === item.version)
-    ? item : (await privateItems(tx, [command], row.ownerId ?? unavailable(), viewer))[0];
+    ? item : (await privateItems(tx, [command], row.ownerId, viewer))[0];
   if (!selected) unavailable();
   if (command.version !== undefined && command.version !== selected.version) failGate();
   return choice(selected);
@@ -168,8 +165,8 @@ async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, c
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-collections'), hashtext(${ownerId}))`;
       if (await tx.discoverCollection.count({ where: { ownerId, curated: false } }) >= MAX_COLLECTIONS) throw new GalleryError('too_many');
     }
-    // Curated shelves keep who made them (attribution only, no link to the account) and have no owner.
-    const data = { ...(admin ? { ownerId: null, createdBy: ownerId } : { ownerId }), curated: admin, title: command.title, intro: command.intro ?? '' };
+    // A curated shelf keeps who made it in `ownerId` (attribution only: Universe owns the shelf, see publicCollections and the trigger).
+    const data = { ownerId, curated: admin, title: command.title, intro: command.intro ?? '' };
     return result(await tx.discoverCollection.create({ data, include }));
   }
   const row = await lock(tx, command.id);
@@ -271,14 +268,30 @@ export async function collections(viewer: Viewer, input: unknown, adminId?: stri
     const rows = await tx.discoverCollection.findMany({ where, include, orderBy: { updatedAt: 'desc' } });
     return { collections: await hydrate(tx, rows, { viewer }) };
   });
-  return prisma.$transaction(async tx => {
-    const ownerId = adminId ?? await signedIn(tx, viewer);
-    if (adminId) {
-      const present = await tx.$queryRaw`SELECT id FROM users WHERE id = ${adminId} FOR KEY SHARE`;
-      if (!Array.isArray(present) || !present.length) unavailable();
+  // The locks that keep a selection valid until it is written can meet another writer's locks in the opposite order (a legacy copy's deletion
+  // takes an item's lock and then updates its copies' pages, retireDiscoverOf). The database ends one of the two with a deadlock; when that is
+  // this one, nothing was written, and the whole edit (every read and check) is made again, up to three more times.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await prisma.$transaction(async tx => {
+        const ownerId = adminId ?? await signedIn(tx, viewer);
+        if (adminId) {
+          const present = await tx.$queryRaw`SELECT id FROM users WHERE id = ${adminId} FOR KEY SHARE`;
+          if (!Array.isArray(present) || !present.length) unavailable();
+        }
+        return change(tx, ownerId, viewer, !!adminId, command);
+      });
+    } catch (error) {
+      if (attempt >= 3 || !deadlocked(error)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
     }
-    return change(tx, ownerId, viewer, !!adminId, command);
-  });
+  }
+}
+
+/** PostgreSQL's 40P01 (deadlock_detected), as Prisma reports it for a transaction or a raw query. */
+function deadlocked(error: unknown): boolean {
+  const { code, meta, message } = (error ?? {}) as { code?: string; meta?: { code?: string; message?: string }; message?: string };
+  return code === 'P2034' || (code === 'P2010' && meta?.code === '40P01') || /deadlock detected/i.test(`${message ?? ''} ${meta?.message ?? ''}`);
 }
 
 export function adminCollections(userId: string, input: unknown) {
