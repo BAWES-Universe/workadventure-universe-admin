@@ -3,9 +3,11 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { safeWamExists, getWamUrl, getWamPath, createWamFile } from '@/lib/map-storage';
+import { safeWamExists, getWamUrl, getWamPath, patchWamMapUrl } from '@/lib/map-storage';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
+
+class MapSwitchError extends Error {}
 
 const updateRoomSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -106,169 +108,22 @@ export async function GET(
     }
     const canEdit = manages || sessionUser?.isSuperAdmin === true;
     
-    // Sync WAM URL if map-storage is configured and room has a mapUrl
-    if (room.mapUrl) {
-      const publicMapStorageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
-      const mapStorageApiToken = process.env.MAP_STORAGE_API_TOKEN;
-      const playUrl = process.env.PLAY_URL;
-      
-      if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
-        try {
-          // Determine domain from PLAY_URL or use DEFAULT_DOMAIN
-          let domain: string;
-          if (process.env.DEFAULT_DOMAIN) {
-            domain = process.env.DEFAULT_DOMAIN;
-          } else {
-            try {
-              const playUrlObj = new URL(playUrl);
-              domain = playUrlObj.hostname;
-            } catch {
-              domain = 'workadventure.localhost'; // Fallback
-            }
-          }
-          
-          const wamPath = getWamPath(domain, room.world.universe.slug, room.world.slug, room.slug);
-          const computedWamUrl = getWamUrl(domain, room.world.universe.slug, room.world.slug, room.slug, publicMapStorageUrl);
-          
-          // Check if WAM exists in map-storage
-          const wamExists = await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
-          
-          if (wamExists) {
-            // WAM exists, update database if not already set
-            if (!room.wamUrl || room.wamUrl !== computedWamUrl) {
-              await prisma.room.update({
-                where: { id: room.id },
-                data: { wamUrl: computedWamUrl } as any,
-              });
-              // Re-fetch room to get updated data
-              room = await prisma.room.findUnique({
-                where: { id: room.id },
-                include: {
-                  world: {
-                    select: {
-                      id: true,
-                      name: true,
-                      slug: true,
-                      isPublic: true,
-                      universe: {
-                        select: {
-                          id: true,
-                          name: true,
-                          slug: true,
-                          ownerId: true,
-                          isPublic: true,
-                        },
-                      },
-                    },
-                  },
-                  templateMap: {
-                    select: {
-                      id: true,
-                      name: true,
-                      previewImageUrl: true,
-                      template: {
-                        select: {
-                          id: true,
-                          name: true,
-                          slug: true,
-                          category: {
-                            select: {
-                              id: true,
-                              name: true,
-                              slug: true,
-                            },
-                          },
-                        },
-                      },
-                    },
-                  },
-                },
-              });
-              if (!room) {
-                return NextResponse.json(
-                  { error: 'Room not found' },
-                  { status: 404 }
-                );
-              }
-            }
-          } else if (!room.wamUrl && room.mapUrl) {
-            // WAM doesn't exist but room has mapUrl - try to create it
-            try {
-              await createWamFile(
-                publicMapStorageUrl,
-                wamPath,
-                room.mapUrl,
-                mapStorageApiToken,
-                playUrl
-              );
-              
-              // Update room with wamUrl in database
-              await prisma.room.update({
-                where: { id: room.id },
-                data: { wamUrl: computedWamUrl } as any,
-              });
-              // Re-fetch room to get updated data
-              room = await prisma.room.findUnique({
-                where: { id: room.id },
-                include: {
-                  world: {
-                    select: {
-                      id: true,
-                      name: true,
-                      slug: true,
-                      isPublic: true,
-                      universe: {
-                        select: {
-                          id: true,
-                          name: true,
-                          slug: true,
-                          ownerId: true,
-                          isPublic: true,
-                        },
-                      },
-                    },
-                  },
-                  templateMap: {
-                    select: {
-                      id: true,
-                      name: true,
-                      previewImageUrl: true,
-                      template: {
-                        select: {
-                          id: true,
-                          name: true,
-                          slug: true,
-                          category: {
-                            select: {
-                              id: true,
-                              name: true,
-                              slug: true,
-                            },
-                          },
-                        },
-                      },
-                    },
-                  },
-                },
-              });
-              if (!room) {
-                return NextResponse.json(
-                  { error: 'Room not found' },
-                  { status: 404 }
-                );
-              }
-            } catch (wamError) {
-              // Log error but continue - WAM creation is optional
-              console.error('Failed to create WAM file for room detail page:', wamError);
-            }
-          }
-        } catch (error) {
-          // Log error but continue - WAM sync is optional
-          console.error('Error syncing WAM URL for room:', error);
+    // Save reloads this page. Never create an overlay here, even for an unvisited room.
+    const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
+    if (room.mapUrl && storage && token && play) {
+      try {
+        const domain = process.env.DEFAULT_DOMAIN || new URL(play).hostname;
+        const { world, slug } = room;
+        const wamUrl = getWamUrl(domain, world.universe.slug, world.slug, slug, storage);
+        if (room.wamUrl !== wamUrl && await safeWamExists(storage, getWamPath(domain, world.universe.slug, world.slug, slug), token)) {
+          await prisma.room.update({ where: { id, slug }, data: { wamUrl } });
+          room = { ...room, wamUrl };
         }
+      } catch (error) {
+        console.warn('Could not sync the room WAM address:', error);
       }
     }
-    
+
     // Get star count and check if current user has starred
     const starCount = await prisma.favorite.count({
       where: {
@@ -419,7 +274,7 @@ export async function PATCH(
     
     // Handle templateMapId - if provided, fetch the template map and use its mapUrl
     let mapUrl: string | undefined = undefined;
-    let templateMapId: string | null | undefined = data.templateMapId;
+    const templateMapId = data.templateMapId;
     
     if (templateMapId !== null && templateMapId !== undefined) {
       const templateMap = await prisma.roomTemplateMap.findUnique({
@@ -456,20 +311,23 @@ export async function PATCH(
     }
     // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
     
-    const updateData: any = {};
-    if (data.slug !== undefined) updateData.slug = data.slug;
+    const updateData: typeof data = {};
+    if (data.slug !== undefined && data.slug !== existing.slug) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
-    if (mapUrl !== undefined) {
+    if (mapUrl !== undefined && mapUrl !== existing.mapUrl) {
       updateData.mapUrl = mapUrl;
+      if (templateMapId === undefined) updateData.templateMapId = null;
     }
     if (templateMapId !== undefined) {
       updateData.templateMapId = templateMapId;
     }
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
     
-    const room = await prisma.room.update({
-      where: { id },
+    const changeMap = updateData.mapUrl !== undefined;
+    const update = {
+      // A concurrent rename or switch must not send our patch to a different room.
+      where: changeMap ? { id, slug: existing.slug, mapUrl: existing.mapUrl } : { id },
       data: updateData,
       include: {
         world: {
@@ -504,96 +362,34 @@ export async function PATCH(
           },
         },
       },
-    });
-    
-    // Regenerate WAM file if mapUrl changed and map-storage is configured
-    if (mapUrl !== undefined && room.mapUrl) {
-      const publicMapStorageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
-      const mapStorageApiToken = process.env.MAP_STORAGE_API_TOKEN;
-      const playUrl = process.env.PLAY_URL;
-      
-      if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
-        try {
-          // Determine domain from PLAY_URL or use DEFAULT_DOMAIN
-          let domain: string;
-          if (process.env.DEFAULT_DOMAIN) {
-            domain = process.env.DEFAULT_DOMAIN;
-          } else {
-            try {
-              const playUrlObj = new URL(playUrl);
-              domain = playUrlObj.hostname;
-            } catch {
-              domain = 'workadventure.localhost'; // Fallback
-            }
-          }
-          
-          const wamPath = getWamPath(domain, room.world.universe.slug, room.world.slug, room.slug);
-          const computedWamUrl = getWamUrl(domain, room.world.universe.slug, room.world.slug, room.slug, publicMapStorageUrl);
-          
-          // Always regenerate WAM file when mapUrl changes (PUT will overwrite existing)
-          try {
-            await createWamFile(
-              publicMapStorageUrl,
-              wamPath,
-              room.mapUrl, // Use the updated mapUrl
-              mapStorageApiToken,
-              playUrl
-            );
-            
-            // Update room with wamUrl in database
-            const updatedRoom = await prisma.room.update({
-              where: { id: room.id },
-              data: { wamUrl: computedWamUrl } as any,
-              include: {
-                world: {
-                  include: {
-                    universe: {
-                      select: {
-                        id: true,
-                        name: true,
-                        slug: true,
-                      },
-                    },
-                  },
-                },
-                templateMap: {
-                  select: {
-                    id: true,
-                    name: true,
-                    mapUrl: true,
-                    previewImageUrl: true,
-                    template: {
-                      select: {
-                        id: true,
-                        slug: true,
-                        name: true,
-                        category: {
-                          select: {
-                            name: true,
-                          },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            });
-            
-            return NextResponse.json(updatedRoom);
-          } catch (wamError) {
-            // Log error but continue - WAM regeneration is optional
-            console.error('Failed to regenerate WAM file after room update:', wamError);
-            // Return room even if WAM regeneration failed
-          }
-        } catch (error) {
-          // Log error but continue - WAM sync is optional
-          console.error('Error regenerating WAM file for room:', error);
-        }
-      }
+    } as const;
+    const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
+    if (!changeMap || !storage || !token || !play) {
+      return NextResponse.json(await prisma.room.update(update));
     }
-    
+
+    // Only a real map switch takes a row lock. Keep it through the bounded HEAD and PATCH
+    // so a late save cannot reverse a newer switch. A failed switch can be retried.
+    const room = await prisma.$transaction(async tx => {
+      const saved = await tx.room.update(update);
+      const domain = process.env.DEFAULT_DOMAIN || new URL(play).hostname;
+      const path = getWamPath(domain, saved.world.universe.slug, saved.world.slug, saved.slug);
+      try {
+        await patchWamMapUrl(storage, path, saved.mapUrl!, token);
+      } catch (cause) {
+        throw new MapSwitchError('Could not update the map. Please try again.', { cause });
+      }
+      return saved;
+    }, { timeout: 15_000 });
     return NextResponse.json(room);
   } catch (error) {
+    if (error instanceof MapSwitchError) {
+      console.error('Map switch failed:', error);
+      return NextResponse.json({ error: error.message }, { status: 503 });
+    }
+    if (error instanceof Error && 'code' in error && error.code === 'P2025') {
+      return NextResponse.json({ error: 'Room changed while saving. Reload and try again.' }, { status: 409 });
+    }
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }

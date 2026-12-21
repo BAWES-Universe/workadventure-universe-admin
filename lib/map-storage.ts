@@ -61,92 +61,60 @@ export function getWamPath(
   return `${domain}/${universe}/${world}/${room}/map.wam`;
 }
 
-/**
- * Checks if a WAM file exists in map-storage
- * Uses GET /maps endpoint to query the maps cache
- *
- * NOTE: The cache can be stale or regenerating after a deploy
- * (WAMVersionHash changes when types.ts changes). A cache miss
- * should not be treated as definitive — use safeWamExists() instead
- * which adds a direct HEAD check as secondary guard.
- */
-export async function checkWamExists(
-  publicMapStorageUrl: string,
-  wamPath: string,
-  apiToken: string
-): Promise<boolean> {
-  try {
-    const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-    const response = await fetch(`${baseUrl}/maps`, {
-      method: 'GET',
-      headers: {
-        'Authorization': `Bearer ${apiToken}`,
-        'Content-Type': 'application/json',
-      },
-    });
-
-    if (!response.ok) {
-      console.warn(`Failed to check WAM existence: ${response.status} ${response.statusText}`);
-      return false;
-    }
-
-    const data = await response.json() as MapsCacheFileFormat;
-    return data.maps?.[wamPath] !== undefined;
-  } catch (error) {
-    console.error('Error checking WAM existence:', error);
-    return false;
-  }
+// A redirect to a 404 is not evidence that the file at the original address is missing.
+function storageFetch(url: string, apiToken: string, init: RequestInit) {
+  return fetch(url, {
+    ...init,
+    cache: 'no-store',
+    redirect: 'error',
+    signal: AbortSignal.timeout(5_000),
+    headers: { Authorization: `Bearer ${apiToken}`, ...init.headers },
+  });
 }
 
-/**
- * Directly checks if a WAM file exists by HEAD request to the actual WAM URL.
- * Unlike checkWamExists (which queries the cache), this reaches the actual
- * file in map-storage, bypassing any cache staleness or version hash issues.
- */
+/** A direct 404 is the only negative answer. Any other failure is indeterminate. */
 export async function checkWamExistsDirect(
   publicMapStorageUrl: string,
   wamPath: string,
   apiToken: string
 ): Promise<boolean> {
-  try {
-    const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-    const response = await fetch(`${baseUrl}/${wamPath}`, {
-      method: 'HEAD',
-      headers: {
-        'Authorization': `Bearer ${apiToken}`,
-      },
-    });
-    return response.ok;
-  } catch (error) {
-    console.error('Error directly checking WAM file existence:', error);
-    return false;
-  }
+  const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
+  const response = await storageFetch(url, apiToken, { method: 'HEAD' });
+  if (response.status === 404) return false;
+  if (!response.ok) throw new Error(`WAM check failed (HTTP ${response.status})`);
+  return true;
 }
 
-/**
- * Combined WAM existence check using a dual-check guard.
- *
- * First checks the cache, then if the cache misses, verifies via a direct
- * HEAD request to the actual WAM URL. Only returns false (doesn't exist)
- * if BOTH checks agree.
- *
- * This prevents a false cache miss (e.g. after deploy when the cache was
- * regenerated but the WAM file still exists on S3) from triggering a
- * destructive overwrite via createWamFile().
- */
+/** The list can be stale after a restart. A hit avoids a second request, a miss must be verified. */
 export async function safeWamExists(
   publicMapStorageUrl: string,
   wamPath: string,
   apiToken: string
 ): Promise<boolean> {
-  // First check: fast path via cache
-  const cacheExists = await checkWamExists(publicMapStorageUrl, wamPath, apiToken);
-  if (cacheExists) {
-    return true;
-  }
+  const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+  const response = await storageFetch(`${baseUrl}/maps`, apiToken, { method: 'GET' });
+  if (!response.ok) throw new Error(`Map list failed (HTTP ${response.status})`);
+  const data = await response.json() as MapsCacheFileFormat;
+  if (data.maps[wamPath] !== undefined) return true;
+  return checkWamExistsDirect(baseUrl, wamPath, apiToken);
+}
 
-  // Cache miss — verify via direct HEAD to rule out stale cache
-  return await checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken);
+/** Keep all editor data, including changes made between the existence check and the patch. */
+export async function patchWamMapUrl(
+  publicMapStorageUrl: string,
+  wamPath: string,
+  mapUrl: string,
+  apiToken: string
+): Promise<void> {
+  // Rooms that have never been visited get their file from the first visit.
+  if (!(await checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken))) return;
+  const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
+  const response = await storageFetch(url, apiToken, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json-patch+json' },
+    body: JSON.stringify([{ op: 'replace', path: '/mapUrl', value: mapUrl }]),
+  });
+  if (!response.ok) throw new Error(`Map link update failed (HTTP ${response.status})`);
 }
 
 /**
@@ -178,26 +146,13 @@ export async function createWamFile(
     metadata: {}
   };
 
-  try {
-    const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-    const response = await fetch(`${baseUrl}/${wamPath}`, {
-      method: 'PUT',
-      headers: {
-        'Authorization': `Bearer ${apiToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(wamFile),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Failed to create WAM file: ${response.status} ${response.statusText} - ${errorText}`);
-    }
-
-    console.log(`Created WAM file at ${wamPath}`);
-  } catch (error) {
-    console.error('Error creating WAM file:', error);
-    throw new Error(`Failed to create WAM file: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
+  const response = await storageFetch(url, apiToken, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'If-None-Match': '*' },
+    body: JSON.stringify(wamFile),
+  });
+  if (response.status === 412) return; // Another request created it first. Leave its contents alone.
+  if (!response.ok) throw new Error(`Failed to create WAM file (HTTP ${response.status})`);
+  console.log(`Created WAM file at ${wamPath}`);
 }
-

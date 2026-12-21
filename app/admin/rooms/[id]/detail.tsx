@@ -313,24 +313,30 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       
-      // Build request body based on mode
-      const requestBody: any = {
-        slug: formData.slug,
-        name: formData.name,
-        description: formData.description || null,
-        isPublic: formData.isPublic,
-      };
-      
+      if (!room) return;
+      // A form left open while someone else switches maps must not put its old selection back.
+      const requestBody: Partial<Room> = {};
+      if (formData.slug !== room.slug) requestBody.slug = formData.slug;
+      if (formData.name !== room.name) requestBody.name = formData.name;
+      if ((formData.description || null) !== (room.description || null)) requestBody.description = formData.description || null;
+      if (formData.isPublic !== room.isPublic) requestBody.isPublic = formData.isPublic;
       if (useCustomMap) {
-        requestBody.mapUrl = formData.mapUrl.trim();
-        requestBody.templateMapId = null; // Clear template reference
-      } else {
+        const mapUrl = formData.mapUrl.trim();
+        if (mapUrl !== room.mapUrl || room.templateMapId) {
+          requestBody.mapUrl = mapUrl;
+          requestBody.templateMapId = null;
+        }
+      } else if (
+        formData.templateMapId !== room.templateMapId ||
+        (selectedMapId === formData.templateMapId && selectedMapUrl && selectedMapUrl !== room.mapUrl)
+      ) {
         requestBody.templateMapId = formData.templateMapId;
-        // Explicitly don't send mapUrl - API will set it from template
-        // This ensures the old mapUrl value doesn't interfere
-        requestBody.mapUrl = undefined;
       }
-      
+      if (Object.keys(requestBody).length === 0) {
+        setIsEditing(false);
+        return;
+      }
+
       const response = await authenticatedFetch(`/api/admin/rooms/${id}`, {
         method: 'PATCH',
         headers: {

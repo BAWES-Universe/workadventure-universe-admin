@@ -1,0 +1,180 @@
+import { NextRequest } from 'next/server';
+import { GET as visit } from '@/app/api/map/route';
+import { GET as details, PATCH } from '@/app/api/admin/rooms/[id]/route';
+import { prisma } from '@/lib/db';
+
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
+    roomTemplateMap: { findUnique: jest.fn() },
+    favorite: { count: async () => 0 },
+    $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),
+  },
+}));
+jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
+jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn() }));
+jest.mock('@/lib/bot-privacy', () => ({}));
+jest.mock('@/lib/access-scope', () => ({ getViewer: async () => ({ kind: 'admin-token' }) }));
+
+const play = 'https://play.example.test';
+const storage = 'https://map-storage.example.test';
+const path = 'play.example.test/u/w/r/map.wam';
+const wamUrl = storage + '/' + path;
+const mapUrl = play + '/one.tmj';
+const replacement = play + '/two.tmj';
+const template = 'e9d2a257-6899-42c6-943d-f14c197f6b05';
+const room = {
+  id: 'room', slug: 'r', name: 'Room', isPublic: true, mapUrl, wamUrl: null,
+  world: { slug: 'w', isPublic: true, universe: { slug: 'u', isPublic: true } },
+};
+const furnished = JSON.stringify({
+  mapUrl, entities: { chair: { x: 12 } }, areas: [{ name: 'Exit', properties: [{ type: 'exit' }] }],
+  vendor: { extra: true },
+}, null, 2);
+const params = { params: Promise.resolve({ id: room.id }) };
+const address = play + '/api/admin/rooms/room';
+
+function save(body: object) {
+  return PATCH(new NextRequest(address, {
+    method: 'PATCH', headers: { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN },
+    body: JSON.stringify(body),
+  }), params);
+}
+
+async function openRoom() {
+  const response = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ wamUrl, editable: true });
+}
+
+describe('room WAM storage requests', () => {
+  let bytes: string | undefined;
+  let head: () => Response;
+  let writes: RequestInit[];
+  let cache: Response;
+  let patchStatus: number;
+  beforeEach(() => {
+    jest.clearAllMocks();
+    process.env.PUBLIC_MAP_STORAGE_URL = storage;
+    process.env.PLAY_URL = play;
+    process.env.DEFAULT_DOMAIN = 'play.example.test';
+    process.env.MAP_STORAGE_API_TOKEN = 'storage-test';
+    (prisma.room.findUnique as jest.Mock).mockResolvedValue(room);
+    (prisma.room.findFirst as jest.Mock).mockResolvedValue(room);
+    (prisma.room.update as jest.Mock).mockImplementation(async ({ data }) => ({ ...room, ...data }));
+    (prisma.roomTemplateMap.findUnique as jest.Mock).mockResolvedValue({ mapUrl, isActive: true });
+    bytes = furnished;
+    head = () => new Response(null, { status: bytes ? 200 : 404 });
+    cache = Response.json({ maps: {} });
+    patchStatus = 200;
+    writes = [];
+    jest.spyOn(global, 'fetch').mockImplementation(async (url, init = {}) => {
+      if (url === storage + '/maps') return cache;
+      if (init.method === 'HEAD') return head();
+      writes.push(init);
+      if (init.method === 'PUT') {
+        if (new Headers(init.headers).get('If-None-Match') === '*' && bytes) return new Response(null, { status: 412 });
+        bytes = String(init.body);
+      } else if (init.method === 'PATCH' && patchStatus === 200 && bytes) {
+        const [operation] = JSON.parse(String(init.body));
+        bytes = JSON.stringify({ ...JSON.parse(bytes), mapUrl: operation.value });
+      }
+      return new Response(null, { status: patchStatus });
+    });
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([{}, { mapUrl, templateMapId: null }, { templateMapId: template }])(
+    'preserves the exact bytes on a details save with %j', async (selection) => {
+      if (selection.templateMapId) (prisma.room.findUnique as jest.Mock).mockResolvedValue({ ...room, ...selection });
+      expect((await save({ description: 'new', ...selection })).status).toBe(200);
+      expect(prisma.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ description: 'new' }) }));
+      expect(writes).toEqual([]);
+      expect(bytes).toBe(furnished);
+    }
+  );
+
+  it('never creates a file when Save reloads the details page', async () => {
+    bytes = undefined;
+    expect((await details(new NextRequest(address), params)).status).toBe(200);
+    expect(writes).toEqual([]);
+  });
+
+  it.each([{ mapUrl: replacement }, { templateMapId: template }])('patches just the new map link for %j', async (selection) => {
+    (prisma.roomTemplateMap.findUnique as jest.Mock).mockResolvedValue({ mapUrl: replacement, isActive: true });
+    expect((await save(selection)).status).toBe(200);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].method).toBe('PATCH');
+    expect(JSON.parse(String(writes[0].body))).toEqual([{ op: 'replace', path: '/mapUrl', value: replacement }]);
+    expect(JSON.parse(bytes!)).toEqual({ ...JSON.parse(furnished), mapUrl: replacement });
+    expect(fetch).toHaveBeenCalledWith(wamUrl, expect.objectContaining({ method: 'PATCH' }));
+  });
+
+  it('leaves creation to the first visit if a changed map has no file yet', async () => {
+    bytes = undefined;
+    expect((await save({ mapUrl: replacement })).status).toBe(200);
+    expect(writes).toEqual([]);
+  });
+
+  it('reports a failed map switch and never retries it with PUT', async () => {
+    patchStatus = 503;
+    expect((await save({ mapUrl: replacement })).status).toBe(503);
+    expect(writes.map(w => w.method)).toEqual(['PATCH']);
+    expect(bytes).toBe(furnished);
+  });
+
+  it.each([500, 502, 503, 401, 403, 302, 'timeout', 'throw'])('keeps the address without writing on HEAD %s', async status => {
+    head = () => {
+      if (status === 'timeout') throw new DOMException('Timed out', 'TimeoutError');
+      if (typeof status === 'string') throw new Error('offline');
+      return new Response(null, { status });
+    };
+    await openRoom();
+    expect(fetch).toHaveBeenCalledWith(wamUrl, expect.objectContaining({
+      method: 'HEAD', redirect: 'error', signal: expect.any(AbortSignal),
+    }));
+    expect(writes).toEqual([]);
+    expect(bytes).toBe(furnished);
+  });
+
+  it('never creates on a failed list request', async () => {
+    cache = new Response(null, { status: 503 });
+    bytes = undefined;
+    await openRoom();
+    expect(writes).toEqual([]);
+  });
+
+  it('keeps the fast path on a cache hit', async () => {
+    cache = Response.json({ maps: { [path]: { mapUrl } } });
+    await openRoom();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(writes).toEqual([]);
+  });
+
+  it('creates only after a direct 404 and requires an absent file', async () => {
+    bytes = undefined;
+    await openRoom();
+    expect(fetch).toHaveBeenNthCalledWith(2, wamUrl, expect.objectContaining({ method: 'HEAD' }));
+    expect(fetch).toHaveBeenNthCalledWith(3, wamUrl, expect.objectContaining({ method: 'PUT' }));
+    expect(new Headers(writes[0].headers).get('If-None-Match')).toBe('*');
+    expect(JSON.parse(bytes!)).toMatchObject({ mapUrl, entities: {}, areas: [] });
+  });
+
+  it('uses a map switch committed while the first visit was checking the file', async () => {
+    bytes = undefined;
+    head = () => {
+      (prisma.room.update as jest.Mock).mockResolvedValueOnce({ mapUrl: replacement });
+      return new Response(null, { status: 404 });
+    };
+    await openRoom();
+    expect(JSON.parse(bytes!).mapUrl).toBe(replacement);
+  });
+
+  it('accepts 412 if another creator has already furnished the room', async () => {
+    head = () => new Response(null, { status: 404 });
+    await openRoom();
+    expect(writes.map(w => w.method)).toEqual(['PUT']);
+    expect(bytes).toBe(furnished);
+    expect(prisma.room.update).toHaveBeenCalledWith(expect.objectContaining({ data: { wamUrl } }));
+  });
+});

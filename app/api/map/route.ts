@@ -195,53 +195,36 @@ export async function GET(request: NextRequest) {
       // Only proceed with WAM creation if map-storage is configured
       if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
         const wamPath = getWamPath(domain, universeSlug, worldSlug, roomSlug);
-        const computedWamUrl = getWamUrl(domain, universeSlug, worldSlug, roomSlug, publicMapStorageUrl);
-        
-        // Check if WAM exists using dual-check guard (cache + direct HEAD)
-        // This prevents false cache misses from overwriting existing WAM files
-        const wamExists = await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
-        
-        // If WAM doesn't exist and mapUrl exists, create WAM via PUT
-        if (!wamExists && roomData.mapUrl) {
-          try {
-            await createWamFile(
-              publicMapStorageUrl,
-              wamPath,
-              roomData.mapUrl, // External TMJ URL
-              mapStorageApiToken,
-              playUrl
-            );
-            
-            // Update room with wamUrl in database
-            await prisma.room.update({
-              where: { id: roomData.id },
-              data: { wamUrl: computedWamUrl } as any,
-            });
-            
-            wamUrl = computedWamUrl;
-          } catch (wamError) {
-            // Log error but continue with mapUrl as fallback
-            console.error('Failed to create WAM file, using mapUrl as fallback:', wamError);
-          }
-        } else if (wamExists) {
-          // WAM exists, always use computed URL (don't trust stored database value)
-          wamUrl = computedWamUrl;
-          
-          // Update database if stored URL is different (to keep it in sync)
-          if (roomData.wamUrl !== computedWamUrl) {
-            try {
-              await prisma.room.update({
-                where: { id: roomData.id },
-                data: { wamUrl: computedWamUrl } as any,
+        // Keep the room tied to its file even while storage restarts. Returning just the base
+        // map here could leave a long-lived room without any of its editor data.
+        const address = getWamUrl(domain, universeSlug, worldSlug, roomSlug, publicMapStorageUrl);
+        wamUrl = address;
+        try {
+          if (!(await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken))) {
+            // Only a confirmed miss needs the room lock. Use the URL returned by the update:
+            // the room may have switched maps while the HEAD was in flight. A switch that
+            // starts later will see our file and patch it after the transaction commits.
+            await prisma.$transaction(async tx => {
+              const current = await tx.room.update({
+                where: { id: roomData.id, slug: roomData.slug, worldId: roomData.worldId },
+                data: { wamUrl: address },
+                select: { mapUrl: true },
               });
-            } catch (updateError) {
-              // Log but don't fail - the URL is correct for this request
-              console.warn('Failed to update wamUrl in database:', updateError);
-            }
+              if (current.mapUrl) {
+                await createWamFile(publicMapStorageUrl, wamPath, current.mapUrl, mapStorageApiToken, playUrl);
+              }
+            }, { timeout: 10_000 });
+          } else if (roomData.wamUrl !== wamUrl) {
+            await prisma.room.update({
+              where: { id: roomData.id, slug: roomData.slug },
+              data: { wamUrl },
+            });
           }
+        } catch (error) {
+          console.warn('Could not sync the room WAM, keeping its computed address:', error);
         }
       }
-      
+
       // Step 7: Return MapDetailsData with wamUrl prioritized over mapUrl
       const editable = wamUrl !== undefined && wamUrl.includes('map-storage');
       const group = `${roomData.world.universe.slug}/${roomData.world.slug}`;
