@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { GET as visit } from '@/app/api/map/route';
 import { GET as details, PATCH } from '@/app/api/admin/rooms/[id]/route';
 import { prisma } from '@/lib/db';
-import { createWamFile } from '@/lib/map-storage';
+import { createWamFile, patchWamMapUrl } from '@/lib/map-storage';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
@@ -185,6 +185,61 @@ describe('room WAM storage requests', () => {
     expect(fetch).toHaveBeenNthCalledWith(3, wamUrl, expect.objectContaining({ method: 'PUT' }));
     expect(new Headers(writes[0].headers).get('If-None-Match')).toBe('*');
     expect(JSON.parse(bytes!)).toMatchObject({ mapUrl, entities: {}, areas: [] });
+  });
+
+  it.each([1_000, 8_500, 9_000])('charges %i ms of row lock wait against the create deadline', async waited => {
+    bytes = undefined;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(0);
+    const timer = jest.spyOn(AbortSignal, 'timeout');
+    (prisma.room.update as jest.Mock).mockImplementationOnce(async () => {
+      clock.mockReturnValue(waited);
+      return { mapUrl };
+    });
+    const create = createWamFile(prisma, room, storage, path, 'test', play);
+    if (waited === 9_000) {
+      await expect(create).rejects.toThrow();
+      expect(fetch).not.toHaveBeenCalled();
+    } else {
+      await create;
+      expect(timer).toHaveBeenCalledWith(waited === 1_000 ? 5_000 : 500);
+      expect(writes.map(write => write.method)).toEqual(['PUT']);
+    }
+  });
+
+  it('shares the switch deadline across HEAD, PATCH and confirmation of a lost reply', async () => {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(15_000);
+    const timer = jest.spyOn(AbortSignal, 'timeout');
+    jest.mocked(fetch).mockImplementation(async (_url, init) => {
+      if (init?.method === 'HEAD') {
+        clock.mockReturnValue(16_000);
+        return new Response(null, { status: 200 });
+      }
+      if (init?.method === 'PATCH') {
+        clock.mockReturnValue(18_000);
+        throw new Error('Lost reply');
+      }
+      return Response.json({ mapUrl: replacement });
+    });
+    await expect(patchWamMapUrl(storage, path, replacement, 'test', 19_000)).resolves.toBe(true);
+    expect(timer.mock.calls).toEqual([[4_000], [3_000], [1_000]]);
+  });
+
+  it('does not start a late PATCH or readback after HEAD used the remaining switch budget', async () => {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(18_000);
+    head = () => {
+      clock.mockReturnValue(19_000);
+      return new Response(null, { status: 200 });
+    };
+    await expect(patchWamMapUrl(storage, path, replacement, 'test', 19_000)).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(writes).toEqual([]);
+  });
+
+  it('returns false for a missing file and true once a patch succeeds', async () => {
+    bytes = undefined;
+    await expect(patchWamMapUrl(storage, path, replacement, 'test')).resolves.toBe(false);
+    bytes = furnished;
+    await expect(patchWamMapUrl(storage, path, replacement, 'test')).resolves.toBe(true);
   });
 
   it('coalesces simultaneous misses without holding a database connection per visitor', async () => {

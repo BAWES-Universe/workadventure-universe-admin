@@ -2,7 +2,8 @@ import { PrismaClient } from '@prisma/client';
 import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import 'dotenv/config';
-import { safeWamExists, createWamFile, getWamUrl, getWamPath, roomAddressConflict } from '../lib/map-storage';
+import { createWamFile } from '../lib/map-storage';
+import { findRoomWam, roomAddressConflict, roomWamAddresses } from '../lib/room-wam';
 
 // Ensure DATABASE_URL is set
 if (!process.env.DATABASE_URL) {
@@ -183,21 +184,18 @@ async function main() {
 
   if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
     try {
-      const domain = new URL(playUrl).hostname;
-      const wamPath = getWamPath(domain, universe.slug, world.slug, room.slug);
-      const computedWamUrl = getWamUrl(domain, universe.slug, world.slug, room.slug, publicMapStorageUrl);
-      
-      // Check if WAM already exists
-      const wamExists = await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
-      
-      if (!wamExists) {
-        await createWamFile(prisma, room, publicMapStorageUrl, wamPath, mapStorageApiToken, playUrl);
-        console.log('✓ Room map ready:', computedWamUrl);
+      const addresses = roomWamAddresses(
+        publicMapStorageUrl, new URL(playUrl).hostname, universe.slug, world.slug, room.slug, room.wamUrl
+      );
+      const existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
+      if (!existing) {
+        await createWamFile(prisma, room, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl);
+        console.log('✓ Room map ready:', addresses[0].url);
       } else {
         // WAM exists, update room with the URL
         await prisma.room.update({
           where: { id: room.id, slug: room.slug, worldId: room.worldId },
-          data: { wamUrl: computedWamUrl },
+          data: { wamUrl: existing.url },
         });
         console.log('✓ WAM file already exists in map-storage, updated room with URL');
       }

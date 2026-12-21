@@ -11,7 +11,7 @@
  *   (the stored one can be stale). A room whose file cannot be read is counted, never guessed.
  */
 import { prisma } from '@/lib/db';
-import { getWamUrl } from '@/lib/map-storage';
+import { roomWamAddresses } from '@/lib/room-wam';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
 import { keysOf, type PermissionKey } from '@/lib/permissions';
 import { EVERYONE_KEY, MEMBER_KEY, worldsOf, type WorldScope } from '@/lib/roles';
@@ -239,7 +239,7 @@ export async function computeUsedIn(input: UsedInInput): Promise<UsedIn> {
         const room = batch[next++];
         let wam: unknown;
         try {
-          const url = getWamUrl(domain, room.world.universe.slug, room.world.slug, room.slug, storage);
+          const [{ url }] = roomWamAddresses(storage, domain, room.world.universe.slug, room.world.slug, room.slug, room.wamUrl);
           wam = await readWam(url, fetcher, Math.min(READ_TIMEOUT_MS, deadline - Date.now()));
         } catch {
           // Legacy slugs that do not form safe room paths count as unread.

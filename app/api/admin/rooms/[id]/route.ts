@@ -3,7 +3,8 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { safeWamExists, getWamUrl, getWamPath, patchWamMapUrl, roomAddressConflict, validWamSegment } from '@/lib/map-storage';
+import { patchWamMapUrl, validWamSegment } from '@/lib/map-storage';
+import { findRoomWam, roomAddressConflict, roomWamAddresses } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -114,10 +115,11 @@ export async function GET(
       try {
         const domain = new URL(play).hostname;
         const { world, slug } = room;
-        const wamUrl = getWamUrl(domain, world.universe.slug, world.slug, slug, storage);
-        if (room.wamUrl !== wamUrl && await safeWamExists(storage, getWamPath(domain, world.universe.slug, world.slug, slug), token)) {
-          await prisma.room.update({ where: { id, slug }, data: { wamUrl } });
-          room = { ...room, wamUrl };
+        const addresses = roomWamAddresses(storage, domain, world.universe.slug, world.slug, slug, room.wamUrl);
+        const file = room.wamUrl !== addresses[0].url && await findRoomWam(storage, token, addresses);
+        if (file) {
+          await prisma.room.update({ where: { id, slug }, data: { wamUrl: file.url } });
+          room = { ...room, wamUrl: file.url };
         }
       } catch (error) {
         console.warn('Could not sync the room WAM address:', error);
@@ -374,17 +376,37 @@ export async function PATCH(
 
     // Only a real map switch takes a row lock. Keep it through the bounded HEAD and PATCH
     // so a late save cannot reverse a newer switch. A failed switch can be retried.
+    let confirmedUrl: string | undefined;
     const room = await prisma.$transaction(async tx => {
+      const deadline = Date.now() + 19_000;
       const saved = await tx.room.update(update);
-      const domain = new URL(play).hostname;
-      try {
-        const path = getWamPath(domain, saved.world.universe.slug, saved.world.slug, saved.slug);
-        await patchWamMapUrl(storage, path, saved.mapUrl!, token);
-      } catch (cause) {
-        throw new MapSwitchError('Could not confirm the map change. Please retry the selected map.', { cause });
+      const { world, slug } = saved;
+      const addresses = roomWamAddresses(storage, new URL(play).hostname, world.universe.slug, world.slug, slug, saved.wamUrl);
+      for (const { path, url } of addresses) {
+        try {
+          if (await patchWamMapUrl(storage, path, saved.mapUrl!, token, deadline)) {
+            confirmedUrl = url;
+            break;
+          }
+        } catch (cause) {
+          throw new MapSwitchError('Could not confirm the map change. Please retry the selected map.', { cause });
+        }
+      }
+      if (confirmedUrl && saved.wamUrl !== confirmedUrl) {
+        await tx.room.update({ where: { id }, data: { wamUrl: confirmedUrl } });
+        return { ...saved, wamUrl: confirmedUrl };
       }
       return saved;
-    }, { timeout: 20_000 });
+    }, { timeout: 20_000 }).catch(async error => {
+      if (!confirmedUrl) throw error;
+      // Storage acknowledged the switch, but PostgreSQL did not acknowledge the commit.
+      // Reapply the selection only if nobody has changed this row since our initial read.
+      return prisma.room.update({
+        ...update,
+        where: { ...update.where, worldId: existing.worldId, updatedAt: existing.updatedAt },
+        data: { ...updateData, wamUrl: confirmedUrl },
+      });
+    });
     return NextResponse.json(room);
   } catch (error) {
     if (error instanceof MapSwitchError) {

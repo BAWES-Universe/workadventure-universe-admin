@@ -3,7 +3,8 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { safeWamExists, createWamFile, WamCreationRejected, getWamUrl, getWamPath } from '@/lib/map-storage';
+import { createWamFile, WamCreationRejected } from '@/lib/map-storage';
+import { findRoomWam, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
@@ -206,19 +207,21 @@ export async function GET(request: NextRequest) {
       
       // Only proceed with WAM creation if map-storage is configured
       if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
-        // A play link may use an alias. All storage reads and writes use the configured play host.
-        const domain = new URL(playUrl).hostname;
-        const wamPath = getWamPath(domain, universeSlug, worldSlug, roomSlug);
-        // Keep the room tied to its file even while storage restarts. Returning just the base
-        // map here could leave a long-lived room without any of its editor data.
-        const address = getWamUrl(domain, universeSlug, worldSlug, roomSlug, publicMapStorageUrl);
-        wamUrl = address;
+        const addresses = roomWamAddresses(
+          publicMapStorageUrl, new URL(playUrl).hostname, universeSlug, worldSlug, roomSlug, roomData.wamUrl
+        );
+        // Keep the address even when storage is down. Never initialize on an uncertain read.
+        wamUrl = addresses[0].url;
         try {
-          if (!(await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken))) {
-            await createOnce(`${roomData.id}:${address}`, () =>
-              createWamFile(prisma, roomData, publicMapStorageUrl, wamPath, mapStorageApiToken, playUrl)
+          const existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
+          if (!existing) {
+            await createOnce(`${roomData.id}:${wamUrl}`, () =>
+              createWamFile(prisma, roomData, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl)
             );
-          } else if (roomData.wamUrl !== wamUrl) {
+          } else {
+            wamUrl = existing.url;
+          }
+          if (existing && roomData.wamUrl !== wamUrl) {
             await prisma.room.update({
               where: { id: roomData.id, slug: roomData.slug, worldId: roomData.worldId },
               data: { wamUrl },

@@ -65,6 +65,7 @@ it('refuses to adopt an occupied address on a slug change', async () => {
 });
 
 it('never returns an obsolete address if the room identity guard fails', async () => {
+  delete process.env.DEFAULT_DOMAIN;
   jest.mocked(fetch).mockResolvedValueOnce(Response.json({ maps: {} })).mockResolvedValueOnce(new Response(null, { status: 404 }));
   (prisma.room.update as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('Gone'), { code: 'P2025' }));
   const result = await openRoom();
@@ -80,4 +81,47 @@ it.each([true, false])('checks the file on a lost PATCH response (applied: %s)',
   });
   expect((await save({ mapUrl })).status).toBe(applied ? 200 : 503);
   expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH', 'GET']);
+});
+
+it('keeps a bound legacy play host on visits and Save without contacting the stored origin', async () => {
+  const legacy = { ...room, wamUrl: 'https://retired.example.test/data/alias.example.test/u/w/r/map.wam' };
+  (prisma.room.findFirst as jest.Mock).mockResolvedValueOnce(legacy);
+  (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(legacy);
+  (prisma.room.update as jest.Mock).mockImplementation(async ({ data }) => ({ ...legacy, ...data }));
+  const address = storage + '/alias.example.test/u/w/r/map.wam';
+  expect((await (await openRoom()).json()).wamUrl).toBe(address);
+  expect((await save({ mapUrl })).status).toBe(200);
+  expect(fetch).toHaveBeenCalledWith(address, expect.objectContaining({ method: 'PATCH' }));
+  expect(jest.mocked(fetch).mock.calls.every(([url]) => String(url).startsWith(storage + '/'))).toBe(true);
+});
+
+it('finds existing DEFAULT_DOMAIN placements before creating a blank file', async () => {
+  const oldPath = storage + '/other.example.test/u/w/r/map.wam';
+  jest.mocked(fetch).mockImplementation(async url => String(url).endsWith('/maps') ?
+    Response.json({ maps: {} }) : new Response(null, { status: url === oldPath ? 200 : 404 }));
+  expect((await (await openRoom()).json()).wamUrl).toBe(oldPath);
+  expect(jest.mocked(fetch).mock.calls.every(([, init]) => init?.method !== 'PUT')).toBe(true);
+});
+
+it('records the file link on a direct switch even if there was no details reload', async () => {
+  expect((await save({ mapUrl })).status).toBe(200);
+  expect(prisma.room.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ wamUrl: canonical }),
+  }));
+});
+
+it('recovers a confirmed switch after a failed commit with one guarded database write and no storage retry', async () => {
+  const tx = jest.spyOn(prisma, '$transaction').mockImplementationOnce(async (run: (db: typeof prisma) => Promise<unknown>) => {
+    await run(prisma);
+    throw new Error('Commit failed');
+  });
+  try {
+    expect((await save({ mapUrl })).status).toBe(200);
+    const last = (prisma.room.update as jest.Mock).mock.calls.at(-1)[0];
+    expect(last.where).toMatchObject({ id: room.id, slug: room.slug, worldId: room.worldId, mapUrl: room.mapUrl });
+    expect(last.data).toMatchObject({ wamUrl: canonical, mapUrl });
+    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH']);
+  } finally {
+    tx.mockRestore();
+  }
 });

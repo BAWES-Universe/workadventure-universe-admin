@@ -69,29 +69,15 @@ export function validWamSegment(slug: string): boolean {
   return !!slug && slug !== '.' && !slug.includes('..') && !/[\\/#?%\t\r\n]/.test(slug);
 }
 
-// A deleted room can leave its editor file behind. Do not bind a new room to that file.
-export async function roomAddressConflict(universe: string, world: string, room: string) {
-  if (![universe, world, room].every(validWamSegment)) return { status: 400, error: 'Invalid room address.' };
-  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
-  if (!storage || !token || !play) return;
-  try {
-    const path = getWamPath(new URL(play).hostname, universe, world, room);
-    if (await checkWamExistsDirect(storage, path, token)) {
-      return { status: 409, error: 'This address already has a saved map. Choose another room address.' };
-    }
-  } catch (error) {
-    console.warn('Could not check the new room address:', error);
-    return { status: 503, error: 'Could not check this room address. Please try again.' };
-  }
-}
-
 // A redirect to a 404 is not evidence that the file at the original address is missing.
-function storageFetch(url: string, apiToken: string, init: RequestInit) {
+function storageFetch(url: string, apiToken: string, init: RequestInit, deadline?: number) {
+  const timeout = deadline === undefined ? 5_000 : Math.min(5_000, deadline - Date.now());
+  if (timeout <= 0) throw new DOMException('Map storage deadline expired', 'TimeoutError');
   return fetch(url, {
     ...init,
     cache: 'no-store',
     redirect: 'error',
-    signal: AbortSignal.timeout(5_000),
+    signal: AbortSignal.timeout(timeout),
     headers: { Authorization: `Bearer ${apiToken}`, ...init.headers },
   });
 }
@@ -100,10 +86,11 @@ function storageFetch(url: string, apiToken: string, init: RequestInit) {
 export async function checkWamExistsDirect(
   publicMapStorageUrl: string,
   wamPath: string,
-  apiToken: string
+  apiToken: string,
+  deadline?: number
 ): Promise<boolean> {
   const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
-  const response = await storageFetch(url, apiToken, { method: 'HEAD' });
+  const response = await storageFetch(url, apiToken, { method: 'HEAD' }, deadline);
   if (response.status === 404) return false;
   if (!response.ok) throw new Error(`WAM check failed (HTTP ${response.status})`);
   return true;
@@ -128,24 +115,26 @@ export async function patchWamMapUrl(
   publicMapStorageUrl: string,
   wamPath: string,
   mapUrl: string,
-  apiToken: string
-): Promise<void> {
+  apiToken: string,
+  deadline?: number
+): Promise<boolean> {
   // Rooms that have never been visited get their file from the first visit.
-  if (!(await checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken))) return;
+  if (!(await checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken, deadline))) return false;
   const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
   try {
     const response = await storageFetch(url, apiToken, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json-patch+json' },
       body: JSON.stringify([{ op: 'replace', path: '/mapUrl', value: mapUrl }]),
-    });
+    }, deadline);
     if (!response.ok) throw new Error(`Map link update failed (HTTP ${response.status})`);
   } catch (error) {
     // A lost reply can follow a committed PATCH. Verify the actual WAM, never the list,
     // before deciding whether to roll back the room. Never send a compensating write.
-    const readback = await storageFetch(url, apiToken, { method: 'GET' });
+    const readback = await storageFetch(url, apiToken, { method: 'GET' }, deadline);
     if (!readback.ok || (await readback.json())?.mapUrl !== mapUrl) throw error;
   }
+  return true;
 }
 
 export class WamCreationRejected extends Error {}
@@ -165,9 +154,11 @@ export async function createWamFile(
   let confirmed = false;
   try {
     await db.$transaction(async tx => {
+      // Include the row lock wait and reserve the final second for the database commit.
+      const deadline = Date.now() + 9_000;
       const current = await tx.room.update({ ...link, select: { mapUrl: true } });
       if (current.mapUrl) {
-        await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl);
+        await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline);
         confirmed = true; // Created or already present (412).
       }
     }, { timeout: 10_000 });
@@ -188,7 +179,8 @@ async function putNewWam(
   wamPath: string,
   externalMapUrl: string,
   apiToken: string,
-  playUrl: string
+  playUrl: string,
+  deadline: number
 ): Promise<void> {
   const wamFile: WAMFileFormat = {
     version: "2.0.0",
@@ -213,7 +205,7 @@ async function putNewWam(
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', 'If-None-Match': '*' },
     body: JSON.stringify(wamFile),
-  });
+  }, deadline);
   if (response.status === 412) return; // Another request created it first. Leave its contents alone.
   if ([400, 401, 403, 404, 405, 413, 415, 422].includes(response.status)) {
     throw new WamCreationRejected(`Map creation rejected (HTTP ${response.status})`);

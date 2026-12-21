@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { roomAddressConflict } from '@/lib/map-storage';
+import { roomAddressConflict } from '@/lib/room-wam';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
