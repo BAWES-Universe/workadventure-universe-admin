@@ -33,7 +33,7 @@ it.each([200, 503])('seeds both catalogs without claiming a default room on HEAD
     PLAY_URL: 'https://play.example.test',
   });
   jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status }));
-  const provisional = { room: { create: jest.fn(async () => ({ id: 'new-room' })) } };
+  const provisional = { $queryRaw: async () => [{ id: 'w' }], room: { create: jest.fn(async () => ({ id: 'new-room' })) } };
   const commit = jest.fn();
   const template = jest.fn();
   const avatars = jest.fn();

@@ -40,7 +40,7 @@ export class RoomAddressError extends Error {
 
 // Hold the unique address while checking storage. Another room cannot claim and vacate
 // this address between the check and commit. A conflict rolls back the uncommitted row.
-export async function reserveRoomAddress<T>(
+export async function reserveRoomAddress<T extends { worldId: string }>(
   db: PrismaClient, universe: string, world: string, room: string,
   save: (tx: Prisma.TransactionClient) => Promise<T>
 ): Promise<T> {
@@ -51,6 +51,13 @@ export async function reserveRoomAddress<T>(
     return await db.$transaction(async tx => {
       const deadline = Date.now() + 11_000;
       const saved = await save(tx);
+      // Validate the parent names from the same reservation and keep them stable through commit.
+      // A parent renamed before this write invalidates the earlier address and permission check.
+      const parents = await tx.$queryRaw<{ id: string }[]>`
+        SELECT w.id FROM worlds w JOIN universes u ON u.id = w.universe_id
+        WHERE w.id = ${saved.worldId} AND w.slug = ${world} AND u.slug = ${universe}
+        FOR SHARE OF w, u`;
+      if (!parents.length) throw new RoomAddressError(409, 'The world address changed. Reload before saving.');
       for (const { path } of roomWamAddresses(storage, new URL(play).hostname, universe, world, room)) {
         if (await checkWamExistsDirect(storage, path, token, deadline)) {
           throw new RoomAddressError(409, 'This address already has a saved map. Choose another room address.');

@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { patchWamMapUrl, validWamSegment } from '@/lib/map-storage';
+import { patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
 import { findRoomWam, reserveRoomAddress, RoomAddressError, roomWamAddresses } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
@@ -415,10 +415,21 @@ export async function PATCH(
       try {
         const committed = await prisma.room.findUnique({ where: { ...identity, ...selection }, include: update.include });
         // The row may also be gone or have a newer selection. Never roll that selection back.
-        const saved = committed ?? await prisma.room.update({
-          where: { ...identity, mapUrl: existing.mapUrl, templateMapId: existing.templateMapId },
-          data: selection, include: update.include,
-        });
+        const saved = committed ?? await prisma.$transaction(async tx => {
+          const deadline = Date.now() + 6_000;
+          // The original selection may have been switched away and back. Take the row lock
+          // with a provisional update and commit only if the durable file still confirms it.
+          const candidate = await tx.room.update({
+            where: { ...identity, mapUrl: existing.mapUrl, templateMapId: existing.templateMapId },
+            data: selection, include: update.include,
+          });
+          if (candidate.world.slug !== existing.world.slug ||
+              candidate.world.universe.slug !== existing.world.universe.slug ||
+              !await storedMapMatches(selection.wamUrl, candidate.mapUrl!, token, deadline)) {
+            throw new RoomAddressError(409, 'The saved map changed during recovery. Reload before trying again.');
+          }
+          return candidate;
+        }, { timeout: 7_000 });
         if ((updateData.name !== undefined && saved.name !== updateData.name) ||
             (updateData.description !== undefined && saved.description !== updateData.description) ||
             (updateData.isPublic !== undefined && saved.isPublic !== updateData.isPublic)) {

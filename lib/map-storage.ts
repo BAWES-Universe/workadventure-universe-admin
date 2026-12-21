@@ -110,6 +110,14 @@ export async function safeWamExists(
   return checkWamExistsDirect(baseUrl, wamPath, apiToken);
 }
 
+// Bypass CDN and editor memory for a durable confirmation, including after a lost reply.
+export async function storedMapMatches(url: string, mapUrl: string, apiToken: string, deadline?: number) {
+  const check = new URL(url);
+  check.searchParams.set('_wamCheck', crypto.randomUUID());
+  const readback = await storageFetch(check.href, apiToken, { method: 'GET' }, deadline);
+  return readback.ok && (await readback.json())?.mapUrl === mapUrl;
+}
+
 /** Keep all editor data, including changes made between the existence check and the patch. */
 export async function patchWamMapUrl(
   publicMapStorageUrl: string,
@@ -136,8 +144,7 @@ export async function patchWamMapUrl(
   } catch (error) {
     // A lost reply can follow a committed PATCH. Verify the actual WAM, never the list,
     // before deciding whether to roll back the room. Never send a compensating write.
-    const readback = await storageFetch(url, apiToken, { method: 'GET' }, deadline);
-    if (!readback.ok || (await readback.json())?.mapUrl !== mapUrl) throw error;
+    if (!(await storedMapMatches(url, mapUrl, apiToken, deadline))) throw error;
   }
   return true;
 }

@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
+    $queryRaw: jest.fn(async () => [{ id: 'w' }]),
     $transaction: (save: (tx: unknown) => Promise<unknown>) => save(prisma),
     world: { findUnique: jest.fn(async () => ({ slug: 'hq', universe: { slug: 'acme' } })) },
     room: { findUnique: jest.fn(async () => null), create: jest.fn(async () => ({ id: 'new' })) },
@@ -60,6 +61,14 @@ describe('a new room must not inherit another room’s map file', () => {
     expect((await create('../other')).status).toBe(400);
     expect(fetch).not.toHaveBeenCalled();
     expect(prisma.room.create).not.toHaveBeenCalled();
+  });
+
+  it('rolls back before storage if parent slugs changed while reserving the room', async () => {
+    jest.mocked(prisma.$queryRaw).mockResolvedValueOnce([]);
+    const response = await create();
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toContain('world address changed');
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('still creates rooms when map storage is not configured', async () => {

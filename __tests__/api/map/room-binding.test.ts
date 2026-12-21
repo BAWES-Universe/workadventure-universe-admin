@@ -6,6 +6,7 @@ import { prisma } from '@/lib/db';
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
+    $queryRaw: jest.fn(async () => [{ id: 'w' }]),
     $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),
   },
 }));
@@ -40,7 +41,7 @@ beforeEach(() => {
   (prisma.room.findFirst as jest.Mock).mockResolvedValue(room);
   (prisma.room.update as jest.Mock).mockReset().mockImplementation(async ({ data }) => ({ ...room, ...data }));
   jest.spyOn(global, 'fetch').mockImplementation(async (url) =>
-    String(url).endsWith('/maps') ? Response.json({ maps: {} }) : new Response(null, { status: 200 })
+    String(url).endsWith('/maps') ? Response.json({ maps: {} }) : Response.json({ mapUrl })
   );
 });
 afterEach(() => jest.restoreAllMocks());
@@ -132,7 +133,7 @@ it('recovers a confirmed switch after a failed commit with one guarded database 
     const last = (prisma.room.update as jest.Mock).mock.calls.at(-1)[0];
     expect(last.where).toMatchObject({ id: room.id, slug: room.slug, worldId: room.worldId, mapUrl: room.mapUrl });
     expect(last.data).toMatchObject({ wamUrl: canonical, mapUrl });
-    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH']);
+    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH', 'GET']);
   } finally {
     tx.mockRestore();
   }
@@ -163,7 +164,35 @@ it.each(['committed', 'metadata changed', 'newer map'])('confirms a lost databas
       expect(repair.data).toEqual({ mapUrl, wamUrl: canonical, templateMapId: null });
       expect(result.error).toContain(outcome === 'newer map' ? 'Storage accepted' : 'other room details');
     }
-    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH']);
+    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(
+      outcome === 'metadata changed' ? ['HEAD', 'PATCH', 'GET'] : ['HEAD', 'PATCH']);
+
+  } finally {
+    tx.mockRestore();
+  }
+});
+
+it('rolls back a delayed recovery if later switches returned the map to the old selection', async () => {
+  const commit = jest.fn();
+  const tx = jest.spyOn(prisma, '$transaction')
+    .mockImplementationOnce(async (run: (db: typeof prisma) => Promise<unknown>) => {
+      await run(prisma);
+      throw new Error('Commit failed');
+    })
+    .mockImplementationOnce(async (run: (db: typeof prisma) => Promise<unknown>) => {
+      const saved = await run(prisma);
+      commit();
+      return saved;
+    });
+  try {
+    (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(room).mockResolvedValueOnce(null);
+    jest.mocked(fetch).mockImplementation(async () => Response.json({ mapUrl: room.mapUrl }));
+    const response = await save({ mapUrl });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toContain('changed during recovery');
+    expect(commit).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining(canonical + '?_wamCheck='), expect.objectContaining({ method: 'GET' }));
+    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH', 'GET']);
   } finally {
     tx.mockRestore();
   }
