@@ -44,7 +44,7 @@ export function getWamUrl(
   room: string,
   publicMapStorageUrl: string
 ): string {
-  const wamPath = `${domain}/${universe}/${world}/${room}/map.wam`;
+  const wamPath = getWamPath(domain, universe, world, room);
   // Remove trailing slash from publicMapStorageUrl if present
   const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
   return `${baseUrl}/${wamPath}`;
@@ -60,7 +60,29 @@ export function getWamPath(
   world: string,
   room: string
 ): string {
+  if (![domain, universe, world, room].every(validWamSegment)) throw new Error('Invalid room address.');
   return `${domain}/${universe}/${world}/${room}/map.wam`;
+}
+
+// A privileged storage request must stay inside its authorized room, even for older rows.
+export function validWamSegment(slug: string): boolean {
+  return !!slug && slug !== '.' && !slug.includes('..') && !/[\\/#?%\t\r\n]/.test(slug);
+}
+
+// A deleted room can leave its editor file behind. Do not bind a new room to that file.
+export async function roomAddressConflict(universe: string, world: string, room: string) {
+  if (![universe, world, room].every(validWamSegment)) return { status: 400, error: 'Invalid room address.' };
+  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
+  if (!storage || !token || !play) return;
+  try {
+    const path = getWamPath(new URL(play).hostname, universe, world, room);
+    if (await checkWamExistsDirect(storage, path, token)) {
+      return { status: 409, error: 'This address already has a saved map. Choose another room address.' };
+    }
+  } catch (error) {
+    console.warn('Could not check the new room address:', error);
+    return { status: 503, error: 'Could not check this room address. Please try again.' };
+  }
 }
 
 // A redirect to a 404 is not evidence that the file at the original address is missing.
@@ -111,12 +133,19 @@ export async function patchWamMapUrl(
   // Rooms that have never been visited get their file from the first visit.
   if (!(await checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken))) return;
   const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
-  const response = await storageFetch(url, apiToken, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json-patch+json' },
-    body: JSON.stringify([{ op: 'replace', path: '/mapUrl', value: mapUrl }]),
-  });
-  if (!response.ok) throw new Error(`Map link update failed (HTTP ${response.status})`);
+  try {
+    const response = await storageFetch(url, apiToken, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json-patch+json' },
+      body: JSON.stringify([{ op: 'replace', path: '/mapUrl', value: mapUrl }]),
+    });
+    if (!response.ok) throw new Error(`Map link update failed (HTTP ${response.status})`);
+  } catch (error) {
+    // A lost reply can follow a committed PATCH. Verify the actual WAM, never the list,
+    // before deciding whether to roll back the room. Never send a compensating write.
+    const readback = await storageFetch(url, apiToken, { method: 'GET' });
+    if (!readback.ok || (await readback.json())?.mapUrl !== mapUrl) throw error;
+  }
 }
 
 export class WamCreationRejected extends Error {}
@@ -132,21 +161,25 @@ export async function createWamFile(
   playUrl: string
 ): Promise<void> {
   const address = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
+  const link = { where: { id: room.id, slug: room.slug, worldId: room.worldId }, data: { wamUrl: address } };
+  let confirmed = false;
   try {
     await db.$transaction(async tx => {
-      const current = await tx.room.update({
-        where: { id: room.id, slug: room.slug, worldId: room.worldId },
-        data: { wamUrl: address },
-        select: { mapUrl: true },
-      });
+      const current = await tx.room.update({ ...link, select: { mapUrl: true } });
       if (current.mapUrl) {
         await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl);
+        confirmed = true; // Created or already present (412).
       }
     }, { timeout: 10_000 });
   } catch (error) {
-    if (!(error instanceof WamCreationRejected)) throw error;
-    // A competing creator may still have succeeded. Confirm absence again outside the lock.
-    if (!(await checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken))) throw error;
+    if (error instanceof Error && 'code' in error && error.code === 'P2025') throw error;
+    if (error instanceof WamCreationRejected) {
+      // Only a positive check can override a refusal. An inconclusive recheck must still invite retry.
+      confirmed = await checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken).catch(() => false);
+    }
+    if (!confirmed) throw error;
+    // The database rolled back, but the file exists. Repair the same room without another PUT.
+    await db.room.update(link);
   }
 }
 

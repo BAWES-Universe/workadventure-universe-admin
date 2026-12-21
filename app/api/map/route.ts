@@ -151,7 +151,7 @@ export async function GET(request: NextRequest) {
     
     try {
       // Step 1: Parse playUri to extract universe/world/room/domain
-      const { universe: universeSlug, world: worldSlug, room: roomSlug, domain } = parsePlayUri(playUri);
+      const { universe: universeSlug, world: worldSlug, room: roomSlug } = parsePlayUri(playUri);
       
       // Step 2: Query database for room with map configuration
       const roomData = await prisma.room.findFirst({
@@ -206,6 +206,8 @@ export async function GET(request: NextRequest) {
       
       // Only proceed with WAM creation if map-storage is configured
       if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
+        // A play link may use an alias. All storage reads and writes use the configured play host.
+        const domain = new URL(playUrl).hostname;
         const wamPath = getWamPath(domain, universeSlug, worldSlug, roomSlug);
         // Keep the room tied to its file even while storage restarts. Returning just the base
         // map here could leave a long-lived room without any of its editor data.
@@ -218,13 +220,19 @@ export async function GET(request: NextRequest) {
             );
           } else if (roomData.wamUrl !== wamUrl) {
             await prisma.room.update({
-              where: { id: roomData.id, slug: roomData.slug },
+              where: { id: roomData.id, slug: roomData.slug, worldId: roomData.worldId },
               data: { wamUrl },
             });
           }
         } catch (error) {
-          // A refused first creation followed by another 404 means there really is no file.
-          // Do not cache a bare room or advertise a missing file as ready.
+          if (error instanceof Error && 'code' in error && error.code === 'P2025') {
+            return NextResponse.json({
+              status: 'error', type: 'error', code: 'ROOM_CHANGED',
+              title: 'Room changed', subtitle: 'Please reload the room.',
+              details: 'This address changed while opening the room.',
+            }, { status: 409 });
+          }
+          // A refused creation needs a confirmed file before advertising it as ready.
           if (error instanceof WamCreationRejected) {
             const unavailable: ErrorApiData = {
               status: 'error', type: 'error', code: 'WAM_NOT_READY',

@@ -2,13 +2,14 @@ import { NextRequest } from 'next/server';
 import { GET as visit } from '@/app/api/map/route';
 import { GET as details, PATCH } from '@/app/api/admin/rooms/[id]/route';
 import { prisma } from '@/lib/db';
+import { createWamFile } from '@/lib/map-storage';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     favorite: { count: async () => 0 },
-    $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),
+    $transaction: jest.fn((run: (db: unknown) => Promise<unknown>) => run(prisma)),
   },
 }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
@@ -24,7 +25,7 @@ const mapUrl = play + '/one.tmj';
 const replacement = play + '/two.tmj';
 const template = 'e9d2a257-6899-42c6-943d-f14c197f6b05';
 const room = {
-  id: 'room', slug: 'r', name: 'Room', isPublic: true, mapUrl, wamUrl: null,
+  id: 'room', worldId: 'world', slug: 'r', name: 'Room', isPublic: true, mapUrl, wamUrl: null,
   world: { slug: 'w', isPublic: true, universe: { slug: 'u', isPublic: true } },
 };
 const furnished = JSON.stringify({
@@ -33,6 +34,7 @@ const furnished = JSON.stringify({
 }, null, 2);
 const params = { params: Promise.resolve({ id: room.id }) };
 const address = play + '/api/admin/rooms/room';
+const repair = { where: { id: room.id, worldId: room.worldId, slug: room.slug }, data: { wamUrl } };
 
 function save(body: object) {
   return PATCH(new NextRequest(address, {
@@ -61,7 +63,7 @@ describe('room WAM storage requests', () => {
     process.env.MAP_STORAGE_API_TOKEN = 'storage-test';
     (prisma.room.findUnique as jest.Mock).mockResolvedValue(room);
     (prisma.room.findFirst as jest.Mock).mockResolvedValue(room);
-    (prisma.room.update as jest.Mock).mockImplementation(async ({ data }) => ({ ...room, ...data }));
+    (prisma.room.update as jest.Mock).mockReset().mockImplementation(async ({ data }) => ({ ...room, ...data }));
     (prisma.roomTemplateMap.findUnique as jest.Mock).mockResolvedValue({ mapUrl, isActive: true });
     bytes = furnished;
     head = () => new Response(null, { status: bytes ? 200 : 404 });
@@ -71,6 +73,7 @@ describe('room WAM storage requests', () => {
     jest.spyOn(global, 'fetch').mockImplementation(async (url, init = {}) => {
       if (url === storage + '/maps') return cache.clone();
       if (init.method === 'HEAD') return head();
+      if (init.method === 'GET') return new Response(bytes, { status: bytes ? 200 : 404 });
       writes.push(init);
       if (init.method === 'PUT') {
         if (new Headers(init.headers).get('If-None-Match') === '*' && bytes) return new Response(null, { status: 412 });
@@ -233,13 +236,43 @@ describe('room WAM storage requests', () => {
       return realFetch(url, init);
     });
     const response = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
-    expect(response.status).toBe(second === 404 ? 503 : 200);
+    expect(response.status).toBe(second === 200 ? 200 : 503);
     const data = await response.json();
-    if (second === 404) expect(data.code).toBe('WAM_NOT_READY');
-    else expect(data.wamUrl).toBe(wamUrl);
+    if (second === 200) {
+      expect(data.wamUrl).toBe(wamUrl);
+      expect(prisma.room.update).toHaveBeenNthCalledWith(2, repair);
+    } else {
+      expect(data.code).toBe('WAM_NOT_READY');
+      expect(prisma.room.update).toHaveBeenCalledTimes(1);
+    }
     expect(data.mapUrl).toBeUndefined();
     expect(checks).toBe(2);
     expect(jest.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+  });
+
+  function failCommit() {
+    (prisma.$transaction as jest.Mock).mockImplementationOnce(async run => {
+      await run(prisma);
+      throw new Error('Transaction rolled back at commit');
+    });
+  }
+
+  it.each([200, 412])('repairs only the room association after rollback following PUT %i', async status => {
+    if (status === 200) bytes = undefined;
+    head = () => new Response(null, { status: 404 });
+    failCommit();
+    await openRoom();
+    expect(prisma.room.update).toHaveBeenNthCalledWith(2, repair);
+    expect(writes.map(write => write.method)).toEqual(['PUT']);
+    if (status === 412) expect(bytes).toBe(furnished);
+  });
+
+  it('propagates a room that moved before its association could be repaired', async () => {
+    failCommit();
+    const moved = Object.assign(new Error('Room changed'), { code: 'P2025' });
+    (prisma.room.update as jest.Mock).mockResolvedValueOnce({ mapUrl }).mockRejectedValueOnce(moved);
+    await expect(createWamFile(prisma, room, storage, path, 'test', play)).rejects.toBe(moved);
+    expect(bytes).toBe(furnished);
   });
 
   it('uses a map switch committed while the first visit was checking the file', async () => {

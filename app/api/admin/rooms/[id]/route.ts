@@ -3,14 +3,14 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { safeWamExists, getWamUrl, getWamPath, patchWamMapUrl } from '@/lib/map-storage';
+import { safeWamExists, getWamUrl, getWamPath, patchWamMapUrl, roomAddressConflict, validWamSegment } from '@/lib/map-storage';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
 class MapSwitchError extends Error {}
 
 const updateRoomSchema = z.object({
-  slug: z.string().min(1).max(100).optional(),
+  slug: z.string().min(1).max(100).refine(validWamSegment, 'Invalid room address.').optional(),
   name: z.string().min(1).max(200).optional(),
   description: z.string().optional().nullable(),
   mapUrl: z.string().url().optional().nullable().or(z.literal('')),
@@ -112,7 +112,7 @@ export async function GET(
     const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
     if (room.mapUrl && storage && token && play) {
       try {
-        const domain = process.env.DEFAULT_DOMAIN || new URL(play).hostname;
+        const domain = new URL(play).hostname;
         const { world, slug } = room;
         const wamUrl = getWamUrl(domain, world.universe.slug, world.slug, slug, storage);
         if (room.wamUrl !== wamUrl && await safeWamExists(storage, getWamPath(domain, world.universe.slug, world.slug, slug), token)) {
@@ -216,6 +216,7 @@ export async function PATCH(
             universe: {
               select: {
                 id: true,
+                slug: true,
                 ownerId: true,
               },
             },
@@ -270,6 +271,8 @@ export async function PATCH(
           { status: 409 }
         );
       }
+      const conflict = await roomAddressConflict(existing.world.universe.slug, existing.world.slug, data.slug);
+      if (conflict) return NextResponse.json({ error: conflict.error }, { status: conflict.status });
     }
     
     // Handle templateMapId - if provided, fetch the template map and use its mapUrl
@@ -325,7 +328,7 @@ export async function PATCH(
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
     
     const changeMap = updateData.mapUrl !== undefined;
-    const selectsMap = data.mapUrl !== undefined || data.templateMapId !== undefined;
+    const selectsMap = data.mapUrl !== undefined || data.templateMapId !== undefined || updateData.slug !== undefined;
     const update = {
       // Even a template with the same URL must not attach to a different map after a concurrent switch.
       where: selectsMap ? { id, slug: existing.slug, mapUrl: existing.mapUrl } : { id },
@@ -365,7 +368,7 @@ export async function PATCH(
       },
     } as const;
     const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
-    if (!changeMap || !storage || !token || !play) {
+    if (!changeMap || updateData.slug !== undefined || !storage || !token || !play) {
       return NextResponse.json(await prisma.room.update(update));
     }
 
@@ -373,15 +376,15 @@ export async function PATCH(
     // so a late save cannot reverse a newer switch. A failed switch can be retried.
     const room = await prisma.$transaction(async tx => {
       const saved = await tx.room.update(update);
-      const domain = process.env.DEFAULT_DOMAIN || new URL(play).hostname;
-      const path = getWamPath(domain, saved.world.universe.slug, saved.world.slug, saved.slug);
+      const domain = new URL(play).hostname;
       try {
+        const path = getWamPath(domain, saved.world.universe.slug, saved.world.slug, saved.slug);
         await patchWamMapUrl(storage, path, saved.mapUrl!, token);
       } catch (cause) {
-        throw new MapSwitchError('Could not update the map. Please try again.', { cause });
+        throw new MapSwitchError('Could not confirm the map change. Please retry the selected map.', { cause });
       }
       return saved;
-    }, { timeout: 15_000 });
+    }, { timeout: 20_000 });
     return NextResponse.json(room);
   } catch (error) {
     if (error instanceof MapSwitchError) {

@@ -38,7 +38,7 @@ describe('a new room must not inherit another room’s map file', () => {
     expect(response.status).toBe(expected);
     expect(prisma.room.create).not.toHaveBeenCalled();
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(fetch).toHaveBeenCalledWith('https://storage.example.test/rooms.example.test/acme/hq/lounge/map.wam',
+    expect(fetch).toHaveBeenCalledWith('https://storage.example.test/play.example.test/acme/hq/lounge/map.wam',
       expect.objectContaining({ method: 'HEAD' }));
   });
 

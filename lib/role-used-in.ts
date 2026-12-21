@@ -103,11 +103,10 @@ type Fetcher = (url: string, init: { signal: AbortSignal }) => Promise<{ ok: boo
 
 /** The domain a map is filed under in map-storage: the same rule as the room and map routes. */
 function playDomain(): string {
-  if (process.env.DEFAULT_DOMAIN) return process.env.DEFAULT_DOMAIN;
   try {
     return new URL(process.env.PLAY_URL ?? '').hostname;
   } catch {
-    return 'workadventure.localhost';
+    return process.env.DEFAULT_DOMAIN || 'workadventure.localhost';
   }
 }
 
@@ -238,8 +237,13 @@ export async function computeUsedIn(input: UsedInInput): Promise<UsedIn> {
           return;
         }
         const room = batch[next++];
-        const url = getWamUrl(domain, room.world.universe.slug, room.world.slug, room.slug, storage);
-        const wam = await readWam(url, fetcher, Math.min(READ_TIMEOUT_MS, deadline - Date.now()));
+        let wam: unknown;
+        try {
+          const url = getWamUrl(domain, room.world.universe.slug, room.world.slug, room.slug, storage);
+          wam = await readWam(url, fetcher, Math.min(READ_TIMEOUT_MS, deadline - Date.now()));
+        } catch {
+          // Legacy slugs that do not form safe room paths count as unread.
+        }
         if (wam === undefined) {
           unread += 1;
           continue;

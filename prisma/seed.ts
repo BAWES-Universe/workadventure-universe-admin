@@ -2,7 +2,7 @@ import { PrismaClient } from '@prisma/client';
 import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import 'dotenv/config';
-import { safeWamExists, createWamFile, getWamUrl, getWamPath } from '../lib/map-storage';
+import { safeWamExists, createWamFile, getWamUrl, getWamPath, roomAddressConflict } from '../lib/map-storage';
 
 // Ensure DATABASE_URL is set
 if (!process.env.DATABASE_URL) {
@@ -47,6 +47,11 @@ async function main() {
   });
 
   let universe, world, room;
+
+  if (!existingUniverse?.worlds[0]?.rooms[0]) {
+    const conflict = await roomAddressConflict('default', 'default', 'default');
+    if (conflict) throw new Error(conflict.error);
+  }
 
   if (existingUniverse) {
     console.log('✓ Default universe already exists');
@@ -171,21 +176,6 @@ async function main() {
   const mapStorageApiToken = process.env.MAP_STORAGE_API_TOKEN;
   const playUrl = process.env.PLAY_URL;
   
-  // Extract domain from PLAY_URL or use environment variable, fallback to default
-  let domain: string;
-  if (process.env.DEFAULT_DOMAIN) {
-    domain = process.env.DEFAULT_DOMAIN;
-  } else if (playUrl) {
-    try {
-      const playUrlObj = new URL(playUrl);
-      domain = playUrlObj.hostname;
-    } catch {
-      domain = 'workadventure.localhost'; // Fallback if PLAY_URL is invalid
-    }
-  } else {
-    domain = 'workadventure.localhost'; // Fallback if PLAY_URL is not set
-  }
-
   // Ensure universe, world, and room are defined before using them
   if (!universe || !world || !room) {
     throw new Error('Failed to create or find universe, world, or room during seeding');
@@ -193,6 +183,7 @@ async function main() {
 
   if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
     try {
+      const domain = new URL(playUrl).hostname;
       const wamPath = getWamPath(domain, universe.slug, world.slug, room.slug);
       const computedWamUrl = getWamUrl(domain, universe.slug, world.slug, room.slug, publicMapStorageUrl);
       
