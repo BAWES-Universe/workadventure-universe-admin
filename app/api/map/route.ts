@@ -3,8 +3,8 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { createWamFile, WamCreationRejected } from '@/lib/map-storage';
-import { findRoomWam, roomWamAddresses } from '@/lib/room-wam';
+import { createWamFile, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
+import { findRoomWam, roomBinding, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
@@ -223,12 +223,12 @@ export async function GET(request: NextRequest) {
           }
           if (existing && roomData.wamUrl !== wamUrl) {
             await prisma.room.update({
-              where: { id: roomData.id, slug: roomData.slug, worldId: roomData.worldId },
+              where: roomBinding(roomData),
               data: { wamUrl },
             });
           }
         } catch (error) {
-          if (error instanceof Error && 'code' in error && error.code === 'P2025') {
+          if (error instanceof WamAddressChanged || (error instanceof Error && 'code' in error && error.code === 'P2025')) {
             return NextResponse.json({
               status: 'error', type: 'error', code: 'ROOM_CHANGED',
               title: 'Room changed', subtitle: 'Please reload the room.',

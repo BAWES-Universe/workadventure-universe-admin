@@ -1,4 +1,4 @@
-import type { PrismaClient, Room } from '@prisma/client';
+import type { Prisma, PrismaClient, Room } from '@prisma/client';
 
 /**
  * Map Storage Integration
@@ -115,7 +115,10 @@ export async function storedMapMatches(url: string, mapUrl: string, apiToken: st
   const check = new URL(url);
   check.searchParams.set('_wamCheck', crypto.randomUUID());
   const readback = await storageFetch(check.href, apiToken, { method: 'GET' }, deadline);
-  return readback.ok && (await readback.json())?.mapUrl === mapUrl;
+  if (!readback.ok) throw new Error(`Map confirmation failed (HTTP ${readback.status})`);
+  const stored = (await readback.json())?.mapUrl;
+  if (typeof stored !== 'string' || !stored) throw new Error('Map confirmation has no selection');
+  return stored === mapUrl;
 }
 
 /** Keep all editor data, including changes made between the existence check and the patch. */
@@ -150,25 +153,45 @@ export async function patchWamMapUrl(
 }
 
 export class WamCreationRejected extends Error {}
+export class WamAddressChanged extends Error {}
+
+// A storage path includes both parent names. Check them after taking the room lock
+// and keep them stable until the reservation or conditional create has committed.
+export async function lockRoomParents(tx: Prisma.TransactionClient, worldId: string, universe: string, world: string) {
+  const parents = await tx.$queryRaw<{ id: string }[]>`
+    SELECT w.id FROM worlds w JOIN universes u ON u.id = w.universe_id
+    WHERE w.id = ${worldId} AND w.slug = ${world} AND u.slug = ${universe}
+    FOR SHARE OF w, u`;
+  return parents.length > 0;
+}
 
 // Called only after a direct 404. First visits and seed must both use the current
 // selection, including a switch committed while the check was in flight.
 export async function createWamFile(
   db: PrismaClient,
-  room: Pick<Room, 'id' | 'worldId' | 'slug'>,
+  room: Pick<Room, 'id' | 'worldId' | 'slug' | 'wamUrl'>,
   publicMapStorageUrl: string,
   wamPath: string,
   apiToken: string,
   playUrl: string
 ): Promise<void> {
   const address = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
-  const link = { where: { id: room.id, slug: room.slug, worldId: room.worldId }, data: { wamUrl: address } };
+  const [, universe, world] = wamPath.split('/');
+  const link = {
+    where: {
+      id: room.id, slug: room.slug, worldId: room.worldId,
+      world: { slug: world, universe: { slug: universe } },
+      OR: [{ wamUrl: room.wamUrl }, { wamUrl: address }],
+    },
+    data: { wamUrl: address },
+  };
   let confirmed = false;
   try {
     await db.$transaction(async tx => {
       // Include the row lock wait and reserve the final second for the database commit.
       const deadline = Date.now() + 9_000;
       const current = await tx.room.update({ ...link, select: { mapUrl: true } });
+      if (!await lockRoomParents(tx, room.worldId, universe, world)) throw new WamAddressChanged();
       if (current.mapUrl) {
         await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline);
         confirmed = true; // Created or already present (412).

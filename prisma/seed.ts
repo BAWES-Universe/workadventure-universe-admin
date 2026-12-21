@@ -3,7 +3,7 @@ import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import 'dotenv/config';
 import { createWamFile } from '../lib/map-storage';
-import { findRoomWam, reserveRoomAddress, RoomAddressError, roomWamAddresses } from '../lib/room-wam';
+import { findRoomWam, reserveRoomAddress, RoomAddressError, roomBinding, roomWamAddresses } from '../lib/room-wam';
 
 // Ensure DATABASE_URL is set
 if (!process.env.DATABASE_URL) {
@@ -175,7 +175,7 @@ async function seedDefaultRoom(): Promise<boolean> {
       } else {
         // WAM exists, update room with the URL
         await prisma.room.update({
-          where: { id: room.id, slug: room.slug, worldId: room.worldId },
+          where: roomBinding(room),
           data: { wamUrl: existing.url },
         });
         console.log('✓ WAM file already exists in map-storage, updated room with URL');

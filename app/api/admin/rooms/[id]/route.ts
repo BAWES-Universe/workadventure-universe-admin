@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
-import { findRoomWam, reserveRoomAddress, RoomAddressError, roomWamAddresses } from '@/lib/room-wam';
+import { findRoomWam, reserveRoomAddress, RoomAddressError, roomBinding, roomWamAddresses } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -118,7 +118,7 @@ export async function GET(
         const addresses = roomWamAddresses(storage, domain, world.universe.slug, world.slug, slug, room.wamUrl);
         const file = await findRoomWam(storage, token, addresses);
         if (file && file.url !== room.wamUrl) {
-          await prisma.room.update({ where: { id, slug }, data: { wamUrl: file.url } });
+          await prisma.room.update({ where: roomBinding(room), data: { wamUrl: file.url } });
           room = { ...room, wamUrl: file.url };
         }
       } catch (error) {
@@ -420,7 +420,7 @@ export async function PATCH(
           // The original selection may have been switched away and back. Take the row lock
           // with a provisional update and commit only if the durable file still confirms it.
           const candidate = await tx.room.update({
-            where: { ...identity, mapUrl: existing.mapUrl, templateMapId: existing.templateMapId },
+            where: { ...roomBinding(existing), templateMapId: existing.templateMapId },
             data: selection, include: update.include,
           });
           if (candidate.world.slug !== existing.world.slug ||

@@ -34,7 +34,7 @@ describe('a new room must not inherit another room’s map file', () => {
   });
   afterEach(() => jest.restoreAllMocks());
 
-  it.each([[200, 409], [503, 503], [403, 503]])('rolls back the reserved address on HEAD %i', async (status, expected) => {
+  it.each([[200, 409], [503, 503], [403, 503]])('refuses the reserved address on HEAD %i', async (status, expected) => {
     jest.mocked(fetch).mockResolvedValue(new Response(null, { status }));
     const response = await create();
     expect(response.status).toBe(expected);
@@ -63,7 +63,7 @@ describe('a new room must not inherit another room’s map file', () => {
     expect(prisma.room.create).not.toHaveBeenCalled();
   });
 
-  it('rolls back before storage if parent slugs changed while reserving the room', async () => {
+  it('rejects a changed parent address before contacting storage', async () => {
     jest.mocked(prisma.$queryRaw).mockResolvedValueOnce([]);
     const response = await create();
     expect(response.status).toBe(409);

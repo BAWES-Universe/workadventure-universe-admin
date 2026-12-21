@@ -9,6 +9,7 @@ jest.mock('@/lib/db', () => ({
     room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     favorite: { count: async () => 0 },
+    $queryRaw: jest.fn(async () => [{ id: 'world' }]),
     $transaction: jest.fn((run: (db: unknown) => Promise<unknown>) => run(prisma)),
   },
 }));
@@ -34,7 +35,13 @@ const furnished = JSON.stringify({
 }, null, 2);
 const params = { params: Promise.resolve({ id: room.id }) };
 const address = play + '/api/admin/rooms/room';
-const repair = { where: { id: room.id, worldId: room.worldId, slug: room.slug }, data: { wamUrl } };
+const repair = {
+  where: {
+    id: room.id, worldId: room.worldId, slug: room.slug,
+    world: { slug: 'w', universe: { slug: 'u' } }, OR: [{ wamUrl: null }, { wamUrl }],
+  },
+  data: { wamUrl },
+};
 
 function save(body: object) {
   return PATCH(new NextRequest(address, {
@@ -106,7 +113,7 @@ describe('room WAM storage requests', () => {
     expect((await response.json()).wamUrl).toBe(wamUrl);
     expect(fetch).toHaveBeenCalledWith(missing, expect.objectContaining({ method: 'HEAD' }));
     expect(fetch).toHaveBeenCalledWith(wamUrl, expect.objectContaining({ method: 'HEAD' }));
-    expect(prisma.room.update).toHaveBeenCalledWith({ where: { id: room.id, slug: room.slug }, data: { wamUrl } });
+    expect(prisma.room.update).toHaveBeenCalledWith({ where: { id: room.id, worldId: room.worldId, slug: room.slug, mapUrl, wamUrl: missing }, data: { wamUrl } });
     expect(writes).toEqual([]);
   });
 
@@ -188,6 +195,27 @@ describe('room WAM storage requests', () => {
     cache = Response.json({ maps: { [path]: { mapUrl } } });
     await openRoom();
     expect(fetch).toHaveBeenCalledTimes(1);
+    expect(writes).toEqual([]);
+  });
+
+  it('does not initialize a successor address if either parent changed during the first visit', async () => {
+    bytes = undefined;
+    jest.mocked(prisma.$queryRaw).mockResolvedValueOnce([]);
+    const result = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
+    expect(result.status).toBe(409);
+    expect(writes).toEqual([]);
+  });
+
+  it('refuses to restore an obsolete link when a switch commits during discovery', async () => {
+    (prisma.room.update as jest.Mock).mockImplementationOnce(async ({ where }) => {
+      if (where.wamUrl === room.wamUrl && where.mapUrl === mapUrl) {
+        throw Object.assign(new Error('Binding changed'), { code: 'P2025' });
+      }
+      return room;
+    });
+    const result = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
+    expect(result.status).toBe(409);
+    expect((await result.json()).wamUrl).toBeUndefined();
     expect(writes).toEqual([]);
   });
 

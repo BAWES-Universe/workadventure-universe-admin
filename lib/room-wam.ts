@@ -1,5 +1,11 @@
-import type { Prisma, PrismaClient } from '@prisma/client';
-import { checkWamExistsDirect, getWamPath, getWamUrl, safeWamExists, validWamSegment } from './map-storage';
+import type { Prisma, PrismaClient, Room } from '@prisma/client';
+import { lockRoomParents, checkWamExistsDirect, getWamPath, getWamUrl, safeWamExists, validWamSegment } from './map-storage';
+
+// A switch or another discovery may have selected a different file while this read was in flight.
+export function roomBinding(room: Pick<Room, 'id' | 'worldId' | 'slug' | 'wamUrl' | 'mapUrl'>) {
+  const { id, worldId, slug, wamUrl, mapUrl } = room;
+  return { id, worldId, slug, wamUrl, mapUrl };
+}
 
 // Preserve the old file key, never its origin. Only take the stored host segment when
 // the rest of the path belongs to this room. A visitor's choice of link cannot change it.
@@ -51,13 +57,7 @@ export async function reserveRoomAddress<T extends { worldId: string }>(
     return await db.$transaction(async tx => {
       const deadline = Date.now() + 11_000;
       const saved = await save(tx);
-      // Validate the parent names from the same reservation and keep them stable through commit.
-      // A parent renamed before this write invalidates the earlier address and permission check.
-      const parents = await tx.$queryRaw<{ id: string }[]>`
-        SELECT w.id FROM worlds w JOIN universes u ON u.id = w.universe_id
-        WHERE w.id = ${saved.worldId} AND w.slug = ${world} AND u.slug = ${universe}
-        FOR SHARE OF w, u`;
-      if (!parents.length) throw new RoomAddressError(409, 'The world address changed. Reload before saving.');
+      if (!await lockRoomParents(tx, saved.worldId, universe, world)) throw new RoomAddressError(409, 'The world address changed. Reload before saving.');
       for (const { path } of roomWamAddresses(storage, new URL(play).hostname, universe, world, room)) {
         if (await checkWamExistsDirect(storage, path, token, deadline)) {
           throw new RoomAddressError(409, 'This address already has a saved map. Choose another room address.');

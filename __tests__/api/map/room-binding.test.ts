@@ -172,7 +172,7 @@ it.each(['committed', 'metadata changed', 'newer map'])('confirms a lost databas
   }
 });
 
-it('rolls back a delayed recovery if later switches returned the map to the old selection', async () => {
+it.each([200, 503])('rolls back delayed recovery on a conflicting or indeterminate readback (HTTP %i)', async status => {
   const commit = jest.fn();
   const tx = jest.spyOn(prisma, '$transaction')
     .mockImplementationOnce(async (run: (db: typeof prisma) => Promise<unknown>) => {
@@ -186,10 +186,11 @@ it('rolls back a delayed recovery if later switches returned the map to the old 
     });
   try {
     (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(room).mockResolvedValueOnce(null);
-    jest.mocked(fetch).mockImplementation(async () => Response.json({ mapUrl: room.mapUrl }));
+    jest.mocked(fetch).mockImplementation(async (_url, init) =>
+      Response.json({ mapUrl: room.mapUrl }, { status: init?.method === 'GET' ? status : 200 }));
     const response = await save({ mapUrl });
-    expect(response.status).toBe(409);
-    expect((await response.json()).error).toContain('changed during recovery');
+    expect(response.status).toBe(status === 200 ? 409 : 503);
+    expect((await response.json()).error).toContain(status === 200 ? 'changed during recovery' : 'could not be confirmed');
     expect(commit).not.toHaveBeenCalled();
     expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining(canonical + '?_wamCheck='), expect.objectContaining({ method: 'GET' }));
     expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH', 'GET']);
