@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { checkWamExistsDirect, getWamPath } from '@/lib/map-storage';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
@@ -335,6 +336,7 @@ export async function POST(request: NextRequest) {
         universe: {
           select: {
             id: true,
+            slug: true,
             ownerId: true,
           },
         },
@@ -387,6 +389,28 @@ export async function POST(request: NextRequest) {
       );
     }
     
+    // Deleting a room leaves its editor data at the same address. Do not assign that file to a new room.
+    const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
+    if (storage && token && play) {
+      const slugs = [world.universe.slug, world.slug, data.slug];
+      if (slugs.some(slug => slug === '.' || slug.includes('..') || /[\\/#?%\t\r\n]/.test(slug))) {
+        return NextResponse.json({ error: 'Invalid room address.' }, { status: 400 });
+      }
+      try {
+        const domain = process.env.DEFAULT_DOMAIN || new URL(play).hostname;
+        const path = getWamPath(domain, world.universe.slug, world.slug, data.slug);
+        if (await checkWamExistsDirect(storage, path, token)) {
+          return NextResponse.json(
+            { error: 'This address already has a saved map. Choose another room address.' },
+            { status: 409 }
+          );
+        }
+      } catch (error) {
+        console.warn('Could not check the new room address:', error);
+        return NextResponse.json({ error: 'Could not check this room address. Please try again.' }, { status: 503 });
+      }
+    }
+
     const room = await prisma.room.create({
       data: {
         worldId: data.worldId,

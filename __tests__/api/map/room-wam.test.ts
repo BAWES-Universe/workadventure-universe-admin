@@ -223,6 +223,25 @@ describe('room WAM storage requests', () => {
     expect(JSON.parse(bytes!).mapUrl).toBe(mapUrl);
   });
 
+  it.each([404, 200, 503])('checks again after a rejected create and a second HEAD of %i', async second => {
+    bytes = undefined;
+    let checks = 0;
+    head = () => new Response(null, { status: ++checks === 1 ? 404 : second });
+    const realFetch = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (url, init) => {
+      if (init?.method === 'PUT') return new Response(null, { status: 403 });
+      return realFetch(url, init);
+    });
+    const response = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
+    expect(response.status).toBe(second === 404 ? 503 : 200);
+    const data = await response.json();
+    if (second === 404) expect(data.code).toBe('WAM_NOT_READY');
+    else expect(data.wamUrl).toBe(wamUrl);
+    expect(data.mapUrl).toBeUndefined();
+    expect(checks).toBe(2);
+    expect(jest.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+  });
+
   it('uses a map switch committed while the first visit was checking the file', async () => {
     bytes = undefined;
     head = () => {

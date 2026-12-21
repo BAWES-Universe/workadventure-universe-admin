@@ -1,3 +1,5 @@
+import type { PrismaClient, Room } from '@prisma/client';
+
 /**
  * Map Storage Integration
  * 
@@ -117,11 +119,38 @@ export async function patchWamMapUrl(
   if (!response.ok) throw new Error(`Map link update failed (HTTP ${response.status})`);
 }
 
-/**
- * Creates a WAM file in map-storage via PUT method
- * The WAM file references an external TMJ URL
- */
+export class WamCreationRejected extends Error {}
+
+// Called only after a direct 404. First visits and seed must both use the current
+// selection, including a switch committed while the check was in flight.
 export async function createWamFile(
+  db: PrismaClient,
+  room: Pick<Room, 'id' | 'worldId' | 'slug'>,
+  publicMapStorageUrl: string,
+  wamPath: string,
+  apiToken: string,
+  playUrl: string
+): Promise<void> {
+  const address = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
+  try {
+    await db.$transaction(async tx => {
+      const current = await tx.room.update({
+        where: { id: room.id, slug: room.slug, worldId: room.worldId },
+        data: { wamUrl: address },
+        select: { mapUrl: true },
+      });
+      if (current.mapUrl) {
+        await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl);
+      }
+    }, { timeout: 10_000 });
+  } catch (error) {
+    if (!(error instanceof WamCreationRejected)) throw error;
+    // A competing creator may still have succeeded. Confirm absence again outside the lock.
+    if (!(await checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken))) throw error;
+  }
+}
+
+async function putNewWam(
   publicMapStorageUrl: string,
   wamPath: string,
   externalMapUrl: string,
@@ -153,6 +182,9 @@ export async function createWamFile(
     body: JSON.stringify(wamFile),
   });
   if (response.status === 412) return; // Another request created it first. Leave its contents alone.
+  if ([400, 401, 403, 404, 405, 413, 415, 422].includes(response.status)) {
+    throw new WamCreationRejected(`Map creation rejected (HTTP ${response.status})`);
+  }
   if (!response.ok) throw new Error(`Failed to create WAM file (HTTP ${response.status})`);
   console.log(`Created WAM file at ${wamPath}`);
 }

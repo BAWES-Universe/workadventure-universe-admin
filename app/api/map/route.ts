@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { safeWamExists, createWamFile, getWamUrl, getWamPath } from '@/lib/map-storage';
+import { safeWamExists, createWamFile, WamCreationRejected, getWamUrl, getWamPath } from '@/lib/map-storage';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
@@ -213,19 +213,9 @@ export async function GET(request: NextRequest) {
         wamUrl = address;
         try {
           if (!(await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken))) {
-            // Only a confirmed miss needs the room lock. Use the URL returned by the update:
-            // the room may have switched maps while the HEAD was in flight. A switch that
-            // starts later will see our file and patch it after the transaction commits.
-            await createOnce(`${roomData.id}:${address}`, () => prisma.$transaction(async tx => {
-              const current = await tx.room.update({
-                where: { id: roomData.id, slug: roomData.slug, worldId: roomData.worldId },
-                data: { wamUrl: address },
-                select: { mapUrl: true },
-              });
-              if (current.mapUrl) {
-                await createWamFile(publicMapStorageUrl, wamPath, current.mapUrl, mapStorageApiToken, playUrl);
-              }
-            }, { timeout: 10_000 }));
+            await createOnce(`${roomData.id}:${address}`, () =>
+              createWamFile(prisma, roomData, publicMapStorageUrl, wamPath, mapStorageApiToken, playUrl)
+            );
           } else if (roomData.wamUrl !== wamUrl) {
             await prisma.room.update({
               where: { id: roomData.id, slug: roomData.slug },
@@ -233,6 +223,16 @@ export async function GET(request: NextRequest) {
             });
           }
         } catch (error) {
+          // A refused first creation followed by another 404 means there really is no file.
+          // Do not cache a bare room or advertise a missing file as ready.
+          if (error instanceof WamCreationRejected) {
+            const unavailable: ErrorApiData = {
+              status: 'error', type: 'error', code: 'WAM_NOT_READY',
+              title: 'Room not ready', subtitle: 'Please try again.',
+              details: 'The room map could not be created.',
+            };
+            return NextResponse.json(unavailable, { status: 503 });
+          }
           console.warn('Could not sync the room WAM, keeping its computed address:', error);
         }
       }

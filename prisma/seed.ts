@@ -99,11 +99,11 @@ async function main() {
     } else {
       // Update room if mapUrl is missing
       if (!room.mapUrl) {
-        room = await prisma.room.update({
-          where: { id: room.id },
+        const updated = await prisma.room.updateMany({
+          where: { id: room.id, mapUrl: room.mapUrl },
           data: { mapUrl: defaultMapUrl },
         });
-        console.log('✓ Updated default room with map:', defaultMapUrl);
+        if (updated.count) console.log('✓ Updated default room with map:', defaultMapUrl);
       } else {
         console.log('✓ Default room already exists');
       }
@@ -200,26 +200,12 @@ async function main() {
       const wamExists = await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
       
       if (!wamExists) {
-        // Create WAM file in map-storage
-        await createWamFile(
-          publicMapStorageUrl,
-          wamPath,
-          defaultMapUrl,
-          mapStorageApiToken,
-          playUrl
-        );
-        
-        // Update room with wamUrl
-        await prisma.room.update({
-          where: { id: room.id },
-          data: { wamUrl: computedWamUrl },
-        });
-        
-        console.log('✓ Created WAM file in map-storage:', computedWamUrl);
+        await createWamFile(prisma, room, publicMapStorageUrl, wamPath, mapStorageApiToken, playUrl);
+        console.log('✓ Room map ready:', computedWamUrl);
       } else {
         // WAM exists, update room with the URL
         await prisma.room.update({
-          where: { id: room.id },
+          where: { id: room.id, slug: room.slug, worldId: room.worldId },
           data: { wamUrl: computedWamUrl },
         });
         console.log('✓ WAM file already exists in map-storage, updated room with URL');
@@ -245,7 +231,6 @@ async function main() {
 
   console.log('✅ Database seed completed successfully!');
   console.log(`   Default room URL: /@/default/default/default`);
-  console.log(`   Map URL: ${defaultMapUrl}`);
 }
 
 /**
