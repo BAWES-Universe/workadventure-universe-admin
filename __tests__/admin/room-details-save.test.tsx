@@ -18,8 +18,14 @@ jest.mock('@/app/admin/hooks/use-entity-summaries', () => ({
 jest.mock('@/app/admin/components/recent-visitors', () => () => null);
 jest.mock('@/app/admin/components/visitor-people', () => ({ VisitorPeople: () => null }));
 jest.mock('@/app/admin/components/room-members', () => () => null);
-jest.mock('@/components/templates/TemplateLibrary', () => ({ TemplateLibrary: () => null }));
-jest.mock('@/components/templates/TemplateDetail', () => ({ TemplateDetail: () => null }));
+jest.mock('@/components/templates/TemplateLibrary', () => ({
+  TemplateLibrary: ({ onSelectTemplate }: { onSelectTemplate: (slug: string) => void }) =>
+    <button onClick={() => onSelectTemplate('office')}>Choose office</button>,
+}));
+jest.mock('@/components/templates/TemplateDetail', () => ({
+  TemplateDetail: ({ onSelectMap }: { onSelectMap: (id: string, url: string) => void }) =>
+    <button onClick={() => onSelectMap('map-1', 'https://maps.example.test/new.tmj')}>Reselect lounge</button>,
+}));
 
 const json = (body: unknown, ok = true, status = 200) => Promise.resolve({ ok, status, json: () => Promise.resolve(body) });
 
@@ -40,25 +46,64 @@ const room = {
 
 describe('room details page save', () => {
   let patches: unknown[];
+  let loadedRoom: object;
   beforeEach(() => {
     patches = [];
+    loadedRoom = room;
     (authenticatedFetch as jest.Mock).mockReset().mockImplementation((url: string, init?: { method?: string; body?: string }) => {
       if (init?.method === 'PATCH') {
         patches.push(JSON.parse(init.body ?? '{}'));
         return json({ ...room, description: 'New words' });
       }
       if (url === '/api/auth/me') return json({ user: { id: 'me', isSuperAdmin: true } });
-      if (url === '/api/admin/rooms/room-1') return json(room);
+      if (url === '/api/admin/rooms/room-1') return json(loadedRoom);
       return json({}, true, 200);
     });
   });
 
   async function openEditor() {
     render(<RoomDetailPage />);
+    return editRoom();
+  }
+
+  async function editRoom() {
     const edit = (await screen.findAllByRole('button', { name: /edit/i }))[0];
     fireEvent.click(edit);
     return screen.findByLabelText('Description');
   }
+
+  async function reselectUpdatedTemplate() {
+    const template = { name: 'Office', category: { name: 'Work' } };
+    const map = { id: 'map-1', name: 'Lounge', template };
+    loadedRoom = { ...room, templateMapId: map.id, templateMap: map };
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockResolvedValue(await json({ template: { ...template, maps: [map] } }));
+    try {
+      await openEditor();
+      fireEvent.click(screen.getByRole('button', { name: 'Change template' }));
+      fireEvent.click(screen.getByText('Choose office'));
+      fireEvent.click(screen.getByText('Reselect lounge'));
+      await screen.findByText('Selected template map');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  }
+
+  it('applies a new URL when the current template is explicitly reselected', async () => {
+    await reselectUpdatedTemplate();
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(patches).toEqual([{ templateMapId: 'map-1' }]));
+  });
+
+  it('discards a cancelled template reselection before the next description edit', async () => {
+    await reselectUpdatedTemplate();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    const description = await editRoom();
+    fireEvent.change(description, { target: { value: 'New words' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toEqual({ description: 'New words' });
+  });
 
   it('sends only the description when only the description was changed', async () => {
     const description = await openEditor();

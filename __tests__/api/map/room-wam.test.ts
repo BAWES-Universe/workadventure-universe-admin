@@ -69,7 +69,7 @@ describe('room WAM storage requests', () => {
     patchStatus = 200;
     writes = [];
     jest.spyOn(global, 'fetch').mockImplementation(async (url, init = {}) => {
-      if (url === storage + '/maps') return cache;
+      if (url === storage + '/maps') return cache.clone();
       if (init.method === 'HEAD') return head();
       writes.push(init);
       if (init.method === 'PUT') {
@@ -98,6 +98,30 @@ describe('room WAM storage requests', () => {
     bytes = undefined;
     expect((await details(new NextRequest(address), params)).status).toBe(200);
     expect(writes).toEqual([]);
+  });
+
+  it.each([{ templateMapId: template }, { templateMapId: null, mapUrl }, { mapUrl }])(
+    'rejects a stale selection even when %j initially resolved to the current URL', async selection => {
+      // Another save switched the map after the read. Emulate Prisma's conditional update.
+      (prisma.room.update as jest.Mock).mockImplementationOnce(async ({ where, data }) => {
+        if (where.mapUrl !== undefined && where.mapUrl !== replacement) {
+          throw Object.assign(new Error('Room changed'), { code: 'P2025' });
+        }
+        return { ...room, mapUrl: replacement, ...data };
+      });
+      expect((await save(selection)).status).toBe(409);
+      expect(prisma.room.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: room.id, slug: room.slug, mapUrl },
+      }));
+      expect(writes).toEqual([]);
+    }
+  );
+
+  it('lets a metadata-only edit proceed independently of a map switch', async () => {
+    expect((await save({ description: 'new' })).status).toBe(200);
+    expect(prisma.room.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: room.id }, data: { description: 'new' },
+    }));
   });
 
   it.each([{ mapUrl: replacement }, { templateMapId: template }])('patches just the new map link for %j', async (selection) => {
@@ -158,6 +182,45 @@ describe('room WAM storage requests', () => {
     expect(fetch).toHaveBeenNthCalledWith(3, wamUrl, expect.objectContaining({ method: 'PUT' }));
     expect(new Headers(writes[0].headers).get('If-None-Match')).toBe('*');
     expect(JSON.parse(bytes!)).toMatchObject({ mapUrl, entities: {}, areas: [] });
+  });
+
+  it('coalesces simultaneous misses without holding a database connection per visitor', async () => {
+    bytes = undefined;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const update = prisma.room.update as jest.Mock;
+    update.mockImplementation(async () => {
+      await blocked;
+      return { mapUrl };
+    });
+    let misses = 0;
+    let ready!: () => void;
+    const allChecked = new Promise<void>(resolve => { ready = resolve; });
+    head = () => {
+      if (++misses === 20) ready();
+      return new Response(null, { status: 404 });
+    };
+    const visits = Promise.all(Array.from({ length: 20 }, openRoom));
+    await allChecked;
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    await visits;
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(writes.map(write => write.method)).toEqual(['PUT']);
+  });
+
+  it('retains the address on a failed create and releases the next visit to retry', async () => {
+    bytes = undefined;
+    const realFetch = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (url, init) => {
+      if (init?.method === 'PUT') return new Response(null, { status: 503 });
+      return realFetch(url, init);
+    });
+    await openRoom();
+    expect(bytes).toBeUndefined();
+    jest.mocked(fetch).mockImplementation(realFetch);
+    await openRoom();
+    expect(JSON.parse(bytes!).mapUrl).toBe(mapUrl);
   });
 
   it('uses a map switch committed while the first visit was checking the file', async () => {

@@ -9,6 +9,18 @@ import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadv
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
 export const runtime = 'nodejs';
 
+// A burst of visitors can all see the same 404. Let them wait outside the database
+// pool. The conditional PUT is still required across processes and for late requests.
+const pendingCreates = new Map<string, Promise<void>>();
+
+function createOnce(key: string, create: () => Promise<void>): Promise<void> {
+  const pending = pendingCreates.get(key);
+  if (pending) return pending;
+  const started = create().finally(() => pendingCreates.delete(key));
+  pendingCreates.set(key, started);
+  return started;
+}
+
 /**
  * Returns the base start map configuration
  * Used as fallback when no room is found or room has no mapUrl
@@ -204,7 +216,7 @@ export async function GET(request: NextRequest) {
             // Only a confirmed miss needs the room lock. Use the URL returned by the update:
             // the room may have switched maps while the HEAD was in flight. A switch that
             // starts later will see our file and patch it after the transaction commits.
-            await prisma.$transaction(async tx => {
+            await createOnce(`${roomData.id}:${address}`, () => prisma.$transaction(async tx => {
               const current = await tx.room.update({
                 where: { id: roomData.id, slug: roomData.slug, worldId: roomData.worldId },
                 data: { wamUrl: address },
@@ -213,7 +225,7 @@ export async function GET(request: NextRequest) {
               if (current.mapUrl) {
                 await createWamFile(publicMapStorageUrl, wamPath, current.mapUrl, mapStorageApiToken, playUrl);
               }
-            }, { timeout: 10_000 });
+            }, { timeout: 10_000 }));
           } else if (roomData.wamUrl !== wamUrl) {
             await prisma.room.update({
               where: { id: roomData.id, slug: roomData.slug },

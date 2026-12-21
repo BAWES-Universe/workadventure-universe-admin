@@ -188,6 +188,12 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
   }
 
   async function fetchRoom() {
+    // Cancel and Save both reload the room. A selection belongs only to the edit that made it.
+    setSelectedMapId(null);
+    setSelectedMapUrl(null);
+    setSelectedMapPreviewImageUrl(null);
+    setSelectedTemplateName(null);
+    setSelectedMapName(null);
     try {
       setLoading(true);
       const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -216,7 +222,6 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       setUseCustomMap(!data.templateMapId);
       // Preserve original templateMapId for restoration when switching back from custom map
       setOriginalTemplateMapId(data.templateMapId || null);
-      // Don't set selectedMapId on initial load - we'll use room.templateMapId to check if template exists
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load room');
     } finally {

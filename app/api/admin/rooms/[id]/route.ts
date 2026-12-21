@@ -325,9 +325,10 @@ export async function PATCH(
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
     
     const changeMap = updateData.mapUrl !== undefined;
+    const selectsMap = data.mapUrl !== undefined || data.templateMapId !== undefined;
     const update = {
-      // A concurrent rename or switch must not send our patch to a different room.
-      where: changeMap ? { id, slug: existing.slug, mapUrl: existing.mapUrl } : { id },
+      // Even a template with the same URL must not attach to a different map after a concurrent switch.
+      where: selectsMap ? { id, slug: existing.slug, mapUrl: existing.mapUrl } : { id },
       data: updateData,
       include: {
         world: {
