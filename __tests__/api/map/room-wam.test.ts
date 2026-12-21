@@ -97,6 +97,19 @@ describe('room WAM storage requests', () => {
     }
   );
 
+  it('repairs a missing historical link on details reload without writing any file', async () => {
+    const missing = wamUrl.replace('/play.', '/retired.');
+    (prisma.room.findUnique as jest.Mock).mockResolvedValue({ ...room, wamUrl: missing });
+    jest.mocked(fetch).mockResolvedValueOnce(Response.json({ maps: {} }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const response = await details(new NextRequest(address), params);
+    expect((await response.json()).wamUrl).toBe(wamUrl);
+    expect(fetch).toHaveBeenCalledWith(missing, expect.objectContaining({ method: 'HEAD' }));
+    expect(fetch).toHaveBeenCalledWith(wamUrl, expect.objectContaining({ method: 'HEAD' }));
+    expect(prisma.room.update).toHaveBeenCalledWith({ where: { id: room.id, slug: room.slug }, data: { wamUrl } });
+    expect(writes).toEqual([]);
+  });
+
   it('never creates a file when Save reloads the details page', async () => {
     bytes = undefined;
     expect((await details(new NextRequest(address), params)).status).toBe(200);
@@ -221,7 +234,7 @@ describe('room WAM storage requests', () => {
       return Response.json({ mapUrl: replacement });
     });
     await expect(patchWamMapUrl(storage, path, replacement, 'test', 19_000)).resolves.toBe(true);
-    expect(timer.mock.calls).toEqual([[4_000], [3_000], [1_000]]);
+    expect(timer.mock.calls).toEqual([[4_000], [2_000], [1_000]]);
   });
 
   it('does not start a late PATCH or readback after HEAD used the remaining switch budget', async () => {

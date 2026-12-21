@@ -99,7 +99,8 @@ export function areasLockedTo(wam: unknown, roleKey: string): { areaName: string
   return found;
 }
 
-type Fetcher = (url: string, init: { signal: AbortSignal }) => Promise<{ ok: boolean; json: () => Promise<unknown> }>;
+type Fetcher = (url: string, init: { signal: AbortSignal; redirect: 'error' }) =>
+  Promise<{ ok: boolean; status?: number; json: () => Promise<unknown> }>;
 
 /** The domain a map is filed under in map-storage: the same rule as the room and map routes. */
 function playDomain(): string {
@@ -110,13 +111,19 @@ function playDomain(): string {
   }
 }
 
-async function readWam(url: string, fetcher: Fetcher, timeoutMs: number): Promise<unknown | undefined> {
+async function readWam(addresses: ReturnType<typeof roomWamAddresses>, fetcher: Fetcher, timeoutMs: number): Promise<unknown | undefined> {
+  // Share one room's time allowance across every candidate, including decoding the file.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const deadline = Date.now() + timeoutMs;
   try {
-    const response = await fetcher(url, { signal: controller.signal });
-    if (!response.ok) return undefined;
-    return await response.json();
+    for (const { url } of addresses) {
+      if (controller.signal.aborted || Date.now() >= deadline) return undefined;
+      const response = await fetcher(url, { signal: controller.signal, redirect: 'error' });
+      if (response.status === 404) continue;
+      if (!response.ok) return undefined;
+      return await response.json();
+    }
   } catch {
     return undefined;
   } finally {
@@ -239,8 +246,8 @@ export async function computeUsedIn(input: UsedInInput): Promise<UsedIn> {
         const room = batch[next++];
         let wam: unknown;
         try {
-          const [{ url }] = roomWamAddresses(storage, domain, room.world.universe.slug, room.world.slug, room.slug, room.wamUrl);
-          wam = await readWam(url, fetcher, Math.min(READ_TIMEOUT_MS, deadline - Date.now()));
+          const addresses = roomWamAddresses(storage, domain, room.world.universe.slug, room.world.slug, room.slug, room.wamUrl);
+          wam = await readWam(addresses, fetcher, Math.min(READ_TIMEOUT_MS, deadline - Date.now()));
         } catch {
           // Legacy slugs that do not form safe room paths count as unread.
         }

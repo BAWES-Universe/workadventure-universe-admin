@@ -144,6 +144,37 @@ describe('computeUsedIn', () => {
     delete process.env.PLAY_URL;
   });
 
+  it('follows direct 404s to the legacy key under one timeout, never to a stored origin', async () => {
+    jest.replaceProperty(process, 'env', { ...process.env, PLAY_URL: 'https://play.example.test' });
+    try {
+      roomFindMany.mockResolvedValue([room('lobby', 'Lobby', 'hq', true, 'https://old.test/alias/u/hq/lobby/map.wam')]);
+      const fetcher = jest.fn(async (url: string, init: { signal: AbortSignal; redirect: 'error' }) => {
+        expect(init.redirect).toBe('error');
+        return url.includes('/d/') ? Response.json(wam([locked(['accountant'], [])])) : new Response(null, { status: 404 });
+      });
+      const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
+      expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [{ areaName: 'Finance desk' }] });
+      expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['alias', 'play.example.test', 'd'].map(
+        domain => 'https://maps.example.test/' + domain + '/u/hq/lobby/map.wam'
+      ));
+      expect(new Set(fetcher.mock.calls.map(([, init]) => init.signal)).size).toBe(1);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('retains other rooms’ results and stops at an uncertain response on the first key', async () => {
+    roomFindMany.mockResolvedValue([
+      room('lobby', 'Lobby', 'hq', true, 'https://maps.example.test/alias/u/hq/lobby/map.wam'),
+      room('finance', 'Finance', 'hq', true, 'https://maps.example.test/d/u/hq/finance/map.wam'),
+    ]);
+    const fetcher = jest.fn(async (url: string) =>
+      url.includes('/alias/') ? new Response(null, { status: 503 }) : Response.json(wam([locked(['accountant'], [])])));
+    const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
+    expect(used.reach.mapAreas).toMatchObject({ status: 'partial', read: 1, unread: 1, areas: [{ roomId: 'finance' }] });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
   it('treats a map that fails to download as unread', async () => {
     const fetcher = jest.fn(async () => {
       throw new Error('down');

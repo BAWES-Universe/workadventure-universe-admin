@@ -121,12 +121,17 @@ export async function patchWamMapUrl(
   // Rooms that have never been visited get their file from the first visit.
   if (!(await checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken, deadline))) return false;
   const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
+  // A slow row lock or HEAD can leave less than a full request. Keep a second to confirm a lost reply.
+  const patchDeadline = deadline === undefined ? undefined : deadline - 1_000;
+  if (patchDeadline !== undefined && patchDeadline <= Date.now()) {
+    throw new DOMException('Insufficient time to confirm a map switch', 'TimeoutError');
+  }
   try {
     const response = await storageFetch(url, apiToken, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json-patch+json' },
       body: JSON.stringify([{ op: 'replace', path: '/mapUrl', value: mapUrl }]),
-    }, deadline);
+    }, patchDeadline);
     if (!response.ok) throw new Error(`Map link update failed (HTTP ${response.status})`);
   } catch (error) {
     // A lost reply can follow a committed PATCH. Verify the actual WAM, never the list,

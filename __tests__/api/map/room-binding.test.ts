@@ -38,7 +38,7 @@ beforeEach(() => {
   });
   (prisma.room.findUnique as jest.Mock).mockResolvedValue(room);
   (prisma.room.findFirst as jest.Mock).mockResolvedValue(room);
-  (prisma.room.update as jest.Mock).mockImplementation(async ({ data }) => ({ ...room, ...data }));
+  (prisma.room.update as jest.Mock).mockReset().mockImplementation(async ({ data }) => ({ ...room, ...data }));
   jest.spyOn(global, 'fetch').mockImplementation(async (url) =>
     String(url).endsWith('/maps') ? Response.json({ maps: {} }) : new Response(null, { status: 200 })
   );
@@ -59,9 +59,20 @@ it.each(['../other', 'a/b', 'a?b', 'a#b', '%2e%2e'])('rejects an ambiguous room 
 
 it('refuses to adopt an occupied address on a slug change', async () => {
   (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(room).mockResolvedValueOnce(null);
-  expect((await save({ slug: 'vacated', mapUrl })).status).toBe(409);
+  expect((await save({ slug: 'vacated' })).status).toBe(409);
   expect(fetch).toHaveBeenCalledWith(canonical.replace('/r/', '/vacated/'), expect.objectContaining({ method: 'HEAD' }));
+  expect(prisma.room.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: { slug: 'vacated', wamUrl: null },
+  }));
+});
+
+it('refuses a combined address and map change before writing the room or file', async () => {
+  (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(room).mockResolvedValueOnce(null);
+  const response = await save({ slug: 'new-room', mapUrl });
+  expect(response.status).toBe(409);
+  expect((await response.json()).error).toContain('separately');
   expect(prisma.room.update).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it('never returns an obsolete address if the room identity guard fails', async () => {
@@ -116,10 +127,42 @@ it('recovers a confirmed switch after a failed commit with one guarded database 
     throw new Error('Commit failed');
   });
   try {
+    (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(room).mockResolvedValueOnce(null);
     expect((await save({ mapUrl })).status).toBe(200);
     const last = (prisma.room.update as jest.Mock).mock.calls.at(-1)[0];
     expect(last.where).toMatchObject({ id: room.id, slug: room.slug, worldId: room.worldId, mapUrl: room.mapUrl });
     expect(last.data).toMatchObject({ wamUrl: canonical, mapUrl });
+    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH']);
+  } finally {
+    tx.mockRestore();
+  }
+});
+
+it.each(['committed', 'metadata changed', 'newer map'])('confirms a lost database reply when %s', async outcome => {
+  const tx = jest.spyOn(prisma, '$transaction').mockImplementationOnce(async (run: (db: typeof prisma) => Promise<unknown>) => {
+    await run(prisma);
+    throw new Error('Unknown commit');
+  });
+  try {
+    const selected = { ...room, mapUrl, wamUrl: canonical, templateMapId: null };
+    (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce({ ...room, wamUrl: canonical })
+      .mockResolvedValueOnce(outcome === 'committed' ? selected : null);
+    (prisma.room.update as jest.Mock).mockResolvedValueOnce(selected).mockImplementationOnce(async ({ data }) => {
+      if (outcome === 'newer map') throw Object.assign(new Error('Stale'), { code: 'P2025' });
+      return { ...selected, name: 'Concurrent name', ...data };
+    });
+    const response = await save({ mapUrl, name: room.name });
+    const result = await response.json();
+    expect(response.status).toBe(outcome === 'committed' ? 200 : 409);
+    if (outcome === 'committed') {
+      expect(result).toEqual(selected);
+      expect(prisma.room.update).toHaveBeenCalledTimes(1);
+    } else {
+      const repair = (prisma.room.update as jest.Mock).mock.calls[1][0];
+      expect(repair.where).not.toHaveProperty('updatedAt');
+      expect(repair.data).toEqual({ mapUrl, wamUrl: canonical, templateMapId: null });
+      expect(result.error).toContain(outcome === 'newer map' ? 'Storage accepted' : 'other room details');
+    }
     expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH']);
   } finally {
     tx.mockRestore();

@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { patchWamMapUrl, validWamSegment } from '@/lib/map-storage';
-import { findRoomWam, roomAddressConflict, roomWamAddresses } from '@/lib/room-wam';
+import { findRoomWam, reserveRoomAddress, RoomAddressError, roomWamAddresses } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -116,8 +116,8 @@ export async function GET(
         const domain = new URL(play).hostname;
         const { world, slug } = room;
         const addresses = roomWamAddresses(storage, domain, world.universe.slug, world.slug, slug, room.wamUrl);
-        const file = room.wamUrl !== addresses[0].url && await findRoomWam(storage, token, addresses);
-        if (file) {
+        const file = await findRoomWam(storage, token, addresses);
+        if (file && file.url !== room.wamUrl) {
           await prisma.room.update({ where: { id, slug }, data: { wamUrl: file.url } });
           room = { ...room, wamUrl: file.url };
         }
@@ -273,8 +273,6 @@ export async function PATCH(
           { status: 409 }
         );
       }
-      const conflict = await roomAddressConflict(existing.world.universe.slug, existing.world.slug, data.slug);
-      if (conflict) return NextResponse.json({ error: conflict.error }, { status: conflict.status });
     }
     
     // Handle templateMapId - if provided, fetch the template map and use its mapUrl
@@ -370,7 +368,18 @@ export async function PATCH(
       },
     } as const;
     const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
-    if (!changeMap || updateData.slug !== undefined || !storage || !token || !play) {
+    if (updateData.slug !== undefined) {
+      if (changeMap) {
+        return NextResponse.json({
+          error: 'Save a map change separately. Changing the address does not move saved areas or objects.',
+        }, { status: 409 });
+      }
+      const { world } = existing;
+      const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug,
+        tx => tx.room.update({ ...update, data: { ...updateData, wamUrl: null } }));
+      return NextResponse.json(renamed);
+    }
+    if (!changeMap || !storage || !token || !play) {
       return NextResponse.json(await prisma.room.update(update));
     }
 
@@ -399,16 +408,36 @@ export async function PATCH(
       return saved;
     }, { timeout: 20_000 }).catch(async error => {
       if (!confirmedUrl) throw error;
-      // Storage acknowledged the switch, but PostgreSQL did not acknowledge the commit.
-      // Reapply the selection only if nobody has changed this row since our initial read.
-      return prisma.room.update({
-        ...update,
-        where: { ...update.where, worldId: existing.worldId, updatedAt: existing.updatedAt },
-        data: { ...updateData, wamUrl: confirmedUrl },
-      });
+      // An interrupted commit may already have succeeded. Otherwise, repair the selection
+      // only. A concurrent name, description or visibility change must survive.
+      const selection = { mapUrl: updateData.mapUrl, templateMapId: updateData.templateMapId, wamUrl: confirmedUrl };
+      const identity = { id, worldId: existing.worldId, slug: existing.slug };
+      try {
+        const committed = await prisma.room.findUnique({ where: { ...identity, ...selection }, include: update.include });
+        // The row may also be gone or have a newer selection. Never roll that selection back.
+        const saved = committed ?? await prisma.room.update({
+          where: { ...identity, mapUrl: existing.mapUrl, templateMapId: existing.templateMapId },
+          data: selection, include: update.include,
+        });
+        if ((updateData.name !== undefined && saved.name !== updateData.name) ||
+            (updateData.description !== undefined && saved.description !== updateData.description) ||
+            (updateData.isPublic !== undefined && saved.isPublic !== updateData.isPublic)) {
+          throw new RoomAddressError(409, 'The map was saved. Reload and check the other room details before saving again.');
+        }
+        return saved;
+      } catch (cause) {
+        if (cause instanceof RoomAddressError) throw cause;
+        const changed = cause instanceof Error && 'code' in cause && cause.code === 'P2025';
+        console.error('Could not confirm the room record after saving the map:', cause);
+        throw new RoomAddressError(changed ? 409 : 503,
+          'Storage accepted the map change, but the room record could not be confirmed. Reload and check the selection before retrying.');
+      }
     });
     return NextResponse.json(room);
   } catch (error) {
+    if (error instanceof RoomAddressError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
     if (error instanceof MapSwitchError) {
       console.error('Map switch failed:', error);
       return NextResponse.json({ error: error.message }, { status: 503 });

@@ -1,3 +1,4 @@
+import type { Prisma, PrismaClient } from '@prisma/client';
 import { checkWamExistsDirect, getWamPath, getWamUrl, safeWamExists, validWamSegment } from './map-storage';
 
 // Preserve the old file key, never its origin. Only take the stored host segment when
@@ -31,19 +32,39 @@ export async function findRoomWam(storage: string, token: string, addresses: Ret
   }
 }
 
-// A deleted room can leave its editor file behind. Do not bind a new room to that file.
-export async function roomAddressConflict(universe: string, world: string, room: string) {
-  if (![universe, world, room].every(validWamSegment)) return { status: 400, error: 'Invalid room address.' };
+export class RoomAddressError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+// Hold the unique address while checking storage. Another room cannot claim and vacate
+// this address between the check and commit. A conflict rolls back the uncommitted row.
+export async function reserveRoomAddress<T>(
+  db: PrismaClient, universe: string, world: string, room: string,
+  save: (tx: Prisma.TransactionClient) => Promise<T>
+): Promise<T> {
+  if (![universe, world, room].every(validWamSegment)) throw new RoomAddressError(400, 'Invalid room address.');
   const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
-  if (!storage || !token || !play) return;
+  if (!storage || !token || !play) return save(db);
   try {
-    for (const { path } of roomWamAddresses(storage, new URL(play).hostname, universe, world, room)) {
-      if (await checkWamExistsDirect(storage, path, token)) {
-        return { status: 409, error: 'This address already has a saved map. Choose another room address.' };
+    return await db.$transaction(async tx => {
+      const deadline = Date.now() + 11_000;
+      const saved = await save(tx);
+      for (const { path } of roomWamAddresses(storage, new URL(play).hostname, universe, world, room)) {
+        if (await checkWamExistsDirect(storage, path, token, deadline)) {
+          throw new RoomAddressError(409, 'This address already has a saved map. Choose another room address.');
+        }
       }
-    }
+      return saved;
+    }, { timeout: 12_000 });
   } catch (error) {
-    console.warn('Could not check the new room address:', error);
-    return { status: 503, error: 'Could not check this room address. Please try again.' };
+    if (error instanceof RoomAddressError) throw error;
+    if (error instanceof Error && 'code' in error) {
+      if (error.code === 'P2025') throw error;
+      if (error.code === 'P2002') throw new RoomAddressError(409, 'Room address already in use.');
+    }
+    console.warn('Could not reserve the new room address:', error);
+    throw new RoomAddressError(503, 'Could not check this room address. Please try again.');
   }
 }

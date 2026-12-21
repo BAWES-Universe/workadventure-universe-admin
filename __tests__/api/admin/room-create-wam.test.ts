@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
+    $transaction: (save: (tx: unknown) => Promise<unknown>) => save(prisma),
     world: { findUnique: jest.fn(async () => ({ slug: 'hq', universe: { slug: 'acme' } })) },
     room: { findUnique: jest.fn(async () => null), create: jest.fn(async () => ({ id: 'new' })) },
   },
@@ -32,11 +33,12 @@ describe('a new room must not inherit another room’s map file', () => {
   });
   afterEach(() => jest.restoreAllMocks());
 
-  it.each([[200, 409], [503, 503], [403, 503]])('blocks insertion on HEAD %i', async (status, expected) => {
+  it.each([[200, 409], [503, 503], [403, 503]])('rolls back the reserved address on HEAD %i', async (status, expected) => {
     jest.mocked(fetch).mockResolvedValue(new Response(null, { status }));
     const response = await create();
     expect(response.status).toBe(expected);
-    expect(prisma.room.create).not.toHaveBeenCalled();
+    expect(prisma.room.create).toHaveBeenCalledTimes(1);
+    expect(jest.mocked(prisma.room.create).mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(fetch).mock.invocationCallOrder[0]);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledWith('https://storage.example.test/play.example.test/acme/hq/lounge/map.wam',
       expect.objectContaining({ method: 'HEAD' }));

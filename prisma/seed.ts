@@ -3,7 +3,7 @@ import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import 'dotenv/config';
 import { createWamFile } from '../lib/map-storage';
-import { findRoomWam, roomAddressConflict, roomWamAddresses } from '../lib/room-wam';
+import { findRoomWam, reserveRoomAddress, RoomAddressError, roomWamAddresses } from '../lib/room-wam';
 
 // Ensure DATABASE_URL is set
 if (!process.env.DATABASE_URL) {
@@ -23,13 +23,8 @@ const prisma = new PrismaClient({
   log: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
 });
 
-/**
- * Seed default universe, world, and room with the default map
- * This ensures there's always a default space available for users
- */
-async function main() {
-  console.log('🌱 Starting database seed...');
-
+/** Provision the default space only when its address is available or the room already exists. */
+async function seedDefaultRoom(): Promise<boolean> {
   const defaultMapUrl = process.env.BASE_START_MAP_URL || 'https://rveiio.github.io/BAWES-virtual/office.tmj';
   
   // Check if default universe already exists
@@ -48,11 +43,6 @@ async function main() {
   });
 
   let universe, world, room;
-
-  if (!existingUniverse?.worlds[0]?.rooms[0]) {
-    const conflict = await roomAddressConflict('default', 'default', 'default');
-    if (conflict) throw new Error(conflict.error);
-  }
 
   if (existingUniverse) {
     console.log('✓ Default universe already exists');
@@ -88,31 +78,6 @@ async function main() {
         },
       });
       room = existingRoom || undefined;
-    }
-    if (!room) {
-      room = await prisma.room.create({
-        data: {
-          worldId: world.id,
-          slug: 'default',
-          name: 'Default Room',
-          description: 'Default room with the default map',
-          mapUrl: defaultMapUrl,
-          isPublic: true,
-          authenticationMandatory: false,
-        },
-      });
-      console.log('✓ Created default room with map:', defaultMapUrl);
-    } else {
-      // Update room if mapUrl is missing
-      if (!room.mapUrl) {
-        const updated = await prisma.room.updateMany({
-          where: { id: room.id, mapUrl: room.mapUrl },
-          data: { mapUrl: defaultMapUrl },
-        });
-        if (updated.count) console.log('✓ Updated default room with map:', defaultMapUrl);
-      } else {
-        console.log('✓ Default room already exists');
-      }
     }
   } else {
     // Create a system user for the default universe
@@ -156,20 +121,36 @@ async function main() {
       },
     });
     console.log('✓ Created default world');
+  }
 
-    // Create default room with the default map
-    room = await prisma.room.create({
-      data: {
-        worldId: world.id,
-        slug: 'default',
-        name: 'Default Room',
-        description: 'Default room with the default map',
-        mapUrl: defaultMapUrl,
-        isPublic: true,
-        authenticationMandatory: false,
-      },
+  if (!room) {
+    const worldId = world.id;
+    try {
+      room = await reserveRoomAddress(prisma, universe.slug, world.slug, 'default', tx => tx.room.create({
+        data: {
+          worldId,
+          slug: 'default',
+          name: 'Default Room',
+          description: 'Default room with the default map',
+          mapUrl: defaultMapUrl,
+          isPublic: true,
+          authenticationMandatory: false,
+        },
+      }));
+      console.log('✓ Created default room with map:', defaultMapUrl);
+    } catch (error) {
+      if (!(error instanceof RoomAddressError)) throw error;
+      console.warn('Skipping default room:', error.message);
+      return false;
+    }
+  } else if (!room.mapUrl) {
+    const updated = await prisma.room.updateMany({
+      where: { id: room.id, mapUrl: room.mapUrl },
+      data: { mapUrl: defaultMapUrl },
     });
-    console.log('✓ Created default room with map:', defaultMapUrl);
+    if (updated.count) console.log('✓ Updated default room with map:', defaultMapUrl);
+  } else {
+    console.log('✓ Default room already exists');
   }
 
   // Create WAM file in map-storage if configured
@@ -206,7 +187,14 @@ async function main() {
     console.log('ℹ️  Map-storage not configured, WAM file will be created on first room access');
   }
 
-  // Seed room templates
+  return true;
+}
+
+async function main() {
+  console.log('🌱 Starting database seed...');
+  const hasDefaultRoom = await seedDefaultRoom();
+
+  // These catalogs are independent of the default room and map storage.
   await seedRoomTemplates();
 
   // Seed default avatar catalog (woka textures + companions)
@@ -219,7 +207,7 @@ async function main() {
   }
 
   console.log('✅ Database seed completed successfully!');
-  console.log(`   Default room URL: /@/default/default/default`);
+  if (hasDefaultRoom) console.log(`   Default room URL: /@/default/default/default`);
 }
 
 /**
