@@ -295,7 +295,6 @@ export interface JobSummary extends JobView {
   waitsForPublish: boolean;
 }
 
-/** The pages of this person's that take payments through an app of theirs, for the Apps screen. Only theirs. */
 /** A key that cannot be read (damaged, or sealed with a key we no longer have) starts no payment. */
 function keyReadable(connection: Parameters<typeof readKey>[0]): boolean {
   try {
@@ -306,6 +305,7 @@ function keyReadable(connection: Parameters<typeof readKey>[0]): boolean {
   }
 }
 
+/** The pages of this person's that take payments through an app of theirs, for the Apps screen. Only theirs. */
 export async function listPageJobs(ownerId: string, connectionId?: string, since?: Date): Promise<JobSummary[]> {
   const where = { ownerId, ...(connectionId ? { connectionId } : {}) };
   const include = { connection: true, artifact: { select: { ...CHECKOUT_JOB.artifact.select, title: true } } } as const;
