@@ -283,25 +283,42 @@ export interface JobSummary extends JobView {
   /** Orders paid, and orders still open, for this page. */
   paid: number;
   open: number;
-  /** Orders paid since the time asked about (the owner's start of day): real ones, and test ones apart. 0 when no time was asked about. */
+  /**
+   * Orders confirmed paid since the time asked about (the owner's start of day): real ones, and test ones apart. 0 when no time was asked about.
+   * The time is when Orbit learned of the payment (`paidAt`), since a payment service is not asked for its own: a late confirmation counts then.
+   */
   paidSince: number;
   testPaidSince: number;
-  /** False when a checkout would refuse whoever tried: stopped, the page gone, or the app set up again since the terms were made. */
+  /** False when a checkout would refuse whoever tried: stopped, the page gone, the app set up again since the terms were made, or its key unreadable. */
   takesPayments: boolean;
   /** The terms are on a version the page's link does not show yet: its visitors can pay only after the owner publishes. */
   waitsForPublish: boolean;
 }
 
 /** The pages of this person's that take payments through an app of theirs, for the Apps screen. Only theirs. */
+/** A key that cannot be read (damaged, or sealed with a key we no longer have) starts no payment. */
+function keyReadable(connection: Parameters<typeof readKey>[0]): boolean {
+  try {
+    readKey(connection);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function listPageJobs(ownerId: string, connectionId?: string, since?: Date): Promise<JobSummary[]> {
   const where = { ownerId, ...(connectionId ? { connectionId } : {}) };
   const include = { connection: true, artifact: { select: { ...CHECKOUT_JOB.artifact.select, title: true } } } as const;
   const orderBy = { updatedAt: 'desc' } as const;
-  // Every page that is taking payments is listed, so each can be stopped; only the stopped ones are cut off at the latest hundred
-  const [active, stopped] = await Promise.all([
-    prisma.appPageJob.findMany({ where: { ...where, status: 'active' }, include, orderBy }),
-    prisma.appPageJob.findMany({ where: { ...where, status: { not: 'active' } }, include, orderBy, take: 100 }),
-  ]);
+  // Every page that is taking payments is listed, so each can be stopped; only the stopped ones are cut off at the latest hundred.
+  // Both are read from one snapshot: a page stopped or started in between is never listed twice, or missed
+  const [active, stopped] = await prisma.$transaction(
+    [
+      prisma.appPageJob.findMany({ where: { ...where, status: 'active' }, include, orderBy }),
+      prisma.appPageJob.findMany({ where: { ...where, status: { not: 'active' } }, include, orderBy, take: 100 }),
+    ],
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }
+  );
   const jobs = [...active, ...stopped].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
   const ids = jobs.map((job) => job.id);
   // Counted by app as well as by page: a page moved to another app keeps its job, and what the old one took is not the new one's
@@ -321,7 +338,7 @@ export async function listPageJobs(ownerId: string, connectionId?: string, since
       open: count('pending'),
       paidSince: taken(false),
       testPaidSince: taken(true),
-      takesPayments: typeof terms === 'object' && terms !== null,
+      takesPayments: typeof terms === 'object' && terms !== null && keyReadable(job.connection),
       waitsForPublish: waitsForPublish(job.artifactVersion, job.artifact.publishedVersion),
     };
   });

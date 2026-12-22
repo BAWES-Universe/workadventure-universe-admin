@@ -339,7 +339,7 @@ export interface ConnectionView {
   switchedOff: boolean;
   /** The Bricks of this person that use it, each with what it may do (the four headings) and whether other people can ask it for a job of this app. */
   bricks: { botId: string; botName: string; serverId: string; enabled: boolean; headings: Headings; shared: boolean }[];
-  /** How many of this person's pages take payments through it now (stopped ones are not counted). */
+  /** How many of this person's pages are set up to take payments through it (stopped ones are not counted). The page list says whether each would take one now. */
   pages: number;
 }
 

@@ -499,6 +499,12 @@ run('payments for pages, in a real database', () => {
       // The order was made on another app: it is that app's money, whatever page it came from
       await prisma.appPageOrder.update({ where: { id: paid.orderId }, data: { connectionId: null } });
       expect(await read()).toMatchObject({ paid: 0, paidSince: 0 });
+      // A key that cannot be read starts no payment, whatever the terms say
+      const { keyCipher } = await prisma.appConnection.findUniqueOrThrow({ where: { id }, select: { keyCipher: true } });
+      await prisma.appConnection.update({ where: { id }, data: { keyCipher: 'damaged' } });
+      expect(await read()).toMatchObject({ takesPayments: false });
+      await prisma.appConnection.update({ where: { id }, data: { keyCipher } });
+      expect(await read()).toMatchObject({ takesPayments: true });
       await prisma.appPageJob.update({ where: { artifactId }, data: { definitionHash: 'f'.repeat(64) } });
       expect(await read()).toMatchObject({ takesPayments: false });
     });

@@ -12,7 +12,7 @@ export async function OPTIONS(request: NextRequest) {
 
 /**
  * GET /api/me/apps/pages[?connectionId=][&since=] - the pages of the caller's that take payments, with what each has taken (game #2044). Only theirs.
- * `since` is a time (the caller's own start of day): what was paid from then on is counted apart. One that cannot be read counts nothing.
+ * `since` is a time (the caller's own start of day): what was confirmed paid from then on is counted apart. One that cannot be read counts nothing.
  */
 export async function GET(request: NextRequest) {
   return appsRoute(request, METHODS, 'listing pages that take payments', async (user, respond) => {
