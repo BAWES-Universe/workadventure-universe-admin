@@ -216,7 +216,11 @@ export const fakePrisma = {
     findUnique: jest.fn(async ({ where }: { where: { userId: string } }) =>
       db.visitCards.find((card) => card.userId === where.userId) ?? null),
   },
-  $transaction: jest.fn(async (writes: Promise<unknown>[]) => Promise.all(writes)),
+  // Both forms: a list of writes, or a function given the client.
+  $transaction: jest.fn(async (work: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)): Promise<unknown> =>
+    typeof work === 'function' ? work(fakePrisma) : Promise.all(work)),
+  // Only the pair lock is sent raw: one fake database has nothing to take turns with.
+  $executeRaw: jest.fn(async () => 0),
 };
 
 export function addUser(id: string, name: string, extra: Partial<FakeUser> = {}): FakeUser {

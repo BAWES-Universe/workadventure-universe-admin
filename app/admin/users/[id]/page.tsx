@@ -183,7 +183,7 @@ const FRIEND_BUTTON: Partial<Record<Relationship, { label: string; step: FriendS
 
 const FRIEND_ERRORS: Record<string, string> = {
   not_accepting_requests: 'They aren’t taking friend requests.',
-  no_shared_world: 'They only take friend requests from people who share a world with them.',
+  no_shared_world: 'They only take friend requests from people they’ve met or share a world with.',
   too_many_open_requests: 'You have too many requests waiting. Try again once some are answered.',
   blocked: 'You can’t add them as a friend.',
 };

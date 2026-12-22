@@ -16,6 +16,7 @@ import { ensureBuiltInRoles } from '@/lib/roles';
 import { joinUniverse } from '@/lib/universe-members';
 import { applyFriendAction, findAccount, placeNames, searchPeople } from '@/lib/friends';
 import { houseRulesHere, ringReach } from '@/lib/house-rules-here';
+import { savedHouseRules, type PlaceLevel } from '@/lib/house-rules';
 import { buildLiveView, resetPresenceCache } from '@/lib/live-presence';
 import { GET as getRoomRules, PATCH as patchRoom } from '@/app/api/admin/rooms/[id]/house-rules/route';
 import { PATCH as patchWorld } from '@/app/api/admin/worlds/[id]/house-rules/route';
@@ -135,6 +136,20 @@ run('house rules against a real database', () => {
     expect(room.body.effective).toEqual({ rings: 'off', friendRequests: 'members' });
     const cleared = await call(patchRoom, 'owner', libraryId, { rings: null, hideRoomName: true });
     expect(cleared.body.rules).toEqual({ friendRequests: 'members', hideRoomName: true });
+  });
+
+  it('keeps every change when several are saved at the same moment', async () => {
+    const places: [PlaceLevel, string][] = [['universe', universeId], ['world', worldId], ['room', libraryId]];
+    for (const [level, id] of places) {
+      await Promise.all([
+        savedHouseRules(level, id, { rings: 'off' }),
+        savedHouseRules(level, id, { friendRequests: 'members' }),
+        savedHouseRules(level, id, { findByName: 'off' }),
+        savedHouseRules(level, id, { hideRoomName: true }),
+      ]);
+      // Changes nothing, so it answers what is stored.
+      expect(await savedHouseRules(level, id, {})).toEqual({ rings: 'off', friendRequests: 'members', findByName: 'off', hideRoomName: true });
+    }
   });
 
   it('turns rings off in a quiet room, or keeps them to members', async () => {

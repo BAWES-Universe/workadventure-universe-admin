@@ -46,15 +46,7 @@ export async function recordMet(userUuid: string, otherUuids: string[], playUri:
     where: { uuid: { in: otherUuids }, isGuest: false, id: { not: me.id } },
     select: { id: true },
   });
-  if (others.length === 0) return 0;
-  const blocked = await prisma.friendship.findMany({
-    where: { status: 'blocked', OR: [{ user1Id: me.id }, { user2Id: me.id }] },
-    select: { user1Id: true, user2Id: true },
-  });
-  const blockedIds = new Set(blocked.map((row) => (row.user1Id === me.id ? row.user2Id : row.user1Id)));
-  const ids = others.map((user) => user.id).filter((id) => !blockedIds.has(id));
-  await saveMet(me.id, ids, link);
-  return ids.length;
+  return saveMet(me.id, others.map((user) => user.id), link);
 }
 
 export interface MetPerson {

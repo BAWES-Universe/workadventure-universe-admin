@@ -54,6 +54,13 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Who met whom is kept 90 days: this timer deletes what is older. A failure here never takes the server down.
+    try {
+      const { startPeopleMetSweep } = await import("./lib/people-met-sweep");
+      startPeopleMetSweep();
+    } catch (error) {
+      console.error("[People met] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");

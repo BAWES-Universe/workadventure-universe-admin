@@ -6,6 +6,7 @@ import { GET as metList, POST as recordMet } from '@/app/api/friends/met/route';
 import { GET as openLink } from '@/app/api/friends/link/route';
 import { POST as messageFirst } from '@/app/api/friends/message-first/route';
 import { MET_KEEP_DAYS } from '@/lib/people-met';
+import { startPeopleMetSweep, stopPeopleMetSweep } from '@/lib/people-met-sweep';
 import { newFriendCode } from '@/lib/friends-discover';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import { addUser, db } from '../../helpers/friends-db';
@@ -102,8 +103,21 @@ describe('/api/friends met, link and message-first', () => {
     await meet('a', ['b']);
     db.met[0].metAt = new Date(Date.now() - (MET_KEEP_DAYS + 1) * 24 * 60 * 60 * 1000);
     expect((await addScreen('a')).people).toEqual([]);
-    await meet('c', ['b']);
-    expect(db.met).toEqual([expect.objectContaining({ user1Id: 'b', user2Id: 'c' })]);
+  });
+
+  it('deletes old meetings by the timer, with nobody joining a bubble', async () => {
+    await meet('a', ['b']);
+    await meet('a', ['c']);
+    db.met[0].metAt = new Date(Date.now() - (MET_KEEP_DAYS + 1) * 24 * 60 * 60 * 1000);
+    jest.useFakeTimers();
+    try {
+      startPeopleMetSweep(undefined, 1000);
+      await jest.advanceTimersByTimeAsync(1000);
+    } finally {
+      stopPeopleMetSweep();
+      jest.useRealTimers();
+    }
+    expect(db.met).toEqual([expect.objectContaining({ user1Id: 'a', user2Id: 'c' })]);
   });
 
   it('a block deletes the meeting and stops new ones, either way', async () => {
@@ -113,6 +127,15 @@ describe('/api/friends met, link and message-first', () => {
     expect((await meet('a', ['b'])).body).toEqual({ kept: 0 });
     expect((await meet('b', ['a'])).body).toEqual({ kept: 0 });
     expect((await addScreen('a')).people).toEqual([]);
+  });
+
+  it('blocking again, from either side, deletes a meeting that was left behind', async () => {
+    await action('b', 'a', 'block');
+    for (const [from, to] of [['b', 'a'], ['a', 'b']]) {
+      db.met.push({ user1Id: 'a', user2Id: 'b', playUri: HALL, metAt: new Date() });
+      await action(from, to, 'block');
+      expect(db.met).toHaveLength(0);
+    }
   });
 
   it('having met counts for "People I\'ve met or share a world with", and shows on the request', async () => {

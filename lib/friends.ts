@@ -3,7 +3,7 @@ import { prisma } from './db';
 import { effectiveRules, parseHouseRules, placesAt, reach, strictest } from './house-rules';
 import { fetchPresenceSnapshot } from './live-presence';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
-import { forgetMet, metWith } from './people-met';
+import { forgetMet, lockPair, metWith } from './people-met';
 import { parsePlayUri } from './utils';
 import { wokaTexturesForMany } from './woka-avatar';
 import {
@@ -479,16 +479,23 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       await prisma.friendship.deleteMany({ where: { ...pair, status: 'accepted' } });
       return 'none';
     case 'block':
-      if (current === 'blocked_by_me' || current === 'blocked_by_them') return current;
-      if (row) {
-        await prisma.friendship.update({
-          where: { id: row.id },
-          data: { status: 'blocked', requestedById: me.id, acceptedAt: null },
-        });
-      } else {
-        await prisma.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
+      if (current === 'blocked_by_me' || current === 'blocked_by_them') {
+        await forgetMet(me.id, target.id);
+        return current;
       }
-      await forgetMet(me.id, target.id);
+      // The block and the end of "you've met" happen together, or neither does.
+      await prisma.$transaction(async (tx) => {
+        await lockPair(tx, me.id, target.id);
+        if (row) {
+          await tx.friendship.update({
+            where: { id: row.id },
+            data: { status: 'blocked', requestedById: me.id, acceptedAt: null },
+          });
+        } else {
+          await tx.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
+        }
+        await forgetMet(me.id, target.id, tx);
+      });
       return 'blocked_by_me';
     case 'unblock':
       if (current !== 'blocked_by_me') return current;

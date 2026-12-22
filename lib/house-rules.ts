@@ -191,19 +191,29 @@ export async function reach(kind: LimitKind, actorUserId: string | null, playUri
   return verdict(kind, places, await membershipsOf(actorUserId, places));
 }
 
+const PLACE_TABLES: Record<PlaceLevel, Prisma.Sql> = {
+  universe: Prisma.sql`"universes"`,
+  world: Prisma.sql`"worlds"`,
+  room: Prisma.sql`"rooms"`,
+};
+
 export async function savedHouseRules(level: PlaceLevel, id: string, change: HouseRulesChange): Promise<HouseRules> {
   const where = { id };
   const select = { houseRules: true };
-  const current =
-    level === 'universe'
-      ? await prisma.universe.findUniqueOrThrow({ where, select })
-      : level === 'world'
-        ? await prisma.world.findUniqueOrThrow({ where, select })
-        : await prisma.room.findUniqueOrThrow({ where, select });
-  const rules = applyChange(parseHouseRules(current.houseRules), change);
-  const data = { houseRules: Object.keys(rules).length ? (rules as Prisma.InputJsonValue) : Prisma.DbNull };
-  if (level === 'universe') await prisma.universe.update({ where, data });
-  else if (level === 'world') await prisma.world.update({ where, data });
-  else await prisma.room.update({ where, data });
-  return rules;
+  return prisma.$transaction(async (tx) => {
+    // The place's row is held from the read to the write, so two changes made at the same moment both count.
+    await tx.$queryRaw(Prisma.sql`SELECT 1 FROM ${PLACE_TABLES[level]} WHERE "id" = ${id} FOR NO KEY UPDATE`);
+    const current =
+      level === 'universe'
+        ? await tx.universe.findUniqueOrThrow({ where, select })
+        : level === 'world'
+          ? await tx.world.findUniqueOrThrow({ where, select })
+          : await tx.room.findUniqueOrThrow({ where, select });
+    const rules = applyChange(parseHouseRules(current.houseRules), change);
+    const data = { houseRules: Object.keys(rules).length ? (rules as Prisma.InputJsonValue) : Prisma.DbNull };
+    if (level === 'universe') await tx.universe.update({ where, data });
+    else if (level === 'world') await tx.world.update({ where, data });
+    else await tx.room.update({ where, data });
+    return rules;
+  });
 }
