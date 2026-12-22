@@ -261,4 +261,42 @@ describe('Recent visitors', () => {
     expect(screen.queryByRole('button', { name: 'Invite as member' })).toBeNull();
     expect(fetchMock.mock.calls.some(([path]) => path.includes('/members/sara'))).toBe(false);
   });
+
+  it.each(['world', 'universe'] as const)('says on a %s page whether a visitor is a member there, asking about the room they were seen in', async (scope) => {
+    serve({
+      '/api/admin/recent-visitors': { visitors },
+      '/api/admin/rooms/r1/members/omar': { world: { id: 'w1', name: 'HQ' }, universeName: 'BAWES', status: 'member', tags: ['member'], canInvite: false },
+    });
+    render(<RecentVisitors scope={scope} id="x1" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Omar, 1 minute ago' }));
+    expect(await screen.findByText('Already a member')).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith(`/api/admin/rooms/r1/members/omar${scope === 'universe' ? '?scope=universe' : ''}`);
+  });
+
+  it('names the universe, not a world, on a universe page where the viewer cannot invite', async () => {
+    serve({
+      '/api/admin/recent-visitors': { visitors },
+      '/api/admin/rooms/r1/members/omar': { world: { id: 'w1', name: 'HQ' }, universeId: 'u1', universeName: 'BAWES', status: 'none', tags: [], canInvite: false },
+    });
+    render(<RecentVisitors scope="universe" id="u1" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Omar, 1 minute ago' }));
+    expect(await screen.findByText('Not in BAWES')).toBeTruthy();
+    expect(screen.getByText('Membership applies to BAWES and its worlds.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Invite as member' })).toBeNull();
+  });
+
+  it('invites from a universe page the way the Members page does, not limited to the room’s world', async () => {
+    serve({ '/api/admin/recent-visitors': { visitors }, '/api/admin/rooms/r1/members/omar': { ...inviteable, universeName: 'BAWES' }, ...universeRoutes });
+    render(<RecentVisitors scope="universe" id="u1" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Omar, 1 minute ago' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Invite as member' }));
+    expect(await screen.findByRole('heading', { name: 'Invite Omar to BAWES' })).toBeTruthy();
+    const send = await screen.findByRole('button', { name: 'Send invite' });
+    await waitFor(() => expect((send as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(send);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/universes/u1/invitations', expect.objectContaining({ method: 'POST' })));
+    const body = JSON.parse(fetchMock.mock.calls.find(([path, init]) => path === '/api/admin/universes/u1/invitations' && init?.method === 'POST')![1].body);
+    // As from the Members page: all worlds, not only the one they were seen in.
+    expect(body).toMatchObject({ userId: 'omar', worlds: { allWorlds: true, worldIds: [] } });
+  });
 });
