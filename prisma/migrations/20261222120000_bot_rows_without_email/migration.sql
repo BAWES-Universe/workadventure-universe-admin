@@ -1,0 +1,68 @@
+-- A signed-in person's email was their id on a Brick's saved chats, memory and files (#505). Moves what is saved to an id that
+-- is not an email: the account's own (users.uuid, which the game names a signed-in player by), or, with no account to move to,
+-- the guest id the bot server now gives a sign-in the game could not check ("unverified-" and the first 32 hex of sha256,
+-- as app/api/room/access makes it). Nothing is deleted except a Forget that is now kept under the new id.
+BEGIN;
+
+CREATE TEMPORARY TABLE "bot_email_ids" ("email" text PRIMARY KEY, "id" text NOT NULL, "user_id" text, "earlier_id" text NOT NULL);
+
+INSERT INTO "bot_email_ids" ("email", "id", "user_id", "earlier_id")
+SELECT e."email",
+       CASE WHEN u."uuid" IS NOT NULL AND u."uuid" !~ '^[^@[:space:]]+@[^@[:space:]]+$' THEN u."uuid"
+            ELSE 'unverified-' || left(encode(sha256(convert_to(e."email", 'UTF8')), 'hex'), 32) END,
+       u."id",
+       'earlier-' || left(encode(sha256(convert_to(e."email", 'UTF8')), 'hex'), 32)
+FROM (
+  SELECT "user_uuid" AS "email" FROM "bots_conversations_recent"
+  UNION SELECT "user_uuid" FROM "bots_memory"
+  UNION SELECT "user_uuid" FROM "bot_memory_forgets"
+  UNION SELECT "user_uuid" FROM "bot_memory_item_forgets"
+  UNION SELECT "person_ref" FROM "bot_files"
+  UNION SELECT unnest("seen_by") FROM "bot_files"
+) e
+LEFT JOIN "users" u ON u."email" = e."email"
+WHERE e."email" ~ '^[^@[:space:]]+@[^@[:space:]]+$';
+
+-- Only one chat per bot and person can be open. An open one saved under the email, where one is already open under the new id,
+-- is closed where it started rather than lost.
+UPDATE "bots_conversations_recent" c SET "ended_at" = c."started_at" + interval '1 millisecond'
+FROM "bot_email_ids" e
+WHERE c."user_uuid" = e."email" AND c."ended_at" = c."started_at"
+  AND EXISTS (SELECT 1 FROM "bots_conversations_recent" k WHERE k."bot_id" = c."bot_id" AND k."user_uuid" = e."id" AND k."ended_at" = k."started_at");
+
+UPDATE "bots_conversations_recent" c SET "user_uuid" = e."id", "user_id" = COALESCE(c."user_id", e."user_id")
+FROM "bot_email_ids" e WHERE c."user_uuid" = e."email";
+
+-- Where the person already has a memory row under the new id, that one stays in use. The older one is kept beside it, still
+-- theirs to see and forget (user_id), under an id no bot looks up.
+UPDATE "bots_memory" m SET "user_uuid" = e."earlier_id", "user_id" = COALESCE(m."user_id", e."user_id")
+FROM "bot_email_ids" e
+WHERE m."user_uuid" = e."email" AND EXISTS (SELECT 1 FROM "bots_memory" k WHERE k."bot_id" = m."bot_id" AND k."user_uuid" = e."id");
+
+UPDATE "bots_memory" m SET "user_uuid" = e."id", "user_id" = COALESCE(m."user_id", e."user_id")
+FROM "bot_email_ids" e WHERE m."user_uuid" = e."email";
+
+-- A thing forgotten stays forgotten: its Forget goes to the new id, the newer of the two where both have one
+INSERT INTO "bot_memory_item_forgets" AS t ("id", "bot_id", "user_uuid", "item_key", "kind", "created_at", "dropped_at")
+SELECT gen_random_uuid()::text, f."bot_id", e."id", f."item_key", f."kind", f."created_at", f."dropped_at"
+FROM "bot_memory_item_forgets" f JOIN "bot_email_ids" e ON f."user_uuid" = e."email"
+ON CONFLICT ("bot_id", "user_uuid", "item_key") DO UPDATE
+SET "created_at" = GREATEST(t."created_at", EXCLUDED."created_at"), "dropped_at" = NULL;
+
+DELETE FROM "bot_memory_item_forgets" f USING "bot_email_ids" e WHERE f."user_uuid" = e."email";
+
+-- A whole Forget still on its way to the bot server
+UPDATE "bot_memory_forgets" f SET "user_uuid" = e."id" FROM "bot_email_ids" e WHERE f."user_uuid" = e."email";
+
+UPDATE "bot_files" f SET "person_ref" = e."id" FROM "bot_email_ids" e WHERE f."person_ref" = e."email";
+
+UPDATE "bot_files" f SET "seen_by" = ARRAY(
+  SELECT COALESCE(e."id", s."ref") FROM unnest(f."seen_by") WITH ORDINALITY AS s("ref", "n")
+  LEFT JOIN "bot_email_ids" e ON e."email" = s."ref"
+  ORDER BY s."n"
+)
+WHERE EXISTS (SELECT 1 FROM unnest(f."seen_by") AS s("ref") JOIN "bot_email_ids" e ON e."email" = s."ref");
+
+DROP TABLE "bot_email_ids";
+
+COMMIT;

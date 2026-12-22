@@ -1,0 +1,107 @@
+/**
+ * The move of Brick chats, memory and files off email ids (#505), run on a throwaway database: the real migrations up to the one
+ * before it, rows written the way they were, then the real deploy. Needs ROLES_DB_TEST=yes and a DATABASE_URL.
+ *
+ * @jest-environment node
+ */
+import { createHash } from 'node:crypto';
+import { createThrowaway, deploy, dropThrowaway, manifest, stage, type Throwaway } from '../helpers/migration-upgrade';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const MINE = '20261222120000_bot_rows_without_email';
+const hex = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 32);
+
+run('bot rows without email ids', () => {
+  let db: Throwaway;
+  const rows = async (sql: string) => (await db.client.query(sql)).rows as Array<Record<string, unknown>>;
+
+  beforeAll(async () => {
+    db = await createThrowaway('noemail');
+    const before = deploy(db, stage(manifest.shipping.migrations.filter((name) => name < MINE)));
+    expect(before.status).toBe(0);
+    await db.client.query(`
+      INSERT INTO users (id, uuid, email, updated_at) VALUES
+        ('u-ana', 'sub-ana', 'ana@example.com', now()),
+        ('u-bo', 'bo@example.com', 'bo@example.com', now());
+      INSERT INTO bots_memory (bot_id, user_uuid, user_id, memories, updated_at) VALUES
+        ('b1', 'ana@example.com', 'u-ana', '{"n":1}', '2026-10-01'),
+        ('b2', 'ana@example.com', NULL, '{"n":"older"}', '2026-10-01'),
+        ('b2', 'sub-ana', 'u-ana', '{"n":"current"}', '2026-12-01'),
+        ('b1', 'bo@example.com', 'u-bo', '{}', now()),
+        ('b1', 'nobody@example.com', NULL, '{}', now()),
+        ('b1', 'guest-1', NULL, '{}', now());
+      INSERT INTO bots_conversations_recent (bot_id, user_uuid, messages, started_at, ended_at, message_count) VALUES
+        ('b1', 'ana@example.com', '[]', '2026-10-01 10:00', '2026-10-01 10:00', 0),
+        ('b1', 'sub-ana', '[]', '2026-12-01 10:00', '2026-12-01 10:00', 0),
+        ('b1', NULL, '[]', now(), now(), 0),
+        ('b1', '@ana:matrix.example.com', '[]', '2026-10-02', '2026-10-03', 0);
+      INSERT INTO bot_memory_item_forgets (id, bot_id, user_uuid, item_key, kind, created_at) VALUES
+        ('f1', 'b1', 'ana@example.com', 'k1', 'fact', '2026-11-02'),
+        ('f2', 'b1', 'sub-ana', 'k1', 'fact', '2026-11-01'),
+        ('f3', 'b1', 'ana@example.com', 'k2', 'name', '2026-11-03');
+      INSERT INTO bot_memory_forgets (id, bot_id, user_uuid) VALUES ('w1', 'b1', 'ana@example.com'), ('w2', 'b1', NULL);
+    `);
+    // A file needs its Brick
+    await db.client.query(`INSERT INTO bots (id, name, owner_id, updated_at) VALUES ('b1', 'Nora', 'u-ana', now())`);
+    await db.client.query(`
+      INSERT INTO bot_files (id, bot_id, number, person_ref, source, kind, name, chat_kind, chat_ref, seen_by) VALUES
+        ('file-1', 'b1', 1, 'ana@example.com', 'sent', 'file', 'a.txt', 'dm', 'r', ARRAY['guest-1', 'ana@example.com', 'nobody@example.com']),
+        ('file-2', 'b1', 2, 'guest-1', 'sent', 'file', 'b.txt', 'dm', 'r', ARRAY[]::text[]);
+    `);
+    const after = deploy(db);
+    expect(after.status).toBe(0);
+  }, 600_000);
+
+  afterAll(async () => {
+    await dropThrowaway(db);
+  });
+
+  it('leaves no email as an id anywhere a Brick keeps things', async () => {
+    const left = await rows(`
+      SELECT id FROM (
+        SELECT user_uuid AS id FROM bots_memory UNION ALL SELECT user_uuid FROM bots_conversations_recent
+        UNION ALL SELECT user_uuid FROM bot_memory_forgets UNION ALL SELECT user_uuid FROM bot_memory_item_forgets
+        UNION ALL SELECT person_ref FROM bot_files UNION ALL SELECT unnest(seen_by) FROM bot_files
+      ) x WHERE id ~ '^[^@]+@'`);
+    expect(left).toEqual([]);
+  });
+
+  it('gives an account’s rows the account id, keeping an older memory row beside the one in use', async () => {
+    expect(await rows(`SELECT bot_id, user_uuid, user_id, memories->>'n' AS n FROM bots_memory WHERE user_id = 'u-ana' ORDER BY bot_id, user_uuid`)).toEqual([
+      { bot_id: 'b1', user_uuid: 'sub-ana', user_id: 'u-ana', n: '1' },
+      { bot_id: 'b2', user_uuid: `earlier-${hex('ana@example.com')}`, user_id: 'u-ana', n: 'older' },
+      { bot_id: 'b2', user_uuid: 'sub-ana', user_id: 'u-ana', n: 'current' },
+    ]);
+  });
+
+  it('uses the guest id where there is no account id to move to, and leaves other ids alone', async () => {
+    const ids = (await rows(`SELECT user_uuid FROM bots_memory WHERE bot_id = 'b1' ORDER BY user_uuid`)).map((row) => row.user_uuid);
+    expect(ids).toEqual(['guest-1', 'sub-ana', `unverified-${hex('bo@example.com')}`, `unverified-${hex('nobody@example.com')}`].sort());
+    expect(await rows(`SELECT user_uuid FROM bots_conversations_recent WHERE user_uuid LIKE '@%'`)).toEqual([{ user_uuid: '@ana:matrix.example.com' }]);
+  });
+
+  it('keeps both chats, closing the older open one', async () => {
+    expect(await rows(`SELECT ended_at = started_at AS open, user_id FROM bots_conversations_recent WHERE user_uuid = 'sub-ana' ORDER BY started_at`)).toEqual([
+      { open: false, user_id: 'u-ana' },
+      { open: true, user_id: null },
+    ]);
+  });
+
+  it('keeps every Forget, the newer where both ids had one', async () => {
+    expect(await rows(`SELECT user_uuid, item_key, to_char(created_at, 'MM-DD') AS day FROM bot_memory_item_forgets ORDER BY item_key`)).toEqual([
+      { user_uuid: 'sub-ana', item_key: 'k1', day: '11-02' },
+      { user_uuid: 'sub-ana', item_key: 'k2', day: '11-03' },
+    ]);
+    expect(await rows(`SELECT id, user_uuid FROM bot_memory_forgets ORDER BY id`)).toEqual([
+      { id: 'w1', user_uuid: 'sub-ana' },
+      { id: 'w2', user_uuid: null },
+    ]);
+  });
+
+  it('moves who a file is from and who saw it, in the same order', async () => {
+    expect(await rows(`SELECT id, person_ref, seen_by FROM bot_files ORDER BY id`)).toEqual([
+      { id: 'file-1', person_ref: 'sub-ana', seen_by: ['guest-1', 'sub-ana', `unverified-${hex('nobody@example.com')}`] },
+      { id: 'file-2', person_ref: 'guest-1', seen_by: [] },
+    ]);
+  });
+});
