@@ -11,17 +11,17 @@ export async function OPTIONS(request: NextRequest) {
 }
 
 /**
- * POST /api/bricks/:id/leave { handTo?, holder? }
+ * POST /api/bricks/:id/leave { handTo?, holder?, ask? }
  * The person leaves the Brick. When they are its holder it is handed on: to `handTo` (someone in it), else to whoever has
  * run it longest; 409 `needs_successor` when nobody else runs it and nobody was named. A `handTo` who only uses it is asked
  * first: the answer names them as `asked` and the holder stays until they say yes. `holder` is what the card took the
- * person for: 409 `changed` when that is no longer so.
+ * person for, and `ask` whether it said `handTo` is asked first: 409 `changed` when that is no longer so.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   return peopleRoute(request, async (userId) => {
-    const { handTo, holder } = await bodyOf(request, z.object({ handTo: z.string().min(1).max(100).nullish(), holder: z.boolean().optional() }).strict());
-    const { asked } = await leaveBrick(id, userId, handTo, holder);
+    const { handTo, holder, ask } = await bodyOf(request, z.object({ handTo: z.string().min(1).max(100).nullish(), holder: z.boolean().optional(), ask: z.boolean().optional() }).strict());
+    const { asked } = await leaveBrick(id, userId, handTo, holder, ask);
     return { ok: true, asked };
   });
 }

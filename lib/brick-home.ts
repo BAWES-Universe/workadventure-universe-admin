@@ -65,7 +65,7 @@ export async function placeBrick(input: { brickId: string; ownerId: string; room
   // The Brick's row is held while the home is written, as deleting it does: a Brick deleted a moment ago gets no home that
   // Undo would bring back. It stands in one place only, so a live visit of it ends here: placing it is the later word.
   const placed = await prisma.$transaction(async (tx) => {
-    const held = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${brick.id} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
+    const held = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${brick.id} AND "owner_id" = ${input.ownerId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
     if (held.length === 0) return false;
     await tx.brickVisit.deleteMany({ where: { botId: brick.id } });
     // Placing it again where it already stands moves it: how it behaves there stays unless the request says otherwise

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
@@ -204,12 +205,14 @@ export async function invite(botId: string, actorId: string, invitation: Invitat
       const target = await accountByUuid(tx, person.uuid);
       if (target.id === brick.ownerId || target.id === actorId) continue;
       if (!(await mayAdd(tx, actorId, target.id))) throw new BrickPeopleError('unknown_person');
-      if (await takenOff(tx, botId, target.id)) {
+      const wasTakenOff = await takenOff(tx, botId, target.id);
+      if (wasTakenOff) {
         // Adding them by name is how whoever holds it lets them back
         if (actorId !== brick.ownerId) throw new BrickPeopleError('taken_off');
         await tx.brickMet.updateMany({ where: { botId, userId: target.id }, data: { revokedAt: null } });
       }
-      if (await activeMember(botId, target.id, tx)) continue;
+      // Someone taken off is asked again, with the part picked now: their old place does not simply come back
+      if (!wasTakenOff && (await activeMember(botId, target.id, tx))) continue;
       // `joinedAt` stays: someone asked back was in it before, and their old chat is still theirs
       const fresh = { part: person.part, state: 'invited', universeId: null, invitedById: actorId, invitedAt: now, endedAt: null, handOverAt: null };
       await tx.brickMember.upsert({ where: { botId_userId: { botId, userId: target.id } }, create: { botId, userId: target.id, ...fresh }, update: fresh });
@@ -341,7 +344,7 @@ export async function leaveAsHolder(
   botId: string,
   holderId: string,
   handToUuid?: string | null,
-  options: { accepting?: boolean } = {},
+  options: { accepting?: boolean; ask?: boolean } = {},
   now: Date = new Date(),
 ): Promise<{ asked: string | null }> {
   let asked: string | null = null;
@@ -362,7 +365,9 @@ export async function leaveAsHolder(
       if (options.accepting) {
         // The holder may have changed their mind while the question stood
         if (!successor.handOverAt) throw new BrickPeopleError('changed');
-      } else if (successor.part !== 'runs') {
+      } else if (options.ask || successor.part !== 'runs') {
+        // Never handed over at once on a yes that only said "ask them", nor asked on one that said it goes to them now
+        if (options.ask === false) throw new BrickPeopleError('changed');
         await tx.brickMember.updateMany({ where: { botId, handOverAt: { not: null } }, data: { handOverAt: null } });
         await tx.brickMember.update({ where: { botId_userId: { botId, userId: successorId } }, data: { handOverAt: now } });
         asked = (await tx.user.findUnique({ where: { id: successorId }, select: { name: true } }))?.name ?? '';
@@ -445,7 +450,12 @@ async function pickSuccessor(tx: Prisma.TransactionClient, botId: string, handTo
 /** The person the holder asked answers: they take it over, or the holder keeps it. */
 export async function answerHandOver(botId: string, userId: string, take: boolean): Promise<void> {
   if (!take) {
-    await prisma.brickMember.updateMany({ where: { botId, userId, handOverAt: { not: null } }, data: { handOverAt: null } });
+    await prisma.$transaction(async (tx) => {
+      const brick = await heldBrick(tx, botId);
+      // Already theirs: there is nothing left to turn down, and they are told so
+      if (brick.ownerId === userId) throw new BrickPeopleError('changed');
+      await tx.brickMember.updateMany({ where: { botId, userId, handOverAt: { not: null } }, data: { handOverAt: null } });
+    });
     return;
   }
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
@@ -458,8 +468,15 @@ export async function answerHandOver(botId: string, userId: string, take: boolea
 
 /** The holder stays after all: nobody is being asked to take it over any more. */
 export async function keepHolding(botId: string, userId: string): Promise<void> {
-  if ((await standingOf(botId, userId)) !== 'holder') throw new BrickPeopleError('not_found');
-  await prisma.brickMember.updateMany({ where: { botId, handOverAt: { not: null } }, data: { handOverAt: null } });
+  await prisma.$transaction(async (tx) => {
+    // The row is held, so a hand-over being taken this moment is either before this (and this says so) or finds no question
+    const brick = await heldBrick(tx, botId);
+    if (brick.ownerId !== userId) {
+      const theirs = await tx.brickMember.findUnique({ where: { botId_userId: { botId, userId } }, select: { state: true } });
+      throw new BrickPeopleError(theirs ? 'changed' : 'not_found');
+    }
+    await tx.brickMember.updateMany({ where: { botId, handOverAt: { not: null } }, data: { handOverAt: null } });
+  });
 }
 
 export interface PersonView {
@@ -507,7 +524,7 @@ export async function peopleView(botId: string, viewerId: string): Promise<Peopl
   if (!bot || bot.roomId !== null || bot.deletedAt !== null || !bot.ownerId) throw new BrickPeopleError('not_found');
   const standing = await standingOf(botId, viewerId);
   const mine = bot.members.find((member) => member.userId === viewerId) ?? null;
-  const you = standing ?? (mine?.state === 'invited' || (await teamOffer(prisma, botId, viewerId, mine)) ? 'invited' : null);
+  const you = standing ?? ((mine?.state === 'invited' && !(await takenOff(prisma, botId, viewerId))) || (await teamOffer(prisma, botId, viewerId, mine)) ? 'invited' : null);
   if (!you) throw new BrickPeopleError('not_found');
 
   const listed: { userId: string; part: BrickPart; holder: boolean; invited: boolean; askedToHold: boolean }[] = [{ userId: bot.ownerId, part: 'runs', holder: true, invited: false, askedToHold: false }];
@@ -749,7 +766,7 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
       if (row.handOverAt) {
         result.invites.push({ ...card(row.bot), part: 'runs', invitedBy: row.bot.owner?.name ?? null, with: await others(row.bot.id, row.bot.ownerId!), universe: null, handOver: true });
       }
-    } else if (row.state === 'invited') {
+    } else if (row.state === 'invited' && !(await takenOff(prisma, row.bot.id, userId))) {
       seen.add(row.bot.id);
       result.invites.push({ ...card(row.bot), part: row.part as BrickPart, invitedBy: row.invitedBy?.name ?? null, with: await others(row.bot.id, row.bot.ownerId!), universe: null, handOver: false });
     }
@@ -770,11 +787,11 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
  * The person leaves. The holder hands it on on the way out (`leaveAsHolder`); anyone else is simply out. `asHolder` is
  * what the card they said yes to took them for: a leave that would mean something else by now is refused.
  */
-export async function leaveBrick(botId: string, userId: string, handTo?: string | null, asHolder?: boolean): Promise<{ asked: string | null }> {
+export async function leaveBrick(botId: string, userId: string, handTo?: string | null, asHolder?: boolean, ask?: boolean): Promise<{ asked: string | null }> {
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
   const holds = !!bot && ownsBrick(bot, userId);
   if (asHolder !== undefined && asHolder !== holds) throw new BrickPeopleError('changed');
-  if (holds) return leaveAsHolder(botId, userId, handTo);
+  if (holds) return leaveAsHolder(botId, userId, handTo, { ask });
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { uuid: true } });
   if (!user) throw new BrickPeopleError('not_found');
   await removePerson(botId, userId, user.uuid);
@@ -787,8 +804,8 @@ export interface SharedSettings {
   description?: string | null;
   chatInstructions?: string | null;
   characterTextureId?: string;
-  /** The instructions the person was shown as the ones being replaced: the change is refused when they are not those any more. */
-  instructionsWas?: string;
+  /** Stands for the instructions the person was shown as the ones being replaced (`asSeen`): refused when they are not those any more. */
+  instructionsSeen?: string;
 }
 
 export interface BrickSettings {
@@ -807,15 +824,16 @@ export async function readSettings(botId: string, userId: string): Promise<Brick
   return prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: SETTINGS });
 }
 
-const asRead = (instructions: string | null): string => (instructions ?? '').replace(/\r\n/g, '\n').trim();
+/** Instructions as one short value, line ends and outer space aside. The bot server works out the same of what it read. */
+const asSeen = (instructions: string | null): string => createHash('sha256').update((instructions ?? '').replace(/\r\n/g, '\n').trim()).digest('hex');
 
 export async function changeSettings(botId: string, userId: string, change: SharedSettings): Promise<BrickSettings> {
   return prisma.$transaction(async (tx) => {
     const brick = await heldBrick(tx, botId);
     if (!runsIt(await actorOn(tx, brick, userId))) throw new BrickPeopleError('not_allowed');
-    if (change.chatInstructions !== undefined && change.instructionsWas !== undefined) {
+    if (change.chatInstructions !== undefined && change.instructionsSeen !== undefined) {
       const now = await tx.bot.findUniqueOrThrow({ where: { id: botId }, select: { chatInstructions: true } });
-      if (asRead(now.chatInstructions) !== asRead(change.instructionsWas)) throw new BrickPeopleError('changed');
+      if (asSeen(now.chatInstructions) !== change.instructionsSeen) throw new BrickPeopleError('changed');
     }
     return tx.bot.update({
       where: { id: botId },

@@ -5,7 +5,7 @@
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/brick-people-db.test.ts
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
@@ -61,6 +61,7 @@ const call = (method: string, url: string, body?: unknown) =>
   new NextRequest(`http://localhost${url}`, { method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 const dm = (botId: string, user: Person) => checkBotAccess({ botId, action: 'dm', roomUrl: null, person: { signedIn: true, identifier: user.email } });
 const newBrick = async (name = 'Social Brick') => (await createBrick({ ownerId: sara.id, name })).id;
+const seen = (text: string) => createHash('sha256').update(text).digest('hex');
 const holderOf = async (botId: string) => (await prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: { ownerId: true } })).ownerId;
 /** `person` is asked by Sara and joins. */
 const join = async (botId: string, person: Person, part: 'runs' | 'uses') => {
@@ -350,6 +351,42 @@ run('a Brick a team shares, in a real database', () => {
     await expect(leaveBrick(botId, omar.id, lina.uuid, false)).rejects.toMatchObject({ code: 'changed' });
   });
 
+  it('does what the card said about asking, whatever has changed since', async () => {
+    const botId = await newBrick();
+    await join(botId, omar, 'uses');
+    // The card said they are asked: still asked after someone made them run it
+    await changePart(botId, sara.id, omar.uuid, 'runs');
+    expect(await leaveBrick(botId, sara.id, omar.uuid, true, true)).toEqual({ asked: 'omar' });
+    expect(await holderOf(botId)).toBe(sara.id);
+    // The card said it goes to them now: refused when they would have to be asked
+    await changePart(botId, sara.id, omar.uuid, 'uses');
+    await expect(leaveBrick(botId, sara.id, omar.uuid, true, false)).rejects.toMatchObject({ code: 'changed' });
+    expect(await holderOf(botId)).toBe(sara.id);
+  });
+
+  it('never says kept, or turned down, once it has been taken over', async () => {
+    for (let round = 0; round < 8; round++) {
+      const botId = await newBrick(`Race ${round} ${tag}`);
+      // These are not part of the hour's count of Bricks a person makes, which a later test reaches
+      await prisma.bot.update({ where: { id: botId }, data: { createdAt: new Date(Date.now() - 2 * 3600_000) } });
+      await join(botId, omar, 'uses');
+      await leaveBrick(botId, sara.id, omar.uuid);
+      const [took, kept] = await Promise.allSettled([answerHandOver(botId, omar.id, true), keepHolding(botId, sara.id)]);
+      const holder = await holderOf(botId);
+      // Exactly one of the two yeses is true
+      expect(took.status === 'fulfilled').toBe(holder === omar.id);
+      expect(kept.status === 'fulfilled').toBe(holder === sara.id);
+    }
+  });
+
+  it('shows no invitation to someone the holder took off before they answered', async () => {
+    const botId = await newBrick();
+    await invite(botId, sara.id, { people: [{ uuid: omar.uuid, part: 'uses' }] });
+    await revokeMet(botId, sara.id, null);
+    expect((await sharedWithMe(omar.id)).invites.map((one) => one.id)).not.toContain(botId);
+    await expect(peopleView(botId, omar.id)).rejects.toMatchObject({ code: 'not_found' });
+  });
+
   it('refuses a Join for a part that is not the one shown, and a part change for a lapsed place', async () => {
     const botId = await newBrick();
     await invite(botId, sara.id, { people: [{ uuid: omar.uuid, part: 'uses' }] });
@@ -378,8 +415,11 @@ run('a Brick a team shares, in a real database', () => {
     expect((await dm(botId, omar))!.allowed).toBe(false);
     expect(await activeMember(botId, omar.id)).toBeNull();
     await expect(invite(botId, lina.id, { people: [{ uuid: omar.uuid, part: 'uses' }] })).rejects.toMatchObject({ code: 'taken_off' });
-    await invite(botId, sara.id, { people: [{ uuid: omar.uuid, part: 'runs' }] });
-    expect((await dm(botId, omar))!.allowed).toBe(true);
+    // Asked again with the part picked now, never back in as they were
+    await invite(botId, sara.id, { people: [{ uuid: omar.uuid, part: 'uses' }] });
+    expect((await dm(botId, omar))!.allowed).toBe(false);
+    await answerInvite(botId, omar.id, true, 'uses');
+    expect(await activeMember(botId, omar.id)).toEqual({ part: 'uses' });
 
     await revokeMet(botId, sara.id, null);
     expect((await dm(botId, omar))!.allowed).toBe(false);
@@ -503,9 +543,9 @@ run('a Brick a team shares, in a real database', () => {
     it('does not replace instructions the card did not show, and keeps their lines', async () => {
       const botId = await newBrick();
       await prisma.bot.update({ where: { id: botId }, data: { chatInstructions: 'Line one\nLine two' } });
-      const stale = await change(botId, sara, { brickId: botId, settings: { chatInstructions: 'New', instructionsWas: 'Line one' } });
+      const stale = await change(botId, sara, { brickId: botId, settings: { chatInstructions: 'New', instructionsSeen: seen('Line one') } });
       expect(stale.body.failed).toEqual([{ step: 'settings', code: 'changed' }]);
-      const fresh = await change(botId, sara, { brickId: botId, settings: { chatInstructions: 'New one\nNew two', instructionsWas: 'Line one\nLine two' } });
+      const fresh = await change(botId, sara, { brickId: botId, settings: { chatInstructions: 'New one\nNew two', instructionsSeen: seen('Line one\nLine two') } });
       expect(fresh.body.done).toEqual([{ step: 'settings' }]);
       expect((await prisma.bot.findUniqueOrThrow({ where: { id: botId } })).chatInstructions).toBe('New one\nNew two');
     });

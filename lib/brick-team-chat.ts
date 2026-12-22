@@ -123,7 +123,7 @@ export const teamChangeSchema = z
         description: chatBrickSchema.shape.description,
         chatInstructions: chatBrickSchema.shape.chatInstructions,
         /** What the card showed as being replaced. */
-        instructionsWas: z.string().max(20000).optional(),
+        instructionsSeen: z.string().regex(/^[0-9a-f]{64}$/).optional(),
         characterTextureId: z.enum(BRICK_LOOKS).optional(),
       })
       .strict()
@@ -132,7 +132,7 @@ export const teamChangeSchema = z
     parts: z.array(z.object({ uuid: personSchema, part: partSchema }).strict()).max(50).optional(),
     remove: z.array(personSchema).max(50).optional(),
     stopUniverses: z.array(z.string().uuid()).max(10).optional(),
-    leave: z.object({ handTo: personSchema.nullish(), holder: z.boolean().optional() }).strict().optional(),
+    leave: z.object({ handTo: personSchema.nullish(), holder: z.boolean().optional(), ask: z.boolean().optional() }).strict().optional(),
     /** The person asked to take it over says yes or no. */
     takeOver: z.boolean().optional(),
     /** The holder stays after all. */
@@ -202,7 +202,7 @@ export async function changeTeam(viaBotId: string, change: TeamChange): Promise<
   if (change.leave) {
     const step: TeamStep = { step: 'leave' };
     await attempt(step, async () => {
-      const { asked } = await leaveBrick(botId, asker, change.leave!.handTo, change.leave!.holder);
+      const { asked } = await leaveBrick(botId, asker, change.leave!.handTo, change.leave!.holder, change.leave!.ask);
       if (asked !== null) step.asked = asked;
     });
   }
