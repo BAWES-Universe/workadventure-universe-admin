@@ -400,7 +400,7 @@ export const INSTANT_LIMIT_LABELS: Record<keyof InstantLimits, { label: string; 
   maxRunsPerQuestion: { label: 'Most research runs for one question', hint: 'A Brick may try another research App when the first answer is thin; it stops here. Counts every run of one chat turn. Empty: no bound per question.', unit: 'count' },
   sentWaitMinutes: { label: 'Wait before looking up a run with no answer', hint: 'Minutes.', unit: 'minutes' },
   unclearWaitMinutes: { label: 'How long an unclear run is looked up for', hint: 'Minutes, from when it went out. After that it is closed on what is known and the person’s hold goes back.', unit: 'minutes' },
-  unreachableWaitMinutes: { label: 'How long to wait when Composio’s log cannot be reached', hint: 'Minutes, from when the run went out. After that the person’s hold is given back (they are never charged for it later), the cost is ours, and the Costs report says it was released unconfirmed.', unit: 'minutes' },
+  unreachableWaitMinutes: { label: 'How long to wait when Composio’s log cannot be reached', hint: 'Minutes, from when the run went out. After that the person’s hold is given back (they are never charged for it later), the cost is ours, and the Costs report says it was released unconfirmed. A run is never charged once it is a day old, whatever this says.', unit: 'minutes' },
   chargeWaitMinutes: { label: 'Wait for Composio’s charge', hint: 'Minutes. After that the top price stands as an estimate until the monthly check.', unit: 'minutes' },
   pauseWindowMinutes: { label: 'Failure window and wait before trying again', hint: 'Minutes of recent runs the failure check reads. After Instant stops itself, it waits this long, then tries again, and longer each time it has to stop again.', unit: 'minutes' },
 };
