@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { bannedSql, discoverListingSql, notHeldSql, type ListOptions } from '@/lib/discover';
-import { hasMakerTables, makerFields, publicCredit, type DiscoverCard, type Target } from '@/lib/discover-browse';
+import { coverLine, hasMakerTables, makerFields, publicCredit, type DiscoverCard, type Target } from '@/lib/discover-browse';
 import { notFound } from '@/lib/discover-http';
 
 // A save is private and can outlive a listing. Respect the direct opener's rules
@@ -91,10 +91,10 @@ export async function discoverStarred(options: Pick<ListOptions, 'limit' | 'afte
     SELECT s.kind, s."subjectId", s.version, s."listedAt", s.title, s."artifactKind",
       CASE WHEN s.kind = 'brick_template' THEN s.title ELSE ${publicCredit(Prisma.sql`s."botId"`, Prisma.sql`s."makerId"`, now)} END AS "brickName",
       ${profile.name} AS "makerName", ${profile.handle} AS "makerHandle",
-      COALESCE(listed.id, '') AS "listingId", listed."shelfId", TRUE AS starred
+      COALESCE(listed.id, '') AS "listingId", listed."shelfId", listed."firstThing", TRUE AS starred
     FROM saves s
     LEFT JOIN LATERAL (
-      SELECT l."id", sh."id" AS "shelfId" ${discoverListingSql(now)}
+      SELECT l."id", sh."id" AS "shelfId", ${coverLine(Prisma.sql`l."version_number"`)} AS "firstThing" ${discoverListingSql(now)}
         AND l."version_number" = s.version
         AND ((s.kind = 'artifact' AND i."artifact_id" = s."subjectId")
           OR (s.kind = 'brick_template' AND i."brick_template_id" = s."subjectId"))
