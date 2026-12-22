@@ -281,10 +281,13 @@ export interface JobSummary extends JobView {
   /** Orders paid, and orders still open, for this page. */
   paid: number;
   open: number;
+  /** Orders paid since the time asked about (the owner's start of day): real ones, and test ones apart. 0 when no time was asked about. */
+  paidSince: number;
+  testPaidSince: number;
 }
 
 /** The pages of this person's that take payments through an app of theirs, for the Apps screen. Only theirs. */
-export async function listPageJobs(ownerId: string, connectionId?: string): Promise<JobSummary[]> {
+export async function listPageJobs(ownerId: string, connectionId?: string, since?: Date): Promise<JobSummary[]> {
   const jobs = await prisma.appPageJob.findMany({
     where: { ownerId, ...(connectionId ? { connectionId } : {}) },
     include: { artifact: { select: { title: true } }, connection: { select: { name: true } } },
@@ -294,7 +297,10 @@ export async function listPageJobs(ownerId: string, connectionId?: string): Prom
   const ids = jobs.map((job) => job.id);
   const grouped = ids.length === 0 ? [] : await prisma.appPageOrder.groupBy({ by: ['jobId', 'status'], where: { jobId: { in: ids }, status: { in: ['paid', 'pending'] } }, _count: { _all: true } });
   const count = (jobId: string, status: string) => grouped.find((entry) => entry.jobId === jobId && entry.status === status)?._count._all ?? 0;
-  return jobs.map((job) => ({ ...jobView(job, job.connection.name), title: job.artifact.title, paid: count(job.id, 'paid'), open: count(job.id, 'pending') }));
+  // `mode` is what the owner's key said when the order was made: a test payment is never counted as money taken
+  const recent = ids.length === 0 || !since ? [] : await prisma.appPageOrder.groupBy({ by: ['jobId', 'mode'], where: { jobId: { in: ids }, status: 'paid', paidAt: { gte: since } }, _count: { _all: true } });
+  const taken = (jobId: string, test: boolean) => recent.filter((entry) => entry.jobId === jobId && (entry.mode === 'test') === test).reduce((sum, entry) => sum + entry._count._all, 0);
+  return jobs.map((job) => ({ ...jobView(job, job.connection.name), title: job.artifact.title, paid: count(job.id, 'paid'), open: count(job.id, 'pending'), paidSince: taken(job.id, false), testPaidSince: taken(job.id, true) }));
 }
 
 // ---- The visitor's side: one checkout ---------------------------------------------------------------------------

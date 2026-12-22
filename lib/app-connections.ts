@@ -339,6 +339,8 @@ export interface ConnectionView {
   switchedOff: boolean;
   /** The Bricks of this person that use it, each with what it may do (the four headings) and whether other people can ask it for a job of this app. */
   bricks: { botId: string; botName: string; serverId: string; enabled: boolean; headings: Headings; shared: boolean }[];
+  /** How many of this person's pages take payments through it now (stopped ones are not counted). */
+  pages: number;
 }
 
 export interface Headings {
@@ -365,7 +367,7 @@ export function connectedState(connection: AppConnection): { connected: boolean;
   }
 }
 
-type ConnectionWithGrants = AppConnection & { grants: (BotMcpServer & { bot: { id: string; name: string; deletedAt: Date | null; roomId: string | null }; share: { id: string } | null })[] };
+type ConnectionWithGrants = AppConnection & { _count: { pageJobs: number }; grants: (BotMcpServer & { bot: { id: string; name: string; deletedAt: Date | null; roomId: string | null }; share: { id: string } | null })[] };
 
 function toView(connection: ConnectionWithGrants, off: ReadonlySet<string> = new Set()): ConnectionView {
   const state = connectedState(connection);
@@ -385,6 +387,7 @@ function toView(connection: ConnectionWithGrants, off: ReadonlySet<string> = new
     lendable: isAppLendable(connection),
     shareable: isAppShareable(connection),
     switchedOff: !!connection.providerToolkit && off.has(connection.providerToolkit),
+    pages: connection._count.pageJobs,
     bricks: connection.grants
       // A Brick that waits deleted for Undo uses nothing and is not listed; a room bot that uses it through a lend is listed under "Lent to"
       .filter((grant) => grant.bot.deletedAt === null && grant.bot.roomId === null)
@@ -406,7 +409,10 @@ export async function confirmIfPending<T extends AppConnection>(row: T): Promise
   return confirmedAt ? { ...row, providerConfirmedAt: confirmedAt } : row;
 }
 
-const GRANTS = { grants: { include: { bot: { select: { id: true, name: true, deletedAt: true, roomId: true } }, share: { select: { id: true } } }, orderBy: { createdAt: 'asc' as const } } };
+const GRANTS = {
+  grants: { include: { bot: { select: { id: true, name: true, deletedAt: true, roomId: true } }, share: { select: { id: true } } }, orderBy: { createdAt: 'asc' as const } },
+  _count: { select: { pageJobs: { where: { status: 'active' } } } },
+};
 
 /** Every app the person connected, oldest first, with the Bricks of theirs that use each. Only theirs. */
 export async function listConnections(ownerId: string): Promise<ConnectionView[]> {
