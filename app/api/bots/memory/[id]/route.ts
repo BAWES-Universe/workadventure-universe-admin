@@ -59,7 +59,7 @@ export async function GET(
     const rows = await prisma.botsMemory.findMany({
       where,
       orderBy: { updatedAt: 'desc' },
-      include: { user: { select: { uuid: true } } },
+      include: { user: { select: { uuid: true, email: true } } },
     });
 
     const restored = rows.map((row) => {
@@ -83,10 +83,26 @@ export async function GET(
     });
 
     // What a person forgot stays gone, also in a row that was restored with it still in (game #2003)
-    const kept = await withoutForgottenFor(botId, restored);
-    // An account whose own id is an email is saved under the guest id made from it (#505), but the bot server names that
-    // person by their own id in a direct message: hand it back to the bot server alone, so it finds what it saved
-    const named = new Map(rows.flatMap((row) => (row.user && storedPlayerId(row.user.uuid) === row.userUuid && row.user.uuid !== row.userUuid ? [[row.userUuid, row.user.uuid] as const] : [])));
+    // The bot server gets one row for each person, the newest: the release before this one may have saved somebody under
+    // their email again while this one was going out (#505)
+    const seen = new Set<string>();
+    const theirs = !isServiceToken
+      ? restored
+      : restored.flatMap((memory) => {
+          const userUuid = storedPlayerId(memory.userUuid);
+          if (seen.has(userUuid)) return [];
+          seen.add(userUuid);
+          return [{ ...memory, userUuid }];
+        });
+    const kept = await withoutForgottenFor(botId, theirs);
+    // A bot server from before #505 looks an account up by the address or own id it knows them by: hand that back to the
+    // bot server alone, so it still finds what it saved and does not write a fresh memory over it
+    const named = new Map(
+      rows.flatMap((row) => {
+        const known = [row.user?.email, row.user?.uuid].find((ref) => ref && ref !== row.userUuid && storedPlayerId(ref) === row.userUuid);
+        return known ? [[row.userUuid, known] as const] : [];
+      }),
+    );
     const memories = isServiceToken ? kept.map((memory) => ({ ...memory, userUuid: named.get(memory.userUuid) ?? memory.userUuid })) : kept;
 
     return NextResponse.json(
@@ -287,8 +303,8 @@ export async function POST(
           // Always store userUuid (even for guests with no match)
           // This allows us to track ephemeral guest sessions
           // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
-          const saved = await saveMemoryRow(botId, userUuid, memoryData, (tx, clean) =>
-            tx.botsMemory.upsert({
+          const saved = await saveMemoryRow(botId, userUuid, memoryData, async (tx, clean) => {
+            const row = await tx.botsMemory.upsert({
               where: {
                 botId_userUuid: {
                   botId: botId,
@@ -314,8 +330,12 @@ export async function POST(
                 emotions: emotions || null,
                 lastEmotionUpdate: lastEmotionUpdate ? new Date(lastEmotionUpdate) : null,
               },
-            }),
-          );
+            });
+            // A row the release before this one saved under their email while this one was going out: what was just
+            // written takes its place
+            if (clean && sentAs !== userUuid) await tx.botsMemory.deleteMany({ where: { botId, userUuid: sentAs } });
+            return row;
+          });
           // Purged while this save was running: nothing was written, and nothing more is
           if (saved === null) break;
           written.push(userUuid);
@@ -462,6 +482,14 @@ export async function POST(
 
     // Only when someone asked the bot to forget: the people to drop from what it keeps in memory.
     const forget = forgetNotice(forgetting);
+    // A bot server from before #505 knows some people by their email, so a Forget names them that way too
+    if (forget) {
+      for (const memory of sent) {
+        if (memory.sentAs === memory.userUuid || !forgetting.userUuids.has(memory.userUuid)) continue;
+        forget.userUuids = [...forget.userUuids, memory.sentAs];
+        forget.rows = [...forget.rows, ...forget.rows.filter((row) => row.userUuid === memory.userUuid).map((row) => ({ ...row, userUuid: memory.sentAs }))];
+      }
+    }
     const forgetItems = await takeItemForgets(botId);
     return NextResponse.json(
       {

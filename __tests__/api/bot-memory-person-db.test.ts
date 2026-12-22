@@ -24,6 +24,7 @@ import { POST as forgetMine } from '@/app/api/bots/[id]/my-memory/forget/route';
 import { GET as readSaved, POST as save } from '@/app/api/bots/memory/[id]/route';
 import { POST as forgetByKey } from '@/app/api/bots/memory/[id]/items/route';
 import { POST as reportDropped } from '@/app/api/bots/memory/[id]/forgotten/route';
+import { POST as startChat } from '@/app/api/bots/[id]/conversations/route';
 import { GET as privacy } from '@/app/api/bots/[id]/privacy/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -259,6 +260,31 @@ run('what a bot remembers about a person (real database)', () => {
     const ids = ((await read.json()) as { memories: { userUuid: string }[] }).memories.map((memory) => memory.userUuid);
     expect(ids).toContain(own);
     expect(ids).not.toContain(storedPlayerId(own));
+  });
+
+  it('moves what the release before saved under an email while this one was going out, on the next save and chat', async () => {
+    const email = `stray-${tag}@example.test`;
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf() } });
+    await prisma.botsConversation.create({ data: { botId: melodyId, userUuid: email, messages: [], messageCount: 0, startedAt: new Date('2026-12-01'), endedAt: new Date('2026-12-01') } });
+    await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: email, isGuest: true, memories: memoryOf() }] }), params(melodyId));
+    // The save is answered before it is written
+    for (let tries = 0; tries < 100 && (await rows(melodyId, email)); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await rows(melodyId, email)).toBeNull();
+    expect(await rows(melodyId, storedPlayerId(email))).not.toBeNull();
+    const started = await startChat(asBotServer(`/api/bots/${melodyId}/conversations`, { userUuid: email, isGuest: true, messages: [], startedAt: Date.now() }), params(melodyId));
+    expect(started.status).toBeLessThan(300);
+    const chats = await prisma.botsConversation.findMany({ where: { botId: melodyId, userUuid: { in: [email, storedPlayerId(email)] } } });
+    expect(chats.map((chat) => chat.userUuid)).toEqual([storedPlayerId(email), storedPlayerId(email)]);
+  });
+
+  it('gives the bot server one row for a person the release before saved under their email again, the newest, under that address', async () => {
+    const email = `again-${tag}@example.test`;
+    const user = await prisma.user.create({ data: { uuid: `sub-again-${tag}`, email, name: 'Again', isGuest: false } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: storedPlayerId(email), userId: user.id, isGuest: false, memories: { ...memoryOf(), userName: 'older' }, updatedAt: new Date('2026-12-01') } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, userId: user.id, isGuest: false, memories: { ...memoryOf(), userName: 'newer' } } });
+    const read = await readSaved(asBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
+    const mine = ((await read.json()) as { memories: { userUuid: string; memories: { userName: string } }[] }).memories.filter((memory) => memory.userUuid === email || memory.userUuid === storedPlayerId(email));
+    expect(mine.map((memory) => [memory.userUuid, memory.memories.userName])).toEqual([[email, 'newer']]);
   });
 
   it('keeps the Forget for every name the bot server may know her by, not only for a row that holds the thing', async () => {

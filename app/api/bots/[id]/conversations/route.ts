@@ -129,6 +129,16 @@ export async function POST(
     // Saved under an id that is never their email (#505); the account above was found with the id as sent
     const savedAs = storedPlayerId(userUuid);
 
+    // Chats the release before this one saved under their email while this one was going out move to the saved id,
+    // closed where they started if still open, so two are never open for one person (#505)
+    if (savedAs !== userUuid) {
+      try {
+        await prisma.$executeRaw`UPDATE "bots_conversations_recent" SET "user_uuid" = ${savedAs}, "ended_at" = CASE WHEN "ended_at" = "started_at" THEN "started_at" + interval '1 millisecond' ELSE "ended_at" END WHERE "bot_id" = ${botId} AND "user_uuid" = ${userUuid}`;
+      } catch (error) {
+        console.error('Error moving an earlier chat to the saved id:', error instanceof Error ? error.message : 'unknown');
+      }
+    }
+
     // Prepare timestamps
     const conversationStartedAt = new Date(startedAt);
     const conversationEndedAt = endedAt ? new Date(endedAt) : conversationStartedAt; // Active: ended_at = started_at

@@ -10,6 +10,7 @@ import { createThrowaway, deploy, dropThrowaway, manifest, stage, type Throwaway
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const MINE = '20261222120000_bot_rows_without_email';
 const hex = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 32);
+const ANA = `unverified-${hex('ana@example.com')}`;
 
 run('bot rows without email ids', () => {
   let db: Throwaway;
@@ -28,6 +29,10 @@ run('bot rows without email ids', () => {
         ('b1', 'ana@example.com', 'u-ana', '{"n":1}', '2026-10-01'),
         ('b2', 'ana@example.com', NULL, '{"n":"older"}', '2026-10-01'),
         ('b2', 'sub-ana', 'u-ana', '{"n":"current"}', '2026-12-01'),
+        ('b5', '${ANA}', 'u-ana', '{"n":"older"}', '2026-09-01'),
+        ('b5', 'ana@example.com', NULL, '{"n":"newer"}', '2026-10-01'),
+        ('b6', '${ANA}', 'u-ana', '{"n":"newer"}', '2026-11-01'),
+        ('b6', 'ana@example.com', NULL, '{"n":"older"}', '2026-10-01'),
         ('b1', 'bo@example.com', 'u-bo', '{}', now()),
         ('b3', 'cy@old.example.com', NULL, '{}', now()),
         ('b1', 'nobody@example.com', NULL, '{}', now()),
@@ -40,7 +45,7 @@ run('bot rows without email ids', () => {
         ('b4', 'ana@example.com', '[]', '2026-10-05 10:00', '2026-10-05 10:00', 0);
       INSERT INTO bot_memory_item_forgets (id, bot_id, user_uuid, item_key, kind, created_at) VALUES
         ('f1', 'b1', 'ana@example.com', 'k1', 'fact', '2026-11-02'),
-        ('f2', 'b1', 'sub-ana', 'k1', 'fact', '2026-11-01'),
+        ('f2', 'b1', '${ANA}', 'k1', 'fact', '2026-11-01'),
         ('f3', 'b1', 'ana@example.com', 'k2', 'name', '2026-11-03');
       INSERT INTO bot_memory_forgets (id, bot_id, user_uuid) VALUES ('w1', 'b1', 'ana@example.com'), ('w2', 'b1', NULL);
     `);
@@ -69,25 +74,34 @@ run('bot rows without email ids', () => {
     expect(left).toEqual([]);
   });
 
-  it('gives an account’s rows the account id, keeping an older memory row beside the one in use', async () => {
-    expect(await rows(`SELECT bot_id, user_uuid, user_id, memories->>'n' AS n FROM bots_memory WHERE user_id = 'u-ana' ORDER BY bot_id, user_uuid`)).toEqual([
-      { bot_id: 'b1', user_uuid: 'sub-ana', user_id: 'u-ana', n: '1' },
-      { bot_id: 'b2', user_uuid: `earlier-${hex('ana@example.com')}`, user_id: 'u-ana', n: 'older' },
+  it('gives each row the guest id made from its address, which is what the bot server matches it by', async () => {
+    expect(await rows(`SELECT bot_id, user_uuid, user_id, memories->>'n' AS n FROM bots_memory WHERE bot_id IN ('b1', 'b2') AND user_id = 'u-ana' ORDER BY bot_id, user_uuid`)).toEqual([
+      { bot_id: 'b1', user_uuid: ANA, user_id: 'u-ana', n: '1' },
       { bot_id: 'b2', user_uuid: 'sub-ana', user_id: 'u-ana', n: 'current' },
+      { bot_id: 'b2', user_uuid: ANA, user_id: 'u-ana', n: 'older' },
     ]);
   });
 
-  it('uses the guest id where there is no account id to move to, and leaves other ids alone', async () => {
+  it('keeps the newer memory in use where one is already under the new id, and the older one beside it', async () => {
+    expect(await rows(`SELECT bot_id, user_uuid, user_id, memories->>'n' AS n FROM bots_memory WHERE bot_id IN ('b5', 'b6') ORDER BY bot_id, user_uuid`)).toEqual([
+      { bot_id: 'b5', user_uuid: `earlier-${hex('ana@example.com')}`, user_id: 'u-ana', n: 'older' },
+      { bot_id: 'b5', user_uuid: ANA, user_id: 'u-ana', n: 'newer' },
+      { bot_id: 'b6', user_uuid: `earlier-${hex('ana@example.com')}`, user_id: 'u-ana', n: 'older' },
+      { bot_id: 'b6', user_uuid: ANA, user_id: 'u-ana', n: 'newer' },
+    ]);
+  });
+
+  it('leaves other ids alone', async () => {
     const ids = (await rows(`SELECT user_uuid FROM bots_memory WHERE bot_id = 'b1' ORDER BY user_uuid`)).map((row) => row.user_uuid);
-    expect(ids).toEqual(['guest-1', 'sub-ana', `unverified-${hex('bo@example.com')}`, `unverified-${hex('nobody@example.com')}`].sort());
+    expect(ids).toEqual(['guest-1', ANA, `unverified-${hex('bo@example.com')}`, `unverified-${hex('nobody@example.com')}`].sort());
     expect(await rows(`SELECT user_uuid FROM bots_conversations_recent WHERE user_uuid LIKE '@%'`)).toEqual([{ user_uuid: '@ana:matrix.example.com' }]);
   });
 
   it('keeps every chat, closing the ones that were open under an email', async () => {
-    expect(await rows(`SELECT bot_id, ended_at = started_at AS open, user_id FROM bots_conversations_recent WHERE user_uuid = 'sub-ana' ORDER BY started_at`)).toEqual([
-      { bot_id: 'b1', open: false, user_id: 'u-ana' },
-      { bot_id: 'b4', open: false, user_id: 'u-ana' },
-      { bot_id: 'b1', open: true, user_id: null },
+    expect(await rows(`SELECT bot_id, user_uuid = 'sub-ana' AS account, ended_at = started_at AS open, user_id FROM bots_conversations_recent WHERE user_uuid IN ('sub-ana', '${ANA}') ORDER BY started_at`)).toEqual([
+      { bot_id: 'b1', account: false, open: false, user_id: 'u-ana' },
+      { bot_id: 'b4', account: false, open: false, user_id: 'u-ana' },
+      { bot_id: 'b1', account: true, open: true, user_id: null },
     ]);
   });
 
@@ -97,18 +111,18 @@ run('bot rows without email ids', () => {
 
   it('keeps every Forget, the newer where both ids had one', async () => {
     expect(await rows(`SELECT user_uuid, item_key, to_char(created_at, 'MM-DD') AS day FROM bot_memory_item_forgets ORDER BY item_key`)).toEqual([
-      { user_uuid: 'sub-ana', item_key: 'k1', day: '11-02' },
-      { user_uuid: 'sub-ana', item_key: 'k2', day: '11-03' },
+      { user_uuid: ANA, item_key: 'k1', day: '11-02' },
+      { user_uuid: ANA, item_key: 'k2', day: '11-03' },
     ]);
     expect(await rows(`SELECT id, user_uuid FROM bot_memory_forgets ORDER BY id`)).toEqual([
-      { id: 'w1', user_uuid: 'sub-ana' },
+      { id: 'w1', user_uuid: ANA },
       { id: 'w2', user_uuid: null },
     ]);
   });
 
   it('moves who a file is from and who saw it, in the same order', async () => {
     expect(await rows(`SELECT id, person_ref, seen_by FROM bot_files ORDER BY id`)).toEqual([
-      { id: 'file-1', person_ref: 'sub-ana', seen_by: ['guest-1', 'sub-ana', `unverified-${hex('nobody@example.com')}`] },
+      { id: 'file-1', person_ref: ANA, seen_by: ['guest-1', ANA, `unverified-${hex('nobody@example.com')}`] },
       { id: 'file-2', person_ref: 'guest-1', seen_by: [] },
     ]);
   });

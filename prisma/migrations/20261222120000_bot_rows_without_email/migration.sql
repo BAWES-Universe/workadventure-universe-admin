@@ -1,7 +1,7 @@
--- A signed-in person's email was their id on a Brick's saved chats, memory and files (#505). Moves what is saved to an id that
--- is not an email: the account's own (users.uuid, which the game names a signed-in player by), or, with no account to move to,
--- the guest id the bot server now gives a sign-in the game could not check ("unverified-" and the first 32 hex of sha256,
--- as app/api/room/access makes it). Nothing is deleted except a Forget that is now kept under the new id.
+-- A signed-in person's email was their id on a Brick's saved chats, memory and files (#505). Moves what is saved to the guest
+-- id made from that address ("unverified-" and the first 32 hex of sha256, as app/api/room/access makes it). The routes and
+-- the bot server make the same id from the same address, so whoever found a record by their email still finds it, and a
+-- Forget still names them. Nothing is deleted except a Forget that is now kept under the new id.
 BEGIN;
 
 -- Saves made while this runs wait for it, so none can take a new id between the check and the move. Reads go on. In the order
@@ -13,8 +13,7 @@ CREATE TEMPORARY TABLE "bot_email_ids" ("email" text PRIMARY KEY, "id" text NOT 
 
 INSERT INTO "bot_email_ids" ("email", "id", "user_id", "earlier_id")
 SELECT e."email",
-       CASE WHEN u."uuid" IS NOT NULL AND u."uuid" !~ '^[^@[:space:]]+@[^@[:space:]]+$' THEN u."uuid"
-            ELSE 'unverified-' || left(encode(sha256(convert_to(e."email", 'UTF8')), 'hex'), 32) END,
+       'unverified-' || left(encode(sha256(convert_to(e."email", 'UTF8')), 'hex'), 32),
        u."id",
        'earlier-' || left(encode(sha256(convert_to(e."email", 'UTF8')), 'hex'), 32)
 FROM (
@@ -27,7 +26,7 @@ FROM (
 ) e
 -- The account with this address, or the one still named by it though its address has changed since
 LEFT JOIN LATERAL (
-  SELECT "id", "uuid" FROM "users" WHERE "email" = e."email" OR "uuid" = e."email" ORDER BY ("email" = e."email") DESC NULLS LAST LIMIT 1
+  SELECT "id" FROM "users" WHERE "email" = e."email" OR "uuid" = e."email" ORDER BY ("email" = e."email") DESC NULLS LAST LIMIT 1
 ) u ON true
 WHERE e."email" ~ '^[^@[:space:]]+@[^@[:space:]]+$';
 
@@ -40,8 +39,12 @@ WHERE c."user_uuid" = e."email" AND c."ended_at" = c."started_at";
 UPDATE "bots_conversations_recent" c SET "user_uuid" = e."id", "user_id" = COALESCE(c."user_id", e."user_id")
 FROM "bot_email_ids" e WHERE c."user_uuid" = e."email";
 
--- Where the person already has a memory row under the new id, that one stays in use. The older one is kept beside it, still
--- theirs to see and forget (user_id), under an id no bot looks up.
+-- Where the person already has a memory row under the new id, the newer of the two stays in use. The older one is kept beside
+-- it, still theirs to see and forget (user_id), under an id no bot looks up.
+UPDATE "bots_memory" k SET "user_uuid" = e."earlier_id", "user_id" = COALESCE(k."user_id", e."user_id")
+FROM "bot_email_ids" e, "bots_memory" m
+WHERE k."user_uuid" = e."id" AND m."bot_id" = k."bot_id" AND m."user_uuid" = e."email" AND m."updated_at" > k."updated_at";
+
 UPDATE "bots_memory" m SET "user_uuid" = e."earlier_id", "user_id" = COALESCE(m."user_id", e."user_id")
 FROM "bot_email_ids" e
 WHERE m."user_uuid" = e."email" AND EXISTS (SELECT 1 FROM "bots_memory" k WHERE k."bot_id" = m."bot_id" AND k."user_uuid" = e."id");
