@@ -80,12 +80,13 @@ export async function forwardOwnLink(input: z.infer<typeof linkInput>) {
   const row = effectiveServer(grant);
   const policy = await orbitPolicy(row);
   if (!policy.authRevision || input.authRevision !== policy.authRevision) return null;
-  if (grant.bot.roomId === null) {
-    const selected = await selectionForBrick(botId);
-    if (!selected?.routes.some(r => r.serverId === serverId && r.selected && !r.failure)) return null;
-  }
   const tool = message.params?.name;
   const execution = message.method === 'tools/call';
+  if (grant.bot.roomId === null) {
+    const selected = await selectionForBrick(botId);
+    // An App that once gave no answer is still looked at: that is how it is seen working again. Nothing is run on it meanwhile.
+    if (!selected?.routes.some(r => r.serverId === serverId && r.selected && (!r.failure || (!execution && r.failure === 'offline')))) return null;
+  }
   if (execution && (!callId || typeof tool !== 'string' || message.id === undefined
       || (policy.lookOnly !== 'off' && !policy.readTools?.includes(tool)))) return null;
   const approved = await assertApprovedAddress(target(row),row);

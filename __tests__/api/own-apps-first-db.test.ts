@@ -87,6 +87,30 @@ run('a person’s own copy of an App comes first, in a real database', () => {
       expect(changed.policyRevision).toBeGreaterThan(later.policyRevision);
     });
 
+    it('keeps what was decided when an App connected before the release is first read through Orbit, and only then', async () => {
+      const serverId = await ownApp();
+      const { connectionId } = await prisma.botMcpServer.findUniqueOrThrow({ where: { id: serverId } });
+      // What the address checks' migration writes for an App that was already connected, and its tools as confirmed before it
+      await prisma.$executeRaw`INSERT INTO app_address_approvals (id, connection_id, approval, approved_at)
+        VALUES (${'before:' + connectionId}, ${connectionId}, '{"legacy":true}'::jsonb, now())`;
+      await prisma.botMcpServer.update({ where: { id: serverId }, data: { legacyText: false } });
+      await prisma.botMcpTool.create({ data: { serverId, name: 'notes', description: 'Reads notes', fingerprint: 'old', heading: 'looksUp', confirmedById: sara, confirmedAt: new Date() } });
+      await prisma.botMcpTool.create({ data: { serverId, name: 'send', description: 'Sends', fingerprint: 'old2', heading: 'looksUp', confirmedById: sara, confirmedAt: new Date() } });
+      const first = await syncCatalog(saraBrick, serverId, { tools: [
+        { name: 'notes', description: 'Reads notes', fingerprint: 'new' },
+        { name: 'send', description: 'Sends and deletes', fingerprint: 'new2' },
+      ] });
+      expect(first.changed).toEqual([]);
+      const tools = Object.fromEntries(first.tools.map((entry) => [entry.name, entry]));
+      expect(tools.notes).toMatchObject({ heading: 'looksUp', confirmedBy: { name: 'sara' } });
+      // Its description changed too: treated as a changed tool, never looser than before
+      expect(tools.send).toMatchObject({ heading: 'deletesOrSends' });
+      expect((await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: 'notes' } })).fingerprint).toBe('new');
+      // Every later list is compared by fingerprint again
+      const later = await syncCatalog(saraBrick, serverId, { tools: [{ name: 'notes', description: 'Reads notes', fingerprint: 'newer' }] });
+      expect(later.tools[0]).toMatchObject({ heading: 'deletesOrSends' });
+    });
+
     it('never touches what a person decided: a tool they moved keeps their heading through later reads', async () => {
       const serverId = await ownApp();
       const synced = await syncCatalog(saraBrick, serverId, { tools: [tool('crawl', 'f1', 'looksUp')] });
