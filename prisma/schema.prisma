@@ -519,8 +519,7 @@ model Universe {
   libraryShelves LibraryShelf[]
   ownershipOffer OwnershipOffer?
 
-  brickMembers BrickMember[]
-  brickTeams   BrickTeam[]
+  brickTeams BrickTeam[]
   @@map("universes")
 }
 
@@ -1042,6 +1041,8 @@ model Bot {
   behaviorType        String   @default("idle") @map("behavior_type") @db.VarChar(20)
   behaviorConfig      Json     @default("{}") @map("behavior_config")
   chatInstructions    String?  @map("chat_instructions")
+  // Set once, the first time anyone else is in a Brick, and never cleared: from then on its holder's Apps ask first
+  sharedAt            DateTime? @map("shared_at")
   movementInstructions String?  @map("movement_instructions")
   aiProviderRef       String?  @map("ai_provider_ref") @db.VarChar(100)
   // The model the bot replies with when it runs on a person's own key (#575): one of that key's models, and one its lend
@@ -1165,11 +1166,13 @@ model BrickMember {
   invitedAt   DateTime  @default(now()) @map("invited_at")
   joinedAt    DateTime? @map("joined_at")
   endedAt     DateTime? @map("ended_at")
+  // The holder is leaving and asked this person, who only uses it, to take it over
+  handOverAt  DateTime? @map("hand_over_at")
 
-  bot       Bot       @relation(fields: [botId], references: [id], onDelete: Cascade)
-  user      User      @relation("BrickMemberOf", fields: [userId], references: [id], onDelete: Cascade)
-  invitedBy User?     @relation("BrickInvitedBy", fields: [invitedById], references: [id], onDelete: SetNull)
-  universe  Universe? @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  // `universeId` has no relation on purpose: a deleted universe must not erase that the person was in the Brick
+  bot       Bot   @relation(fields: [botId], references: [id], onDelete: Cascade)
+  user      User  @relation("BrickMemberOf", fields: [userId], references: [id], onDelete: Cascade)
+  invitedBy User? @relation("BrickInvitedBy", fields: [invitedById], references: [id], onDelete: SetNull)
 
   @@id([botId, userId])
   @@index([userId, state])

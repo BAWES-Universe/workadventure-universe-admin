@@ -1,5 +1,8 @@
 -- A Brick a team shares, step 1: the people a Brick is shared with (two parts) and the universes everyone of which may join.
--- Two new tables, nothing existing changes.
+-- Two new tables, and one new empty column on bots. Nothing existing changes.
+
+-- AlterTable
+ALTER TABLE "bots" ADD COLUMN "shared_at" TIMESTAMP(3);
 
 -- CreateTable
 CREATE TABLE "brick_members" (
@@ -12,6 +15,7 @@ CREATE TABLE "brick_members" (
     "invited_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "joined_at" TIMESTAMP(3),
     "ended_at" TIMESTAMP(3),
+    "hand_over_at" TIMESTAMP(3),
 
     CONSTRAINT "brick_members_pkey" PRIMARY KEY ("bot_id","user_id")
 );
@@ -43,9 +47,6 @@ ALTER TABLE "brick_members" ADD CONSTRAINT "brick_members_user_id_fkey" FOREIGN 
 
 -- AddForeignKey
 ALTER TABLE "brick_members" ADD CONSTRAINT "brick_members_invited_by_id_fkey" FOREIGN KEY ("invited_by_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
-
--- AddForeignKey
-ALTER TABLE "brick_members" ADD CONSTRAINT "brick_members_universe_id_fkey" FOREIGN KEY ("universe_id") REFERENCES "universes"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "brick_teams" ADD CONSTRAINT "brick_teams_bot_id_fkey" FOREIGN KEY ("bot_id") REFERENCES "bots"("id") ON DELETE CASCADE ON UPDATE CASCADE;

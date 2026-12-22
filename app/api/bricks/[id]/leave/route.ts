@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { leaveBrick } from '@/lib/brick-people';
+import { keepHolding, leaveBrick } from '@/lib/brick-people';
 import { bodyOf, peopleRoute } from '@/lib/brick-people-api';
 import { corsHeaders } from '@/lib/cors';
 
@@ -11,14 +11,23 @@ export async function OPTIONS(request: NextRequest) {
 }
 
 /**
- * POST /api/bricks/:id/leave { handTo? }
+ * POST /api/bricks/:id/leave { handTo?, holder? }
  * The person leaves the Brick. When they are its holder it is handed on: to `handTo` (someone in it), else to whoever has
- * run it longest; 409 `needs_successor` when nobody else runs it and nobody was named.
+ * run it longest; 409 `needs_successor` when nobody else runs it and nobody was named. A `handTo` who only uses it is asked
+ * first: the answer names them as `asked` and the holder stays until they say yes. `holder` is what the card took the
+ * person for: 409 `changed` when that is no longer so.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   return peopleRoute(request, async (userId) => {
-    const { handTo } = await bodyOf(request, z.object({ handTo: z.string().min(1).max(100).nullish() }).strict());
-    await leaveBrick(id, userId, handTo);
+    const { handTo, holder } = await bodyOf(request, z.object({ handTo: z.string().min(1).max(100).nullish(), holder: z.boolean().optional() }).strict());
+    const { asked } = await leaveBrick(id, userId, handTo, holder);
+    return { ok: true, asked };
   });
+}
+
+/** DELETE /api/bricks/:id/leave: the holder stays after all, and takes the question back. */
+export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  return peopleRoute(request, (userId) => keepHolding(id, userId));
 }

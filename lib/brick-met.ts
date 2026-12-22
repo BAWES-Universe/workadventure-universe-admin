@@ -131,6 +131,11 @@ export async function revokeMet(brickId: string, ownerId: string, personId: stri
     });
     return 1;
   }
+  // Everyone includes the people it is shared with, met or not: each gets a row to be taken off in
+  const members = await prisma.brickMember.findMany({ where: { botId: brickId, state: { in: ['joined', 'invited'] } }, select: { userId: true } });
+  if (members.length > 0) {
+    await prisma.brickMet.createMany({ data: members.map(({ userId }) => ({ botId: brickId, userId, roomId: null, metAt: null, lastMetAt: null })), skipDuplicates: true });
+  }
   return (await prisma.brickMet.updateMany({ where: { botId: brickId, revokedAt: null }, data: { revokedAt: now } })).count;
 }
 

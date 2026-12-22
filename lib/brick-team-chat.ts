@@ -4,11 +4,13 @@ import { ownsBrick } from '@/lib/brick';
 import { chatBrickSchema, makeBrickFromChat, BRICK_LOOKS } from '@/lib/brick-make';
 import {
   activeMember,
+  answerHandOver,
   BrickPeopleError,
   candidates,
   changePart,
   changeSettings,
   invite,
+  keepHolding,
   leaveBrick,
   peopleView,
   readSettings,
@@ -28,16 +30,17 @@ import { findUserByIdentifier } from '@/lib/user-identifier';
 
 /**
  * The person writing to Brick `viaBotId`, when that chat is theirs to ask it from: their own Brick, or one shared with
- * them that they are in. Null for a guest and for anyone else.
+ * them that they are in. Null for a guest and for anyone else. `holds` says it is their own: only then does it hear of
+ * their other Bricks. A Brick someone else holds is told of itself and nothing more, so their Bricks stay private.
  */
-async function askerThrough(viaBotId: string, userId: string): Promise<string | null> {
+async function askerThrough(viaBotId: string, userId: string): Promise<{ id: string; holds: boolean } | null> {
   const [via, person] = await Promise.all([
     prisma.bot.findUnique({ where: { id: viaBotId }, select: { roomId: true, ownerId: true, deletedAt: true } }),
     findUserByIdentifier(userId),
   ]);
   if (!via || !person || person.isGuest) return null;
-  if (ownsBrick(via, person.id)) return person.id;
-  return (await activeMember(viaBotId, person.id)) ? person.id : null;
+  if (ownsBrick(via, person.id)) return { id: person.id, holds: true };
+  return (await activeMember(viaBotId, person.id)) ? { id: person.id, holds: false } : null;
 }
 
 export interface TeamBrick {
@@ -57,23 +60,31 @@ export interface TeamRead {
     description: string | null;
     chatInstructions: string | null;
     characterTextureId: string | null;
-    people: { uuid: string; name: string; part: 'runs' | 'uses'; holder: boolean; you: boolean; invited: boolean }[];
+    people: { uuid: string; name: string; part: 'runs' | 'uses'; holder: boolean; you: boolean; invited: boolean; askedToHold: boolean }[];
     teams: { universeId: string; name: string }[];
   };
   /** Who could be added whose name holds `find`, and the universes "everyone in" can name. */
-  found?: { people: { uuid: string; name: string; friend: boolean; universe: string | null }[]; universes: { universeId: string; name: string }[] };
+  found?: { people: { uuid: string; name: string; friend: boolean; universe: string | null }[]; universes: { universeId: string; name: string }[]; more: boolean };
 }
 
 export async function readTeam(viaBotId: string, userId: string, brickId: string | null, find: string | null): Promise<TeamRead | null> {
-  const asker = await askerThrough(viaBotId, userId);
-  if (!asker) return null;
+  const through = await askerThrough(viaBotId, userId);
+  if (!through) return null;
+  const asker = through.id;
   const [own, mine] = await Promise.all([
     prisma.bot.findMany({ where: { ownerId: asker, roomId: null, deletedAt: null }, select: { id: true, name: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }),
     sharedWithMe(asker),
   ]);
   const read: TeamRead = {
-    bricks: [...own.map((bot) => ({ id: bot.id, name: bot.name, you: 'holder' as const })), ...mine.shared.map((brick) => ({ id: brick.id, name: brick.name, you: brick.part }))],
+    bricks: [...own.map((bot) => ({ id: bot.id, name: bot.name, you: 'holder' as const })), ...mine.shared.map((brick) => ({ id: brick.id, name: brick.name, you: brick.part }))].filter(
+      (brick) => through.holds || brick.id === viaBotId,
+    ),
   };
+  if (!through.holds) {
+    // Nothing about another Brick, and no name search for one still to be made
+    if (brickId && brickId !== viaBotId) return read;
+    if (!brickId) find = null;
+  }
   const standing = brickId ? await standingOf(brickId, asker) : null;
   if (brickId && standing) {
     const view = await peopleView(brickId, asker);
@@ -85,14 +96,14 @@ export async function readTeam(viaBotId: string, userId: string, brickId: string
       description: view.brick.description,
       chatInstructions: settings?.chatInstructions ?? null,
       characterTextureId: view.brick.characterTextureId,
-      people: view.people.map(({ uuid, name, part, holder, you, invited }) => ({ uuid, name: name ?? '', part, holder, you, invited })),
+      people: view.people.map(({ uuid, name, part, holder, you, invited, askedToHold }) => ({ uuid, name: name ?? '', part, holder, you, invited, askedToHold })),
       teams: view.teams,
     };
   }
   // A new Brick has nobody in it; an existing one is only searched by someone who runs it
   if (find !== null && (!brickId || standing === 'holder' || standing === 'runs')) {
     const result = await candidates(brickId, asker, find);
-    read.found = { people: result.people.map(({ uuid, name, friend, universe }) => ({ uuid, name: name ?? '', friend, universe })), universes: result.universes };
+    read.found = { people: result.people.map(({ uuid, name, friend, universe }) => ({ uuid, name: name ?? '', friend, universe })), universes: result.universes, more: result.more };
   }
   return read;
 }
@@ -111,6 +122,8 @@ export const teamChangeSchema = z
         name: chatBrickSchema.shape.name.optional(),
         description: chatBrickSchema.shape.description,
         chatInstructions: chatBrickSchema.shape.chatInstructions,
+        /** What the card showed as being replaced. */
+        instructionsWas: z.string().max(20000).optional(),
         characterTextureId: z.enum(BRICK_LOOKS).optional(),
       })
       .strict()
@@ -119,7 +132,11 @@ export const teamChangeSchema = z
     parts: z.array(z.object({ uuid: personSchema, part: partSchema }).strict()).max(50).optional(),
     remove: z.array(personSchema).max(50).optional(),
     stopUniverses: z.array(z.string().uuid()).max(10).optional(),
-    leave: z.object({ handTo: personSchema.nullish() }).strict().optional(),
+    leave: z.object({ handTo: personSchema.nullish(), holder: z.boolean().optional() }).strict().optional(),
+    /** The person asked to take it over says yes or no. */
+    takeOver: z.boolean().optional(),
+    /** The holder stays after all. */
+    stay: z.literal(true).optional(),
   })
   .strict()
   .refine((value) => !!value.brickId !== !!value.newBrick, { message: 'Name the Brick to change, or the one to make' });
@@ -127,7 +144,9 @@ export const teamChangeSchema = z
 export type TeamChange = z.infer<typeof teamChangeSchema>;
 
 export interface TeamStep {
-  step: 'make' | 'settings' | 'invite' | 'part' | 'remove' | 'stopUniverse' | 'leave';
+  step: 'make' | 'settings' | 'invite' | 'part' | 'remove' | 'stopUniverse' | 'leave' | 'takeOver' | 'stay';
+  /** A hand-over that waits for this person to say yes; the holder has not left. */
+  asked?: string;
   uuid?: string;
   universeId?: string;
 }
@@ -144,8 +163,9 @@ export interface TeamChanged {
  * that do not hang on it; nothing hangs on the making but everything.
  */
 export async function changeTeam(viaBotId: string, change: TeamChange): Promise<TeamChanged | null> {
-  const asker = await askerThrough(viaBotId, change.userId);
-  if (!asker) return null;
+  const through = await askerThrough(viaBotId, change.userId);
+  if (!through || (!through.holds && change.brickId !== viaBotId)) return null;
+  const asker = through.id;
   const result: TeamChanged = { brickId: change.brickId ?? null, done: [], failed: [] };
 
   if (change.newBrick) {
@@ -177,6 +197,14 @@ export async function changeTeam(viaBotId: string, change: TeamChange): Promise<
   for (const one of change.parts ?? []) await attempt({ step: 'part', uuid: one.uuid }, () => changePart(botId, asker, one.uuid, one.part));
   for (const uuid of change.remove ?? []) await attempt({ step: 'remove', uuid }, () => removePerson(botId, asker, uuid));
   for (const universeId of change.stopUniverses ?? []) await attempt({ step: 'stopUniverse', universeId }, () => removeTeam(botId, asker, universeId));
-  if (change.leave) await attempt({ step: 'leave' }, () => leaveBrick(botId, asker, change.leave!.handTo));
+  if (change.takeOver !== undefined) await attempt({ step: 'takeOver' }, () => answerHandOver(botId, asker, change.takeOver!));
+  if (change.stay) await attempt({ step: 'stay' }, () => keepHolding(botId, asker));
+  if (change.leave) {
+    const step: TeamStep = { step: 'leave' };
+    await attempt(step, async () => {
+      const { asked } = await leaveBrick(botId, asker, change.leave!.handTo, change.leave!.holder);
+      if (asked !== null) step.asked = asked;
+    });
+  }
   return result;
 }

@@ -74,6 +74,8 @@ export type BotAccessCode =
 
 export interface BotAccessAnswer {
   allowed: boolean;
+  /** Allowed as someone the Brick is shared with: not to be remembered, their place can end at any moment. */
+  member?: boolean;
   code: BotAccessCode;
   /** A line the game can show as it is. Null when allowed, and for a refused change, delete or send. */
   reason: string | null;
@@ -232,7 +234,9 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
     }
     if (ownsBrick(bot, user?.id)) return named ? { ...ALLOWED, person: named } : ALLOWED;
     // Someone it is shared with writes to it from anywhere, as long as they are in it (lib/brick-people.ts)
-    if (action === 'dm' && user && bot.enabled && (await activeMember(bot.id, user.id))) return named ? { ...ALLOWED, person: named } : ALLOWED;
+    // A switched-off Brick answers them that it is resting, as it does its holder. `member` tells the bot server to ask
+    // again for every message, so someone removed is out at once
+    if (action === 'dm' && user && bot.deletedAt === null && (await activeMember(bot.id, user.id))) return { ...ALLOWED, member: true, ...(named ? { person: named } : {}) };
     // Talking nearby is talking in a room, so it is only ever answered for a room the caller names, and that must be the room the
     // Brick is in. Callers that name none (the files and artifacts of a reply, a tool) get the answer of a Brick that is not there.
     // Only a direct message may come from anywhere, as with any bot.

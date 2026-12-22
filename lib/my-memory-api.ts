@@ -3,7 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { corsHeaders } from '@/lib/cors';
 import { ownsBrick } from '@/lib/brick';
-import { activeMember } from '@/lib/brick-people';
+import { wasMember } from '@/lib/brick-people';
 import { rememberingOf, type Remembering } from '@/lib/bot-memory-person';
 
 /** An answer for the game, which calls from its own origin. */
@@ -20,8 +20,8 @@ export async function myMemoryAuth(request: NextRequest, botId: string): Promise
   const who = await rememberingOf(session.id);
   if (!who) return { response: memoryJson(request, { error: 'Sign in to see what a bot remembers about you' }, 403) };
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
-  // A room bot that is gone keeps no list to show; a Brick answers only to its owner and the people it is shared with, each
-  // about themselves
-  if (!bot || (bot.roomId !== null && bot.deletedAt !== null) || (bot.roomId === null && !ownsBrick(bot, session.id) && !(await activeMember(botId, session.id)))) return { response: memoryJson(request, { error: 'Bot not found' }, 404) };
+  // A room bot that is gone keeps no list to show; a Brick answers only to its owner and the people it is or was shared
+  // with, each about themselves: what it remembers about someone stays theirs to see and clear after they are out
+  if (!bot || (bot.roomId !== null && bot.deletedAt !== null) || (bot.roomId === null && !ownsBrick(bot, session.id) && !(await wasMember(botId, session.id)))) return { response: memoryJson(request, { error: 'Bot not found' }, 404) };
   return { who };
 }

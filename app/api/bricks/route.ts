@@ -4,7 +4,7 @@ import { brickJson, brickOwner, newBricksAnswer } from '@/lib/brick-api';
 import { listBricks, listDeletedBricks } from '@/lib/brick-default';
 import { removeGoneBricks } from '@/lib/brick-delete';
 import { makeBrickOnce, newBrickRequestSchema } from '@/lib/brick-make';
-import { sharedWithMe } from '@/lib/brick-people';
+import { sharedWithMe, type SharedWithMe } from '@/lib/brick-people';
 import { BrickRequestKeyUsed, NewBricksLimit } from '@/lib/brick-new-limit';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { corsHeaders } from '@/lib/cors';
@@ -39,7 +39,13 @@ export async function GET(request: NextRequest) {
       Sentry.captureException(error, { tags: { area: 'bricks' } });
       console.error('Error removing Bricks whose time has passed:', error);
     });
-    const [bricks, deleted, limits, people] = await Promise.all([listBricks(owner.userId), listDeletedBricks(owner.userId, now), getBrickLimits(), sharedWithMe(owner.userId)]);
+    // What others share with them is extra: their own Bricks are listed even when that cannot be read
+    const sharing = sharedWithMe(owner.userId).catch((error): SharedWithMe => {
+      Sentry.captureException(error, { tags: { area: 'brick-people' } });
+      console.error('Error reading the Bricks shared with a person:', error);
+      return { shared: [], invites: [], ownShared: {}, former: [] };
+    });
+    const [bricks, deleted, limits, people] = await Promise.all([listBricks(owner.userId), listDeletedBricks(owner.userId, now), getBrickLimits(), sharing]);
     return brickJson(request, { bricks, deleted, undoDays: limits.undoDays, shared: people.shared, invites: people.invites, ownShared: people.ownShared, former: people.former });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bricks' } });

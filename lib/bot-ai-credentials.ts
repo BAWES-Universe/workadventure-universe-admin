@@ -145,11 +145,12 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       // Someone who met it and writes to it where it no longer is (lib/brick-met.ts): served as when it was there, on the lend of
       // the universe they met it in, whatever room the caller names (a direct message does not depend on where anyone is, as in
       // lib/bot-access.ts). Never the owner's key unless it was lent there, so naming a room gets them nothing more
-      // Someone it is shared with writes to it from anywhere. They are served like anyone who is not its holder: on their own
-      // Universe AI allowance (or a key lent where the Brick is), never with the holder's apps, files or computer
+      // Someone it is shared with writes to it from anywhere. They are served like anyone who is not its holder, on their own
+      // Universe AI allowance wherever the Brick stands or walks: never on the holder's key, and never with the holder's
+      // apps, files or computer
       member = asker ? await activeMember(bot.id, asker.id) : null;
       const met = !member && !here && asker && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
-      if (member) others = { universeId: here?.universeId ?? null };
+      if (member) others = { universeId: null };
       else if (here) others = { universeId: here.universeId };
       else if (met) others = { universeId: met.place?.universeId ?? null };
       // Someone named, and not its owner, while it is not visiting anywhere and they never met it (or were taken off): nobody to serve. Nothing named at all (no person,
