@@ -80,9 +80,10 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
   // Recheck withdrawal, deletion, ownership and live status as part of the claim itself, for the fixes THIS release has.
   // The owner can have several Bricks, but only one transaction per problem and release.
   const lease = new Date(now.getTime() + RECEIPT_WAIT_MS);
-  const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string }>>`
+  // `idea` picks the words: an idea that was built is not a problem that was fixed
+  const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string; idea: boolean }>>`
     WITH eligible AS (
-      SELECT n.created_at, n.bot_id, u.matrix_chat_id, p.release,
+      SELECT n.created_at, n.bot_id, u.matrix_chat_id, p.release, p.kind = 'idea' AS idea,
              encode(sha256(convert_to(p.id || '|' || p.release || '|' || u.id,'UTF8')), 'hex') AS key
       FROM brick_report_notes n
       JOIN brick_report_problems p ON p.id = n.problem_id
@@ -102,7 +103,7 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
       WHERE brick_report_notices.sent_at IS NULL AND brick_report_notices.lease <= ${now}
       RETURNING key
     )
-    SELECT key, bot_id AS "botId", matrix_chat_id AS address, release
+    SELECT key, bot_id AS "botId", matrix_chat_id AS address, release, idea
     FROM candidate JOIN claimed USING (key)`;
   return rows[0] ?? null;
 }

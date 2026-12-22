@@ -813,7 +813,7 @@ run('Brick reports', () => {
     const live = { ...claim, release: 'v1.44.5' };
     const notices = (await Promise.all([call(live), call(live)])).filter((r) => r.notice);
     expect(notices).toHaveLength(1);
-    expect(notices[0].notice).toMatchObject({ botId: brick, release: 'v1.44.4' });
+    expect(notices[0].notice).toMatchObject({ botId: brick, release: 'v1.44.4', idea: false });
     const key = notices[0].notice.key;
     expect(await reportProblem(problem)).toMatchObject({ live: true });
     // The rollout is reversed: the release that runs is older again, or says nothing. The claim is for the release that asks, so the notice
@@ -824,7 +824,10 @@ run('Brick reports', () => {
     expect((await call({ ...claim, release: 'v1.44.3' })).notice).toBeNull();
     expect(await reportProblem(problem)).toMatchObject({ live: false });
     // Running again the release that has it: offered again, with the same key
-    expect((await call(live)).notice).toMatchObject({ key, botId: brick, release: 'v1.44.4' });
+    // An idea that was built says so (the bot server picks its words from this)
+    await prisma.brickReportProblem.update({ where: { id: problem }, data: { kind: 'idea' } });
+    expect((await call(live)).notice).toMatchObject({ key, botId: brick, release: 'v1.44.4', idea: true });
+    await prisma.brickReportProblem.update({ where: { id: problem }, data: { kind: 'problem' } });
     expect(await reportProblem(problem)).toMatchObject({ live: true });
     await call({ action: 'notice', key });
     expect((await call(live)).notice).toBeNull();
