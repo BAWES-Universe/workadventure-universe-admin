@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/bots/[id]/people/route';
+import { POST } from '@/app/api/bots/[id]/people/ask/route';
 import { addUser, db, fakePrisma } from '../helpers/friends-db';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import { visibleStamps } from '@/lib/passport';
@@ -135,5 +136,51 @@ describe('GET /api/bots/:id/people', () => {
     expect(body.people.map((person: { name: string }) => person.name).slice(0, 2)).toEqual(['Lina', 'Lina B']);
     expect(body.people).toHaveLength(5);
     expect(body.more).toBe(true);
+  });
+});
+
+describe('POST /api/bots/:id/people/ask', () => {
+  const env = process.env.BOT_SERVICE_TOKEN;
+  beforeAll(() => { process.env.BOT_SERVICE_TOKEN = TOKEN; });
+  afterAll(() => { process.env.BOT_SERVICE_TOKEN = env; });
+
+  beforeEach(() => {
+    db.reset();
+    jest.clearAllMocks();
+    addUser('a', 'Adam');
+    addUser('l', 'Lina');
+    addUser('g', 'Guest', { isGuest: true });
+  });
+
+  async function ask(body: unknown, token = TOKEN) {
+    const res = await POST(
+      new NextRequest('http://localhost:3333/api/bots/brick-1/people/ask', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+      { params: Promise.resolve({ id: 'brick-1' }) },
+    );
+    return { status: res.status, body: await res.json() };
+  }
+  const hello = { userId: 'uuid-a', targetUuid: 'uuid-l', reason: 'Hi Lina' };
+
+  it('sends the request with exactly these words', async () => {
+    expect(await ask(hello)).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+    expect(db.friendships).toMatchObject([{ status: 'pending', requestedById: 'a', reason: 'Hi Lina' }]);
+  });
+
+  it('never tells a block apart from anyone who cannot be asked', async () => {
+    row('a', 'l', 'blocked', 'l');
+    expect(await ask(hello)).toEqual({ status: 403, body: { error: 'cannot_ask' } });
+    db.friendships.length = 0;
+    expect(await ask({ ...hello, targetUuid: 'uuid-g' })).toEqual({ status: 403, body: { error: 'cannot_ask' } });
+  });
+
+  it('needs the service token, a signed-in sender and words', async () => {
+    expect((await ask(hello, 'wrong')).status).toBe(401);
+    expect((await ask({ ...hello, userId: 'uuid-g' })).body).toEqual({ error: 'sign_in_required' });
+    expect((await ask({ ...hello, reason: '  ' })).body).toEqual({ error: 'invalid_reason' });
+    expect(db.friendships).toHaveLength(0);
   });
 });
