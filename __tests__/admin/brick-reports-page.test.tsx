@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 /** The Brick reports inbox and one problem (mock "Brick reports inbox", screens 1 and 2), in the mock's words. */
 
@@ -14,7 +14,7 @@ jest.mock('next/navigation', () => ({ useParams: () => ({ id: 'p1' }) }));
 
 import BrickReportsPage from '@/app/admin/brick-reports/page';
 import BrickReportPage from '@/app/admin/brick-reports/[id]/page';
-import type { Inbox, ProblemDetail, ProblemRow } from '@/lib/brick-reports';
+import type { ProblemDetail, ProblemRow } from '@/lib/brick-reports';
 
 const row = (over: Partial<ProblemRow> = {}): ProblemRow => ({
   id: 'p1',
@@ -59,46 +59,11 @@ beforeEach(() => {
   replace.mockReset();
 });
 
-describe('the inbox', () => {
-  it('shows the tabs with their counts and the rows, highest first, with counts only', async () => {
-    const inbox: Inbox = {
-      state: 'new',
-      counts: { new: 2, working: 3, fixed: 4 },
-      problems: [row(), row({ id: 'p2', operation: 'app', code: 'app_signed_out', title: 'Send a weekly summary by email', kind: 'idea', area: 'apps', level: 'low', bricks: 3, people: 3, rising: false })],
-    };
-    fetchMock.mockImplementation(() => ok(inbox));
+describe('the old list', () => {
+  it('leads to Issues, where reports are listed now', async () => {
     render(<BrickReportsPage />);
-    const rows = await screen.findAllByTestId('brick-reports-row');
-    expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports?state=new');
-    expect(screen.getByText('Reports that stopped work come first, then the most recent.')).toBeTruthy();
-    expect(screen.getByTestId('brick-reports-tab-new').textContent).toBe('New 2');
-    expect(screen.getByTestId('brick-reports-tab-working').textContent).toBe('Working on 3');
-    expect(screen.getByTestId('brick-reports-tab-fixed').textContent).toBe('Fixed 4');
-    expect(rows).toHaveLength(2);
-    expect(rows[0].getAttribute('href')).toBe('/admin/brick-reports/p1');
-    expect(within(rows[0]).queryByText('High')).toBeNull();
-    expect(within(rows[0]).getByText('Stopped work')).toBeTruthy();
-    expect(within(rows[0]).getByText('22 accepted reports')).toBeTruthy();
-    expect(within(rows[0]).getByText('17 diagnostic events')).toBeTruthy();
-    expect(within(rows[0]).getByText('Page couldn’t be read')).toBeTruthy();
-    expect(within(rows[1]).getByText('An App needs a new sign-in')).toBeTruthy();
-  });
-
-  it('another tab reads that tab, and an empty one says so', async () => {
-    fetchMock.mockImplementation((url: string) => ok({ state: url.endsWith('fixed') ? 'fixed' : 'new', counts: { new: 1, working: 0, fixed: 0 }, problems: url.endsWith('fixed') ? [] : [row()] }));
-    render(<BrickReportsPage />);
-    await screen.findAllByTestId('brick-reports-row');
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('brick-reports-tab-fixed'));
-    });
-    expect(await screen.findByTestId('brick-reports-empty')).toBeTruthy();
-    expect(screen.getByText('Nothing is marked fixed yet.')).toBeTruthy();
-  });
-
-  it('someone who is not a super admin is sent back to Orbit', async () => {
-    fetchMock.mockImplementation(() => ok({ error: 'no' }, 403));
-    render(<BrickReportsPage />);
-    await waitFor(() => expect(replace).toHaveBeenCalledWith('/admin'));
+    await waitFor(() => expect(replace).toHaveBeenCalledWith('/admin/issues'));
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

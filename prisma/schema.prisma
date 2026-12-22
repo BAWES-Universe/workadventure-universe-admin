@@ -5484,3 +5484,15 @@ model LimitStop {
   @@id([day, personId, botId, product, item, reason])
   @@map("limit_stops")
 }
+
+// Where a person has moved an issue of the Issues page (lib/issues.ts). An issue with no row is New.
+model IssueCase {
+  key     String   @id @db.VarChar(160)
+  // working, fixed or not_a_problem
+  state   String   @db.VarChar(16)
+  // The GitHub issue opened for it
+  issue   String?  @db.VarChar(200)
+  stateAt DateTime @map("state_at")
+
+  @@map("issue_cases")
+}

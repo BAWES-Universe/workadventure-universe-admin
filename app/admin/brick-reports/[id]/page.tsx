@@ -114,7 +114,7 @@ export default function BrickReportPage() {
 
   const title = ar ? 'بلاغات Bricks' : 'Brick reports';
   if (state === 'failed') return <LoadError label={title} retry={() => void load()} />;
-  if (state === 'gone') return <EmptyCard kind="bot" title={ar ? 'سُحبت البلاغات' : 'Reports withdrawn'} text="" href="/admin/brick-reports" action={title} />;
+  if (state === 'gone') return <EmptyCard kind="bot" title={ar ? 'سُحبت البلاغات' : 'Reports withdrawn'} text="" href="/admin/issues" action={ar ? 'المشكلات' : 'Issues'} />;
   if (state === 'loading' || !problem) return <LoadingRows label={title} rows={3} />;
   const draft = issuePreview(problem);
   // An earlier report (no code) moves as it always did: Working on it, Mark fixed, Back to New, with no issue or release
