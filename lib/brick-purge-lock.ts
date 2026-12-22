@@ -46,7 +46,7 @@ export async function botStands(tx: Tx, botId: string): Promise<boolean> {
   return rows.length > 0;
 }
 
-/** As `whileNotPurged`, for what goes away with any bot (its chats and memory): `gone` also when the bot was deleted. */
+/** As `whileNotPurged`, for what goes away with any bot (chats, memory, metrics, test results): `gone` also when the bot was deleted. */
 export async function whileBotStands<T>(botId: string, write: (tx: Tx) => Promise<T>): Promise<{ gone: true } | { gone: false; value: T }> {
   const held = await whileNotPurged(botId, async (tx) => ((await botStands(tx, botId)) ? { value: await write(tx) } : null));
   return held.gone || held.value === null ? { gone: true } : { gone: false, value: held.value.value };

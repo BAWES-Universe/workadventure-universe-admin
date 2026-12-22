@@ -16,6 +16,8 @@ import { deleteWithBotData, FORGET_BATCH, forgetNotice, takeForgets } from '@/li
 import { forgetItemKey, saveMemoryRow } from '@/lib/bot-memory-person';
 import { POST as saveMemory } from '@/app/api/bots/memory/[id]/route';
 import { POST as saveConversation } from '@/app/api/bots/[id]/conversations/route';
+import { POST as saveMetrics } from '@/app/api/bots/metrics/route';
+import { POST as saveTestResult } from '@/app/api/bots/test/results/route';
 import { POST as reportDropped } from '@/app/api/bots/memory/[id]/forgotten/route';
 import { DELETE as cleanUp } from '@/app/api/bots/memory/cleanup/route';
 import { GET as preview } from '@/app/api/bots/memory/cleanup/preview/route';
@@ -35,6 +37,7 @@ let universeId = '';
 let worldId = '';
 let roomId = '';
 const bots: string[] = [];
+let fileNumber = 0;
 
 function request(token: string, path: string, method: string, body?: unknown) {
   return new NextRequest(`http://localhost${path}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -55,11 +58,19 @@ async function everythingFor(botId: string) {
   await prisma.botsConversation.create({ data: { botId, userUuid: 'ann', messages: [], startedAt: new Date(), endedAt: new Date(), messageCount: 0 } });
   await prisma.botMemoryForget.create({ data: { botId, userUuid: 'bo' } });
   await prisma.botMemoryItemForget.create({ data: { botId, userUuid: 'ann', itemKey: ITEM_KEY, kind: 'fact' } });
+  await prisma.botsMetric.create({ data: { botId, metricType: 'response_time', metricValue: 1 } });
+  await prisma.botsTestResult.create({ data: { testId: randomUUID(), botId, results: {}, passed: true } });
 }
 
 async function rowsOf(botId: string): Promise<number[]> {
   const where = { botId };
-  return Promise.all([prisma.botsMemory.count({ where }), prisma.botsConversation.count({ where }), prisma.botMemoryForget.count({ where }), prisma.botMemoryItemForget.count({ where })]);
+  return Promise.all([prisma.botsMemory.count({ where }), prisma.botsConversation.count({ where }), prisma.botMemoryForget.count({ where }), prisma.botMemoryItemForget.count({ where }), prisma.botsMetric.count({ where }), prisma.botsTestResult.count({ where })]);
+}
+
+const NOTHING = [0, 0, 0, 0, 0, 0];
+
+async function file(botId: string, fileId: string, source = 'person') {
+  await prisma.botFile.create({ data: { botId, number: ++fileNumber, source, kind: 'document', name: 'notes.txt', chatKind: 'dm', chatRef: 'dm-1', bucket: 'chat', fileId } });
 }
 
 async function save(botId: string, userUuid: string) {
@@ -97,6 +108,8 @@ run('bot data goes for good (real database)', () => {
     await prisma.botsConversation.deleteMany({ where });
     await prisma.botMemoryForget.deleteMany({ where });
     await prisma.botMemoryItemForget.deleteMany({ where });
+    await prisma.botsMetric.deleteMany({ where });
+    await prisma.botsTestResult.deleteMany({ where });
     await prisma.universe.deleteMany({ where: { id: universeId } });
     bots.length = 0;
   });
@@ -114,8 +127,24 @@ run('bot data goes for good (real database)', () => {
 
     await deleteWithBotData({ id: gone }, () => prisma.bot.deleteMany({ where: { id: gone } }));
 
-    expect(await rowsOf(gone)).toEqual([0, 0, 0, 0]);
-    expect(await rowsOf(stays)).toEqual([1, 1, 1, 1]);
+    expect(await rowsOf(gone)).toEqual(NOTHING);
+    expect(await rowsOf(stays)).toEqual([1, 1, 1, 1, 1, 1]);
+  });
+
+  it('asks for the files people sent a deleted bot to leave the uploader, unless a bot that stays opens the same file', async () => {
+    const gone = await newBot();
+    const stays = await newBot();
+    const only = `only-${randomUUID()}`;
+    const shared = `shared-${randomUUID()}`;
+    await file(gone, only);
+    await file(gone, shared);
+    await file(gone, `made-${randomUUID()}`, 'bot');
+    await file(stays, shared);
+
+    await deleteWithBotData({ id: gone }, () => prisma.bot.deleteMany({ where: { id: gone } }));
+
+    expect((await prisma.botFileRemoval.findMany({ where: { botId: gone } })).map((row) => row.fileId)).toEqual([only]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: gone } });
   });
 
   it('takes the data of every bot in a deleted world', async () => {
@@ -126,8 +155,8 @@ run('bot data goes for good (real database)', () => {
 
     await deleteWithBotData({ room: { worldId } }, () => prisma.world.delete({ where: { id: worldId } }));
 
-    expect(await rowsOf(one)).toEqual([0, 0, 0, 0]);
-    expect(await rowsOf(two)).toEqual([0, 0, 0, 0]);
+    expect(await rowsOf(one)).toEqual(NOTHING);
+    expect(await rowsOf(two)).toEqual(NOTHING);
   });
 
   it('writes nothing a bot server still sends for a deleted bot', async () => {
@@ -138,8 +167,12 @@ run('bot data goes for good (real database)', () => {
     const chat = await saveConversation(request(SERVICE_TOKEN, `/api/bots/${botId}/conversations`, 'POST', { userUuid: 'ann', isGuest: true, messages: [{ sender: 'user', message: 'hi', timestamp: 1 }], startedAt: Date.now() }), params(botId));
     await forgetItemKey(botId, 'ann', ITEM_KEY, 'fact');
 
+    await saveTestResult(request(SERVICE_TOKEN, '/api/bots/test/results', 'POST', { testId: randomUUID(), botId, results: {}, passed: true }));
+    await saveMetrics(request(SERVICE_TOKEN, '/api/bots/metrics', 'POST', { metrics: [{ botId, timestamp: Date.now(), metrics: { responseTime: 5 } }] }));
+    await settle();
+
     expect(await chat.json()).toEqual({ conversationId: null, status: 'gone' });
-    expect(await rowsOf(botId)).toEqual([0, 0, 0, 0]);
+    expect(await rowsOf(botId)).toEqual(NOTHING);
   });
 
   it('removes a save that was still being written when the bot was deleted', async () => {
@@ -159,7 +192,29 @@ run('bot data goes for good (real database)', () => {
     release();
     await Promise.all([saving, deleting]);
 
-    expect(await rowsOf(botId)).toEqual([0, 0, 0, 0]);
+    expect(await rowsOf(botId)).toEqual(NOTHING);
+  });
+
+  it('does not let a save that is being written while all memory is deleted survive it', async () => {
+    const botId = await newBot();
+    await remember(botId, 'ann');
+    let holding!: () => void;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (holding = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const saving = saveMemoryRow(botId, 'new', null, async (tx) => {
+      const row = await tx.botsMemory.create({ data: { botId, userUuid: 'new' } });
+      holding();
+      await released;
+      return row;
+    });
+    await held;
+    const cleaning = clean('deleteAll=true');
+    await settle(); // the clean-up is now waiting for the save
+    release();
+    await Promise.all([saving, cleaning]);
+
+    expect(await prisma.botsMemory.count({ where: { botId } })).toBe(0);
   });
 
   it('cleans up by when a memory was last written, and tells the bot server to drop those people', async () => {

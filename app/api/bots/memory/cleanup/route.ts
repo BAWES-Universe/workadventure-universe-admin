@@ -56,9 +56,11 @@ export async function DELETE(request: NextRequest) {
 
     // The bot server holds these people in memory and would save them back, so each delete leaves a Forget for it (#511), as a
     // manager's Forget does: saves skip them until it reports it dropped them. Deleting and saying which rows went is one step, so
-    // a row written meanwhile is neither deleted without its Forget nor forgotten while it stays.
+    // no row is deleted without its Forget. "Delete all" also holds back every write to the table until it is done: a save that
+    // arrives meanwhile lands afterwards, sees the Forget and takes its row out again.
     const { deletedCount, botsAffected } = await prisma.$transaction(
       async (tx) => {
+        if (!cutoff) await tx.$executeRaw`LOCK TABLE "bots_memory" IN EXCLUSIVE MODE`;
         const gone = cutoff
           ? await tx.$queryRaw<{ bot_id: string; user_uuid: string }[]>`DELETE FROM "bots_memory" WHERE "updated_at" < (${cutoff}::timestamptz AT TIME ZONE 'UTC') RETURNING "bot_id", "user_uuid"`
           : await tx.$queryRaw<{ bot_id: string; user_uuid: string }[]>`DELETE FROM "bots_memory" RETURNING "bot_id", "user_uuid"`;

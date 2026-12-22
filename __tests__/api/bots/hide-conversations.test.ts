@@ -39,6 +39,8 @@ jest.mock('@/lib/db', () => ({
     botMemoryForget: { findMany: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botFile: { deleteMany: jest.fn() },
+    botsMetric: { deleteMany: jest.fn() },
+    botsTestResult: { deleteMany: jest.fn() },
     brickPurge: { count: jest.fn() },
   },
 }));
@@ -655,17 +657,18 @@ describe('deleting a bot, room, world or universe', () => {
     expect(db.bot.findMany).toHaveBeenCalledWith({ where: { roomId: 'r1' }, select: { id: true } });
   });
 
-  it('removes their transcripts, memory and forget rows in the same transaction as the delete, the delete first', async () => {
+  it('removes what is kept by their ids in the same transaction as the delete', async () => {
     db.bot.findMany.mockResolvedValue([{ id: 'bot-1' }, { id: 'bot-2' }]);
-    db.$transaction.mockImplementation(async (steps: unknown[]) => steps.map((_, index) => (index === 0 ? 'removed' : { count: 1 })));
+    db.$transaction.mockImplementation(async (steps: unknown[]) => steps.map((_, index) => (index === 2 ? 'removed' : { count: 1 })));
     expect(await deleteWithBotData({ room: { worldId: 'w1' } }, remove as never)).toBe('removed');
     const where = { where: { botId: { in: ['bot-1', 'bot-2'] } } };
     expect(db.botsConversation.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryForget.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryItemForget.deleteMany).toHaveBeenCalledWith(where);
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(5);
-    expect(remove.mock.invocationCallOrder[0]).toBeLessThan(db.botsMemory.deleteMany.mock.invocationCallOrder[0]);
+    expect(db.botsMetric.deleteMany).toHaveBeenCalledWith(where);
+    expect(db.botsTestResult.deleteMany).toHaveBeenCalledWith(where);
+    expect(db.$transaction.mock.calls[0][0]).toHaveLength(9);
   });
 
   it('takes nothing if the delete cannot happen', async () => {

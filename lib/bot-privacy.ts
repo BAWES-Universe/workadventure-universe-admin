@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
 /**
@@ -93,9 +93,11 @@ export async function hiddenBotIds(): Promise<string[]> {
 }
 
 /**
- * Delete a bot, or a room, world or universe that holds bots, together with the transcripts, memory and Forget marks of
- * those bots (#512). They are kept by bot id, not tied to the bot row, so deleting only the bot would leave them for good,
- * with nothing to show them or say they were hidden. All of it goes in the same transaction as the delete.
+ * Delete a bot, or a room, world or universe that holds bots, together with what is kept for those bots by their id (#512):
+ * transcripts, memory, Forget marks, metrics and test results. None of it is tied to the bot row, so deleting only the bot
+ * would leave it for good, with nothing to show it or say it was hidden. The database takes a bot's file rows with the bot,
+ * so the files people sent it are first written to the list the bot server takes out of the uploader from, unless a bot
+ * that stays still opens the same stored file. All of it goes in the same transaction as the delete.
  *
  * `botsWhere` picks the bots that go with it, `remove` is the delete itself.
  *
@@ -108,16 +110,25 @@ export async function hiddenBotIds(): Promise<string[]> {
 export async function deleteWithBotData<T>(botsWhere: Prisma.BotWhereInput, remove: () => Prisma.PrismaPromise<T>): Promise<T> {
   const bots = await prisma.bot.findMany({ where: botsWhere, select: { id: true } });
   if (bots.length === 0) return remove();
-  const botIdIn = { botId: { in: bots.map((bot) => bot.id) } };
-  // The delete goes first: it waits for any save that holds a bot's row (botStands), so what that save wrote is there to delete after it
-  const [removed] = await prisma.$transaction([
+  const ids = bots.map((bot) => bot.id);
+  const botIdIn = { botId: { in: ids } };
+  const results = await prisma.$transaction([
+    // Held first: this waits for any save that holds a bot's row (botStands), so what that save wrote is there to delete
+    prisma.$queryRaw`SELECT 1 FROM "bots" WHERE "id" IN (${Prisma.join(ids)}) FOR UPDATE`,
+    prisma.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
+      SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" FROM "bot_files" f
+      WHERE f."bot_id" IN (${Prisma.join(ids)}) AND f."source" = 'person' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id" AND o."bot_id" NOT IN (${Prisma.join(ids)}))
+      ON CONFLICT DO NOTHING`,
     remove(),
     prisma.botsConversation.deleteMany({ where: botIdIn }),
     prisma.botsMemory.deleteMany({ where: botIdIn }),
     prisma.botMemoryForget.deleteMany({ where: botIdIn }),
     prisma.botMemoryItemForget.deleteMany({ where: botIdIn }),
+    prisma.botsMetric.deleteMany({ where: botIdIn }),
+    prisma.botsTestResult.deleteMany({ where: botIdIn }),
   ]);
-  return removed as T;
+  return results[2] as T;
 }
 
 /** What a hidden bot may still tell a human: how many people it remembers and when that last changed. No text, no names. */
