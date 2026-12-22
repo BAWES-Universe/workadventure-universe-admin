@@ -10,7 +10,7 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => moc
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
 
 import { prisma } from '@/lib/db';
-import { setAdapterForTests, type LinkAnswer, type ReadyMadeAdapter } from '@/lib/app-adapter';
+import { AdapterError, setAdapterForTests, type LinkAnswer, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
@@ -586,6 +586,14 @@ run('ready-made apps through the adapter, in a real database', () => {
     const response = await useIt({ serverId });
     expect(response.status).toBe(502);
     expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(1);
+  });
+
+  it('a run refused because the provider account is empty gives its room back', async () => {
+    const { adapter, serverId } = await connectedAndGranted();
+    adapter.use.mockRejectedValueOnce(new AdapterError('provider', 'Provider answered 402', 402));
+    expect((await useIt({ serverId })).status).not.toBe(200);
+    const [use] = await prisma.meterEvent.findMany({ where: { personId: sara, kind: 'app_use' } });
+    expect(await prisma.appUseResolution.findUnique({ where: { eventId: use.eventId } })).toMatchObject({ action: 'release' });
   });
 
   it('is only for the person whose app it is', async () => {

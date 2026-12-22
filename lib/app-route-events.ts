@@ -32,23 +32,29 @@ const PROVIDER = 'apps-provider-limit:';
 export const PROVIDER_PAUSE = 'Quick connect is paused because the shared account reached its limit. Your own connections still work.';
 
 /**
- * How long calls are held after the provider says its account is empty, before one is let through to find out again (a circuit
- * breaker's wait). Nobody has to resume anything: adding to the balance is enough.
+ * How long calls are held after the provider says its account is empty, before they are let through again. The first one refused
+ * holds them all again; a refused call ran nothing and its room is given back. Nobody has to resume anything: adding to the balance is enough.
  */
 export const PROVIDER_RETRY_MS = 15 * 60_000;
 
 type Event = Awaited<ReturnType<typeof lastEvent>>;
-const holding = (event: Event) =>
-  Boolean(event) && (event!.value as { paused?: unknown } | null)?.paused !== false && Date.now() - event!.updatedAt.getTime() < PROVIDER_RETRY_MS;
+const standing = (event: Event) => Boolean(event) && (event!.value as { paused?: unknown } | null)?.paused !== false;
+const holding = (event: Event) => standing(event) && Date.now() - event!.updatedAt.getTime() < PROVIDER_RETRY_MS;
 
 export async function providerPause(db: ReadDb = prisma) {
   const event = await lastEvent(PROVIDER, db);
   return event && holding(event) ? { revision: event.key, at: event.updatedAt.toISOString() } : null;
 }
 
+/** The warning for admins: it stays after calls are let through again, until an admin says the balance was added. */
+export async function providerAlert() {
+  const event = await lastEvent(PROVIDER);
+  return event && standing(event) ? { revision: event.key, at: event.updatedAt.toISOString(), holding: holding(event) } : null;
+}
+
 /** The provider's own account is empty. A temporary 429 or a tool's error text is not this signal. */
 export async function reportProviderLimit(within?: Prisma.TransactionClient) {
-  // Said again while already holding, it changes nothing. Said again by the call that was let through to find out, it holds again
+  // Said again while already holding, it changes nothing. Said again once calls were let through, it holds again
   await appendEvent(PROVIDER, null, async (last) => (holding(last) ? null : { paused: true }), within);
 }
 

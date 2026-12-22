@@ -50,7 +50,8 @@ export async function holdRoutine(tx:Tx, item:WaitingItem, due:Date, resumes:Dat
 }
 
 async function recordWait(tx:Tx,personId:string,botId:string,product:ExtraProduct,now:Date,resumes:Date,zone:string,
-    itemId:string=randomUUID(),kind='schedule',items:Record<string,Entry>={},shared=false) {
+    itemId:string=randomUUID(),kind='schedule',items:Record<string,Entry>={},stop:Stop={shared:false}) {
+  const {shared,needMicros=null,limitMicros=null}=stop;
   // The partial unique index arbitrates across Bricks. Keep the FIRST due
   // time for each distinct routine. Never copy its text into the outbox.
   if (resumes <= now) return;
@@ -59,11 +60,16 @@ async function recordWait(tx:Tx,personId:string,botId:string,product:ExtraProduc
   // Running out of your own and everyone's running out are two different things to be told: a new wait, so a new notice
   await tx.$executeRaw`UPDATE usage_waits SET ended_at=${now}, ended_by='reset'
     WHERE person_id=${personId} AND product=${product} AND ended_at IS NULL AND shared<>${shared}`;
-  await tx.$executeRaw`INSERT INTO usage_waits(id,person_id,product,bot_id,item_id,kind,zone,started_at,resumes_at,occurrences,shared)
-    VALUES (${randomUUID()},${personId},${product},${botId},${itemId},${kind},${zone},${now},${resumes},${JSON.stringify(items)}::jsonb,${shared})
+  // A limit that was raised and has run out again is a new time they ran out: it is told again
+  await tx.$executeRaw`UPDATE usage_waits SET ended_at=${now}, ended_by='reset'
+    WHERE person_id=${personId} AND product=${product} AND ended_at IS NULL AND limit_micros<${limitMicros}::bigint`;
+  await tx.$executeRaw`INSERT INTO usage_waits(id,person_id,product,bot_id,item_id,kind,zone,started_at,resumes_at,occurrences,shared,need_micros,limit_micros)
+    VALUES (${randomUUID()},${personId},${product},${botId},${itemId},${kind},${zone},${now},${resumes},${JSON.stringify(items)}::jsonb,${shared},${needMicros}::bigint,${limitMicros}::bigint)
     ON CONFLICT (person_id,product) WHERE ended_at IS NULL DO UPDATE
-    SET occurrences=EXCLUDED.occurrences || usage_waits.occurrences, resumes_at=EXCLUDED.resumes_at
-    WHERE NOT (usage_waits.occurrences @> EXCLUDED.occurrences) OR usage_waits.resumes_at<>EXCLUDED.resumes_at`;
+    SET occurrences=EXCLUDED.occurrences || usage_waits.occurrences, resumes_at=EXCLUDED.resumes_at,
+      need_micros=LEAST(usage_waits.need_micros,EXCLUDED.need_micros)
+    WHERE NOT (usage_waits.occurrences @> EXCLUDED.occurrences) OR usage_waits.resumes_at<>EXCLUDED.resumes_at
+      OR EXCLUDED.need_micros<usage_waits.need_micros`;
 }
 
 export async function endUsageWait(tx:Tx,personId:string|string[],product:ExtraProduct,reason:'asked'|'gift'|'reset',at:Date) {
@@ -83,12 +89,15 @@ async function zoneFor(personId:string) {
   return typeof pref?.value === 'string' && isTimeZone(pref.value) ? pref.value : 'UTC';
 }
 
-export async function holdMonthly(personId:string,botId:string,product:'instant'|'apps',renewsAt?:string|null,shared=false) {
+/** Which limit refused, for an App step: everyone's or their own, what the step needed and the limit as it stood. */
+type Stop = {shared:boolean; needMicros?:number|null; limitMicros?:number|null};
+
+export async function holdMonthly(personId:string,botId:string,product:'instant'|'apps',renewsAt?:string|null,stop?:Stop) {
   const now = new Date();
   const until = renewsAt ? new Date(renewsAt) : monthOf(now).end;
   try {
     const zone = await zoneFor(personId);
-    await prisma.$transaction(tx=>recordWait(tx,personId,botId,product,now,until,zone,undefined,undefined,undefined,shared));
+    await prisma.$transaction(tx=>recordWait(tx,personId,botId,product,now,until,zone,undefined,undefined,undefined,stop));
     return true;
   } catch {
     // A notice delivery problem can never make a refused execution run.

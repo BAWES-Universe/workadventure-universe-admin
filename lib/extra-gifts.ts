@@ -46,10 +46,14 @@ export async function pendingExtraRequests() {
     where: { answeredAt: null, what: { in: Object.values(requestKind) } },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });
-  const shared = requests.some(row => productFor(row.what) === 'apps') && await sharedAppLimitUsedUp();
+  // For each person asking: whether the step that was refused still has no room under the limit everyone shares
+  const shared = new Set<string>();
+  for (const row of requests) {
+    if (productFor(row.what) === 'apps' && await sharedAppLimitUsedUp(prisma, new Date(), [row.personId])) shared.add(row.id);
+  }
   return requests.map(row => ({
     id: row.id, personId: row.personId, botId: row.askedByBrickId, product: productFor(row.what)!, requestedAt: row.createdAt.toISOString(),
-    ...(shared && productFor(row.what) === 'apps' ? { shared: true as const } : {}),
+    ...(shared.has(row.id) ? { shared: true as const } : {}),
   }));
 }
 
@@ -146,7 +150,7 @@ export async function decideExtra(input: Decision) {
       throw new ExtraGiftError('Choose a signed-in person.');
     }
     // A gift only extends a person's own share: with the shared limit used up it would change nothing, and the person would be told it had
-    if (action !== 'later' && product === 'apps' && await sharedAppLimitUsedUp(tx)) {
+    if (action !== 'later' && product === 'apps' && await sharedAppLimitUsedUp(tx, new Date(), people.map(row => row.id))) {
       throw new ExtraGiftError('The limit everyone shares for Apps is used up, so giving more would change nothing. Raise it under Limits first.');
     }
     const now = new Date();

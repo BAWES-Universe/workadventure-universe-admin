@@ -365,7 +365,11 @@ async function meterUse(input: { taskKey?: string; botId: string; connectionId: 
     },
   }, occurredAt, { exempt });
   // Their own limit and the one everyone shares are both told in the person's notice, with what they can do
-  if (recorded.stopped === 'person' || recorded.stopped === 'month') await holdMonthly(input.ownerId,input.botId,'apps',null,recorded.stopped === 'month');
+  if (recorded.stopped === 'person' || recorded.stopped === 'month') {
+    const shared = recorded.stopped === 'month';
+    await holdMonthly(input.ownerId,input.botId,'apps',null,{ shared, needMicros: exposure,
+      limitMicros: shared ? settings.appUseCeilingMicros : settings.appUseMemberCeilingMicros });
+  }
   return { ...recorded, eventId, provider: provider as 'composio' | 'universe', batch: priced.kind === 'batch' };
 }
 
@@ -688,8 +692,10 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   } catch (error) {
     if (error instanceof AdapterError) console.error('[ReadyMade] Provider failed:', error.message);
     else console.error('[ReadyMade] Could not use:', error instanceof Error ? error.message : 'unknown');
-    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...pending });
-    return { status: 'unknown' };
+    // An empty provider account refuses before anything runs: the room is given back and the Brick is told Apps are paused
+    const refused = error instanceof AdapterError && error.status === 402;
+    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...(refused ? { outcome: 'failed' as const, providerCallId: null } : pending) });
+    return { status: refused ? 'paused' : 'unknown' };
   }
 }
 

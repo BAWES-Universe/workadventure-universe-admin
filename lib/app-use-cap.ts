@@ -79,12 +79,17 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, amount
 }
 
 /**
- * Whether the limit everyone shares has no room for one more use at the usual price. Giving one person more changes nothing then, and
- * must not be offered or announced as if it did.
+ * Whether the limit everyone shares has no room for one more use. Giving one person more changes nothing then, and must not be offered or
+ * announced as if it did. "One more use" is the step it has just refused: of these people if one of them was refused, else the smallest
+ * anyone was. With nobody refused it is the price per step, or any room at all when no price is saved.
  */
-export async function sharedAppLimitUsedUp(db: Tx | typeof prisma = prisma, now: Date = new Date()): Promise<boolean> {
+export async function sharedAppLimitUsedUp(db: Tx | typeof prisma = prisma, now: Date = new Date(), personIds: string[] = []): Promise<boolean> {
   const { appUseMicros } = await getMeterSettings(db);
-  return (await stoppedBy(db, null, { memberMicros: 0, providerExposureMicros: appUseMicros || 1 }, now)) === 'month';
+  const [refused] = await db.$queryRaw<{ theirs: bigint | null; anyone: bigint | null }[]>`
+    SELECT MIN(need_micros) FILTER (WHERE person_id = ANY(${personIds}::text[])) AS theirs, MIN(need_micros) AS anyone
+    FROM usage_waits WHERE product = 'apps' AND shared AND ended_at IS NULL AND resumes_at > ${now}`;
+  const need = Number(refused?.theirs ?? refused?.anyone ?? 0) || appUseMicros || 1;
+  return (await stoppedBy(db, null, { memberMicros: 0, providerExposureMicros: need }, now)) === 'month';
 }
 
 /**

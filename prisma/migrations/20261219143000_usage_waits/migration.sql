@@ -1,5 +1,11 @@
 -- A wait belongs to the person, even when several Bricks are scheduled.
 -- Delivery attempts are leases. The ID of a retry never changes.
+-- The foreign key to users needs a lock on that table. Wait at most 5 s for it, so no new write queues behind a long one.
+-- If it times out nothing is applied: mark this migration rolled back (`prisma migrate resolve --rolled-back
+-- 20261219143000_usage_waits`) and deploy again.
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+
 CREATE TABLE usage_waits (
   id text PRIMARY KEY,
   person_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -15,6 +21,9 @@ CREATE TABLE usage_waits (
   occurrences jsonb NOT NULL DEFAULT '{}',
   -- What ran out is the limit everyone shares, not this person's own
   shared boolean NOT NULL DEFAULT false,
+  -- What the refused App step would have added, and the limit that refused it
+  need_micros bigint,
+  limit_micros bigint,
   offered_at timestamptz,
   told_at timestamptz,
   back_offered_at timestamptz,
@@ -27,3 +36,5 @@ CREATE TABLE usage_gift_delivery (
   gift_id text PRIMARY KEY,
   offered_at timestamptz NOT NULL
 );
+
+COMMIT;

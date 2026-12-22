@@ -1,7 +1,7 @@
 import { brickApps } from '@/lib/instant/asker';
 import { prisma } from '@/lib/db';
 import { choicesForOwner, pickConnection, selectionForBrick } from '@/lib/app-selection';
-import { PROVIDER_RETRY_MS, providerPause, reportProviderLimit, resumeProvider } from '@/lib/app-route-events';
+import { PROVIDER_RETRY_MS, providerAlert, providerPause, reportProviderLimit, resumeProvider } from '@/lib/app-route-events';
 import { createComposioAdapter } from '@/lib/app-adapter/composio';
 
 jest.mock('@/lib/db', () => ({
@@ -93,6 +93,8 @@ it('lets a call try again by itself after the wait, and holds again if the accou
   const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse(first!.at) + PROVIDER_RETRY_MS);
   try {
     expect(await providerPause()).toBeNull();
+    // Admins are still warned until one of them says the balance was added
+    expect(await providerAlert()).toMatchObject({ revision: first!.revision, holding: false });
     await reportProviderLimit();
     expect(events).toHaveLength(2);
   } finally {

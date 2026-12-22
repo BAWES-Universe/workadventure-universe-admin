@@ -41,7 +41,7 @@ run('allowance notices and gifts, disposable database', () => {
     const before = await prisma.appSetting.findUnique({where:{key:'meter'}});
     try {
       await prisma.usageWait.deleteMany({where:{personId}});
-      await holdMonthly(personId,botId,'apps',null,true);
+      await holdMonthly(personId,botId,'apps',null,{shared:true});
       const [notice] = (await collectUsageNotices(new Date(),10,10000)).filter(n=>n.userId===tag);
       expect(notice).toMatchObject({type:'held',product:'apps',shared:true});
       await acknowledgeUsage(notice.itemId,notice.waitId);
@@ -67,6 +67,37 @@ run('allowance notices and gifts, disposable database', () => {
       await prisma.$executeRaw`DELETE FROM usage_gift_delivery WHERE gift_id=${gift.itemId}`;
       await prisma.usageWait.deleteMany({where:{personId}});
     } finally {
+      if (before) await prisma.appSetting.update({where:{key:'meter'},data:{value:before.value as never}});
+      else await prisma.appSetting.deleteMany({where:{key:'meter'}});
+    }
+  });
+  it('counts the step it refused when the shared limit still has a little room, and tells a second run-out again',async()=>{
+    const before = await prisma.appSetting.findUnique({where:{key:'meter'}});
+    const shared = async () => (await collectUsageNotices(new Date(),10,10000)).filter(n=>n.userId===tag && n.product==='apps');
+    try {
+      await prisma.usageWait.deleteMany({where:{personId}});
+      await prisma.meterRequest.deleteMany({where:{personId}});
+      // Room for 1,000: enough for the smallest charge, not for the step that was just refused
+      await saveMeterSettings({appUseCeilingMicros:1000,appUseMemberCeilingMicros:1000},personId);
+      await holdMonthly(personId,botId,'apps',null,{shared:true,needMicros:2000,limitMicros:1000});
+      const [first] = await shared();
+      await acknowledgeUsage(first.itemId,first.waitId);
+      const {id} = await requestExtra({personId,botId,product:'apps'});
+      expect((await pendingExtraRequests()).find(row=>row.id===id)).toMatchObject({shared:true});
+      await expect(decideExtra({actorId:personId,action:'give',requestId:id,product:'apps',commandId:randomUUID()}))
+        .rejects.toThrow('The limit everyone shares for Apps is used up');
+
+      // Refused again under the same limit: already told
+      await holdMonthly(personId,botId,'apps',null,{shared:true,needMicros:2000,limitMicros:1000});
+      expect(await shared()).toEqual([]);
+      // Raised, used up again: told again
+      await holdMonthly(personId,botId,'apps',null,{shared:true,needMicros:2000,limitMicros:1500});
+      const [second] = await shared();
+      expect(second).toMatchObject({type:'held',shared:true});
+      expect(second.waitId).not.toBe(first.waitId);
+    } finally {
+      await prisma.usageWait.deleteMany({where:{personId}});
+      await prisma.meterRequest.deleteMany({where:{personId}});
       if (before) await prisma.appSetting.update({where:{key:'meter'},data:{value:before.value as never}});
       else await prisma.appSetting.deleteMany({where:{key:'meter'}});
     }
