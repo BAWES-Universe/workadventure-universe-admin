@@ -16,7 +16,7 @@ import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { makeBrick } from '@/lib/brick-make';
-import { claimDueRuns, createItem, finishRun, type NewItemInput } from '@/lib/brick-items';
+import { claimDueRuns, createItem, finishRun, markDelivered, markTold, type NewItemInput } from '@/lib/brick-items';
 import { GET as listAll } from '@/app/api/bricks/items/route';
 import { GET as listOne } from '@/app/api/bricks/[id]/items/route';
 import { GET as readOne, PATCH as tap } from '@/app/api/bricks/[id]/items/[itemId]/route';
@@ -152,9 +152,31 @@ run('goals and tasks screens, in a real database', () => {
     expect(page.runs[0]).toMatchObject({ words: 'Flight', kind: 'watch', result: 'Still 120', late: false });
     expect(page.runs[1]).toMatchObject({ error: 'The site did not answer' });
     expect(page.next).toBeNull();
-    // Rows only: nothing that was said anywhere
-    expect(Object.keys(page.runs[0]).sort()).toEqual(['brickId', 'dueAt', 'error', 'finishedAt', 'fresh', 'itemId', 'kind', 'late', 'manual', 'outcome', 'result', 'runId', 'state', 'words']);
+    // Rows only: nothing that was said anywhere. A run that sent nothing has no message to point at
+    expect(Object.keys(page.runs[0]).sort()).toEqual(['brickId', 'dueAt', 'error', 'eventId', 'finishedAt', 'fresh', 'itemId', 'kind', 'late', 'manual', 'outcome', 'result', 'runId', 'state', 'told', 'words']);
+    expect(page.runs.map((one: { eventId: string | null }) => one.eventId)).toEqual([null, null, null]);
+    // The message a run sent is named, and so is the one that told the person a run failed, so the chat can be opened there
+    expect((await markDelivered(page.runs[0].runId, '$said:example.test', at(4 * HOUR))).ok).toBe(true);
+    await markTold(page.runs[1].runId, '$told:example.test');
+    const named = await (await did(req(`/api/bricks/${eli.brickId}/did`), idParams(eli.brickId))).json();
+    expect(named.runs.map((one: { eventId: string | null; told: boolean }) => [one.eventId, one.told])).toEqual([['$said:example.test', false], ['$told:example.test', true], [null, false]]);
+    // What the check last said is still the message it sent, not the one about the failure
+    expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: page.runs[1].runId } })).deliveredEventId).toBeNull();
     expect((await did(req(`/api/bricks/${eli.brickId}/did?before=soon`), idParams(eli.brickId))).status).toBe(400);
+  });
+
+  it('gives what a goal found when it asks its owner, and only once the question went out', async () => {
+    const rami = await person('rami');
+    const goal = await set(rami, { kind: 'goal', words: 'Get my visa', outcome: 'Visa issued', cadence: { type: 'every', minutes: 60 } });
+    const [one] = (await claimDueRuns(at(HOUR + 60_000))).filter((run) => run.itemId === goal.id);
+    await finishRun(one.runId, { state: 'done', outcome: 'waiting', ask: 'unsure', result: 'The site says Issued, but there is no visa to download yet.', attempt: one.attempt }, at(HOUR + 120_000));
+    signedInAs(rami.id);
+    const read = async () => (await (await listOne(req(`/api/bricks/${rami.brickId}/items`), idParams(rami.brickId))).json()).items[0];
+    expect(await read()).toMatchObject({ asking: 'unsure', asked: null });
+    await prisma.brickItem.update({ where: { id: goal.id }, data: { askToldAt: at(HOUR + 180_000) } });
+    expect(await read()).toMatchObject({ asking: 'unsure', asked: 'The site says Issued, but there is no visa to download yet.' });
+    await tap(req(`/api/bricks/${rami.brickId}/items/${goal.id}`, { method: 'PATCH', body: { action: 'keep' } }), itemParams(rami.brickId, goal.id));
+    expect(await read()).toMatchObject({ asking: null, asked: null });
   });
 
   it('reads one item for its owner only: another person, a signed-out visitor and an item that is not there all get nothing', async () => {

@@ -1519,9 +1519,11 @@ export async function markDelivered(runId: string, eventId: string, now: Date = 
  * failure in the same row does not tell again. Called only after the tell went through; if it never comes, the next failure asks for
  * the tell again, so a tell that failed is never lost. Only the run that was asked to tell can confirm it, so a late call never marks a newer row of failures.
  */
-export async function markTold(runId: string): Promise<{ ok: true; told: boolean } | { ok: false; status: 404; error: string }> {
+export async function markTold(runId: string, eventId?: string): Promise<{ ok: true; told: boolean } | { ok: false; status: 404; error: string }> {
   const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { itemId: true } });
   if (!run) return { ok: false, status: 404, error: 'Run not found' };
+  // Where the message went is kept on the run, apart from `deliveredEventId`: that one is what the check last said, and a failure is not that
+  if (eventId) await prisma.brickItemRun.updateMany({ where: { id: runId, toldEventId: null }, data: { toldEventId: eventId } });
   // Only the run that was asked to tell, and only while its row of failures is still the item's: a late confirmation from a row that has
   // since started over (a run worked, or the item was reopened) matches nothing and marks nothing
   const { count } = await prisma.brickItem.updateMany({ where: { id: run.itemId, tellRunId: runId, failureTold: false }, data: { failureTold: true, tellRunId: null } });
@@ -1539,6 +1541,8 @@ export async function markAsked(runId: string): Promise<{ ok: true; asked: boole
   const { count } = await prisma.brickItem.updateMany({ where: { id: run.itemId, askRunId: runId, askKind: { not: null }, askToldAt: null }, data: { askToldAt: new Date() } });
   return { ok: true, asked: count > 0 };
 }
+
+export const toldSchema = z.object({ eventId: z.string().trim().min(1).max(255).optional() });
 
 export const heldToldSchema = z.object({ waitId: z.string().trim().min(1).max(64) }).strict();
 
