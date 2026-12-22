@@ -139,7 +139,7 @@ const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 export function reportHeadline({ code, tool, failure, area, appName }: WordsOf, ar = false): string {
   const at = ar ? 1 : 0;
   const app = appName ?? (ar ? 'أحد التطبيقات' : 'An App');
-  if (CODES[code]) return CODES[code].headline[at].replace('{app}', app);
+  if (CODES[code]) return CODES[code].headline[at].replace('{app}', () => app);
   const how = (FAILURES[failure] ?? FAILURES.failed).short[at];
   // No step ran ("none"): the area says what it was about
   const what = tool === 'app' ? app : DOING[tool] ? capital(DOING[tool][at]) : (AREAS[area] ?? AREAS.other)[at];
@@ -149,7 +149,7 @@ export function reportHeadline({ code, tool, failure, area, appName }: WordsOf, 
 export function reportSentence({ code, tool, failure, appName }: WordsOf, ar = false): string {
   const at = ar ? 1 : 0;
   const app = appName ?? (ar ? 'أحد التطبيقات' : 'An App');
-  if (CODES[code]) return capital(CODES[code].sentence[at].replace('{app}', app));
+  if (CODES[code]) return capital(CODES[code].sentence[at].replace('{app}', () => app));
   const how = (FAILURES[failure] ?? FAILURES.failed).long[at];
   if (tool === 'app') return ar ? `أثناء استخدام ${app}، ${how}.` : `While using ${appName ?? 'an App'}, ${how}.`;
   if (!DOING[tool]) return '';

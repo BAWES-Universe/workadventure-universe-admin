@@ -454,35 +454,12 @@ export async function takeBackReportNote(id: string, key: string, now: Date = ne
   return { takenBack: true };
 }
 
-/**
- * A fixed problem that holds a note delivered after the fix was marked, when nothing took it back to New: an older Orbit confirmed that note's
- * receipt (it stamps the delivery only). Same rule as a note accepted here: delivered after the fix, so the problem comes back. Notes delivered
- * before the fix carry an earlier time than the fix, so they never count. Under the same lock as acceptance, so it runs once.
- */
-async function reopenAfterOldConfirmation(problemId: string, row: Pick<NoteRow, 'kind' | 'area' | 'operation' | 'failure'>, now: Date): Promise<void> {
-  const probe = await prisma.brickReportProblem.findUnique({ where: { id: problemId }, select: { state: true, stateAt: true } });
-  if (!probe || probe.state !== 'fixed' || !probe.stateAt) return;
-  if (!(await prisma.brickReportNote.count({ where: { problemId, takenBackAt: null, deliveredAt: { gt: probe.stateAt } } }))) return;
-  await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${row.kind}:${row.area}:${row.operation}:${row.failure}`}, 0))`;
-    const problem = await tx.brickReportProblem.findUnique({ where: { id: problemId }, select: { state: true, stateAt: true } });
-    if (!problem || problem.state !== 'fixed' || !problem.stateAt) return;
-    const late = await tx.brickReportNote.updateMany({ where: { problemId, takenBackAt: null, deliveredAt: { gt: problem.stateAt } }, data: { reopened: true } });
-    if (late.count === 0) return;
-    await tx.brickReportProblem.update({ where: { id: problemId }, data: { state: 'new', cameBack: true, reopenedByNote: true, stateAt: now } });
-  });
-}
-
 // All three receipt paths converge here. The same lock as withdrawal and operator transitions
 // makes acceptance, a possible recurrence and eligibility for delivery one atomic change.
 async function acceptNote(row: NoteRow, now: Date): Promise<number> {
   if (!row.problemId || row.takenBackAt) return 0;
-  // Already delivered. An older Orbit running beside this one confirms receipts too, and it only stamps the delivery: it never takes a fixed
-  // problem back to New. So a delivered note that landed after the fix still has to bring the problem back.
-  if (row.deliveredAt) {
-    await reopenAfterOldConfirmation(row.problemId, row, now);
-    return 0;
-  }
+  // Already delivered. One an older Orbit confirmed after a fix has brought its case back already (the database does it)
+  if (row.deliveredAt) return 0;
   const problemId = row.problemId;
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${row.kind}:${row.area}:${row.operation}:${row.failure}`}, 0))`;

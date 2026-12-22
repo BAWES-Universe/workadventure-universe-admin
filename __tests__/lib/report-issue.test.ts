@@ -94,3 +94,16 @@ it('asks for another press when GitHub did not answer clearly, and creates nothi
   api.mockResolvedValueOnce(answers([])).mockResolvedValueOnce(answers({ html_url: 'https://example.invalid/1' }, 201));
   expect(await createReportIssue('operator', draft)).toBe('unavailable');
 });
+
+it('opens nothing when the open issues can’t all be seen, and looks only at those touched since the case began', async () => {
+  const hundred = Array.from({ length: 100 }, (_, i) => listed(1000 + i, { body: 'something else' }));
+  api.mockResolvedValue(answers(hundred));
+  expect(await createReportIssue('operator', draft, null, { since: '2026-12-02T00:00:00.000Z' })).toBe('unavailable');
+  expect(api).toHaveBeenCalledTimes(10);
+  expect(api.mock.calls.every(([, path, init]) => !init && path.endsWith('&since=2026-12-01T00%3A00%3A00.000Z'))).toBe(true);
+});
+
+it('starts no GitHub request once its time is up', async () => {
+  expect(await createReportIssue('operator', draft, null, { until: Date.now() - 1 })).toBe('unavailable');
+  expect(api).not.toHaveBeenCalled();
+});
