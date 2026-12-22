@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import { endAllApprovals } from '@/lib/bot-actions';
+import { forgetKeyForms } from '@/lib/app-direct/connect';
 import { clearBrickRefusals, lockKeysOfRun, whileKeyMoves, KeyMoved } from '@/lib/ai-key-refusals';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
@@ -319,7 +320,7 @@ export async function leaveAsHolder(botId: string, holderId: string, handToUuid?
       await endAllApprovals(tx, botId, now);
       await tx.botMcpServer.deleteMany({ where: { botId } });
       await tx.spendRule.deleteMany({ where: { botId, createdById: holderId } });
-      await tx.appKeyRequest.deleteMany({ where: { botId, ownerId: holderId } });
+      await forgetKeyForms(tx, botId, holderId);
       await tx.brickItem.updateMany({ where: { botId, ownerId: holderId, state: { not: 'deleted' } }, data: { state: 'deleted', nextDueAt: null, revision: { increment: 1 } } });
       await tx.brickHome.deleteMany({ where: { botId } });
       await tx.brickVisit.deleteMany({ where: { botId } });
