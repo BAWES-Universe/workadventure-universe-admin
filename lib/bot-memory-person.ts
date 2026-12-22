@@ -30,14 +30,16 @@ function rowsWhere(botId: string, who: Remembering): Prisma.BotsMemoryWhereInput
 
 /** What was forgotten for these people of this bot, by who. */
 async function forgottenFor(botId: string, userUuids: string[]): Promise<Map<string, ForgottenKey[]>> {
-  const asked = [...new Set(userUuids.flatMap((userUuid) => [userUuid, currentIdOf(userUuid)]))];
+  // The saved id a row answers to: a row kept as history, or one still under an email, has its own
+  const savedOf = (userUuid: string) => storedPlayerId(currentIdOf(userUuid));
+  const asked = [...new Set(userUuids.flatMap((userUuid) => [userUuid, savedOf(userUuid)]))];
   const rows = asked.length === 0 ? [] : await prisma.botMemoryItemForget.findMany({ where: { botId, userUuid: { in: asked } }, select: { userUuid: true, itemKey: true, createdAt: true } });
   const byId = new Map<string, ForgottenKey[]>();
   for (const row of rows) byId.set(row.userUuid, [...(byId.get(row.userUuid) ?? []), { itemKey: row.itemKey, createdAt: row.createdAt }]);
-  // A row kept as history answers to what was forgotten under the person's id in use too
+  // What was forgotten under the person's saved id holds for such a row too
   const byPerson = new Map<string, ForgottenKey[]>();
   for (const userUuid of userUuids) {
-    const keys = [...(byId.get(userUuid) ?? []), ...(currentIdOf(userUuid) === userUuid ? [] : (byId.get(currentIdOf(userUuid)) ?? []))];
+    const keys = [...(byId.get(userUuid) ?? []), ...(savedOf(userUuid) === userUuid ? [] : (byId.get(savedOf(userUuid)) ?? []))];
     if (keys.length > 0) byPerson.set(userUuid, keys);
   }
   return byPerson;
@@ -221,73 +223,81 @@ export async function takeItemForgets(botId: string, asker: BotServerAsker): Pro
   });
 }
 
+/** One memory row written under `sentAs` moves to `userUuid`, the saved id. */
+async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string): Promise<void> {
+  const late = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
+  if (!late) return;
+  // Forgotten, and the bot server has not reported it yet: what arrived under their email goes, and is not moved in
+  const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid: null }, { userUuid: { in: [sentAs, userUuid] } }] }, select: { id: true } });
+  if (waiting) {
+    await tx.botsMemory.deleteMany({ where: { botId, userUuid: { in: [sentAs, userUuid] } } });
+    return;
+  }
+  const kept = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } } });
+  const userId = kept?.userId ?? late.userId ?? (await tx.user.findUnique({ where: { email: sentAs }, select: { id: true } }))?.id ?? null;
+  const isGuest = userId ? false : late.isGuest;
+  if (!kept) {
+    await tx.botsMemory.update({ where: { id: late.id }, data: { userUuid, userId, isGuest, updatedAt: late.updatedAt } });
+    return;
+  }
+  const [newer, older] = late.updatedAt > kept.updatedAt ? [late, kept] : [kept, late];
+  if (newer.memories !== null && older.memories !== null) {
+    const history = earlierIdOf(userUuid)!;
+    const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
+    // The older one first: it may be the one that holds the id in use
+    await tx.botsMemory.update({ where: { id: older.id }, data: { userUuid: taken ? `${history}-${older.id}` : history, userId, isGuest, updatedAt: older.updatedAt } });
+    await tx.botsMemory.update({
+      where: { id: newer.id },
+      data: { userUuid, userId, isGuest, userName: newer.userName ?? older.userName, emotions: (newer.emotions ?? older.emotions ?? Prisma.DbNull) as Prisma.InputJsonValue, updatedAt: newer.updatedAt },
+    });
+    return;
+  }
+  await tx.botsMemory.update({
+    where: { id: kept.id },
+    data: {
+      userId,
+      isGuest,
+      userName: newer.userName ?? older.userName,
+      memories: (newer.memories ?? older.memories ?? Prisma.DbNull) as Prisma.InputJsonValue,
+      emotions: (newer.emotions ?? older.emotions ?? Prisma.DbNull) as Prisma.InputJsonValue,
+      lastEmotionUpdate: newer.lastEmotionUpdate ?? older.lastEmotionUpdate,
+      updatedAt: newer.updatedAt,
+    },
+  });
+  await tx.botsMemory.delete({ where: { id: late.id } });
+}
+
 /**
  * Memory rows and things forgotten that the release before #505 wrote under an email while this one was going out move to the
  * saved id, before anything is read or written for the Brick. Somebody with a whole Forget still on its way keeps no row.
  * Where both ids have a row with memory, the newer is used and the older is kept as history; where only one has, it is kept
- * with the newer mood, so an emotions-only save never hides what was remembered. A failure only leaves it to the next call.
+ * with the newer mood, so an emotions-only save never hides what was remembered. It throws when it cannot: whoever is about to write
+ * or forget must not go on as if the rows had moved.
  */
 export async function adoptEmailRows(botId: string): Promise<void> {
-  try {
-    const email = '^[^@[:space:]]+@[^@[:space:]]+$';
-    const found = await prisma.$queryRaw<{ id: string }[]>`SELECT "user_uuid" AS "id" FROM "bots_memory" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}
-      UNION SELECT "user_uuid" FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}`;
-    if (!found?.length) return;
-    await prisma.$transaction(async (tx) => {
-      if (await purgedUnderLock(tx, botId)) return;
-      await lockPeople(tx, botId, found.flatMap(({ id }) => [id, storedPlayerId(id)]));
-      for (const { id: sentAs } of found) {
-        const userUuid = storedPlayerId(sentAs);
-        // The newer Forget where both have one; told to the bot server again under the id in use
-        await tx.$executeRaw`INSERT INTO "bot_memory_item_forgets" AS t ("id", "bot_id", "user_uuid", "item_key", "kind", "created_at", "dropped_at")
-          SELECT gen_random_uuid()::text, "bot_id", ${userUuid}, "item_key", "kind", "created_at", "dropped_at" FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" = ${sentAs}
-          ON CONFLICT ("bot_id", "user_uuid", "item_key") DO UPDATE SET "created_at" = GREATEST(t."created_at", EXCLUDED."created_at"), "dropped_at" = NULL`;
-        await tx.botMemoryItemForget.deleteMany({ where: { botId, userUuid: sentAs } });
-        const late = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
-        if (!late) continue;
-        // Forgotten, and the bot server has not reported it yet: what arrived under their email goes, and is not moved in
-        const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid: null }, { userUuid: { in: [sentAs, userUuid] } }] }, select: { id: true } });
-        if (waiting) {
-          await tx.botsMemory.deleteMany({ where: { botId, userUuid: { in: [sentAs, userUuid] } } });
-          continue;
-        }
-        const kept = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } } });
-        const userId = kept?.userId ?? late.userId ?? (await tx.user.findUnique({ where: { email: sentAs }, select: { id: true } }))?.id ?? null;
-        const isGuest = userId ? false : late.isGuest;
-        if (!kept) {
-          await tx.botsMemory.update({ where: { id: late.id }, data: { userUuid, userId, isGuest, updatedAt: late.updatedAt } });
-          continue;
-        }
-        const [newer, older] = late.updatedAt > kept.updatedAt ? [late, kept] : [kept, late];
-        if (newer.memories !== null && older.memories !== null) {
-          const history = earlierIdOf(userUuid)!;
-          const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
-          // The older one first: it may be the one that holds the id in use
-          await tx.botsMemory.update({ where: { id: older.id }, data: { userUuid: taken ? `${history}-${older.id}` : history, userId, isGuest, updatedAt: older.updatedAt } });
-          await tx.botsMemory.update({
-            where: { id: newer.id },
-            data: { userUuid, userId, isGuest, userName: newer.userName ?? older.userName, emotions: (newer.emotions ?? older.emotions ?? Prisma.DbNull) as Prisma.InputJsonValue, updatedAt: newer.updatedAt },
-          });
-          continue;
-        }
-        await tx.botsMemory.update({
-          where: { id: kept.id },
-          data: {
-            userId,
-            isGuest,
-            userName: newer.userName ?? older.userName,
-            memories: (newer.memories ?? older.memories ?? Prisma.DbNull) as Prisma.InputJsonValue,
-            emotions: (newer.emotions ?? older.emotions ?? Prisma.DbNull) as Prisma.InputJsonValue,
-            lastEmotionUpdate: newer.lastEmotionUpdate ?? older.lastEmotionUpdate,
-            updatedAt: newer.updatedAt,
-          },
-        });
-        await tx.botsMemory.delete({ where: { id: late.id } });
-      }
-    });
-  } catch (error) {
-    console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown');
-  }
+  const email = '^[^@[:space:]]+@[^@[:space:]]+$';
+  const found = await prisma.$queryRaw<{ id: string }[]>`SELECT "user_uuid" AS "id" FROM "bots_memory" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}
+    UNION SELECT "user_uuid" FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}`;
+  if (!found?.length) return;
+  await prisma.$transaction(async (tx) => {
+    if (await purgedUnderLock(tx, botId)) return;
+    await lockPeople(tx, botId, found.flatMap(({ id }) => [id, storedPlayerId(id)]));
+    for (const { id: sentAs } of found) {
+      const userUuid = storedPlayerId(sentAs);
+      // The newer Forget where both have one; told to the bot server again under the id in use
+      await tx.$executeRaw`INSERT INTO "bot_memory_item_forgets" AS t ("id", "bot_id", "user_uuid", "item_key", "kind", "created_at", "dropped_at")
+        SELECT gen_random_uuid()::text, "bot_id", ${userUuid}, "item_key", "kind", "created_at", "dropped_at" FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" = ${sentAs}
+        ON CONFLICT ("bot_id", "user_uuid", "item_key") DO UPDATE SET "created_at" = GREATEST(t."created_at", EXCLUDED."created_at"), "dropped_at" = NULL`;
+      await tx.botMemoryItemForget.deleteMany({ where: { botId, userUuid: sentAs } });
+      await moveLateRow(tx, botId, sentAs, userUuid);
+      // What is forgotten under the saved id is taken out of what was moved in, not only hidden when it is read
+      const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { id: true, memories: true, updatedAt: true } });
+      if (!row?.memories) continue;
+      const keys = await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } });
+      if (keys.length === 0) continue;
+      await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutForgotten(row.memories, keys) ?? Prisma.DbNull) as Prisma.InputJsonValue, updatedAt: row.updatedAt } });
+    }
+  });
 }
 
 /**

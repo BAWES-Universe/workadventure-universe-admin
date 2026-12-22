@@ -29,6 +29,8 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(),
     $executeRaw: jest.fn(),
+    // Rows left under an email (#505): none in these tests
+    $queryRaw: jest.fn(async () => []),
     bot: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
     universe: { findUnique: jest.fn(), update: jest.fn() },
     user: { findUnique: jest.fn() },

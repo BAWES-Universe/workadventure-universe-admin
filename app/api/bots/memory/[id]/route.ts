@@ -57,7 +57,8 @@ export async function GET(
       const stored = storedPlayerId(userUuidFilter);
       where.userUuid = stored === userUuidFilter ? userUuidFilter : { in: [userUuidFilter, stored] };
     }
-    if (isServiceToken) await adoptEmailRows(botId);
+    // A restore that fails would have the bot server start everybody afresh, so this one answers from what is there
+    if (isServiceToken) await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
 
     const rows = await prisma.botsMemory.findMany({
       where,

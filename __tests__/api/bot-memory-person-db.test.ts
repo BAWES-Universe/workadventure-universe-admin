@@ -395,6 +395,48 @@ run('what a bot remembers about a person (real database)', () => {
     await settle();
   });
 
+  it('takes what is forgotten out of what a sparse save moves in, on both save paths', async () => {
+    const coffee = memoryItemKey('pref', null, COFFEE);
+    for (const kind of ['periodic', 'immediate']) {
+      const email = `${kind}-${tag}@example.test`;
+      const saved = storedPlayerId(email);
+      await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf() } });
+      await prisma.botMemoryItemForget.create({ data: { botId: melodyId, userUuid: saved, itemKey: coffee, kind: 'pref' } });
+      const body = kind === 'periodic' ? { memories: [{ userUuid: email, isGuest: true, userName: 'Sparse' }] } : { saveType: 'immediate', userUuid: email, emotions: { mood: 3 } };
+      expect((await save(asBotServer(`/api/bots/memory/${melodyId}`, body), params(melodyId))).status).toBe(200);
+      await settle();
+      const kept = JSON.stringify((await rows(melodyId, saved))?.memories);
+      expect(kept).toContain('lo-fi');
+      expect(kept).not.toContain(COFFEE);
+    }
+  });
+
+  it('refuses a save and a Forget when the earlier rows cannot be moved, and still restores', async () => {
+    const email = `down-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf() } });
+    const failing = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('down'));
+    const refused = await save(asBotServer(`/api/bots/memory/${melodyId}`, { saveType: 'immediate', userUuid: email, emotions: { mood: 1 } }), params(melodyId));
+    expect(refused.status).toBe(500);
+    failing.mockRejectedValueOnce(new Error('down'));
+    const forget = await forgetByKey(asBotServer(`/api/bots/memory/${melodyId}/items`, { userUuid: email, itemKey: memoryItemKey('pref', null, COFFEE), kind: 'pref' }), params(melodyId));
+    expect(forget.status).toBe(500);
+    failing.mockRejectedValueOnce(new Error('down'));
+    expect((await readSaved(asBotServer(`/api/bots/memory/${melodyId}`), params(melodyId))).status).toBe(200);
+    failing.mockRestore();
+    await settle();
+    expect(await rows(melodyId, saved)).toBeNull();
+    expect(await prisma.botMemoryItemForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(0);
+  });
+
+  it('hides what was forgotten under the saved id in a row still under the email', async () => {
+    const email = `sara-${tag}@example.test`;
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: people.sara.uuid } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
+    await prisma.botMemoryItemForget.create({ data: { botId: melodyId, userUuid: storedPlayerId(email), itemKey: memoryItemKey('pref', null, COFFEE), kind: 'pref' } });
+    expect(await valuesOf('sara', melodyId)).not.toContain(COFFEE);
+  });
+
   it('moves nothing in for somebody whose whole Forget is still on its way', async () => {
     const email = `gone-${tag}@example.test`;
     const saved = storedPlayerId(email);
