@@ -52,14 +52,18 @@ it('states in the release guide that an Orbit from before 253 still hides a publ
 
 it('adds only a table nothing else points at and replaces the trigger function in migration 254, so it locks nothing in use', () => {
   const sql = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
-  expect(sql.match(/\b(ALTER|DROP|UPDATE|DELETE FROM "discover_handle)\b/g)).toBeNull();
+  // The only update is the reservation's own date, on conflict, in the new table
+  const upsert = /ON CONFLICT \("handle"\) DO UPDATE SET "retired_at" = EXCLUDED\."retired_at" WHERE "discover_handle_reservations"\."user_id" = EXCLUDED\."user_id"; /;
+  const flat = sql.replace(/\s+/g, ' ');
+  expect(flat).toMatch(upsert);
+  expect(flat.replace(upsert, '').match(/\b(ALTER|DROP|UPDATE|DELETE FROM "discover_handle)\b/g)).toBeNull();
   expect(sql).not.toMatch(/REFERENCES|lock_timeout/i);
   expect(sql.match(/CREATE TABLE "([a-z_]+)"/g)).toEqual(['CREATE TABLE "discover_handle_reservations"']);
   // The function is the one of 253 with the reservation written first and the same limit applied, nothing else
   const body = (text: string) => text.replace(/--[^\n]*/g, '').match(/\$\$([\s\S]*?)\$\$/)![1].replace(/\s+/g, ' ').trim();
   const before = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8');
   const withoutReservations = body(sql)
-    .replace(/INSERT INTO "discover_handle_reservations".*?ON CONFLICT \("handle"\) DO NOTHING; /, '')
+    .replace(/INSERT INTO "discover_handle_reservations".*?= EXCLUDED\."user_id"; /, '')
     .replace(/DELETE FROM "discover_handle_reservations".*?LIMIT \d+\); /, '');
   expect(withoutReservations).toBe(body(before));
   // The limit the function applies is the one the application applies
@@ -753,6 +757,29 @@ run('Discover collections and makers', () => {
         await tx.$executeRaw`DELETE FROM discover_collections WHERE id = ${shelf}`;
         await tx.$executeRaw`INSERT INTO users (id, uuid, name, email, updated_at) VALUES (${author.id}, ${author.uuid}, ${author.name}, ${author.email}, NOW())`;
       }
+      throw rollback;
+    })).rejects.toBe(rollback);
+  });
+
+  it('migration 254 stamps a deleted account\u2019s own already-reserved handle as given up now, so it is not the one released', async () => {
+    const full = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+    const author = await makePerson('Back'), other = await makePerson('Holder'), live = 'back-' + tag, held = 'held-' + tag;
+    const rollback = new Error('rollback');
+    await expect(prisma.$transaction(async tx => {
+      await tx.$executeRawUnsafe(full.slice(full.indexOf('CREATE OR REPLACE FUNCTION')));
+      await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, enabled) VALUES (${author.id}, ${live}, 'Back', true)`;
+      // An Orbit that predates the reservations let the account take its handle back and left the old reservation, older than five newer ones
+      await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${live}, ${author.id}, NOW() - interval '10 days')`;
+      for (let n = 1; n <= MAX_RESERVED_HANDLES; n++) await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${'newer' + n + '-' + tag}, ${author.id}, NOW() - interval '1 day' * ${n}::int)`;
+      await tx.$executeRaw`DELETE FROM users WHERE id = ${author.id}`;
+      const kept = (await tx.$queryRaw<{ handle: string }[]>`SELECT handle FROM discover_handle_reservations WHERE user_id = ${author.id}`).map(r => r.handle);
+      expect(kept).toContain(live);
+      expect(kept).toHaveLength(MAX_RESERVED_HANDLES);
+      // Another account's reservation of a handle is never restamped or taken over
+      await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${held}, ${author.id}, NOW() - interval '10 days')`;
+      await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, enabled) VALUES (${other.id}, ${held}, 'Holder', true)`;
+      await tx.$executeRaw`DELETE FROM users WHERE id = ${other.id}`;
+      expect(await tx.$queryRaw`SELECT user_id, retired_at < NOW() - interval '9 days' AS old FROM discover_handle_reservations WHERE handle = ${held}`).toEqual([{ user_id: author.id, old: true }]);
       throw rollback;
     })).rejects.toBe(rollback);
   });

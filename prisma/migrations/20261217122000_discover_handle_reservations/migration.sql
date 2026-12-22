@@ -20,7 +20,8 @@ BEGIN
         SELECT m."handle", m."user_id", GREATEST(clock_timestamp()::timestamp(3),
             COALESCE((SELECT max(r."retired_at") + interval '1 millisecond' FROM "discover_handle_reservations" r WHERE r."user_id" = OLD."id"), '-infinity'::timestamp))
         FROM "discover_makers" m WHERE m."user_id" = OLD."id"
-        ON CONFLICT ("handle") DO NOTHING;
+        -- A handle the account had taken back without its reservation being removed is given up now, so it is stamped now, not on its old date
+        ON CONFLICT ("handle") DO UPDATE SET "retired_at" = EXCLUDED."retired_at" WHERE "discover_handle_reservations"."user_id" = EXCLUDED."user_id";
     DELETE FROM "discover_handle_reservations" WHERE "user_id" = OLD."id" AND "handle" NOT IN (
         SELECT "handle" FROM "discover_handle_reservations" WHERE "user_id" = OLD."id" ORDER BY "retired_at" DESC, "handle" LIMIT 5);
     DELETE FROM "discover_makers" WHERE "user_id" = OLD."id";
