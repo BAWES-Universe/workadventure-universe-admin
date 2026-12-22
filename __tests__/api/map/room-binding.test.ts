@@ -101,7 +101,7 @@ it('refuses a combined address and map change before writing the room or file', 
 
 it('never returns an obsolete address if the room identity guard fails', async () => {
   delete process.env.DEFAULT_DOMAIN;
-  jest.mocked(fetch).mockResolvedValueOnce(Response.json({ maps: {} })).mockResolvedValueOnce(new Response(null, { status: 404 }));
+  jest.mocked(fetch).mockResolvedValueOnce(Response.json({ maps: {} })).mockResolvedValueOnce(new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 }));
   (prisma.room.update as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('Gone'), { code: 'P2025' }));
   const result = await openRoom();
   expect(result.status).toBe(409);
@@ -133,7 +133,7 @@ it('keeps a bound legacy play host on visits and Save without contacting the sto
 it('finds existing DEFAULT_DOMAIN placements before creating a blank file', async () => {
   const oldPath = storage + '/other.example.test/u/w/r/map.wam';
   jest.mocked(fetch).mockImplementation(async url => String(url).endsWith('/maps') ?
-    Response.json({ maps: {} }) : new Response(null, { status: url === oldPath ? 200 : 404 }));
+    Response.json({ maps: {} }) : new Response(null, { headers: { 'x-powered-by': 'Express' }, status: url === oldPath ? 200 : 404 }));
   expect((await (await openRoom()).json()).wamUrl).toBe(oldPath);
   expect(jest.mocked(fetch).mock.calls.every(([, init]) => init?.method !== 'PUT')).toBe(true);
 });

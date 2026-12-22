@@ -4,7 +4,9 @@ import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
-import { discoveryBinding, findRoomWam, reserveRoomAddress, RoomAddressError, roomBinding, roomWamAddresses } from '@/lib/room-wam';
+import {
+  discoveryBinding, findRoomWam, reserveRoomAddress, retireRoomWams, RoomAddressError, roomBinding, roomWamAddresses,
+} from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -119,7 +121,7 @@ export async function GET(
         const file = await findRoomWam(storage, token, addresses);
         if (file && file.url !== room.wamUrl) {
           await prisma.room.update({
-            where: discoveryBinding(room, file.url, world.universe.slug, world.slug),
+            where: discoveryBinding(room, file.url, world.universe.slug, world.slug, file.url !== addresses[0].url),
             data: { wamUrl: file.url },
           });
           room = { ...room, wamUrl: file.url };
@@ -331,6 +333,22 @@ export async function PATCH(
     }
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
     
+    const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
+    // Choosing the current map again checks the file, and switches it if an earlier switch never reached it.
+    const reselected = updateData.mapUrl === undefined && updateData.slug === undefined &&
+      (!!data.templateMapId || !!data.mapUrl);
+    if (reselected && mapUrl && storage && token && play) {
+      try {
+        const { world, slug, wamUrl } = existing;
+        const addresses = roomWamAddresses(storage, new URL(play).hostname, world.universe.slug, world.slug, slug, wamUrl);
+        const file = await findRoomWam(storage, token, addresses);
+        if (file && !await storedMapMatches(file.url, mapUrl, token)) updateData.mapUrl = mapUrl;
+      } catch (error) {
+        console.error('Could not check the saved map:', error);
+        return NextResponse.json({ error: 'Could not check the saved map. Please try again.' }, { status: 503 });
+      }
+    }
+
     const changeMap = updateData.mapUrl !== undefined;
     const selectsMap = data.mapUrl !== undefined || data.templateMapId !== undefined || updateData.slug !== undefined;
     const update = {
@@ -371,7 +389,6 @@ export async function PATCH(
         },
       },
     } as const;
-    const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
     if (updateData.slug !== undefined) {
       if (changeMap) {
         return NextResponse.json({
@@ -380,7 +397,7 @@ export async function PATCH(
       }
       const { world } = existing;
       const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug,
-        tx => tx.room.update({ ...update, data: { ...updateData, wamUrl: null } }));
+        tx => tx.room.update({ ...update, data: { ...updateData, wamUrl: null } }), existing);
       return NextResponse.json(renamed);
     }
     if (!changeMap || !storage || !token || !play) {
@@ -550,6 +567,7 @@ export async function DELETE(
             universe: {
               select: {
                 id: true,
+                slug: true,
                 ownerId: true,
               },
             },
@@ -588,6 +606,8 @@ export async function DELETE(
     }
     
     await deleteWithHiddenBotData({ roomId: id }, () => prisma.room.delete({ where: { id } }));
+    // Only after the room is gone: a delete that failed must leave its map where it is.
+    await retireRoomWams(room.world.universe.slug, room.world.slug, room);
     
     return NextResponse.json({ success: true });
   } catch (error) {

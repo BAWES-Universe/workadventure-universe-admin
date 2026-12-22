@@ -1,0 +1,240 @@
+import { NextRequest } from 'next/server';
+import { GET as visit } from '@/app/api/map/route';
+import { DELETE, PATCH } from '@/app/api/admin/rooms/[id]/route';
+import { POST as createWorld } from '@/app/api/admin/worlds/route';
+import { POST as createUniverse } from '@/app/api/admin/universes/route';
+import { prisma } from '@/lib/db';
+import { patchWamMapUrl } from '@/lib/map-storage';
+import { discoveryBinding, findRoomWam, roomWamAddresses } from '@/lib/room-wam';
+import { validateAccessToken } from '@/lib/oidc';
+
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), delete: jest.fn() },
+    roomTemplateMap: { findUnique: jest.fn() },
+    $queryRaw: jest.fn(async () => [{ id: 'world' }]),
+    $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),
+  },
+}));
+jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
+jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn() }));
+jest.mock('@/lib/bot-privacy', () => ({ deleteWithHiddenBotData: (_where: unknown, run: () => unknown) => run() }));
+jest.mock('@/lib/access-scope', () => ({}));
+
+const play = 'https://play.example.test';
+const storage = 'https://storage.example.test';
+const mapUrl = play + '/one.tmj';
+const at = (slug: string, host = 'play.example.test') => `${host}/u/w/${slug}/map.wam`;
+const blank = () => ({ mapUrl, areas: [] as unknown[], entities: {}, vendor: {} as Record<string, unknown> });
+const furnished = () => ({ ...blank(), areas: [{ name: 'Exit' }] });
+const missing = () => new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+
+let files: Map<string, ReturnType<typeof blank>>;
+let writes: string[];
+let room: Record<string, unknown>;
+
+/** A small map-storage: the files by key, with the endpoints Orbit uses. */
+function fakeStorage() {
+  jest.spyOn(global, 'fetch').mockImplementation(async (input, init = {}) => {
+    const url = new URL(String(input));
+    const key = url.pathname.slice(1);
+    if (key === 'maps') return Response.json({ maps: Object.fromEntries([...files.keys()].map(path => [path, {}])) });
+    if (key === 'move') {
+      const { source, destination } = JSON.parse(String(init.body));
+      files.set(destination, files.get(source)!);
+      files.delete(source);
+      writes.push(`MOVE ${source} ${destination}`);
+      return new Response(null);
+    }
+    const file = files.get(key);
+    if (init.method === 'PUT') {
+      writes.push(`PUT ${key}`);
+      files.set(key, JSON.parse(String(init.body)));
+      return new Response(null);
+    }
+    if (!file) return missing();
+    if (init.method === 'HEAD') return new Response(null);
+    if (init.method === 'PATCH') {
+      const [{ path, value }] = JSON.parse(String(init.body));
+      writes.push(`PATCH ${key} ${path}`);
+      if (path === '/mapUrl') file.mapUrl = value;
+      else file.vendor.orbit = value;
+      return new Response(null);
+    }
+    return Response.json(file);
+  });
+}
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  jest.replaceProperty(process, 'env', {
+    ...process.env, PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: 'test',
+    PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
+  });
+  jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  files = new Map();
+  writes = [];
+  room = {
+    id: 'room', worldId: 'world', slug: 'r', name: 'Room', isPublic: true, mapUrl, wamUrl: null,
+    world: { slug: 'w', isPublic: true, universe: { slug: 'u', isPublic: true } },
+  };
+  (prisma.room.findFirst as jest.Mock).mockImplementation(async () => ({ ...room }));
+  (prisma.room.findUnique as jest.Mock).mockImplementation(async ({ where }) => (where.id ? { ...room } : null));
+  (prisma.room.update as jest.Mock).mockReset().mockImplementation(async ({ data }) => Object.assign(room, data));
+  fakeStorage();
+});
+afterEach(() => jest.restoreAllMocks());
+
+const admin = () => ({ authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN });
+const params = () => ({ params: Promise.resolve({ id: 'room' }) });
+const save = (body: object) => PATCH(new NextRequest(play + '/api/admin/rooms/room', {
+  method: 'PATCH', headers: admin(), body: JSON.stringify(body),
+}), params());
+const open = (query = '') => visit(new NextRequest(`${play}/api/map?playUri=${play}/@/u/w/${room.slug}${query}`));
+
+describe('a 404 counts only when map-storage gave it', () => {
+  it('does not report a map switch as done while a proxy answers for map-storage', async () => {
+    jest.mocked(fetch).mockImplementation(async () => new Response('404 page not found', { status: 404 }));
+    await expect(patchWamMapUrl(storage, at('r'), mapUrl, 'test')).rejects.toThrow('did not come from map-storage');
+    expect((await save({ mapUrl: play + '/two.tmj' })).status).toBe(503);
+  });
+
+  it('asks map-storage to identify itself when the header is stripped on the way', async () => {
+    jest.mocked(fetch).mockImplementation(async url =>
+      String(url).endsWith('/ping') ? new Response('pong') : new Response(null, { status: 404 }));
+    await expect(patchWamMapUrl(storage, at('r'), mapUrl, 'test')).resolves.toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('choosing the current map again', () => {
+  it('switches a file that an earlier switch never reached', async () => {
+    files.set(at('r'), { ...furnished(), mapUrl: play + '/old.tmj' });
+    expect((await save({ mapUrl })).status).toBe(200);
+    expect(writes).toEqual([`PATCH ${at('r')} /mapUrl`]);
+    expect(files.get(at('r'))).toMatchObject({ mapUrl, areas: [{ name: 'Exit' }] });
+  });
+
+  it('says so when the file cannot be checked', async () => {
+    jest.mocked(fetch).mockImplementation(async () => new Response(null, { status: 503 }));
+    expect((await save({ mapUrl })).status).toBe(503);
+    expect(prisma.room.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('room addresses', () => {
+  it('lets a renamed room return to its address, with its areas and its current map', async () => {
+    files.set(at('r'), furnished());
+    expect((await save({ slug: 'typo' })).status).toBe(200);
+    expect(files.get(at('r'))!.vendor.orbit).toEqual({ roomId: 'room', worldId: 'world' });
+
+    room.mapUrl = play + '/two.tmj'; // switched while it was at the other address
+    expect((await save({ slug: 'r' })).status).toBe(200);
+    expect(files.get(at('r'))).toMatchObject({ mapUrl: play + '/two.tmj', areas: [{ name: 'Exit' }] });
+  });
+
+  it('keeps the address from every other room', async () => {
+    files.set(at('taken'), { ...furnished(), vendor: { orbit: { roomId: 'other', worldId: 'world' } } });
+    expect((await save({ slug: 'taken' })).status).toBe(409);
+    expect(writes).toEqual([]);
+  });
+
+  it('frees the address of a deleted room without removing its file', async () => {
+    files.set(at('r'), furnished());
+    const response = await DELETE(new NextRequest(play + '/api/admin/rooms/room', {
+      method: 'DELETE', headers: admin(),
+    }), params());
+    expect(response.status).toBe(200);
+    expect(files.has(at('r'))).toBe(false);
+    expect(files.get(at('r') + '.deleted-room')).toMatchObject({ areas: [{ name: 'Exit' }] });
+  });
+
+  it('still deletes the room when map-storage is down', async () => {
+    jest.mocked(fetch).mockImplementation(async () => new Response(null, { status: 503 }));
+    const response = await DELETE(new NextRequest(play + '/api/admin/rooms/room', {
+      method: 'DELETE', headers: admin(),
+    }), params());
+    expect(response.status).toBe(200);
+    expect(prisma.room.delete).toHaveBeenCalled();
+  });
+
+  it.each([createWorld, createUniverse])('refuses a new parent address that no room file can use', async create => {
+    const response = await create(new NextRequest(play + '/api/admin/worlds', {
+      method: 'POST', headers: admin(),
+      body: JSON.stringify({
+        universeId: '02970266-f69e-4f40-b547-9394c94752c2', ownerId: '02970266-f69e-4f40-b547-9394c94752c2',
+        slug: 'old..name', name: 'Old',
+      }),
+    }));
+    expect(response.status).toBe(400);
+    expect(JSON.stringify(await response.json())).toContain('Invalid address');
+  });
+});
+
+describe('PLAY_URL and DEFAULT_DOMAIN that differ', () => {
+  const stored = storage + '/' + at('r', 'rooms.example.test');
+  beforeEach(() => {
+    process.env.DEFAULT_DOMAIN = 'rooms.example.test';
+    room.wamUrl = stored;
+  });
+
+  it('opens the furnished copy, not a blank one that the stored link points at', async () => {
+    files.set(at('r', 'rooms.example.test'), blank());
+    files.set(at('r'), furnished());
+    expect((await (await open()).json()).wamUrl).toBe(storage + '/' + at('r'));
+    expect(writes).toEqual([]);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('more than one host name'), expect.anything());
+  });
+
+  it('keeps the stored copy when it has something in it', async () => {
+    files.set(at('r', 'rooms.example.test'), furnished());
+    files.set(at('r'), blank());
+    expect((await (await open()).json()).wamUrl).toBe(stored);
+  });
+
+  it('reports a map left under a host name that is no longer configured', async () => {
+    process.env.DEFAULT_DOMAIN = 'play.example.test';
+    room.wamUrl = null;
+    files.set(at('r', 'retired.example.test'), furnished());
+    await open();
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining(`another host name. Set DEFAULT_DOMAIN to that host to bring it back. ${at('r', 'retired.example.test')}`),
+      expect.anything()
+    );
+    expect(files.get(at('r', 'retired.example.test'))).toEqual(furnished());
+  });
+
+  it('records a fallback only if the room was not saved since it was read', async () => {
+    const updatedAt = new Date('2026-12-22T00:00:00Z');
+    Object.assign(room, { updatedAt, wamUrl: null });
+    process.env.DEFAULT_DOMAIN = 'rooms.example.test';
+    files.set(at('r', 'rooms.example.test'), furnished());
+    await open();
+    expect(prisma.room.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ OR: [{ wamUrl: null, updatedAt }, { wamUrl: stored }] }),
+    }));
+    const addresses = roomWamAddresses(storage, 'play.example.test', 'u', 'w', 'r');
+    expect((await findRoomWam(storage, 'test', addresses))?.url).toBe(stored);
+    expect(discoveryBinding(room as never, stored, 'u', 'w').OR[0]).not.toHaveProperty('updatedAt');
+  });
+});
+
+describe('a room made private during its first visit', () => {
+  beforeEach(() => {
+    // The switch commits after the visit has read the room and before it writes the file.
+    (prisma.room.update as jest.Mock).mockImplementation(async ({ data }) => Object.assign(room, data, { isPublic: false }));
+  });
+
+  it('gives a guest the sign-in screen, not the new map', async () => {
+    const details = await (await open()).json();
+    expect(details).toMatchObject({ policy: 'private', authenticationMandatory: true });
+    expect(details.wamUrl).toBeUndefined();
+  });
+
+  it('gives a signed-in visitor the private policy', async () => {
+    jest.mocked(validateAccessToken).mockResolvedValue({} as never);
+    const details = await (await open('&authToken=token')).json();
+    expect(details).toMatchObject({ policy: 'private', authenticationMandatory: true, wamUrl: storage + '/' + at('r') });
+  });
+});

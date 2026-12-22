@@ -73,14 +73,14 @@ describe('room WAM storage requests', () => {
     (prisma.room.update as jest.Mock).mockReset().mockImplementation(async ({ data }) => ({ ...room, ...data }));
     (prisma.roomTemplateMap.findUnique as jest.Mock).mockResolvedValue({ mapUrl, isActive: true });
     bytes = furnished;
-    head = () => new Response(null, { status: bytes ? 200 : 404 });
+    head = () => new Response(null, { headers: { 'x-powered-by': 'Express' }, status: bytes ? 200 : 404 });
     cache = Response.json({ maps: {} });
     patchStatus = 200;
     writes = [];
     jest.spyOn(global, 'fetch').mockImplementation(async (url, init = {}) => {
       if (url === storage + '/maps') return cache.clone();
       if (init.method === 'HEAD') return head();
-      if (init.method === 'GET') return new Response(bytes, { status: bytes ? 200 : 404 });
+      if (init.method === 'GET') return new Response(bytes, { headers: { 'x-powered-by': 'Express' }, status: bytes ? 200 : 404 });
       writes.push(init);
       if (init.method === 'PUT') {
         if (new Headers(init.headers).get('If-None-Match') === '*' && bytes) return new Response(null, { status: 412 });
@@ -107,7 +107,7 @@ describe('room WAM storage requests', () => {
   it('repairs a missing historical link on details reload without writing any file', async () => {
     const missing = wamUrl.replace('/play.', '/retired.');
     (prisma.room.findUnique as jest.Mock).mockResolvedValue({ ...room, wamUrl: missing });
-    jest.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 404 }));
+    jest.mocked(fetch).mockResolvedValueOnce(new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 }));
     const response = await details(new NextRequest(address), params);
     expect((await response.json()).wamUrl).toBe(wamUrl);
     expect(fetch).toHaveBeenCalledWith(missing, expect.objectContaining({ method: 'HEAD' }));
@@ -302,7 +302,7 @@ describe('room WAM storage requests', () => {
     const allChecked = new Promise<void>(resolve => { ready = resolve; });
     head = () => {
       if (++misses === 20) ready();
-      return new Response(null, { status: 404 });
+      return new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 });
     };
     const visits = Promise.all(Array.from({ length: 20 }, openRoom));
     await allChecked;
@@ -330,7 +330,7 @@ describe('room WAM storage requests', () => {
   it.each([404, 200, 503])('checks again after a rejected create and a second HEAD of %i', async second => {
     bytes = undefined;
     let checks = 0;
-    head = () => new Response(null, { status: ++checks === 1 ? 404 : second });
+    head = () => new Response(null, { headers: { 'x-powered-by': 'Express' }, status: ++checks === 1 ? 404 : second });
     const realFetch = jest.mocked(fetch).getMockImplementation()!;
     jest.mocked(fetch).mockImplementation(async (url, init) => {
       if (init?.method === 'PUT') return new Response(null, { status: 403 });
@@ -360,7 +360,7 @@ describe('room WAM storage requests', () => {
 
   it.each([200, 412])('repairs only the room association after rollback following PUT %i', async status => {
     if (status === 200) bytes = undefined;
-    head = () => new Response(null, { status: 404 });
+    head = () => new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 });
     failCommit();
     await openRoom();
     expect(prisma.room.update).toHaveBeenNthCalledWith(2, repair);
@@ -380,14 +380,14 @@ describe('room WAM storage requests', () => {
     bytes = undefined;
     head = () => {
       (prisma.room.update as jest.Mock).mockResolvedValueOnce({ mapUrl: replacement });
-      return new Response(null, { status: 404 });
+      return new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 });
     };
     await openRoom();
     expect(JSON.parse(bytes!).mapUrl).toBe(replacement);
   });
 
   it('accepts 412 if another creator has already furnished the room', async () => {
-    head = () => new Response(null, { status: 404 });
+    head = () => new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 });
     await openRoom();
     expect(writes.map(w => w.method)).toEqual(['PUT']);
     expect(bytes).toBe(furnished);

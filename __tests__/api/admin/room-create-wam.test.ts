@@ -47,7 +47,7 @@ describe('a new room must not inherit another room’s map file', () => {
 
   it('allows a direct 404 and leaves creation of the file to the first visit', async () => {
     delete process.env.DEFAULT_DOMAIN;
-    jest.mocked(fetch).mockResolvedValue(new Response(null, { status: 404 }));
+    jest.mocked(fetch).mockResolvedValue(new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 }));
     expect((await create()).status).toBe(201);
     expect(prisma.room.create).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledTimes(1);

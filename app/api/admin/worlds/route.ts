@@ -4,12 +4,13 @@ import { prisma } from '@/lib/db';
 import { ADMIN_KEY, syncNewWorld } from '@/lib/roles';
 import { joinUniverse, roleIdsForTags } from '@/lib/universe-members';
 import { z } from 'zod';
+import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
 
 const createWorldSchema = z.object({
   universeId: z.string().uuid(),
-  slug: z.string().min(1).max(100),
+  slug: z.string().min(1).max(100).refine(validWamSegment, 'Invalid address.'),
   name: z.string().min(1).max(200),
   description: z.string().nullable().optional(),
   isPublic: z.boolean().default(true),

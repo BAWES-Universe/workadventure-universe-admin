@@ -12,9 +12,9 @@ export const runtime = 'nodejs';
 
 // A burst of visitors can all see the same 404. Let them wait outside the database
 // pool. The conditional PUT is still required across processes and for late requests.
-const pendingCreates = new Map<string, Promise<void>>();
+const pendingCreates = new Map<string, Promise<{ isPublic?: boolean }>>();
 
-function createOnce(key: string, create: () => Promise<void>): Promise<void> {
+function createOnce(key: string, create: () => Promise<{ isPublic?: boolean }>) {
   const pending = pendingCreates.get(key);
   if (pending) return pending;
   const started = create().finally(() => pendingCreates.delete(key));
@@ -218,15 +218,23 @@ export async function GET(request: NextRequest) {
         try {
           const existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
           if (!existing) {
-            await createOnce(`${roomData.id}:${wamUrl}`, () =>
+            const created = await createOnce(`${roomData.id}:${wamUrl}`, () =>
               createWamFile(prisma, roomData, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl)
             );
+            // The new file carries the current selection. If the room was made private while this visit
+            // waited, answer as for a private room, not from the visibility read before.
+            if (isPublicRoom && created.isPublic === false) {
+              if (!(authToken && (await validateAccessToken(authToken)))) {
+                return NextResponse.json(getSignInBootstrap(request));
+              }
+              roomData.isPublic = false;
+            }
           } else {
             wamUrl = existing.url;
           }
           if (existing && roomData.wamUrl !== wamUrl) {
             await prisma.room.update({
-              where: discoveryBinding(roomData, existing.url, universeSlug, worldSlug),
+              where: discoveryBinding(roomData, existing.url, universeSlug, worldSlug, existing.url !== addresses[0].url),
               data: { wamUrl },
             });
           }

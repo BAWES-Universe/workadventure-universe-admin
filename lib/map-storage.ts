@@ -82,18 +82,39 @@ function storageFetch(url: string, apiToken: string, init: RequestInit, deadline
   });
 }
 
-/** A direct 404 is the only negative answer. Any other failure is indeterminate. */
+// map-storage is an Express app. A proxy that has no route to it can answer 404 too, which says nothing about the file.
+function answeredByMapStorage(response: Response) {
+  return !!response.headers.get('x-powered-by')?.includes('Express');
+}
+
+/** A direct 404 from map-storage is the only negative answer. Any other failure is indeterminate. */
 export async function checkWamExistsDirect(
   publicMapStorageUrl: string,
   wamPath: string,
   apiToken: string,
   deadline?: number
 ): Promise<boolean> {
-  const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
-  const response = await storageFetch(url, apiToken, { method: 'HEAD' }, deadline);
-  if (response.status === 404) return false;
+  const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
+  const head = () => storageFetch(`${baseUrl}/${wamPath}`, apiToken, { method: 'HEAD' }, deadline);
+  let response = await head();
+  if (response.status === 404) {
+    if (answeredByMapStorage(response)) return false;
+    // Either something in front answered, or it strips the header. Have the service identify itself, then ask again.
+    const ping = await storageFetch(`${baseUrl}/ping`, apiToken, { method: 'GET' }, deadline);
+    if (!ping.ok || (await ping.text()).trim() !== 'pong') {
+      throw new Error('WAM check failed (the HTTP 404 did not come from map-storage)');
+    }
+    response = await head();
+    if (response.status === 404) return false;
+  }
   if (!response.ok) throw new Error(`WAM check failed (HTTP ${response.status})`);
   return true;
+}
+
+export async function listStoredMaps(publicMapStorageUrl: string, apiToken: string): Promise<MapsCacheFileFormat['maps']> {
+  const response = await storageFetch(`${publicMapStorageUrl.replace(/\/$/, '')}/maps`, apiToken, { method: 'GET' });
+  if (!response.ok) throw new Error(`Map list failed (HTTP ${response.status})`);
+  return ((await response.json()) as MapsCacheFileFormat).maps;
 }
 
 /** The list can be stale after a restart. A hit avoids a second request, a miss must be verified. */
@@ -102,21 +123,29 @@ export async function safeWamExists(
   wamPath: string,
   apiToken: string
 ): Promise<boolean> {
-  const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-  const response = await storageFetch(`${baseUrl}/maps`, apiToken, { method: 'GET' });
-  if (!response.ok) throw new Error(`Map list failed (HTTP ${response.status})`);
-  const data = await response.json() as MapsCacheFileFormat;
-  if (data.maps[wamPath] !== undefined) return true;
-  return checkWamExistsDirect(baseUrl, wamPath, apiToken);
+  const maps = await listStoredMaps(publicMapStorageUrl, apiToken);
+  if (maps[wamPath] !== undefined) return true;
+  return checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken);
 }
 
-// Bypass CDN and editor memory for a durable confirmation, including after a lost reply.
-export async function storedMapMatches(url: string, mapUrl: string, apiToken: string, deadline?: number) {
+// Bypass CDN and editor memory: what is read is what is stored.
+export async function readStoredWam(url: string, apiToken: string, deadline?: number) {
   const check = new URL(url);
   check.searchParams.set('_wamCheck', crypto.randomUUID());
   const readback = await storageFetch(check.href, apiToken, { method: 'GET' }, deadline);
   if (!readback.ok) throw new Error(`Map confirmation failed (HTTP ${readback.status})`);
-  const stored = (await readback.json())?.mapUrl;
+  return readback.json();
+}
+
+/** Nothing has been built in this file: no areas, no objects, no room settings. */
+export function isBlankWam(wam: unknown): boolean {
+  const { areas, entities, settings } = (wam ?? {}) as Record<string, unknown>;
+  return [areas, entities, settings].every(part => !part || Object.keys(part).length === 0);
+}
+
+// A durable confirmation, including after a lost reply.
+export async function storedMapMatches(url: string, mapUrl: string, apiToken: string, deadline?: number) {
+  const stored = (await readStoredWam(url, apiToken, deadline))?.mapUrl;
   if (typeof stored !== 'string' || !stored) throw new Error('Map confirmation has no selection');
   return stored === mapUrl;
 }
@@ -152,6 +181,38 @@ export async function patchWamMapUrl(
   return true;
 }
 
+export interface WamOwner { roomId: string; worldId: string }
+
+/** Note in the file which room it belongs to. `vendor` is kept by map-storage and ignored by the game. */
+export async function stampWamOwner(url: string, owner: WamOwner, apiToken: string, deadline?: number) {
+  try {
+    const response = await storageFetch(url, apiToken, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json-patch+json' },
+      body: JSON.stringify([{ op: 'add', path: '/vendor/orbit', value: owner }]),
+    }, deadline);
+    if (!response.ok) throw new Error(`Map owner update failed (HTTP ${response.status})`);
+  } catch (error) {
+    // A lost reply can follow a committed PATCH.
+    if (!(await wamBelongsTo(url, owner, apiToken, deadline).catch(() => false))) throw error;
+  }
+}
+
+export async function wamBelongsTo(url: string, owner: WamOwner, apiToken: string, deadline?: number) {
+  const stored = (await readStoredWam(url, apiToken, deadline))?.vendor?.orbit;
+  return stored?.roomId === owner.roomId && stored?.worldId === owner.worldId;
+}
+
+/** map-storage renames the file. Nothing is deleted. */
+export async function moveWam(publicMapStorageUrl: string, source: string, destination: string, apiToken: string) {
+  const response = await storageFetch(`${publicMapStorageUrl.replace(/\/$/, '')}/move`, apiToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source, destination }),
+  });
+  if (!response.ok) throw new Error(`Map move failed (HTTP ${response.status})`);
+}
+
 export class WamCreationRejected extends Error {}
 export class WamAddressChanged extends Error {}
 
@@ -174,7 +235,7 @@ export async function createWamFile(
   wamPath: string,
   apiToken: string,
   playUrl: string
-): Promise<void> {
+): Promise<{ isPublic?: boolean }> {
   const address = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
   const [, universe, world] = wamPath.split('/');
   const link = {
@@ -186,11 +247,14 @@ export async function createWamFile(
     data: { wamUrl: address },
   };
   let confirmed = false;
+  // Read under the same lock as the selection: a switch can also have made the room private.
+  let isPublic: boolean | undefined;
   try {
     await db.$transaction(async tx => {
       // Include the row lock wait and reserve the final second for the database commit.
       const deadline = Date.now() + 9_000;
-      const current = await tx.room.update({ ...link, select: { mapUrl: true } });
+      const current = await tx.room.update({ ...link, select: { mapUrl: true, isPublic: true } });
+      isPublic = current.isPublic;
       if (!await lockRoomParents(tx, room.worldId, universe, world)) throw new WamAddressChanged();
       if (current.mapUrl) {
         await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline);
@@ -205,8 +269,9 @@ export async function createWamFile(
     }
     if (!confirmed) throw error;
     // The database rolled back, but the file exists. Repair the same room without another PUT.
-    await db.room.update(link);
+    isPublic = (await db.room.update(link)).isPublic;
   }
+  return { isPublic };
 }
 
 async function putNewWam(

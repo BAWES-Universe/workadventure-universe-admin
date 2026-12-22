@@ -141,6 +141,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
     isPublic: true,
   });
   const [useCustomMap, setUseCustomMap] = useState(false);
+  const [typedMapUrl, setTypedMapUrl] = useState(false);
   const [selectedTemplateSlug, setSelectedTemplateSlug] = useState<string | null>(null);
   const [selectedMapId, setSelectedMapId] = useState<string | null>(null);
   const [selectedMapUrl, setSelectedMapUrl] = useState<string | null>(null);
@@ -189,6 +190,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
 
   async function fetchRoom() {
     // Cancel and Save both reload the room. A selection belongs only to the edit that made it.
+    setTypedMapUrl(false);
     setSelectedMapId(null);
     setSelectedMapUrl(null);
     setSelectedMapPreviewImageUrl(null);
@@ -327,14 +329,13 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       if (formData.isPublic !== room.isPublic) requestBody.isPublic = formData.isPublic;
       if (useCustomMap) {
         const mapUrl = formData.mapUrl.trim();
-        if (mapUrl !== room.mapUrl || room.templateMapId) {
+        // Typing the address again, even the same one, also asks Orbit to check the saved file.
+        if (mapUrl !== room.mapUrl || room.templateMapId || typedMapUrl) {
           requestBody.mapUrl = mapUrl;
           requestBody.templateMapId = null;
         }
-      } else if (
-        formData.templateMapId !== room.templateMapId ||
-        (selectedMapId === formData.templateMapId && selectedMapUrl && selectedMapUrl !== room.mapUrl)
-      ) {
+      } else if (formData.templateMapId !== room.templateMapId || selectedMapId === formData.templateMapId) {
+        // A map chosen again is sent even when nothing looks different: Orbit then checks the saved file.
         requestBody.templateMapId = formData.templateMapId;
       }
       if (Object.keys(requestBody).length === 0) {
@@ -949,7 +950,10 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                       type="url"
                       required
                       value={formData.mapUrl}
-                      onChange={(e) => setFormData({ ...formData, mapUrl: e.target.value })}
+                      onChange={(e) => {
+                        setTypedMapUrl(true);
+                        setFormData({ ...formData, mapUrl: e.target.value });
+                      }}
                     />
                     {room?.templateMapId && (
                       <p className="text-xs text-muted-foreground mt-1">

@@ -12,6 +12,7 @@
  */
 import { prisma } from '@/lib/db';
 import { roomWamAddresses } from '@/lib/room-wam';
+import { isBlankWam } from '@/lib/map-storage';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
 import { keysOf, type PermissionKey } from '@/lib/permissions';
 import { EVERYONE_KEY, MEMBER_KEY, worldsOf, type WorldScope } from '@/lib/roles';
@@ -116,16 +117,21 @@ async function readWam(addresses: ReturnType<typeof roomWamAddresses>, fetcher: 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const deadline = Date.now() + timeoutMs;
+  // As for a visit: a blank copy under one host name must not hide a furnished one under another.
+  let blank: unknown;
   try {
     for (const { url } of addresses) {
-      if (controller.signal.aborted || Date.now() >= deadline) return undefined;
+      if (controller.signal.aborted || Date.now() >= deadline) return blank;
       const response = await fetcher(url, { signal: controller.signal, redirect: 'error' });
       if (response.status === 404) continue;
-      if (!response.ok) return undefined;
-      return await response.json();
+      if (!response.ok) return blank;
+      const wam = await response.json();
+      if (!isBlankWam(wam)) return wam;
+      blank ??= wam;
     }
+    return blank;
   } catch {
-    return undefined;
+    return blank;
   } finally {
     clearTimeout(timer);
   }

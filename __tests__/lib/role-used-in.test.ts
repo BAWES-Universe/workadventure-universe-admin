@@ -151,7 +151,7 @@ describe('computeUsedIn', () => {
       roomFindMany.mockResolvedValue([room('lobby', 'Lobby', 'hq', true, 'https://old.test/alias/u/hq/lobby/map.wam')]);
       const fetcher = jest.fn(async (url: string, init: { signal: AbortSignal; redirect: 'error' }) => {
         expect(init.redirect).toBe('error');
-        return url.includes('/d/') ? Response.json(wam([locked(['accountant'], [])])) : new Response(null, { status: 404 });
+        return url.includes('/d/') ? Response.json(wam([locked(['accountant'], [])])) : new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 });
       });
       const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
       expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [{ areaName: 'Finance desk' }] });
@@ -174,7 +174,7 @@ describe('computeUsedIn', () => {
     jest.spyOn(global, 'fetch').mockImplementation(async url => {
       if (url === storage + '/maps') return Response.json({ maps: { [preferred]: {} } });
       if (url === alternate) return Response.json(wam([locked(['accountant'], [])]));
-      return new Response(null, { status: 404 });
+      return new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 });
     });
     try {
       const addresses = roomWamAddresses(storage, 'd', 'u', 'hq', 'lobby', stored);
@@ -182,6 +182,19 @@ describe('computeUsedIn', () => {
       const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER });
       expect(opened?.url).toBe(alternate);
       expect(fetch).toHaveBeenCalledWith(stored, expect.objectContaining({ method: 'HEAD' }));
+      expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [{ areaName: 'Finance desk' }] });
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('reads the furnished copy when the stored key holds a blank one', async () => {
+    jest.replaceProperty(process, 'env', { ...process.env, PLAY_URL: 'https://play.example.test' });
+    try {
+      roomFindMany.mockResolvedValue([room('lobby', 'Lobby', 'hq', true, 'https://maps.example.test/alias/u/hq/lobby/map.wam')]);
+      const fetcher = jest.fn(async (url: string) =>
+        Response.json(url.includes('/alias/') ? { areas: [] } : wam([locked(['accountant'], [])])));
+      const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
       expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [{ areaName: 'Finance desk' }] });
     } finally {
       jest.restoreAllMocks();

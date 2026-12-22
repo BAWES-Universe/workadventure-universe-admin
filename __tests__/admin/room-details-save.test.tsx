@@ -75,7 +75,7 @@ describe('room details page save', () => {
   async function reselectUpdatedTemplate() {
     const template = { name: 'Office', category: { name: 'Work' } };
     const map = { id: 'map-1', name: 'Lounge', template };
-    loadedRoom = { ...room, templateMapId: map.id, templateMap: map };
+    loadedRoom = { ...loadedRoom, templateMapId: map.id, templateMap: map };
     const originalFetch = global.fetch;
     global.fetch = jest.fn().mockResolvedValue(await json({ template: { ...template, maps: [map] } }));
     try {
@@ -93,6 +93,24 @@ describe('room details page save', () => {
     await reselectUpdatedTemplate();
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(patches).toEqual([{ templateMapId: 'map-1' }]));
+  });
+
+  it('sends a reselected template even when its map looks unchanged, so the saved file is checked', async () => {
+    loadedRoom = { ...room, mapUrl: 'https://maps.example.test/new.tmj' };
+    const current = loadedRoom;
+    await reselectUpdatedTemplate();
+    expect(current).not.toBe(loadedRoom);
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(patches).toEqual([{ templateMapId: 'map-1' }]));
+  });
+
+  it('sends a custom map address that was typed again, so the saved file is checked', async () => {
+    await openEditor();
+    const address = screen.getByDisplayValue(room.mapUrl);
+    fireEvent.change(address, { target: { value: room.mapUrl + 'x' } });
+    fireEvent.change(address, { target: { value: room.mapUrl } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(patches).toEqual([{ mapUrl: room.mapUrl, templateMapId: null }]));
   });
 
   it('discards a cancelled template reselection before the next description edit', async () => {

@@ -23,6 +23,9 @@ const prisma = new PrismaClient({
   log: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
 });
 
+// Set when the default room could not be created for a reason that another run can get past.
+let defaultRoomFailed = false;
+
 /** Provision the default space only when its address is available or the room already exists. */
 async function seedDefaultRoom(): Promise<boolean> {
   const defaultMapUrl = process.env.BASE_START_MAP_URL || 'https://rveiio.github.io/BAWES-virtual/office.tmj';
@@ -140,6 +143,8 @@ async function seedDefaultRoom(): Promise<boolean> {
       console.log('✓ Created default room with map:', defaultMapUrl);
     } catch (error) {
       if (!(error instanceof RoomAddressError)) throw error;
+      // 409: the address is taken, and stays so. Anything else is worth running again.
+      if (error.status !== 409) defaultRoomFailed = true;
       console.warn('Skipping default room:', error.message);
       return false;
     }
@@ -186,7 +191,7 @@ async function seedDefaultRoom(): Promise<boolean> {
       } else {
         // WAM exists, update room with the URL
         await prisma.room.update({
-          where: discoveryBinding(room, existing.url, universe.slug, world.slug),
+          where: discoveryBinding(room, existing.url, universe.slug, world.slug, existing.url !== addresses[0].url),
           data: { wamUrl: existing.url },
         });
         console.log('✓ WAM file already exists in map-storage, updated room with URL');
@@ -217,6 +222,12 @@ async function main() {
     console.warn('⚠️  Failed to seed avatar catalog:', avatarErr instanceof Error ? avatarErr.message : String(avatarErr));
   }
 
+  if (defaultRoomFailed) {
+    // The catalogs above are seeded. Fail the run so that it is not taken for a complete one.
+    console.error('❌ The default room was not created. Run the seed again once map-storage answers.');
+    process.exitCode = 1;
+    return;
+  }
   console.log('✅ Database seed completed successfully!');
   if (hasDefaultRoom) console.log(`   Default room URL: /@/default/default/default`);
 }

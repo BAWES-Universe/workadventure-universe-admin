@@ -60,10 +60,19 @@ it.each([200, 503])('seeds both catalogs without claiming a default room on HEAD
   jest.doMock('@prisma/adapter-pg', () => ({ PrismaPg: jest.fn() }));
   jest.doMock('pg', () => ({ Pool: jest.fn() }));
   jest.doMock('@/prisma/seed-avatar-catalog', () => ({ main: avatars }));
-  await jest.isolateModulesAsync(async () => {
-    await import('@/prisma/seed');
-    await done;
-  });
+  const exitCode = process.exitCode;
+  let failed: typeof process.exitCode;
+  try {
+    await jest.isolateModulesAsync(async () => {
+      await import('@/prisma/seed');
+      await done;
+    });
+    failed = process.exitCode;
+  } finally {
+    process.exitCode = exitCode ?? 0;
+  }
+  // A taken address stays taken. A storage failure must fail the run, after the catalogs, so it is run again.
+  expect(failed === 1).toBe(status === 503);
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/default/default/default/map.wam'), expect.objectContaining({ method: 'HEAD' }));
   expect(provisional.room.create).toHaveBeenCalledTimes(1);
