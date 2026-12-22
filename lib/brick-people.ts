@@ -5,6 +5,7 @@ import {
   FriendsError,
   listFriends,
   loadPeopleSettingsFor,
+  orderedPair,
   searchPeople,
   sharedWorldNames,
   type Account,
@@ -26,7 +27,7 @@ export interface FoundPerson {
   name: string;
   /** Their Woka layers, bottom first; empty when they have none to show. */
   look: WokaLayers;
-  /** A world both are members of, or else a public one on their passport that the asker has been in too. */
+  /** A public world on their passport (only when they show it to the asker) that the asker has been in too. */
   sharedWorld: string | null;
   bio: string | null;
   links: { label: string; url: string }[];
@@ -35,6 +36,8 @@ export interface FoundPerson {
   relationship: Exclude<Relationship, 'blocked_by_me' | 'blocked_by_them'>;
   /** Whether a friend request from the asker would be taken. Only ever true when they are strangers to each other. */
   canAsk: boolean;
+  /** The asker's request is already waiting with words on it, so no other words can be sent. */
+  noteSent: boolean;
 }
 
 export const MAX_PEOPLE = 5;
@@ -52,12 +55,19 @@ function rank(name: string, query: string): number {
   return n === q ? 0 : n.startsWith(q) ? 1 : 2;
 }
 
-async function matches(me: Account, query: string): Promise<Match[]> {
+async function matches(me: Account, query: string, uuid?: string): Promise<Match[]> {
   const wanted = query.toLocaleLowerCase();
-  const [friends, found] = await Promise.all([listFriends(me), searchPeople(me, query)]);
+  // The exact name is asked for on its own: a common part of a name can fill the search before it is reached
+  const [friends, exact, partial] = await Promise.all([
+    listFriends(me),
+    searchPeople(me, query, { uuid, exactName: true }),
+    searchPeople(me, query, { uuid }),
+  ]);
+  const found = [...exact, ...partial];
   const all = new Map<string, Match>();
   // Your own friends are found even with Find me by name off.
   for (const friend of friends.friends) {
+    if (uuid && friend.uuid !== uuid) continue;
     if (!(friend.name ?? '').toLocaleLowerCase().includes(wanted)) continue;
     all.set(friend.uuid, { uuid: friend.uuid, name: friend.name ?? '', look: friend.characterTextures, relationship: 'friends' });
   }
@@ -69,10 +79,15 @@ async function matches(me: Account, query: string): Promise<Match[]> {
   return [...all.values()].sort((a, b) => rank(a.name, query) - rank(b.name, query) || a.name.localeCompare(b.name));
 }
 
-export async function lookUpPeople(me: Account, rawQuery: string): Promise<{ people: FoundPerson[]; more: boolean }> {
+export async function lookUpPeople(
+  me: Account,
+  rawQuery: string,
+  /** The one person already picked ("Ask to meet" under their profile), found under the same rules. */
+  uuid?: string,
+): Promise<{ people: FoundPerson[]; more: boolean }> {
   const query = rawQuery.trim();
   if (query.length < SEARCH_MIN_LENGTH || query.length > SEARCH_MAX_LENGTH) throw new FriendsError('query_length', 400);
-  const all = await matches(me, query);
+  const all = await matches(me, query, uuid);
   const shown = all.slice(0, MAX_PEOPLE);
   if (shown.length === 0) return { people: [], more: false };
 
@@ -83,18 +98,24 @@ export async function lookUpPeople(me: Account, rawQuery: string): Promise<{ peo
   const idOf = new Map(users.map((user) => [user.uuid, user.id]));
   const ids = users.map((user) => user.id);
 
-  const [cards, memberships, visits, settings, anyShared] = await Promise.all([
+  const [cards, memberships, visits, settings, anyShared, noted] = await Promise.all([
     prisma.visitCard.findMany({ where: { userId: { in: ids } }, select: { userId: true, bio: true, links: true } }),
-    prisma.worldMember.findMany({
-      where: { userId: { in: [me.id, ...ids] } },
-      select: { userId: true, worldId: true, world: { select: { name: true } } },
-    }),
+    prisma.worldMember.findMany({ where: { userId: me.id }, select: { worldId: true } }),
     prisma.roomAccess.findMany({ where: { userId: me.id }, select: { worldId: true }, distinct: ['worldId'] }),
     loadPeopleSettingsFor(ids),
     sharedWorldNames(me.id, ids),
+    prisma.friendship.findMany({
+      where: {
+        requestedById: me.id,
+        status: { in: ['pending', 'ignored'] },
+        reason: { not: null },
+        OR: ids.map((id) => orderedPair(me.id, id)),
+      },
+      select: { user1Id: true, user2Id: true },
+    }),
   ]);
-  const myMemberships = new Set(memberships.filter((row) => row.userId === me.id).map((row) => row.worldId));
-  const beenIn = new Set([...myMemberships, ...visits.map((visit) => visit.worldId)]);
+  const beenIn = new Set([...memberships, ...visits].map((row) => row.worldId));
+  const notedIds = new Set(noted.flatMap((row) => [row.user1Id, row.user2Id]));
 
   const people: FoundPerson[] = [];
   for (const person of shown) {
@@ -102,7 +123,6 @@ export async function lookUpPeople(me: Account, rawQuery: string): Promise<{ peo
     if (!id) continue;
     const card = cards.find((row) => row.userId === id);
     const stamps = await visibleStamps(me.id, id, STAMPS_READ);
-    const fellow = memberships.find((row) => row.userId === id && myMemberships.has(row.worldId));
     const sharedStamp = stamps.find((stamp) => beenIn.has(stamp.worldId));
     const from = settings.get(id)?.friendRequestsFrom;
     const links = Array.isArray(card?.links) ? (card.links as Array<{ label?: unknown; url?: unknown }>) : [];
@@ -110,7 +130,8 @@ export async function lookUpPeople(me: Account, rawQuery: string): Promise<{ peo
       uuid: person.uuid,
       name: person.name,
       look: person.look,
-      sharedWorld: fellow?.world.name ?? sharedStamp?.world ?? null,
+      // Never from membership alone: that would name a private world, or one they show to nobody
+      sharedWorld: sharedStamp?.world ?? null,
       bio: card?.bio?.trim() || null,
       // Web links only, as on their profile page.
       links: links
@@ -125,6 +146,7 @@ export async function lookUpPeople(me: Account, rawQuery: string): Promise<{ peo
       canAsk:
         person.relationship === 'none' &&
         (from === 'anyone' || (from === 'shared_world' && anyShared.has(id))),
+      noteSent: person.relationship === 'request_sent' && notedIds.has(id),
     });
   }
   return { people, more: all.length > MAX_PEOPLE };

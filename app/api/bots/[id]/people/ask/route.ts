@@ -5,6 +5,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { FriendsError, applyFriendAction, cleanReason, findAccount, requireAccount } from '@/lib/friends';
 import { readJsonObject, stringField } from '@/lib/friends-http';
+import { tellGameFriendsChanged } from '@/lib/friends-game';
 
 export const runtime = 'nodejs';
 
@@ -34,6 +35,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const target = await findAccount(targetUuid);
     if (!target) throw new FriendsError('cannot_ask', 403);
     const relationship = await applyFriendAction(me, target, 'request', reason);
+    // The game did not send this itself, so it is told: both lists are drawn again for whoever is online
+    void tellGameFriendsChanged([me.uuid, target.uuid]);
     return NextResponse.json({ relationship });
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('Unauthorized')) {

@@ -9,9 +9,10 @@ import { lookUpPeople } from '@/lib/brick-people';
 export const runtime = 'nodejs';
 
 /**
- * GET /api/bots/:id/people?userId=...&q=...
+ * GET /api/bots/:id/people?userId=...&q=...[&uuid=...]
  *   { people, more }  who the person the Brick is talking to can find by that name, each with what their own profile
- *   shows that person. `userId` is the asker's game uuid or email. An empty list is the one answer for someone private,
+ *   shows that person. `userId` is the asker's game uuid or email; `uuid` narrows to the one
+ *   already picked. An empty list is the one answer for someone private,
  *   blocked or not in Universe. Guests get 403 `sign_in_required`.
  *
  * Auth: service token only.
@@ -29,6 +30,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const found = await lookUpPeople(
       { id: user.id, uuid: user.uuid, name: user.name, matrixChatId: user.matrixChatId },
       request.nextUrl.searchParams.get('q') ?? '',
+      request.nextUrl.searchParams.get('uuid')?.trim() || undefined,
     );
     return NextResponse.json(found, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {

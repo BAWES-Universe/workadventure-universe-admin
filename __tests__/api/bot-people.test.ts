@@ -4,6 +4,8 @@ import { POST } from '@/app/api/bots/[id]/people/ask/route';
 import { addUser, db, fakePrisma } from '../helpers/friends-db';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import { visibleStamps } from '@/lib/passport';
+import { tellGameFriendsChanged } from '@/lib/friends-game';
+import { cleanReason } from '@/lib/friends';
 
 jest.mock('@/lib/db', () => {
   const { fakePrisma, db } = jest.requireActual('../helpers/friends-db');
@@ -37,11 +39,12 @@ jest.mock('@/lib/push-messages', () => ({ notifyFriendRequest: jest.fn(), notify
 jest.mock('@/lib/woka-avatar', () => ({ wokaTexturesForMany: jest.fn() }));
 // Who may see a passport is its own rule, tested with it; here it says what this asker is shown.
 jest.mock('@/lib/passport', () => ({ visibleStamps: jest.fn() }));
+jest.mock('@/lib/friends-game', () => ({ tellGameFriendsChanged: jest.fn() }));
 
 const TOKEN = 'test-service-token';
 
-async function lookUp(q: string, userId = 'uuid-a', botId = 'brick-1', token = TOKEN) {
-  const url = `http://localhost:3333/api/bots/${botId}/people?${new URLSearchParams({ userId, q })}`;
+async function lookUp(q: string, userId = 'uuid-a', botId = 'brick-1', token = TOKEN, uuid?: string) {
+  const url = `http://localhost:3333/api/bots/${botId}/people?${new URLSearchParams({ userId, q, ...(uuid ? { uuid } : {}) })}`;
   const res = await GET(new NextRequest(url, { headers: { Authorization: `Bearer ${token}` } }), {
     params: Promise.resolve({ id: botId }),
   });
@@ -81,6 +84,7 @@ describe('GET /api/bots/:id/people', () => {
     db.members.push({ userId: 'l', worldId: 'w1', worldName: 'Sunset Studio', universeName: 'U' });
     jest.mocked(visibleStamps).mockResolvedValue([
       { worldId: 'w2', world: 'Harbour Hall', universe: { id: 'u', name: 'U' }, visits: 3, since: '' },
+      { worldId: 'w1', world: 'Sunset Studio', universe: { id: 'u', name: 'U' }, visits: 3, since: '' },
     ]);
     const { body } = await lookUp('lin');
     expect(visibleStamps).toHaveBeenCalledWith('a', 'l', expect.any(Number));
@@ -94,13 +98,44 @@ describe('GET /api/bots/:id/people', () => {
           sharedWorld: 'Sunset Studio',
           bio: 'Lighting designer.',
           links: [{ label: 'Site', url: 'https://lina.example' }],
-          places: ['Harbour Hall'],
+          places: ['Harbour Hall', 'Sunset Studio'],
           relationship: 'none',
           canAsk: true,
+          noteSent: false,
         },
       ],
     });
     expect(JSON.stringify(body)).not.toContain('@l:chat');
+  });
+
+  it('never names a shared world they do not show the asker, member of it or not', async () => {
+    db.members.push({ userId: 'a', worldId: 'w1', worldName: 'Back Room', universeName: 'U' });
+    db.members.push({ userId: 'l', worldId: 'w1', worldName: 'Back Room', universeName: 'U' });
+    const { body } = await lookUp('Lina');
+    expect(body.people[0]).toMatchObject({ sharedWorld: null, places: [] });
+    expect(JSON.stringify(body)).not.toContain('Back Room');
+  });
+
+  it('narrows to the one already picked, under the same rules', async () => {
+    addUser('2', 'Lina B');
+    expect((await lookUp('Lina', 'uuid-a', 'brick-1', TOKEN, 'uuid-2')).body.people).toMatchObject([{ uuid: 'uuid-2' }]);
+    row('a', '2', 'blocked', '2');
+    expect((await lookUp('Lina', 'uuid-a', 'brick-1', TOKEN, 'uuid-2')).body).toEqual({ people: [], more: false });
+  });
+
+  it('reaches the exact name past a long list of names that only contain it', async () => {
+    for (let at = 0; at < 30; at++) addUser(`x${at}`, `Aa Lina ${at}`);
+    const { body } = await lookUp('Lina');
+    expect(body.people[0]).toMatchObject({ uuid: 'uuid-l', name: 'Lina' });
+  });
+
+  it('says when words are already waiting with them, after "Not now" too', async () => {
+    row('a', 'l', 'pending', 'a');
+    expect((await lookUp('Lina')).body.people[0]).toMatchObject({ relationship: 'request_sent', noteSent: false });
+    db.friendships[0].reason = 'Hi';
+    expect((await lookUp('Lina')).body.people[0].noteSent).toBe(true);
+    db.friendships[0].status = 'ignored';
+    expect((await lookUp('Lina')).body.people[0]).toMatchObject({ relationship: 'request_sent', noteSent: true });
   });
 
   it('answers the same for blocked either way, not findable by name, and nobody', async () => {
@@ -168,11 +203,24 @@ describe('POST /api/bots/:id/people/ask', () => {
   it('sends the request with exactly these words', async () => {
     expect(await ask(hello)).toEqual({ status: 200, body: { relationship: 'request_sent' } });
     expect(db.friendships).toMatchObject([{ status: 'pending', requestedById: 'a', reason: 'Hi Lina' }]);
+    expect(tellGameFriendsChanged).toHaveBeenCalledWith(['uuid-a', 'uuid-l']);
+  });
+
+  it('keeps words the same however often they are cleaned', () => {
+    for (const words of ['مرحبا \u200f لينا', 'a \u2060 b', 'hi\nthere', 'x\u{e0041}\u{e0042} y', '🏴\u{e0067}\u{e0062}\u{e007f} flag']) {
+      const once = cleanReason(words)!;
+      expect(cleanReason(once)).toBe(once);
+      expect(once).not.toContain('  ');
+    }
+    expect(cleanReason('a \u200f b')).toBe('a b');
+    expect(cleanReason('x\u{e0041}\u2060y')).toBe('xy');
+    expect(cleanReason('🏴\u{e0067}\u{e0062}\u{e007f}')).toBe('🏴\u{e0067}\u{e0062}\u{e007f}');
   });
 
   it('never tells a block apart from anyone who cannot be asked', async () => {
     row('a', 'l', 'blocked', 'l');
     expect(await ask(hello)).toEqual({ status: 403, body: { error: 'cannot_ask' } });
+    expect(tellGameFriendsChanged).not.toHaveBeenCalled();
     db.friendships.length = 0;
     expect(await ask({ ...hello, targetUuid: 'uuid-g' })).toEqual({ status: 403, body: { error: 'cannot_ask' } });
   });

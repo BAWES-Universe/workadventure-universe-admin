@@ -47,8 +47,12 @@ export const MAX_OPEN_REQUESTS = 50;
  */
 export const REASON_MAX_LENGTH = 300;
 
-/** Invisible direction and break marks: they can make words read differently from what was approved. */
-const UNSAFE_IN_REASON = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
+/**
+ * Invisible marks (controls, direction marks, breaks, word joiners, and tag characters outside a flag emoji): they can
+ * make words read differently from what was approved. Joiners that Arabic and emoji need (U+200C, U+200D) stay.
+ */
+const UNSAFE_IN_REASON =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff]|(?<!\u{1f3f4}[\u{e0020}-\u{e007e}]*)[\u{e0000}-\u{e007f}]/gu;
 
 /**
  * The words sent with a friend request, as one line, or null for none. Too long is refused rather than cut: the person
@@ -57,7 +61,8 @@ const UNSAFE_IN_REASON = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2
 export function cleanReason(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'string') throw new FriendsError('invalid_reason', 400);
-  const text = value.replace(/\s+/g, ' ').replace(UNSAFE_IN_REASON, '').trim();
+  // Spaces are folded again after the marks go, so cleaning the words twice gives the same words
+  const text = value.replace(/\s+/g, ' ').replace(UNSAFE_IN_REASON, '').replace(/\s+/g, ' ').trim();
   if (!text) return null;
   if ([...text].length > REASON_MAX_LENGTH) throw new FriendsError('reason_too_long', 400);
   return text;
@@ -523,7 +528,12 @@ export interface SearchResult {
  * passport rule (see visibleStamps): only public worlds in public universes, and only to the people the player shows
  * their passport to (everyone, or friends and the searcher is one).
  */
-export async function searchPeople(me: Account, rawQuery: string): Promise<SearchResult[]> {
+export async function searchPeople(
+  me: Account,
+  rawQuery: string,
+  /** Narrows to one account, or to that exact name, under the same rules. */
+  only: { uuid?: string; exactName?: boolean } = {},
+): Promise<SearchResult[]> {
   const query = rawQuery.trim();
   if (query.length < SEARCH_MIN_LENGTH || query.length > SEARCH_MAX_LENGTH) {
     throw new FriendsError('query_length', 400);
@@ -532,7 +542,8 @@ export async function searchPeople(me: Account, rawQuery: string): Promise<Searc
     where: {
       isGuest: false,
       id: { not: me.id },
-      name: { contains: query, mode: 'insensitive' },
+      name: only.exactName ? { equals: query, mode: 'insensitive' } : { contains: query, mode: 'insensitive' },
+      ...(only.uuid ? { uuid: only.uuid } : {}),
       // Findable unless they switched it off: nothing is stored until someone changes the default.
       NOT: { preferences: { some: { key: PEOPLE_PREFERENCE_KEYS.findableByName, value: { equals: false } } } },
     },
