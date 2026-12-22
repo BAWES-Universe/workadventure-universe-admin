@@ -198,6 +198,10 @@ export async function addressAction(actor: string, action: Action) {
       WHERE id = ${id} AND approved_by = ${actor} AND approved_at IS NULL`;
     if (!stored) throw changed();
     return { connectionId, serverId, botId: request.botId, oauth };
+  }).catch((error: unknown) => {
+    // Two connects of the same listed App at once: the database keeps one, and the other is told so
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new AddressProblem('This App is already connected. Return to Apps to see it.');
+    throw error;
   });
   if (!oauth && current) {
     if (result.connectionId) await markConnectionReconnected(result.connectionId, actor);

@@ -14,6 +14,9 @@ jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => 
 jest.mock('@/lib/mcp/outbound-guard', () => ({
   ...jest.requireActual('@/lib/mcp/outbound-guard'),
   checkOutboundUrl: jest.fn(async () => ({ allowed: true })),
+  // The App publishes no sign-in details (404). A request a test is watching goes to the fetch it put in place; nothing else leaves the test
+  pinnedFetch: jest.fn(async (url: string, options?: RequestInit) =>
+    !url.includes('/.well-known/') && jest.isMockFunction(global.fetch) ? global.fetch(url, options) : new Response(null, { status: 404 })),
 }));
 
 import { prisma } from '@/lib/db';
@@ -27,6 +30,8 @@ import { GET as myApps, POST as connectApp } from '@/app/api/me/apps/route';
 import { DELETE as disconnectApp } from '@/app/api/me/apps/[connectionId]/route';
 import { grantToBrick, disconnect } from '@/lib/app-connections';
 import { createBrick } from '@/lib/brick-create';
+import { AddressProblem } from '@/lib/mcp/address-consent';
+import { connectListed } from '../helpers/address-approval';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -43,10 +48,13 @@ let boss = '';
 let saraBrick = '';
 
 const keyBefore = process.env.ENCRYPTION_KEY;
+const adminUrlBefore = process.env.ADMIN_API_URL;
 
 run('the list of apps to connect, in a real database', () => {
   beforeAll(async () => {
     process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
+    // Where the App sends people back after they sign in
+    process.env.ADMIN_API_URL = 'https://orbit.example.com';
     const person = (name: string, email?: string) => prisma.user.create({ data: { uuid: `${name}-${tag}`, email: email ?? `${name}-${tag}@example.test`, name } });
     sara = (await person('sara')).id;
     omar = (await person('omar')).id;
@@ -60,6 +68,7 @@ run('the list of apps to connect, in a real database', () => {
   });
   afterAll(async () => {
     if (keyBefore === undefined) delete process.env.ENCRYPTION_KEY; else process.env.ENCRYPTION_KEY = keyBefore;
+    if (adminUrlBefore === undefined) delete process.env.ADMIN_API_URL; else process.env.ADMIN_API_URL = adminUrlBefore;
     await prisma.user.deleteMany({ where: { id: { in: [sara, omar, boss] } } });
     await prisma.$disconnect();
   });
@@ -141,17 +150,18 @@ run('the list of apps to connect, in a real database', () => {
   it('connects a listed app for the person only, once, with no Brick using it yet', async () => {
     await add(entry('gmail'));
     mockUser.current = { id: sara };
-    const first = await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }));
-    expect(first.status).toBe(201);
-    const { id } = await first.json();
+    // The list's Connect leads to the check screen: nothing is made until the person approves the address there
+    const tapped = await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }));
+    expect(tapped.status).toBe(409);
+    expect((await tapped.json()).check).toBe(`/apps/check#catalogKey=${key('gmail')}`);
+    expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
+    const id = await connectListed(sara, key('gmail'));
     const connection = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
     expect(connection).toMatchObject({ ownerId: sara, name: 'GMAIL', source: 'listed', catalogKey: key('gmail'), authType: 'oauth', serverUrl: 'https://gmail.example.com/mcp' });
     expect(JSON.parse(decryptApiKey(connection.authConfig!))).toMatchObject({ clientId: 'platform-client' });
     expect(await prisma.botMcpServer.count({ where: { connectionId: id } })).toBe(0);
     // twice is the same connection; both at once too
-    const again = await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }));
-    expect(again.status).toBe(200);
-    expect((await again.json()).id).toBe(id);
+    expect(await connectListed(sara, key('gmail'))).toBe(id);
     expect(await prisma.appConnection.count({ where: { ownerId: sara, catalogKey: key('gmail') } })).toBe(1);
     // the list now says Connected for them, and not for anyone else
     const mine = await (await catalog(request('/api/me/apps/catalog'))).json();
@@ -165,31 +175,31 @@ run('the list of apps to connect, in a real database', () => {
   it('makes one connection when two taps come at once', async () => {
     await add(entry('gmail'));
     mockUser.current = { id: sara };
-    const taps = await Promise.all([1, 2, 3].map(() => connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))));
-    expect(taps.map((tap) => tap.status).sort()).toEqual([200, 200, 201]);
+    const taps = await Promise.allSettled([1, 2, 3].map(() => connectListed(sara, key('gmail'))));
+    expect(taps.some((tap) => tap.status === 'fulfilled')).toBe(true);
+    for (const tap of taps) if (tap.status === 'rejected') expect(tap.reason).toBeInstanceOf(AddressProblem);
     expect(await prisma.appConnection.count({ where: { ownerId: sara, catalogKey: key('gmail') } })).toBe(1);
   });
 
   it('answers an app that is not on the list, or is off, like one that does not exist', async () => {
     await add(entry('slack', { enabled: false }));
     mockUser.current = { id: sara };
-    const off = await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('slack') } }));
-    const nothing = await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('nothing') } }));
-    expect(off.status).toBe(404);
-    expect(await off.json()).toEqual(await nothing.json());
+    for (const name of ['slack', 'nothing']) {
+      await expect(connectListed(sara, key(name))).rejects.toThrow('This App is not available to this account.');
+    }
+    expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
     expect((await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: 5 } }))).status).toBe(400);
   });
 
   it('turns an app off for new taps without taking it from people who have it, and removing it from the list keeps their connections', async () => {
     const created = await (await add(entry('gmail'))).json();
     mockUser.current = { id: sara };
-    const { id } = await (await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))).json();
+    const id = await connectListed(sara, key('gmail'));
     asBoss();
     const off = await adminChange(request(`/api/admin/app-catalog/${created.app.id}`, { method: 'PATCH', body: { enabled: false } }), params({ id: created.app.id }));
     expect((await off.json()).app.enabled).toBe(false);
     expect(await prisma.appConnection.count({ where: { id } })).toBe(1);
-    mockUser.current = { id: omar };
-    expect((await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))).status).toBe(404);
+    await expect(connectListed(omar, key('gmail'))).rejects.toThrow('This App is not available to this account.');
     asBoss();
     expect((await adminChange(request(`/api/admin/app-catalog/${created.app.id}`, { method: 'PATCH', body: { serverUrl: 'https://evil.example.com' } }), params({ id: created.app.id }))).status).toBe(400);
     expect((await adminRemove(request(`/api/admin/app-catalog/${created.app.id}`, { method: 'DELETE' }), params({ id: created.app.id }))).status).toBe(204);
@@ -200,7 +210,7 @@ run('the list of apps to connect, in a real database', () => {
   it('lets go of the key when an entry is removed, so a new entry with the same key is a different app for everyone', async () => {
     const first = await (await add(entry('gmail'))).json();
     mockUser.current = { id: sara };
-    const { id } = await (await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))).json();
+    const id = await connectListed(sara, key('gmail'));
     asBoss();
     expect((await adminRemove(request(`/api/admin/app-catalog/${first.app.id}`, { method: 'DELETE' }), params({ id: first.app.id }))).status).toBe(204);
     // Theirs, still working, no longer tied to the entry
@@ -210,9 +220,7 @@ run('the list of apps to connect, in a real database', () => {
     mockUser.current = { id: sara };
     const rows = (await (await catalog(request(`/api/me/apps/catalog?q=${key('gmail')}`))).json()).apps as { key: string; connectionId: string | null }[];
     expect(rows.find((row) => row.key === key('gmail'))?.connectionId).toBeNull();
-    const second = await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }));
-    expect(second.status).toBe(201);
-    const secondId = (await second.json()).id as string;
+    const secondId = await connectListed(sara, key('gmail'));
     expect(secondId).not.toBe(id);
     expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: secondId } })).toMatchObject({ catalogKey: key('gmail'), serverUrl: 'https://gmail-new.example.com/mcp' });
     expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(2);
@@ -222,10 +230,8 @@ run('the list of apps to connect, in a real database', () => {
     for (let round = 0; round < 6; round += 1) {
       const name = `race${round}`;
       const created = await (await add(entry(name))).json();
-      const taps = [sara, omar].map((id) => {
-        mockUser.current = { id };
-        return connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key(name) } }));
-      });
+      // A connect that loses to the removal is refused; one that wins is let go of the key with the entry
+      const taps = [sara, omar].map((id) => connectListed(id, key(name)).catch(() => null));
       asBoss();
       const removing = adminRemove(request(`/api/admin/app-catalog/${created.app.id}`, { method: 'DELETE' }), params({ id: created.app.id }));
       await Promise.all([...taps, removing]);
@@ -237,18 +243,18 @@ run('the list of apps to connect, in a real database', () => {
   it('lets a person disconnect a listed app, which then shows as not connected and can be connected again', async () => {
     await add(entry('gmail'));
     mockUser.current = { id: sara };
-    const { id } = await (await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))).json();
+    const id = await connectListed(sara, key('gmail'));
     expect(await grantToBrick(sara, id, saraBrick)).not.toBeNull();
     expect((await disconnectApp(request(`/api/me/apps/${id}`, { method: 'DELETE' }), params({ connectionId: id }))).status).toBe(204);
     const list = await (await catalog(request('/api/me/apps/catalog'))).json();
     expect(list.apps.find((app: { key: string }) => app.key === key('gmail')).connectionId).toBeNull();
-    expect((await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))).status).toBe(201);
+    await expect(connectListed(sara, key('gmail'))).resolves.not.toBe(id);
   });
 
   it('asks the app to take the sign-in back when it said where, after the Bricks have stopped, and never fails the disconnect', async () => {
     await add(entry('gmail', { authConfig: JSON.stringify({ clientId: 'platform-client', authorizeUrl: 'https://accounts.example.com/auth', tokenUrl: 'https://accounts.example.com/token', revocationUrl: 'https://accounts.example.com/revoke' }) }));
     mockUser.current = { id: sara };
-    const { id } = await (await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))).json();
+    const id = await connectListed(sara, key('gmail'));
     // the person signed in: tokens are stored with the sign-in
     const stored = JSON.parse(decryptApiKey((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).authConfig!));
     const { encryptApiKey } = await import('@/lib/encryption');
@@ -280,8 +286,8 @@ run('the list of apps to connect, in a real database', () => {
       await add(entry('weather', { authType: 'none', authConfig: null }));
       await add(entry('slack', { enabled: false }));
       mockUser.current = { id: sara };
-      const gmail = await (await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))).json();
-      await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('weather') } }));
+      const gmail = { id: await connectListed(sara, key('gmail')) };
+      await connectListed(sara, key('weather'));
       mockUser.current = null;
 
       const first = await (await ask(saraBrick, `sara-${tag}`)).json();
@@ -293,7 +299,8 @@ run('the list of apps to connect, in a real database', () => {
       // An app that needs no sign-in works as soon as it is connected
       expect(row(first.apps, 'weather')).toMatchObject({ connected: true, usable: false });
       expect(JSON.stringify(first)).not.toMatch(/platform|authConfig|serverUrl|example\.com/);
-      for (const app of first.apps) expect(Object.keys(app).sort()).toEqual(['blurb', 'connected', 'connectionId', 'key', 'kind', 'name', 'usable']);
+      // (quickKey and keyed say that quick connect is also there for it: a name from the same list, never a link or a sign-in)
+      for (const app of first.apps) expect(Object.keys(app).filter((field) => !['quickKey', 'keyed'].includes(field)).sort()).toEqual(['blurb', 'connected', 'connectionId', 'key', 'kind', 'name', 'usable']);
       for (const app of mine(first.apps) as unknown as { kind: string }[]) expect(app.kind).toBe('listed');
 
       // They signed in, and the Brick was let use it
@@ -327,7 +334,7 @@ run('the list of apps to connect, in a real database', () => {
   it('waits for a renewal of the sign-in that is in flight, and asks the app to take back the newest token', async () => {
     await add(entry('gmail', { authConfig: JSON.stringify({ clientId: 'platform-client', authorizeUrl: 'https://accounts.example.com/auth', tokenUrl: 'https://accounts.example.com/token', revocationUrl: 'https://accounts.example.com/revoke' }) }));
     mockUser.current = { id: sara };
-    const { id } = await (await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))).json();
+    const id = await connectListed(sara, key('gmail'));
     const stored = JSON.parse(decryptApiKey((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).authConfig!));
     const { encryptApiKey } = await import('@/lib/encryption');
     const signedIn = (token: string) => encryptApiKey(JSON.stringify({ ...stored, accessToken: `access-${token}`, refreshToken: `refresh-${token}` }));
@@ -354,7 +361,7 @@ run('the list of apps to connect, in a real database', () => {
   it('two disconnects at the same moment: one disconnects, the other is told it was not there, and neither waits on a lease that is gone', async () => {
     await add(entry('gmail'));
     mockUser.current = { id: sara };
-    const { id } = await (await connectApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: key('gmail') } }))).json();
+    const id = await connectListed(sara, key('gmail'));
     const started = Date.now();
     const answers = await Promise.all([disconnect(sara, id), disconnect(sara, id), disconnect(sara, id)]);
     expect(answers.filter(Boolean)).toHaveLength(1);
