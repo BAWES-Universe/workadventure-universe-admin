@@ -26,6 +26,9 @@ describe('what the image holds for the Home page', () => {
   it('has a font for Arabic, which the page names', () => {
     expect(DOCKERFILE).toMatch(/apt-get install -y --no-install-recommends .*\bfonts-noto-core\b/);
     expect(HOME_PAGE).toContain('"Noto Sans Arabic"');
+    // English stays off "Noto Sans", which the font package also installs and which is taller: only the Arabic page names it first
+    expect(HOME_PAGE).toContain('font-family: "Inter", "DejaVu Sans", "Liberation Sans", "Noto Sans Arabic", system-ui, sans-serif;');
+    expect(HOME_PAGE).toContain('html[lang="ar"] body { font-family: "Inter", "Noto Sans", "Noto Sans Arabic",');
   });
 
   it('makes the start page, the Home button and new tabs open the Home page', () => {

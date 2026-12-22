@@ -52,7 +52,7 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
     background: radial-gradient(1200px 700px at 85% -10%, rgba(134,41,252,.28), transparent 60%),
                 radial-gradient(900px 600px at -10% 110%, rgba(40,86,135,.35), transparent 60%),
                 rgb(var(--ink));
-    color: #fff; font-family: "Inter", "Noto Sans", "Noto Sans Arabic", "DejaVu Sans", system-ui, sans-serif;
+    color: #fff; font-family: "Inter", "DejaVu Sans", "Liberation Sans", "Noto Sans Arabic", system-ui, sans-serif;
     padding: 40px 64px 28px; display: flex; flex-direction: column; gap: 26px; overflow: hidden;
   }
   header { display: flex; align-items: center; gap: 24px; }
@@ -85,8 +85,9 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
   .search { display: flex; gap: 0; flex: 1; } .search input { flex: 1; min-width: 0; font: inherit; font-size: 28px; color: #fff; background: transparent; border: 0; outline: 0; }
   .search input::placeholder { color: rgba(255,255,255,.78); font-weight: 700; }
   footer { font-size: 22px; color: rgba(255,255,255,.45); display: flex; justify-content: space-between; }
-  /* Arabic letters are taller: tighter lines keep the privacy line on screen, and the search box keeps room for the dots under its letters */
-  html[lang="ar"] body { line-height: 1.3; padding-top: 32px; padding-bottom: 20px; gap: 22px; }
+  /* English stays on the faces it had: "Noto Sans" (added to the image for other scripts) is taller and pushed the privacy line off a waiting screen with a two-line title.
+     Arabic letters are taller: tighter lines keep the privacy line on screen, and the search box keeps room for the dots under its letters */
+  html[lang="ar"] body { font-family: "Inter", "Noto Sans", "Noto Sans Arabic", "DejaVu Sans", system-ui, sans-serif; line-height: 1.3; padding-top: 32px; padding-bottom: 20px; gap: 22px; }
   html[lang="ar"] h1 { line-height: 1.45; }
   html[lang="ar"] .title { line-height: 1.5; letter-spacing: 0; padding-bottom: .15em; }
   html[lang="ar"] .now { padding-block: 20px; gap: 14px; }

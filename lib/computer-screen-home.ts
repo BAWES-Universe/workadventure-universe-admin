@@ -115,13 +115,20 @@ export function homeStatusFile(status: HomeStatus): string {
 }
 
 /**
- * The command that writes it: the text travels as base64 (no quoting of the person's words in a shell), is written beside the file and moved over it in one step, so the
- * page never reads half a file. It runs as the computer's own user.
+ * Whether the computer can draw Arabic. A computer behind the image (one that holds software or files of its own is never moved to the new one) may have no font for it,
+ * and would show an Arabic page as empty boxes: such a computer is given the English page, which it can read out.
  */
-export function homeWriteCommand(status: HomeStatus): string {
-  const encoded = Buffer.from(homeStatusFile(status), 'utf8').toString('base64');
+const ARABIC_FONT_CHECK = '[ -e /usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf ] || [ -e /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ] || fc-list :lang=ar 2>/dev/null | grep -q .';
+
+/**
+ * The command that writes it: the text travels as base64 (no quoting of the person's words in a shell), is written beside the file and moved over it in one step, so the
+ * page never reads half a file. It runs as the computer's own user. With `english` beside an Arabic status, the computer itself picks: Arabic where it has a font for it.
+ */
+export function homeWriteCommand(status: HomeStatus, english?: HomeStatus, fontCheck: string = ARABIC_FONT_CHECK): string {
+  const encode = (one: HomeStatus) => Buffer.from(homeStatusFile(one), 'utf8').toString('base64');
   const dir = `"\${HOME:-/home/node}/${HOME_STATUS_FOLDER}"`;
-  return `d=${dir}; mkdir -p "$d" && printf %s '${encoded}' | base64 -d > "$d/${HOME_STATUS_FILE}.new" && mv -f "$d/${HOME_STATUS_FILE}.new" "$d/${HOME_STATUS_FILE}"`;
+  const write = status.lang === 'ar' && english ? `if ${fontCheck}; then printf %s '${encode(status)}'; else printf %s '${encode(english)}'; fi` : `printf %s '${encode(status)}'`;
+  return `d=${dir}; mkdir -p "$d" && ${write} | base64 -d > "$d/${HOME_STATUS_FILE}.new" && mv -f "$d/${HOME_STATUS_FILE}.new" "$d/${HOME_STATUS_FILE}"`;
 }
 
 const WRITE_TIMEOUT_MS = 15_000;
@@ -332,10 +339,11 @@ async function writeOnce(botId: string, final: boolean): Promise<boolean> {
   // Nobody holds the machine: only the clean-up that closes the last job out writes then (it is already on the machine)
   if (!holding && !final) return false;
   const last = holding ? null : await prisma.computerJob.findFirst({ where: { botId, endedAt: { not: null } }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], select: jobSelect });
-  const status = homeStatusOf({ name: bot?.name ?? null, holding, last, language: bot?.owner?.preferences[0]?.value });
+  const facts = { name: bot?.name ?? null, holding, last, now: new Date() };
+  const status = homeStatusOf({ ...facts, language: bot?.owner?.preferences[0]?.value });
   // The take-over fence may have started while the rows were read (it waits for a write that runs at most so long): a command begun now would overlap its tries
   if (held.has(botId)) return false;
-  const done = await provider.exec(row.providerRef, homeWriteCommand(status), { timeoutMs: WRITE_TIMEOUT_MS });
+  const done = await provider.exec(row.providerRef, homeWriteCommand(status, status.lang ? homeStatusOf(facts) : undefined), { timeoutMs: WRITE_TIMEOUT_MS });
   if (done.exitCode !== 0) {
     console.error('[Computer] The Home page status was not written on a computer');
     return false;

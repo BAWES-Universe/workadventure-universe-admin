@@ -103,6 +103,22 @@ describe('the command that writes it on the machine', () => {
     expect(existsSync(`${file}.new`)).toBe(false);
   });
 
+  it('gives a computer with no font for Arabic the English page, and one that has the font the Arabic page', () => {
+    const facts = { name: 'Brick', holding: job({ status: 'waiting', waitingFor: 'signin' }), last: null, now: NOW };
+    const arabic = homeStatusOf({ ...facts, language: 'ar-SA' });
+    const english = homeStatusOf(facts);
+    const file = join(home, '.universe', 'screen', 'now.js');
+    expect(run(homeWriteCommand(arabic, english, 'false'), home).status).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe(homeStatusFile(english));
+    expect(readFileSync(file, 'utf8')).toContain('Waiting for you to sign in');
+    expect(run(homeWriteCommand(arabic, english, 'true'), home).status).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe(homeStatusFile(arabic));
+    // The check the computer runs looks for a font file or asks fontconfig; an English page has nothing to check
+    expect(homeWriteCommand(arabic, english)).toContain('fc-list :lang=ar');
+    expect(homeWriteCommand(english)).not.toContain('fc-list');
+    expect(run(homeWriteCommand(arabic, english), home).status).toBe(0);
+  });
+
   it('replaces the file each time it is written', () => {
     run(homeWriteCommand(homeStatusOf({ name: 'Brick', holding: job(), last: null, now: NOW })), home);
     run(homeWriteCommand(homeStatusOf({ name: 'Brick', holding: null, last: job({ status: 'done' }), now: NOW })), home);
