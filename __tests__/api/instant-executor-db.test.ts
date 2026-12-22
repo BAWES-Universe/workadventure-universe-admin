@@ -3802,6 +3802,23 @@ run('the bounded Instant executor, in a real database', () => {
       expect(f.left()).toBe(1_000_000);
       expect(await evaluatePause()).toBe(false);
     });
+
+    it('a longer wait for the log never lets a day-old run be charged, and its receipt says what the log says', async () => {
+      await setLimits({ unreachableWaitMinutes: 72 * 60 });
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 25 * 60 * MIN);
+      await age(row.id, at);
+      p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', Number(row.topMicros) * 2), atMs: at.getTime() }]);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'succeeded', customerState: 'released', customerMicros: BigInt(0), providerBasis: 'measured' });
+      expect(f.left()).toBe(1_000_000);
+      // Its cost was over the top price, but an old run never pauses Instant
+      expect((await getInstantPause()).paused).toBe(false);
+    });
   });
 
   describe('the route', () => {

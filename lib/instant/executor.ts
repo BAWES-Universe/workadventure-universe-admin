@@ -540,7 +540,7 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
  * Composio's charge is known: written on the run (provider side) and once to the meter's books. A charge above the top price
  * means the table is too low: the run still settles, the excess is ours, and Instant stops.
  */
-async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: number, basis: 'measured' | 'estimated', now: Date, opts: { nothingRan?: boolean } = {}): Promise<void> {
+async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: number, basis: 'measured' | 'estimated', now: Date, opts: { nothingRan?: boolean; old?: boolean } = {}): Promise<void> {
   if (run.providerState === 'settled') return;
   const finishedAt = run.finishedAt ?? now;
   // What is owed to Composio, the same thing on both ways: a measured charge (the tool's own) with its call fee, or the top price (which holds the fee)
@@ -559,7 +559,7 @@ async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: nu
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT instant_meter_event`;
     console.error('[Instant] Could not write the meter event:', error instanceof Error ? error.message : 'unknown');
   }
-  if (owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx);
+  if (!opts.old && owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx);
 }
 
 /** A measured `micros` is Composio's charge for the tool (`instant_charge`), billed apart from the call fee; an estimate is the top price, fee included. */
@@ -795,32 +795,43 @@ export async function markLateTold(jobId: string, personId: string, botId: strin
  */
 /**
  * A run whose person's side is still open a day after it started is old: the clean-up did not reach it in time, and a charge turning
- * up now would be for something long forgotten. Its hold goes back and the person is never charged, whatever the log says. What the
- * provider may be owed is still booked, dated when the run was, so an old failure is never counted as one of today's (the pause).
+ * up now would be for something long forgotten. Its hold goes back and the person is never charged, whatever the log says. A fixed day,
+ * not a Limit: no saved setting may let an old run be charged. What the provider may be owed is still booked, dated when the run was,
+ * so an old failure is never counted as one of today's (the pause).
  */
 const OLD_RUN_MINUTES = 24 * 60;
 const startedAt = (run: Row): Date => run.sentAt ?? run.createdAt;
-const isOld = (run: Row, now: Date, limits: InstantLimits): boolean =>
-  run.customerState === 'held' && now.getTime() - startedAt(run).getTime() >= Math.max(OLD_RUN_MINUTES, limits.unreachableWaitMinutes ?? 0) * MINUTE;
+const isOld = (run: Row, now: Date): boolean => run.customerState === 'held' && now.getTime() - startedAt(run).getTime() >= OLD_RUN_MINUTES * MINUTE;
 const isLetGoForAge = (detail: unknown): boolean => isObject(detail) && detail.old === true;
 
 async function closeOld(run: Row, line: InstantLog | null, tx: Prisma.TransactionClient, now: Date): Promise<void> {
   const unsent = run.state === 'reserving' || run.state === 'held';
   const unanswered = run.state === 'sent' || run.state === 'ambiguous';
-  const finishedAt = run.finishedAt ?? startedAt(run);
+  // What the log says of an unanswered run is what its receipt says; with no readable answer it is let go unconfirmed, like any other
+  const answer = unanswered && (line?.status === 'success' || line?.status === 'failed') ? line.status : null;
+  const outcome = unsent
+    ? { state: 'refused', reason: 'unclear', providerState: 'none' }
+    : answer === 'success'
+      ? { state: 'succeeded', reason: null, providerLogId: line!.id }
+      : answer === 'failed'
+        ? { state: 'failed', reason: 'provider_failed', providerLogId: line!.id }
+        : unanswered
+          ? { state: 'failed', reason: 'unclear' }
+          : {};
   const saved = await tx.instantRun.update({
     where: { id: run.id },
     data: {
-      // An unanswered one is let go unconfirmed like any other: a log found later corrects the provider's side only
-      detail: { ...(isObject(run.detail) ? (run.detail as Prisma.JsonObject) : {}), old: true, ...(unanswered ? { releasedUnconfirmed: true } : {}) },
-      finishedAt,
-      ...(unsent ? { state: 'refused', reason: 'unclear', providerState: 'none' } : unanswered ? { state: 'failed', reason: 'unclear' } : {}),
+      detail: { ...(isObject(run.detail) ? (run.detail as Prisma.JsonObject) : {}), old: true, ...(unanswered && !answer ? { releasedUnconfirmed: true } : {}) },
+      finishedAt: run.finishedAt ?? startedAt(run),
+      ...outcome,
     },
   });
   if (unsent || saved.providerState !== 'pending') return;
   const measured = line?.chargeMicros ?? null;
-  if (measured !== null) await settleProvider(saved, tx, measured, 'measured', now, { nothingRan: saved.reason === 'invalid_request' });
-  else await settleProvider(saved, tx, asNumber(saved.topMicros), 'estimated', now);
+  // An old cost over the top price says nothing about today's prices, so it never pauses Instant now
+  const opts = { nothingRan: saved.reason === 'invalid_request', old: true };
+  if (measured !== null) await settleProvider(saved, tx, measured, 'measured', now, opts);
+  else await settleProvider(saved, tx, asNumber(saved.topMicros), 'estimated', now, { old: true });
 }
 
 export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
@@ -837,7 +848,7 @@ export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
     const now = ctx.now;
     const waitedPast = (from: Date | null, minutes: number) => !from || now.getTime() - from.getTime() >= minutes * MINUTE;
 
-    if (isOld(run, now, limits)) {
+    if (isOld(run, now)) {
       await closeOld(run, looked?.line ?? null, tx, now);
       return;
     }
