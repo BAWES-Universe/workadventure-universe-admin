@@ -200,7 +200,9 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
       return hold('paused', 'Quick connect is paused. Check your other connections.');
     }
     // Discovery can verify recovery on the same link. Never reserve an execution while it is down.
-    if (grant.failure && (input.callId || input.tool)) return hold('off', grant.message ?? 'This step is on hold.');
+    // An unfinished quick connect sign-in goes on to the call itself, which asks the provider and refuses in its own words if it is not done
+    const unconfirmed = grant.quick && grant.failure === 'disconnected';
+    if (grant.failure && !unconfirmed && (input.callId || input.tool)) return hold('off', grant.message ?? 'This step is on hold.');
   }
 
   if (!viaConnection) {

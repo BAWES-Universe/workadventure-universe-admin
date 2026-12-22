@@ -82,8 +82,8 @@ async function tools(serverId: string) {
   });
 }
 
-async function music(brickId = saraBrick) {
-  const app = await keyApp(sara);
+async function music(brickId = saraBrick, extra: Record<string, unknown> = {}) {
+  const app = await keyApp(sara, extra);
   const grant = await grantToBrick(sara, app.id, brickId);
   if (!grant) throw new Error('no grant');
   await tools(grant.id);
@@ -378,7 +378,8 @@ run('other people asking a Brick for a job from its owner’s app, in a real dat
     });
 
     it('rolls back the losing quota when two grants race to record the same bot call', async () => {
-      const grants = [await music(), await music()];
+      // Two different Apps: a Brick has only one selected route for the same App, so one of two copies would never reach the books
+      const grants = [await music(), await music(saraBrick, { name: 'Sound studio', serverUrl: 'https://studio.example.org/mcp' })];
       for (const { app } of grants) await shareSong(app.id);
       const callId = randomUUID();
       // Both transactions must reserve quota before either inserts its event.
