@@ -608,9 +608,12 @@ export async function DELETE(
       }
     }
     
-    await deleteWithHiddenBotData({ roomId: id }, () => prisma.room.delete({ where: { id } }));
+    // The row as deleted: a rename during this request must not move the file another room now has at the old address.
+    const deleted = await deleteWithHiddenBotData({ roomId: id }, () => prisma.room.delete({
+      where: { id }, include: { world: { select: { slug: true, universe: { select: { slug: true } } } } },
+    }));
     // Only after the room is gone: a delete that failed must leave its map where it is.
-    await retireRoomWams(room.world.universe.slug, room.world.slug, room);
+    await retireRoomWams(deleted.world.universe.slug, deleted.world.slug, deleted);
     
     return NextResponse.json({ success: true });
   } catch (error) {

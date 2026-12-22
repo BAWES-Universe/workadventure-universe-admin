@@ -82,6 +82,7 @@ beforeEach(() => {
   (prisma.room.findFirst as jest.Mock).mockImplementation(async () => ({ ...room }));
   (prisma.room.findUnique as jest.Mock).mockImplementation(async ({ where }) => (where.id ? { ...room } : null));
   (prisma.room.update as jest.Mock).mockReset().mockImplementation(async ({ data }) => Object.assign(room, data));
+  (prisma.room.delete as jest.Mock).mockReset().mockImplementation(async () => ({ ...room }));
   fakeStorage();
 });
 afterEach(() => jest.restoreAllMocks());
@@ -150,6 +151,50 @@ describe('room addresses', () => {
     expect(files.get(at('r') + '.deleted-room')).toMatchObject({ areas: [{ name: 'Exit' }] });
   });
 
+  const remove = () => DELETE(new NextRequest(play + '/api/admin/rooms/room', {
+    method: 'DELETE', headers: admin(),
+  }), params());
+
+  it('moves aside a file stored under its encoded name', async () => {
+    room.slug = 'my room é';
+    const stored = at('my%20room%20%C3%A9');
+    files.set(stored, furnished());
+    expect((await remove()).status).toBe(200);
+    expect([...files.keys()]).toEqual([stored + '.deleted-room']);
+  });
+
+  it('moves the file at the address the room had when it was deleted, not when the request began', async () => {
+    files.set(at('r'), { ...furnished(), vendor: { orbit: 'another room now' } });
+    files.set(at('renamed'), furnished());
+    (prisma.room.delete as jest.Mock).mockResolvedValue({ ...room, slug: 'renamed' });
+    await remove();
+    expect([...files.keys()].sort()).toEqual([at('r'), at('renamed') + '.deleted-room']);
+  });
+
+  it('does not report a finished move whose reply was lost', async () => {
+    room.slug = 'lost'; // each warning is said once per address
+    files.set(at('lost'), furnished());
+    const storageFake = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (url, init) => {
+      const response = await storageFake(url, init);
+      if (String(url).endsWith('/move')) throw new DOMException('Timed out', 'TimeoutError');
+      return response;
+    });
+    expect((await remove()).status).toBe(200);
+    expect(files.has(at('lost') + '.deleted-room')).toBe(true);
+    expect(console.error).not.toHaveBeenCalledWith(expect.stringContaining('could not be moved aside'), expect.anything());
+  });
+
+  it('reports a move that left the file where it was', async () => {
+    room.slug = 'stuck'; // each warning is said once per address
+    files.set(at('stuck'), furnished());
+    const storageFake = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (url, init) =>
+      String(url).endsWith('/move') ? new Response(null, { status: 503 }) : storageFake(url, init));
+    await remove();
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('could not be moved aside'), expect.anything());
+  });
+
   it('still deletes the room when map-storage is down', async () => {
     jest.mocked(fetch).mockImplementation(async () => new Response(null, { status: 503 }));
     const response = await DELETE(new NextRequest(play + '/api/admin/rooms/room', {
@@ -191,6 +236,13 @@ describe('PLAY_URL and DEFAULT_DOMAIN that differ', () => {
     files.set(at('r', 'rooms.example.test'), furnished());
     files.set(at('r'), blank());
     expect((await (await open()).json()).wamUrl).toBe(stored);
+  });
+
+  it('keeps a room that was emptied empty, whatever an older copy holds', async () => {
+    files.set(at('r', 'rooms.example.test'), { ...blank(), lastCommandId: 'removed-the-last-area' } as never);
+    files.set(at('r'), furnished());
+    expect((await (await open()).json()).wamUrl).toBe(stored);
+    expect(writes).toEqual([]);
   });
 
   it('reports a map left under a host name that is no longer configured', async () => {

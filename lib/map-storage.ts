@@ -137,10 +137,13 @@ export async function readStoredWam(url: string, apiToken: string, deadline?: nu
   return readback.json();
 }
 
-/** Nothing has been built in this file: no areas, no objects, no room settings. */
+/**
+ * Nobody has built in this file: no areas, objects or room settings, and no editor change. A room that someone
+ * emptied keeps the id of the last change, so it is not blank and an older furnished copy does not replace it.
+ */
 export function isBlankWam(wam: unknown): boolean {
-  const { areas, entities, settings } = (wam ?? {}) as Record<string, unknown>;
-  return [areas, entities, settings].every(part => !part || Object.keys(part).length === 0);
+  const { areas, entities, settings, lastCommandId } = (wam ?? {}) as Record<string, unknown>;
+  return !lastCommandId && [areas, entities, settings].every(part => !part || Object.keys(part).length === 0);
 }
 
 // A durable confirmation, including after a lost reply.
@@ -205,12 +208,19 @@ export async function wamBelongsTo(url: string, owner: WamOwner, apiToken: strin
 
 /** map-storage renames the file. Nothing is deleted. */
 export async function moveWam(publicMapStorageUrl: string, source: string, destination: string, apiToken: string) {
-  const response = await storageFetch(`${publicMapStorageUrl.replace(/\/$/, '')}/move`, apiToken, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source, destination }),
-  });
-  if (!response.ok) throw new Error(`Map move failed (HTTP ${response.status})`);
+  // map-storage names a file by the encoded path of the request that made it: a space is %20 there.
+  const key = (path: string) => new URL(`http://key/${path}`).pathname.slice(1);
+  try {
+    const response = await storageFetch(`${publicMapStorageUrl.replace(/\/$/, '')}/move`, apiToken, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: key(source), destination: key(destination) }),
+    });
+    if (!response.ok) throw new Error(`Map move failed (HTTP ${response.status})`);
+  } catch (error) {
+    // map-storage rebuilds its map list before answering, so a lost or slow reply can follow a finished move.
+    if (await checkWamExistsDirect(publicMapStorageUrl, source, apiToken).catch(() => true)) throw error;
+  }
 }
 
 export class WamCreationRejected extends Error {}
