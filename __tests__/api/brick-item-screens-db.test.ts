@@ -133,10 +133,10 @@ run('goals and tasks screens, in a real database', () => {
   it('lists everything Brick did, newest first, failed runs and quiet checks included, a page at a time', async () => {
     const eli = await person('eli');
     const watch = await set(eli, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
-    const outcomes: { state: 'done' | 'failed'; outcome?: 'quiet' | 'spoke'; result?: string; error?: string }[] = [
+    const outcomes: { state: 'done' | 'failed'; outcome?: 'quiet' | 'spoke'; result?: string; headline?: string; error?: string }[] = [
       { state: 'done', outcome: 'quiet' },
       { state: 'failed', error: 'The site did not answer' },
-      { state: 'done', outcome: 'quiet', result: 'Still 120' },
+      { state: 'done', outcome: 'quiet', result: 'Still 120', headline: 'Looked at the price' },
     ];
     for (let i = 0; i < outcomes.length; i++) {
       const [one] = (await claimDueRuns(at((i + 1) * HOUR + 60_000))).filter((run) => run.itemId === watch.id);
@@ -149,11 +149,12 @@ run('goals and tasks screens, in a real database', () => {
       ['failed', null],
       ['done', 'quiet'],
     ]);
-    expect(page.runs[0]).toMatchObject({ words: 'Flight', kind: 'watch', result: 'Still 120', late: false });
+    expect(page.runs[0]).toMatchObject({ words: 'Flight', kind: 'watch', result: 'Still 120', headline: 'Looked at the price', late: false });
+    expect(page.runs[2]).toMatchObject({ headline: null });
     expect(page.runs[1]).toMatchObject({ error: 'The site did not answer' });
     expect(page.next).toBeNull();
     // Rows only: nothing that was said anywhere. A run that sent nothing has no message to point at
-    expect(Object.keys(page.runs[0]).sort()).toEqual(['brickId', 'dueAt', 'error', 'eventId', 'finishedAt', 'fresh', 'itemId', 'kind', 'late', 'manual', 'outcome', 'result', 'runId', 'state', 'told', 'words']);
+    expect(Object.keys(page.runs[0]).sort()).toEqual(['brickId', 'dueAt', 'error', 'eventId', 'finishedAt', 'fresh', 'headline', 'itemId', 'kind', 'late', 'manual', 'outcome', 'result', 'runId', 'state', 'told', 'words']);
     expect(page.runs.map((one: { eventId: string | null }) => one.eventId)).toEqual([null, null, null]);
     // The message a run sent is named, and so is the one that told the person a run failed, so the chat can be opened there
     expect((await markDelivered(page.runs[0].runId, '$said:example.test', at(4 * HOUR))).ok).toBe(true);

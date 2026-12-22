@@ -501,7 +501,7 @@ run('goals and tasks, in a real database', () => {
     const item = await set(wael);
     const [first] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === item.id);
     expect(first).toMatchObject({ deliveredReport: null });
-    const report = { outcome: 'spoke' as const, result: 'The site shows Issued', reached: true, progress: { statusLine: 'Done' } };
+    const report = { outcome: 'spoke' as const, result: 'The site shows Issued', headline: 'Told you it is issued', reached: true, progress: { statusLine: 'Done' } };
     expect(await markDelivered(first.runId, '$event-9', at(HOUR + 2 * MIN), report)).toEqual({ ok: true, eventId: '$event-9', first: true });
     // The first one stands: the same id again, with another report, changes nothing
     expect(await markDelivered(first.runId, '$event-9', undefined, { outcome: 'waiting', result: 'Other' })).toEqual({ ok: true, eventId: '$event-9', first: false });

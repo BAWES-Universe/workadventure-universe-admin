@@ -1314,6 +1314,8 @@ export const runReportSchema = z
     outcome: z.enum(['quiet', 'spoke', 'waiting']).nullish(),
     /** The run in a line, for "Everything Brick did". */
     result: line(1000).transform(hiddenCheckResult).nullish(),
+    /** What the run's message was, in a few words, for its row in that list ("Sent you today's plan"). */
+    headline: line(120).transform(hiddenCheckResult).nullish(),
     error: line(300).nullish(),
     /** A goal's progress after this run. Applied only while the item is still the revision the run was claimed for. */
     progress: z.object({ statusLine: line(300).nullish(), steps: stepsSchema.optional(), waitingFor: line(300).nullish() }).strict().optional(),
@@ -1388,7 +1390,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     if (report.result) report = { ...report, result: hiddenCheckResult(report.result) };
     await tx.brickItemRun.update({
       where: { id: runId },
-      data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: !run.itemReminder && report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
+      data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, headline: report.headline ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: !run.itemReminder && report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
     });
     await keepCarried(tx, run, item);
     if (run.itemReminder) {
@@ -1565,6 +1567,7 @@ export const deliveredReportSchema = z
   .object({
     outcome: z.enum(['spoke', 'waiting']),
     result: line(1000).transform(hiddenCheckResult),
+    headline: line(120).transform(hiddenCheckResult).optional(),
     progress: z.object({ statusLine: line(300).nullish(), steps: stepsSchema.optional(), waitingFor: line(300).nullish() }).strict().optional(),
     reached: z.boolean().optional(),
     /** What the delivered message carried, by the source's ids: these are the things the person was told. */

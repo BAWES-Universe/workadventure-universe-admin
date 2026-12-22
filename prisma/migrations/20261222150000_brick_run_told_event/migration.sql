@@ -3,5 +3,6 @@
 SET lock_timeout = '5s';
 
 ALTER TABLE "brick_item_runs" ADD COLUMN "told_event_id" VARCHAR(255);
+ALTER TABLE "brick_item_runs" ADD COLUMN "headline" VARCHAR(120);
 
 RESET lock_timeout;

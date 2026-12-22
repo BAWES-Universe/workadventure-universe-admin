@@ -70,6 +70,8 @@ export interface DidRun {
   outcome: 'quiet' | 'spoke' | 'waiting' | null;
   /** The result in a line, or why it failed. */
   result: string | null;
+  /** What the run's message was, in a few words; empty when it sent none, and for runs from before this was kept. */
+  headline: string | null;
   error: string | null;
   late: boolean;
   fresh: boolean;
@@ -119,6 +121,7 @@ export async function didByBrick(ownerId: string, brickId: string, before?: { at
       state: run.state as DidRun['state'],
       outcome: run.outcome === 'quiet' || run.outcome === 'spoke' || run.outcome === 'waiting' ? run.outcome : null,
       result: run.result,
+      headline: run.headline,
       error: run.error,
       late: run.late,
       fresh: run.fresh,
