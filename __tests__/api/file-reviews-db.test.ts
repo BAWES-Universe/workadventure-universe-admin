@@ -621,3 +621,11 @@ run('long reviews of one chat file, in a real database', () => {
     });
   });
 });
+
+describe('text cut in the middle of an emoji', () => {
+  it('loses the half, not the whole note: a lone surrogate is never written', () => {
+    expect(noteOf('price list 😀'.slice(0, 12))).toBe('price list');
+    expect(noteOf('ok 😀 fine')).toBe('ok 😀 fine');
+    expect(itemNameOf('a😀.pdf'.slice(0, 2))).toBe('a');
+  });
+});

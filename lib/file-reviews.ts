@@ -54,10 +54,13 @@ export async function reviewGate(botId: string, personId: string, origin: unknow
 // Control characters, line separators, zero-width characters, direction marks (LRM/RLM/Arabic letter mark, embeddings and isolates) and the byte-order mark: none of them belongs in a name or note a person reads
 const CONTROLS = new RegExp('[\\u0000-\\u001f\\u007f' + [0x061c, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0xfeff].map((code) => String.fromCharCode(code)).join('') + String.fromCharCode(0x202a) + '-' + String.fromCharCode(0x202e) + String.fromCharCode(0x2066) + '-' + String.fromCharCode(0x2069) + ']', 'g');
 
+// Half of a surrogate pair (text cut in the middle of an emoji) is not text: Postgres refuses the whole write for one
+const LONE_SURROGATES = /\p{Surrogate}/gu;
+
 /** A name inside the reviewed file, as it is kept: its path with plain separators, no control character or direction mark, one line, at most 255 characters. */
 export function itemNameOf(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  const name = value.replace(/\\/g, '/').replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim();
+  const name = value.replace(/\\/g, '/').replace(LONE_SURROGATES, '').replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim();
   if (!name || name.length > 255) return null;
   return name;
 }
@@ -71,7 +74,7 @@ export const memberKeyOf = (raw: string): string => createHash('sha256').update(
 /** A note as it is kept: one short paragraph of plain text (line breaks become spaces), cut at a whole character. */
 export function noteOf(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  const text = value.replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim();
+  const text = value.replace(LONE_SURROGATES, '').replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim();
   if (!text) return null;
   return [...text].slice(0, NOTE_CHARS).join('');
 }
@@ -205,7 +208,7 @@ export type Begun = { ok: true; resumed: boolean; review: ReviewView; skippedAlr
 export async function beginReview(botId: string, personId: string, ref: unknown, input: { title: unknown; members: unknown }, now: Date = new Date()): Promise<Begun> {
   const number = numberOfRef(ref);
   if (number === null) return { ok: false, reason: 'bad_input' };
-  const title = typeof input.title === 'string' ? input.title.replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+  const title = typeof input.title === 'string' ? input.title.replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim().slice(0, 120).replace(LONE_SURROGATES, '') : '';
   if (!title) return { ok: false, reason: 'bad_input' };
   const members = membersOf(input.members);
   if (members === 'bad_input' || members === 'too_many') return { ok: false, reason: members };
