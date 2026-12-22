@@ -1,5 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from './db';
+import { effectiveRules, parseHouseRules, placesAt, reach, strictest } from './house-rules';
+import { fetchPresenceSnapshot } from './live-presence';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
 import { forgetMet, metWith } from './people-met';
 import { parsePlayUri } from './utils';
@@ -346,6 +348,10 @@ export interface PlaceNames {
   universe: string;
   world: string;
   room: string;
+  /** House rules there: rings are off (a quiet room). */
+  quiet?: true;
+  /** House rules there: someone inside shows as in the world, never the room. */
+  hideRoomName?: true;
 }
 
 /** Display names for room links, for showing where friends are. Unknown or malformed links map to null. */
@@ -370,14 +376,41 @@ export async function placeNames(playUris: string[]): Promise<Record<string, Pla
         world: { slug: world, universe: { slug: universe } },
       })),
     },
-    select: { slug: true, name: true, world: { select: { slug: true, name: true, universe: { select: { slug: true, name: true } } } } },
+    select: {
+      slug: true,
+      name: true,
+      houseRules: true,
+      world: { select: { slug: true, name: true, houseRules: true, universe: { select: { slug: true, name: true, houseRules: true } } } },
+    },
   });
   for (const [playUri, wanted] of slugs) {
     const found = rooms.find((room) =>
       room.slug === wanted.room && room.world.slug === wanted.world && room.world.universe.slug === wanted.universe);
-    if (found) result[playUri] = { universe: found.world.universe.name, world: found.world.name, room: found.name };
+    if (!found) continue;
+    const rules = strictest(...[found.world.universe, found.world, found].map((place) => parseHouseRules(place.houseRules)));
+    result[playUri] = {
+      universe: found.world.universe.name,
+      world: found.world.name,
+      room: found.name,
+      ...(rules.rings === 'off' ? { quiet: true as const } : {}),
+      ...(rules.hideRoomName ? { hideRoomName: true as const } : {}),
+    };
   }
   return result;
+}
+
+/**
+ * The rooms each of these players has a tab in right now, as the game says: what decides which house rules hold for
+ * them. Nobody is listed when the game can't say (or for someone who is offline): they are inside no place then.
+ */
+async function roomsOfPeople(uuids: string[]): Promise<Map<string, string[]>> {
+  const snapshot = await fetchPresenceSnapshot();
+  const wanted = new Set(uuids);
+  return new Map(
+    (snapshot?.users ?? [])
+      .filter((user) => wanted.has(user.uuid))
+      .map((user) => [user.uuid, user.sessions.map((session) => session.playUri)]),
+  );
 }
 
 /** Applies `action` from `me` towards `target` and returns how the pair looks afterwards. */
@@ -415,6 +448,9 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       ) {
         throw new FriendsError('no_shared_world', 403);
       }
+      // The house rules where they are now: only members of the place may, or nobody.
+      const rooms = (await roomsOfPeople([target.uuid])).get(target.uuid);
+      if (rooms && (await reach('friendRequests', me.id, rooms)) !== 'ok') throw new FriendsError('not_accepting_requests', 403);
       const open = await prisma.friendship.count({ where: { requestedById: me.id, status: { in: OPEN_REQUEST } } });
       if (open >= MAX_OPEN_REQUESTS) throw new FriendsError('too_many_open_requests', 429);
 
@@ -540,10 +576,19 @@ export async function searchPeople(me: Account, rawQuery: string): Promise<Searc
   // Never fails the search: someone without a Woka here is drawn with the game's default one.
   const wokas = await wokaTexturesForMany(users.map((user) => user.id)).catch(() => new Map<string, WokaLayers>());
 
+  // A place can turn "Find me by name" off for everyone inside it.
+  const rooms = await roomsOfPeople(users.map((user) => user.uuid));
+  const places = await placesAt([...rooms.values()].flat());
+  const unfindable = (uuid: string) =>
+    (rooms.get(uuid) ?? []).some((playUri) => {
+      const place = places.get(playUri);
+      return !!place && effectiveRules(place).findByName === 'off';
+    });
+
   const results: SearchResult[] = [];
   for (const user of users) {
     const relationship = relationshipFor(me.id, rowFor.get(user.id));
-    if (relationship === 'blocked_by_me' || relationship === 'blocked_by_them') continue;
+    if (relationship === 'blocked_by_me' || relationship === 'blocked_by_them' || unfindable(user.uuid)) continue;
     const audience = sharePassportFromRows(user.preferences);
     const mayShowPlaces = audience === 'everyone' || (audience === 'friends' && relationship === 'friends');
     const universes = mayShowPlaces

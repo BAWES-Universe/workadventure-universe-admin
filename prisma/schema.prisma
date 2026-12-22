@@ -495,6 +495,8 @@ model Universe {
   // Visiting Bricks (game #2005): whether people may bring their own Brick along here. On for every universe,
   // those that existed before it shipped included (migration 20261114120000); a host can turn it off.
   allowVisitingBricks Boolean @default(true) @map("allow_visiting_bricks")
+  // House rules (lib/house-rules.ts): what this place makes quieter for everyone inside it. Null: no rule of its own.
+  houseRules Json? @map("house_rules")
   // Set when the universe was passed to this owner (#820): when, and from whom. Null for the person who created it.
   ownerSince      DateTime? @map("owner_since")
   previousOwnerId String?   @map("previous_owner_id")
@@ -532,6 +534,8 @@ model World {
   isPublic    Boolean  @default(true) @map("is_public")
   featured    Boolean  @default(false) // For discovery
   thumbnailUrl String? @map("thumbnail_url")
+  // House rules (lib/house-rules.ts): what this place makes quieter for everyone inside it. Null: no rule of its own.
+  houseRules Json? @map("house_rules")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
@@ -563,6 +567,8 @@ model Room {
   templateMapId String? @map("template_map_id") // Reference to template map if created from template
   authenticationMandatory Boolean @default(false) @map("authentication_mandatory")
   isPublic    Boolean  @default(true) @map("is_public")
+  // House rules (lib/house-rules.ts): what this place makes quieter for everyone inside it. Null: no rule of its own.
+  houseRules Json? @map("house_rules")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
