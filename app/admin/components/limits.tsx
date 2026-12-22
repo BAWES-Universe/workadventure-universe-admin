@@ -1924,7 +1924,7 @@ export function UniverseAiLimits() {
           <LimitGroup title="Files in chats, for all bots" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
-          {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
+          {/* Read only */}
           <ComputersAndMoney saves={meterSaves} />
           <SpendingLimits part="computers" settings={meter} onSave={saveMeter} />
           <LimitGroup

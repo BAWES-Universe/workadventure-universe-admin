@@ -19,9 +19,6 @@ import { roomFor } from '@/lib/computer-values';
 /** Jobs stopped by a limit are shown as history for this long. */
 export const STOPPED_RECENTLY_DAYS = 7;
 
-/** The read-only screen is shown only where this is switched on (the dev server first): off, the route does not exist and the Limits page is exactly as it was. */
-export const computerMoneyScreenOn = (): boolean => process.env.COMPUTER_MONEY_SCREEN === 'on';
-
 export type WorkState = 'paused' | 'winding_down' | 'not_set' | 'no_provider' | 'budget' | 'budget_too_small' | 'slots_busy' | 'open';
 
 export interface BudgetParts {

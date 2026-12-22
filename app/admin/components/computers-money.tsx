@@ -7,7 +7,7 @@ import type { ComputerMoney } from '@/lib/computer-money';
 
 /**
  * "Computers and money", read only (design v5.1, stage 1). It shows; it saves nothing, reserves nothing and starts nothing. Where the
- * server does not have it switched on, the route answers 404 and this renders nothing, so the Limits page is exactly as it was.
+ * server answers that there is nothing for this person (403 or 404), this renders nothing.
  */
 
 export const money = (micros: number): string => `$${(micros / 1_000_000).toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -109,7 +109,7 @@ export function ComputersAndMoney({ saves = 0 }: { saves?: number } = {}) {
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch('/api/admin/computer-money', { cache: 'no-store' });
-      // Not switched on here: nothing is shown and nothing about the page changes
+      // Nothing for this person: nothing is shown and nothing about the page changes
       if (response.status === 404 || response.status === 403) return setState('off');
       if (!response.ok) throw new Error('load');
       const body: unknown = await response.json();
