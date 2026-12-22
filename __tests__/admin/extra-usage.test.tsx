@@ -357,3 +357,13 @@ describe('extra usage that is running', () => {
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(false);
   });
 });
+
+it('keeps the requesting Brick and the category together on the person’s page', async () => {
+  const at = new Date().toISOString();
+  answer(usage({ appsAsked: { at, askedByBrick: 'Lilac' }, asked: { at, askedByBrick: 'Peach' } }));
+  render(<ExtraUsage userId="sara" name="Sara" />);
+  // The reader is the Universe team, so the line ends at the Brick's name (never "for you")
+  expect(await screen.findByText(/Instant Apps credit is used up · Asked by Lilac$/)).toBeTruthy();
+  expect(screen.getByText(/Computer time is used up for this month · Asked by Peach$/)).toBeTruthy();
+  expect(screen.queryByText('On the usual allowance, like every member.')).toBeNull();
+});

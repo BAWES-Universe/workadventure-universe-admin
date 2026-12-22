@@ -65,3 +65,9 @@ export function goesLines(row: CostsReport['goes'][number]): string[] {
   if (row.unpriced > 0) lines.push(`${plural(row.unpriced, 'use has', 'uses have')} no price yet`);
   return lines;
 }
+
+/** Only a request made by a Brick has the extra phrase. Read by the Universe team, so it names the Brick and never says "for you". */
+export function askedForLine(category: 'apps' | 'computer' | undefined, brick?: string): string {
+  const used = category === 'apps' ? 'Instant Apps credit is used up' : 'Computer time is used up for this month';
+  return brick ? `${used} · Asked by ${brick}` : used;
+}

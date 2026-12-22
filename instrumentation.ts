@@ -1,7 +1,13 @@
 import * as Sentry from "@sentry/nextjs";
 
+let missingAnalyticsKeyLogged = false;
+
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
+    if (!process.env.POSTHOG_API_KEY?.trim() && !missingAnalyticsKeyLogged) {
+      missingAnalyticsKeyLogged = true;
+      console.info("[Apps] POSTHOG_API_KEY is missing. Orbit will keep its own records without sending App events to PostHog.");
+    }
     await import("./sentry.server.config");
     // The Instant credit door opens on the funding books. A failure here leaves it shut (no Instant run starts), never the server down.
     try {
@@ -33,6 +39,20 @@ export async function register() {
       startDiscoverSweep();
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
+    try {
+      const { startDiscoverCaseAlerts } = await import("./lib/discover-case-alerts");
+      startDiscoverCaseAlerts();
+    } catch {
+      console.error("[Discover] Could not start case alerts.");
+    }
+    // The files of deleted team copies and Universes (and of team copies whose write never landed) leave the bucket by this timer, not only
+    // when somebody next deletes something. A failure here never takes the server down.
+    try {
+      const { startLibrarySweep } = await import("./lib/library-sweep");
+      startLibrarySweep();
+    } catch (error) {
+      console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
