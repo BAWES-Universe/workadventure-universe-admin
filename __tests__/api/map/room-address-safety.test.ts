@@ -220,6 +220,25 @@ describe('PLAY_URL and DEFAULT_DOMAIN that differ', () => {
   });
 });
 
+describe('settings Orbit checks by itself', () => {
+  it('uses a PLAY_URL given without a scheme as https, and says so', async () => {
+    process.env.PLAY_URL = 'play.example.test';
+    const details = await (await open()).json();
+    expect(details.wamUrl).toBe(storage + '/' + at('r'));
+    expect(files.has(at('r'))).toBe(true);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('no http or https scheme'), expect.anything());
+  });
+
+  it('reports a map-storage address that redirects', async () => {
+    jest.mocked(fetch).mockRejectedValue(new TypeError('fetch failed', { cause: new Error('unexpected redirect') }));
+    expect((await open()).status).toBe(200);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining('does not redirect'),
+      expect.objectContaining({ cause: 'Error: unexpected redirect' })
+    );
+  });
+});
+
 describe('a room made private during its first visit', () => {
   beforeEach(() => {
     // The switch commits after the visit has read the room and before it writes the file.

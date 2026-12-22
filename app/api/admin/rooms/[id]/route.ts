@@ -5,7 +5,8 @@ import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
 import {
-  discoveryBinding, findRoomWam, reserveRoomAddress, retireRoomWams, RoomAddressError, roomBinding, roomWamAddresses,
+  configuredPlayUrl, discoveryBinding, findRoomWam, reserveRoomAddress, retireRoomWams, RoomAddressError,
+  roomBinding, roomWamAddresses,
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
@@ -112,7 +113,8 @@ export async function GET(
     const canEdit = manages || sessionUser?.isSuperAdmin === true;
     
     // Save reloads this page. Never create an overlay here, even for an unvisited room.
-    const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
+    const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
+    const play = configuredPlayUrl();
     if (room.mapUrl && storage && token && play) {
       try {
         const domain = new URL(play).hostname;
@@ -333,7 +335,8 @@ export async function PATCH(
     }
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
     
-    const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
+    const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
+    const play = configuredPlayUrl();
     // Choosing the current map again checks the file, and switches it if an earlier switch never reached it.
     const reselected = updateData.mapUrl === undefined && updateData.slug === undefined &&
       (!!data.templateMapId || !!data.mapUrl);

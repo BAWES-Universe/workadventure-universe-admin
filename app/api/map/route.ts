@@ -4,7 +4,7 @@ import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
 import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
-import { discoveryBinding, findRoomWam, roomWamAddresses } from '@/lib/room-wam';
+import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
@@ -199,7 +199,7 @@ export async function GET(request: NextRequest) {
       // Step 4-6: Prepare map-storage paths and check/create WAM file
       const publicMapStorageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
       const mapStorageApiToken = process.env.MAP_STORAGE_API_TOKEN;
-      const playUrl = process.env.PLAY_URL;
+      const playUrl = configuredPlayUrl();
       
       // Always recompute wamUrl from current environment variable when map-storage is configured
       // Don't trust stored database value as PUBLIC_MAP_STORAGE_URL may have changed
@@ -255,7 +255,12 @@ export async function GET(request: NextRequest) {
             };
             return NextResponse.json(unavailable, { status: 503 });
           }
-          console.warn('Could not sync the room WAM, keeping its computed address:', error);
+          // Orbit's own settings and the storage behind them are checked here, on real visits.
+          reportRoomStorage(
+            'Could not sync a room with map-storage. Check that PUBLIC_MAP_STORAGE_URL does not redirect, the token and the service.',
+            `${universeSlug}/${worldSlug}/${roomSlug}`,
+            { error: String(error), cause: String((error as Error)?.cause ?? '') }
+          );
         }
       }
 

@@ -56,12 +56,20 @@ type RoomWamAddress = ReturnType<typeof roomWamAddresses>[number];
 
 // Visits are frequent and these conditions persist: say each once per process.
 const reported = new Set<string>();
-function reportRoomStorage(message: string, address: string, extra: Record<string, unknown> = {}) {
+export function reportRoomStorage(message: string, address: string, extra: Record<string, unknown> = {}) {
   const key = `${message} ${address}`;
   if (reported.has(key)) return;
   reported.add(key);
   console.error(key, extra);
   Sentry.captureMessage(message, { level: 'error', extra: { address, ...extra } });
+}
+
+// A bare host name must not make every room address fail. Use it as https and say so.
+export function configuredPlayUrl() {
+  const play = process.env.PLAY_URL;
+  if (!play || /^https?:\/\//i.test(play)) return play;
+  reportRoomStorage('PLAY_URL has no http or https scheme, so https is assumed. Set it to the full play address.', play);
+  return `https://${play}`;
 }
 
 // PLAY_URL or DEFAULT_DOMAIN may have changed since the file was written. It is not adopted by itself:
@@ -122,7 +130,8 @@ export async function findRoomWam(storage: string, token: string, addresses: Roo
 export async function retireRoomWams(
   universe: string, world: string, room: Pick<Room, 'id' | 'slug' | 'wamUrl'>
 ) {
-  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
+  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
+  const play = configuredPlayUrl();
   if (!storage || !token || !play) return;
   try {
     const host = new URL(play).hostname;
@@ -154,7 +163,8 @@ export async function reserveRoomAddress<T extends { worldId: string; mapUrl?: s
   moving?: Pick<Room, 'id' | 'slug' | 'wamUrl'>
 ): Promise<T> {
   if (![universe, world, room].every(validWamSegment)) throw new RoomAddressError(400, 'Invalid room address.');
-  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token, PLAY_URL: play } = process.env;
+  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
+  const play = configuredPlayUrl();
   if (!storage || !token || !play) return save(db);
   try {
     return await db.$transaction(async tx => {
