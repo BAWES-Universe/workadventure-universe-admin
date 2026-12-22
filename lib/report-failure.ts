@@ -14,8 +14,9 @@ const MOST_KEPT = 1_000;
 const seen = new Map<string, { at: number; held: number }>();
 
 /** A system, library, database or our own code word. A key, an address or a sentence fits none of these shapes. */
-const CODE = /^(?=.{1,40}$)(?:[A-Z]+(?:_[A-Z]+)*|(?:UND_)?ERR_[A-Z0-9_]+|P\d{4}|\d{5}|[a-z]+(?:_[a-z]+)*)$/;
-const CLASS_NAME = /^[A-Z][A-Za-z]{0,39}$/;
+const CODE = /^(?=.{1,40}$)(?:[A-Z]+(?:_[A-Z]+)*|(?:UND_)?ERR_[A-Z0-9_]+|P\d{4}|\d{2}[0-9A-Z]{3}|E2BIG|[a-z]+(?:_[a-z]+)*)$/;
+// A class name may hold one short number, as Agent37Unreached does
+const CLASS_NAME = /^(?=.{1,40}$)[A-Z][A-Za-z]*\d{0,3}[A-Za-z]*$/;
 
 /** A sign-in that was turned away is not our failure. */
 function isExpected(error: unknown): boolean {

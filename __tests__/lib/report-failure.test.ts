@@ -74,4 +74,6 @@ it('takes no frame from a message changed after the stack was read, and no key a
   expect(everything().sent.stack).not.toContain('secret:1:1');
   expect(failureCode({ code: 'sk-live-abc123', name: 'Error' })).toBe('Error');
   expect(failureCode({ code: 'ERR_BAD_REQUEST', response: { status: 404 } })).toBe('http_404');
+  expect(failureCode({ name: 'Agent37Unreached' })).toBe('Agent37Unreached');
+  expect(failureCode({ code: '42P01' })).toBe('42P01');
 });
