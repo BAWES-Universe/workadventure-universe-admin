@@ -39,6 +39,7 @@ import { POST as readStatus } from '@/app/api/me/brick-reports/status/route';
 import { POST as confirmDelivered } from '@/app/api/bricks/reports/delivered/route';
 import { GET as inboxGet } from '@/app/api/admin/brick-reports/route';
 import { GET as problemGet, PATCH as problemPatch } from '@/app/api/admin/brick-reports/[id]/route';
+import { POST as openIssue } from '@/app/api/admin/brick-reports/[id]/issue/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 // Letters only, so it fits in a tool name (what ran): each test's notes have their own, so they never join another run's problems
@@ -978,6 +979,52 @@ run('Brick reports', () => {
       expect(await prisma.brickReportProblem.count({ where: { id: { in: ids }, liveAt: { not: null } } })).toBe(0);
     } finally {
       await prisma.brickReportProblem.deleteMany({ where: { id: { in: [...ids, `zzz-${tag}`] } } });
+    }
+  });
+
+  it('Not a problem closes a report from New or Working on: it is listed under Fixed, later notes are only counted, Back to New undoes it', async () => {
+    const [saraBrick, omarBrick] = await freshPair();
+    mockUser.current = { id: boss, email: 'boss@example.test' };
+    for (const over of [{ area: 'computer', operation: 'use_computer', code: 'start_unknown' }, {}]) {
+      const first = await send(note(saraBrick, 'meant', over));
+      const problemId = await problemOf(first.json.id);
+      const patch = (body: object) => problemPatch(request('/api/admin/brick-reports/' + problemId, { method: 'PATCH', body }), params({ id: problemId }));
+      expect((await patch({ state: 'not_a_problem', issue: 'https://github.com/x' })).status).toBe(400);
+      expect((await patch({ state: 'not_a_problem' })).status).toBe(200);
+      await send(note(omarBrick, 'meant', over));
+      expect(await reportProblem(problemId)).toMatchObject({ state: 'not_a_problem', cameBack: false, times: 2 });
+      expect((await reportInbox('fixed')).problems.some((row) => row.id === problemId)).toBe(true);
+      expect((await reportInbox('new')).problems.some((row) => row.id === problemId)).toBe(false);
+      // Already closed: not a move
+      expect((await patch({ state: 'not_a_problem' })).status).toBe(409);
+      expect((await patch({ state: 'new' })).status).toBe(200);
+      expect((await reportInbox('new')).problems.some((row) => row.id === problemId)).toBe(true);
+    }
+  });
+
+  it('opens the approved draft with the operator’s own GitHub connection, links its own open issue instead of a second, and names the App only on screen', async () => {
+    const [brick] = await freshPair();
+    const key = `acme_${tag}`;
+    await prisma.appCatalogEntry.create({ data: { key, name: 'Acme Mail', blurb: 'Read and send email', serverUrl: 'https://mcp.example.test/mcp' } });
+    const api = jest.mocked(gitHubRequest);
+    try {
+      const sent = await send(note(brick, 'unused', { area: 'apps', operation: `app:${key}`, failure: 'signed_out', code: 'app_signed_out' }));
+      const problemId = await problemOf(sent.json.id);
+      const problem = (await reportProblem(problemId))!;
+      expect(problem).toMatchObject({ operationKey: `app:${key}`, appName: 'Acme Mail' });
+      const draft = issuePreview(problem);
+      expect(draft.title + draft.body).not.toContain('Acme');
+      const post = () => openIssue(request(`/api/admin/brick-reports/${problemId}/issue`, { method: 'POST' }), params({ id: problemId }));
+      mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
+      expect((await post()).status).toBe(403);
+      mockUser.current = { id: boss, email: 'boss@example.test' };
+      api.mockReset();
+      // No GitHub connection: nothing is asked of GitHub
+      expect(await (await post()).json()).toEqual({ error: 'no_github' });
+      expect(api).not.toHaveBeenCalled();
+    } finally {
+      await prisma.appCatalogEntry.deleteMany({ where: { key } });
+      api.mockReset();
     }
   });
 });

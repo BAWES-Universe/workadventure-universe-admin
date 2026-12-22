@@ -1,4 +1,6 @@
 // Wire vocabulary shared with the bot server. App keys, unrecognised tools and tool output never become diagnostic dimensions.
+import { reportHeadline, reportSentence } from './report-words';
+
 export const REPORT_TOOLS = Object.freeze([
   'none', 'other', 'app', 'offer_app', 'use_computer', 'computer_jobs', 'pause_computer_job', 'resume_computer_job',
   'computer_job_first', 'cancel_computer_job', 'stop_computer', 'tell_computer_job', 'make_artifact', 'change_artifact',
@@ -36,16 +38,27 @@ export const EVENT_KEY = /^[0-9a-f]{32}$/;
 
 export const REPORT_REPO = 'BAWES-Universe/workadventure-universe';
 
-export function issuePreview(row: { operation: string; code: string | null; failure: string; stoppedWork: boolean; times: number; events: number; version: string | null }) {
+export function issuePreview(row: { id: string; operation: string; code: string | null; failure: string; area: string; stoppedWork: boolean; times: number; bricks: number; retried: number; events: number; version: string | null }) {
   const tool = reportTool(row.operation);
   const failure = ['failed', 'signed_out', 'timed_out', 'not_allowed', 'no_result', 'missing_ability', 'corrected', 'idea', 'repeated'].includes(row.failure) ? row.failure : 'failed';
   const reason = row.code && reasonsFor(tool, failure).includes(row.code) ? row.code : 'unknown';
-  const title = '[Brick] ' + tool + ' · ' + reason + ' · ' + failure;
+  // No App name here: a draft goes to a public repository with codes and counts only
+  const words = { code: reason, tool, failure, area: row.area };
+  const title = '[Brick] ' + reportHeadline(words) + ' (' + tool + ' · ' + reason + ')';
+  const count = (n: number, one: string, many: string) => Number(n) + ' ' + (Number(n) === 1 ? one : many);
+  // Which report this draft is about. Two reports can share a title (two Apps, never named here), so a retry finds its own issue by this.
+  const mark = 'report: ' + row.id.replace(/[^0-9a-z-]/gi, '').slice(0, 64);
   const body = [
-    'impact=' + (row.stoppedWork ? 'stopped' : 'other'),
-    'reports=' + Number(row.times),
-    'events=' + Number(row.events),
-    'version=' + (row.version && VERSION.test(row.version) ? row.version : 'unknown'),
+    reportSentence(words),
+    '',
+    (row.stoppedWork ? 'Stopped the work. ' : '') +
+      count(row.times, 'report', 'reports') + ' from ' + count(row.bricks, 'Brick', 'Bricks') + ', ' + Number(row.retried) + ' tried again. Version ' +
+      (row.version && VERSION.test(row.version) ? row.version : 'unknown') + '. ' + count(row.events, 'diagnostic event', 'diagnostic events') + '.',
+    '',
+    'tool: ' + tool,
+    'code: ' + reason,
+    'failure: ' + failure,
+    mark,
   ].join('\n');
-  return { title, body, url: 'https://github.com/' + REPORT_REPO + '/issues/new?' + new URLSearchParams({ title, body }) };
+  return { title, body, mark, url: 'https://github.com/' + REPORT_REPO + '/issues/new?' + new URLSearchParams({ title, body }) };
 }

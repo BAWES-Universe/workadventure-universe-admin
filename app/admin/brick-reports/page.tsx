@@ -4,13 +4,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { LoadError, LoadingRows } from '../components/ds';
-import type { Inbox, ReportState } from '@/lib/brick-reports';
+import type { Inbox, ReportTab } from '@/lib/brick-reports';
 import { CaseSummary, states, useArabic } from './CaseSummary';
 import styles from './brick-reports.module.css';
 
-const TABS: ReportState[] = ['new', 'working', 'fixed'];
+const TABS: ReportTab[] = ['new', 'working', 'fixed'];
 
-const EMPTY_WORDS: Record<ReportState, string> = {
+const EMPTY_WORDS: Record<ReportTab, string> = {
   new: 'No new reports. When a Brick hits a wall, it lands here.',
   working: 'Nothing is being worked on.',
   fixed: 'Nothing is marked fixed yet.',
@@ -22,7 +22,7 @@ const EMPTY_WORDS: Record<ReportState, string> = {
  */
 export default function BrickReportsPage() {
   const replacePage = useReplacePage();
-  const [tab, setTab] = useState<ReportState>('new');
+  const [tab, setTab] = useState<ReportTab>('new');
   const [loaded, setLoaded] = useState<Inbox | null>(null);
   // Rows are shown only for the tab now selected: a slower read of another tab is never shown under it
   const inbox = loaded && loaded.state === tab ? loaded : null;

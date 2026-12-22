@@ -6,6 +6,10 @@
 .tab[aria-pressed='true'] { border-color: hsl(var(--foreground)); background: hsl(var(--foreground)); color: hsl(var(--background)); }
 .tab:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
 @media (pointer: coarse) { .tab { min-height: 44px; } }
+.tab.go { border-color: transparent; background-image: var(--brand-gradient); color: #fff; }
+.tab:disabled { opacity: 0.6; cursor: default; }
+.draft { display: grid; gap: 8px; padding: 11px 13px; border: 1px solid hsl(var(--border)); border-radius: 12px; background: hsl(var(--background)); }
+.out { margin-inline-start: auto; white-space: nowrap; }
 
 .list { display: grid; gap: 8px; }
 .row { position: relative; display: grid; gap: 4px; padding: 11px 13px; border: 1px solid hsl(var(--border)); border-radius: 14px; background: hsl(var(--card)); color: inherit; text-decoration: none; transition: border-color 160ms; }

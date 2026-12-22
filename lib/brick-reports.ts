@@ -37,8 +37,11 @@ export const REPORT_AREAS = ['apps', 'computer', 'pages', 'chat', 'voice', 'map'
 export type ReportArea = (typeof REPORT_AREAS)[number];
 export const REPORT_EFFECTS = ['stopped', 'slowed', 'idea'] as const;
 export type ReportEffect = (typeof REPORT_EFFECTS)[number];
+/** The inbox's tabs. */
 export const REPORT_STATES = ['new', 'working', 'fixed'] as const;
-export type ReportState = (typeof REPORT_STATES)[number];
+export type ReportTab = (typeof REPORT_STATES)[number];
+/** Where a problem stands: a tab, or closed as not a problem (it works as meant), which is listed under Fixed with its own badge. */
+export type ReportState = ReportTab | 'not_a_problem';
 
 export const TITLE_MAX = 80;
 /** A person's own words on a note. */
@@ -605,6 +608,10 @@ export interface ProblemRow {
   area: ReportArea;
   /** Closed tool, with catalog entries mapped to app. */
   operation: string;
+  /** What the problem is kept under: the tool, or `app:<key>` for an App Universe knows by a public name. */
+  operationKey: string;
+  /** That App's public name; null for anything else. Shown on this page only, never in a draft or a diagnostic. */
+  appName: string | null;
   title: string;
   state: ReportState;
   cameBack: boolean;
@@ -622,8 +629,8 @@ export interface ProblemRow {
 }
 
 export interface Inbox {
-  state: ReportState;
-  counts: Record<ReportState, number>;
+  state: ReportTab;
+  counts: Record<ReportTab, number>;
   problems: ProblemRow[];
 }
 
@@ -736,7 +743,26 @@ const countsOf = (row: CountRow) =>
     cameBack: row.came_back,
   });
 
-function rowOf(row: CountRow, now: Date): ProblemRow {
+/** The public names of the Apps these problems are kept under. A list that can't be read leaves them unnamed: the inbox still opens. */
+async function appNamesOf(rows: CountRow[]): Promise<Map<string, string>> {
+  const keys = [...new Set(rows.filter((row) => row.operation.startsWith('app:')).map((row) => row.operation.slice(4)))];
+  const names = new Map<string, string>();
+  if (keys.length === 0) return names;
+  if (keys.includes('github')) names.set('github', 'GitHub');
+  try {
+    for (const entry of await prisma.appCatalogEntry.findMany({ where: { key: { in: keys } }, select: { key: true, name: true } })) names.set(entry.key, cutName(entry.name));
+    const rest = keys.filter((key) => !names.has(key) && isAppKey(key));
+    if (rest.length > 0) for (const [key, name] of await namesOf(rest)) names.set(key, cutName(name));
+  } catch {
+    console.error('[Brick reports] Could not name the Apps');
+  }
+  return names;
+}
+
+/** The event in Sentry: searching an event's id in Sentry's issue list opens that event. */
+const eventUrl = (eventId: string) => `https://${process.env.SENTRY_ORG || 'bawes-co'}.sentry.io/issues/?query=${eventId}`;
+
+function rowOf(row: CountRow, now: Date, appNames: ReadonlyMap<string, string>): ProblemRow {
   const priority = countsOf(row);
   return {
     id: row.id,
@@ -758,9 +784,11 @@ function rowOf(row: CountRow, now: Date): ProblemRow {
     kind: row.kind as ReportKind,
     area: row.area as ReportArea,
     operation: reportTool(row.operation),
+    operationKey: row.operation.startsWith('app:') ? row.operation : reportTool(row.operation),
+    appName: row.operation.startsWith('app:') ? (appNames.get(row.operation.slice(4)) ?? null) : null,
     title: row.code && reasonsFor(row.operation, row.failure).includes(row.code)
       ? reportTool(row.operation) + ' · ' + row.code
-      : reportTitle({ operation: reportTool(row.operation), area: row.area as ReportArea, failure: row.failure as ReportFailure }),
+      : reportTitle({ operation: row.operation.startsWith('app:') ? row.operation : reportTool(row.operation), area: row.area as ReportArea, failure: row.failure as ReportFailure }, appNames),
     state: row.state as ReportState,
     cameBack: row.came_back,
     bricks: row.bricks,
@@ -778,18 +806,21 @@ function rowOf(row: CountRow, now: Date): ProblemRow {
 }
 
 /** One tab of the inbox, stopped work first, then the most recently seen, and how many problems each tab holds. */
-export async function reportInbox(state: ReportState, now: Date = new Date()): Promise<Inbox> {
+export async function reportInbox(state: ReportTab, now: Date = new Date()): Promise<Inbox> {
   await withdrawUndelivered(now);
-  const rows = (await countedProblems(Prisma.sql`TRUE`, now)).map((row) => rowOf(row, now));
-  const counts: Record<ReportState, number> = { new: 0, working: 0, fixed: 0 };
-  for (const row of rows) if (row.state in counts) counts[row.state] += 1;
-  const problems = rows.filter((row) => row.state === state).sort((a, b) => Number(b.stoppedWork) - Number(a.stoppedWork) || b.lastSeenAt.localeCompare(a.lastSeenAt) || b.times - a.times);
+  const counted = await countedProblems(Prisma.sql`TRUE`, now);
+  const appNames = await appNamesOf(counted);
+  const rows = counted.map((row) => rowOf(row, now, appNames));
+  const tabOf = (row: ProblemRow) => (row.state === 'not_a_problem' ? 'fixed' : row.state);
+  const counts: Record<ReportTab, number> = { new: 0, working: 0, fixed: 0 };
+  for (const row of rows) if (tabOf(row) in counts) counts[tabOf(row)] += 1;
+  const problems = rows.filter((row) => tabOf(row) === state).sort((a, b) => Number(b.stoppedWork) - Number(a.stoppedWork) || b.lastSeenAt.localeCompare(a.lastSeenAt) || b.times - a.times);
   return { state, counts, problems };
 }
 
 export interface ProblemDetail extends ProblemRow {
   reasons: Reason[];
-  occurrences: { hour: string; code: string | null; version: string | null; retried: boolean; eventId: string | null }[];
+  occurrences: { hour: string; code: string | null; version: string | null; retried: boolean; eventId: string | null; eventUrl: string | null }[];
   withWords: number;
 }
 
@@ -798,7 +829,7 @@ export async function reportProblem(id: string, now: Date = new Date()): Promise
   await withdrawUndelivered(now);
   const [row] = await countedProblems(Prisma.sql`p.id = ${id}`, now);
   if (!row) return null;
-  const base = rowOf(row, now);
+  const base = rowOf(row, now, await appNamesOf([row]));
   const where = { problemId: id, takenBackAt: null, deliveredAt: { not: null } };
   const [notes, withWords] = await Promise.all([
     prisma.brickReportNote.findMany({ where, orderBy: { createdAt: 'desc' }, select: { createdAt: true, context: true, retried: true, sentryEventId: true } }),
@@ -812,12 +843,16 @@ export async function reportProblem(id: string, now: Date = new Date()): Promise
       retried: note.retried,
       code: base.code,
       eventId: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? note.sentryEventId : null,
+      eventUrl: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? eventUrl(note.sentryEventId) : null,
     };
   });
   return { ...base, reasons: countsOf(row).reasons, occurrences, withWords };
 }
 
-/** Moves a problem to another tab. Moving it to Fixed clears "came back": a note after that marks it again. */
+/**
+ * Moves a problem to another tab. Moving it to Fixed clears "came back": a note after that marks it again. Not a problem closes one that
+ * works as meant, from New or Working on; later notes are counted but don't bring it back. Back to New undoes it.
+ */
 export async function setReportState(
   id: string,
   state: ReportState,
@@ -839,13 +874,15 @@ export async function setReportState(
         id,
         notes: { some: { takenBackAt: null, deliveredAt: { not: null } } },
         // An earlier case keeps today's moves (New to Fixed, and Working on to Fixed with no issue); a case of this change needs the steps and the issue
-        ...(earlier ? { code: '' } : state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', issue: { not: null }, stateAt: evidence?.since } : {}),
+        ...(state === 'not_a_problem'
+          ? { state: { in: ['new', 'working'] }, ...(earlier ? { code: '' } : {}) }
+          : earlier ? { code: '' } : state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', issue: { not: null }, stateAt: evidence?.since } : {}),
       },
       // A move by hand is a person's call: taking notes back no longer puts it back to Fixed
-      data: { state, stateAt: now, issue: earlier ? undefined : evidence?.issue, release: evidence?.release ?? null, liveAt: null, reopenedByNote: false, ...(state === 'fixed' ? { cameBack: false } : {}) },
+      data: { state, stateAt: now, issue: earlier ? undefined : evidence?.issue, release: evidence?.release ?? null, liveAt: null, reopenedByNote: false, ...(state === 'fixed' || state === 'not_a_problem' ? { cameBack: false } : {}) },
     });
     // Marked fixed: every note it holds now is from before this fix, so only notes that come after it can take it back to New and hold it
-    if (moved.count > 0 && state === 'fixed') await tx.brickReportNote.updateMany({ where: { problemId: id, reopened: true }, data: { reopened: false } });
+    if (moved.count > 0 && (state === 'fixed' || state === 'not_a_problem')) await tx.brickReportNote.updateMany({ where: { problemId: id, reopened: true }, data: { reopened: false } });
     return moved.count > 0;
   });
 }

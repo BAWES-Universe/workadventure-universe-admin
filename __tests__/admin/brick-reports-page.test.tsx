@@ -33,6 +33,8 @@ const row = (over: Partial<ProblemRow> = {}): ProblemRow => ({
   kind: 'problem',
   area: 'pages',
   operation: 'read_page',
+  operationKey: 'read_page',
+  appName: null,
   title: 'Links inside pages don’t open',
   state: 'new',
   cameBack: false,
@@ -79,7 +81,7 @@ describe('the inbox', () => {
     expect(within(rows[0]).getByText('22 accepted reports')).toBeTruthy();
     expect(within(rows[0]).getByText('17 diagnostic events')).toBeTruthy();
     expect(within(rows[0]).getByText('Page couldn’t be read')).toBeTruthy();
-    expect(within(rows[1]).getByText('Apps need a new sign-in')).toBeTruthy();
+    expect(within(rows[1]).getByText('An App needs a new sign-in')).toBeTruthy();
   });
 
   it('another tab reads that tab, and an empty one says so', async () => {
@@ -109,7 +111,7 @@ describe('one problem', () => {
       { label: '14 people', points: 28 },
       { label: '15 this week, 7 last week', points: 3 },
     ],
-    occurrences: [{ hour: '2026-11-26T08', code: 'page_read_failed', eventId: '0'.repeat(32), version: 'v1.44.3', retried: true }],
+    occurrences: [{ hour: '2026-11-26T08', code: 'page_read_failed', eventId: '0'.repeat(32), eventUrl: 'https://bawes-co.sentry.io/issues/?query=' + '0'.repeat(32), version: 'v1.44.3', retried: true }],
     withWords: 6,
     retried: 4,
     ...over,
@@ -119,7 +121,9 @@ describe('one problem', () => {
     fetchMock.mockImplementation(() => ok({ ...detail(), sample: ['private sample'] }));
     render(<BrickReportPage />);
     expect(await screen.findByText('Page couldn’t be read')).toBeTruthy();
-    expect(screen.getByText('2026-11-26 08:00')).toBeTruthy();
+    expect(screen.getByText(new Date('2026-11-26T08:00:00Z').toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }))).toBeTruthy();
+    expect(screen.getByText('Open in Sentry ↗').getAttribute('href')).toBe('https://bawes-co.sentry.io/issues/?query=' + '0'.repeat(32));
+    expect(screen.getByText('The Brick tried to read a web page and could not.')).toBeTruthy();
     expect(screen.queryByText('private sample')).toBeNull();
     fireEvent.click(screen.getByTestId('brick-report-preview-trigger'));
     const preview = screen.getByTestId('brick-report-preview');
@@ -139,6 +143,7 @@ describe('one problem', () => {
   it('moves it to another tab and reads it again', async () => {
     let state: ProblemRow['state'] = 'new';
     fetchMock.mockImplementation((_url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'POST') return ok({ error: 'no_github' }, 409);
       if (init?.method === 'PATCH') {
         state = JSON.parse(init.body ?? '{}').state;
         return ok({ state });
@@ -148,6 +153,8 @@ describe('one problem', () => {
     render(<BrickReportPage />);
     const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
     fireEvent.click(await screen.findByTestId('brick-report-preview-trigger'));
+    fireEvent.click(screen.getByTestId('brick-report-create'));
+    await screen.findByLabelText('Issue link');
     fireEvent.change(screen.getByLabelText('Issue link'), { target: { value: issue } });
     fireEvent.click(screen.getByText('Verify and link'));
     await waitFor(() => expect(screen.getByText('Working on')).toBeTruthy());
@@ -207,5 +214,57 @@ describe('one problem', () => {
     fetchMock.mockImplementation(() => ok({ error: 'Not found' }, 404));
     render(<BrickReportPage />);
     expect(await screen.findByText('Reports withdrawn')).toBeTruthy();
+  });
+
+  it('names the App it is about, on the screen only, never in the draft', async () => {
+    fetchMock.mockImplementation(() => ok(detail({ operation: 'app', operationKey: 'app:gmail', appName: 'Gmail', area: 'apps', code: 'app_signed_out', failure: 'signed_out' })));
+    render(<BrickReportPage />);
+    expect((await screen.findByRole('heading', { level: 2 })).textContent).toBe('Gmail needs a new sign-in');
+    fireEvent.click(screen.getByTestId('brick-report-preview-trigger'));
+    expect(screen.getByTestId('brick-report-preview').textContent).not.toMatch(/gmail/i);
+  });
+
+  it('Create the issue opens it in one tap, with no body from the page', async () => {
+    let state: ProblemRow['state'] = 'new';
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => {
+      if (url.endsWith('/issue') && init?.method === 'POST') {
+        state = 'working';
+        return ok({ issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
+      }
+      return ok(detail({ state }));
+    });
+    render(<BrickReportPage />);
+    fireEvent.click(await screen.findByTestId('brick-report-preview-trigger'));
+    fireEvent.click(screen.getByTestId('brick-report-create'));
+    await waitFor(() => expect(screen.getByText('Working on')).toBeTruthy());
+    expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1/issue', { method: 'POST' });
+    expect(screen.queryByTestId('brick-report-preview')).toBeNull();
+  });
+
+  it('without a GitHub connection it offers the draft on GitHub and the link box', async () => {
+    fetchMock.mockImplementation((url: string) => (url.endsWith('/issue') ? ok({ error: 'no_github' }, 409) : ok(detail())));
+    render(<BrickReportPage />);
+    fireEvent.click(await screen.findByTestId('brick-report-preview-trigger'));
+    fireEvent.click(screen.getByTestId('brick-report-create'));
+    expect(await screen.findByText('Open the draft on GitHub')).toBeTruthy();
+    expect(screen.getByLabelText('Issue link')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('Not a problem closes it, for an earlier report too, and Back to New undoes it', async () => {
+    let state: ProblemRow['state'] = 'new';
+    fetchMock.mockImplementation((_url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'PATCH') {
+        state = JSON.parse(init.body ?? '{}').state;
+        return ok({ state });
+      }
+      return ok(detail({ state, code: null, operation: 'none' }));
+    });
+    render(<BrickReportPage />);
+    fireEvent.click(await screen.findByTestId('brick-report-not-a-problem'));
+    await waitFor(() => expect(screen.queryByTestId('brick-report-not-a-problem')).toBeNull());
+    expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'not_a_problem' }) }));
+    fireEvent.click(screen.getByText('Back to New'));
+    await waitFor(() => expect(screen.getByTestId('brick-report-not-a-problem')).toBeTruthy());
   });
 });
