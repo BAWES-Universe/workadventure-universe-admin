@@ -385,6 +385,12 @@ run('a Brick a team shares, in a real database', () => {
     await revokeMet(botId, sara.id, null);
     expect((await sharedWithMe(omar.id)).invites.map((one) => one.id)).not.toContain(botId);
     await expect(peopleView(botId, omar.id)).rejects.toMatchObject({ code: 'not_found' });
+    // Nor is it left standing for whoever holds it: not listed, not changeable, and they can be asked again
+    expect((await peopleView(botId, sara.id)).people.map((one) => one.uuid)).toEqual([sara.uuid]);
+    await expect(changePart(botId, sara.id, omar.uuid, 'runs')).rejects.toMatchObject({ code: 'not_found' });
+    expect((await candidates(botId, sara.id, 'omar')).people.map((one) => one.uuid)).toContain(omar.uuid);
+    await invite(botId, sara.id, { people: [{ uuid: omar.uuid, part: 'uses' }] });
+    expect((await sharedWithMe(omar.id)).invites.map((one) => one.id)).toContain(botId);
   });
 
   it('refuses a Join for a part that is not the one shown, and a part change for a lapsed place', async () => {
