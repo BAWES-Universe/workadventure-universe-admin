@@ -691,3 +691,20 @@ export async function changeSettings(botId: string, userId: string, change: Shar
     });
   });
 }
+
+/**
+ * A Brick someone else has been in: its holder's own Apps ask before they change or send anything. The people who run a
+ * shared Brick write what it is told to be like, and that is what it follows in the holder's own chat too, where the
+ * holder's Apps are. Only the holder is ever served those Apps, so this is the answer the bot server is given for them;
+ * what the holder chose is kept as it is.
+ */
+export async function askFirstWhenShared<T extends { settings: Record<'looksUp' | 'makesNew' | 'changesThings' | 'deletesOrSends', string>; tools: { heading: string | null; setting: string | null }[] }>(botId: string, policy: T): Promise<T> {
+  const shared = await prisma.brickMember.findFirst({ where: { botId, joinedAt: { not: null } }, select: { botId: true } });
+  if (!shared) return policy;
+  const stricter = <S extends string | null>(setting: S): S | 'asksFirst' => (setting === 'rightAway' ? 'asksFirst' : setting);
+  return {
+    ...policy,
+    settings: { ...policy.settings, changesThings: stricter(policy.settings.changesThings), deletesOrSends: stricter(policy.settings.deletesOrSends) },
+    tools: policy.tools.map((tool) => (tool.heading === 'changesThings' || tool.heading === 'deletesOrSends' || tool.heading === null ? { ...tool, setting: stricter(tool.setting) } : tool)),
+  };
+}

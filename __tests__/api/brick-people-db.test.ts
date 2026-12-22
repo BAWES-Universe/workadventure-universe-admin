@@ -20,6 +20,7 @@ import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import {
   activeMember,
   answerInvite,
+  askFirstWhenShared,
   candidates,
   changePart,
   invite,
@@ -155,6 +156,23 @@ run('a Brick a team shares, in a real database', () => {
     const own = await credentialsForBot(botId, { asker: sara.uuid });
     expect(own).toMatchObject({ status: 200, body: { source: 'own-key' } });
     expect(own.status === 200 && 'forOthers' in own.body).toBe(false);
+  });
+
+  it('has the holder’s Apps ask first once someone else has been in it', async () => {
+    const botId = await newBrick();
+    const chosen = {
+      settings: { looksUp: 'rightAway', makesNew: 'rightAway', changesThings: 'rightAway', deletesOrSends: 'off' },
+      tools: [{ heading: 'changesThings', setting: 'rightAway' }, { heading: 'looksUp', setting: 'rightAway' }],
+    };
+    expect(await askFirstWhenShared(botId, chosen)).toEqual(chosen);
+    await join(botId, omar, 'runs');
+    expect(await askFirstWhenShared(botId, chosen)).toEqual({
+      settings: { looksUp: 'rightAway', makesNew: 'rightAway', changesThings: 'asksFirst', deletesOrSends: 'off' },
+      tools: [{ heading: 'changesThings', setting: 'asksFirst' }, { heading: 'looksUp', setting: 'rightAway' }],
+    });
+    // Still so after they are gone: what they wrote may still be there
+    await removePerson(botId, sara.id, omar.uuid);
+    expect((await askFirstWhenShared(botId, chosen)).settings.changesThings).toBe('asksFirst');
   });
 
   it('ends access at once when someone is removed, and says why', async () => {
