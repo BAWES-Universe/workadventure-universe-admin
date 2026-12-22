@@ -27,6 +27,6 @@ describe('what the team sees while Instant has stopped itself', () => {
   });
 
   it('says a price stop comes back once the price is right, not just after a wait', () => {
-    expect(instantStopWords({ reason: 'price_drift', at: null, retryAt: null }).next).toMatch(/once no price is higher than expected/);
+    expect(instantStopWords({ reason: 'price_drift', at: null, retryAt: null }).next).toMatch(/once every price reads no higher than expected/);
   });
 });

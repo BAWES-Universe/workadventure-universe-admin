@@ -3,12 +3,23 @@ import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { checkPriceDrift } from '@/lib/instant/drift';
 import { claimInstantRetry, getInstantLimits, getInstantPause, isPriceFault, resumeInstant, type InstantPause } from '@/lib/instant/state';
 
-/** When a stopped Instant is next tried: after the failure window (a Limits value), from the stop or from the last try. */
+const DAY_MINUTES = 24 * 60;
+
+/**
+ * How long this stop waits: the failure window (a Limits value). A run that cost more than its highest price may do it again with
+ * the price list unchanged, so each time in a row doubles the wait, up to a day (or the window, when that is longer).
+ */
+export function instantWaitMinutes(pause: InstantPause, windowMinutes: number): number {
+  if (pause.reason !== 'price_over_top') return windowMinutes;
+  return Math.min(windowMinutes * 2 ** Math.max(0, (pause.strikes ?? 1) - 1), Math.max(windowMinutes, DAY_MINUTES));
+}
+
+/** When a stopped Instant is next tried: after that wait, from the stop or from the last try. */
 export function instantRetryAt(pause: InstantPause, waitMinutes: number): string | null {
   if (!pause.paused) return null;
   if (pause.retryAt) return pause.retryAt;
   const at = pause.at ? Date.parse(pause.at) : NaN;
-  return Number.isNaN(at) ? null : new Date(at + waitMinutes * 60_000).toISOString();
+  return Number.isNaN(at) ? null : new Date(at + instantWaitMinutes(pause, waitMinutes) * 60_000).toISOString();
 }
 
 /**
@@ -17,21 +28,22 @@ export function instantRetryAt(pause: InstantPause, waitMinutes: number): string
  *
  *  - too many failures: it comes back and counts only runs from now on.
  *  - the provider's balance ran out: it comes back; a balance still empty stops it again on the next run, with nothing charged.
- *  - a price fault: the price list is read first, and it stays stopped while any price is higher than the table's or cannot be read.
+ *  - a price fault: the price list is read first, and it stays stopped while any price is higher than the table's or any tool's price
+ *    cannot be read. A run that cost too much also waits longer each time in a row.
  */
 export async function instantPauseNow(now: Date = new Date(), adapter: ReadyMadeAdapter | null = getAdapter()): Promise<InstantPause> {
   const pause = await getInstantPause();
   // `unreadable`: there is nothing to lift, and the next read says where it really stands
   if (!pause.paused || pause.reason === 'unreadable') return pause;
-  const wait = (await getInstantLimits()).pauseWindowMinutes;
-  const due = instantRetryAt(pause, wait);
+  const window = (await getInstantLimits()).pauseWindowMinutes;
+  const due = instantRetryAt(pause, window);
   if (due && now.getTime() < Date.parse(due)) return pause;
   try {
-    if (!(await claimInstantRetry(pause, now, wait))) return getInstantPause();
+    if (!(await claimInstantRetry(pause, now, instantWaitMinutes(pause, window)))) return getInstantPause();
     if (isPriceFault(pause.reason)) {
       if (!adapter?.instant) return getInstantPause();
       const report = await checkPriceDrift(adapter, async () => undefined);
-      if (report.up.length > 0 || report.unreachable.length > 0) return getInstantPause();
+      if (report.up.length > 0 || report.gone.length > 0 || report.unreachable.length > 0) return getInstantPause();
     }
     const after = await resumeInstant(null, pause, now);
     if (!after.paused) console.warn(`[Instant] Back on after stopping for: ${pause.reason}`);

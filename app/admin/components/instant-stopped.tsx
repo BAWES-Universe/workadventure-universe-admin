@@ -42,7 +42,7 @@ export function instantStopWords(stop: InstantStop): { title: string; next: stri
   return {
     title: `Instant Apps stopped itself${at ? ` at ${at}` : ''}: ${(stop.reason && WHY[stop.reason]) || 'something went wrong'}.`,
     next: price
-      ? `It comes back by itself once no price is higher than expected. Checked again ${after}.`
+      ? `It comes back by itself once every price reads no higher than expected. Checked again ${after}.`
       : `It tries again by itself ${after}, the next time a Brick asks.`,
   };
 }

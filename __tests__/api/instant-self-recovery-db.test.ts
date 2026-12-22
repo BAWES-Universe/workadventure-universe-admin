@@ -13,7 +13,7 @@ const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const MINUTE = 60_000;
 const later = (minutes: number) => new Date(Date.now() + minutes * MINUTE);
 
-type Listing = 'as_listed' | 'higher' | 'unreadable';
+type Listing = 'as_listed' | 'higher' | 'unreadable' | 'gone';
 
 /** An adapter whose price list answers as told; `asked` counts the reads. */
 function prices(listing: () => Listing) {
@@ -23,6 +23,7 @@ function prices(listing: () => Listing) {
       tool: async (tool: string) => {
         asked(tool);
         if (listing() === 'unreadable') throw new Error('down');
+        if (listing() === 'gone') return null;
         const row = instantListedPrices().find((one) => one.tool === tool)!;
         return { instantSupported: true, priceWords: listing() === 'higher' ? '$999 per call' : row.listed };
       },
@@ -69,8 +70,25 @@ run('Instant comes back by itself', () => {
     expect(asked.mock.calls.length).toBe(reads);
     listing = 'unreadable';
     expect(await instantPauseNow(later(62), adapter)).toMatchObject({ paused: true });
+    listing = 'gone';
+    expect(await instantPauseNow(later(93), adapter)).toMatchObject({ paused: true });
     listing = 'as_listed';
-    expect(await instantPauseNow(later(93), adapter)).toMatchObject({ paused: false });
+    expect(await instantPauseNow(later(124), adapter)).toMatchObject({ paused: false });
+  });
+
+  it('waits twice as long each time a run costs too much again, however many of its runs settle, and forgets after a week', async () => {
+    const { adapter } = prices(() => 'as_listed');
+    await pauseInstant('price_over_top');
+    await pauseInstant('price_over_top');
+    expect(await getInstantPause()).toMatchObject({ strikes: 1 });
+    expect(await instantPauseNow(later(31), adapter)).toMatchObject({ paused: false, strikes: 1 });
+    await pauseInstant('price_over_top');
+    expect(await getInstantPause()).toMatchObject({ strikes: 2 });
+    expect(await instantPauseNow(later(59), adapter)).toMatchObject({ paused: true });
+    expect(await instantPauseNow(later(61), adapter)).toMatchObject({ paused: false, strikes: 2 });
+    await prisma.appSetting.update({ where: { key: 'instant-state' }, data: { value: { paused: false, strikes: 2, struckAt: later(-8 * 24 * 60).toISOString() } } });
+    await pauseInstant('price_over_top');
+    expect(await getInstantPause()).toMatchObject({ strikes: 1 });
   });
 
   it('stays stopped after a price fault while there is no price list to read', async () => {

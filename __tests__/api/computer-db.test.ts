@@ -2117,8 +2117,7 @@ run('a Brick’s computer, in a real database', () => {
       await giveComputer(sara.brickId, sara.id);
       const startKey = keyOf();
       const ask = () => startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form', startKey, origin: { kind: 'dm', ref: ref('sig') } }, NOW);
-      // The first start is held after it found no job of this key and before it saves its own (its read of whether computers are paused is the second read of that setting)
-      let reads = 0;
+      // The first start is held after it found no job of this key and before it saves its own (at the door of the transaction that makes the job)
       let reached: () => void = () => undefined;
       const at = new Promise<void>((resolve) => {
         reached = resolve;
@@ -2127,12 +2126,13 @@ run('a Brick’s computer, in a real database', () => {
       const goOn = new Promise<void>((resolve) => {
         go = resolve;
       });
-      const real = prisma.appSetting.findUnique.bind(prisma.appSetting);
-      const spy = jest.spyOn(prisma.appSetting, 'findUnique').mockImplementation(((args: never) => {
-        reads += 1;
-        if (reads !== 2) return real(args);
+      const real = prisma.$transaction.bind(prisma);
+      let held = false;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: Parameters<typeof real>) => {
+        if (held) return real(...args);
+        held = true;
         reached();
-        return goOn.then(() => real(args));
+        return goOn.then(() => real(...args));
       }) as never);
       let first: Promise<unknown> = Promise.resolve();
       try {
