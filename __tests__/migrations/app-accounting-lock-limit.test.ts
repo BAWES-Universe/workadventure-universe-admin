@@ -2,10 +2,10 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 
 /**
- * Migrations 249 to 251 (App accounting). 249 changes an existing table (a column and an index on `app_use_outcomes`) and 251 adds a table that
+ * Migrations 252 to 254 (App accounting). 252 changes an existing table (a column and an index on `app_use_outcomes`) and 254 adds a table that
  * points at `meter_events`, the table every reply, App use and computer minute writes to: its foreign key takes a SHARE ROW EXCLUSIVE lock on it,
  * so without a limit a long transaction there makes the deploy wait with no end while every new meter write queues behind it. Both run in one
- * transaction with `SET LOCAL lock_timeout = '5s'` before the first statement, as migrations 247 and 248 do. 250 and 252 each create one table and point at nothing.
+ * transaction with `SET LOCAL lock_timeout = '5s'` before the first statement, as migrations 247 and 248 do. 253 and 255 each create one table and point at nothing.
  * No database needed.
  */
 const read = (name: string) => readFileSync(join(process.cwd(), 'prisma/migrations', name, 'migration.sql'), 'utf8');
@@ -65,7 +65,7 @@ describe.each([RECEIPTS, CORRECTIONS])('migration %s lock limit', (name) => {
   });
 });
 
-describe('migration 251 (Instant corrections)', () => {
+describe('migration 254 (Instant corrections)', () => {
   const sql = read(CORRECTIONS);
 
   it('points at meter_events inside the limit, and tells the deployer how to roll it back', () => {
@@ -74,7 +74,7 @@ describe('migration 251 (Instant corrections)', () => {
   });
 });
 
-describe('migration 250 (withdrawals)', () => {
+describe('migration 253 (withdrawals)', () => {
   it('creates one table that points at nothing, so it takes no lock on a table that is in use', () => {
     const sql = read(WITHDRAWALS);
     expect(statementsOf(sql)).toHaveLength(1);
@@ -83,7 +83,7 @@ describe('migration 250 (withdrawals)', () => {
   });
 });
 
-describe('migration 252 (receipt collisions)', () => {
+describe('migration 255 (receipt collisions)', () => {
   it('creates one table and its date index, points at nothing, and alters no table that is in use', () => {
     const sql = read(COLLISIONS);
     expect(statementsOf(sql).map((statement) => statement.split(' ').slice(0, 3).join(' '))).toEqual(['CREATE TABLE "app_use_collisions"', 'CREATE INDEX "app_use_collisions_recorded_at_idx"']);

@@ -5452,3 +5452,45 @@ model ArtifactRender {
 
   @@map("artifact_renders")
 }
+
+// One private save. Delete triggers in the migration clean up both ends without
+// changing the shared User or Artifact model. Losing access alone keeps the row.
+model ArtifactStar {
+  userId     String   @map("user_id")
+  artifactId String   @map("artifact_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@id([userId, artifactId])
+  @@index([userId, createdAt, artifactId])
+  @@index([artifactId])
+  @@map("artifact_stars")
+}
+
+// Private Discover reports. Like DiscoverEvent, a case survives deletion of its subject.
+// Only a super admin may read the case. No back reference on a user or public listing.
+model DiscoverCase {
+  number         Int       @id @default(autoincrement())
+  itemId         String    @map("item_id")
+  listingId      String    @map("listing_id")
+  reporterId     String?   @map("reporter_id")
+  reason         String    @db.VarChar(20)
+  text           String?   @db.VarChar(300)
+  createdAt      DateTime  @default(now()) @map("created_at")
+  nextAlertAt    DateTime? @default(now()) @map("next_alert_at")
+  alertedAt      DateTime? @map("alerted_at")
+  heldAt         DateTime? @map("held_at")
+  heldRev        String?   @map("held_rev")
+  // The listing an appeal is about when it is not listingId (the report's); null: listingId
+  reviewListingId String?  @map("review_listing_id")
+  reviewAt       DateTime? @map("review_at")
+  acknowledgedAt DateTime? @map("acknowledged_at")
+  handledBy      String?   @map("handled_by")
+  closedAt       DateTime? @map("closed_at")
+
+  @@index([nextAlertAt, number])
+  @@index([itemId, heldAt])
+  @@index([closedAt, number])
+  @@index([listingId])
+  @@index([reporterId, createdAt])
+  @@map("discover_cases")
+}

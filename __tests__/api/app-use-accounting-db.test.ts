@@ -144,6 +144,10 @@ run('App reservations, receipts and allowance releases', () => {
   });
 
   describe('a receipt that matched two calls (D12 Add 1 and Add 2)', () => {
+    // The alert reads every collision still waiting, so rows another suite left in the shared test database would be told first
+    beforeEach(async () => {
+      await prisma.appUseCollision.deleteMany();
+    });
     const collision = (call: string) => prisma.appUseCollision.findUnique({ where: { eventId: event(call).eventId } });
     const released = async (receipt: string) => {
       await hold('first', 15, 20);
