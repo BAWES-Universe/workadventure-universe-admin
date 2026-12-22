@@ -1,0 +1,57 @@
+/** What an error report never carries (lib/sentry-browser.ts for the browser, lib/sentry-credentials.ts for both). */
+import { scrubBrowserEvent, withoutConsoleBreadcrumbs } from '@/lib/sentry-browser';
+import { withoutCredentials, withoutCredentialText } from '@/lib/sentry-credentials';
+
+describe('text in an event', () => {
+  it('loses tokens, sign-in codes, bearer values and email addresses, and keeps the rest', () => {
+    expect(withoutCredentialText('https://o.test/x?accessToken=abc.def&page=2#id_token=ghi')).toBe(
+      'https://o.test/x?accessToken=[Filtered]&page=2#id_token=[Filtered]',
+    );
+    expect(withoutCredentialText('code=OAUTHCODE&state=1')).toBe('code=[Filtered]&state=1');
+    expect(withoutCredentialText('{"apiKey":"sk-live-1","name":"a"}')).toBe('{"apiKey":"[Filtered]","name":"a"}');
+    expect(withoutCredentialText('sent Bearer abcdefgh12345678')).toBe('sent Bearer [Filtered]');
+    expect(withoutCredentialText('no user mona.k+1@example.co.uk here')).toBe('no user [email] here');
+    expect(withoutCredentialText('/api/users?search=mona%40example.com')).toBe('/api/users?search=[email]');
+    // Not an address: a package and its version, an icon file
+    expect(withoutCredentialText('next@16.0.7 and pin@2x.5')).toBe('next@16.0.7 and pin@2x.5');
+  });
+});
+
+describe('a server event', () => {
+  it('loses the headers and cookies that sign a caller in', () => {
+    const event = withoutCredentials({
+      request: {
+        url: 'https://o.test/api/bots/1',
+        headers: { authorization: 'Bearer SERVICE', cookie: 'session=abc', 'user-agent': 'node' },
+        cookies: { session: 'abc' },
+      },
+      contexts: { trace: { data: { 'http.request.header.x_api_key': 'k', tokensUsed: 12 } } },
+    });
+    expect(event.request.headers).toEqual({ authorization: '[Filtered]', cookie: '[Filtered]', 'user-agent': 'node' });
+    expect(event.request.cookies).toBe('[Filtered]');
+    expect(event.contexts.trace.data).toEqual({ 'http.request.header.x_api_key': '[Filtered]', tokensUsed: 12 });
+  });
+});
+
+describe('the browser', () => {
+  it('keeps no console line', () => {
+    expect(withoutConsoleBreadcrumbs({ category: 'console', message: 'hello Mona' })).toBeNull();
+  });
+
+  it('cleans the other breadcrumbs', () => {
+    const crumb = withoutConsoleBreadcrumbs({ category: 'navigation', data: { from: '/login?token=abc', to: '/af/PASSPASS/1/index.html' } });
+    expect(crumb?.data).toEqual({ from: '/login?token=[Filtered]', to: '/af/[pass]/1/index.html' });
+  });
+
+  it('sends no private file pass, token or address with an error', () => {
+    const sent = JSON.stringify(
+      scrubBrowserEvent({
+        request: { url: 'https://o.test/af/PASSPASS/1/index.html?authToken=TOKENTOKEN' },
+        exception: { values: [{ value: 'Could not invite mona@example.com' }] },
+        breadcrumbs: [{ category: 'fetch', data: { url: '/api/x?token=OTHERTOKEN' } }],
+      }),
+    );
+    for (const secret of ['PASSPASS', 'TOKENTOKEN', 'OTHERTOKEN', 'mona@example.com']) expect(sent).not.toContain(secret);
+    expect(sent).toContain('Could not invite');
+  });
+});
