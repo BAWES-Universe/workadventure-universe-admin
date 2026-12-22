@@ -46,13 +46,13 @@ describe('/api/auth/session CORS and transport', () => {
 
   it('rejects a plaintext configured play origin in production', () => {
     const previousNodeEnv = process.env.NODE_ENV;
-    process.env.NODE_ENV = 'production';
+    Object.assign(process.env, { NODE_ENV: 'production' });
     process.env.NEXT_PUBLIC_PLAY_URL = 'http://play.example.com';
 
     try {
       expect(() => getPlayOrigin()).toThrow('NEXT_PUBLIC_PLAY_URL must use https in production');
     } finally {
-      process.env.NODE_ENV = previousNodeEnv;
+      Object.assign(process.env, { NODE_ENV: previousNodeEnv });
     }
   });
 });
