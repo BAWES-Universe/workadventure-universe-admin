@@ -92,14 +92,34 @@ describe('GET /api/bots/:id/places', () => {
   it('shows a members-only room to a member of its world', async () => {
     db.user.findFirst.mockResolvedValue({ id: 'me', email: 'me@example.test', isGuest: false });
     db.worldMember.findMany.mockResolvedValue([{ worldId: 'w-office' }]);
-    const found = await places(await ask({ userId: 'me', q: 'vault' }));
+    const found = await places(await ask({ userId: 'me', signedIn: 'true', q: 'vault' }));
     expect(found.map((place: { room: string }) => place.room)).toEqual(['Vault']);
   });
 
   it('never shows a room of a world the person is banned from', async () => {
     db.user.findFirst.mockResolvedValue({ id: 'me', email: 'me@example.test', isGuest: false });
     db.ban.findMany.mockResolvedValue([{ worldId: 'w-office', universeId: 'u-acme' }]);
-    const found = await places(await ask({ userId: 'me' }));
+    const found = await places(await ask({ userId: 'me', signedIn: 'true' }));
+    expect(found.map((place: { room: string }) => place.room)).toEqual(['Lobby']);
+  });
+
+  it.each([
+    ['member', { id: 'me', email: 'me@example.test', isGuest: false }],
+    ['universe owner', { id: 'owner', email: 'owner@example.test', isGuest: false }],
+  ])("tells nothing private to whoever only knows a %s's id, without having signed in", async (_who, account) => {
+    db.user.findFirst.mockResolvedValue(account);
+    db.worldMember.findMany.mockResolvedValue([{ worldId: 'w-office' }]);
+    expect(await places(await ask({ userId: account.id, q: 'vault' }))).toEqual([]);
+    const byAddress = await ask({ userId: account.id, roomUrl: 'https://play.example.test/@/acme/office/vault' });
+    expect((await places(byAddress)).map((place: { room: string }) => place.room)).not.toContain('Vault');
+    expect(db.worldMember.findMany).not.toHaveBeenCalled();
+    expect(JSON.stringify(db.room.findMany.mock.calls[0][0].where)).not.toContain('ownerId');
+  });
+
+  it('keeps a banned guest account out of the world it is banned from', async () => {
+    db.user.findFirst.mockResolvedValue({ id: 'visitor', email: null, isGuest: true });
+    db.ban.findMany.mockResolvedValue([{ worldId: 'w-office', universeId: 'u-acme' }]);
+    const found = await places(await ask({ userId: 'visitor' }));
     expect(found.map((place: { room: string }) => place.room)).toEqual(['Lobby']);
   });
 

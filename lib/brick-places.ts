@@ -38,7 +38,9 @@ function slugsOf(roomUrl: string | null | undefined): { universe: string; world:
  * The rooms `userId` may enter that match, best first; null when there is no such Brick.
  *
  * "May enter" is the game's own rule: canSeeRoom (public, or theirs, or a world they belong to) and no ban covering
- * the world. A guest or an unknown person gets public rooms only. Looked in: the universe of the Brick's room (or of
+ * the world. Who somebody is counts only once they have signed in: `userId` is whatever the game was sent, and a
+ * member's id is not a secret. So without `signedIn`, as for a guest or an unknown person, only public rooms are
+ * given; a ban on the account found still counts. Looked in: the universe of the Brick's room (or of
  * where it walks or lives), and the universes the person owns or belongs to a world of. Never every universe there is.
  *
  * `roomUrl` asks about that one room; otherwise every word of `query` must be in the room's, world's or universe's
@@ -47,7 +49,7 @@ function slugsOf(roomUrl: string | null | undefined): { universe: string; world:
 export async function findPlaces(
   botId: string,
   userId: string,
-  ask: { query?: string; roomUrl?: string },
+  ask: { query?: string; roomUrl?: string; signedIn?: boolean },
 ): Promise<Place[] | null> {
   const bot = await prisma.bot.findUnique({
     where: { id: botId },
@@ -56,8 +58,8 @@ export async function findPlaces(
   if (!bot) return null;
 
   const user = await findUserByIdentifier(userId);
-  const signedIn = user && !user.isGuest ? user : null;
-  const viewer = signedIn ? { id: signedIn.id, isSuperAdmin: isSuperAdmin(signedIn.email) } : null;
+  const account = ask.signedIn && user && !user.isGuest ? user : null;
+  const viewer = account ? { id: account.id, isSuperAdmin: isSuperAdmin(account.email) } : null;
   const memberWorldIds = viewer ? await memberWorldIdsOf(viewer.id) : new Set<string>();
 
   const one = ask.roomUrl === undefined ? undefined : slugsOf(ask.roomUrl);
@@ -97,11 +99,11 @@ export async function findPlaces(
   });
 
   // Bans are asked for once; each room is then checked against the ones covering its world
-  const bans = signedIn
+  const bans = user
     ? await prisma.ban.findMany({
         where: {
           AND: [
-            { userId: signedIn.id },
+            { userId: user.id },
             { OR: [...new Map(rooms.map((room) => [room.world.id, room.world])).values()].map(bansCoveringWorld) },
           ],
         },
