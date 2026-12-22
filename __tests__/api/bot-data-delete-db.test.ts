@@ -1,0 +1,215 @@
+/**
+ * What goes when a bot is deleted (#512) and when a super admin cleans up old memory (#511), against a real database: the
+ * rows have no foreign key to the bot, and a save from the bot server can be running while they are removed. Runs only with
+ * ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database (the clean-up here removes ALL bot memory in it):
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/bot-data-delete-db.test.ts
+ */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
+
+import { prisma } from '@/lib/db';
+import { deleteWithBotData, FORGET_BATCH, forgetNotice, takeForgets } from '@/lib/bot-privacy';
+import { forgetItemKey, saveMemoryRow } from '@/lib/bot-memory-person';
+import { POST as saveMemory } from '@/app/api/bots/memory/[id]/route';
+import { POST as saveConversation } from '@/app/api/bots/[id]/conversations/route';
+import { POST as reportDropped } from '@/app/api/bots/memory/[id]/forgotten/route';
+import { DELETE as cleanUp } from '@/app/api/bots/memory/cleanup/route';
+import { GET as preview } from '@/app/api/bots/memory/cleanup/preview/route';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+
+const SERVICE_TOKEN = 'service-secret';
+const ADMIN_TOKEN = 'admin-secret';
+const tag = randomUUID().slice(0, 8);
+const DAY = 24 * 60 * 60 * 1000;
+const ITEM_KEY = 'a'.repeat(32);
+const params = (id: string) => ({ params: Promise.resolve({ id }) });
+const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+let ownerId = '';
+let universeId = '';
+let worldId = '';
+let roomId = '';
+const bots: string[] = [];
+
+function request(token: string, path: string, method: string, body?: unknown) {
+  return new NextRequest(`http://localhost${path}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+}
+
+async function newBot(): Promise<string> {
+  const bot = await prisma.bot.create({ data: { roomId, name: 'Guide', createdById: ownerId } });
+  bots.push(bot.id);
+  return bot.id;
+}
+
+async function remember(botId: string, userUuid: string, updatedAt = new Date(), createdAt = updatedAt) {
+  await prisma.botsMemory.create({ data: { botId, userUuid, memories: { personalInfo: { name: userUuid } }, createdAt, updatedAt } });
+}
+
+async function everythingFor(botId: string) {
+  await remember(botId, 'ann');
+  await prisma.botsConversation.create({ data: { botId, userUuid: 'ann', messages: [], startedAt: new Date(), endedAt: new Date(), messageCount: 0 } });
+  await prisma.botMemoryForget.create({ data: { botId, userUuid: 'bo' } });
+  await prisma.botMemoryItemForget.create({ data: { botId, userUuid: 'ann', itemKey: ITEM_KEY, kind: 'fact' } });
+}
+
+async function rowsOf(botId: string): Promise<number[]> {
+  const where = { botId };
+  return Promise.all([prisma.botsMemory.count({ where }), prisma.botsConversation.count({ where }), prisma.botMemoryForget.count({ where }), prisma.botMemoryItemForget.count({ where })]);
+}
+
+async function save(botId: string, userUuid: string) {
+  const response = await saveMemory(request(SERVICE_TOKEN, `/api/bots/memory/${botId}`, 'POST', { memories: [{ userUuid, isGuest: true, memories: { personalInfo: { name: userUuid } } }] }), params(botId));
+  expect(response.status).toBe(200);
+  await settle(); // the rows are written after the answer
+  return (await response.json()) as { forget?: { everyone: boolean; userUuids: string[]; rows: { id: string }[] } };
+}
+
+async function clean(query: string) {
+  const response = await cleanUp(request(ADMIN_TOKEN, `/api/bots/memory/cleanup?${query}`, 'DELETE'));
+  expect(response.status).toBe(200);
+  return (await response.json()) as { deletedCount: number; botsAffected: number };
+}
+
+run('bot data goes for good (real database)', () => {
+  beforeAll(async () => {
+    process.env.BOT_SERVICE_TOKEN = SERVICE_TOKEN;
+    process.env.ADMIN_API_TOKEN = ADMIN_TOKEN;
+    jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    const owner = await prisma.user.create({ data: { uuid: `del-${tag}`, email: `del-${tag}@example.test`, name: 'Owner' } });
+    ownerId = owner.id;
+  });
+
+  beforeEach(async () => {
+    const universe = await prisma.universe.create({ data: { slug: `del-${randomUUID().slice(0, 8)}`, name: 'Delete', ownerId, isPublic: true } });
+    universeId = universe.id;
+    worldId = (await prisma.world.create({ data: { universeId, slug: 'hq', name: 'HQ' } })).id;
+    roomId = (await prisma.room.create({ data: { worldId, slug: 'lobby', name: 'Lobby' } })).id;
+  });
+
+  afterEach(async () => {
+    const where = { botId: { in: bots } };
+    await prisma.botsMemory.deleteMany({ where });
+    await prisma.botsConversation.deleteMany({ where });
+    await prisma.botMemoryForget.deleteMany({ where });
+    await prisma.botMemoryItemForget.deleteMany({ where });
+    await prisma.universe.deleteMany({ where: { id: universeId } });
+    bots.length = 0;
+  });
+
+  afterAll(async () => {
+    await prisma.user.deleteMany({ where: { id: ownerId } });
+    await prisma.$disconnect();
+  });
+
+  it('deletes a bot that does not hide its chats with everything kept for it, and leaves the next bot alone', async () => {
+    const gone = await newBot();
+    const stays = await newBot();
+    await everythingFor(gone);
+    await everythingFor(stays);
+
+    await deleteWithBotData({ id: gone }, () => prisma.bot.deleteMany({ where: { id: gone } }));
+
+    expect(await rowsOf(gone)).toEqual([0, 0, 0, 0]);
+    expect(await rowsOf(stays)).toEqual([1, 1, 1, 1]);
+  });
+
+  it('takes the data of every bot in a deleted world', async () => {
+    const one = await newBot();
+    const two = await newBot();
+    await everythingFor(one);
+    await everythingFor(two);
+
+    await deleteWithBotData({ room: { worldId } }, () => prisma.world.delete({ where: { id: worldId } }));
+
+    expect(await rowsOf(one)).toEqual([0, 0, 0, 0]);
+    expect(await rowsOf(two)).toEqual([0, 0, 0, 0]);
+  });
+
+  it('writes nothing a bot server still sends for a deleted bot', async () => {
+    const botId = await newBot();
+    await deleteWithBotData({ id: botId }, () => prisma.bot.deleteMany({ where: { id: botId } }));
+
+    await save(botId, 'ann');
+    const chat = await saveConversation(request(SERVICE_TOKEN, `/api/bots/${botId}/conversations`, 'POST', { userUuid: 'ann', isGuest: true, messages: [{ sender: 'user', message: 'hi', timestamp: 1 }], startedAt: Date.now() }), params(botId));
+    await forgetItemKey(botId, 'ann', ITEM_KEY, 'fact');
+
+    expect(await chat.json()).toEqual({ conversationId: null, status: 'gone' });
+    expect(await rowsOf(botId)).toEqual([0, 0, 0, 0]);
+  });
+
+  it('removes a save that was still being written when the bot was deleted', async () => {
+    const botId = await newBot();
+    let holding!: () => void;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (holding = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const saving = saveMemoryRow(botId, 'ann', null, async (tx) => {
+      holding();
+      await released;
+      return tx.botsMemory.create({ data: { botId, userUuid: 'ann' } });
+    });
+    await held;
+    const deleting = deleteWithBotData({ id: botId }, () => prisma.bot.deleteMany({ where: { id: botId } }));
+    await settle(); // the delete is now waiting for the save
+    release();
+    await Promise.all([saving, deleting]);
+
+    expect(await rowsOf(botId)).toEqual([0, 0, 0, 0]);
+  });
+
+  it('cleans up by when a memory was last written, and tells the bot server to drop those people', async () => {
+    const botId = await newBot();
+    const longAgo = new Date(Date.now() - 90 * DAY);
+    await remember(botId, 'quiet', longAgo);
+    await remember(botId, 'regular', new Date(), longAgo);
+
+    const shown = await (await preview(request(ADMIN_TOKEN, '/api/bots/memory/cleanup/preview?olderThanDays=30', 'GET'))).json();
+    const done = await clean('olderThanDays=30');
+
+    expect(done.deletedCount).toBe(shown.willDelete.rowCount);
+    expect((await prisma.botsMemory.findMany({ where: { botId } })).map((row) => row.userUuid)).toEqual(['regular']);
+    expect((await prisma.botMemoryForget.findMany({ where: { botId } })).map((row) => row.userUuid)).toEqual(['quiet']);
+
+    // The bot server still holds them and saves: it is skipped, and told to drop them
+    const answer = await save(botId, 'quiet');
+    expect(answer.forget?.userUuids).toEqual(['quiet']);
+    expect(await prisma.botsMemory.count({ where: { botId, userUuid: 'quiet' } })).toBe(0);
+
+    // Once it reports that, what they say next is remembered again
+    await reportDropped(request(SERVICE_TOKEN, `/api/bots/memory/${botId}/forgotten`, 'POST', { ids: answer.forget!.rows.map((row) => row.id) }), params(botId));
+    await save(botId, 'quiet');
+    expect(await prisma.botsMemory.count({ where: { botId, userUuid: 'quiet' } })).toBe(1);
+  });
+
+  it('leaves one Forget of everyone per bot when all memory is deleted, and none for a bot that is gone', async () => {
+    const botId = await newBot();
+    await remember(botId, 'ann');
+    await remember(botId, 'bo');
+    const orphan = randomUUID();
+    bots.push(orphan);
+    await remember(orphan, 'ann');
+
+    await clean('deleteAll=true');
+
+    expect(await prisma.botsMemory.count({ where: { botId: { in: [botId, orphan] } } })).toBe(0);
+    expect((await prisma.botMemoryForget.findMany({ where: { botId: { in: [botId, orphan] } } })).map((row) => [row.botId, row.userUuid])).toEqual([[botId, null]]);
+  });
+
+  it('hands a large clean-up to the bot server in reports it can acknowledge', async () => {
+    const botId = await newBot();
+    await prisma.botMemoryForget.createMany({ data: Array.from({ length: FORGET_BATCH + 1 }, (_, index) => ({ botId, userUuid: `person-${index}` })) });
+
+    const first = forgetNotice(await takeForgets(botId))!;
+    expect(first.rows).toHaveLength(FORGET_BATCH);
+    expect(first.userUuids).toHaveLength(FORGET_BATCH);
+    const report = await reportDropped(request(SERVICE_TOKEN, `/api/bots/memory/${botId}/forgotten`, 'POST', { ids: first.rows.map((row) => row.id) }), params(botId));
+
+    expect(report.status).toBe(200);
+    expect(forgetNotice(await takeForgets(botId))!.rows).toHaveLength(1);
+  });
+});

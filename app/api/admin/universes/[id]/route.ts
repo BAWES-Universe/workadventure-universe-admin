@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
+import { deleteWithBotData } from '@/lib/bot-privacy';
 import { clearOffered } from '@/lib/ownership-offer-ends';
 import { retireLibraryFiles } from '@/lib/library-service';
 import { Prisma } from '@prisma/client';
@@ -377,7 +377,7 @@ export async function DELETE(
     // version in it). Super admins and the admin token may delete any.
     const mustStillOwn = userId !== null && !isAdminToken && !isSuperAdminSession;
     try {
-      await deleteWithHiddenBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }));
+      await deleteWithBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }));
     } catch (error) {
       if (mustStillOwn && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
         return NextResponse.json({ error: 'Forbidden' }, { status: 403 });

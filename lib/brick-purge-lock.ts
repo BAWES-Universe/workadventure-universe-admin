@@ -37,6 +37,21 @@ export async function whileNotPurged<T>(botId: string, write: (tx: Tx) => Promis
   );
 }
 
+/**
+ * Holds the bot's row until the transaction ends, so a delete of the bot waits for this write and then removes it too (game #512: a bot
+ * server can still hold a bot that was just deleted, and nothing ties its chat and memory rows to it). False: the bot is gone, write nothing.
+ */
+export async function botStands(tx: Tx, botId: string): Promise<boolean> {
+  const rows = await tx.$queryRaw<unknown[]>`SELECT 1 FROM "bots" WHERE "id" = ${botId} FOR KEY SHARE`;
+  return rows.length > 0;
+}
+
+/** As `whileNotPurged`, for what goes away with any bot (its chats and memory): `gone` also when the bot was deleted. */
+export async function whileBotStands<T>(botId: string, write: (tx: Tx) => Promise<T>): Promise<{ gone: true } | { gone: false; value: T }> {
+  const held = await whileNotPurged(botId, async (tx) => ((await botStands(tx, botId)) ? { value: await write(tx) } : null));
+  return held.gone || held.value === null ? { gone: true } : { gone: false, value: held.value.value };
+}
+
 /** Groups rows by the Brick they belong to, in the order they came, one array per Brick (linear in the number of rows). */
 export function groupByBrick<T extends { botId: string }>(rows: T[]): Map<string, T[]> {
   const byBrick = new Map<string, T[]>();

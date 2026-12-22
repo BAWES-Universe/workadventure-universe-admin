@@ -93,31 +93,31 @@ export async function hiddenBotIds(): Promise<string[]> {
 }
 
 /**
- * Delete a bot, or a room, world or universe that holds bots, without leaving the hidden transcripts and memory of
- * its hidden bots behind. Transcripts and memory are kept by bot id, not tied to the bot row, so deleting the bot
- * would leave them with nothing to say they were hidden, and the lists across bots would show them. The hidden bots'
- * data goes in the same transaction as the delete. When no bot in it hides, this is just the delete, as before.
+ * Delete a bot, or a room, world or universe that holds bots, together with the transcripts, memory and Forget marks of
+ * those bots (#512). They are kept by bot id, not tied to the bot row, so deleting only the bot would leave them for good,
+ * with nothing to show them or say they were hidden. All of it goes in the same transaction as the delete.
  *
  * `botsWhere` picks the bots that go with it, `remove` is the delete itself.
  *
  * Nothing in Orbit deletes an account today. When something does, it goes through here too: the database takes the
- * account's universes (with their room bots) and its Bricks (game #1992, `{ ownerId }`) with it, and their hidden chats
+ * account's universes (with their room bots) and its Bricks (game #1992, `{ ownerId }`) with it, and their chats
  * and memory would stay behind as above.
  * It must also call forgetReportWordsOf (lib/brick-reports.ts) with the account's User.uuid (the game's id for the person, never User.id):
  * the words that person sent with notes to the Universe team.
  */
-export async function deleteWithHiddenBotData<T>(botsWhere: Prisma.BotWhereInput, remove: () => Prisma.PrismaPromise<T>): Promise<T> {
-  const hidden = await prisma.bot.findMany({ where: { AND: [botsWhere, HIDING_BOTS] }, select: { id: true } });
-  if (hidden.length === 0) return remove();
-  const botIdIn = { botId: { in: hidden.map((bot) => bot.id) } };
-  const results = await prisma.$transaction([
+export async function deleteWithBotData<T>(botsWhere: Prisma.BotWhereInput, remove: () => Prisma.PrismaPromise<T>): Promise<T> {
+  const bots = await prisma.bot.findMany({ where: botsWhere, select: { id: true } });
+  if (bots.length === 0) return remove();
+  const botIdIn = { botId: { in: bots.map((bot) => bot.id) } };
+  // The delete goes first: it waits for any save that holds a bot's row (botStands), so what that save wrote is there to delete after it
+  const [removed] = await prisma.$transaction([
+    remove(),
     prisma.botsConversation.deleteMany({ where: botIdIn }),
     prisma.botsMemory.deleteMany({ where: botIdIn }),
     prisma.botMemoryForget.deleteMany({ where: botIdIn }),
     prisma.botMemoryItemForget.deleteMany({ where: botIdIn }),
-    remove(),
   ]);
-  return results[results.length - 1] as T;
+  return removed as T;
 }
 
 /** What a hidden bot may still tell a human: how many people it remembers and when that last changed. No text, no names. */
@@ -199,12 +199,20 @@ export async function dropForgottenFrom(botId: string, written: string[]): Promi
   return drop.length;
 }
 
+/** The most whole-person Forgets one notice carries, and so the most the bot server acknowledges in one report. */
+export const FORGET_BATCH = 500;
+
 /**
  * What the bot server is told to forget, or nothing when nobody was. Each row comes with its id: the same Forget is
  * repeated until the bot server reports it dropped (see acknowledgeForgets), so the bot server applies a row once by
- * its id, and a second Forget of the same person is a new row it still applies (`userUuid` null is everyone).
+ * its id, and a second Forget of the same person is a new row it still applies (`userUuid` null is everyone). At most
+ * FORGET_BATCH go at once (a clean-up can leave more, #511); the rest follow once these are reported. Saves skip all of
+ * them meanwhile.
  */
 export function forgetNotice(forgetting: Forgetting): { everyone: boolean; userUuids: string[]; rows: Forgetting['rows'] } | undefined {
   if (!forgetting.everyone && forgetting.userUuids.size === 0) return undefined;
-  return { everyone: forgetting.everyone, userUuids: [...forgetting.userUuids], rows: forgetting.rows };
+  if (forgetting.rows.length <= FORGET_BATCH) return { everyone: forgetting.everyone, userUuids: [...forgetting.userUuids], rows: forgetting.rows };
+  // Everyone first: it covers the rest
+  const rows = [...forgetting.rows.filter((row) => row.userUuid === null), ...forgetting.rows.filter((row) => row.userUuid !== null)].slice(0, FORGET_BATCH);
+  return { everyone: forgetting.everyone, userUuids: [...new Set(rows.flatMap((row) => (row.userUuid === null ? [] : [row.userUuid])))], rows };
 }
