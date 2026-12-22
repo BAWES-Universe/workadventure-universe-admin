@@ -348,11 +348,41 @@ export async function readWorkRecord(ownerId: string, id: string) {
   return prisma.$transaction(async tx => {
     const row = await tx.brickWorkCard.findFirst({
       where: { id, ownerId, status: { not: 'deleted' } },
-      select: { id: true, fromId: true, toId: true, ask: true, answer: true, fromRoute: true, toRoute: true,
+      select: { id: true, fromId: true, toId: true, toName: true, ask: true, answer: true, fromRoute: true, toRoute: true,
         status: true, reason: true, effects: true, createdAt: true, endedAt: true },
     });
     if (!row || !await privatePeers(tx, ownerId, row.fromId, { id: row.toId })) return null;
     return row;
+  });
+}
+
+// The owner's open jobs, oldest first: "Working now" (queued, claimed) and "Needs
+// you" (waiting on an OK). A read only: unlike the service list it never closes a
+// job. Each job is checked in its own transaction, so the Brick locks of two jobs
+// are never held together.
+export async function listOpenWork(ownerId: string) {
+  const rows = await prisma.brickWorkCard.findMany({
+    where: { ownerId, pairKey: { not: null } },
+    select: { id: true, fromId: true, toId: true, toName: true, ask: true, status: true, createdAt: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  const open: typeof rows = [];
+  for (const row of rows) {
+    if (await prisma.$transaction(tx => privatePeers(tx, ownerId, row.fromId, { id: row.toId }))) open.push(row);
+  }
+  return open;
+}
+
+// Stop from the owner's own screen. Stopping is never refused for a Brick that was
+// since shared or switched off: it only ever takes permission away. Stopping a job
+// that already ended changes nothing and says how it ended.
+export async function stopWork(ownerId: string, id: string) {
+  return prisma.$transaction(async tx => {
+    const row = await lock(tx, id);
+    if (!row || row.ownerId !== ownerId || row.status === 'deleted') return null;
+    if (!row.pairKey) return row.status;
+    await close(tx, row, 'stopped', new Date(), 'stopped');
+    return 'stopped';
   });
 }
 

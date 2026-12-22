@@ -13,7 +13,7 @@ async function main() {
     try {
       Object.assign(globalThis, { prisma });
       process.env.DATABASE_URL = db.url;
-      const { workCardCommand: send, readWorkRecord, deleteWorkRecord } = await import('@/lib/brick-work-cards');
+      const { workCardCommand: send, readWorkRecord, deleteWorkRecord, listOpenWork, stopWork } = await import('@/lib/brick-work-cards');
       const { workCommand } = await import('@/lib/brick-work-contract');
       const ownerId = randomUUID(), fromId = randomUUID(), toId = randomUUID(), guest = randomUUID();
       const userId = 'case-owner', matrixUserId = '@maker:example.test', matrixChatId = matrixUserId, roomId = '!home:example.test';
@@ -92,6 +92,12 @@ async function main() {
         { id: kept.id, ask: first.ask, status: 'queued', toName: first.toName },
       ] });
       await mustFail({ op: 'list', ...origin, userId: 'visitor' });
+      // The owner's screens list the same job, with no files, proofs, chat ids or routes, and nobody else's.
+      const open = await listOpenWork(ownerId);
+      assert.deepEqual(open.map(({ id, fromId, toId, toName, ask, status }) => ({ id, fromId, toId, toName, ask, status })),
+        [{ id: kept.id, fromId, toId, toName: first.toName, ask: first.ask, status: 'queued' }]);
+      assert.deepEqual(await listOpenWork(guest), []);
+      assert.equal(await stopWork(guest, kept.id), null, 'another person cannot stop it');
       assert.equal(await readWorkRecord(guest, kept.id), null);
       assert.equal(await deleteWorkRecord(guest, kept.id), false);
       const claims = (await Promise.all([poll(), poll()])).flatMap(item => item.run ? [item.run] : []);
@@ -110,7 +116,10 @@ async function main() {
       await mustFail(model(work));
       const record = await readWorkRecord(ownerId, work.id);
       assert(record);
+      assert.equal(record.toName, first.toName);
       assert.equal(record.answer, 'Looks good.');
+      assert.equal(await stopWork(ownerId, work.id), 'answered', 'a finished job stays finished');
+      assert.deepEqual(await listOpenWork(ownerId), []);
       assert.deepEqual(record.fromRoute, askRoute);
       assert.deepEqual(record.toRoute, route);
       assert(!('files' in record || 'claim' in record || 'matrixUserId' in record));
@@ -147,6 +156,15 @@ async function main() {
       await mustFail(end(stopped));
       await mustFail(model(stopped));
       await mustFail({ op: 'retry', ...stopped });
+      await receipt('stopped');
+
+      // Stop from the owner's screen: same close as Stop in chat, and the outcome is still told in chat.
+      const pressed = await start();
+      await mustPass(model(pressed));
+      assert.equal(await stopWork(ownerId, pressed.id), 'stopped');
+      assert.equal(await stopWork(ownerId, pressed.id), 'stopped', 'a second press changes nothing');
+      await mustFail(end(pressed));
+      await mustFail(model(pressed));
       await receipt('stopped');
 
       const moved = await start();
@@ -208,6 +226,12 @@ async function main() {
       const afterStop = await prisma.botActionRequest.findUniqueOrThrow({ where: { id: cancelled.id } });
       assert.equal(afterStop.status, 'closed', 'Stop must also retire the waiting OK');
       assert.equal((await claim(fromId, cancelled.id, {})).claimed, false);
+      await receipt('stopped');
+      const onScreen = await start();
+      const asked = await propose(onScreen);
+      assert.deepEqual((await listOpenWork(ownerId)).map(row => row.status), ['waiting']);
+      assert.equal(await stopWork(ownerId, onScreen.id), 'stopped');
+      assert.equal((await prisma.botActionRequest.findUniqueOrThrow({ where: { id: asked.id } })).status, 'closed');
       await receipt('stopped');
       const stale = await start();
       const ignored = await propose(stale);
