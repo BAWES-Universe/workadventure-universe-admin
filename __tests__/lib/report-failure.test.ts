@@ -60,3 +60,18 @@ it('drops what the SDK collected around one of these reports, and leaves every o
   const other = { breadcrumbs: [1], request: { url: '/x' } };
   expect(keepAllowlisted(other)).toEqual({ breadcrumbs: [1], request: { url: '/x' } });
 });
+
+it('removes what a request put on the event: its address, who asked and their room', () => {
+  const event = { tags: { report: 'allowlisted', area: 'a', userUuid: 'sara@example.com' }, transaction: 'GET /user/sara@example.com', server_name: 'host' };
+  expect(keepAllowlisted(event)).toEqual({ tags: { report: 'allowlisted', area: 'a' }, extra: { heldSinceLast: 0 }, contexts: {} });
+});
+
+it('takes no frame from a message changed after the stack was read, and no key as a code', () => {
+  const error = new Error('refused\n    at sara@example.com (secret:1:1)');
+  expect(error.stack).toContain('secret:1:1');
+  error.message = 'refused';
+  reportFailure('api/test', 'Frames', error);
+  expect(everything().sent.stack).not.toContain('secret:1:1');
+  expect(failureCode({ code: 'sk-live-abc123', name: 'Error' })).toBe('Error');
+  expect(failureCode({ code: 'ERR_BAD_REQUEST', response: { status: 404 } })).toBe('http_404');
+});

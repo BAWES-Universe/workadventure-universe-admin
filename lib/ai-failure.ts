@@ -15,13 +15,15 @@ export const AI_FAILURE_REASONS = [
 ] as const;
 export type AiFailureReason = (typeof AI_FAILURE_REASONS)[number];
 
-/** A model's name and nothing else: an address typed where a model goes can carry a password, so anything like one is dropped. */
-const MODEL_NAME = /^[\w.\-:/@+ ]{1,100}$/;
+/** A model's name and nothing else: an address or a key typed where a model goes is dropped. */
+const MODEL_NAME = /^[\w.\-:/@+]{1,100}$/;
+/** An email, `user:password@host`, or the way the common providers start a key. */
+const NOT_A_MODEL = /:\/\/|@[\w-]+\.[a-z]{2,}|:[^/]*@|^(?:sk|pk|rk|gh[pousr])[-_]|^AIza/i;
 
 function modelName(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const name = value.trim();
-  return MODEL_NAME.test(name) && !name.includes('://') ? name : null;
+  return MODEL_NAME.test(name) && !NOT_A_MODEL.test(name) ? name : null;
 }
 
 /**

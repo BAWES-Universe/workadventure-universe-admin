@@ -13,27 +13,42 @@ const EVERY_MS = 10 * 60_000;
 const MOST_KEPT = 1_000;
 const seen = new Map<string, { at: number; held: number }>();
 
-const WORD = /^[A-Za-z0-9_.-]{1,40}$/;
+/** A system, library, database or our own code word. A key, an address or a sentence fits none of these shapes. */
+const CODE = /^(?=.{1,40}$)(?:[A-Z]+(?:_[A-Z]+)*|(?:UND_)?ERR_[A-Z0-9_]+|P\d{4}|\d{5}|[a-z]+(?:_[a-z]+)*)$/;
+const CLASS_NAME = /^[A-Z][A-Za-z]{0,39}$/;
 
 /** A sign-in that was turned away is not our failure. */
 function isExpected(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return error.name === 'AbortError' || /^(Unauthorized|Forbidden)\b/.test(error.message);
+  return /^(Unauthorized|Forbidden)\b/.test(error.message);
 }
 
 export function failureCode(error: unknown): string {
   if (!error || typeof error !== 'object') return 'no_error_object';
-  const { code, status, name } = error as { code?: unknown; status?: unknown; name?: unknown };
-  if (typeof code === 'string' && WORD.test(code)) return code;
-  if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status < 600) return `http_${status}`;
-  return typeof name === 'string' && WORD.test(name) ? name : 'unnamed';
+  const { code, status, name, response } = error as { code?: unknown; status?: unknown; name?: unknown; response?: { status?: unknown } };
+  const answered = [status, response?.status].find((value): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 100 && value < 600);
+  // Axios names every refused answer the same: the status says more
+  const vague = answered !== undefined && (code === 'ERR_BAD_REQUEST' || code === 'ERR_BAD_RESPONSE');
+  if (typeof code === 'string' && CODE.test(code) && !vague) return code;
+  if (answered !== undefined) return `http_${answered}`;
+  return typeof name === 'string' && CLASS_NAME.test(name) ? name : 'unnamed';
 }
 
-/** The "at ..." lines of a stack, with the message taken out first so that nothing quoted in it can pass for one. */
+/**
+ * The "at ..." lines of a stack. They are taken only from what follows the whole message, and only when a frame comes straight after it,
+ * so that no line of a message can pass for one. A frame names a source file or a part of Node.
+ */
 function framesOf(error: unknown): string[] {
   if (!(error instanceof Error) || typeof error.stack !== 'string') return [];
-  const rest = error.message ? error.stack.split(error.message).join('') : error.stack;
-  return rest.split('\n').filter((line) => /^\s+at (?:.+ \()?[^()\s]+:\d+:\d+\)?$/.test(line));
+  const { stack, message } = error;
+  let rest = stack.slice(Math.max(stack.indexOf('\n'), 0));
+  if (message) {
+    const head = /^[^\n:]{0,120}: /.exec(stack)?.[0];
+    if (!head || !stack.startsWith(message, head.length)) return [];
+    rest = stack.slice(head.length + message.length);
+  }
+  if (!/^\n\s+at /.test(rest)) return [];
+  return rest.split('\n').filter((line) => /^\s+at (?:async )?(?:.+ \()?(?:node:[^()\s]+|[^()\s]+\.[cm]?[jt]sx?):\d+:\d+\)?$/.test(line));
 }
 
 export function reportFailure(area: string, step: string, error?: unknown): void {
@@ -64,24 +79,28 @@ export function reportFailure(area: string, step: string, error?: unknown): void
   }
 }
 
+/** What such a report may leave with. Whatever else the SDK or a request put on it (its address, who asked, their room) is removed. */
+const KEPT = new Set(['event_id', 'timestamp', 'platform', 'level', 'message', 'exception', 'fingerprint', 'tags', 'extra', 'contexts', 'sdk', 'release', 'environment', 'dist', 'debug_meta']);
+const KEPT_TAGS = ['area', 'step', 'code', 'report'];
+
 interface SentEvent {
   tags?: Record<string, unknown>;
-  breadcrumbs?: unknown;
-  request?: unknown;
-  user?: unknown;
   extra?: Record<string, unknown>;
   contexts?: Record<string, unknown>;
+  exception?: { values?: { stacktrace?: { frames?: { vars?: unknown }[] } }[] };
 }
 
 /** For Sentry's beforeSend: a report made here leaves with its own fields and nothing the SDK collected around it. */
 export function keepAllowlisted<E extends object>(event: E): E {
   const sent = event as SentEvent;
-  if (sent.tags?.report !== 'allowlisted') return event;
-  delete sent.breadcrumbs;
-  delete sent.request;
-  delete sent.user;
+  const tags = sent.tags;
+  if (tags?.report !== 'allowlisted') return event;
+  for (const key of Object.keys(sent)) if (!KEPT.has(key)) delete (sent as Record<string, unknown>)[key];
+  sent.tags = Object.fromEntries(KEPT_TAGS.filter((key) => tags[key] !== undefined).map((key) => [key, tags[key]]));
   sent.extra = { heldSinceLast: sent.extra?.heldSinceLast ?? 0 };
   const { runtime, os, trace } = sent.contexts ?? {};
-  sent.contexts = { ...(runtime ? { runtime } : {}), ...(os ? { os } : {}), ...(trace ? { trace } : {}) };
+  const { trace_id, span_id } = (trace ?? {}) as { trace_id?: unknown; span_id?: unknown };
+  sent.contexts = { ...(runtime ? { runtime } : {}), ...(os ? { os } : {}), ...(trace ? { trace: { trace_id, span_id } } : {}) };
+  for (const value of sent.exception?.values ?? []) for (const frame of value.stacktrace?.frames ?? []) delete frame.vars;
   return event;
 }

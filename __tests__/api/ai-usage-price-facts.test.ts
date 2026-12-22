@@ -98,5 +98,11 @@ describe('why a failed reply failed', () => {
   it('never keeps words it does not know, or a model that is really an address', async () => {
     expect(await saved({ error: true, errorReason: 'the key sk-123 was refused', model: 'https://user:pw@host/v1' })).toMatchObject({ errorReason: 'other', model: null });
     expect(await saved({ error: true, errorReason: 42, model: 'x'.repeat(101) })).toMatchObject({ errorReason: null, model: null });
+    for (const model of ['sara@example.com', 'user:pw@host/v1', 'sk-live-abcdefgh123', 'the key is here']) {
+      expect(await saved({ error: true, model })).toMatchObject({ model: null });
+    }
+    for (const model of ['@cf/meta/llama-3', 'claude-3-5-sonnet@20240620', 'openai/gpt-4o:free']) {
+      expect(await saved({ error: true, model })).toMatchObject({ model });
+    }
   });
 });
