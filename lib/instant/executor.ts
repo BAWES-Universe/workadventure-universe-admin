@@ -558,7 +558,7 @@ async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: nu
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT instant_meter_event`;
     console.error('[Instant] Could not write the meter event:', error instanceof Error ? error.message : 'unknown');
   }
-  if (owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx);
+  if (owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
 }
 
 /** A measured `micros` is Composio's charge for the tool (`instant_charge`), billed apart from the call fee; an estimate is the top price, fee included. */
@@ -756,7 +756,7 @@ export async function applyLateEvidence(run: Row, line: InstantLog, tx: Prisma.T
   // The event says the figure that was found: the one writer of the event corrects it (once; a second look finds nothing to change), and keeps what it said before
   if (verified !== null) await reportInstantRunIn(tx, run.id, now, { insertIsBestEffort: true });
   // A figure found late that is above the top price means the table is too low, as for one found on time: Instant stops (the person's side is not touched)
-  if (owed !== null && owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx);
+  if (owed !== null && owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
 }
 
 /**

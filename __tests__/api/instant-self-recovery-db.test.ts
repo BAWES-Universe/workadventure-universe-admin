@@ -13,7 +13,7 @@ const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const MINUTE = 60_000;
 const later = (minutes: number) => new Date(Date.now() + minutes * MINUTE);
 
-type Listing = 'as_listed' | 'higher' | 'unreadable' | 'gone';
+type Listing = 'as_listed' | 'higher' | 'unreadable' | 'gone' | 'one_gone';
 
 /** An adapter whose price list answers as told; `asked` counts the reads. */
 function prices(listing: () => Listing) {
@@ -23,7 +23,7 @@ function prices(listing: () => Listing) {
       tool: async (tool: string) => {
         asked(tool);
         if (listing() === 'unreadable') throw new Error('down');
-        if (listing() === 'gone') return null;
+        if (listing() === 'gone' || (listing() === 'one_gone' && tool === instantListedPrices()[0].tool)) return null;
         const row = instantListedPrices().find((one) => one.tool === tool)!;
         return { instantSupported: true, priceWords: listing() === 'higher' ? '$999 per call' : row.listed };
       },
@@ -89,6 +89,49 @@ run('Instant comes back by itself', () => {
     await prisma.appSetting.update({ where: { key: 'instant-state' }, data: { value: { paused: false, strikes: 2, struckAt: later(-8 * 24 * 60).toISOString() } } });
     await pauseInstant('price_over_top');
     expect(await getInstantPause()).toMatchObject({ strikes: 1 });
+  });
+
+  it('does not keep every tool stopped because the provider dropped one', async () => {
+    await pauseInstant('price_drift');
+    const { adapter } = prices(() => 'one_gone');
+    expect(await instantPauseNow(later(31), adapter)).toMatchObject({ paused: false });
+  });
+
+  it('keeps the longer wait when a price-list stop takes over from an over-price one, and tries again a plain window after a failed check', async () => {
+    await prisma.appSetting.create({ data: { key: 'instant-state', value: { paused: false, strikes: 2, struckAt: new Date().toISOString() } } });
+    await pauseInstant('price_over_top');
+    await pauseInstant('price_drift');
+    expect(await getInstantPause()).toMatchObject({ reason: 'price_drift', strikes: 3 });
+    let listing: Listing = 'unreadable';
+    const { adapter, asked } = prices(() => listing);
+    // Third time in a row: 30 minutes doubled twice
+    expect(await instantPauseNow(later(119), adapter)).toMatchObject({ paused: true });
+    expect(asked).not.toHaveBeenCalled();
+    const tried = later(121);
+    expect(await instantPauseNow(tried, adapter)).toMatchObject({ paused: true });
+    expect(await getInstantPause()).toMatchObject({ retryAt: new Date(tried.getTime() + 30 * MINUTE).toISOString() });
+    listing = 'as_listed';
+    expect(await instantPauseNow(later(152), adapter)).toMatchObject({ paused: false });
+  });
+
+  it('never waits more than a day', async () => {
+    await prisma.appSetting.create({ data: { key: 'instant-state', value: { paused: false, strikes: 20, struckAt: new Date().toISOString() } } });
+    await pauseInstant('price_over_top');
+    const { adapter } = prices(() => 'as_listed');
+    expect(await instantPauseNow(later(24 * 60 - 1), adapter)).toMatchObject({ paused: true });
+    expect(await instantPauseNow(later(24 * 60 + 1), adapter)).toMatchObject({ paused: false });
+  });
+
+  it('counts a late charge from a run sent before it came back as the same stop', async () => {
+    const sent = new Date();
+    await pauseInstant('price_over_top', null, undefined, undefined, sent);
+    const { adapter } = prices(() => 'as_listed');
+    expect(await instantPauseNow(later(31), adapter)).toMatchObject({ paused: false, strikes: 1 });
+    await pauseInstant('price_over_top', null, undefined, undefined, sent);
+    expect(await getInstantPause()).toMatchObject({ paused: true, strikes: 1 });
+    expect(await instantPauseNow(later(62), adapter)).toMatchObject({ paused: false, strikes: 1 });
+    await pauseInstant('price_over_top', null, undefined, undefined, later(63));
+    expect(await getInstantPause()).toMatchObject({ strikes: 2 });
   });
 
   it('stays stopped after a price fault while there is no price list to read', async () => {

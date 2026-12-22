@@ -93,7 +93,7 @@ export async function getInstantPause(db: SettingsDb = prisma): Promise<InstantP
  * Stops Instant (new runs only: runs already going finish and are settled). The first reason stands until it comes back, except
  * that a price fault takes over: it is the one that must be cleared before Instant may come back, and it starts the wait again.
  */
-export async function pauseInstant(reason: string, userId: string | null = null, within?: Prisma.TransactionClient, ifResumedAt?: string | null): Promise<InstantPause> {
+export async function pauseInstant(reason: string, userId: string | null = null, within?: Prisma.TransactionClient, ifResumedAt?: string | null, ranAt?: Date): Promise<InstantPause> {
   // Called from inside a transaction, it uses that one: a second connection from the pool is never taken while one is held
   const pause = async (tx: Prisma.TransactionClient): Promise<InstantPause> => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('instant:state'))`;
@@ -102,12 +102,14 @@ export async function pauseInstant(reason: string, userId: string | null = null,
     // Decided from what was read before a resume: the resume came later and wins (see evaluatePause)
     if (ifResumedAt !== undefined && (current.resumedAt ?? null) !== ifResumedAt) return current;
     const at = new Date();
-    // Several runs of one over-price stop settle one after another: that is one stop, counted once
-    let count = struck(current);
+    // Strikes older than a week are forgotten, whatever this stop is for
+    const recent = !!current.struckAt && at.getTime() - Date.parse(current.struckAt) < STRIKES_FORGOTTEN_MS;
+    let count = recent ? struck(current) : {};
     if (reason === 'price_over_top') {
-      const recent = !!current.struckAt && at.getTime() - Date.parse(current.struckAt) < STRIKES_FORGOTTEN_MS;
       const before = recent ? (current.strikes ?? 0) : 0;
-      count = { strikes: current.paused && current.reason === reason ? Math.max(before, 1) : before + 1, struckAt: at.toISOString() };
+      // Several runs of one over-price stop settle one after another, some only after it came back: that is one stop, counted once
+      const same = (current.paused && current.reason === reason) || (!!ranAt && !!current.resumedAt && ranAt.getTime() <= Date.parse(current.resumedAt));
+      count = { strikes: same ? Math.max(before, 1) : before + 1, struckAt: at.toISOString() };
     }
     const state = { paused: true, reason, at: at.toISOString(), ...count };
     const value = state as Prisma.InputJsonValue;
