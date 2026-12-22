@@ -128,7 +128,7 @@ export default function BrickReportPage() {
         {preview && problem.state === 'new' && <div className={styles.draft} data-testid="brick-report-preview">
           <span className={styles.note}>{ar ? 'هذا ما سيُنشر على GitHub بالضبط: رموز وأعداد فقط.' : 'This is exactly what gets posted on GitHub. Codes and counts only.'}</span>
           <strong dir="ltr">{draft.title}</strong>
-          <pre>{draft.body}</pre>
+          <pre dir="ltr">{draft.body}</pre>
           {!byHand ? <div className={styles.btns}>
             <button type="button" disabled={moving} className={`${styles.tab} ${styles.go}`} data-testid="brick-report-create" onClick={() => void create()}>{ar ? 'إنشاء المهمة' : 'Create the issue'}</button>
             <button type="button" className={styles.tab} onClick={() => setPreview(false)}>{ar ? 'إلغاء' : 'Cancel'}</button>

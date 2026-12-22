@@ -46,7 +46,7 @@ export function CaseSummary({ p, ar, explain = false }: { p: ProblemRow; ar: boo
       <div className={styles.meta}>
         <b>{count(p.times, 'accepted report', 'accepted reports', 'بلاغات مقبولة')}</b>
         <span>{count(p.events, 'diagnostic event', 'diagnostic events', 'أحداث تشخيصية')}</span>
-        <span>{count(p.bricks, 'Brick', 'Bricks', 'Bricks')} · {count(p.people, 'person', 'people', 'أشخاص')}</span>
+        <span><bdi>{count(p.bricks, 'Brick', 'Bricks', 'Bricks')}</bdi> · <bdi>{count(p.people, 'person', 'people', 'أشخاص')}</bdi></span>
         <span>{ar ? 'أعيدت المحاولة' : 'Retried'} {p.retried}</span>
         <span>{ar ? 'الإصدار' : 'Version'} <bdi>{p.version ?? '—'}</bdi></span>
         <span>{ar ? 'آخر ظهور' : 'Last seen'} <bdi>{day(p.lastSeenAt, ar)}</bdi></span>
