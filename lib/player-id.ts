@@ -17,3 +17,13 @@ export function unverifiedGuestId(claimed: string): string {
 export function storedPlayerId(id: string): string {
   return EMAIL.test(id) ? unverifiedGuestId(id) : id;
 }
+
+/**
+ * Sent by a bot server that matches people by storedPlayerId ("saved"). One from before #505 sends nothing: it knows some
+ * people by their email.
+ */
+export const PLAYER_IDS_HEADER = 'x-player-ids';
+export const matchesSavedIds = (request: Request): boolean => request.headers.get(PLAYER_IDS_HEADER) === 'saved';
+
+/** Whether an id is one made from an email, which a bot server from before #505 does not know anybody by. */
+export const isMadeFromEmail = (id: string): boolean => id.startsWith('unverified-');

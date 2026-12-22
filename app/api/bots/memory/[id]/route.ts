@@ -6,7 +6,7 @@ import { corsHeaders } from '@/lib/cors';
 import { saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
-import { storedPlayerId } from '@/lib/player-id';
+import { matchesSavedIds, storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -431,8 +431,8 @@ export async function POST(
           fullMemoryData = (await withoutForgottenOne(botId, storedUuid, fullMemoryData)) as typeof fullMemoryData;
 
           // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
-          const savedNow = await saveMemoryRow(botId, storedUuid, fullMemoryData, (tx, clean) =>
-            tx.botsMemory.upsert({
+          const savedNow = await saveMemoryRow(botId, storedUuid, fullMemoryData, async (tx, clean) => {
+            const row = await tx.botsMemory.upsert({
               where: {
                 botId_userUuid: {
                   botId: botId,
@@ -461,8 +461,11 @@ export async function POST(
                 emotions: body.emotions,
                 lastEmotionUpdate: new Date(),
               },
-            }),
-          );
+            });
+            // As in a periodic save: what was just written takes the place of a row left under their email
+            if (clean && body.userUuid !== storedUuid) await tx.botsMemory.deleteMany({ where: { botId, userUuid: body.userUuid } });
+            return row;
+          });
           if (savedNow !== null) written.push(storedUuid);
         }
       } catch (err) {
@@ -481,15 +484,9 @@ export async function POST(
     })();
 
     // Only when someone asked the bot to forget: the people to drop from what it keeps in memory.
-    const forget = forgetNotice(forgetting);
-    // A bot server from before #505 knows some people by their email, so a Forget names them that way too
-    if (forget) {
-      for (const memory of sent) {
-        if (memory.sentAs === memory.userUuid || !forgetting.userUuids.has(memory.userUuid)) continue;
-        forget.userUuids = [...forget.userUuids, memory.sentAs];
-        forget.rows = [...forget.rows, ...forget.rows.filter((row) => row.userUuid === memory.userUuid).map((row) => ({ ...row, userUuid: memory.sentAs }))];
-      }
-    }
+    // A bot server from before #505 knows some of these people by the email it sent them under
+    const emails = new Map(sent.filter((memory) => memory.sentAs !== memory.userUuid).map((memory) => [memory.userUuid, String(memory.sentAs)]));
+    const forget = forgetNotice(forgetting, { savedIds: matchesSavedIds(request), emails });
     const forgetItems = await takeItemForgets(botId);
     return NextResponse.json(
       {

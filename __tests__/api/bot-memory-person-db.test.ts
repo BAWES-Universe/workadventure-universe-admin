@@ -18,6 +18,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { createBrick } from '@/lib/brick-create';
 import { memoryItemKey } from '@/lib/bot-memory-items';
 import { storedPlayerId } from '@/lib/player-id';
+import { passBotGate } from '@/lib/bot-files';
 import { forgetKeys, lockPeople, saveMemoryRow } from '@/lib/bot-memory-person';
 import { GET as listMine } from '@/app/api/bots/[id]/my-memory/route';
 import { POST as forgetMine } from '@/app/api/bots/[id]/my-memory/forget/route';
@@ -260,6 +261,40 @@ run('what a bot remembers about a person (real database)', () => {
     const ids = ((await read.json()) as { memories: { userUuid: string }[] }).memories.map((memory) => memory.userUuid);
     expect(ids).toContain(own);
     expect(ids).not.toContain(storedPlayerId(own));
+  });
+
+  it('keeps a Forget waiting for someone a bot server from before #505 only knows by email, and names them both ways as each needs', async () => {
+    const email = `wait-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const row = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: saved } });
+    const poll = async (headers: Record<string, string>) => {
+      const request = asBotServer(`/api/bots/${melodyId}/privacy`);
+      for (const [name, value] of Object.entries(headers)) request.headers.set(name, value);
+      return ((await (await privacy(request, params(melodyId))).json()) as { forget?: { userUuids: string[]; rows: { id: string; userUuid: string | null }[] } }).forget;
+    };
+    // The old one is not told: it would find nobody and report it done
+    expect((await poll({}))?.rows.some((one) => one.id === row.id) ?? false).toBe(false);
+    expect((await poll({ 'x-player-ids': 'saved' }))?.rows).toContainEqual({ id: row.id, userUuid: saved });
+    // On a save it sends under the email, it is told by the email, once, and nothing is written for them
+    const answer = await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: email, isGuest: true, memories: memoryOf() }] }), params(melodyId));
+    const forget = ((await answer.json()) as { forget: { userUuids: string[]; rows: { id: string; userUuid: string | null }[] } }).forget;
+    expect(forget.userUuids).toContain(email);
+    expect(forget.userUuids).not.toContain(saved);
+    expect(forget.rows.filter((one) => one.id === row.id)).toEqual([{ id: row.id, userUuid: email }]);
+    expect(await rows(melodyId, saved)).toBeNull();
+    await prisma.botMemoryForget.delete({ where: { id: row.id } });
+  });
+
+  it('moves files the release before kept under an email, and a row under it on a mood save', async () => {
+    const email = `file-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const file = await prisma.botFile.create({ data: { botId: melodyId, number: 9000, personRef: email, source: 'sent', kind: 'file', name: 'a.txt', chatKind: 'dm', chatRef: 'r', seenBy: ['guest-1', email] } });
+    await passBotGate({ botId: melodyId, chat: { kind: 'dm', ref: 'r' }, person: { signedIn: false, identifier: email, name: 'F' } }).catch(() => undefined);
+    expect(await prisma.botFile.findUnique({ where: { id: file.id }, select: { personRef: true, seenBy: true } })).toEqual({ personRef: saved, seenBy: ['guest-1', saved] });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf() } });
+    await save(asBotServer(`/api/bots/memory/${melodyId}`, { saveType: 'immediate', userUuid: email, emotions: { mood: 1 }, memories: [{ userUuid: email, isGuest: true, memories: memoryOf() }] }), params(melodyId));
+    for (let tries = 0; tries < 100 && (await rows(melodyId, email)); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await rows(melodyId, email)).toBeNull();
   });
 
   it('moves what the release before saved under an email while this one was going out, on the next save and chat', async () => {

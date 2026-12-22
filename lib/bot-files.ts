@@ -110,8 +110,24 @@ export async function resolvePerson(person: Person): Promise<Who> {
   return { userId: user && !user.isGuest ? user.id : null, personRef: identifier ? storedPlayerId(identifier) : null };
 }
 
+/**
+ * Files the release before #505 kept under their email while this one was going out move to the saved id, so they are
+ * still theirs to open and are dropped with a Forget. A failure only leaves them to the next call.
+ */
+async function adoptEarlierFiles(botId: string, identifier: string | null | undefined, personRef: string | null): Promise<void> {
+  const sentAs = identifier?.trim();
+  if (!sentAs || !personRef || sentAs === personRef) return;
+  try {
+    await prisma.$executeRaw`UPDATE "bot_files" SET "person_ref" = CASE WHEN "person_ref" = ${sentAs} THEN ${personRef} ELSE "person_ref" END, "seen_by" = array_replace("seen_by", ${sentAs}, ${personRef}) WHERE "bot_id" = ${botId} AND ("person_ref" = ${sentAs} OR ${sentAs} = ANY("seen_by"))`;
+  } catch (error) {
+    console.error('Error moving earlier files to the saved id:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 /** The same gate as artifacts: the bot exists, the person may use it this way, and the bot's chat telemetry switch. */
 export async function passBotGate(call: BotCall): Promise<{ hidden: boolean }> {
+  const identifier = call.person.identifier?.trim();
+  await adoptEarlierFiles(call.botId, identifier, identifier ? storedPlayerId(identifier) : null);
   const access = await checkBotAccess({
     botId: call.botId,
     action: call.chat.kind === 'dm' ? 'dm' : 'chat',
