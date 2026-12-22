@@ -9,20 +9,22 @@ jest.mock('@/lib/db', () => ({
     user: { findUnique: jest.fn() },
     worldMember: { findMany: jest.fn() },
     universe: { findMany: jest.fn() },
+    $transaction: jest.fn((reads: Promise<unknown>[]) => Promise.all(reads)),
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/system-user', () => ({
   hiddenSystemOwnerId: jest.fn().mockResolvedValue(null),
-  notSystemUniverse: () => ({}),
+  notSystemUniverse: (ownerId: string | null) => (ownerId ? { ownerId: { not: ownerId } } : {}),
   notSystemWorld: () => ({}),
 }));
 
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
+import { hiddenSystemOwnerId } from '@/lib/system-user';
 import { GET } from '@/app/api/me/people/[uuid]/places/route';
 
-const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
+const db = prisma as unknown as Record<string, Record<string, jest.Mock>> & { $transaction: jest.Mock };
 const session = getSessionUser as jest.Mock;
 
 const world = (id: string, name: string, isPublic = true, ownerId = 'them') => ({
@@ -90,5 +92,25 @@ describe('a person’s places', () => {
       { isPublic: false, ownerId: 'them', worlds: [{ id: 'hidden' }] },
     ]);
     expect((await places()).body.universes).toBe(2);
+  });
+
+  it('keeps the count to this person’s universes while System’s are hidden', async () => {
+    (hiddenSystemOwnerId as jest.Mock).mockResolvedValueOnce('system');
+    await places();
+    expect(db.universe.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({ where: { AND: [{ ownerId: 'them' }, { ownerId: { not: 'system' } }] } }),
+    );
+  });
+
+  it('reads both people’s memberships from one snapshot', async () => {
+    await places();
+    expect(db.$transaction).toHaveBeenLastCalledWith(expect.any(Array), { isolationLevel: 'RepeatableRead' });
+  });
+
+  it('looks the person up by the id as given, percent signs and all', async () => {
+    await GET(new NextRequest('http://localhost:3333/api/me/people/x/places'), {
+      params: Promise.resolve({ uuid: 'person%41' }),
+    });
+    expect(db.user.findUnique).toHaveBeenLastCalledWith(expect.objectContaining({ where: { uuid: 'person%41' } }));
   });
 });
