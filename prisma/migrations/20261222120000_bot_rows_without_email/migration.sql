@@ -1,7 +1,7 @@
 -- A signed-in person's email was their id on a Brick's saved chats, memory and files (#505). Moves what is saved to the guest
 -- id made from that address ("unverified-" and the first 32 hex of sha256, as app/api/room/access makes it). The routes and
 -- the bot server make the same id from the same address, so whoever found a record by their email still finds it, and a
--- Forget still names them. Nothing is deleted except a Forget that is now kept under the new id.
+-- Forget still names them. Nothing is deleted except a Forget of one thing that is now kept under the new id.
 BEGIN;
 
 -- Saves and Forgets made while this runs wait for it, so none can take a new id between the check and the move. Reads go on.
@@ -78,8 +78,11 @@ SET "created_at" = GREATEST(t."created_at", EXCLUDED."created_at"), "dropped_at"
 
 DELETE FROM "bot_memory_item_forgets" f USING "bot_email_ids" e WHERE f."user_uuid" = e."email";
 
--- A whole Forget still on its way to the bot server
-UPDATE "bot_memory_forgets" f SET "user_uuid" = e."id" FROM "bot_email_ids" e WHERE f."user_uuid" = e."email";
+-- A whole Forget still on its way to the bot server is kept under both ids: an older bot server knows the person by the email
+-- only, and would report one under the new id as done without dropping anybody. The email one goes once a bot server reports it.
+INSERT INTO "bot_memory_forgets" ("id", "bot_id", "user_uuid", "created_at", "reported_at")
+SELECT gen_random_uuid()::text, f."bot_id", e."id", f."created_at", f."reported_at"
+FROM "bot_memory_forgets" f JOIN "bot_email_ids" e ON f."user_uuid" = e."email";
 
 UPDATE "bot_files" f SET "person_ref" = e."id" FROM "bot_email_ids" e WHERE f."person_ref" = e."email";
 

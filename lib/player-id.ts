@@ -36,7 +36,8 @@ export const isMadeFromEmail = (id: string): boolean => id.startsWith('unverifie
  */
 export const earlierIdOf = (id: string): string | null => (id.startsWith('unverified-') ? `earlier-${id.slice('unverified-'.length)}` : null);
 export const isEarlierId = (id: string): boolean => id.startsWith('earlier-');
-export const currentIdOf = (id: string): string => (isEarlierId(id) ? `unverified-${id.slice('earlier-'.length)}` : id);
+// A second history row of one person carries its row number after the hash
+export const currentIdOf = (id: string): string => (isEarlierId(id) ? `unverified-${id.slice('earlier-'.length).split('-')[0]}` : id);
 
 /** Who is asking for what to forget: whether it matches saved ids, and the emails it sent in this very request, by saved id. */
 export interface BotServerAsker {

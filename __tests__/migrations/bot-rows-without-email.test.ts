@@ -64,11 +64,11 @@ run('bot rows without email ids', () => {
     await dropThrowaway(db);
   });
 
-  it('leaves no email as an id anywhere a Brick keeps things', async () => {
+  it('leaves no email as an id on anything a Brick keeps (a whole Forget still on its way waits under both)', async () => {
     const left = await rows(`
       SELECT id FROM (
         SELECT user_uuid AS id FROM bots_memory UNION ALL SELECT user_uuid FROM bots_conversations_recent
-        UNION ALL SELECT user_uuid FROM bot_memory_forgets UNION ALL SELECT user_uuid FROM bot_memory_item_forgets
+        UNION ALL SELECT user_uuid FROM bot_memory_item_forgets
         UNION ALL SELECT person_ref FROM bot_files UNION ALL SELECT unnest(seen_by) FROM bot_files
       ) x WHERE id ~ '^[^@]+@'`);
     expect(left).toEqual([]);
@@ -114,10 +114,7 @@ run('bot rows without email ids', () => {
       { user_uuid: ANA, item_key: 'k1', day: '11-02' },
       { user_uuid: ANA, item_key: 'k2', day: '11-03' },
     ]);
-    expect(await rows(`SELECT id, user_uuid FROM bot_memory_forgets ORDER BY id`)).toEqual([
-      { id: 'w1', user_uuid: ANA },
-      { id: 'w2', user_uuid: null },
-    ]);
+    expect(await rows(`SELECT user_uuid FROM bot_memory_forgets ORDER BY user_uuid NULLS LAST`)).toEqual([{ user_uuid: 'ana@example.com' }, { user_uuid: ANA }, { user_uuid: null }]);
   });
 
   it('moves who a file is from and who saw it, in the same order', async () => {

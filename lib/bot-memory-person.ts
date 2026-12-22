@@ -106,8 +106,9 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     // Taken once the lock is held: a Forget that waited for another one is not older than it
     const now = at ?? new Date();
     // Rows kept as history lose the thing too
-    const held = [...people, ...people.flatMap((userUuid) => earlierIdOf(userUuid) ?? [])];
-    const fresh = await tx.botsMemory.findMany({ where: { botId, userUuid: { in: held } }, select: { id: true, userUuid: true, memories: true } });
+    const history = people.flatMap((userUuid) => earlierIdOf(userUuid) ?? []);
+    const theirs = history.length === 0 ? { userUuid: { in: people } } : { OR: [{ userUuid: { in: people } }, ...history.map((id) => ({ userUuid: { startsWith: id } }))] };
+    const fresh = await tx.botsMemory.findMany({ where: { botId, ...theirs }, select: { id: true, userUuid: true, memories: true } });
     // With a time (a late report), a thing said after the Forget stays in the rows too; without one, every match goes
     const asked = new Map<string, Map<string, Date>>();
     for (const userUuid of people) {
@@ -222,8 +223,9 @@ export async function takeItemForgets(botId: string, asker: BotServerAsker): Pro
 
 /**
  * Memory rows and things forgotten that the release before #505 wrote under an email while this one was going out move to the
- * saved id, before anything is read or written for the Brick. Where both ids have a row, the newer one's parts win and what
- * only the other holds is kept, so an emotions-only save never hides what was remembered. A failure only leaves it to the next call.
+ * saved id, before anything is read or written for the Brick. Somebody with a whole Forget still on its way keeps no row.
+ * Where both ids have a row with memory, the newer is used and the older is kept as history; where only one has, it is kept
+ * with the newer mood, so an emotions-only save never hides what was remembered. A failure only leaves it to the next call.
  */
 export async function adoptEmailRows(botId: string): Promise<void> {
   try {
@@ -243,6 +245,12 @@ export async function adoptEmailRows(botId: string): Promise<void> {
         await tx.botMemoryItemForget.deleteMany({ where: { botId, userUuid: sentAs } });
         const late = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
         if (!late) continue;
+        // Forgotten, and the bot server has not reported it yet: what arrived under their email goes, and is not moved in
+        const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid: null }, { userUuid: { in: [sentAs, userUuid] } }] }, select: { id: true } });
+        if (waiting) {
+          await tx.botsMemory.deleteMany({ where: { botId, userUuid: { in: [sentAs, userUuid] } } });
+          continue;
+        }
         const kept = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } } });
         const userId = kept?.userId ?? late.userId ?? (await tx.user.findUnique({ where: { email: sentAs }, select: { id: true } }))?.id ?? null;
         const isGuest = userId ? false : late.isGuest;
@@ -251,6 +259,17 @@ export async function adoptEmailRows(botId: string): Promise<void> {
           continue;
         }
         const [newer, older] = late.updatedAt > kept.updatedAt ? [late, kept] : [kept, late];
+        if (newer.memories !== null && older.memories !== null) {
+          const history = earlierIdOf(userUuid)!;
+          const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
+          // The older one first: it may be the one that holds the id in use
+          await tx.botsMemory.update({ where: { id: older.id }, data: { userUuid: taken ? `${history}-${older.id}` : history, userId, isGuest, updatedAt: older.updatedAt } });
+          await tx.botsMemory.update({
+            where: { id: newer.id },
+            data: { userUuid, userId, isGuest, userName: newer.userName ?? older.userName, emotions: (newer.emotions ?? older.emotions ?? Prisma.DbNull) as Prisma.InputJsonValue, updatedAt: newer.updatedAt },
+          });
+          continue;
+        }
         await tx.botsMemory.update({
           where: { id: kept.id },
           data: {
