@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { storedPlayerId } from '@/lib/player-id';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
 
@@ -106,7 +107,7 @@ export interface Who {
 export async function resolvePerson(person: Person): Promise<Who> {
   const identifier = person.identifier?.trim() || null;
   const user = person.signedIn && identifier ? await findUserByIdentifier(identifier) : null;
-  return { userId: user && !user.isGuest ? user.id : null, personRef: identifier };
+  return { userId: user && !user.isGuest ? user.id : null, personRef: identifier ? storedPlayerId(identifier) : null };
 }
 
 /** The same gate as artifacts: the bot exists, the person may use it this way, and the bot's chat telemetry switch. */
@@ -290,7 +291,7 @@ export function peopleIds(ids: readonly (string | null | undefined)[]): string[]
 export function readersOf(who: Who, call: ForEveryoneHere): string[] | null {
   const others = call.others ?? [];
   if (others.length === 0 || others.length > MAX_PEOPLE_THERE) return null;
-  const ids = [who.personRef, ...others].map((id) => (typeof id === 'string' ? id.trim() : ''));
+  const ids = [who.personRef, ...others].map((id) => (typeof id === 'string' ? storedPlayerId(id.trim()) : ''));
   // Someone the bot server could not name (no id, or its one-character mark in place of one)
   if (ids.some((id) => id.length < 2 || id.length > MAX_PERSON_ID_LENGTH)) return null;
   return [...new Set(ids)];
@@ -381,7 +382,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
       chatKind: input.chat.kind,
       chatRef: input.chat.ref,
       // In a direct message nobody else is ever there, whatever was sent
-      seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]),
+      seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]).map(storedPlayerId),
       expiresAt: who.userId ? null : new Date(ctx.now.getTime() + limitsOf(ctx).guestDays * DAY_MS),
       createdAt: ctx.now,
     },

@@ -2,6 +2,7 @@ import { clearOwnerCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
+import { storedPlayerId } from '@/lib/player-id';
 import { memoryItemsOf, withoutForgotten, withoutItems, MEMORY_ITEM_KINDS, type ForgottenKey, type MemoryItem, type MemoryItemKind } from '@/lib/bot-memory-items';
 
 /**
@@ -13,14 +14,14 @@ import { memoryItemsOf, withoutForgotten, withoutItems, MEMORY_ITEM_KINDS, type 
 export interface Remembering {
   /** Their Orbit account. */
   userId: string;
-  /** The ids the bot server may have named them by: their uuid, and their email for sign-ins that name people by it. */
+  /** The ids they may be saved under: their account's, and the guest id a sign-in that could not be checked is saved under. */
   refs: string[];
 }
 
 export async function rememberingOf(userId: string): Promise<Remembering | null> {
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, uuid: true, email: true, isGuest: true } });
   if (!user || user.isGuest) return null;
-  return { userId: user.id, refs: [user.uuid, ...(user.email ? [user.email] : [])] };
+  return { userId: user.id, refs: [...new Set([user.uuid, storedPlayerId(user.uuid), ...(user.email ? [storedPlayerId(user.email)] : [])])] };
 }
 
 function rowsWhere(botId: string, who: Remembering): Prisma.BotsMemoryWhereInput {

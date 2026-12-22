@@ -55,3 +55,16 @@ describe('the browser', () => {
     expect(sent).toContain('Could not invite');
   });
 });
+
+describe('the other ways a credential is written', () => {
+  it('are caught, and a very long line costs no more than its length', () => {
+    const event = withoutCredentials({
+      message: ["authorization: 'BARESECRET'", JSON.stringify(JSON.stringify({ token: 'ESCAPEDSECRET' })), 'next=%2Fx%3Ftoken%3DENCODEDSECRET%26page%3D2'].join(' '),
+    });
+    for (const secret of ['BARESECRET', 'ESCAPEDSECRET', 'ENCODEDSECRET']) expect(event.message).not.toContain(secret);
+    expect(event.message).toContain('page%3D2');
+    const started = Date.now();
+    withoutCredentials({ a: 'a'.repeat(100_000), b: 'token'.repeat(20_000), c: '"token'.repeat(2_000), d: 'a@'.repeat(50_000) });
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+});

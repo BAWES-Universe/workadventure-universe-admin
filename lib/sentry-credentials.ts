@@ -9,16 +9,21 @@ const EMAIL_FILTERED = '[email]';
 /** The name of a header, field or query parameter whose value is a credential. */
 const SECRET_NAME = /authorization|cookie|password|secret|token|api[-_]?key|sec[-_]websocket[-_](key|protocol)/i;
 
-/** `token=…` in an address or a query string; `code` is the one-time code of a sign-in. */
-const SECRET_PARAM = /((?:^|[?&;#])(?:[\w.-]*(?:token|secret|password|api[-_]?key)[\w.-]*|code|key)=)[^&#;\s"']+/gi;
+/** `token=…` in an address or a query string, encoded or not; `code` is the one-time code of a sign-in. */
+const SECRET_PARAM =
+  /((?:^|[?&;#]|%3F|%26)(?:[\w.-]{0,64}(?:token|secret|password|api[-_]?key)[\w.-]{0,64}|code|key)(?:=|%3D))(?:(?!%26)[^&#;\s"'])+/gi;
 
 /** `"token":"…"` in a body that is kept as text. */
-const SECRET_JSON_FIELD = /("[\w.-]*(?:token|secret|password|api[-_]?key|authorization)"\s*:\s*")(?:[^"\\]|\\.)*/gi;
+const SECRET_JSON_FIELD = /("[\w.-]{0,64}(?:token|secret|password|api[-_]?key|authorization)[\w.-]{0,64}"\s*:\s*")(?:[^"\\]|\\.)*/gi;
+
+/** The same written another way: `authorization: 'value'`, `token="value"`, or JSON with its quotes escaped. */
+const SECRET_QUOTED =
+  /((?:authorization|cookie|password|secret|token|api[-_]?key)[\w.-]{0,64}\\{0,3}['"]?\s{0,8}[:=]\s{0,8}\\{0,3}['"])(?:[^'"\\]|\\(?!\\{0,3}['"]))+/gi;
 
 const BEARER = /\b(Bearer\s+)[\w.~+/=-]{8,}/g;
 
 /** An address needs a domain that ends in letters, so `package@1.2.3` is left alone. */
-const EMAIL = /[\w.+%-]+(?:@|%40)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+const EMAIL = /[\w.+%-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/g;
 
 /** How deep an event is read. What is deeper is not sent, rather than sent unread. */
 const MAX_DEPTH = 12;
@@ -27,6 +32,7 @@ export function withoutCredentialText(value: string): string {
   return value
     .replace(SECRET_PARAM, `$1${FILTERED}`)
     .replace(SECRET_JSON_FIELD, `$1${FILTERED}`)
+    .replace(SECRET_QUOTED, `$1${FILTERED}`)
     .replace(BEARER, `$1${FILTERED}`)
     .replace(EMAIL, EMAIL_FILTERED);
 }

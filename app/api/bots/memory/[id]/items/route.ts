@@ -5,6 +5,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { corsHeaders } from '@/lib/cors';
 import { forgetItemKey } from '@/lib/bot-memory-person';
 import { MEMORY_ITEM_KINDS } from '@/lib/bot-memory-items';
+import { storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -39,7 +40,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!parsed.success) return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues }, { status: 400, headers: corsHeaders(request) });
     const now = Date.now();
     const at = parsed.data.at === undefined ? undefined : new Date(Math.min(now, parsed.data.at));
-    await forgetItemKey(botId, parsed.data.userUuid, parsed.data.itemKey, parsed.data.kind, at);
+    await forgetItemKey(botId, storedPlayerId(parsed.data.userUuid), parsed.data.itemKey, parsed.data.kind, at);
     return NextResponse.json({ forgotten: true }, { headers: corsHeaders(request) });
   } catch (error: unknown) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') {

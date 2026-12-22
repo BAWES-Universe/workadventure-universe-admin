@@ -6,6 +6,7 @@ import { corsHeaders } from '@/lib/cors';
 import { saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
+import { storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -58,6 +59,7 @@ export async function GET(
     const rows = await prisma.botsMemory.findMany({
       where,
       orderBy: { updatedAt: 'desc' },
+      include: { user: { select: { uuid: true } } },
     });
 
     const restored = rows.map((row) => {
@@ -81,7 +83,11 @@ export async function GET(
     });
 
     // What a person forgot stays gone, also in a row that was restored with it still in (game #2003)
-    const memories = await withoutForgottenFor(botId, restored);
+    const kept = await withoutForgottenFor(botId, restored);
+    // An account whose own id is an email is saved under the guest id made from it (#505), but the bot server names that
+    // person by their own id in a direct message: hand it back to the bot server alone, so it finds what it saved
+    const named = new Map(rows.flatMap((row) => (row.user && storedPlayerId(row.user.uuid) === row.userUuid && row.user.uuid !== row.userUuid ? [[row.userUuid, row.user.uuid] as const] : [])));
+    const memories = isServiceToken ? kept.map((memory) => ({ ...memory, userUuid: named.get(memory.userUuid) ?? memory.userUuid })) : kept;
 
     return NextResponse.json(
       { memories },
@@ -180,9 +186,11 @@ export async function POST(
 
     // Process each memory entry
     // What a person forgot one thing at a time is taken out of what is saved (game #2003): the bot server may still hold it
+    // Saved under an id that is never their email (#505); `sentAs` finds their account
+    const sent = (Array.isArray(memories) ? memories : []).map((memory: any) => ({ ...memory, sentAs: memory.userUuid, userUuid: storedPlayerId(String(memory.userUuid)) }));
     const memoryEntries = await withoutForgottenFor(
       botId,
-      (Array.isArray(memories) ? memories : []).filter((memory: { userUuid?: unknown }) => !forgets(memory.userUuid)),
+      sent.filter((memory) => !forgets(memory.sentAs) && !forgets(memory.userUuid)),
     );
     
     // Process memories asynchronously (fire-and-forget pattern)
@@ -192,6 +200,7 @@ export async function POST(
         for (const memory of memoryEntries) {
           const {
             userUuid,      // REQUIRED - WorkAdventure UUID
+            sentAs,        // The id as the bot server sent it
             userId,        // Optional - User.id if authenticated
             userName,      // Optional - Display name
             isGuest,       // Optional - true if not authenticated
@@ -217,7 +226,7 @@ export async function POST(
           let finalIsGuest = true;
 
           // Check if userUuid looks like an email
-          const isEmail = userUuid.includes('@');
+          const isEmail = sentAs.includes('@');
 
           // Only try to match if user is logged in (isGuest = false) OR if userUuid is an email
           // (emails are always from authenticated users, even if isGuest flag is wrong)
@@ -228,7 +237,7 @@ export async function POST(
               if (isEmail) {
                 // OIDC case: Look up by email
                 user = await prisma.user.findUnique({
-                  where: { email: userUuid },
+                  where: { email: sentAs },
                   select: { id: true, uuid: true },
                 });
               } else {
@@ -247,7 +256,7 @@ export async function POST(
                 finalIsGuest = true;
                 if (process.env.NODE_ENV === 'development') {
                   if (isEmail) {
-                    console.warn(`User email ${userUuid} not found in database, treating as guest`);
+                    console.warn('User email not found in database, treating as guest');
                   } else {
                     console.warn(`User UUID ${userUuid} not found in database, treating as guest`);
                   }
@@ -255,7 +264,7 @@ export async function POST(
               }
             } catch (err) {
               // Database error during lookup - log but continue as guest
-              console.error(`Error looking up user (email/uuid: ${userUuid}):`, err);
+              console.error(`Error looking up user (${userUuid}):`, err);
               finalIsGuest = true;
             }
           } else {
@@ -287,7 +296,7 @@ export async function POST(
                 },
               },
               update: {
-                userId: finalUserId,
+                userId: finalUserId ?? undefined,
                 userName: userName || undefined,
                 isGuest: finalIsGuest,
                 memories: (clean as typeof memoryData) || undefined,
@@ -315,7 +324,8 @@ export async function POST(
         // Handle immediate emotion updates (if emotions provided directly)
         // IMPORTANT: Always store full memory data when provided, regardless of saveType
         // saveType is just metadata for logging/analytics, not a signal to skip storing full memory
-        if (saveType === 'immediate' && body.emotions && body.userUuid && !forgets(body.userUuid)) {
+        const storedUuid = body.userUuid ? storedPlayerId(String(body.userUuid)) : '';
+        if (saveType === 'immediate' && body.emotions && body.userUuid && !forgets(body.userUuid) && !forgets(storedUuid)) {
           // Try to match userUuid to User table
           let finalUserId: string | null = body.userId || null;
           let finalIsGuest = true;
@@ -351,15 +361,15 @@ export async function POST(
                 finalIsGuest = true;
                 if (process.env.NODE_ENV === 'development') {
                   if (isEmail) {
-                    console.warn(`User email ${body.userUuid} not found in database, treating as guest`);
+                    console.warn('User email not found in database, treating as guest');
                   } else {
-                    console.warn(`User UUID ${body.userUuid} not found in database, treating as guest`);
+                    console.warn(`User UUID ${storedUuid} not found in database, treating as guest`);
                   }
                 }
               }
             } catch (err) {
               // Database error during lookup - log but continue as guest
-              console.error(`Error looking up user (email/uuid: ${body.userUuid}):`, err);
+              console.error(`Error looking up user (${storedUuid}):`, err);
               finalIsGuest = true;
             }
           } else {
@@ -398,15 +408,15 @@ export async function POST(
             fullMemoryData = body.memories || body.memory || body.memoryData || null;
           }
 
-          fullMemoryData = (await withoutForgottenOne(botId, body.userUuid, fullMemoryData)) as typeof fullMemoryData;
+          fullMemoryData = (await withoutForgottenOne(botId, storedUuid, fullMemoryData)) as typeof fullMemoryData;
 
           // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
-          const savedNow = await saveMemoryRow(botId, body.userUuid, fullMemoryData, (tx, clean) =>
+          const savedNow = await saveMemoryRow(botId, storedUuid, fullMemoryData, (tx, clean) =>
             tx.botsMemory.upsert({
               where: {
                 botId_userUuid: {
                   botId: botId,
-                  userUuid: body.userUuid,
+                  userUuid: storedUuid,
                 },
               },
               update: {
@@ -414,7 +424,7 @@ export async function POST(
                 emotions: body.emotions,
                 // Always update full memory data when provided (regardless of saveType)
                 memories: clean !== null ? (clean as typeof fullMemoryData) : undefined,
-                userId: finalUserId,
+                userId: finalUserId ?? undefined,
                 userName: body.userName || undefined,
                 isGuest: finalIsGuest,
                 lastEmotionUpdate: new Date(),
@@ -422,7 +432,7 @@ export async function POST(
               },
               create: {
                 botId,
-                userUuid: body.userUuid,
+                userUuid: storedUuid,
                 userId: finalUserId,
                 userName: body.userName || null,
                 isGuest: finalIsGuest,
@@ -433,7 +443,7 @@ export async function POST(
               },
             }),
           );
-          if (savedNow !== null) written.push(body.userUuid);
+          if (savedNow !== null) written.push(storedUuid);
         }
       } catch (err) {
         // Log error but don't block response (fire-and-forget)

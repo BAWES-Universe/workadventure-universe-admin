@@ -4,6 +4,11 @@
 -- as app/api/room/access makes it). Nothing is deleted except a Forget that is now kept under the new id.
 BEGIN;
 
+-- Saves made while this runs wait for it, so none can take a new id between the check and the move. Reads go on. In the order
+-- a Forget writes them, so the two never wait on each other.
+LOCK TABLE "bot_memory_item_forgets", "bots_memory", "bot_memory_forgets", "bot_files", "bots_conversations_recent"
+  IN SHARE ROW EXCLUSIVE MODE;
+
 CREATE TEMPORARY TABLE "bot_email_ids" ("email" text PRIMARY KEY, "id" text NOT NULL, "user_id" text, "earlier_id" text NOT NULL);
 
 INSERT INTO "bot_email_ids" ("email", "id", "user_id", "earlier_id")
@@ -20,15 +25,17 @@ FROM (
   UNION SELECT "person_ref" FROM "bot_files"
   UNION SELECT unnest("seen_by") FROM "bot_files"
 ) e
-LEFT JOIN "users" u ON u."email" = e."email"
+-- The account with this address, or the one still named by it though its address has changed since
+LEFT JOIN LATERAL (
+  SELECT "id", "uuid" FROM "users" WHERE "email" = e."email" OR "uuid" = e."email" ORDER BY ("email" = e."email") DESC NULLS LAST LIMIT 1
+) u ON true
 WHERE e."email" ~ '^[^@[:space:]]+@[^@[:space:]]+$';
 
--- Only one chat per bot and person can be open. An open one saved under the email, where one is already open under the new id,
--- is closed where it started rather than lost.
+-- Only one chat per bot and person can be open, and one saved under an email will not be added to again: it is closed where
+-- it started, so it can never stand in the way of the next one
 UPDATE "bots_conversations_recent" c SET "ended_at" = c."started_at" + interval '1 millisecond'
 FROM "bot_email_ids" e
-WHERE c."user_uuid" = e."email" AND c."ended_at" = c."started_at"
-  AND EXISTS (SELECT 1 FROM "bots_conversations_recent" k WHERE k."bot_id" = c."bot_id" AND k."user_uuid" = e."id" AND k."ended_at" = k."started_at");
+WHERE c."user_uuid" = e."email" AND c."ended_at" = c."started_at";
 
 UPDATE "bots_conversations_recent" c SET "user_uuid" = e."id", "user_id" = COALESCE(c."user_id", e."user_id")
 FROM "bot_email_ids" e WHERE c."user_uuid" = e."email";

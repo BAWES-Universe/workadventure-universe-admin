@@ -17,6 +17,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { createBrick } from '@/lib/brick-create';
 import { memoryItemKey } from '@/lib/bot-memory-items';
+import { storedPlayerId } from '@/lib/player-id';
 import { forgetKeys, lockPeople, saveMemoryRow } from '@/lib/bot-memory-person';
 import { GET as listMine } from '@/app/api/bots/[id]/my-memory/route';
 import { POST as forgetMine } from '@/app/api/bots/[id]/my-memory/forget/route';
@@ -235,11 +236,37 @@ run('what a bot remembers about a person (real database)', () => {
     expect((await forgetByKey(asBotServer(`/api/bots/memory/${melodyId}/items`, { userUuid: people.sara.uuid, itemKey: id, kind: 'pref', at: 'x' }), params(melodyId))).status).toBe(400);
   });
 
+  it('never saves a person under their email, and still shows them what was saved under the guest id', async () => {
+    const email = `sara-${tag}@example.test`;
+    const guest = storedPlayerId(email);
+    // A bot server from before this sends the email; one from after sends the guest id
+    for (const userUuid of [email, guest]) {
+      await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid, isGuest: false, memories: memoryOf({ preferences: ['tea'] }) }] }), params(melodyId));
+      await new Promise((done) => setTimeout(done, 500));
+    }
+    expect(await prisma.botsMemory.count({ where: { botId: melodyId, userUuid: email } })).toBe(0);
+    // The save without an account leaves the row linked to hers
+    expect((await rows(melodyId, guest))?.userId).toBe(people.sara.id);
+    const listed = await listMine(as('sara', `/api/bots/${melodyId}/my-memory`), params(melodyId));
+    expect(JSON.stringify(await listed.json())).toContain('tea');
+  });
+
+  it('hands an account whose own id is an email back under it, to the bot server only, so a direct message still finds it', async () => {
+    const own = `old-${tag}@example.test`;
+    const user = await prisma.user.create({ data: { uuid: own, email: `new-${tag}@example.test`, name: 'Old', isGuest: false } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: storedPlayerId(own), userId: user.id, isGuest: false, memories: memoryOf() } });
+    const read = await readSaved(asBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
+    const ids = ((await read.json()) as { memories: { userUuid: string }[] }).memories.map((memory) => memory.userUuid);
+    expect(ids).toContain(own);
+    expect(ids).not.toContain(storedPlayerId(own));
+  });
+
   it('keeps the Forget for every name the bot server may know her by, not only for a row that holds the thing', async () => {
     const id = memoryItemKey('pref', null, COFFEE);
-    const email = `sara-${tag}@example.test`;
+    // The guest id a sign-in of hers that could not be checked is saved under
+    const email = storedPlayerId(`sara-${tag}@example.test`);
     expect((await forgetMine(as('sara', `/api/bots/${melodyId}/my-memory/forget`, { itemId: id }), params(melodyId))).status).toBe(200);
-    // Her email has no saved row, and the bot server may hold the thing under it: a save under it must not bring it back
+    // That id has no saved row, and the bot server may hold the thing under it: a save under it must not bring it back
     expect(await prisma.botMemoryItemForget.count({ where: { botId: melodyId, userUuid: email, itemKey: id } })).toBe(1);
     expect(await prisma.botMemoryItemForget.count({ where: { botId: melodyId, userUuid: people.sara.uuid, itemKey: id } })).toBe(1);
   });
@@ -288,8 +315,8 @@ run('what a bot remembers about a person (real database)', () => {
     const id = memoryItemKey('pref', null, COFFEE);
     await forgetMine(as('sara', `/api/bots/${melodyId}/my-memory/forget`, { itemId: id }), params(melodyId));
     const kept = await prisma.botMemoryItemForget.findMany({ where: { botId: melodyId } });
-    // Under each name the bot server may know her by: her id, and her email
-    expect(kept.map((row) => row.userUuid).sort()).toEqual([people.sara.uuid, `sara-${tag}@example.test`].sort());
+    // Under each name the bot server may know her by: her id, and the guest id made from her email. Never the email.
+    expect(kept.map((row) => row.userUuid).sort()).toEqual([people.sara.uuid, storedPlayerId(`sara-${tag}@example.test`)].sort());
     for (const row of kept) expect(row).toMatchObject({ itemKey: id, kind: 'pref', droppedAt: null });
     expect(JSON.stringify(kept)).not.toContain('coffee');
   });
@@ -419,8 +446,9 @@ run('what a bot remembers about a person (real database)', () => {
     expect(answer.status).toBe(200);
     expect(((await answer.json()) as { forgotten: number }).forgotten).toBe(0);
     expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: people.sara.uuid } })).toBe(1);
-    // By the email the bot server may name her by too
-    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: `sara-${tag}@example.test` } })).toBe(1);
+    // By the guest id the bot server may name her by too, and never by her email
+    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: storedPlayerId(`sara-${tag}@example.test`) } })).toBe(1);
+    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: { contains: '@' } } })).toBe(0);
     // Omar's list is untouched
     expect(await valuesOf('omar', melodyId)).toEqual(expect.arrayContaining(['Omar', 'jazz']));
   });
@@ -436,8 +464,8 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await valuesOf('omar', melodyId)).toEqual(expect.arrayContaining(['Omar', 'jazz']));
     // The bot server is told to drop her whole, as for a Forget a manager pressed, and her Brick is untouched
     expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: people.sara.uuid } })).toBe(1);
-    // Also by her email, which has no saved row, so what the bot server holds under it is dropped too
-    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: `sara-${tag}@example.test` } })).toBe(1);
+    // Also by the guest id made from her email, which has no saved row, so what the bot server holds under it is dropped too
+    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: storedPlayerId(`sara-${tag}@example.test`) } })).toBe(1);
     expect(await valuesOf('sara', saraBrick)).toContain(COFFEE);
     // A row restored afterwards is as empty as this one
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: people.sara.uuid, userId: people.sara.id, isGuest: false, memories: memoryOf() } });

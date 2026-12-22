@@ -22,19 +22,22 @@ run('bot rows without email ids', () => {
     await db.client.query(`
       INSERT INTO users (id, uuid, email, updated_at) VALUES
         ('u-ana', 'sub-ana', 'ana@example.com', now()),
-        ('u-bo', 'bo@example.com', 'bo@example.com', now());
+        ('u-bo', 'bo@example.com', 'bo@example.com', now()),
+        ('u-cy', 'cy@old.example.com', 'cy@new.example.com', now());
       INSERT INTO bots_memory (bot_id, user_uuid, user_id, memories, updated_at) VALUES
         ('b1', 'ana@example.com', 'u-ana', '{"n":1}', '2026-10-01'),
         ('b2', 'ana@example.com', NULL, '{"n":"older"}', '2026-10-01'),
         ('b2', 'sub-ana', 'u-ana', '{"n":"current"}', '2026-12-01'),
         ('b1', 'bo@example.com', 'u-bo', '{}', now()),
+        ('b3', 'cy@old.example.com', NULL, '{}', now()),
         ('b1', 'nobody@example.com', NULL, '{}', now()),
         ('b1', 'guest-1', NULL, '{}', now());
       INSERT INTO bots_conversations_recent (bot_id, user_uuid, messages, started_at, ended_at, message_count) VALUES
         ('b1', 'ana@example.com', '[]', '2026-10-01 10:00', '2026-10-01 10:00', 0),
         ('b1', 'sub-ana', '[]', '2026-12-01 10:00', '2026-12-01 10:00', 0),
         ('b1', NULL, '[]', now(), now(), 0),
-        ('b1', '@ana:matrix.example.com', '[]', '2026-10-02', '2026-10-03', 0);
+        ('b1', '@ana:matrix.example.com', '[]', '2026-10-02', '2026-10-03', 0),
+        ('b4', 'ana@example.com', '[]', '2026-10-05 10:00', '2026-10-05 10:00', 0);
       INSERT INTO bot_memory_item_forgets (id, bot_id, user_uuid, item_key, kind, created_at) VALUES
         ('f1', 'b1', 'ana@example.com', 'k1', 'fact', '2026-11-02'),
         ('f2', 'b1', 'sub-ana', 'k1', 'fact', '2026-11-01'),
@@ -80,11 +83,16 @@ run('bot rows without email ids', () => {
     expect(await rows(`SELECT user_uuid FROM bots_conversations_recent WHERE user_uuid LIKE '@%'`)).toEqual([{ user_uuid: '@ana:matrix.example.com' }]);
   });
 
-  it('keeps both chats, closing the older open one', async () => {
-    expect(await rows(`SELECT ended_at = started_at AS open, user_id FROM bots_conversations_recent WHERE user_uuid = 'sub-ana' ORDER BY started_at`)).toEqual([
-      { open: false, user_id: 'u-ana' },
-      { open: true, user_id: null },
+  it('keeps every chat, closing the ones that were open under an email', async () => {
+    expect(await rows(`SELECT bot_id, ended_at = started_at AS open, user_id FROM bots_conversations_recent WHERE user_uuid = 'sub-ana' ORDER BY started_at`)).toEqual([
+      { bot_id: 'b1', open: false, user_id: 'u-ana' },
+      { bot_id: 'b4', open: false, user_id: 'u-ana' },
+      { bot_id: 'b1', open: true, user_id: null },
     ]);
+  });
+
+  it('still knows whose a row is when the account is named by an address it no longer uses', async () => {
+    expect(await rows(`SELECT user_uuid, user_id FROM bots_memory WHERE bot_id = 'b3'`)).toEqual([{ user_uuid: `unverified-${hex('cy@old.example.com')}`, user_id: 'u-cy' }]);
   });
 
   it('keeps every Forget, the newer where both ids had one', async () => {
