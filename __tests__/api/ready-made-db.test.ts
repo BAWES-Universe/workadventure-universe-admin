@@ -978,7 +978,9 @@ run('ready-made apps through the adapter, in a real database', () => {
         expect((await useIt({ serverId })).status).toBe(200);
         const held = await useIt({ serverId });
         expect(held.status).toBe(200);
-        expect(await held.json()).toEqual({ ok: false, data: { error: expect.stringContaining('Nothing was done'), stopped: true } });
+        // The person's own limit: the options are in the person's notice, and the Brick is told not to repeat them
+        expect(await held.json()).toEqual({ ok: false, data: { error: expect.stringMatching(/^Nothing ran\. A separate notice shows the person their options\./), stopped: true } });
+        expect(await prisma.usageWait.count({ where: { personId: sara, product: 'apps' } })).toBe(1);
         expect(adapter.use).toHaveBeenCalledTimes(2);
         expect(await paidUses()).toBe(2);
       });
