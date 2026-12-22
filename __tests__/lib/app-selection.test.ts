@@ -149,3 +149,11 @@ it('records a shared account refusal without replaying a tool or treating a temp
   expect(await providerPause()).not.toBeNull();
   expect(fetchImpl).toHaveBeenCalledTimes(2);
 });
+
+it('keeps both accounts of the person’s own in use until they pick one', async () => {
+  own.connection.signInLostAt = null;
+  (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([own, grant('second')]);
+  expect((await card()).choices.map((one) => [one.selected, one.canChoose])).toEqual([[true, true], [true, true]]);
+  expect(await pickConnection('owner', await choice('second'))).toBe(true);
+  expect((await card()).choices.map((one) => one.selected)).toEqual([false, true]);
+});
