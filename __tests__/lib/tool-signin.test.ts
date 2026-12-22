@@ -88,7 +88,7 @@ describe('the words when a key app is mixed with the bot’s own connections', (
   it('tells a key app to be replaced in Apps, and the key connection as before, without calling the key app this bot’s', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }, { ...at(T2.toISOString()), id: 'y', name: 'Stripe', kind: 'direct' }]), () => '12:54 PM');
     expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this Brick’s API key at 12:54 PM. Tap to open this Brick’s apps page, remove it there and add it again with a new key. Stripe stopped accepting your key: in the game, open Chat, then Bricks, then Apps, and tap Replace key.');
-    expect(words.body).not.toMatch(/Stripe stopped accepting this bot/);
+    expect(words.body).not.toMatch(/Stripe stopped accepting this (bot|Brick)/);
   });
 
   it('keeps the sign-in words for the ones to reconnect and sends the key app to Apps', () => {

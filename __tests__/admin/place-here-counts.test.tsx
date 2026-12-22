@@ -27,7 +27,7 @@ describe('The place hero', () => {
 
   it('says nothing about bots when there are none', () => {
     render(<PlaceHero kind="world" title="BAWES World" context={null} stats={[]} here={{ ...busy, bots: 0 }} actions={null} />);
-    expect(screen.getByTestId('place-hero').textContent).not.toMatch(/bot/);
+    expect(screen.getByTestId('place-hero').textContent).not.toMatch(/bot|brick/i);
   });
 });
 
@@ -47,6 +47,6 @@ describe('A room row', () => {
   it('reads as before when no bots are in', () => {
     const { container } = render(<RoomRows rooms={[row({ count: 3, bots: 0, people: [face('Sara')], youAreHere: true })]} />);
     expect(container.textContent).toContain('3 here');
-    expect(container.textContent).not.toMatch(/bot/);
+    expect(container.textContent).not.toMatch(/bot|brick/i);
   });
 });
