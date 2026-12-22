@@ -1,5 +1,5 @@
 import type { Prisma } from '@prisma/client';
-import { recordPublish } from './record';
+import { recordPublish, validZone } from './record';
 
 /**
  * What the owner's own actions on an artifact write to the daily publishing record. Each is called in the transaction that
@@ -11,7 +11,12 @@ export interface Maker {
   userId: string;
   artifactId: string;
   now: Date;
+  /** The person's IANA zone, as the game sent it: the day counts where they are. */
+  timeZone?: string;
 }
+
+// A zone nobody knows is left out, so it can never stop a publish: the saved one applies.
+const zoneOf = ({ timeZone }: Maker) => (timeZone && validZone(timeZone) ? timeZone : undefined);
 
 /**
  * Has this version been out before? Its own publish time says so, and so does the one a restore brought it back from
@@ -47,6 +52,7 @@ export async function recordLinkEvent(
     trigger: 'person',
     previouslyPublished: event.previouslyPublished ?? false,
     succeededAt: maker.now,
+    timeZone: zoneOf(maker),
   });
 }
 
@@ -69,6 +75,7 @@ export async function recordTeamCopy(
     trigger: 'person',
     previouslyPublished: await wasPublished(tx, maker.artifactId, copy.sourceVersion),
     succeededAt: maker.now,
+    timeZone: zoneOf(maker),
   });
   return { dayEarned: recorded.dayEarned, localDate: recorded.localDate };
 }

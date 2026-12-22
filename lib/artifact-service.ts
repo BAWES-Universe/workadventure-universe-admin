@@ -1033,6 +1033,8 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
 export interface PublishInput {
   /** The version to publish: the one the owner was looking at when they pressed Publish. The latest when left out. */
   version?: number | null;
+  /** The owner's IANA zone, for the daily publishing record. */
+  timeZone?: string;
 }
 
 /**
@@ -1054,7 +1056,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
     const row = await findVersion(artifact, input.version ?? artifact.latestVersion);
     // The daily publishing record of this publish, written with it; what was out before is read before the write moves it
     const record = async (tx: Prisma.TransactionClient, previouslyPublished: boolean) => {
-      if (viewer.person.signedIn && who.userId) await recordLinkEvent(tx, { userId: who.userId, artifactId: artifact.id, now }, { action: 'publish', version: row.number, previouslyPublished });
+      if (viewer.person.signedIn && who.userId) await recordLinkEvent(tx, { userId: who.userId, artifactId: artifact.id, now, timeZone: input.timeZone }, { action: 'publish', version: row.number, previouslyPublished });
     };
     // An older link that showed every change handed out direct file addresses for every version. Publishing ends that, so those
     // addresses stop opening in the same step that publishes (the files move, as when it is unpublished)

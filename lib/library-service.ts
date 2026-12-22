@@ -441,6 +441,8 @@ export interface AddInput {
   version?: number | null;
   /** Put it on this shelf as it is added: needs Organize. */
   shelfId?: string | null;
+  /** The person's IANA zone, for the daily publishing record. */
+  timeZone?: string;
 }
 
 /**
@@ -525,7 +527,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           },
           include: { ...ITEM_INCLUDE, versions: true },
         });
-        day = await recordTeamCopy(tx, { userId: who.id, artifactId: source.id, now }, { teamId: input.universeId, teamCopyId: itemId, teamCopyVersion: 1, sourceVersion: row.number });
+        day = await recordTeamCopy(tx, { userId: who.id, artifactId: source.id, now, timeZone: input.timeZone }, { teamId: input.universeId, teamCopyId: itemId, teamCopyVersion: 1, sourceVersion: row.number });
         return item;
       }),
       { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(input.universeId, fileKey)) },
@@ -562,6 +564,8 @@ export interface UpdateInput {
    * update is made only if that is still the latest, so what is confirmed is the exact change that was previewed.
    */
   teamVersion?: number | null;
+  /** The person's IANA zone, for the daily publishing record. */
+  timeZone?: string;
 }
 
 /**
@@ -617,7 +621,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           mediaKeys: media.files.map((file) => file.key),
         },
       });
-      const day = await recordTeamCopy(tx, { userId: who.id, artifactId: source.id, now }, { teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next, sourceVersion: row.number });
+      const day = await recordTeamCopy(tx, { userId: who.id, artifactId: source.id, now, timeZone: input.timeZone }, { teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next, sourceVersion: row.number });
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
       return { version, day, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
     }),

@@ -2146,6 +2146,17 @@ run('the team Library (real database)', () => {
       expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('owner'), name: `Route ${tag}` })).status).toBe(200);
     });
 
+    test('add and update record the zone the game sends, so the day is the person’s own', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const person = personOf('maker');
+      const added = await call(addRoute, { universeId: universes.a, person, artifactId: source.id, version: 1, timeZone: 'Pacific/Kiritimati' });
+      expect(added.status).toBe(200);
+      const itemId = (added.body.item as { id: string }).id;
+      expect((await call(updateRoute, { person, version: 2, timeZone: 'Pacific/Midway' }, { id: itemId })).status).toBe(200);
+      const rows = await prisma.dailyPublication.findMany({ where: { artifactId: source.id }, orderBy: { teamCopyVersion: 'asc' } });
+      expect(rows.map((row) => row.timeZone)).toEqual(['Pacific/Kiritimati', 'Pacific/Midway']);
+    });
+
     test('the check route: 401 without the token, 400 for a shape that does not fit, and the same answers as the service', async () => {
       const source = await makeArtifact('maker', { versions: 2 });
       const body = { universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 };
