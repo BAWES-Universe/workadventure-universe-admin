@@ -659,7 +659,7 @@ describe('deleting a bot, room, world or universe', () => {
 
   it('removes what is kept by their ids in the same transaction as the delete', async () => {
     db.bot.findMany.mockResolvedValue([{ id: 'bot-1' }, { id: 'bot-2' }]);
-    db.$transaction.mockImplementation(async (steps: unknown[]) => steps.map((_, index) => (index === 2 ? 'removed' : { count: 1 })));
+    db.$transaction.mockImplementation(async (steps: unknown[]) => steps.map((_, index) => (index === 3 ? 'removed' : { count: 1 })));
     expect(await deleteWithBotData({ room: { worldId: 'w1' } }, remove as never)).toBe('removed');
     const where = { where: { botId: { in: ['bot-1', 'bot-2'] } } };
     expect(db.botsConversation.deleteMany).toHaveBeenCalledWith(where);
@@ -668,7 +668,7 @@ describe('deleting a bot, room, world or universe', () => {
     expect(db.botMemoryItemForget.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMetric.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsTestResult.deleteMany).toHaveBeenCalledWith(where);
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(9);
+    expect(db.$transaction.mock.calls[0][0]).toHaveLength(10);
   });
 
   it('takes nothing if the delete cannot happen', async () => {

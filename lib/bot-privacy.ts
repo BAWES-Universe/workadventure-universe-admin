@@ -93,11 +93,32 @@ export async function hiddenBotIds(): Promise<string[]> {
 }
 
 /**
+ * Held while bots are deleted with their files: of two that share a stored file and are deleted at the same moment, the
+ * second then sees the first one's rows gone and queues the file. One lock for all of them: a lock per file could run a
+ * large delete out of Postgres's lock table. Taken before any bot's row, so two deletes never wait on each other.
+ */
+export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0))`;
+
+/**
+ * The stored files people sent these bots that nobody else still has, so they can leave the uploader with the bots:
+ * sent in a direct message, named by nobody's list of what was shared in a nearby chat (game #1424), and in no row that
+ * stays. A file sent in a nearby chat was seen by the others there, so it stays.
+ */
+export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
+  const ids = Prisma.join(botIds);
+  return Prisma.sql`FROM "bot_files" f
+    WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM "nearby_shared_items" n WHERE n."file_id" = f."bucket" || '/' || f."file_id")
+      AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id"
+        AND (o."bot_id" NOT IN (${ids}) OR o."chat_kind" <> 'dm'))`;
+}
+
+/**
  * Delete a bot, or a room, world or universe that holds bots, together with what is kept for those bots by their id (#512):
  * transcripts, memory, Forget marks, metrics and test results. None of it is tied to the bot row, so deleting only the bot
  * would leave it for good, with nothing to show it or say it was hidden. The database takes a bot's file rows with the bot,
- * so the files people sent it are first written to the list the bot server takes out of the uploader from, unless a bot
- * that stays still opens the same stored file. All of it goes in the same transaction as the delete.
+ * so the files people sent it that nobody else still has (see filesOnlyTheseBotsHold) are first written to the list the bot
+ * server takes out of the uploader from. All of it goes in the same transaction as the delete.
  *
  * `botsWhere` picks the bots that go with it, `remove` is the delete itself.
  *
@@ -113,12 +134,11 @@ export async function deleteWithBotData<T>(botsWhere: Prisma.BotWhereInput, remo
   const ids = bots.map((bot) => bot.id);
   const botIdIn = { botId: { in: ids } };
   const results = await prisma.$transaction([
-    // Held first: this waits for any save that holds a bot's row (botStands), so what that save wrote is there to delete
+    prisma.$executeRaw(BOT_FILES_DELETE_LOCK),
+    // Then the bots: this waits for any save that holds a bot's row (botStands), so what that save wrote is there to delete
     prisma.$queryRaw`SELECT 1 FROM "bots" WHERE "id" IN (${Prisma.join(ids)}) FOR UPDATE`,
     prisma.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
-      SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" FROM "bot_files" f
-      WHERE f."bot_id" IN (${Prisma.join(ids)}) AND f."source" = 'person' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id" AND o."bot_id" NOT IN (${Prisma.join(ids)}))
+      SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" ${filesOnlyTheseBotsHold(ids)}
       ON CONFLICT DO NOTHING`,
     remove(),
     prisma.botsConversation.deleteMany({ where: botIdIn }),
@@ -128,7 +148,7 @@ export async function deleteWithBotData<T>(botsWhere: Prisma.BotWhereInput, remo
     prisma.botsMetric.deleteMany({ where: botIdIn }),
     prisma.botsTestResult.deleteMany({ where: botIdIn }),
   ]);
-  return results[2] as T;
+  return results[3] as T;
 }
 
 /** What a hidden bot may still tell a human: how many people it remembers and when that last changed. No text, no names. */

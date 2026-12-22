@@ -69,9 +69,11 @@ async function rowsOf(botId: string): Promise<number[]> {
 
 const NOTHING = [0, 0, 0, 0, 0, 0];
 
-async function file(botId: string, fileId: string, source = 'person') {
-  await prisma.botFile.create({ data: { botId, number: ++fileNumber, source, kind: 'document', name: 'notes.txt', chatKind: 'dm', chatRef: 'dm-1', bucket: 'chat', fileId } });
+async function file(botId: string, fileId: string, source = 'person', chatKind = 'dm') {
+  await prisma.botFile.create({ data: { botId, number: ++fileNumber, source, kind: 'document', name: 'notes.txt', chatKind, chatRef: `${chatKind}-1`, bucket: 'chat', fileId } });
 }
+
+const queuedFor = async (botIds: string[]) => (await prisma.botFileRemoval.findMany({ where: { botId: { in: botIds } } })).map((row) => row.fileId);
 
 async function save(botId: string, userUuid: string) {
   const response = await saveMemory(request(SERVICE_TOKEN, `/api/bots/memory/${botId}`, 'POST', { memories: [{ userUuid, isGuest: true, memories: { personalInfo: { name: userUuid } } }] }), params(botId));
@@ -145,6 +147,53 @@ run('bot data goes for good (real database)', () => {
 
     expect((await prisma.botFileRemoval.findMany({ where: { botId: gone } })).map((row) => row.fileId)).toEqual([only]);
     await prisma.botFileRemoval.deleteMany({ where: { botId: gone } });
+  });
+
+  it('keeps a file others may still have: one from a nearby chat, or one in somebody\'s list of shared things', async () => {
+    const gone = await newBot();
+    const sent = `direct-${randomUUID()}`;
+    const nearby = `nearby-${randomUUID()}`;
+    const both = `both-${randomUUID()}`;
+    const listed = `listed-${randomUUID()}`;
+    await file(gone, sent);
+    await file(gone, nearby, 'person', 'nearby');
+    await file(gone, both);
+    await file(gone, both, 'person', 'nearby');
+    await file(gone, listed);
+    const someone = await prisma.user.create({ data: { uuid: randomUUID() } });
+    await prisma.nearbySharedItem.create({ data: { userId: someone.id, itemKey: listed, kind: 'file', name: 'notes.txt', fileId: `chat/${listed}`, senderName: 'Ann', sentAt: new Date() } });
+
+    await deleteWithBotData({ id: gone }, () => prisma.bot.deleteMany({ where: { id: gone } }));
+
+    expect(await queuedFor([gone])).toEqual([sent]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: gone } });
+    await prisma.user.delete({ where: { id: someone.id } });
+  });
+
+  it('asks for a file two bots share to leave when both are deleted at the same moment', async () => {
+    const one = await newBot();
+    const two = await newBot();
+    const shared = `pair-${randomUUID()}`;
+    await file(one, shared);
+    await file(two, shared);
+    let holding!: () => void;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (holding = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    // Both rows are held, as saves would hold them, so the two deletes start together when they are let go
+    const holder = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "bots" WHERE "id" IN (${one}, ${two}) FOR KEY SHARE`;
+      holding();
+      await released;
+    });
+    await held;
+    const deleting = [one, two].map((id) => deleteWithBotData({ id }, () => prisma.bot.deleteMany({ where: { id } })));
+    await settle();
+    release();
+    await Promise.all([holder, ...deleting]);
+
+    expect(await queuedFor([one, two])).toEqual([shared]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: { in: [one, two] } } });
   });
 
   it('takes the data of every bot in a deleted world', async () => {
@@ -243,6 +292,8 @@ run('bot data goes for good (real database)', () => {
 
   it('leaves one Forget of everyone per bot when all memory is deleted, and none for a bot that is gone', async () => {
     const botId = await newBot();
+    // Nothing saved yet: the bot server may still hold someone
+    const unsaved = await newBot();
     await remember(botId, 'ann');
     await remember(botId, 'bo');
     const orphan = randomUUID();
@@ -252,7 +303,8 @@ run('bot data goes for good (real database)', () => {
     await clean('deleteAll=true');
 
     expect(await prisma.botsMemory.count({ where: { botId: { in: [botId, orphan] } } })).toBe(0);
-    expect((await prisma.botMemoryForget.findMany({ where: { botId: { in: [botId, orphan] } } })).map((row) => [row.botId, row.userUuid])).toEqual([[botId, null]]);
+    const forgets = await prisma.botMemoryForget.findMany({ where: { botId: { in: [botId, unsaved, orphan] } } });
+    expect(forgets.map((row) => [row.botId, row.userUuid]).sort()).toEqual([[botId, null], [unsaved, null]].sort());
   });
 
   it('hands a large clean-up to the bot server in reports it can acknowledge', async () => {

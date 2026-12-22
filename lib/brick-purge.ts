@@ -5,6 +5,7 @@ import { computerTimeInBooks, providerFor } from '@/lib/computer';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { coldHoldKey, coldProofPendingKey, deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
+import { BOT_FILES_DELETE_LOCK, filesOnlyTheseBotsHold } from '@/lib/bot-privacy';
 import { clearBrickRefusals, KeyMoved, lockKeysOfRun, whileKeyMoves } from '@/lib/ai-key-refusals';
 
 /**
@@ -67,6 +68,8 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       // Alone against every save a bot server makes for this Brick: one that began first is finished before this goes on (and its rows are
       // deleted below), one that comes after waits for the marker written below and then finds it
       await lockPurgeAlone(tx, id);
+      // Alone against a bot delete that shares a stored file with this Brick
+      await tx.$executeRaw(BOT_FILES_DELETE_LOCK);
       // A key edit takes its key's row and then its Bricks' rows: the keys holding this Brick's run are taken first, before the Brick's row goes below,
       // in the same order, so a purge and an edit of its key never wait on each other
       const owner = (await tx.bot.findFirst({ where, select: { ownerId: true } }))?.ownerId ?? undefined;
@@ -78,7 +81,7 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       // while it is read: a machine asked for at this moment either has its mark written before it (and is looked for) or finds the row gone and makes none
       await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${id} FOR UPDATE`;
       const computer = await tx.brickComputer.findUnique({ where: { botId: id }, select: { provider: true, providerRef: true, machine: true, makeTriedAt: true } });
-      const sent = await tx.botFile.findMany({ where: { botId: id, source: 'person', bucket: { not: null }, fileId: { not: null } }, select: { bucket: true, fileId: true } });
+      const sent = await tx.$queryRaw<{ bucket: string; fileId: string }[]>`SELECT f."bucket", f."file_id" AS "fileId" ${filesOnlyTheseBotsHold([id])}`;
       // The delete itself decides: a Brick Undo took back at this moment is not touched (nothing below runs for it)
       const { count } = await tx.bot.deleteMany({ where });
       if (count === 0) return false;
@@ -109,9 +112,9 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       await tx.computerJobFile.updateMany({ where: botId, data: { makerName: DELETED_MAKER_NAME, jobTitle: DELETED_JOB_TITLE } });
       await tx.ownedResult.updateMany({ where: { makerBotId: id }, data: { makerName: DELETED_MAKER_NAME } });
       await tx.codeJob.updateMany({ where: botId, data: { result: Prisma.DbNull } });
-      // Files people sent it are taken out of the uploader by the bot server, from the list that already exists for it (a restart never forgets one)
+      // Files people sent it that nobody else has are taken out of the uploader by the bot server, from the list that already exists for it (a restart never forgets one)
       if (sent.length > 0) {
-        await tx.botFileRemoval.createMany({ data: sent.map((file) => ({ botId: id, bucket: file.bucket as string, fileId: file.fileId as string })), skipDuplicates: true });
+        await tx.botFileRemoval.createMany({ data: sent.map((file) => ({ botId: id, ...file })), skipDuplicates: true });
       }
       // What is left outside Orbit. A computer record means a machine may exist (also one made and never written down) and a saved copy may be in the bucket;
       // a save under way (its row is written before it starts) means a copy may land whatever the record says

@@ -56,8 +56,9 @@ export async function DELETE(request: NextRequest) {
 
     // The bot server holds these people in memory and would save them back, so each delete leaves a Forget for it (#511), as a
     // manager's Forget does: saves skip them until it reports it dropped them. Deleting and saying which rows went is one step, so
-    // no row is deleted without its Forget. "Delete all" also holds back every write to the table until it is done: a save that
-    // arrives meanwhile lands afterwards, sees the Forget and takes its row out again.
+    // no row is deleted without its Forget. "Delete all" leaves one for every bot, also one with nothing saved yet (the bot server
+    // may hold someone it has not saved), and holds back every write to the table until it is done: a save that arrives
+    // meanwhile lands afterwards, sees the Forget and takes its row out again.
     const { deletedCount, botsAffected } = await prisma.$transaction(
       async (tx) => {
         if (!cutoff) await tx.$executeRaw`LOCK TABLE "bots_memory" IN EXCLUSIVE MODE`;
@@ -66,7 +67,7 @@ export async function DELETE(request: NextRequest) {
           : await tx.$queryRaw<{ bot_id: string; user_uuid: string }[]>`DELETE FROM "bots_memory" RETURNING "bot_id", "user_uuid"`;
         const botIds = [...new Set(gone.map((row) => row.bot_id))];
         // A row left over from a deleted bot needs no Forget: nothing holds it
-        const standing = new Set((await tx.bot.findMany({ where: { id: { in: botIds } }, select: { id: true } })).map((bot) => bot.id));
+        const standing = new Set((await tx.bot.findMany({ where: deleteAll ? {} : { id: { in: botIds } }, select: { id: true } })).map((bot) => bot.id));
         const forgets = deleteAll
           ? [...standing].map((botId) => ({ botId, userUuid: null }))
           : gone.filter((row) => standing.has(row.bot_id)).map((row) => ({ botId: row.bot_id, userUuid: row.user_uuid }));
