@@ -159,6 +159,7 @@ export default function CheckApp() {
           {card ? <div><strong>{entry.name}</strong><p dir="ltr">{entry.address}</p></div> : <>
             <label className="block">App name<Input value={entry.name} disabled={busy || entry.listed} onChange={(e) => setEntry({ ...entry, name: e.target.value })} /></label>
             <label className="block">Full address<Input dir="ltr" type="url" value={entry.address} disabled={busy || entry.listed} onChange={(e) => setEntry({ ...entry, address: e.target.value })} /></label>
+            {!entry.listed && <p className="text-sm text-muted-foreground">Paste its MCP link, like Firecrawl</p>}
             {entry.address && <p dir="ltr" className="break-all font-mono text-sm">{entry.address}</p>}
           </>}
           {site && <p>Address site <strong dir="ltr">{site}</strong></p>}
