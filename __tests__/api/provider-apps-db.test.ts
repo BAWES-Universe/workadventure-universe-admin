@@ -585,64 +585,17 @@ run('every App the provider lists, in a real database', () => {
       mockLinkTest.mockReset();
     });
     const add = (body: Record<string, unknown>) => addAppRoute(request('/api/me/apps', { method: 'POST', body: { name: 'Mine', serverUrl: 'https://mcp.example.com/mcp', authType: 'none', ...body } }));
-    const failing = (error: string, status?: number) => mockLinkTest.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error, ...(status ? { status } : {}) });
 
-    it('answers 422 { error, message } with the plain words for each way it can fail, and saves nothing', async () => {
-      const cases: [string, string, number | undefined, string][] = [
-        [NOT_AN_MCP_SERVER.website, 'website', undefined, 'That’s a website, not an MCP server URL.'],
-        [NOT_AN_MCP_SERVER.notReached, 'not_reached', undefined, 'We couldn’t reach this MCP server. Check the URL is complete.'],
-        ['Connection timed out after 10 seconds', 'not_reached', undefined, 'We couldn’t reach this MCP server. Check the URL is complete.'],
-        [NOT_AN_MCP_SERVER.notMcp, 'not_mcp', undefined, 'This address answered, but it isn’t an MCP server.'],
-        ['Initialize failed: HTTP 401: Unauthorized', 'needs_key', 401, 'This MCP server needs a key. Add its key and try again.'],
-        ['Server URL points to an internal or private address', 'private_address', undefined, 'That address is on a private network, so it can’t be used.'],
-        ['Initialize failed: HTTP 500: Server Error — oops-secret', 'not_working', 500, 'We couldn’t use this MCP server. Check the URL and try again.'],
-      ];
-      for (const [found, code, status, words] of cases) {
-        failing(found, status);
-        const response = await add({ check: true });
-        expect(response.status).toBe(422);
-        const body = await response.json();
-        expect(body).toEqual({ error: code, message: words });
-        // What the server said is never passed on
-        expect(JSON.stringify(body)).not.toContain('oops-secret');
+    it('saves nothing and tries no address from here: every new App goes to the owner\'s review card first', async () => {
+      for (const body of [{}, { check: true }, { check: true, authType: 'bearer', authConfig: 'tok-123' }, { authType: 'oauth' }]) {
+        const response = await add(body);
+        expect(response.status).toBe(409);
+        const answer = await response.json();
+        expect(answer).toEqual({ error: 'Check this connection first.', check: '/apps/check' });
+        expect(JSON.stringify(answer)).not.toContain('tok-123');
       }
+      expect(mockLinkTest).not.toHaveBeenCalled();
       expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
-    });
-
-    it('says the key was not accepted when one was given, and the key is sent encrypted to the check, never as typed', async () => {
-      failing('Initialize failed: HTTP 403: Forbidden', 403);
-      const response = await add({ check: true, authType: 'bearer', authConfig: 'tok-123' });
-      expect(await response.json()).toMatchObject({ error: 'key_refused' });
-      const sent = mockLinkTest.mock.calls[0][0] as { authConfig: string };
-      expect(sent.authConfig).not.toContain('tok-123');
-    });
-
-    it('saves it when the check works, and when the check is not asked for, or the sign-in is through the browser', async () => {
-      mockLinkTest.mockResolvedValue({ success: true, toolCount: 1, toolNames: ['a'] });
-      expect((await add({ check: true })).status).toBe(201);
-      mockLinkTest.mockClear();
-      failing(NOT_AN_MCP_SERVER.website);
-      expect((await add({ name: 'No check' })).status).toBe(201);
-      expect((await add({ name: 'Oauth', check: true, authType: 'oauth' })).status).toBe(201);
-      expect(mockLinkTest).not.toHaveBeenCalled();
-      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(3);
-    });
-
-    it('answers a repeat of a request that made the App with that App, without trying the link again (which may not answer now)', async () => {
-      mockLinkTest.mockResolvedValue({ success: true, toolCount: 1, toolNames: ['a'] });
-      const first = await add({ check: true, requestKey: `rk-${tag}` });
-      expect(first.status).toBe(201);
-      const made = await first.json();
-      mockLinkTest.mockClear();
-      failing(NOT_AN_MCP_SERVER.notReached);
-      const again = await add({ check: true, requestKey: `rk-${tag}` });
-      expect(again.status).toBe(200);
-      expect(await again.json()).toEqual({ id: made.id, name: 'Mine' });
-      expect(mockLinkTest).not.toHaveBeenCalled();
-      // The same key for a different App is still refused, before any check
-      expect((await add({ check: true, requestKey: `rk-${tag}`, serverUrl: 'https://other.example.com/mcp' })).status).toBe(409);
-      expect(mockLinkTest).not.toHaveBeenCalled();
-      expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(1);
     });
   });
 
