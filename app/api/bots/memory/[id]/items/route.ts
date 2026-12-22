@@ -42,6 +42,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const at = parsed.data.at === undefined ? undefined : new Date(Math.min(now, parsed.data.at));
     await adoptEmailRows(botId);
     await forgetItemKey(botId, storedPlayerId(parsed.data.userUuid), parsed.data.itemKey, parsed.data.kind, at);
+    // Again, now that the Forget is there: a row the release before #505 wrote in between is moved and loses the thing too
+    await adoptEmailRows(botId);
     return NextResponse.json({ forgotten: true }, { headers: corsHeaders(request) });
   } catch (error: unknown) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') {

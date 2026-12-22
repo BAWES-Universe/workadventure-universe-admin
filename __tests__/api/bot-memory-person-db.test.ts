@@ -429,6 +429,25 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await prisma.botMemoryItemForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(0);
   });
 
+  it('takes a thing forgotten in the chat out of a row written under the email while the Forget was running', async () => {
+    const email = `race-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, memories: memoryOf() } });
+    const real = prisma.$queryRaw.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    // The older release writes just after the first look for its rows
+    const spy = jest.spyOn(prisma, '$queryRaw').mockImplementationOnce((async (...args: unknown[]) => {
+      const found = await real(...args);
+      await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf() } });
+      return found;
+    }) as never);
+    const answer = await forgetByKey(asBotServer(`/api/bots/memory/${melodyId}/items`, { userUuid: email, itemKey: memoryItemKey('pref', null, COFFEE), kind: 'pref' }), params(melodyId));
+    spy.mockRestore();
+    expect(answer.status).toBe(200);
+    const theirs = await prisma.botsMemory.findMany({ where: { botId: melodyId, OR: [{ userUuid: { in: [email, saved] } }, { userUuid: { startsWith: saved.replace('unverified-', 'earlier-') } }] } });
+    expect(theirs.map((row) => row.userUuid)).not.toContain(email);
+    expect(theirs.map((row) => JSON.stringify((row.memories as { personalInfo: unknown }).personalInfo)).join()).not.toContain(COFFEE);
+  });
+
   it('hides what was forgotten under the saved id in a row still under the email', async () => {
     const email = `sara-${tag}@example.test`;
     await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: people.sara.uuid } });

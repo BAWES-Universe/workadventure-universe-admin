@@ -291,11 +291,13 @@ export async function adoptEmailRows(botId: string): Promise<void> {
       await tx.botMemoryItemForget.deleteMany({ where: { botId, userUuid: sentAs } });
       await moveLateRow(tx, botId, sentAs, userUuid);
       // What is forgotten under the saved id is taken out of what was moved in, not only hidden when it is read
-      const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { id: true, memories: true, updatedAt: true } });
-      if (!row?.memories) continue;
       const keys = await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } });
       if (keys.length === 0) continue;
-      await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutForgotten(row.memories, keys) ?? Prisma.DbNull) as Prisma.InputJsonValue, updatedAt: row.updatedAt } });
+      const theirs = await tx.botsMemory.findMany({ where: { botId, OR: [{ userUuid }, { userUuid: { startsWith: earlierIdOf(userUuid)! } }] }, select: { id: true, memories: true, updatedAt: true } });
+      for (const row of theirs) {
+        if (!row.memories) continue;
+        await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutForgotten(row.memories, keys) ?? Prisma.DbNull) as Prisma.InputJsonValue, updatedAt: row.updatedAt } });
+      }
     }
   });
 }
