@@ -15,7 +15,11 @@ export const OUTCOME_WORDS: Record<ActivityOutcome, string> = {
   stopped: 'Stopped',
   deciding: 'Still checking',
   refund_pending: 'Refund pending',
+  paused: 'Paused',
 };
+
+/** Under a paused job's receipt, after what paused it (steering mock, picture 25). Every word of it is true of a paused job: it holds no machine and no room. */
+export const PAUSED_NOTE = 'Nothing is counted while it’s paused, and nothing is held for it. Carrying on adds to this same receipt.';
 
 /**
  * What a computer job stopped before it finished says, by what stopped it: never Done (starting a computer is not proof it finished). The pool's words are for a job

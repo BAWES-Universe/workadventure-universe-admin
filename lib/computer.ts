@@ -151,6 +151,8 @@ export interface JobView {
   pausedWhy: PausedWhy | null;
   /** The job was paused before and has its work so far (a job "Do this next" put back in line carries on by itself, next). */
   pausedBefore: boolean;
+  /** A paused job's computer time so far, in whole seconds, from what was recorded at its pauses. Only on a paused job that has run. */
+  pausedSeconds?: number;
   /** The names of the chat files the job was asked to work on, given when it started ("with 1 file"): not a promise that each one was copied, which the copy's own answer says. Never a link, a path or a size. Empty for every job that has none. */
   files: string[];
 }
@@ -219,6 +221,8 @@ type JobRow = {
   pausedAt?: Date | null;
   pausedWhy?: string | null;
   pauses?: number;
+  secondsRun?: number;
+  secondsBilled?: number;
   effects?: { effectKey: string; kind: string; state: string; evidence: string | null }[];
   /** The chat file(s) the person said yes to copy onto the computer for this job (file reading, step 5). */
   inputs?: { name: string }[];
@@ -240,6 +244,7 @@ function jobView(row: JobRow): JobView {
       const [what, where] = (effect.evidence ?? '').split(DETAILS_SEPARATOR);
       return { key: effect.effectKey, what: what ?? '', where: where ?? '' };
     });
+  const pausedSeconds = row.queuedFor === 'paused' ? (row.secondsRun ?? 0) + (row.secondsBilled ?? 0) : 0;
   return {
     id: row.id,
     title: row.title,
@@ -261,6 +266,7 @@ function jobView(row: JobRow): JobView {
     pausedAt: row.queuedFor === 'paused' ? (row.pausedAt ?? null) : null,
     pausedWhy: row.queuedFor === 'paused' ? ((row.pausedWhy ?? null) as PausedWhy | null) : null,
     pausedBefore: (row.pauses ?? 0) > 0,
+    ...(pausedSeconds > 0 ? { pausedSeconds } : {}),
     // The names of the files the job was asked to work on (given when it started): not a list of copies that finished, which the broker's own answer says
     files: (row.inputs ?? []).map((input) => input.name),
   };

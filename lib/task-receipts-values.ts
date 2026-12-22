@@ -21,7 +21,7 @@ export type ReceiptOutcome = 'done' | 'partial' | 'refunded' | 'failed' | 'uncon
  *  - deciding: nothing was verified and Orbit is still deciding whether the computer's cost is given back (the person is charged provisionally meanwhile).
  *  - refund_pending: the computer's cost is owed back and the books have not acknowledged it yet ("$0.03 refund pending"), so it is not "refunded" yet.
  */
-export type ActivityOutcome = ReceiptOutcome | 'stopped' | 'deciding' | 'refund_pending';
+export type ActivityOutcome = ReceiptOutcome | 'stopped' | 'deciding' | 'refund_pending' | 'paused';
 /**
  * How one Instant action of a task ended: it worked (the run's own record says so, or the provider's log confirmed it later), it did not
  * (the provider said so), or `unknown`: nobody could confirm whether it went out. An unknown action is never called a failure, and what
@@ -131,6 +131,34 @@ export interface LineEvent {
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** When one part of a computer job that ran in parts began and ended (ISO). */
+export interface RunPart {
+  from: string;
+  to: string;
+}
+
+/**
+ * The parts a finished computer job ran in, when its pauses split it: each pause row holds the start and end of the stretch before it (a job's `startedAt` is set again at
+ * every start), and the job itself holds the stretch after the last one. Nothing is returned unless every part is known from the record, and there are at least two. A job
+ * whose machine was once found asleep has a gap that was no pause, so it says nothing: the line under the receipt speaks of the time it was paused.
+ */
+export function runParts(
+  job: { startedAt: Date | null; endedAt: Date | null; pricedUntil: Date | null; secondsRun: number },
+  pauses: readonly { why: string; startedAt: Date | null; at: Date; pricedUntil: Date | null; seconds: number }[],
+): RunPart[] | undefined {
+  if (pauses.length === 0 || pauses.some((pause) => pause.why === 'machine')) return undefined;
+  const stretches = pauses.filter((pause) => pause.seconds > 0).map((pause) => ({ from: pause.startedAt, to: pause.pricedUntil ?? pause.at }));
+  // Seconds since the last pause: it ran again, and ended in a stretch of its own (a job cancelled while paused has none)
+  if (job.secondsRun > 0) stretches.push({ from: job.startedAt, to: job.pricedUntil ?? job.endedAt ?? new Date(Number.NaN) });
+  if (stretches.length < 2) return undefined;
+  const parts: RunPart[] = [];
+  for (const { from, to } of stretches) {
+    if (!from || Number.isNaN(to.getTime()) || from.getTime() > to.getTime()) return undefined;
+    parts.push({ from: from.toISOString(), to: to.toISOString() });
+  }
+  return parts;
+}
 
 /** A computer's time that was given back: the job failed on our side, so none of it was taken from the person. */
 export const givenBackTime = (event: Pick<LineEvent, 'kind' | 'detail'>): boolean => event.kind === 'computer_time' && isRecord(event.detail) && event.detail.givenBack === true;
