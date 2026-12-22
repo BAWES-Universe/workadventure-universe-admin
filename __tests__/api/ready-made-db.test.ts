@@ -386,7 +386,8 @@ run('ready-made apps through the adapter, in a real database', () => {
       mockUser.current = null;
       expect((await ask())[0]).toMatchObject({ key: 'github', connectionId: github.id, connected: false, usable: false });
       await grantToBrick(sara, github.id, saraBrick);
-      expect((await ask())[0]).toMatchObject({ key: 'github', connectionId: github.id, usable: true });
+      // A grant alone is not evidence it can run: an unfinished GitHub sign-in stays not usable
+      expect((await ask())[0]).toMatchObject({ key: 'github', connectionId: github.id, connected: false, usable: false });
     } finally {
       await prisma.appSetting.deleteMany({ where: { key: 'github-app' } });
       forgetGitHubApp();
