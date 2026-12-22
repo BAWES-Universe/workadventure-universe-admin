@@ -231,8 +231,8 @@ export async function worldsBeenIn(userId: string): Promise<Set<string>> {
 }
 
 /**
- * For requests that came with words ("Ask to meet"), the world to name beside them: one the sender shows `meId` on
- * their passport and `meId` has been in too. Never a private world, or one they show to nobody.
+ * The world to name beside someone's request: one they show `meId` on their passport and `meId` has been in too.
+ * Never a private world, or one they show to nobody.
  */
 async function shownSharedWorlds(meId: string, senderIds: string[]): Promise<Map<string, string>> {
   const result = new Map<string, string>();
@@ -325,8 +325,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   const friendIds = friendRows.map((row) => otherId(me.id, row));
   const settings = await loadPeopleSettingsFor(friendIds);
   const lastSeen = await lastRoomEntries(friendIds.filter((id) => settings.get(id)?.friendsSeeLocation !== false));
-  const shared = await sharedWorldNames(me.id, incomingRows.filter((row) => !row.reason).map((row) => otherId(me.id, row)));
-  const shown = await shownSharedWorlds(me.id, incomingRows.filter((row) => row.reason).map((row) => otherId(me.id, row)));
+  const shared = await shownSharedWorlds(me.id, incomingRows.map((row) => otherId(me.id, row)));
   // Never fails the list: someone without a Woka here is drawn with the game's default one.
   const drawn = rows.filter((row) => relationshipFor(me.id, row) !== 'blocked_by_me' && relationshipFor(me.id, row) !== 'blocked_by_them');
   const wokas = await wokaTexturesForMany(drawn.map((row) => otherId(me.id, row))).catch(() => new Map<string, WokaLayers>());
@@ -353,7 +352,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         uuid: user.uuid,
         name: user.name,
         characterTextures: wokas.get(id) ?? [],
-        sharedWorld: (row.reason ? shown.get(id) : shared.get(id)) ?? null,
+        sharedWorld: shared.get(id) ?? null,
         requestedAt: row.createdAt.toISOString(),
         reason: row.reason ?? null,
       });

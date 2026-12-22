@@ -44,6 +44,11 @@ async function friendsOf(id: string) {
   return res.json();
 }
 
+/** The next look at a passport shows this one world. */
+function showsStamp(worldId: string, world: string) {
+  jest.mocked(visibleStamps).mockResolvedValueOnce([{ worldId, world, universe: { id: 'u', name: 'Bawes' }, visits: 1, since: '' }]);
+}
+
 /** Both are members of the same world, which is what the "Shared worlds" request setting needs. */
 function shareWorld(...ids: string[]) {
   for (const id of ids) db.members.push({ userId: id, worldId: 'w1', worldName: 'Main Hall', universeName: 'Bawes' });
@@ -88,6 +93,7 @@ describe('/api/friends', () => {
     expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
     expect(db.friendships).toHaveLength(1);
 
+    showsStamp('w1', 'Main Hall');
     const bilal = await friendsOf('b');
     expect(bilal.incoming).toEqual([expect.objectContaining({ uuid: 'uuid-a', name: 'Alice', sharedWorld: 'Main Hall' })]);
     expect((await friendsOf('a')).outgoing).toEqual([expect.objectContaining({ uuid: 'uuid-b' })]);
@@ -219,6 +225,9 @@ describe('/api/friends', () => {
     db.visits.push({ userId: 'a', worldId: 'w9', worldName: 'Cafe', accessedAt: new Date() });
     db.visits.push({ userId: 'b', worldId: 'w9', worldName: 'Cafe', accessedAt: new Date() });
     expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
+    // Named beside the request only when they show it on their passport
+    expect((await friendsOf('b')).incoming[0].sharedWorld).toBeNull();
+    showsStamp('w9', 'Cafe');
     expect((await friendsOf('b')).incoming[0].sharedWorld).toBe('Cafe');
   });
 
@@ -460,7 +469,7 @@ describe('/api/friends: words sent with a request ("Ask to meet")', () => {
     return { status: res.status, body: await res.json() };
   }
 
-  it('names a world beside the words only when the sender shows it and the person asked has been there', async () => {
+  it('names a world beside a request only when the sender shows it and the person asked has been there', async () => {
     shareWorld('a', 'l');
     await ask('a', 'l', 'Hi Lina');
     // Both are members, but Adam shows nothing: the world is not named
