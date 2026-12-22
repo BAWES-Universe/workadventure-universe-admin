@@ -17,10 +17,6 @@ jest.mock('@/lib/meter-allowance', () => {
   const actual = jest.requireActual('@/lib/meter-allowance');
   return { ...actual, reserveRoom: jest.fn((...args: unknown[]) => actual.reserveRoom(...args)) };
 });
-jest.mock('@/lib/capability-pause', () => {
-  const actual = jest.requireActual('@/lib/capability-pause');
-  return { ...actual, computersArePaused: jest.fn((...args: unknown[]) => actual.computersArePaused(...args)) };
-});
 jest.mock('@/lib/meter', () => {
   const actual = jest.requireActual('@/lib/meter');
   return { ...actual, recordMeterEvent: jest.fn((...args: unknown[]) => actual.recordMeterEvent(...args)) };

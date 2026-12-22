@@ -45,7 +45,6 @@ import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
-import { computersArePaused } from '@/lib/capability-pause';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
 import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles } from '@/lib/computer-file-cards';
 import { cleanEndNote } from '@/lib/computer-report';
@@ -364,7 +363,7 @@ export type Given = { ok: true; view: ComputerView } | { ok: false; reason: 'not
 export async function giveComputer(botId: string, ownerId: string, now: Date = new Date()): Promise<Given> {
   if (!(await brickOf(botId, ownerId))) return { ok: false, reason: 'not_found' };
   const provider = getComputerProvider();
-  if (!provider || (await isWindingDown())) return { ok: false, reason: 'not_open' };
+  if (!provider) return { ok: false, reason: 'not_open' };
   const existing = await prisma.brickComputer.findUnique({ where: { botId } });
   if (existing && existing.provider !== provider.kind) return { ok: false, reason: 'not_open' };
   await prisma.brickComputer.upsert({ where: { botId }, create: { botId, enabled: true, provider: provider.kind }, update: { enabled: true } });
@@ -430,7 +429,7 @@ async function saveCopy(botId: string, ref: string, provider: Provider): Promise
 
 /**
  * Puts a machine to sleep and says so only when the provider proves it. A stop that was refused, or a look that could not be made, leaves it
- * `stopping`: nothing uses it, it still counts as awake for the wind-down, and every sweep tries again. `only` limits which stored states this
+ * `stopping`: nothing uses it, it still counts as awake, and every sweep tries again. `only` limits which stored states this
  * may rewrite (the caller knows what it saw). Returns whether the machine is proved asleep.
  */
 async function stopMachine(botId: string, ref: string, provider: Provider, only?: string[], ticket?: number, abandoned?: { epoch: number; staleMs: number }, onSent?: () => void): Promise<boolean> {
@@ -673,7 +672,7 @@ export type Started =
   /** `continued`: the job carries on in the conversation of the ended job the start named ("try again", piece 8): a new job, its own reservation and receipt. */
   | { ok: true; job: JobView; restoredFrom: Date | null; continued?: true }
   /** Not the owner's Brick, or not theirs to ask: only the owner starts computer work on their Brick. */
-  | { ok: false; reason: 'not_owner' | 'off' | 'not_open' | 'broken_start' | 'no_run' | 'paused' }
+  | { ok: false; reason: 'not_owner' | 'off' | 'not_open' | 'broken_start' | 'no_run' }
   /** The chat file the person named for this job cannot go (file reading, step 5): gone (removed, or never there), not theirs, over the biggest size, or not from their direct chat. Nothing is made or spent. */
   | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }
   /** A connected app would do this for less than the computer: nothing is started, and the Brick is told which app to use. */
@@ -710,13 +709,13 @@ const queueReasonOf = (no: NoRoom): QueuedFor | null => (no.reason === 'allowanc
 /**
  * The review at 20 app steps (the bot server counts them): whether the steps an app has taken so far cost as much as the whole job is expected
  * to cost on this Brick's computer, so the Brick should weigh moving the rest there. Advice only: it reads, never makes, wakes, reserves or
- * writes anything, and says no where there is no computer to move to (not the owner, off, not open, or a wind-down).
+ * writes anything, and says no where there is no computer to move to (not the owner, off or not open).
  */
 export async function reviewAppSteps(botId: string, personId: string, input: { app: string; steps: number }): Promise<{ review: boolean }> {
   if (!(await brickOf(botId, personId))) return { review: false };
   const row = await prisma.brickComputer.findUnique({ where: { botId } });
   const provider = row?.enabled ? providerFor(row) : null;
-  if (!row || !provider || (await isWindingDown())) return { review: false };
+  if (!row || !provider) return { review: false };
   // A name that matches no connected app (it was disconnected since, or the bot server names it differently) is still steps that were taken, at a
   // rate we cannot read: it is priced at the dearest tier like any unknown rate, never as nothing. The only result is a line of advice.
   const app = await connectedApp(botId, input.app);
@@ -1321,8 +1320,6 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   const row = await prisma.brickComputer.findUnique({ where: { botId: input.botId } });
   if (!row || !row.enabled) return { done: { ok: false, reason: 'off' } };
   if (!providerFor(row)) return { done: { ok: false, reason: 'not_open' } };
-  // A wind-down is on (the team's command): computers take no new work
-  if (await isWindingDown()) return { done: { ok: false, reason: 'not_open' } };
   // A run of a goal or task (game #2002) starts one job, ever: the same run again (it was handed out again) finds that job, whatever it
   // came to, and takes no second room. The run must be this person's, on this Brick.
   if (input.runId) {
@@ -1436,9 +1433,6 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   // The way: a connected app that would do this for less is used instead, before anything is made, woken or reserved
   const routed = await routeJob({ botId: input.botId, personId: input.personId, plan: input.plan, awakeMicrosPerMinute: providerFor(row)?.microsPerMinute() ?? null, hasMachine: !!row.providerRef }, now);
   if (!routed.ok) return { done: { ok: false, reason: 'cheaper_route', app: routed.app } };
-  // The team paused computers: no new job starts (one already going finishes, and a job already in line waits with its work saved).
-  // A retry of a run that already has its job was answered above, so a pause never hides the job a run already made
-  if (await computersArePaused()) return { done: { ok: false, reason: 'paused' } };
   // The job this run (or this key) made while the file was looked at again: a start that is only a second delivery of it is answered by that job, never by a refusal (its insert would have met the unique run or key)
   const jobMadeMeanwhile = async (): Promise<Started | null> => {
     if (input.runId) {
@@ -1861,22 +1855,10 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
     await endJob(job.id, 'stopped', 'off', now);
     return 'gone';
   }
-  // A wind-down is on: a job in line never starts, it ends (the wind-down would end it next anyway)
-  if (await isWindingDown()) {
-    await endJob(job.id, 'stopped', 'off', now, false);
-    return 'gone';
-  }
   // Never over a pause that landed since this try looked (it would undo the pause)
   // ...and records the try (`lastTriedAt`, the line's rotation); that the start DECIDED is `start_decided_at`, written by `tryStart` when this returns
   // ...and only while the job is still in the start (place in line) this try read it in: every Resume, carry-on and "do this first" moves the rank, so a try that was held while the person paused and resumed again never writes over the NEW start (CodeRabbit on #1025, 14c4e407 pass, N14)
   const queue = (queuedFor: QueuedFor) => prisma.computerJob.updateMany({ where: { id: job.id, status: 'queued', queueRank: job.queueRank, ...NOT_PAUSED }, data: { queuedFor, lastTriedAt: now } });
-
-  // The team paused computers: a job in line stays in line with its work saved, and starts by itself when they are back
-  if (await computersArePaused()) {
-    // Waiting in line, nothing to ask for: not the "allowance" or "turn" reason an earlier try may have left
-    await queue('busy');
-    return 'queued';
-  }
 
   // A turn of a job that ended may still run on this machine: nothing starts beside it until the machine is proved asleep (tried again here and by every sweep)
   if (!(await settleTurnHold(job.botId))) {
@@ -3870,8 +3852,6 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   await sweepRefundObligations(now).catch((error) => console.error('[Computer] The refund obligations could not be asked again:', error instanceof Error ? error.message : 'unknown'));
   // The marks of starts whose process died are deleted (they stopped counting long before)
   await forgetOldStartMarks(now).catch((error) => console.error('[Computer] Old marks of starts could not be deleted:', error instanceof Error ? error.message : 'unknown'));
-  // A wind-down that is on goes on until every job is over and every machine is stopped and proven so
-  await continueWindDown(now, batch).catch((error) => console.error('[Computer] The wind-down could not go on:', error instanceof Error ? error.message : 'unknown'));
   // A job that asked its person to take over and got no answer within the wait a super admin set ends, so it does not hold the
   // machine and the allowance for nobody. Read each sweep, so a changed setting counts at once, jobs already waiting included. Once the
   // person has taken over the job is theirs and is not ended here.
@@ -4074,7 +4054,7 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   }
   // Cold storage: idle computers are packed away, restores are proved, and a pack-away or return that stopped half way is finished or put back. It
   // talks to the provider for minutes, so the sweep waits a short while at most and it goes on by itself (one step at a time per server)
-  await settleWithin(COLD_WAIT_MS, coldStep(getComputerProvider(), now, await isWindingDown())).catch((error) => console.error('[Computer] Cold storage could not go on:', error instanceof Error ? error.message : 'unknown'));
+  await settleWithin(COLD_WAIT_MS, coldStep(getComputerProvider(), now)).catch((error) => console.error('[Computer] Cold storage could not go on:', error instanceof Error ? error.message : 'unknown'));
   // Last, because it talks to the provider and what is above cannot wait for that: once a day, our books against the provider's bill for the
   // day before (it only reads and reports; a bill that cannot be read is tried again later). The sweep waits for it a short while at most.
   await settleWithin(reconcileWaitMs, reconcileComputers(now)).catch((error) => console.error('[Computer] The daily check of the books could not be made:', error instanceof Error ? error.message : 'unknown'));
@@ -4097,107 +4077,6 @@ async function settleWithin<T>(ms: number, work: Promise<T>): Promise<T | undefi
     return await Promise.race([work, late]);
   } finally {
     if (timer) clearTimeout(timer);
-  }
-}
-
-// ---------- Wind-down (the team's command, never a setting) ----------
-
-const WIND_DOWN_KEY = 'computer-wind-down';
-/** The machines that are billed or on their way up: a wind-down is not done while one is left. A resting one sleeps and costs nothing. */
-const BILLED_MACHINES = ['waking', 'working', 'restoring', 'stopping'];
-
-export interface WindDownStatus {
-  on: boolean;
-  since: string | null;
-  by: string | null;
-  /** Work left to wind down: jobs not over, and machines still awake. Zero means it is finished. */
-  jobsLeft: number;
-  machinesLeft: number;
-}
-
-async function windDownFlag(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<{ on: boolean; since: string | null; by: string | null }> {
-  const row = await db.appSetting.findUnique({ where: { key: WIND_DOWN_KEY } });
-  const value = (row?.value && typeof row.value === 'object' ? row.value : {}) as { on?: unknown; since?: unknown; by?: unknown };
-  return { on: value.on === true, since: typeof value.since === 'string' ? value.since : null, by: typeof value.by === 'string' ? value.by : null };
-}
-
-/** True while the team's wind-down is on: no computer takes new work, and none is given. */
-export async function isWindingDown(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<boolean> {
-  return (await windDownFlag(db)).on;
-}
-
-/**
- * Starts the wind-down (super admins only, asked by the route): the door closes first, so nothing new starts, then the work is ended
- * a few Bricks at a time by this call and by every sweep after it until none is left. Files and the page's state stay; only the
- * work and the machines stop. Asked twice it is the same.
- */
-export async function startWindDown(by: string, now: Date = new Date()): Promise<WindDownStatus> {
-  const flag = await windDownFlag();
-  if (!flag.on) {
-    const value = { on: true, since: now.toISOString(), by } as unknown as Prisma.InputJsonValue;
-    await prisma.appSetting.upsert({ where: { key: WIND_DOWN_KEY }, create: { key: WIND_DOWN_KEY, value }, update: { value } });
-    console.warn('[Computer] A wind-down was started by', by);
-  }
-  await continueWindDown(now, SWEEP_BATCH).catch((error) => console.error('[Computer] The wind-down could not go on:', error instanceof Error ? error.message : 'unknown'));
-  return windDownStatus();
-}
-
-/** Lifts the wind-down: computers take work again. Machines stay as they are (stopped ones wake at the next job). */
-export async function liftWindDown(by: string): Promise<WindDownStatus> {
-  const value = { on: false, since: null, by } as unknown as Prisma.InputJsonValue;
-  await prisma.appSetting.upsert({ where: { key: WIND_DOWN_KEY }, create: { key: WIND_DOWN_KEY, value }, update: { value } });
-  console.warn('[Computer] The wind-down was lifted by', by);
-  return windDownStatus();
-}
-
-export async function windDownStatus(): Promise<WindDownStatus> {
-  const flag = await windDownFlag();
-  const [jobsLeft, machinesLeft] = await Promise.all([
-    prisma.computerJob.count({ where: { status: { in: ['queued', 'running', 'waiting'] } } }),
-    prisma.brickComputer.count({ where: { machine: { in: BILLED_MACHINES }, NOT: { providerRef: null } } }),
-  ]);
-  return { ...flag, jobsLeft, machinesLeft };
-}
-
-/**
- * One step of the wind-down, safe to run twice at once and to repeat: every Brick with a job not over or a machine awake has its
- * jobs ended (keys revoked, turns cancelled, time counted), its files saved, and its machine stopped. A machine counts as stopped
- * only once the provider says it is not running; one that is not proven stays "working" and is tried again by the next sweep.
- * Does nothing when no wind-down is on.
- */
-export async function continueWindDown(now: Date = new Date(), batch: number = SWEEP_BATCH): Promise<{ bricks: number; left: number }> {
-  if (!(await isWindingDown())) return { bricks: 0, left: 0 };
-  const withJobs = await prisma.computerJob.findMany({ where: { status: { in: ['queued', 'running', 'waiting'] } }, distinct: ['botId'], select: { botId: true }, orderBy: { createdAt: 'asc' }, take: batch });
-  // A Brick whose return from cold storage holds the claim is left to that return: it is making or filling the machine, and a stop under it would strand the
-  // row as stopped while the return still writes to it. The return ends one way or the other (awake, which the next sweep stops, or cold again).
-  const withMachines = await prisma.brickComputer.findMany({ where: { machine: { in: BILLED_MACHINES }, NOT: [{ providerRef: null }, { machine: 'restoring', packStage: 'returning' }] }, select: { botId: true }, orderBy: { updatedAt: 'asc' }, take: batch });
-  const bricks = Array.from(new Set([...withJobs, ...withMachines].map((entry) => entry.botId))).slice(0, batch);
-  for (const botId of bricks) await windDownBrick(botId, now);
-  const status = await windDownStatus();
-  return { bricks: bricks.length, left: status.jobsLeft + status.machinesLeft };
-}
-
-async function windDownBrick(botId: string, now: Date): Promise<void> {
-  try {
-    const before = await prisma.brickComputer.findUnique({ where: { botId } });
-    const wasBilled = !!before && BILLED_MACHINES.includes(before.machine);
-    const jobs = await prisma.computerJob.findMany({ where: { botId, status: { in: ['queued', 'running', 'waiting'] } }, select: { id: true } });
-    // No job of this Brick starts in its place while it is ended (the line does not advance)
-    for (const job of jobs) await endJob(job.id, 'stopped', 'off', now, false);
-    const row = await prisma.brickComputer.findUnique({ where: { botId } });
-    const provider = providerFor(row);
-    // Only a machine that was awake when this began: ending the jobs may have put it to rest, and a rest is checked too
-    if (!row?.providerRef || !provider || !(wasBilled || BILLED_MACHINES.includes(row.machine))) return;
-    // Not under a return that holds the Brick (see continueWindDown): neither its files are saved nor its machine stopped until the return is over
-    if (row.machine === 'restoring' && row.packStage === 'returning') return;
-    const ref = row.providerRef;
-    // A look that cannot say (an undocumented status, no answer) saves no copy and the machine is stopped all the same: the disk is kept either way
-    if (await provider.awake(ref).catch(() => false)) await saveCopy(botId, ref, provider);
-    // Proven: the provider no longer says it runs. A stop that did not take (or a look that could not be made) leaves the machine "stopping",
-    // which the next sweep finds again, whatever state ending its jobs had left it in
-    await stopMachine(botId, ref, provider, [...BILLED_MACHINES, 'resting']);
-  } catch (error) {
-    console.error('[Computer] A Brick could not be wound down yet:', error instanceof Error ? error.message : 'unknown');
   }
 }
 

@@ -2,8 +2,6 @@ import { prisma } from '@/lib/db';
 import { getMeterSettingsStrict } from '@/lib/meter';
 import { envelopeIn, USUAL_CALL_ROOM_MICROS, type Envelope } from '@/lib/meter-allowance';
 import { MEMBER_ALLOWANCE_LATER_KEY, METER_RANGES, missingSettings, monthOf, nextMonthStart } from '@/lib/meter-values';
-import { computersArePaused } from '@/lib/capability-pause';
-import { isWindingDown } from '@/lib/computer';
 import { getComputerProvider } from '@/lib/computer-provider';
 import { roomFor } from '@/lib/computer-values';
 
@@ -19,7 +17,7 @@ import { roomFor } from '@/lib/computer-values';
 /** Jobs stopped by a limit are shown as history for this long. */
 export const STOPPED_RECENTLY_DAYS = 7;
 
-export type WorkState = 'paused' | 'winding_down' | 'not_set' | 'no_provider' | 'budget' | 'budget_too_small' | 'slots_busy' | 'open';
+export type WorkState = 'not_set' | 'no_provider' | 'budget' | 'budget_too_small' | 'slots_busy' | 'open';
 
 export interface BudgetParts {
   /** The month's budget, or null when it is not set. */
@@ -145,9 +143,7 @@ export function budgetPartsOf(envelope: Envelope, budgetMicros: number | null, u
 const dollars = (micros: number): string => `$${(micros / 1_000_000).toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /** What blocks new work right now, the problem first. Pure: the same inputs always give the same sentence. */
-export function workLineOf(input: { paused: boolean; winding: boolean; missing: string[]; parts: BudgetParts; running: number; slotsAll: number | null; startRoomMicros?: number; providerReady?: boolean }): WorkLine {
-  if (input.paused) return { state: 'paused', headline: 'New computer work is paused by the team.', detail: 'Jobs in line wait with their work saved. Resuming computers starts them in turn.' };
-  if (input.winding) return { state: 'winding_down', headline: 'A wind-down is on: no computer takes new work.', detail: null };
+export function workLineOf(input: { missing: string[]; parts: BudgetParts; running: number; slotsAll: number | null; startRoomMicros?: number; providerReady?: boolean }): WorkLine {
   if (input.missing.length > 0 || input.parts.budgetMicros === null) {
     return { state: 'not_set', headline: 'New computer work cannot start: a setting is still empty.', detail: 'Computers open only once their controls have a number. Nothing is assumed.' };
   }
@@ -228,9 +224,6 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
       // The database itself refuses any write made in this look, so "read only" does not rest on this file being careful
       await tx.$executeRaw`SET TRANSACTION READ ONLY`;
       const settings = await getMeterSettingsStrict(tx);
-      // The team's own blockers are read in the same snapshot; a read that fails fails the whole look (a 500), never a green line
-      const paused = await computersArePaused(tx);
-      const winding = await isWindingDown(tx);
       const envelope = await envelopeIn(tx, now, settings);
       const again = await recount(tx, now);
       const saved = await tx.appSetting.findUnique({ where: { key: 'meter' }, select: { value: true } });
@@ -250,12 +243,12 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
         tx.computerJob.count({ where: { ...ended, endedBy: 'rule' } }),
       ]);
       const stopped = { budget: stoppedByBudget, allowance: stoppedByAllowance, rule: stoppedByRule };
-      return { settings, envelope, again, saved: saved?.value ?? null, lastChange, queue, stopped, paused, winding };
+      return { settings, envelope, again, saved: saved?.value ?? null, lastChange, queue, stopped };
     },
     { isolationLevel: 'RepeatableRead', maxWait: 5_000, timeout: 20_000 },
   );
 
-  const { settings, envelope, again, saved, lastChange, queue, stopped, paused, winding } = snapshot;
+  const { settings, envelope, again, saved, lastChange, queue, stopped } = snapshot;
   const provider = getComputerProvider();
   const missing = missingSettings(settings) as string[];
   const parts = budgetPartsOf(envelope, settings.poolCeilingMicros, again.unbookedPauses);
@@ -313,7 +306,7 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
     },
     budget: parts,
     // Slots as admission counts them: a waiting job can hold a live reservation too, so the job table's running count is only informational
-    work: workLineOf({ paused, winding, missing, parts, running: envelope.jobsRunning, slotsAll: jobs.slotsAll, startRoomMicros: roomFor(settings.renewMinutes, provider?.microsPerMinute() ?? null), providerReady: provider !== null }),
+    work: workLineOf({ missing, parts, running: envelope.jobsRunning, slotsAll: jobs.slotsAll, startRoomMicros: roomFor(settings.renewMinutes, provider?.microsPerMinute() ?? null), providerReady: provider !== null }),
     jobs,
     unpricedCalls: envelope.unknownEvents,
     funding: { read: false, note: 'Account balances are not read on this screen yet. Nothing here depends on them.' },

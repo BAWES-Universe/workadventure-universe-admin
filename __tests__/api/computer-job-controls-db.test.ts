@@ -17,9 +17,9 @@ jest.mock('@/lib/meter-allowance', () => {
   const actual = jest.requireActual('@/lib/meter-allowance');
   return { ...actual, reserveRoom: jest.fn((...args: unknown[]) => actual.reserveRoom(...args)) };
 });
-jest.mock('@/lib/capability-pause', () => {
-  const actual = jest.requireActual('@/lib/capability-pause');
-  return { ...actual, computersArePaused: jest.fn((...args: unknown[]) => actual.computersArePaused(...args)) };
+jest.mock('@/lib/computer-control', () => {
+  const actual = jest.requireActual('@/lib/computer-control');
+  return { ...actual, releaseIfUnheld: jest.fn((...args: unknown[]) => actual.releaseIfUnheld(...args)) };
 });
 jest.mock('@/lib/meter', () => {
   const actual = jest.requireActual('@/lib/meter');
@@ -33,10 +33,10 @@ import { getMeterSettings, saveMeterSettings } from '@/lib/meter';
 import * as meterModule from '@/lib/meter';
 import { currentEnvelope, heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import * as allowanceModule from '@/lib/meter-allowance';
-import * as capabilityPause from '@/lib/capability-pause';
+import * as computerControl from '@/lib/computer-control';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { machineDoesSignIns } from '../helpers/working-signins';
-import { claimJob, computerTimeInBooks, computerView, finishJobUnder, getJob, giveComputer, recordFinishIntent, renewJob, startJob, stopJobFor, sweepComputers, takeOver, controlInternals, turnOffComputer, stopComputerWork, startWindDown, liftWindDown } from '@/lib/computer';
+import { claimJob, computerTimeInBooks, computerView, finishJobUnder, getJob, giveComputer, recordFinishIntent, renewJob, startJob, stopJobFor, sweepComputers, takeOver, controlInternals, turnOffComputer, stopComputerWork } from '@/lib/computer';
 import { recordPoolCutoff } from '@/lib/computer-faults';
 import * as profile from '@/lib/computer-browser-profile';
 import { checkSpend, proposeRule } from '@/lib/spend-rules';
@@ -846,15 +846,16 @@ run('computer job controls: pause, resume, do this next, cancel one job (piece 1
     it('C2.1: a pause that lands while a start is deciding never gets overwritten by its "wait in line" write (queue() keeps paused)', async () => {
       const { sara } = await running('a-c21');
       const next = await another(sara, 'Next one', minutes(1));
-      jest.mocked(capabilityPause.computersArePaused).mockImplementationOnce(async () => {
+      // The person pauses it between the start's first look and its "wait in line" write
+      jest.mocked(computerControl.releaseIfUnheld).mockImplementationOnce(async () => {
         await pauseJob(sara.brickId, sara.id, next, minutes(2));
-        return true;
+        return false;
       });
       expect(await controlInternals.tryStart(next, minutes(2))).toBe('queued');
       expect(await jobOf(next)).toMatchObject({ status: 'queued', queuedFor: 'paused', pausedWhy: 'person' });
     });
 
-    it('C2.4: turning the computer off, deleting the Brick and a wind-down each end a paused job, charge nothing more, hold nothing and drop its sign-ins', async () => {
+    it('C2.4: turning the computer off and deleting the Brick each end a paused job, charge nothing more, hold nothing and drop its sign-ins', async () => {
       const check = async (jobId: string, endedBy: string) => {
         expect(await jobOf(jobId)).toMatchObject({ status: 'stopped', endedBy, reservationKey: null });
         expect((await eventsOf(jobId)).map((event) => event.eventId)).toEqual([pauseEventId(jobId, 1)]);
@@ -869,14 +870,6 @@ run('computer job controls: pause, resume, do this next, cancel one job (piece 1
       await pauseJob(gone.sara.brickId, gone.sara.id, gone.jobId, minutes(5));
       await stopComputerWork(gone.sara.brickId, 'deleted', minutes(6));
       await check(gone.jobId, 'deleted');
-      const wind = await running('a-c24-wind');
-      await pauseJob(wind.sara.brickId, wind.sara.id, wind.jobId, minutes(5));
-      try {
-        await startWindDown('test', minutes(6));
-        await check(wind.jobId, 'off');
-      } finally {
-        await liftWindDown('test');
-      }
     });
 
     it('C3.1: resume makes a NEW room, a new owner (the old worker is refused, a new claim wins), keeps the agent conversation, and a second receipt line; each stretch priced at its own room’s terms', async () => {

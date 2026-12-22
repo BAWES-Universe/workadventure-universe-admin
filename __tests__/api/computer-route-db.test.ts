@@ -13,7 +13,7 @@ import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { giveComputer, reviewAppSteps, startJob, startWindDown } from '@/lib/computer';
+import { giveComputer, reviewAppSteps, startJob } from '@/lib/computer';
 import { connectedApp } from '@/lib/computer-route';
 import { freezeConnectKinds } from '@/lib/provider-apps/connect-kind';
 
@@ -393,15 +393,12 @@ run('choosing the way by expected cost, in a real database', () => {
       expect(await reviewAppSteps(person.brickId, person.id, { app: 'Notion', steps: 20 })).toEqual({ review: false });
     });
 
-    it('has nothing to say where there is no computer to move to: one that is off, a Brick that is not theirs, or a wind-down', async () => {
+    it('has nothing to say where there is no computer to move to: one that is off, or a Brick that is not theirs', async () => {
       const person = await sara();
       const other = await sara();
       await connect(person.id, person.brickId);
       await withMachine(person.brickId);
       expect(await reviewAppSteps(person.brickId, other.id, { app: 'Notion', steps: 80 })).toEqual({ review: false });
-      await startWindDown('team');
-      expect(await reviewAppSteps(person.brickId, person.id, { app: 'Notion', steps: 80 })).toEqual({ review: false });
-      await prisma.appSetting.deleteMany({ where: { key: 'computer-wind-down' } });
       await prisma.brickComputer.update({ where: { botId: person.brickId }, data: { enabled: false } });
       expect(await reviewAppSteps(person.brickId, person.id, { app: 'Notion', steps: 80 })).toEqual({ review: false });
     });

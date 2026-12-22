@@ -2,7 +2,8 @@ import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import { appKeyOf, brickOwnResearch, personOwnResearch } from '@/lib/instant/asker';
 import { instantFundsAreWired } from '@/lib/instant/funds';
-import { getInstantLimits, getInstantPause } from '@/lib/instant/state';
+import { instantPauseNow } from '@/lib/instant/recover';
+import { getInstantLimits } from '@/lib/instant/state';
 import { holdFor, instantAllowedArguments, instantAppOf, instantCatalog, missingInstantLimits, type InstantAppInfo } from '@/lib/instant/values';
 import { creditStanding } from '@/lib/credit-spend';
 
@@ -166,7 +167,7 @@ async function instantToolsWhere(wanted: (toolkit: string) => boolean): Promise<
   if (!instantFundsAreWired()) return { ready: false, reason: 'no_credit', tools: [] };
   const limits = await getInstantLimits();
   if (missingInstantLimits(limits).length > 0) return { ready: false, reason: 'not_set', tools: [] };
-  if ((await getInstantPause()).paused) return { ready: false, reason: 'paused', tools: [] };
+  if ((await instantPauseNow()).paused) return { ready: false, reason: 'paused', tools: [] };
   const tools: OfferedTool[] = [];
   for (const row of instantCatalog()) {
     const app = instantAppOf(row.toolkit);

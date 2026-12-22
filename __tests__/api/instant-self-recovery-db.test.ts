@@ -1,0 +1,109 @@
+/**
+ * Instant stops itself on a fault and comes back by itself (there is no button): after the failure window the next ask lifts the stop,
+ * and a price fault is lifted only once the price list is read and nothing is higher than the table's. Runs only with
+ * ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database.
+ */
+import { prisma } from '@/lib/db';
+import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
+import { instantPauseNow } from '@/lib/instant/recover';
+import { getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
+import { instantListedPrices } from '@/lib/instant/values';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const MINUTE = 60_000;
+const later = (minutes: number) => new Date(Date.now() + minutes * MINUTE);
+
+type Listing = 'as_listed' | 'higher' | 'unreadable';
+
+/** An adapter whose price list answers as told; `asked` counts the reads. */
+function prices(listing: () => Listing) {
+  const asked = jest.fn();
+  const adapter = {
+    instant: {
+      tool: async (tool: string) => {
+        asked(tool);
+        if (listing() === 'unreadable') throw new Error('down');
+        const row = instantListedPrices().find((one) => one.tool === tool)!;
+        return { instantSupported: true, priceWords: listing() === 'higher' ? '$999 per call' : row.listed };
+      },
+    },
+  } as unknown as ReadyMadeAdapter;
+  return { adapter, asked };
+}
+
+const clean = () => prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state'] } } });
+
+run('Instant comes back by itself', () => {
+  let quiet: jest.SpyInstance[] = [];
+  beforeEach(async () => {
+    quiet = [jest.spyOn(console, 'error').mockImplementation(() => undefined), jest.spyOn(console, 'warn').mockImplementation(() => undefined)];
+    await clean();
+    await saveInstantLimits({ pauseWindowMinutes: 30 }, 'admin');
+  });
+  afterEach(() => quiet.forEach((spy) => spy.mockRestore()));
+  afterAll(async () => {
+    await clean();
+    await prisma.$disconnect();
+  });
+
+  it.each(['failure_rate', 'provider_empty'])('stays stopped for the whole window after %s, then the next ask lifts it, counting only runs from then', async (reason) => {
+    await pauseInstant(reason);
+    const { adapter, asked } = prices(() => 'as_listed');
+    expect(await instantPauseNow(later(29), adapter)).toMatchObject({ paused: true, reason });
+    const back = later(31);
+    expect(await instantPauseNow(back, adapter)).toMatchObject({ paused: false, resumedAt: back.toISOString() });
+    expect(asked).not.toHaveBeenCalled();
+  });
+
+  it.each(['price_drift', 'price_over_top'])('after %s it comes back only once no price is higher than the table’s', async (reason) => {
+    await pauseInstant(reason);
+    let listing: Listing = 'higher';
+    const { adapter, asked } = prices(() => listing);
+    expect(await instantPauseNow(later(29), adapter)).toMatchObject({ paused: true });
+    expect(asked).not.toHaveBeenCalled();
+    expect(await instantPauseNow(later(31), adapter)).toMatchObject({ paused: true, reason });
+    // The try is not made again until another window has passed
+    const reads = asked.mock.calls.length;
+    listing = 'as_listed';
+    expect(await instantPauseNow(later(40), adapter)).toMatchObject({ paused: true });
+    expect(asked.mock.calls.length).toBe(reads);
+    listing = 'unreadable';
+    expect(await instantPauseNow(later(62), adapter)).toMatchObject({ paused: true });
+    listing = 'as_listed';
+    expect(await instantPauseNow(later(93), adapter)).toMatchObject({ paused: false });
+  });
+
+  it('stays stopped after a price fault while there is no price list to read', async () => {
+    await pauseInstant('price_drift');
+    expect(await instantPauseNow(later(31), null)).toMatchObject({ paused: true, reason: 'price_drift' });
+  });
+
+  it('lets one of several asks that arrive together make the try', async () => {
+    await pauseInstant('price_drift');
+    const { adapter, asked } = prices(() => 'higher');
+    const at = later(31);
+    await Promise.all([instantPauseNow(at, adapter), instantPauseNow(at, adapter), instantPauseNow(at, adapter)]);
+    expect(asked.mock.calls.length).toBe(instantListedPrices().length);
+  });
+
+  it('takes a price fault over a stop already made for something else, so it cannot come back past it', async () => {
+    await pauseInstant('failure_rate');
+    await pauseInstant('price_over_top');
+    expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
+    // ...and nothing else takes a price fault's place
+    await pauseInstant('provider_empty');
+    expect(await getInstantPause()).toMatchObject({ reason: 'price_over_top' });
+  });
+
+  it('does not lift a stop that landed after the one it looked at', async () => {
+    const first = await pauseInstant('failure_rate');
+    await pauseInstant('price_drift');
+    expect(await resumeInstant(null, first)).toMatchObject({ paused: true, reason: 'price_drift' });
+  });
+
+  it('holds nothing for a stop made by hand before the switch was removed', async () => {
+    await prisma.appSetting.create({ data: { key: 'instant-state', value: { paused: true, reason: 'manual', at: new Date().toISOString() } } });
+    expect((await getInstantPause()).paused).toBe(false);
+    expect((await instantPauseNow(new Date(), null)).paused).toBe(false);
+  });
+});

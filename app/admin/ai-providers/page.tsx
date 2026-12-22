@@ -11,7 +11,7 @@ import { EnabledPill, providerTypeLabel } from './components/provider-state';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { useToast } from '@/components/ui/toast';
 import { UniverseAiLimits } from '../components/limits';
-import { CapabilityPauses } from '../components/pauses';
+import { InstantStopped } from '../components/instant-stopped';
 import { VoiceSection } from './voice-section';
 
 interface AiProvider {
@@ -269,7 +269,7 @@ export default function AiProvidersPage() {
 
       {allowed && <VoiceSection />}
 
-      <CapabilityPauses />
+      <InstantStopped />
 
       <UniverseAiLimits />
 

@@ -1,11 +1,9 @@
 import { getComputerProvider, type Check } from '@/lib/computer-provider';
 import { getMeterSettings } from '@/lib/meter';
 import { missingSettings } from '@/lib/meter-values';
-import { isWindingDown } from '@/lib/computer';
 import { reconcileCheck } from '@/lib/computer-reconcile';
 import { coldProvider, coldStatus } from '@/lib/computer-cold';
 import { STORAGE_DELETION_ALERT_MS, storageDeletionsWaiting } from '@/lib/computer-archives';
-import { computersArePaused } from '@/lib/capability-pause';
 import { giveBackReadiness } from '@/lib/computer-fault-ops';
 import { poolStatusNow, USUAL_CALL_ROOM_MICROS, type PoolStatus } from '@/lib/meter-allowance';
 
@@ -100,9 +98,5 @@ export async function computerReadiness(now?: Date): Promise<Readiness> {
   const at = now ?? new Date();
   const pool = await poolStatusNow(at).catch(() => null);
   checks.push(poolCheck(pool, at));
-  const winding = await isWindingDown();
-  checks.push({ name: 'wind-down', ok: !winding, detail: winding ? 'A wind-down is on: no computer takes new work' : 'No wind-down is on' });
-  const paused = await computersArePaused();
-  checks.push({ name: 'pause', ok: !paused, detail: paused ? 'Computers are paused: no new job starts until the team resumes them' : 'Computers are not paused' });
   return { ready: checks.every((check) => check.ok), checks, ...(pool ? { pool } : {}) };
 }
