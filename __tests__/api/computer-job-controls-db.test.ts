@@ -1007,10 +1007,52 @@ run('computer job controls: pause, resume, do this next, cancel one job (piece 1
       const [item] = await activityFor(sara.id);
       expect(item).toMatchObject({ outcome: 'done', spentMicros: 23 * PER_MINUTE });
       expect(item.paused).toBeUndefined();
+      // Each part begins when the machine was ready (the fake's start is instant: within a moment of the ask)
       expect(item.parts).toEqual([
-        { from: NOW.toISOString(), to: minutes(11).toISOString() },
-        { from: minutes(98).toISOString(), to: minutes(110).toISOString() },
+        { from: expect.any(String), to: minutes(11).toISOString() },
+        { from: expect.any(String), to: minutes(110).toISOString() },
       ]);
+      expect(Date.parse(item.parts![0].from) - NOW.getTime()).toBeLessThan(5_000);
+      expect(Date.parse(item.parts![1].from) - minutes(98).getTime()).toBeLessThan(5_000);
+    });
+
+    it('a part begins when the computer was ready, not when the start was asked: minutes spent waking and bringing the browser back are in neither the part nor the count', async () => {
+      const { sara, jobId } = await running('u-slow');
+      await pauseJob(sara.brickId, sara.id, jobId, minutes(11));
+      const real = Date.now.bind(Date);
+      let waking = 0;
+      const clock = jest.spyOn(Date, 'now').mockImplementation(() => real() + waking);
+      jest.mocked(profile.restoreProfile).mockImplementationOnce(async () => {
+        waking = 3 * 60_000;
+        return { state: 'restored', reason: null } as Awaited<ReturnType<typeof profile.restoreProfile>>;
+      });
+      try {
+        await resumeJob(sara.brickId, sara.id, jobId, minutes(98));
+      } finally {
+        clock.mockRestore();
+      }
+      const epoch = await claimed(jobId, 'rB', minutes(102));
+      await finishJobUnder(jobId, 0, 'done', minutes(110), null, null, null, 'rB', epoch);
+      const [item] = await activityFor(sara.id);
+      // 11 minutes, then 9 (from the ready write at about 101 to the end): the three minutes of waking are not in it
+      expect(item.spentMicros).toBeGreaterThan(19 * PER_MINUTE);
+      expect(item.spentMicros).toBeLessThanOrEqual(20 * PER_MINUTE);
+      expect(item.parts).toHaveLength(2);
+      expect(Date.parse(item.parts![1].from) - minutes(101).getTime()).toBeGreaterThanOrEqual(0);
+      expect(Date.parse(item.parts![1].from) - minutes(101).getTime()).toBeLessThan(10_000);
+    });
+
+    it('a second pause not yet in the books says neither the first pause’s minutes nor its amount', async () => {
+      const { sara, jobId } = await running('u-second');
+      await pauseJob(sara.brickId, sara.id, jobId, minutes(5));
+      await resumeJob(sara.brickId, sara.id, jobId, minutes(20));
+      recordMeterEvent.mockImplementationOnce(async () => {
+        throw new Error('the books did not answer');
+      });
+      await pauseJob(sara.brickId, sara.id, jobId, minutes(27));
+      const [item] = await activityFor(sara.id);
+      expect(item).toMatchObject({ outcome: 'paused', spentMicros: null });
+      expect(item.lines.filter((line) => line.label.startsWith('Computer'))).toEqual([{ label: 'Computer', note: 'Price not known yet' }]);
     });
 
     it('a job cancelled while paused ran in one part and says no parts; a job paused while only in line used nothing and is not listed', async () => {

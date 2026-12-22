@@ -33,6 +33,9 @@ describe('what a task’s receipt says it used', () => {
       { label: "Scout's own thinking", note: 'Your own key' },
     ]);
     expect(receiptLines([event({ kind: 'computer_time', route: 'computer', quantity: 7200, costMicros: 1 })], 'B')[0].label).toBe('Computer, 2 hours');
+    // Never rounded up to a whole hour: 90 minutes is said as 90 minutes
+    expect(receiptLines([event({ kind: 'computer_time', route: 'computer', quantity: 5400, costMicros: 1 })], 'B')[0].label).toBe('Computer, 1 hour 30 minutes');
+    expect(receiptLines([event({ kind: 'computer_time', route: 'computer', quantity: 3599, costMicros: 1 })], 'B')[0].label).toBe('Computer, 1 hour');
   });
 
   it('a use with no price yet says so and never counts as 0', () => {

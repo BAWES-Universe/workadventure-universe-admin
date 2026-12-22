@@ -4045,6 +4045,8 @@ model ComputerJob {
   pricedUntil    DateTime? @map("priced_until")
   createdAt      DateTime  @default(now()) @map("created_at")
   startedAt      DateTime? @map("started_at")
+  /// When counting began for the running stretch (the readiness write; cleared at each claim). Unlike `started_at` it holds no wake or browser restore time.
+  countedFrom    DateTime? @map("counted_from")
   endedAt        DateTime? @map("ended_at")
   // When the sweep last tried a job that waits in line, so Bricks that stay blocked go behind the ones not tried yet
   lastTriedAt    DateTime? @map("last_tried_at")
@@ -4217,6 +4219,8 @@ model ComputerJobPause {
   roomKey   String?   @map("room_key") @db.VarChar(255)
   seconds   Int       @default(0)
   startedAt DateTime? @map("started_at")
+  /// The job's `counted_from` at this pause: when the stretch before it began to be counted.
+  countedFrom DateTime? @map("counted_from")
   at        DateTime
   /// A `machine` pause priced only the seconds the machine was proved awake: the moment of that proof. The room and the books price the time over a window that ends here, not at `at`; null = priced to `at`.
   pricedUntil DateTime? @map("priced_until")

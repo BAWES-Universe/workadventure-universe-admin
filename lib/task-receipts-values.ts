@@ -138,23 +138,28 @@ export interface RunPart {
   to: string;
 }
 
+/** How far a part's clock span may be from its counted seconds (rounding, and the moment between two writes). Under the minute the times are shown in. */
+const PART_SLACK_SECONDS = 30;
+
 /**
- * The parts a finished computer job ran in, when its pauses split it: each pause row holds the start and end of the stretch before it (a job's `startedAt` is set again at
- * every start), and the job itself holds the stretch after the last one. Nothing is returned unless every part is known from the record, and there are at least two. A job
- * whose machine was once found asleep has a gap that was no pause, so it says nothing: the line under the receipt speaks of the time it was paused.
+ * The parts a finished computer job ran in, when its pauses split it: each pause row holds when counting began for the stretch before it (`countedFrom`, the readiness write, never
+ * the claim: a wake takes minutes and none of it is counted), and the job itself holds the stretch after the last one. Nothing is returned unless every part is known from the record,
+ * each part's span is the time that was counted for it, and there are at least two. A machine that went down or was held away inside a stretch leaves a gap that was no pause (the span
+ * is longer than what was counted), so it says nothing: the line under the receipt speaks only of the time it was paused.
  */
 export function runParts(
-  job: { startedAt: Date | null; endedAt: Date | null; pricedUntil: Date | null; secondsRun: number },
-  pauses: readonly { why: string; startedAt: Date | null; at: Date; pricedUntil: Date | null; seconds: number }[],
+  job: { countedFrom: Date | null; endedAt: Date | null; pricedUntil: Date | null; secondsRun: number },
+  pauses: readonly { why: string; countedFrom: Date | null; at: Date; pricedUntil: Date | null; seconds: number }[],
 ): RunPart[] | undefined {
   if (pauses.length === 0 || pauses.some((pause) => pause.why === 'machine')) return undefined;
-  const stretches = pauses.filter((pause) => pause.seconds > 0).map((pause) => ({ from: pause.startedAt, to: pause.pricedUntil ?? pause.at }));
+  const stretches = pauses.filter((pause) => pause.seconds > 0).map((pause) => ({ from: pause.countedFrom, to: pause.pricedUntil ?? pause.at, seconds: pause.seconds }));
   // Seconds since the last pause: it ran again, and ended in a stretch of its own (a job cancelled while paused has none)
-  if (job.secondsRun > 0) stretches.push({ from: job.startedAt, to: job.pricedUntil ?? job.endedAt ?? new Date(Number.NaN) });
+  if (job.secondsRun > 0) stretches.push({ from: job.countedFrom, to: job.pricedUntil ?? job.endedAt ?? new Date(Number.NaN), seconds: job.secondsRun });
   if (stretches.length < 2) return undefined;
   const parts: RunPart[] = [];
-  for (const { from, to } of stretches) {
+  for (const { from, to, seconds } of stretches) {
     if (!from || Number.isNaN(to.getTime()) || from.getTime() > to.getTime()) return undefined;
+    if (Math.abs((to.getTime() - from.getTime()) / 1000 - seconds) > PART_SLACK_SECONDS) return undefined;
     parts.push({ from: from.toISOString(), to: to.toISOString() });
   }
   return parts;
@@ -167,6 +172,14 @@ export const givenBackTime = (event: Pick<LineEvent, 'kind' | 'detail'>): boolea
 export const givenBackCall = (event: Pick<LineEvent, 'kind' | 'detail'>): boolean => event.kind === 'model_call' && isRecord(event.detail) && event.detail.givenBack === true;
 
 const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
+
+/** How long, in whole minutes (at least one), with the hours said apart from an hour on: 90 minutes is "1 hour 30 minutes", never "2 hours". */
+export function durationWords(seconds: number): string {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return plural(minutes, 'minute', 'minutes');
+  const hours = plural(Math.floor(minutes / 60), 'hour', 'hours');
+  return minutes % 60 === 0 ? hours : `${hours} ${plural(minutes % 60, 'minute', 'minutes')}`;
+}
 
 /**
  * What an Instant use took from the person's credit. The executor's own record of a run carries two figures: the provider's charge to us
@@ -311,7 +324,7 @@ export function receiptLines(events: readonly LineEvent[], botName: string): Rec
     .map((found): ReceiptLine => {
       let label = found.label;
       if (found.count > 0) label = `${label}, ${plural(found.count, 'use', 'uses')}`;
-      if (found.seconds > 0) label = `${label}, ${found.seconds >= 3600 ? plural(Math.round(found.seconds / 3600), 'hour', 'hours') : plural(Math.max(1, Math.round(found.seconds / 60)), 'minute', 'minutes')}`;
+      if (found.seconds > 0) label = `${label}, ${durationWords(found.seconds)}`;
       if (!found.charged) return found.note ? { label, note: found.note } : { label, note: 'Nothing' };
       // What it took from credit: the known part, and when some use has no price yet, that is said and no total is made up
       if (found.unpriced) return { label, note: 'Price not known yet' };

@@ -34,7 +34,7 @@ import {
   type ReceiptState,
   type RunPart,
 } from '@/lib/task-receipts-values';
-import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, OUTCOME_WORDS, outcomeNote, outcomeTextOf, PAUSED_NOTE, type NoteFacts } from '@/lib/task-receipt-words';
+import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, OUTCOME_WORDS, outcomeNote, outcomeTextOf, pausedNote, type NoteFacts } from '@/lib/task-receipt-words';
 import { pausedWords } from '@/lib/computer-job-steps';
 import { isOver, type PausedWhy } from '@/lib/computer-values';
 import { isUnconfirmedRun } from '@/lib/instant/values';
@@ -773,8 +773,10 @@ function pausedItem(item: ActivityItem, why: PausedWhy, pausedAt: Date | null, u
     state: 'done',
     outcome: 'paused',
     outcomeText: OUTCOME_WORDS.paused,
-    outcomeNote: `${pausedWords(why)}. ${PAUSED_NOTE}`,
+    outcomeNote: pausedNote(pausedWords(why)),
     spentMicros: unbooked ? null : item.spentMicros,
+    // While a pause's time is not in the books yet, the computer's line would be only the earlier pauses' minutes and amount: neither is said
+    lines: unbooked ? item.lines.map((line) => (line.label.startsWith('Computer') ? { label: 'Computer', note: 'Price not known yet' } : line)) : item.lines,
     paused: { why },
   };
 }
@@ -833,11 +835,11 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
   // while its job is not among the newest jobs
   const listedJobIds = new Set(jobs.map((job) => job.id));
   const receiptJobKeys = rows.map((row) => row.taskKey).filter((key) => !listedJobIds.has(key));
-  const behindReceipts = receiptJobKeys.length === 0 ? [] : await prisma.computerJob.findMany({ where: { personId, id: { in: receiptJobKeys } }, select: { id: true, botId: true, status: true, endedBy: true, startedAt: true, endedAt: true, pausedAt: true, pausedWhy: true, queuedFor: true, pauses: true, secondsRun: true, secondsBilled: true, pricedUntil: true } });
+  const behindReceipts = receiptJobKeys.length === 0 ? [] : await prisma.computerJob.findMany({ where: { personId, id: { in: receiptJobKeys } }, select: { id: true, botId: true, status: true, endedBy: true, startedAt: true, endedAt: true, pausedAt: true, pausedWhy: true, queuedFor: true, pauses: true, secondsRun: true, secondsBilled: true, pricedUntil: true, countedFrom: true } });
   const jobRows = new Map([...jobs, ...behindReceipts].map((job) => [`${job.botId}:${job.id}`, job]));
   const failedJobs = new Set([...jobRows.values()].filter((job) => givenBackJob(job.status, job.endedBy)).map((job) => `${job.botId}:${job.id}`));
   const pausedIds = [...jobRows.values()].filter((job) => job.pauses > 0).map((job) => job.id);
-  const pauseRows = pausedIds.length === 0 ? [] : await prisma.computerJobPause.findMany({ where: { jobId: { in: pausedIds } }, orderBy: [{ jobId: 'asc' }, { n: 'asc' }], select: { jobId: true, why: true, startedAt: true, at: true, pricedUntil: true, seconds: true, bookedAt: true } });
+  const pauseRows = pausedIds.length === 0 ? [] : await prisma.computerJobPause.findMany({ where: { jobId: { in: pausedIds } }, orderBy: [{ jobId: 'asc' }, { n: 'asc' }], select: { jobId: true, why: true, countedFrom: true, at: true, pricedUntil: true, seconds: true, bookedAt: true } });
   const computerMoney = await computerMoneyOf([...jobRows.values()].map((job) => ({ id: job.id, given: givenBackJob(job.status, job.endedBy) })));
   // Runs of these tasks whose credit is on hold or was given back and that were let go unconfirmed, or did not work (nobody could confirm them, or later evidence said they failed): said as
   // a hold being released, or released, not as a charge or as "nothing taken", until the books acknowledge the release. A run let go unconfirmed (its own reason is `unclear`) keeps that
