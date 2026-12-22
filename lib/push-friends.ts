@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { orderedPair } from '@/lib/friends';
+import { bansCoveringWorld } from '@/lib/moderation';
 import { SHARING_KEYS, shareRoomFromRows } from '@/lib/people-settings';
 import { sendPush, type PushKind, type PushMessage, type PushOptions } from '@/lib/push';
 import { getActivity, isFront } from '@/lib/push-activity';
@@ -26,7 +27,7 @@ const roomFields = {
   name: true,
   isPublic: true,
   world: {
-    select: { id: true, slug: true, isPublic: true, universe: { select: { slug: true, isPublic: true, ownerId: true } } },
+    select: { id: true, universeId: true, slug: true, isPublic: true, universe: { select: { slug: true, isPublic: true, ownerId: true } } },
   },
 } as const;
 
@@ -34,6 +35,15 @@ type Room = Prisma.RoomGetPayload<{ select: typeof roomFields }>;
 
 /** The game's own path to the room, which is what a tap on the notification opens. */
 const playPath = (room: Room) => `/@/${[room.world.universe.slug, room.world.slug, room.slug].map(encodeURIComponent).join('/')}`;
+
+/** A ban that keeps this account out of the room. An address ban cannot be told from here. */
+async function isBanned(userId: string, room: Room): Promise<boolean> {
+  const ban = await prisma.ban.findFirst({
+    where: { AND: [bansCoveringWorld({ id: room.world.id, universeId: room.world.universeId }), { userId }] },
+    select: { id: true },
+  });
+  return ban !== null;
+}
 
 /** A person who shares their room with someone, or null. */
 async function sharingPerson(userId: string): Promise<{ uuid: string; name: string } | null> {
@@ -76,7 +86,7 @@ export async function friendCameIn(visitorId: string, roomId: string): Promise<v
   const pair = await prisma.friendship.findUnique({ where: { user1Id_user2Id: orderedPair(ownerId, visitorId) }, select: { status: true } });
   if (pair?.status !== 'accepted') return;
   const visitor = await sharingPerson(visitorId);
-  if (!visitor || isFront(await getActivity(ownerId), new Date())) return;
+  if (!visitor || isFront(await getActivity(ownerId), new Date()) || (await isBanned(ownerId, room))) return;
   await sendPushEvery(
     FRIEND_IN_ROOM_EVERY_MS,
     ownerId,
@@ -95,7 +105,7 @@ export async function friendWentLive(broadcasterId: string, slugs: { universe: s
   if (!room) return;
   // The game says where they are live: only a room they can be in themselves is believed.
   const own = await memberWorldIdsOf(broadcasterId, [room.world.id]);
-  if (!canSeeRoom(room, { id: broadcasterId, isSuperAdmin: false }, own)) return;
+  if (!canSeeRoom(room, { id: broadcasterId, isSuperAdmin: false }, own) || (await isBanned(broadcasterId, room))) return;
   const broadcaster = await sharingPerson(broadcasterId);
   if (!broadcaster) return;
 
@@ -121,7 +131,7 @@ export async function friendWentLive(broadcasterId: string, slugs: { universe: s
     try {
       if (!(await getPushSettings(userId)).friendLive) continue;
       if (!canSeeRoom(room, { id: userId, isSuperAdmin: false }, await memberWorldIdsOf(userId, [room.world.id]))) continue;
-      if (isFront(await getActivity(userId), new Date())) continue;
+      if (isFront(await getActivity(userId), new Date()) || (await isBanned(userId, room))) continue;
       // Live talks are short: a device that comes online much later is not told.
       await sendPushEvery(FRIEND_LIVE_EVERY_MS, userId, 'friendLive', message, { ttl: 15 * 60 });
     } catch (error) {

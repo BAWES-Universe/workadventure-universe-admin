@@ -15,6 +15,7 @@ jest.mock('@/lib/db', () => ({
     user: { findFirst: jest.fn() },
     friendship: { findUnique: jest.fn(), findMany: jest.fn() },
     pushDevice: { findMany: jest.fn() },
+    ban: { findFirst: jest.fn() },
     pushSend: { updateMany: jest.fn(), createMany: jest.fn(), deleteMany: jest.fn() },
   },
 }));
@@ -37,6 +38,7 @@ beforeEach(() => {
   (getActivity as jest.Mock).mockResolvedValue(null);
   (getPushSettings as jest.Mock).mockResolvedValue(settings);
   (memberWorldIdsOf as jest.Mock).mockResolvedValue(new Set());
+  (prisma.ban.findFirst as jest.Mock).mockResolvedValue(null);
   (prisma.room.findUnique as jest.Mock).mockResolvedValue(room());
   (prisma.room.findFirst as jest.Mock).mockResolvedValue(room());
   (prisma.user.findFirst as jest.Mock).mockResolvedValue(ali());
@@ -117,6 +119,12 @@ describe('a friend goes live', () => {
     ['no such room', () => (prisma.room.findFirst as jest.Mock).mockResolvedValue(null)],
   ])('says nothing: %s', async (_case, arrange) => {
     arrange();
+    await friendWentLive('ali', slugs);
+    expect(sendPush).not.toHaveBeenCalled();
+  });
+
+  it.each(['noura', 'ali'])('says nothing when %s is banned from there', async (banned) => {
+    (prisma.ban.findFirst as jest.Mock).mockImplementation(async ({ where }) => (where.AND[1].userId === banned ? { id: 'ban' } : null));
     await friendWentLive('ali', slugs);
     expect(sendPush).not.toHaveBeenCalled();
   });
