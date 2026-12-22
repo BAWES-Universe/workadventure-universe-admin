@@ -11,7 +11,7 @@ const units = (key: AppKey, value: number) => moneyKey(key) ? value / 1_000_000 
 export const dollars = (value: number) => (value / 1_000_000).toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
 const show = (k: AppKey, v: number | null) => v === null ? k === 'appUseMicros' ? 'List prices' : 'Not set' : moneyKey(k) ? dollars(v) : String(v);
 
-export function AppLimits({ grants = false }: { grants?: boolean }) {
+export function AppLimits({ grants = false, onSaved }: { grants?: boolean; onSaved?: () => void }) {
   const [view, setView] = useState<View>();
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -34,6 +34,8 @@ export function AppLimits({ grants = false }: { grants?: boolean }) {
         body: JSON.stringify({ revision: version.revision, patch: { [key]: value }, verified }) });
       if (!r.ok) throw new Error();
       setMessage('Recorded. Check the date below.');
+      // Whoever shows this month against these amounts reads them again, so old figures never sit beside a new one
+      onSaved?.();
       await load();
     } catch { setMessage('Could not confirm. Check the amount, dates and funding, then reload.'); }
     finally { setBusy(false); }
