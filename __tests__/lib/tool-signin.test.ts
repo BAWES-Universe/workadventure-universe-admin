@@ -64,7 +64,7 @@ describe('the words of the card', () => {
     expect(words).toEqual({
       title: 'Tavily Researcher can’t use Tavily',
       badge: 'Sign-in expired',
-      body: 'In autonode-labs. Tavily stopped accepting this bot’s sign-in at 12:54 PM. Until it’s reconnected, this bot answers without its apps and tells people who ask for them.',
+      body: 'In autonode-labs. Tavily stopped accepting this Brick’s sign-in at 12:54 PM. Until it’s reconnected, this Brick answers without its apps and tells people who ask for them.',
     });
   });
 
@@ -72,29 +72,29 @@ describe('the words of the card', () => {
     const servers = [{ ...at(T1.toISOString()), name: 'Tavily' }, { ...at(T2.toISOString()), id: 'y', name: 'Attio' }];
     expect(describeToolSignIn(data(servers), (iso) => (iso === T1.toISOString() ? '12:54 PM' : '12:58 PM'))).toMatchObject({
       title: 'Tavily Researcher can’t use Tavily and Attio',
-      body: expect.stringContaining('Both stopped accepting this bot’s sign-in (12:54 PM and 12:58 PM). Until they’re reconnected'),
+      body: expect.stringContaining('Both stopped accepting this Brick’s sign-in (12:54 PM and 12:58 PM). Until they’re reconnected'),
     });
-    expect(describeToolSignIn(data(servers)).body).toContain('Both stopped accepting this bot’s sign-in. Until');
+    expect(describeToolSignIn(data(servers)).body).toContain('Both stopped accepting this Brick’s sign-in. Until');
   });
 
   it('calls a rejected key a key, and sends the person to the bot’s page to paste a new one', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }]), () => '12:54 PM');
     expect(words.badge).toBe('Key rejected');
-    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this bot’s API key at 12:54 PM. Tap to open this bot’s apps page, remove it there and add it again with a new key.');
+    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this Brick’s API key at 12:54 PM. Tap to open this Brick’s apps page, remove it there and add it again with a new key.');
   });
 });
 
 describe('the words when a key app is mixed with the bot’s own connections', () => {
   it('tells a key app to be replaced in Apps, and the key connection as before, without calling the key app this bot’s', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }, { ...at(T2.toISOString()), id: 'y', name: 'Stripe', kind: 'direct' }]), () => '12:54 PM');
-    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this bot’s API key at 12:54 PM. Tap to open this bot’s apps page, remove it there and add it again with a new key. Stripe stopped accepting your key: in the game, open Chat, then Bricks, then Apps, and tap Replace key.');
+    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this Brick’s API key at 12:54 PM. Tap to open this Brick’s apps page, remove it there and add it again with a new key. Stripe stopped accepting your key: in the game, open Chat, then Bricks, then Apps, and tap Replace key.');
     expect(words.body).not.toMatch(/Stripe stopped accepting this bot/);
   });
 
   it('keeps the sign-in words for the ones to reconnect and sends the key app to Apps', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Attio' }, { ...at(T2.toISOString()), id: 'y', name: 'Stripe', kind: 'direct' }, { ...at(T2.toISOString()), id: 'z', name: 'Exa', kind: 'direct' }]));
     expect(words.badge).toBe('Sign-in expired');
-    expect(words.body).toContain('Attio stopped accepting this bot’s sign-in. Until it’s reconnected');
+    expect(words.body).toContain('Attio stopped accepting this Brick’s sign-in. Until it’s reconnected');
     expect(words.body).toContain('Stripe and Exa stopped accepting your keys: in the game, open Chat, then Bricks, then Apps, and tap Replace key.');
   });
 });

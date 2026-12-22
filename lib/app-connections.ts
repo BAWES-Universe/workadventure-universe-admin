@@ -210,7 +210,7 @@ async function tellLenderOfLimit(lend: { id: string; connectionId: string; unive
       kind: 'app-lend-limit',
       dedupeKey: `app-lend-limit:${lend.id}:${day}`,
       title: `${appName} used up today's ${lend.usesPerDay ?? ''} uses in ${universe?.name ?? 'a universe'}`.replace('  ', ' '),
-      body: `Bots there carry on without ${appName} until tomorrow. You can change the limit.`,
+      body: `Bricks there carry on without ${appName} until tomorrow. You can change the limit.`,
       data: { connectionId: lend.connectionId, universeId: lend.universeId },
     });
   } catch (error) {
