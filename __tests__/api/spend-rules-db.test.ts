@@ -1562,8 +1562,8 @@ run('rules said in chat and task receipts, in a real database', () => {
         payer: 'you',
         paidBy: 'Paid by you',
         lines: [
-          { label: 'Instant Apps, 2 uses', amountMicros: 60_000 },
-          { label: "sara's Brick's own thinking", note: 'Universe AI' },
+          { label: 'Instant Apps, 2 uses', amountMicros: 60_000, paidBy: 'you' },
+          { label: "sara's Brick's own thinking", note: 'Universe AI', paidBy: 'Universe' },
         ],
       });
       expect(item.id).toMatch(/^act_/);

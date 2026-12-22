@@ -26,6 +26,8 @@ export function feeLines(event: LineEvent, readerId: string, hasModel = false): 
     const amount = facts?.memberHoldMicros ?? event.costMicros;
     lines.push({ label, status, paidBy:'Universe', ...(amount == null ? {note:'Price not known yet'} : {amountMicros:amount}) });
   }
+  // A use recorded before fees were kept says nothing about them: no line is made up for it
+  if (!fees) return lines;
   for (const [part,label] of [['connector','Universe connector'],['app','App account'],['provider','App service'],['model','Model use']]) {
     if (part === 'model' && hasModel) continue;
     if (part === 'connector' && !fees?.connector) continue;
@@ -38,6 +40,18 @@ export function feeLines(event: LineEvent, readerId: string, hasModel = false): 
       ...(known ? {amountMicros:c.micros!} : {note:part === 'model' ? 'Part of normal Brick use. Separate amount unknown.' : 'Price not known yet'})});
   }
   return lines;
+}
+
+/** The same charge said once: several uses in one task give one line each for what is alike, with the amounts added up. */
+export function sameLinesOnce(lines: ReceiptLine[]): ReceiptLine[] {
+  const seen = new Map<string, ReceiptLine>();
+  for (const line of lines) {
+    const key = JSON.stringify([line.label, line.paidBy, line.status, line.note, line.amountMicros === undefined]);
+    const earlier = seen.get(key);
+    if (!earlier) seen.set(key, { ...line });
+    else if (line.amountMicros !== undefined) earlier.amountMicros = (earlier.amountMicros ?? 0) + line.amountMicros;
+  }
+  return [...seen.values()];
 }
 
 export function warningLevels(used:number, total:number|null, warning:number) {
