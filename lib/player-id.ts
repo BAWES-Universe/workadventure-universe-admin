@@ -8,6 +8,8 @@ export function unverifiedGuestId(claimed: string): string {
   return `unverified-${createHash('sha256').update(claimed).digest('hex').slice(0, 32)}`;
 }
 
+export const isEmailId = (id: string): boolean => EMAIL.test(id);
+
 /**
  * The id a player is saved under with a Brick's chats, memory and files: never their email (#505). The game names a signed-in
  * player by their account id; one whose sign-in could not be checked arrives under their email, and is saved under the guest
@@ -27,3 +29,25 @@ export const matchesSavedIds = (request: Request): boolean => request.headers.ge
 
 /** Whether an id is one made from an email, which a bot server from before #505 does not know anybody by. */
 export const isMadeFromEmail = (id: string): boolean => id.startsWith('unverified-');
+
+/**
+ * Where two memory rows of one person met when email ids were moved (#505), the older one is kept under "earlier-<hash>": history
+ * they can still see and forget, never handed to a bot server. What is forgotten for them holds for it too.
+ */
+export const earlierIdOf = (id: string): string | null => (id.startsWith('unverified-') ? `earlier-${id.slice('unverified-'.length)}` : null);
+export const isEarlierId = (id: string): boolean => id.startsWith('earlier-');
+export const currentIdOf = (id: string): string => (isEarlierId(id) ? `unverified-${id.slice('earlier-'.length)}` : id);
+
+/** Who is asking for what to forget: whether it matches saved ids, and the emails it sent in this very request, by saved id. */
+export interface BotServerAsker {
+  savedIds: boolean;
+  emails?: ReadonlyMap<string, string>;
+}
+
+/**
+ * The name a bot server is told to forget somebody by, or undefined when it cannot be told yet. One from before #505 reports a
+ * Forget as done whether or not it found anybody, and it finds nobody by an id made from their email. It is told about such a
+ * person only by the address it sent; without one the Forget waits for a bot server that matches saved ids.
+ */
+export const nameForBotServer = (userUuid: string, asker: BotServerAsker): string | undefined =>
+  asker.savedIds || !isMadeFromEmail(userUuid) ? userUuid : asker.emails?.get(userUuid);

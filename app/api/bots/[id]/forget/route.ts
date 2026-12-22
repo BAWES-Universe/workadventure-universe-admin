@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { currentIdOf, earlierIdOf } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
 
@@ -61,16 +62,21 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The bot does not remember that person.' }, 404);
+    // A person can have a row kept as history beside the one in use (#505): a Forget of either takes both
+    const who = person.userUuid ? currentIdOf(person.userUuid) : person.userUuid;
+    const earlier = who ? earlierIdOf(who) : null;
+    const others = earlier ? [who, earlier].filter((ref) => ref !== person.userUuid) : [];
     // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
     const [, deleted] = await prisma.$transaction([
-      prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),
+      prisma.botMemoryForget.create({ data: { botId: id, userUuid: who } }),
       prisma.botsMemory.deleteMany({ where: { id: person.id } }),
-      prisma.botFile.deleteMany({ where: forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId }) }),
+      prisma.botFile.deleteMany({ where: forgetFilesWhere(id, { userUuid: who, userId: person.userId }) }),
       // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
       // people still named on it
       ...(person.userUuid
-        ? [prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`]
+        ? [prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${who}) WHERE "bot_id" = ${id} AND ${who} = ANY("seen_by")`]
         : []),
+      ...(others.length > 0 ? [prisma.botsMemory.deleteMany({ where: { botId: id, userUuid: { in: others } } })] : []),
     ]);
     return json(request, { forgotten: deleted.count, everyone: false });
   } catch (error) {

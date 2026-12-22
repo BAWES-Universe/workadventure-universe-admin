@@ -4,10 +4,26 @@
 -- Forget still names them. Nothing is deleted except a Forget that is now kept under the new id.
 BEGIN;
 
--- Saves made while this runs wait for it, so none can take a new id between the check and the move. Reads go on. In the order
--- a Forget writes them, so the two never wait on each other.
-LOCK TABLE "bot_memory_item_forgets", "bots_memory", "bot_memory_forgets", "bot_files", "bots_conversations_recent"
-  IN SHARE ROW EXCLUSIVE MODE;
+-- Saves and Forgets made while this runs wait for it, so none can take a new id between the check and the move. Reads go on.
+-- The writers take these tables in different orders (a manager's Forget writes the whole Forget first, a person's own writes it
+-- last), so no one order is safe: all the locks are taken together or not at all. Giving up sooner than Postgres looks for a
+-- deadlock (1 s), with every lock given back, means neither side is ever stopped for one.
+SET LOCAL lock_timeout = '150ms';
+DO $$
+BEGIN
+  FOR attempt IN 1..200 LOOP
+    BEGIN
+      LOCK TABLE "bot_memory_forgets", "bot_memory_item_forgets", "bots_memory", "bot_files", "bots_conversations_recent"
+        IN EXCLUSIVE MODE;
+      RETURN;
+    EXCEPTION WHEN lock_not_available THEN
+      PERFORM pg_sleep(0.1);
+    END;
+  END LOOP;
+  RAISE EXCEPTION 'The Brick tables stayed busy: nothing was changed, run the migration again';
+END;
+$$;
+SET LOCAL lock_timeout = 0;
 
 CREATE TEMPORARY TABLE "bot_email_ids" ("email" text PRIMARY KEY, "id" text NOT NULL, "user_id" text, "earlier_id" text NOT NULL);
 
@@ -40,7 +56,8 @@ UPDATE "bots_conversations_recent" c SET "user_uuid" = e."id", "user_id" = COALE
 FROM "bot_email_ids" e WHERE c."user_uuid" = e."email";
 
 -- Where the person already has a memory row under the new id, the newer of the two stays in use. The older one is kept beside
--- it, still theirs to see and forget (user_id), under an id no bot looks up.
+-- it, still theirs to see and forget (user_id), under an "earlier-" id: Orbit never hands one to a bot server, and what is
+-- forgotten under the new id holds for it too.
 UPDATE "bots_memory" k SET "user_uuid" = e."earlier_id", "user_id" = COALESCE(k."user_id", e."user_id")
 FROM "bot_email_ids" e, "bots_memory" m
 WHERE k."user_uuid" = e."id" AND m."bot_id" = k."bot_id" AND m."user_uuid" = e."email" AND m."updated_at" > k."updated_at";

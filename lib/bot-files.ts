@@ -315,7 +315,8 @@ export function readersOf(who: Who, call: ForEveryoneHere): string[] | null {
 
 /** Whether everyone who reads the reply was there when the file was put in a chat. */
 export function seenByAll(row: Pick<FileRow, 'seenBy'>, readers: string[] | null): boolean {
-  const seenBy = row.seenBy ?? [];
+  // A reader recorded by email, by the release before #505, is the same reader
+  const seenBy = (row.seenBy ?? []).map(storedPlayerId);
   return readers !== null && readers.length > 0 && readers.every((id) => seenBy.includes(id));
 }
 

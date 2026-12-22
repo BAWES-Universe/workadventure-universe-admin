@@ -3,10 +3,10 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { adoptEmailRows, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
-import { matchesSavedIds, storedPlayerId } from '@/lib/player-id';
+import { isEarlierId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -51,10 +51,13 @@ export async function GET(
     const { searchParams } = new URL(request.url);
     const userUuidFilter = searchParams.get('userUuid');
 
-    const where: { botId: string; userUuid?: string } = { botId };
+    const where: { botId: string; userUuid?: string | { in: string[] } } = { botId };
     if (userUuidFilter) {
-      where.userUuid = userUuidFilter;
+      // Asked for by email, they are found under the saved id too
+      const stored = storedPlayerId(userUuidFilter);
+      where.userUuid = stored === userUuidFilter ? userUuidFilter : { in: [userUuidFilter, stored] };
     }
+    if (isServiceToken) await adoptEmailRows(botId);
 
     const rows = await prisma.botsMemory.findMany({
       where,
@@ -62,7 +65,9 @@ export async function GET(
       include: { user: { select: { uuid: true, email: true } } },
     });
 
-    const restored = rows.map((row) => {
+    // A row kept as history is shown to people, never handed to a bot server: it would come back as a second person
+    const inUse = isServiceToken ? rows.filter((row) => !isEarlierId(row.userUuid)) : rows;
+    const restored = inUse.map((row) => {
       const rawEmotions = (row.emotions as Record<string, unknown> | null) || {};
       const lastEmotionMs = row.lastEmotionUpdate
         ? row.lastEmotionUpdate.getTime()
@@ -95,15 +100,16 @@ export async function GET(
           return [{ ...memory, userUuid }];
         });
     const kept = await withoutForgottenFor(botId, theirs);
-    // A bot server from before #505 looks an account up by the address or own id it knows them by: hand that back to the
-    // bot server alone, so it still finds what it saved and does not write a fresh memory over it
+    // A bot server from before #505 looks an account up by the address or own id it knows them by: hand that back to that
+    // bot server alone, so it still finds what it saved and does not write a fresh memory over it. One that matches saved
+    // ids gets the saved id, the same one a Forget names
     const named = new Map(
       rows.flatMap((row) => {
         const known = [row.user?.email, row.user?.uuid].find((ref) => ref && ref !== row.userUuid && storedPlayerId(ref) === row.userUuid);
         return known ? [[row.userUuid, known] as const] : [];
       }),
     );
-    const memories = isServiceToken ? kept.map((memory) => ({ ...memory, userUuid: named.get(memory.userUuid) ?? memory.userUuid })) : kept;
+    const memories = isServiceToken && !matchesSavedIds(request) ? kept.map((memory) => ({ ...memory, userUuid: named.get(memory.userUuid) ?? memory.userUuid })) : kept;
 
     return NextResponse.json(
       { memories },
@@ -192,6 +198,9 @@ export async function POST(
     if (await isPurged(botId)) {
       return NextResponse.json({ status: 'saved', saveType, gone: true }, { headers: corsHeaders(request) });
     }
+
+    // What the release before #505 wrote under an email is moved first, so a save that carries only a part keeps the rest
+    await adoptEmailRows(botId);
 
     // People the owner asked the bot to forget (#435): their entries are not saved, and the bot server is told to drop
     // them from what it keeps in memory. A bot that nobody asked to forget anything has no rows here, so this changes
@@ -331,9 +340,6 @@ export async function POST(
                 lastEmotionUpdate: lastEmotionUpdate ? new Date(lastEmotionUpdate) : null,
               },
             });
-            // A row the release before this one saved under their email while this one was going out: what was just
-            // written takes its place
-            if (clean && sentAs !== userUuid) await tx.botsMemory.deleteMany({ where: { botId, userUuid: sentAs } });
             return row;
           });
           // Purged while this save was running: nothing was written, and nothing more is
@@ -462,8 +468,6 @@ export async function POST(
                 lastEmotionUpdate: new Date(),
               },
             });
-            // As in a periodic save: what was just written takes the place of a row left under their email
-            if (clean && body.userUuid !== storedUuid) await tx.botsMemory.deleteMany({ where: { botId, userUuid: body.userUuid } });
             return row;
           });
           if (savedNow !== null) written.push(storedUuid);
@@ -486,8 +490,9 @@ export async function POST(
     // Only when someone asked the bot to forget: the people to drop from what it keeps in memory.
     // A bot server from before #505 knows some of these people by the email it sent them under
     const emails = new Map(sent.filter((memory) => memory.sentAs !== memory.userUuid).map((memory) => [memory.userUuid, String(memory.sentAs)]));
-    const forget = forgetNotice(forgetting, { savedIds: matchesSavedIds(request), emails });
-    const forgetItems = await takeItemForgets(botId);
+    const asker = { savedIds: matchesSavedIds(request), emails };
+    const forget = forgetNotice(forgetting, asker);
+    const forgetItems = await takeItemForgets(botId, asker);
     return NextResponse.json(
       {
         status: 'saved',

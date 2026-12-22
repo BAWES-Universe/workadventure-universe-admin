@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { isMadeFromEmail } from './player-id';
+import { nameForBotServer, type BotServerAsker } from './player-id';
 
 /**
  * Bot chat telemetry (#435, stored as hide-conversations). A universe can switch its bots' chat telemetry off: Orbit
@@ -207,12 +207,10 @@ export async function dropForgottenFrom(botId: string, written: string[]): Promi
  */
 export function forgetNotice(
   forgetting: Forgetting,
-  asker: { savedIds: boolean; emails?: ReadonlyMap<string, string> },
+  asker: BotServerAsker,
 ): { everyone: boolean; userUuids: string[]; rows: Forgetting['rows'] } | undefined {
-  // A bot server from before #505 reports a Forget as done whether or not it found anybody, and it finds nobody by an id made
-  // from their email. It is told about such a person only by the address it sent; without one the Forget waits for a bot
-  // server that matches saved ids, and their saves stay refused until then.
-  const nameFor = (userUuid: string) => (asker.savedIds || !isMadeFromEmail(userUuid) ? userUuid : asker.emails?.get(userUuid));
+  // A person who cannot be named to this bot server yet keeps their Forget, and their saves stay refused until then
+  const nameFor = (userUuid: string) => nameForBotServer(userUuid, asker);
   const userUuids = [...forgetting.userUuids].flatMap((userUuid) => nameFor(userUuid) ?? []);
   const rows = forgetting.rows.flatMap((row) => {
     if (row.userUuid === null) return [row];

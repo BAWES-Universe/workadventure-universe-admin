@@ -50,7 +50,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       // The bot server asks every 30 seconds, so a Forget reaches it even while nobody is talking to the bot
       const forget = forgetNotice(await takeForgets(id), { savedIds: matchesSavedIds(request) });
       // Things a person forgot one at a time (game #2003), until the bot server says it dropped them
-      const forgetItems = await takeItemForgets(id);
+      const forgetItems = await takeItemForgets(id, { savedIds: matchesSavedIds(request) });
       return json(request, { botId: id, ...privacy, ...(forget ? { forget } : {}), ...(forgetItems.length > 0 ? { forgetItems } : {}) });
     }
 

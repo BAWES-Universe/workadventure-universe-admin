@@ -331,7 +331,9 @@ export async function GET(
     };
 
     if (userUuid) {
-      where.userUuid = userUuid;
+      // Asked for by email, they are found under the saved id too
+      const stored = storedPlayerId(userUuid);
+      where.userUuid = stored === userUuid ? userUuid : { in: [userUuid, stored] };
     }
     if (userId) {
       where.userId = userId;
