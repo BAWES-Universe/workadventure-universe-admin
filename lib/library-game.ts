@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { ArtifactError } from '@/lib/artifacts';
-import { libraryAccess, loadForMember, resolveUser } from '@/lib/library-service';
+import { libraryAccess, shutOut, loadForMember, resolveUser } from '@/lib/library-service';
 import type { Person } from '@/lib/artifact-service';
 
 /**
@@ -81,9 +81,12 @@ export async function listLibraryTeams(input: { person: Person; artifactId?: str
     where: { addedById: who.id, withdrawnAt: null, universeId: { notIn: here } },
     _count: { _all: true },
   });
-  const names = kept.length
-    ? await prisma.universe.findMany({ where: { id: { in: kept.map((row) => row.universeId) } }, select: { id: true, name: true } })
-    : [];
+  const names = [];
+  if (kept.length) {
+    const found = await prisma.universe.findMany({ where: { id: { in: kept.map((row) => row.universeId) } }, select: { id: true, name: true } });
+    // Banned and then removed is not leaving either
+    for (const universe of found) if (!(await shutOut(universe.id, who.id, now))) names.push(universe);
+  }
   const left = names
     .map((universe) => ({ id: universe.id, name: universe.name, items: kept.find((row) => row.universeId === universe.id)?._count._all ?? 0 }))
     .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));

@@ -2570,6 +2570,21 @@ run('the team Library (real database)', () => {
       expect(answer.left.find((row) => row.id === id)).toEqual({ id, name: 'Team screens', items: 1 });
     });
 
+    test('someone banned and then removed is not told of the team as one they left', async () => {
+      const leaver = 'second';
+      const theirs = await makeArtifact(leaver);
+      await join('screens', leaver);
+      await addTeamCopy({ universeId: id, person: personOf(leaver), artifactId: theirs.id }, ctx());
+      await leaveUniverse(prisma, id, people[leaver].id);
+      const ban = await prisma.ban.create({ data: { userId: people[leaver].id, universeId: id, isActive: true } });
+      try {
+        expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).not.toContain(id);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).toContain(id);
+    });
+
     test('a member reports once however often they say it; only arrangers see the count, and they can clear it', async () => {
       expect(await reportTeamCopy(itemId, personOf('member'))).toEqual({ reported: true });
       await reportTeamCopy(itemId, personOf('member'));

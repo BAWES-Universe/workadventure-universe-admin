@@ -200,6 +200,22 @@ export function libraryPassLifeMs(): number {
 
 // ---- Who is in a Library ------------------------------------------------------------------------------------------
 
+// Fail closed: ANY active ban that has not run out keeps someone out, whether it is from this Universe, from one of its worlds, or
+// from everywhere. Bans are made per world (/api/ban, world safety) and do not take the membership away, so a world ban is the
+// ban that actually happens; waiting for a Universe-wide one would let a banned member keep the Library.
+export async function shutOut(universeId: string, userId: string, now: Date): Promise<boolean> {
+  const banned = await prisma.ban.findFirst({
+    where: {
+      userId,
+      isActive: true,
+      OR: [{ universeId }, { world: { universeId } }, { universeId: null, worldId: null }],
+      AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }],
+    },
+    select: { id: true },
+  });
+  return Boolean(banned);
+}
+
 /**
  * Is this person in the Library of this Universe right now, and what may they do there? Null for everyone else, with no
  * word on why (a guest, someone outside, someone removed, someone banned): the answer is the same.
@@ -216,19 +232,7 @@ export async function libraryAccess(universeId: string, userId: string | null | 
     prisma.user.findUnique({ where: { id: userId }, select: { isGuest: true } }),
   ]);
   if (!universe || !user || user.isGuest) return null;
-  // Fail closed: ANY active ban that has not run out keeps someone out, whether it is from this Universe, from one of its worlds, or
-  // from everywhere. Bans are made per world (/api/ban, world safety) and do not take the membership away, so a world ban is the
-  // ban that actually happens; waiting for a Universe-wide one would let a banned member keep the Library.
-  const banned = await prisma.ban.findFirst({
-    where: {
-      userId,
-      isActive: true,
-      OR: [{ universeId }, { world: { universeId } }, { universeId: null, worldId: null }],
-      AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }],
-    },
-    select: { id: true },
-  });
-  if (banned) return null;
+  if (await shutOut(universeId, userId, now)) return null;
   const owner = universe.ownerId === userId;
   const member = await prisma.universeMember.findUnique({
     where: { universeId_userId: { universeId, userId } },
