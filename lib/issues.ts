@@ -12,6 +12,7 @@ import { OURS_REASONS, PERSON_REASONS, RELAY_REACHED, UNRESOLVED_REASONS } from 
 import { getAppUseReport } from '@/lib/app-use-report';
 import { namesOf } from '@/lib/provider-apps/resolve';
 import { isAppKey } from '@/lib/provider-apps/key';
+import { getCodeJobPause } from '@/lib/workbench/state';
 import { issueDraft } from '@/lib/issue-words';
 import { reportFailure } from '@/lib/report-failure';
 import type { Issue, IssueDetail, IssueEffect, IssueList, IssueSource, IssueState, IssueTab } from '@/lib/issue-types';
@@ -164,6 +165,16 @@ async function checkGroups(now: Date): Promise<Group[]> {
   return grouped(rows, 'check', 'unfinished');
 }
 
+// --- code jobs stopped for everyone: the saved pause (lib/workbench/state.ts). It stays until a super admin turns them back on ------------
+
+async function codeJobGroups(now: Date): Promise<Group[]> {
+  const pause = await getCodeJobPause();
+  // A pause that could not be read holds new jobs back, but nothing says they were stopped
+  if (!pause.paused || pause.reason === 'unreadable') return [];
+  const code = pause.reason === 'provider_ran_tools' ? pause.reason : 'manual';
+  return [{ source: 'codejobs', code, scope: '', effect: 'stopped', times: 1, people: null, bricks: null, lastAt: pause.at ? new Date(pause.at) : now }];
+}
+
 // --- players reported in a room: reports ----------------------------------------------------------------------------------------------
 
 const REPORT_FIELDS = { worldId: true, roomId: true, reporterUuid: true, comment: true, status: true, createdAt: true, room: { select: { name: true } }, world: { select: { name: true } } } as const;
@@ -215,6 +226,7 @@ const SOURCES: Record<Group['source'], (now: Date) => Promise<Group[]>> = {
   ai: aiGroups,
   replies: replyGroups,
   check: checkGroups,
+  codejobs: codeJobGroups,
   player: playerGroups,
 };
 
@@ -227,6 +239,8 @@ function issueOf(group: Group, moved: Case | undefined): Issue {
   if (cameBack) state = 'new';
   // A player report is handled on the world's Safety page, so its state is read from the reports
   if (group.source === 'player') state = group.open ? 'new' : 'fixed';
+  // A stop that is still on is never marked away: it leaves the page when code jobs are turned back on
+  if (group.source === 'codejobs') state = 'new';
   const key = keyOf(group);
   return {
     key,
@@ -308,7 +322,7 @@ async function appNames(keys: string[]): Promise<Map<string, string>> {
   return names;
 }
 
-type Parts = Pick<IssueDetail, 'meter' | 'who' | 'each' | 'models' | 'fix'>;
+type Parts = Pick<IssueDetail, 'meter' | 'who' | 'each' | 'models' | 'fix' | 'resume'>;
 const NOTHING: Parts = { meter: null, who: [], each: [], models: [], fix: null };
 const LIMITS_PAGE = { href: '/admin/ai-providers#limits', kind: 'limit' as const };
 /** The causes a limit on that page decides: the computer budget and each person's share, and a check's steps, share and runs a day. */
@@ -360,6 +374,7 @@ const once = (rows: { at: Date; label: string | null }[]): Parts['each'] => rows
 
 async function partsOf(group: Group, now: Date): Promise<Parts> {
   if (group.source === 'limit') return limitParts(group, now);
+  if (group.source === 'codejobs') return { ...NOTHING, resume: true };
   if (group.source === 'computer') {
     const rows = await prisma.$queryRaw<{ happened_at: Date }[]>(Prisma.sql`SELECT happened_at ${computerJobs(now)} WHERE code = ${group.code} ORDER BY happened_at DESC LIMIT ${EACH}`);
     return { ...NOTHING, each: once(rows.map((row) => ({ at: row.happened_at, label: null }))), fix: COMPUTER_LIMITED.includes(group.code) ? LIMITS_PAGE : null };
@@ -407,7 +422,8 @@ export async function issueDetail(key: string, now: Date = new Date()): Promise<
   if (!group) return null;
   const moved = await prisma.issueCase.findUnique({ where: { key } });
   const detail: IssueDetail = { ...issueOf(group, moved ?? undefined), ...(await partsOf(group, now)), draft: null };
-  if (group.source !== 'player') {
+  // No draft for a safety stop: what stopped it is not for a public issue
+  if (group.source !== 'player' && group.source !== 'codejobs') {
     const { title, body } = issueDraft(detail);
     detail.draft = { title, body };
   }
@@ -415,12 +431,13 @@ export async function issueDetail(key: string, now: Date = new Date()): Promise<
 }
 
 /**
- * Moves an issue to another tab. New forgets the move. False when there is nothing by that key to move; a player report is not moved here.
+ * Moves an issue to another tab. New forgets the move. False when there is nothing by that key to move; a player report and a stop of code
+ * jobs are not moved here.
  * `seenAt` is the last time the person saw it happen: one that happened after that, while the page was open, comes back.
  */
 export async function moveIssue(key: string, state: IssueState, issue?: string, now: Date = new Date(), seenAt?: Date): Promise<boolean> {
   const group = await groupOf(key, now);
-  if (!group || group.source === 'player') return false;
+  if (!group || group.source === 'player' || group.source === 'codejobs') return false;
   if (state === 'new') {
     await prisma.issueCase.deleteMany({ where: { key } });
     return true;

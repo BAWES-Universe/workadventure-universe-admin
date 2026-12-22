@@ -4,6 +4,7 @@
  */
 import { prisma } from '@/lib/db';
 import { issueDetail, listIssues, moveIssue } from '@/lib/issues';
+import { pauseCodeJobs, resumeCodeJobs } from '@/lib/workbench/state';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -120,5 +121,17 @@ run('the Issues page', () => {
     expect(await moveIssue('check.could_not', 'fixed', undefined, new Date(), ago(3))).toBe(true);
     expect((await issueDetail('check.could_not'))?.cameBack).toBe(true);
     await moveIssue('check.could_not', 'new');
+  });
+
+  it('shows a stop of code jobs while it is on, and never lets it be marked away', async () => {
+    await pauseCodeJobs('provider_ran_tools');
+    const row = (await listIssues('new')).issues.find((issue) => issue.source === 'codejobs');
+    expect(row).toMatchObject({ key: 'codejobs.provider_ran_tools', effect: 'stopped' });
+    const detail = await issueDetail('codejobs.provider_ran_tools');
+    expect(detail?.resume).toBe(true);
+    expect(detail?.draft).toBeNull();
+    expect(await moveIssue('codejobs.provider_ran_tools', 'not_a_problem')).toBe(false);
+    await resumeCodeJobs(ownerId);
+    expect((await listIssues('new')).issues.some((issue) => issue.source === 'codejobs')).toBe(false);
   });
 });

@@ -18,6 +18,7 @@ const SOURCE: Record<IssueSource, [string, string]> = {
   ai: ['AI', 'ذكاء'],
   replies: ['Reply limit', 'حد الردود'],
   check: ['Check', 'فحص'],
+  codejobs: ['Code jobs', 'مهام البرمجة'],
   player: ['Player', 'لاعب'],
   brick: ['Brick report', 'بلاغ Brick'],
 };
@@ -61,7 +62,15 @@ export function IssueCard({ issue, ar }: { issue: Issue; ar: boolean }) {
       <h2 className={styles.cardTitle}>{ar ? words.titleAr : words.title}</h2>
       <p className={styles.cause} dir="auto">{ar ? words.causeAr : words.cause}</p>
       <p className={shared.meta}>
-        {issueCounts(issue, ar)} · {ar ? 'آخر مرة' : 'last'} {lastWords(issue.lastAt, ar)}
+        {issue.source === 'codejobs' ? (
+          <span>
+            {ar ? 'منذ' : 'since'} <bdi>{atWords(issue.lastAt, ar)}</bdi>
+          </span>
+        ) : (
+          <>
+            {issueCounts(issue, ar)} · {ar ? 'آخر مرة' : 'last'} {lastWords(issue.lastAt, ar)}
+          </>
+        )}
       </p>
     </>
   );

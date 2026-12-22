@@ -38,6 +38,7 @@ export default function IssuePage() {
   const [state, setState] = useState<'loading' | 'ready' | 'gone' | 'failed'>('loading');
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState(false);
+  const [asked, setAsked] = useState(false);
   const [told, setTold] = useState<'changed' | 'unavailable' | 'busy' | 'by_hand' | 'failed' | null>(null);
   // An issue that was opened but could not be linked here
   const [opened, setOpened] = useState<string | null>(null);
@@ -91,6 +92,21 @@ export default function IssuePage() {
       setBusy(false);
     }
   };
+  const resume = async () => {
+    if (busy) return;
+    setBusy(true);
+    setTold(null);
+    try {
+      const { authenticatedFetch } = await import('@/lib/client-auth');
+      const response = await authenticatedFetch('/api/admin/workbench/resume', { method: 'POST' });
+      if (!response.ok) return setTold('failed');
+      replacePage('/admin/issues');
+    } catch {
+      setTold('failed');
+    } finally {
+      setBusy(false);
+    }
+  };
   const move = (to: IssueState) => void send('', 'PATCH', { state: to, seenAt: issue?.lastAt });
 
   const title = say('Issues', 'المشكلات');
@@ -100,7 +116,8 @@ export default function IssuePage() {
 
   const words = issueWords(issue);
   const draft = issue.draft;
-  const handledElsewhere = issue.source === 'player';
+  const stop = issue.source === 'codejobs';
+  const handledElsewhere = issue.source === 'player' || stop;
   const resets = issue.meter ? new Date(issue.meter.resetsAt).toLocaleDateString(ar ? 'ar-SA-u-ca-gregory' : 'en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' }) : '';
   return (
     <div lang={ar ? 'ar-SA' : 'en-US'} dir={ar ? 'rtl' : 'ltr'} className="grid min-w-0 gap-1" data-testid="issue-page">
@@ -126,8 +143,27 @@ export default function IssuePage() {
             <Link href={issue.fix.href} className={`${shared.tab} ${shared.go} ${styles.action}`} data-testid="issue-fix">{FIX[issue.fix.kind][ar ? 1 : 0]}</Link>
           </div>
         )}
+        {issue.resume && (
+          <>
+            <p className={shared.note}>
+              {say('Stopped since', 'متوقفة منذ')} <bdi>{atWords(issue.lastAt, ar)}</bdi>
+            </p>
+            <div className={shared.btns}>
+              {asked ? (
+                <>
+                  <button type="button" disabled={busy} className={`${shared.tab} ${shared.go}`} data-testid="issue-resume-yes" onClick={() => void resume()}>{say('Yes, turn them on', 'نعم، أعد تشغيلها')}</button>
+                  <button type="button" className={shared.tab} onClick={() => setAsked(false)}>{say('Cancel', 'إلغاء')}</button>
+                </>
+              ) : (
+                <button type="button" className={`${shared.tab} ${shared.go}`} data-testid="issue-resume" onClick={() => setAsked(true)}>{say('Turn code jobs back on', 'إعادة تشغيل مهام البرمجة')}</button>
+              )}
+            </div>
+            {told === 'failed' && <p role="alert">{say('Couldn’t complete this action. Try again.', 'تعذر إتمام العملية. حاول مجددًا.')}</p>}
+          </>
+        )}
       </section>
 
+      {!stop && <>
       <section className={shared.block} data-testid="issue-who">
         <h2 className={styles.heading}>{say('Who', 'من')}</h2>
         {issue.who.length > 0 ? (
@@ -160,6 +196,7 @@ export default function IssuePage() {
         {issue.times > issue.each.reduce((sum, one) => sum + one.times, 0) && <p className={shared.note}>{say('The most recent are shown.', 'تظهر الأحدث فقط.')}</p>}
         <p className={styles.code}>{say('Code', 'الرمز')} <code dir="ltr">{issue.code}</code> · {say('last', 'آخر مرة')} {lastWords(issue.lastAt, ar)}</p>
       </section>
+      </>}
 
       {!handledElsewhere && (
         <section className={shared.block}>

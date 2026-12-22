@@ -6,7 +6,7 @@ export const ISSUE_TABS = ['new', 'working', 'fixed'] as const;
 export type IssueTab = (typeof ISSUE_TABS)[number];
 export type IssueState = IssueTab | 'not_a_problem';
 
-export type IssueSource = 'limit' | 'computer' | 'ai' | 'replies' | 'check' | 'player' | 'brick';
+export type IssueSource = 'limit' | 'computer' | 'ai' | 'replies' | 'check' | 'codejobs' | 'player' | 'brick';
 /** What it did: stopped somebody's work, left something unfinished, or was reported by a person. */
 export type IssueEffect = 'stopped' | 'unfinished' | 'reported';
 
@@ -63,6 +63,8 @@ export interface IssueDetail extends Issue {
   models: string[];
   /** The page that changes what caused it, when one can. */
   fix: { href: string; kind: 'limit' | 'ai' | 'safety' } | null;
+  /** Code jobs are stopped for everyone, and the page offers to turn them back on. */
+  resume?: boolean;
   /** Exactly what Open an issue would post: codes and counts only. */
   draft: { title: string; body: string } | null;
 }

@@ -92,6 +92,11 @@ const CHECK: Record<string, [string, string]> = {
   unsaved: ['No cause was saved for these.', 'لم يُحفظ سبب لهذه.'],
 };
 
+const CODE_JOBS: Record<string, [string, string]> = {
+  provider_ran_tools: ['The code service ran a tool Universe did not ask for, so a safety restriction may not be working. Check before turning them back on.', 'شغّلت خدمة البرمجة أداة لم يطلبها Universe، فقد لا يعمل أحد قيود الأمان. تحقق قبل إعادة تشغيلها.'],
+  manual: ['They were paused by hand.', 'أُوقفت يدويًا.'],
+};
+
 const word = (table: Record<string, [string, string]>, code: string, fallback: string) => table[code] ?? table[fallback];
 
 export function issueWords(issue: Pick<Issue, 'source' | 'code' | 'people' | 'place' | 'quote' | 'ownKey' | 'headline' | 'sentence' | 'headlineAr' | 'sentenceAr'>): Words {
@@ -121,6 +126,10 @@ export function issueWords(issue: Pick<Issue, 'source' | 'code' | 'people' | 'pl
     const [cause, causeAr] = word(CHECK, code, 'could_not');
     return { title: 'Tasks and checks didn’t finish', titleAr: 'لم تكتمل المهام والفحوص', cause, causeAr };
   }
+  if (source === 'codejobs') {
+    const [cause, causeAr] = word(CODE_JOBS, code, 'manual');
+    return { title: 'Code jobs stopped for everyone', titleAr: 'توقفت مهام البرمجة للجميع', cause, causeAr };
+  }
   if (source === 'player') {
     const place = issue.place ?? 'a room';
     const quote = issue.quote ? `“${issue.quote}”` : 'No comment was written.';
@@ -135,6 +144,7 @@ const UNITS: Record<Issue['source'], [string, string, string]> = {
   ai: ['reply', 'replies', 'رد'],
   replies: ['time', 'times', 'مرة'],
   check: ['run', 'runs', 'تشغيل'],
+  codejobs: ['stop', 'stops', 'إيقاف'],
   player: ['report', 'reports', 'بلاغ'],
   brick: ['report', 'reports', 'بلاغ'],
 };
