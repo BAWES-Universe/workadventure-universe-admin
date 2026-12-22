@@ -121,6 +121,10 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
   if (!selection) return [];
   const paused = adapterOn && !!await providerPause();
   const routes = selection.routes;
+  // An App the owner switched off on this Brick is not offered to it again: the choice to have it there is theirs
+  const switchedOff = new Set((await prisma.botMcpServer.findMany({
+    where: { botId: viaBrickId, enabled: false, connectionId: { not: null } }, select: { connectionId: true },
+  })).map((grant) => grant.connectionId));
   const chosen = (id?: string) => routes.find((one) => one.connectionId === id && one.selected);
   const alreadyAdded = (app: { key: string; name: string }, withListed = false) =>
     routes.some((one) => !one.quick && sameApp(one, app)) ||
@@ -129,7 +133,7 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     const selected = chosen(row?.id);
     const connected = !!row && connectedState(row).connected && !selected?.failure;
     return {
-      connectionId: row?.id ?? null, connected, usable: connected && !!selected,
+      connectionId: row?.id ?? null, connected, usable: (connected && !!selected) || (!!row && switchedOff.has(row.id)),
       ...(selected?.message ? { onHold: selected.message } : {}),
       ...(selected?.quick ? { payerLine: selected.payer } : {}),
     };

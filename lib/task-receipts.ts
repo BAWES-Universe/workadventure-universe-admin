@@ -1,4 +1,4 @@
-import { feeLines } from './app-receipt-lines';
+import { feeLines, sameLinesOnce } from './app-receipt-lines';
 import { currentAppResolutions } from './app-use-resolution';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
@@ -690,7 +690,7 @@ function itemOf(header: Header, events: readonly LineEvent[], botName: string, r
     paidBy: who.label,
     lines: [
       ...lines.map(l => ({ ...l, paidBy:l.paidBy ?? linePayer })),
-      ...events.filter(e => e.kind === 'app_use').flatMap(e => feeLines(e,readerId,events.some(m => m.kind === 'model_call'))),
+      ...sameLinesOnce(events.filter(e => e.kind === 'app_use').flatMap(e => feeLines(e,readerId,events.some(m => m.kind === 'model_call')))),
     ],
   };
 }

@@ -14,6 +14,8 @@ export type AddressApproval = AddressDetails & {
   callback: string | null;
   typed: ManualAddresses;
   lookOnly: boolean;
+  /** Written once by the migration for an App connected before addresses were approved. Never by Connect. */
+  legacy?: boolean;
 };
 
 export async function readAddressApproval(target: AddressTarget): Promise<AddressApproval | null> {
@@ -46,8 +48,19 @@ export function addressAccess(approval: AddressApproval, row: ConnectionSecrets)
     ? 'app' : 'universe';
 }
 
-export async function assertApprovedAddress(target: AddressTarget, row: ConnectionSecrets): Promise<AddressApproval> {
+/**
+ * The approval that lets this connection be used. `signingIn` is a new sign-in on the App's page, which always needs an approval the
+ * person gave on the check screen. An App connected before that screen existed keeps working and renewing at the address it had then
+ * (a refresh inside an existing grant needs no tap); signing in again, or another address, goes through Connect.
+ */
+export async function assertApprovedAddress(target: AddressTarget, row: ConnectionSecrets, { signingIn = false } = {}): Promise<AddressApproval> {
   const binding = await readAddressApproval(target);
+  if (binding?.legacy) {
+    if (signingIn) throw new AddressProblem('This App needs a new return address. ' + HOLD);
+    if (binding.resource !== row.serverUrl || binding.authType !== row.authType) throw changed();
+    await publicAddress(row.serverUrl);
+    return binding;
+  }
   if (!binding) {
     // Existing fixed-address links without browser sign-in keep using the original address only.
     // New links and any change to an address must go through Connect.

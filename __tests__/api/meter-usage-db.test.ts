@@ -137,6 +137,8 @@ run('usage for people, and cost for us, in a real database', () => {
         activity: [],
         apps: null,
         credit: [],
+        // The shared allowance for quick connect: nothing is set here, so no amounts
+        quickConnect: { availableMicros: null, totalMicros: null, renewsAt: '2026-12-01T00:00:00.000Z', stops: expect.any(String), warnings: [] },
       });
     });
 
@@ -293,7 +295,7 @@ run('usage for people, and cost for us, in a real database', () => {
       const response = await usageGet(adminCall('/api/me/usage'));
       expect(response.status).toBe(200);
       const json = await response.json();
-      expect(Object.keys(json).sort()).toEqual(['activity', 'apps', 'chat', 'computer', 'credit', 'extra', 'storage', 'version']);
+      expect(Object.keys(json).sort()).toEqual(['activity', 'apps', 'chat', 'computer', 'credit', 'extra', 'quickConnect', 'storage', 'version']);
       // Real reply counts and the person's own credit are theirs to see; never what a provider charged us, and never a price
       expect(JSON.stringify(json)).not.toMatch(/cost|price|provider|\$/i);
     });

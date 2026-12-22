@@ -12,3 +12,12 @@ CREATE TABLE "app_address_approvals" (
 );
 CREATE INDEX "app_address_approvals_connection" ON "app_address_approvals" ("connection_id", "approved_at" DESC);
 CREATE INDEX "app_address_approvals_server" ON "app_address_approvals" ("server_id", "approved_at" DESC);
+
+-- Apps connected before this release keep working as they did: the same address, the same settings, and their sign-in keeps renewing.
+-- One marker each, bound to the address they have now. A new sign-in or another address needs the person's approval, like a new App.
+INSERT INTO "app_address_approvals" ("id", "connection_id", "approval", "approved_at")
+SELECT 'before:' || "id", "id", jsonb_build_object('legacy', true, 'id', 'before', 'resource', "server_url", 'authType', "auth_type", 'lookOnly', false), now()
+FROM "app_connections" WHERE "kind" = 'mcp' AND "source" IN ('listed', 'link');
+INSERT INTO "app_address_approvals" ("id", "server_id", "approval", "approved_at")
+SELECT 'before:' || "id", "id", jsonb_build_object('legacy', true, 'id', 'before', 'resource', "server_url", 'authType', "auth_type", 'lookOnly', false), now()
+FROM "bot_mcp_servers" WHERE "connection_id" IS NULL;

@@ -1,4 +1,4 @@
-import { collisionNote, feeLines, warningLevels } from '@/lib/app-receipt-lines';
+import { collisionNote, feeLines, sameLinesOnce, warningLevels } from '@/lib/app-receipt-lines';
 import { ownFees, hostedFees, personPayer } from '@/lib/app-fees';
 
 const row = {kind:'app_use',quantity:1,costMicros:0,route:'own-app',detail:ownFees(personPayer('lender'),personPayer('lender'))};
@@ -18,6 +18,16 @@ it('shows the return to pending and never bills the member for the intervening w
   expect(lines.at(-1)).toMatchObject({paidBy:'Universe',amountMicros:500,status:'Estimated'});
   expect(feeLines({...event,action:'release'},'reader')[0].label).toBe('Allowance returned');
   expect(feeLines({...event,detail:{...event.detail,capExempt:true}},'reader').some(l=>l.label.includes('Allowance'))).toBe(false);
+});
+it('makes up no fee line for a use recorded before fees were kept', () => {
+  expect(feeLines({...row,detail:{}},'reader')).toEqual([]);
+});
+it('says alike charges once, with the amounts added up', () => {
+  const event = {...row,route:'app',costMicros:300,detail:hostedFees(personPayer('reader'),500,'estimated')};
+  const once = feeLines(event,'reader');
+  const twice = sameLinesOnce([...once, ...feeLines(event,'reader')]);
+  expect(twice.map(l=>l.label)).toEqual(once.map(l=>l.label));
+  expect(twice.map(l=>l.amountMicros)).toEqual(once.map(l=>l.amountMicros === undefined ? undefined : l.amountMicros * 2));
 });
 it('determines once-per-month warning keys, including the mandatory used-up warning',()=>{
   expect(warningLevels(79,100,80)).toEqual([]);
