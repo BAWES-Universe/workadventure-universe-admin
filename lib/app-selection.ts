@@ -89,13 +89,16 @@ function resolve(candidates: Candidate[], saved: Preferences) {
     const pick = picks[0];
     const selected = pick ? group.find((one) => one.serverId === pick.serverId) : group.find((one) => !one.quick) ?? group[0];
     const changed = !!pick && (picks.length !== 1 || pick.binding !== selected?.binding);
+    // Until the owner picks, every connection of their own stays in use, as before: two accounts of one App are not one choice made for them
+    const inUse = (one: Candidate) => one === selected || (!pick && !one.quick);
+    const several = group.filter(inUse).length > 1;
     return group.map((one) => ({
-      ...one, members, selected: one === selected, explicit: !!pick && one === selected,
+      ...one, members, selected: inUse(one), several, explicit: !!pick && one === selected,
       account: saved.separate.some((marked) => marked.binding === one.binding && members.length === 1)
         ? 'Separate account, confirmed by you'
         : group.length > 1 && one.verified && group.every((other) => other.verified === one.verified)
           ? 'Same connected account' : one.account,
-      canSeparate: !!selected && selected !== one && !changed && !one.failure && group.every((other) => other === one || !one.verified || other.verified !== one.verified),
+      canSeparate: !!selected && !inUse(one) && !changed && !one.failure && group.every((other) => other === one || !one.verified || other.verified !== one.verified),
       offer: !!one.key && one.quick && one === selected && !changed && !one.failure && group.some((other) => !other.quick && !other.failure),
       removeFromBrick: !changed && !selected?.quick && one.quick && pick?.switchedFrom === one.serverId ? one.connectionId : null,
       ownCopyServerId: one.quick && selected && !selected.quick ? selected.serverId : null,
@@ -137,10 +140,10 @@ export async function choicesForOwner(botId: string, ownerId: string) {
   if (!state) return null;
   return {
     botId, name: state.name, revision: state.revision,
-    choices: state.routes.map(({ serverId, name, quick, selected, explicit, access, account, payer, failure, kind, since, canSeparate, offer, removeFromBrick }) => ({
+    choices: state.routes.map(({ serverId, name, quick, selected, several, explicit, access, account, payer, failure, kind, since, canSeparate, offer, removeFromBrick }) => ({
       kind, since, canSeparate, offer, removeFromBrick,
       serverId, name, route: quick ? 'Quick connect' : 'Own connection', selected, access, account, payer,
-      issue: failure ? words[failure] : null, canChoose: failure === 'changed' || ((!selected || quick && !explicit) && !failure),
+      issue: failure ? words[failure] : null, canChoose: failure === 'changed' || ((!selected || !explicit && (quick || several)) && !failure),
     })),
   };
 }

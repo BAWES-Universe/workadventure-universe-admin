@@ -13,6 +13,7 @@ const RECEIPTS = '20261218180000_app_use_receipts';
 const WITHDRAWALS = '20261218181000_app_use_withdrawals';
 const CORRECTIONS = '20261218182000_instant_meter_corrections';
 const COLLISIONS = '20261218183000_app_use_collisions';
+const APPROVALS = '20261219110000_app_address_approvals';
 
 /** The statements of a migration in order, with comments removed. */
 function statementsOf(text: string): string[] {
@@ -42,7 +43,7 @@ function withoutLimit(text: string): string[] {
   return unprotected;
 }
 
-describe.each([RECEIPTS, CORRECTIONS])('migration %s lock limit', (name) => {
+describe.each([RECEIPTS, CORRECTIONS, APPROVALS])('migration %s lock limit', (name) => {
   const sql = read(name);
 
   it('runs in one transaction that sets the 5 s limit first and commits last', () => {

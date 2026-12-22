@@ -101,7 +101,8 @@ export async function connectedApp(botId: string, name: string): Promise<Connect
   if (!wanted) return null;
   const state = await selectionForBrick(botId);
   const named = state?.routes.find((one) => [one.name, one.key ?? ''].map(plain).includes(wanted));
-  const selected = named && state?.routes.find((one) => one.selected && named.members.includes(one.serverId));
+  // The one named, when it is in use; otherwise the one the owner chose in its place
+  const selected = named && (named.selected ? named : state?.routes.find((one) => one.selected && named.members.includes(one.serverId)));
   if (!selected || selected.failure) return null;
   if (!selected.quick) return { name: selected.name, stepMicros: 0 };
   const grant = await prisma.botMcpServer.findFirst({ where: { id: selected.serverId, botId, enabled: true }, include: { connection: true } });
