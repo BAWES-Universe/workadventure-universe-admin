@@ -129,7 +129,7 @@ export async function GET(
       );
     }
 
-    const approval = await assertApprovedAddress(server.connectionId ? { connectionId: server.connectionId } : { serverId }, effective)
+    const approval = await assertApprovedAddress(server.connectionId ? { connectionId: server.connectionId } : { serverId }, effective, { signingIn: true })
       .catch((error) => error instanceof AddressProblem ? error : new AddressProblem(HOLD));
     if (approval instanceof AddressProblem) return NextResponse.json({ error: approval.message }, { status: 409, headers: corsHeaders(request) });
     const started = startOAuth({

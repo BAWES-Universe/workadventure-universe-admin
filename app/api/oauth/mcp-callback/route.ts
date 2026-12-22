@@ -193,7 +193,7 @@ export async function GET(request: NextRequest) {
     }
 
     try {
-      const approval = await assertApprovedAddress(connectionId ? { connectionId } : { serverId }, server);
+      const approval = await assertApprovedAddress(connectionId ? { connectionId } : { serverId }, server, { signingIn: true });
       verifyIssuerReply(new URL(request.url), approval, stateData);
     } catch {
       return redirectUrl ? popupRedirect(openerBase, { oauth: 'error', message: 'check_connection' }) : new NextResponse(HOLD, { status: 409 });

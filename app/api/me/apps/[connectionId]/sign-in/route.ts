@@ -38,7 +38,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     } catch {
       return respond({ error: 'Failed to decrypt OAuth configuration' }, 500);
     }
-    const approval = await assertApprovedAddress({ connectionId }, connection).catch((error) => error instanceof AddressProblem ? error : new AddressProblem(HOLD));
+    const approval = await assertApprovedAddress({ connectionId }, connection, { signingIn: true }).catch((error) => error instanceof AddressProblem ? error : new AddressProblem(HOLD));
     if (approval instanceof AddressProblem) return respond({ error: approval.message, check: '/apps/check#connectionId=' + encodeURIComponent(connectionId) }, 409);
     const started = startOAuth({
       approval,
