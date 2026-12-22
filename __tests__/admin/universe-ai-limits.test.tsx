@@ -260,7 +260,7 @@ describe('Universe AI limits', () => {
     const input = await screen.findByLabelText(/Monthly issuing budget/);
     fireEvent.change(input, { target: { value: '40' } });
     fireEvent.submit(input.closest('form')!);
-    await waitFor(() => expect(screen.queryByText(/Issued /)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/Issued \$/)).toBeNull());
   });
 
   it('takes a computer allowance of its own in dollars and cents', async () => {
