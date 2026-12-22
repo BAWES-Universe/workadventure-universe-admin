@@ -13,6 +13,8 @@ jest.mock('@/components/ui/toast', () => ({ useToast: () => ({ addToast: mockAdd
 import { UniverseAiLimits, readInstantLimits } from '@/app/admin/components/limits';
 import { SERVER_LIMITS_RECOMMENDED } from '@/lib/bot-limit-values';
 import { VOICE_LIMITS_RECOMMENDED } from '@/lib/voice-limit-values';
+import { APP_LIMITS_RECOMMENDED } from '@/lib/app-limit-values';
+import { sharedView, sources } from '@/lib/app-funding-values';
 
 // What /api/admin/instant says for two of its limits: money held in millionths of a dollar, shares in hundredths of a percent
 const instant: { on?: boolean; goodwillMaxMicros?: number | null; markupBps?: number | null; maxRunsPerQuestion?: number | null; ceiling?: boolean; collisions?: { days: number; recent: number; total: number } } = {};
@@ -30,6 +32,17 @@ function answer(limits = SERVER_LIMITS_RECOMMENDED, voice = VOICE_LIMITS_RECOMME
     if (url === '/api/admin/meter-settings') {
       if (init?.method === 'PATCH') allowance = JSON.parse(String(init.body)).memberAllowanceMicros;
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ settings: { memberAllowanceMicros: allowance }, missing: [] }) });
+    }
+    // The App limits card reads and saves its own dated record
+    if (url.startsWith('/api/admin/app-limits')) {
+      const version = { revision: 1, at: '2026-12-01T00:00:00.000Z', actor: 'admin', active: APP_LIMITS_RECOMMENDED, pending: [], changes: [], funding: [], accountBudget: false };
+      const none = { instant: 0, computers: 0, flexible: 0 };
+      const card = {
+        month: '2026-12', checked: '2026-12-01T00:00:00.000Z', limit: 29_000_000, quick: 0, instant: 0, keyed: 0, accounts: 0, directCalls: 0,
+        room: sharedView('pro', 29_000_000, 0, 0, 0, 0), credit: sources(none, none, 0, 0), computerRoom: 0, unknownComputer: 0, patch: {},
+        plan: { eligible: 0, issued: 0, replacements: 0, budget: 0 }, token: 'proposal', alerts: [], collisions: [],
+      };
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(init?.method === 'PATCH' ? { saved: true } : { version, recommended: APP_LIMITS_RECOMMENDED, history: [], rollout: null, card }) });
     }
     // Instant Apps' limits (spec v3 O2) come from their own route
     if (url === '/api/admin/instant') {
@@ -242,25 +255,17 @@ describe('Universe AI limits', () => {
   it('a saved rollout budget whose standing could not be read drops the old figures instead of pairing them with the new budget', async () => {
     answer();
     const ok = fetchMock.getMockImplementation()!;
-    let budget = 20_000_000;
+    let saved = false;
     fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/admin/app-limits' && init?.method === 'PATCH') saved = true;
       if (url !== '/api/admin/meter-settings') return ok(url, init);
-      if (init?.method === 'PATCH') {
-        budget = JSON.parse(String(init.body)).rolloutBudgetMicros;
-        // Saved, but this month's standing could not be read
-        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ settings: { memberAllowanceMicros: null, rolloutBudgetMicros: budget }, rollout: null }) });
-      }
-      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ settings: { memberAllowanceMicros: null, rolloutBudgetMicros: budget }, rollout: { issuedMicros: 5_000_000, notGivenPeople: 0 }, missing: [] }) });
+      // Once saved, this month's standing can no longer be read
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ settings: { memberAllowanceMicros: null, rolloutBudgetMicros: saved ? 40_000_000 : 20_000_000 }, rollout: saved ? null : { issuedMicros: 5_000_000, notGivenPeople: 0 }, missing: [] }) });
     });
     render(<UniverseAiLimits />);
-    const row = await screen.findByTestId('limit-rolloutBudget');
-    await waitFor(() => expect(screen.getByTestId('limit-rolloutBudget').textContent).toContain('Issued $5.00 of $20.00 this month'));
-    fireEvent.click(row);
-    fireEvent.click(await screen.findByRole('radio', { name: /Other/ }));
-    fireEvent.change(screen.getByLabelText(/Rollout budget for grants.*in dollars/), { target: { value: '40' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(screen.getByTestId('limit-rolloutBudget').textContent).toContain('$40'));
-    expect(screen.getByTestId('limit-rolloutBudget').textContent).not.toContain('Issued');
+    await screen.findByText(/Issued \$5\.00 of \$20\.00 this month/);
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve terms and sponsor each gap' }));
+    await waitFor(() => expect(screen.queryByText(/Issued \$/)).toBeNull());
   });
 
   it('takes a computer allowance of its own in dollars and cents', async () => {
