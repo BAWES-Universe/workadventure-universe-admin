@@ -481,6 +481,26 @@ run('payments for pages, in a real database', () => {
       await stopPage(request(`/api/me/apps/pages/${one.job.id}`, { method: 'DELETE' }), params({ jobId: one.job.id }));
       expect((await readConnection(id, sara))?.pages).toBe(1);
       expect((await read('')).map((page) => page.artifactId).sort()).toEqual([first, second].sort());
+      // Stopped already is what was asked for: a second Stop (a lost answer, another tab) is not an error
+      expect((await stopPage(request(`/api/me/apps/pages/${one.job.id}`, { method: 'DELETE' }), params({ jobId: one.job.id }))).status).toBe(200);
+    });
+
+    it('says when a page would refuse a checkout, and counts only what was taken through the app it is on now', async () => {
+      const { id, serverId } = await connectGateway();
+      const artifactId = await makeArtifact();
+      await job(serverId, artifactId);
+      gateway();
+      const paid = await checkout(artifactId, '203.0.113.31');
+      await prisma.appPageOrder.update({ where: { id: paid.orderId }, data: { status: 'paid', mode: 'live', paidAt: new Date() } });
+      mockUser.current = { id: sara };
+      const since = new Date(Date.now() - 60 * 60_000).toISOString();
+      const read = async () => (await (await listPages(request(`/api/me/apps/pages?connectionId=${id}&since=${since}`))).json()).pages[0];
+      expect(await read()).toMatchObject({ takesPayments: true, waitsForPublish: false, paid: 1, paidSince: 1 });
+      // The order was made on another app: it is that app's money, whatever page it came from
+      await prisma.appPageOrder.update({ where: { id: paid.orderId }, data: { connectionId: null } });
+      expect(await read()).toMatchObject({ paid: 0, paidSince: 0 });
+      await prisma.appPageJob.update({ where: { artifactId }, data: { definitionHash: 'f'.repeat(64) } });
+      expect(await read()).toMatchObject({ takesPayments: false });
     });
 
     it('does not use a definition that changed since the owner asked', async () => {
