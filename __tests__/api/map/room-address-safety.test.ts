@@ -10,9 +10,10 @@ import { validateAccessToken } from '@/lib/oidc';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), delete: jest.fn() },
+    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), delete: jest.fn(), count: jest.fn(async () => 0) },
     roomTemplateMap: { findUnique: jest.fn() },
     $queryRaw: jest.fn(async () => [{ id: 'world' }]),
+    $executeRaw: jest.fn(),
     $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),
   },
 }));
@@ -124,6 +125,32 @@ describe('choosing the current map again', () => {
   });
 });
 
+describe('switching a room with a file under two host names', () => {
+  const second = 'other.example.test';
+  beforeEach(() => {
+    process.env.DEFAULT_DOMAIN = second;
+    files.set(at('r'), { ...blank(), mapUrl });
+    files.set(at('r', second), { ...furnished(), mapUrl });
+  });
+
+  it('patches the furnished copy that a visit opens, not the first blank one', async () => {
+    const next = play + '/two.tmj';
+    const response = await save({ mapUrl: next });
+    expect(response.status).toBe(200);
+    expect(writes).toEqual([`PATCH ${at('r', second)} /mapUrl`]);
+    expect((await response.json()).wamUrl).toBe(`${storage}/${at('r', second)}`);
+    expect((await (await open()).json()).wamUrl).toBe(`${storage}/${at('r', second)}`);
+  });
+
+  it('writes nothing when the copies cannot be compared', async () => {
+    const storageFake = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (url, init) =>
+      String(url).includes(`/${second}/`) ? new Response(null, { status: 503 }) : storageFake(url, init));
+    expect((await save({ mapUrl: play + '/two.tmj' })).status).toBe(503);
+    expect(writes).toEqual([]);
+  });
+});
+
 describe('room addresses', () => {
   it('lets a renamed room return to its address, with its areas and its current map', async () => {
     files.set(at('r'), furnished());
@@ -133,6 +160,13 @@ describe('room addresses', () => {
     room.mapUrl = play + '/two.tmj'; // switched while it was at the other address
     expect((await save({ slug: 'r' })).status).toBe(200);
     expect(files.get(at('r'))).toMatchObject({ mapUrl: play + '/two.tmj', areas: [{ name: 'Exit' }] });
+  });
+
+  it('lets an address that map storage cannot hold be corrected', async () => {
+    room.slug = 'old..name';
+    expect((await save({ slug: 'fixed' })).status).toBe(200);
+    expect(room.slug).toBe('fixed');
+    expect(writes).toEqual([]);
   });
 
   it('keeps the address from every other room', async () => {
@@ -169,6 +203,13 @@ describe('room addresses', () => {
     (prisma.room.delete as jest.Mock).mockResolvedValue({ ...room, slug: 'renamed' });
     await remove();
     expect([...files.keys()].sort()).toEqual([at('r'), at('renamed') + '.deleted-room']);
+  });
+
+  it('leaves the file when another room has taken the address since the delete', async () => {
+    files.set(at('r'), furnished());
+    (prisma.room.count as jest.Mock).mockResolvedValueOnce(1);
+    expect((await remove()).status).toBe(200);
+    expect(writes).toEqual([]);
   });
 
   it('does not report a finished move whose reply was lost', async () => {

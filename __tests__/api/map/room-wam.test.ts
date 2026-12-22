@@ -10,6 +10,7 @@ jest.mock('@/lib/db', () => ({
     roomTemplateMap: { findUnique: jest.fn() },
     favorite: { count: async () => 0 },
     $queryRaw: jest.fn(async () => [{ id: 'world' }]),
+    $executeRaw: jest.fn(),
     $transaction: jest.fn((run: (db: unknown) => Promise<unknown>) => run(prisma)),
   },
 }));

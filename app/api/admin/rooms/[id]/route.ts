@@ -5,7 +5,7 @@ import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
 import {
-  configuredPlayUrl, discoveryBinding, findRoomWam, reserveRoomAddress, retireRoomWams, RoomAddressError,
+  configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, reserveRoomAddress, retireRoomWams, RoomAddressError,
   roomBinding, roomWamAddresses,
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
@@ -438,15 +438,14 @@ export async function PATCH(
         throw new RoomAddressError(409, 'The world address changed. Reload before saving.');
       }
       const addresses = roomWamAddresses(storage, new URL(play).hostname, world.universe.slug, world.slug, slug, saved.wamUrl);
-      for (const { path, url } of addresses) {
-        try {
-          if (await patchWamMapUrl(storage, path, saved.mapUrl!, token, deadline)) {
-            confirmedUrl = url;
-            break;
-          }
-        } catch (cause) {
-          throw new MapSwitchError('Could not confirm the map change. Please retry the selected map.', { cause });
+      try {
+        // The same choice as a visit: patching another copy would leave visitors on the old map.
+        const target = await findSwitchTarget(storage, token, addresses, deadline);
+        if (target && await patchWamMapUrl(storage, target.path, saved.mapUrl!, token, deadline)) {
+          confirmedUrl = target.url;
         }
+      } catch (cause) {
+        throw new MapSwitchError('Could not confirm the map change. Please retry the selected map.', { cause });
       }
       if (confirmedUrl && saved.wamUrl !== confirmedUrl) {
         await tx.room.update({ where: { id }, data: { wamUrl: confirmedUrl } });
@@ -613,7 +612,7 @@ export async function DELETE(
       where: { id }, include: { world: { select: { slug: true, universe: { select: { slug: true } } } } },
     }));
     // Only after the room is gone: a delete that failed must leave its map where it is.
-    await retireRoomWams(deleted.world.universe.slug, deleted.world.slug, deleted);
+    await retireRoomWams(prisma, deleted.world.universe.slug, deleted.world.slug, deleted);
     
     return NextResponse.json({ success: true });
   } catch (error) {

@@ -7,6 +7,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
     $queryRaw: jest.fn(async () => [{ id: 'w' }]),
+    $executeRaw: jest.fn(),
     $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),
   },
 }));
@@ -24,6 +25,12 @@ const room = {
   worldId: 'world', world: { slug: 'w', isPublic: true, universe: { slug: 'u', isPublic: true } },
 };
 
+// The DEFAULT_DOMAIN host, where this room has no file.
+const elsewhere = (url: unknown) => String(url).startsWith(storage + '/other.example.test/');
+const notThere = () => new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 });
+// A switch looks under both hosts, then patches the file it chose.
+const patched = ['HEAD', 'HEAD', 'HEAD', 'PATCH'];
+
 function save(body: object) {
   return PATCH(new NextRequest(play + '/api/admin/rooms/room', {
     method: 'PATCH', headers: { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN }, body: JSON.stringify(body),
@@ -40,9 +47,10 @@ beforeEach(() => {
   (prisma.room.findUnique as jest.Mock).mockResolvedValue(room);
   (prisma.room.findFirst as jest.Mock).mockResolvedValue(room);
   (prisma.room.update as jest.Mock).mockReset().mockImplementation(async ({ data }) => ({ ...room, ...data }));
-  jest.spyOn(global, 'fetch').mockImplementation(async (url) =>
-    String(url).endsWith('/maps') ? Response.json({ maps: {} }) : Response.json({ mapUrl })
-  );
+  jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+    if (String(url).endsWith('/maps')) return Response.json({ maps: {} });
+    return elsewhere(url) ? notThere() : Response.json({ mapUrl });
+  });
 });
 afterEach(() => jest.restoreAllMocks());
 
@@ -110,12 +118,13 @@ it('never returns an obsolete address if the room identity guard fails', async (
 });
 
 it.each([true, false])('checks the file on a lost PATCH response (applied: %s)', async applied => {
-  jest.mocked(fetch).mockImplementation(async (_url, init) => {
+  jest.mocked(fetch).mockImplementation(async (url, init) => {
+    if (elsewhere(url)) return notThere();
     if (init?.method === 'PATCH') throw new DOMException('timeout', 'TimeoutError');
     return Response.json({ mapUrl: applied ? mapUrl : room.mapUrl });
   });
   expect((await save({ mapUrl })).status).toBe(applied ? 200 : 503);
-  expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH', 'GET']);
+  expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual([...patched, 'GET']);
 });
 
 it('keeps a bound legacy play host on visits and Save without contacting the stored origin', async () => {
@@ -156,7 +165,7 @@ it('recovers a confirmed switch after a failed commit with one guarded database 
     const last = (prisma.room.update as jest.Mock).mock.calls.at(-1)[0];
     expect(last.where).toMatchObject({ id: room.id, slug: room.slug, worldId: room.worldId, mapUrl: room.mapUrl });
     expect(last.data).toMatchObject({ wamUrl: canonical, mapUrl });
-    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH', 'GET']);
+    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual([...patched, 'GET']);
   } finally {
     tx.mockRestore();
   }
@@ -178,7 +187,7 @@ it('keeps a private switch guarded through a failed commit and repair', async ()
   expect(change.where.isPublic).toBe(false);
   expect(repair.where.isPublic).toBe(false);
   expect(repair.data).toEqual({ mapUrl, wamUrl: canonical, templateMapId: null });
-  expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH', 'GET']);
+  expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual([...patched, 'GET']);
 });
 
 it.each(['committed', 'metadata changed', 'newer map'])('confirms a lost database reply when %s', async outcome => {
@@ -207,7 +216,7 @@ it.each(['committed', 'metadata changed', 'newer map'])('confirms a lost databas
       expect(result.error).toContain(outcome === 'newer map' ? 'Storage accepted' : 'other room details');
     }
     expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(
-      outcome === 'metadata changed' ? ['HEAD', 'PATCH', 'GET'] : ['HEAD', 'PATCH']);
+      outcome === 'metadata changed' ? [...patched, 'GET'] : patched);
 
   } finally {
     tx.mockRestore();
@@ -228,14 +237,14 @@ it.each([200, 503])('rolls back delayed recovery on a conflicting or indetermina
     });
   try {
     (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(room).mockResolvedValueOnce(null);
-    jest.mocked(fetch).mockImplementation(async (_url, init) =>
+    jest.mocked(fetch).mockImplementation(async (url, init) => elsewhere(url) ? notThere() :
       Response.json({ mapUrl: room.mapUrl }, { status: init?.method === 'GET' ? status : 200 }));
     const response = await save({ mapUrl });
     expect(response.status).toBe(status === 200 ? 409 : 503);
     expect((await response.json()).error).toContain(status === 200 ? 'changed during recovery' : 'could not be confirmed');
     expect(commit).not.toHaveBeenCalled();
     expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining(canonical + '?_wamCheck='), expect.objectContaining({ method: 'GET' }));
-    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH', 'GET']);
+    expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual([...patched, 'GET']);
   } finally {
     tx.mockRestore();
   }

@@ -6,6 +6,7 @@ jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     $queryRaw: jest.fn(async () => [{ id: 'w' }]),
+    $executeRaw: jest.fn(),
     $transaction: (save: (tx: unknown) => Promise<unknown>) => save(prisma),
     world: { findUnique: jest.fn(async () => ({ slug: 'hq', universe: { slug: 'acme' } })) },
     room: { findUnique: jest.fn(async () => null), create: jest.fn(async () => ({ id: 'new' })) },

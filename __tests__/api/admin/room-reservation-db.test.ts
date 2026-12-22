@@ -4,7 +4,7 @@ import { PrismaClient } from '@prisma/client';
 import { NextRequest } from 'next/server';
 import { PATCH as switchMap } from '@/app/api/admin/rooms/[id]/route';
 import { GET as visit } from '@/app/api/map/route';
-import { discoveryBinding, reserveRoomAddress } from '@/lib/room-wam';
+import { discoveryBinding, reserveRoomAddress, retireRoomWams } from '@/lib/room-wam';
 
 // Use one disposable connection pool for the fixtures and both route requests.
 const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
@@ -131,6 +131,59 @@ run('room address reservations on PostgreSQL', () => {
         where: where({ ...current, updatedAt: new Date(0) }), data: { wamUrl: lounge },
       })).rejects.toMatchObject({ code: 'P2025' });
       await prisma.room.update({ where: where(current), data: { wamUrl: lounge } });
+    } finally {
+      await prisma.user.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it('does not let a replacement room take an address while the deleted room’s file is being moved', async () => {
+    const play = 'https://play.example.test';
+    jest.replaceProperty(process, 'env', {
+      ...process.env, PUBLIC_MAP_STORAGE_URL: 'https://storage.example.test', MAP_STORAGE_API_TOKEN: 'test',
+      PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
+    });
+    const owner = await prisma.user.create({ data: { uuid: randomUUID(), name: 'Delete test' } });
+    try {
+      const universe = await prisma.universe.create({ data: { name: 'Test', slug: randomUUID(), ownerId: owner.id } });
+      const world = await prisma.world.create({ data: { name: 'Office', slug: 'office', universeId: universe.id } });
+      // The deleted room never had a file. Hold its retirement at the storage check.
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let reached!: () => void;
+      const checking = new Promise<void>(resolve => { reached = resolve; });
+      const files = new Set<string>();
+      const moves: string[] = [];
+      let first = true;
+      jest.spyOn(global, 'fetch').mockImplementation(async (url, request) => {
+        if (String(url).endsWith('/move')) {
+          moves.push(String(request?.body));
+          return new Response(null);
+        }
+        if (first) {
+          first = false;
+          reached();
+          await held;
+        }
+        return new Response(null, { status: files.has(String(url)) ? 200 : 404, headers: { 'x-powered-by': 'Express' } });
+      });
+      const gone = { id: randomUUID(), slug: 'lounge', wamUrl: null };
+      const retiring = retireRoomWams(prisma, universe.slug, world.slug, gone);
+      await checking;
+      let replaced = false;
+      const replacing = reserveRoomAddress(prisma, universe.slug, world.slug, 'lounge', tx => tx.room.create({
+        data: { name: 'Lounge', slug: 'lounge', worldId: world.id },
+      })).then(() => {
+        replaced = true;
+        // Its first visit creates the file.
+        files.add(`https://storage.example.test/play.example.test/${universe.slug}/office/lounge/map.wam`);
+      });
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect(replaced).toBe(false);
+      release();
+      await Promise.all([retiring, replacing]);
+      // A late or repeated retirement now finds the new room and leaves its file.
+      await retireRoomWams(prisma, universe.slug, world.slug, gone);
+      expect(moves).toEqual([]);
     } finally {
       await prisma.user.delete({ where: { id: owner.id } });
     }

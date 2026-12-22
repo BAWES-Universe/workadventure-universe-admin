@@ -117,21 +117,21 @@ async function readWam(addresses: ReturnType<typeof roomWamAddresses>, fetcher: 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const deadline = Date.now() + timeoutMs;
-  // As for a visit: a blank copy under one host name must not hide a furnished one under another.
-  let blank: unknown;
+  // As for a visit: the first copy, unless it is blank, every other host name answers and one of those is furnished.
+  const copies: unknown[] = [];
   try {
     for (const { url } of addresses) {
-      if (controller.signal.aborted || Date.now() >= deadline) return blank;
+      if (controller.signal.aborted || Date.now() >= deadline) return copies[0];
       const response = await fetcher(url, { signal: controller.signal, redirect: 'error' });
       if (response.status === 404) continue;
-      if (!response.ok) return blank;
+      if (!response.ok) return copies[0];
       const wam = await response.json();
-      if (!isBlankWam(wam)) return wam;
-      blank ??= wam;
+      if (!copies.length && !isBlankWam(wam)) return wam;
+      copies.push(wam);
     }
-    return blank;
+    return copies.find(wam => !isBlankWam(wam)) ?? copies[0];
   } catch {
-    return blank;
+    return copies[0];
   } finally {
     clearTimeout(timer);
   }

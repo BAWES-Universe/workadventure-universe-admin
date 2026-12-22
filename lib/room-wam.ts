@@ -86,25 +86,46 @@ function reportOtherHostCopy(maps: Record<string, unknown>, addresses: RoomWamAd
 }
 
 // Several host names can each hold a file for this room. A blank copy must not hide one with areas or objects.
+async function furnishedCopy(
+  storage: string, token: string, first: RoomWamAddress, rest: RoomWamAddress[], deadline?: number
+) {
+  const copies: RoomWamAddress[] = [];
+  for (const address of rest) {
+    if (await checkWamExistsDirect(storage, address.path, token, deadline)) copies.push(address);
+  }
+  if (!copies.length) return first;
+  reportRoomStorage(
+    'This room has a map file under more than one host name. Check PLAY_URL and DEFAULT_DOMAIN.',
+    first.path, { copies: copies.map(copy => copy.path) }
+  );
+  if (!isBlankWam(await readStoredWam(first.url, token, deadline))) return first;
+  for (const copy of copies) {
+    if (!isBlankWam(await readStoredWam(copy.url, token, deadline))) return copy;
+  }
+  return first;
+}
+
+// A visit still opens the first copy when the others cannot be compared.
 async function preferFurnished(storage: string, token: string, first: RoomWamAddress, rest: RoomWamAddress[]) {
   try {
-    const copies: RoomWamAddress[] = [];
-    for (const address of rest) {
-      if (await checkWamExistsDirect(storage, address.path, token)) copies.push(address);
-    }
-    if (!copies.length) return first;
-    reportRoomStorage(
-      'This room has a map file under more than one host name. Check PLAY_URL and DEFAULT_DOMAIN.',
-      first.path, { copies: copies.map(copy => copy.path) }
-    );
-    if (!isBlankWam(await readStoredWam(first.url, token))) return first;
-    for (const copy of copies) {
-      if (!isBlankWam(await readStoredWam(copy.url, token))) return copy;
-    }
+    return await furnishedCopy(storage, token, first, rest);
   } catch (error) {
     console.warn('Could not compare the copies of this room map:', error);
   }
   return first;
+}
+
+// A map switch must change the file a visit opens, so it fails when the copies cannot be compared.
+export async function findSwitchTarget(
+  storage: string, token: string, addresses: RoomWamAddress[], deadline: number
+) {
+  // The patch itself checks that a single address has a file.
+  if (addresses.length === 1) return addresses[0];
+  for (const [index, address] of addresses.entries()) {
+    if (await checkWamExistsDirect(storage, address.path, token, deadline)) {
+      return furnishedCopy(storage, token, address, addresses.slice(index + 1), deadline);
+    }
+  }
 }
 
 export async function findRoomWam(storage: string, token: string, addresses: RoomWamAddress[]) {
@@ -128,24 +149,38 @@ export async function findRoomWam(storage: string, token: string, addresses: Roo
 
 /** A deleted room's address can be used again: its file is renamed aside, never removed. */
 export async function retireRoomWams(
-  universe: string, world: string, room: Pick<Room, 'id' | 'slug' | 'wamUrl'>
+  db: PrismaClient, universe: string, world: string, room: Pick<Room, 'id' | 'slug' | 'wamUrl'>
 ) {
   const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
   const play = configuredPlayUrl();
   if (!storage || !token || !play) return;
   try {
     const host = new URL(play).hostname;
-    for (const { path } of roomWamAddresses(storage, host, universe, world, room.slug, room.wamUrl)) {
-      if (await checkWamExistsDirect(storage, path, token)) {
-        await moveWam(storage, path, `${path}.deleted-${room.id}`, token);
+    await db.$transaction(async tx => {
+      // A new room waits here before it checks this address, so its file cannot appear while we move.
+      await lockRoomAddress(tx, universe, world, room.slug);
+      // One that got here first found no file of ours: anything at this address now is its own.
+      const replaced = await tx.room.count({
+        where: { slug: room.slug, world: { slug: world, universe: { slug: universe } } },
+      });
+      if (replaced) return;
+      for (const { path } of roomWamAddresses(storage, host, universe, world, room.slug, room.wamUrl)) {
+        if (await checkWamExistsDirect(storage, path, token)) {
+          await moveWam(storage, path, `${path}.deleted-${room.id}`, token);
+        }
       }
-    }
+    }, { timeout: 60_000 });
   } catch (error) {
     reportRoomStorage(
       'A deleted room\'s map file could not be moved aside, so its address stays reserved.',
       `${universe}/${world}/${room.slug}`, { error: String(error) }
     );
   }
+}
+
+// Held until the transaction ends: reserving an address and moving a deleted room's file off it take turns.
+function lockRoomAddress(tx: Prisma.TransactionClient, universe: string, world: string, room: string) {
+  return tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`room-address:${universe}/${world}/${room}`}, 0))`;
 }
 
 export class RoomAddressError extends Error {
@@ -171,6 +206,7 @@ export async function reserveRoomAddress<T extends { worldId: string; mapUrl?: s
       const deadline = Date.now() + 11_000;
       const saved = await save(tx);
       if (!await lockRoomParents(tx, saved.worldId, universe, world)) throw new RoomAddressError(409, 'The world address changed. Reload before saving.');
+      await lockRoomAddress(tx, universe, world, room);
       const host = new URL(play).hostname;
       const owner = moving && { roomId: moving.id, worldId: saved.worldId };
       const returningTo: string[] = [];
@@ -181,15 +217,16 @@ export async function reserveRoomAddress<T extends { worldId: string; mapUrl?: s
         }
         returningTo.push(path);
       }
-      if (moving && owner) {
+      // An old address that map storage cannot hold has no file to mark, and must not stop the rename.
+      if (moving && owner && validWamSegment(moving.slug)) {
         // Mark the files being left behind, so that this room can come back to them.
         for (const { path, url } of roomWamAddresses(storage, host, universe, world, moving.slug, moving.wamUrl)) {
           if (await checkWamExistsDirect(storage, path, token, deadline)) await stampWamOwner(url, owner, token, deadline);
         }
-        // The map may have been switched since the room was last at this address.
-        if (saved.mapUrl) {
-          for (const path of returningTo) await patchWamMapUrl(storage, path, saved.mapUrl, token, deadline);
-        }
+      }
+      // The map may have been switched since the room was last at this address.
+      if (saved.mapUrl) {
+        for (const path of returningTo) await patchWamMapUrl(storage, path, saved.mapUrl, token, deadline);
       }
       return saved;
     }, { timeout: 12_000 });

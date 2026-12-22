@@ -201,6 +201,22 @@ describe('computeUsedIn', () => {
     }
   });
 
+  it('keeps to the blank first copy when one of the other hosts cannot be checked, as a visit does', async () => {
+    jest.replaceProperty(process, 'env', {
+      ...process.env, PLAY_URL: 'https://play.example.test', DEFAULT_DOMAIN: 'third.example.test',
+    });
+    try {
+      roomFindMany.mockResolvedValue([room('lobby', 'Lobby', 'hq', true, 'https://maps.example.test/alias/u/hq/lobby/map.wam')]);
+      const fetcher = jest.fn(async (url: string) => url.includes('/third.')
+        ? new Response(null, { status: 503 })
+        : Response.json(url.includes('/alias/') ? { areas: [] } : wam([locked(['accountant'], [])])));
+      const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
+      expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [] });
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
   it('retains other rooms’ results and stops at an uncertain response on the first key', async () => {
     roomFindMany.mockResolvedValue([
       room('lobby', 'Lobby', 'hq', true, 'https://maps.example.test/alias/u/hq/lobby/map.wam'),
