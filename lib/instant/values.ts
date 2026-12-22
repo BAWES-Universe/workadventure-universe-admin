@@ -343,7 +343,7 @@ export interface InstantLimits {
   maxRunMicros: number | null;
   /** The most our own exposure to Composio may reach: held for runs not finished, runs whose charge is not known, and the month's settled charges. */
   exposureCeilingMicros: number | null;
-  /** Past this share (in basis points) of recent runs that ended as failures, Instant pauses itself. */
+  /** Past this share (in basis points) of recent runs that ended as failures, Instant stops itself. */
   pauseFailureRateBps: number | null;
   /** The fewest recent runs that rate is read from, so one failure out of two is not an alarm. */
   pauseMinRuns: number | null;
@@ -391,7 +391,7 @@ export const INSTANT_LIMITS_EMPTY: InstantLimits = {
 export const INSTANT_LIMIT_LABELS: Record<keyof InstantLimits, { label: string; hint: string; unit: 'micros' | 'bps' | 'count' | 'minutes' }> = {
   maxRunMicros: { label: 'Most one Instant run may cost', hint: 'Tools whose top price is above this are not offered. Includes Composio’s call fee.', unit: 'micros' },
   exposureCeilingMicros: { label: 'Most Instant may owe Composio', hint: 'Held for runs not finished, runs whose charge is not known yet, and the month’s settled charges. New runs stop at it.', unit: 'micros' },
-  pauseFailureRateBps: { label: 'Pause Instant when this share of runs fail', hint: 'In hundredths of a percent (500 is 5%). Read over the failure window, once enough runs happened.', unit: 'bps' },
+  pauseFailureRateBps: { label: 'Stop Instant when this share of runs fail', hint: 'In hundredths of a percent (500 is 5%). Read over the failure window, once enough runs happened.', unit: 'bps' },
   pauseMinRuns: { label: 'Fewest runs before that check applies', hint: 'So one failure out of two runs is not an alarm.', unit: 'count' },
   goodwillBudgetMicros: { label: 'Most given back for “Didn’t work” in a month', hint: 'Everyone together, calendar month (UTC). Empty: nothing is given back for “Didn’t work”. A failure Universe sees is never charged, whatever this is.', unit: 'micros' },
   goodwillMaxMicros: { label: 'Most one give-back may be', hint: 'Empty: nothing is given back for “Didn’t work”.', unit: 'micros' },
@@ -402,7 +402,7 @@ export const INSTANT_LIMIT_LABELS: Record<keyof InstantLimits, { label: string; 
   unclearWaitMinutes: { label: 'How long an unclear run is looked up for', hint: 'Minutes, from when it went out. After that it is closed on what is known and the person’s hold goes back.', unit: 'minutes' },
   unreachableWaitMinutes: { label: 'How long to wait when Composio’s log cannot be reached', hint: 'Minutes, from when the run went out. After that the person’s hold is given back (they are never charged for it later), the cost is ours, and the Costs report says it was released unconfirmed.', unit: 'minutes' },
   chargeWaitMinutes: { label: 'Wait for Composio’s charge', hint: 'Minutes. After that the top price stands as an estimate until the monthly check.', unit: 'minutes' },
-  pauseWindowMinutes: { label: 'Failure window and wait before trying again', hint: 'Minutes of recent runs the failure check reads. After Instant stops itself, it waits this long, then tries again.', unit: 'minutes' },
+  pauseWindowMinutes: { label: 'Failure window and wait before trying again', hint: 'Minutes of recent runs the failure check reads. After Instant stops itself, it waits this long, then tries again, and longer each time it has to stop again.', unit: 'minutes' },
 };
 
 export const INSTANT_LIMIT_RANGES: Record<keyof InstantLimits, { min: number; max: number }> = {

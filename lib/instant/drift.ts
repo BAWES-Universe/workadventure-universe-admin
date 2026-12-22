@@ -1,5 +1,6 @@
 import { getAdapter } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
+import { toolSchemas } from '@/lib/instant/schema-cache';
 import { pauseInstant } from '@/lib/instant/state';
 import { instantListedPrices, usdToMicros } from '@/lib/instant/values';
 
@@ -32,6 +33,7 @@ export async function checkPriceDrift(adapter: ReadyMadeAdapter | null = getAdap
       const live = await instant.tool(row.tool);
       if (!live || !live.instantSupported) {
         report.gone.push(row.tool);
+        toolSchemas.delete(row.tool);
         continue;
       }
       if (live.priceWords === row.listed) continue;

@@ -3,6 +3,7 @@ import { getAdapter } from '@/lib/app-adapter';
 import { appKeyOf, brickOwnResearch, personOwnResearch } from '@/lib/instant/asker';
 import { instantFundsAreWired } from '@/lib/instant/funds';
 import { instantPauseNow } from '@/lib/instant/recover';
+import { SCHEMA_TTL_MS, toolSchemas as schemas } from '@/lib/instant/schema-cache';
 import { getInstantLimits } from '@/lib/instant/state';
 import { holdFor, instantAllowedArguments, instantAppOf, instantCatalog, missingInstantLimits, type InstantAppInfo } from '@/lib/instant/values';
 import { creditStanding } from '@/lib/credit-spend';
@@ -15,8 +16,6 @@ import { creditStanding } from '@/lib/credit-spend';
  * server cannot ask for it), kept for an hour.
  */
 
-const SCHEMA_TTL_MS = 60 * 60 * 1000;
-const schemas = new Map<string, { at: number; description: string | null; inputSchema: unknown }>();
 
 export interface OfferedTool {
   name: string;

@@ -114,6 +114,24 @@ run('Instant comes back by itself', () => {
     expect(await instantPauseNow(later(152), adapter)).toMatchObject({ paused: false });
   });
 
+  it('waits longer each time too many runs fail again, but not for an empty provider balance', async () => {
+    const { adapter } = prices(() => 'as_listed');
+    await pauseInstant('failure_rate');
+    expect(await instantPauseNow(later(31), adapter)).toMatchObject({ paused: false, strikes: 1 });
+    await pauseInstant('failure_rate');
+    expect(await instantPauseNow(later(59), adapter)).toMatchObject({ paused: true, strikes: 2 });
+    expect(await instantPauseNow(later(61), adapter)).toMatchObject({ paused: false });
+    await pauseInstant('provider_empty');
+    expect(await instantPauseNow(later(31), adapter)).toMatchObject({ paused: false, strikes: 2 });
+  });
+
+  it('counts a late over-price run that lands during a failure stop as the same trouble', async () => {
+    const sent = new Date();
+    await pauseInstant('failure_rate');
+    await pauseInstant('price_over_top', null, undefined, undefined, sent);
+    expect(await getInstantPause()).toMatchObject({ reason: 'price_over_top', strikes: 1 });
+  });
+
   it('never waits more than a day', async () => {
     await prisma.appSetting.create({ data: { key: 'instant-state', value: { paused: false, strikes: 20, struckAt: new Date().toISOString() } } });
     await pauseInstant('price_over_top');

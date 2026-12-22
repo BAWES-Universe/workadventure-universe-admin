@@ -61,12 +61,12 @@ export interface InstantPause {
   retryAt?: string | null;
   /** When it last came back: the failure rate only counts runs that finished after this. */
   resumedAt?: string | null;
-  /** How many times in a row a run cost more than its highest price, and when the last stop for it was: each one doubles the wait. */
+  /** How many stops in a row were for over-price runs or too many failures, and when the last was counted: each one doubles the wait. */
   strikes?: number;
   struckAt?: string | null;
 }
 
-/** An over-price stop this long after the last one counts as the first again. */
+/** A stop this long after the last counted one is the first again. */
 const STRIKES_FORGOTTEN_MS = 7 * 24 * 60 * 60 * 1000;
 
 const struck = (value: { strikes?: unknown; struckAt?: unknown }): Pick<InstantPause, 'strikes' | 'struckAt'> =>
@@ -105,11 +105,12 @@ export async function pauseInstant(reason: string, userId: string | null = null,
     // Strikes older than a week are forgotten, whatever this stop is for
     const recent = !!current.struckAt && at.getTime() - Date.parse(current.struckAt) < STRIKES_FORGOTTEN_MS;
     let count = recent ? struck(current) : {};
-    if (reason === 'price_over_top') {
+    if (reason === 'price_over_top' || reason === 'failure_rate') {
       const before = recent ? (current.strikes ?? 0) : 0;
-      // Several runs of one over-price stop settle one after another, some only after it came back: that is one stop, counted once
-      const same = (current.paused && current.reason === reason) || (!!ranAt && !!current.resumedAt && ranAt.getTime() <= Date.parse(current.resumedAt));
-      count = { strikes: same ? Math.max(before, 1) : before + 1, struckAt: at.toISOString() };
+      // Runs of one fault settle one after another, some during another stop or after it came back: a run that went out before the
+      // last counted stop is that stop's, counted once
+      const same = before > 0 && ((current.paused && current.reason === reason) || (!!ranAt && ranAt.getTime() <= Date.parse(current.struckAt as string)));
+      count = same ? struck(current) : { strikes: before + 1, struckAt: at.toISOString() };
     }
     const state = { paused: true, reason, at: at.toISOString(), ...count };
     const value = state as Prisma.InputJsonValue;

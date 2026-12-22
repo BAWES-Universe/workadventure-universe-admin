@@ -8,6 +8,7 @@ import { monthOf } from '@/lib/meter-values';
 import { brickHasApp } from '@/lib/instant/asker';
 import { getInstantFunds, type InstantFunds } from '@/lib/instant/funds';
 import { instantPauseNow } from '@/lib/instant/recover';
+import { toolSchemas } from '@/lib/instant/schema-cache';
 import { getInstantLimits, getInstantPause, pauseInstant } from '@/lib/instant/state';
 import {
   INSTANT_PROVIDER,
@@ -408,6 +409,8 @@ async function finishCall(runId: string, call: InstantCall, ctx: Ctx): Promise<I
       case 'rejected': {
         // Refused before anything ran: nothing is charged to anyone
         const reason = reasonOfRejection(call.code, call.status);
+        // It may be gone or changed: read live before it is offered again
+        toolSchemas.delete(run.toolSlug);
         // The run says it failed first: the event is written from the run as it now stands
         await tx.instantRun.update({ where: { id: run.id }, data: { state: 'failed', reason, finishedAt: ctx.now, detail: { status: call.status, code: call.code } } });
         // Nothing ran, so there is no call fee either: it is settled at nothing owed

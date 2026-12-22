@@ -7,12 +7,12 @@ import { instantListedPrices } from '@/lib/instant/values';
 const DAY_MINUTES = 24 * 60;
 
 /**
- * How long this stop waits: the failure window (a Limits value). A run that cost more than its highest price may do it again with
- * the price list unchanged, so each time in a row doubles the wait, up to a day (or the window, when that is longer). A price-list
- * stop that takes over from one keeps that longer wait.
+ * How long this stop waits: the failure window (a Limits value). Over-price runs and too many failures may happen again as soon as
+ * it is back, so each such stop in a row doubles the wait, up to a day (or the window, when that is longer). A price-list stop that
+ * takes over from one keeps that longer wait. An empty provider balance always waits one window: a run then costs nothing.
  */
 export function instantWaitMinutes(pause: InstantPause, windowMinutes: number): number {
-  if (!isPriceFault(pause.reason)) return windowMinutes;
+  if (!isPriceFault(pause.reason) && pause.reason !== 'failure_rate') return windowMinutes;
   return Math.min(windowMinutes * 2 ** Math.max(0, (pause.strikes ?? 1) - 1), Math.max(windowMinutes, DAY_MINUTES));
 }
 
@@ -28,7 +28,7 @@ export function instantRetryAt(pause: InstantPause, waitMinutes: number): string
  * Whether Instant is stopped, asked by everything about to use it. Nobody holds a button for this: once the wait is over, the ask
  * itself brings it back, and if the fault is still there it stops again.
  *
- *  - too many failures: it comes back and counts only runs from now on.
+ *  - too many failures: it comes back and counts only runs from now on. Each such stop in a row waits longer.
  *  - the provider's balance ran out: it comes back; a balance still empty stops it again on the next run, with nothing charged.
  *  - a price fault: the price list is read first, and it stays stopped while any price is higher than the table's or cannot be read.
  *    A tool the provider no longer lists does not hold the others back (it is not offered, and a run of it is refused with nothing
