@@ -7,7 +7,7 @@ import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
-const moveSchema = z.object({ state: z.enum(['new', 'working', 'fixed', 'not_a_problem']) }).strict();
+const moveSchema = z.object({ state: z.enum(['new', 'working', 'fixed', 'not_a_problem']), seenAt: z.string().datetime().optional() }).strict();
 const refused = () => NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
 const gone = () => NextResponse.json({ error: 'Not found' }, { status: 404 });
 
@@ -26,7 +26,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 }
 
-/** PATCH /api/admin/issues/:key { state } - moves it to another tab. A player report is handled on the world's Safety page, not here. */
+/** PATCH /api/admin/issues/:key { state, seenAt? } - moves it to another tab. A player report is handled on the world's Safety page, not here. */
 export async function PATCH(request: NextRequest, { params }: { params: Promise<{ key: string }> }) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return refused();
@@ -34,7 +34,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   const body = moveSchema.safeParse(await request.json().catch(() => null));
   if (!body.success) return NextResponse.json({ error: 'Invalid body' }, { status: 400 });
   try {
-    return (await moveIssue(key, body.data.state)) ? NextResponse.json({ state: body.data.state }) : gone();
+    const { state, seenAt } = body.data;
+    return (await moveIssue(key, state, undefined, new Date(), seenAt ? new Date(seenAt) : undefined)) ? NextResponse.json({ state }) : gone();
   } catch (error) {
     console.error('[Issues] Could not move an issue:', error instanceof Error ? error.message : 'unknown');
     reportFailure('api/admin/issues/[key]', '[Issues] Could not move an issue', error);

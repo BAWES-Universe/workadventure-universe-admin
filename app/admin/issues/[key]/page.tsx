@@ -6,7 +6,7 @@ import { useParams } from 'next/navigation';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { EmptyCard, LoadError, LoadingRows } from '../../components/ds';
 import { useArabic } from '../../brick-reports/CaseSummary';
-import { issueWords } from '@/lib/issue-words';
+import { issueWords, peopleCountAr } from '@/lib/issue-words';
 import { REPORT_REPO } from '@/lib/report-codes';
 import type { IssueDetail, IssueState } from '@/lib/issue-types';
 import { Pills, atWords, lastWords } from '../IssueCard';
@@ -91,7 +91,7 @@ export default function IssuePage() {
       setBusy(false);
     }
   };
-  const move = (to: IssueState) => void send('', 'PATCH', { state: to });
+  const move = (to: IssueState) => void send('', 'PATCH', { state: to, seenAt: issue?.lastAt });
 
   const title = say('Issues', 'المشكلات');
   if (state === 'failed') return <LoadError label={title} retry={() => void load()} />;
@@ -140,7 +140,7 @@ export default function IssuePage() {
         ) : (
           <p className={shared.note}>
             {[
-              issue.people ? say(issue.people === 1 ? '1 person' : `${issue.people} people`, `${issue.people} أشخاص`) : null,
+              issue.people ? say(issue.people === 1 ? '1 person' : `${issue.people} people`, peopleCountAr(issue.people)) : null,
               issue.bricks ? say(issue.bricks === 1 ? '1 Brick' : `${issue.bricks} Bricks`, `${issue.bricks} Bricks`) : null,
             ].filter(Boolean).join(' · ') || say('Not recorded', 'غير مسجل')}
             {'. '}

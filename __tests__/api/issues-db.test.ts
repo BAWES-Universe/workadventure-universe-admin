@@ -27,7 +27,9 @@ run('the Issues page', () => {
   });
 
   afterAll(async () => {
-    await prisma.$executeRaw`DELETE FROM "limit_stops" WHERE "person_id" = ${ownerId}`;
+    await prisma.$executeRaw`DELETE FROM "limit_stops" WHERE "person_id" = ${ownerId} OR "bot_id" = ${botId}`;
+    await prisma.computerJob.deleteMany({ where: { botId } });
+    await prisma.botsAiUsage.deleteMany({ where: { botId } });
     await prisma.issueCase.deleteMany({});
     await prisma.bot.delete({ where: { id: botId } });
     await prisma.user.delete({ where: { id: ownerId } });
@@ -65,5 +67,58 @@ run('the Issues page', () => {
     await moveIssue('check.timed_out', 'new');
     expect((await issueDetail('check.timed_out'))?.state).toBe('new');
     expect(await moveIssue('check.nothing', 'fixed')).toBe(false);
+  });
+
+  const job = (over: Record<string, unknown>) =>
+    prisma.computerJob.create({ data: { botId, personId: ownerId, title: 'my private job', status: 'failed', endedAt: ago(1), ...over } as never });
+  const fault = (jobId: string, kind: string, reason: string, at: Date, callId: string) => prisma.computerJobFault.create({ data: { jobId, callId, kind, reason, source: 'universe-ai', at } });
+
+  it('takes a computer job’s cause from a fault it did not get over, and lists what a limit is holding', async () => {
+    const recovered = await job({ endedBy: 'error' });
+    await fault(recovered.id, 'not_ours', 'provider_429', ago(3), 'a');
+    await fault(recovered.id, 'answered', 'ok', ago(2), 'b');
+    const stuck = await job({ endedBy: 'error' });
+    await fault(stuck.id, 'uncertain', 'stream_cut', ago(3), 'a');
+    // Reaching Universe's connection is not a call that worked
+    await fault(stuck.id, 'answered', 'relay_reached', ago(2), 'b');
+    await job({ status: 'stopped', endedBy: 'rule' });
+    await job({ status: 'queued', endedAt: null, queuedFor: 'pool', lastTriedAt: ago(1) });
+    await job({ status: 'queued', endedAt: null, queuedFor: 'paused', pausedWhy: 'allowance', pausedAt: ago(1) });
+    await job({ status: 'queued', endedAt: null, queuedFor: 'paused', pausedWhy: 'person', pausedAt: ago(1) });
+    await job({ status: 'stopped', endedBy: 'person' });
+    const list = await listIssues('new');
+    const computer = Object.fromEntries(list.issues.filter((issue) => issue.source === 'computer').map((issue) => [issue.code, issue.times]));
+    expect(computer).toEqual({ unknown: 1, stream_cut: 1, rule: 1, waiting_pool: 1, paused_allowance: 1 });
+    expect(JSON.stringify(list)).not.toMatch(/private job/);
+    const waiting = await issueDetail('computer.waiting_pool');
+    expect(waiting?.fix?.kind).toBe('limit');
+    expect(waiting?.each).toHaveLength(1);
+  });
+
+  it('keeps one card for each AI cause on Universe AI and on people’s own keys', async () => {
+    const own = await prisma.botsAiProvider.create({ data: { providerId: `${tag}-own`, name: 'Sara private key', type: 'openai', ownerId } });
+    const ours = await prisma.botsAiProvider.create({ data: { providerId: `${tag}-ours`, name: 'Main provider', type: 'openai' } });
+    const used = { botId, talkedUserId: tag, error: true, errorReason: 'busy', model: 'small-model', timestamp: ago(1) };
+    await prisma.botsAiUsage.create({ data: { ...used, providerId: own.providerId, keyOwnerId: ownerId } as never });
+    await prisma.botsAiUsage.create({ data: { ...used, providerId: ours.providerId } as never });
+    const list = await listIssues('new');
+    expect(list.issues.filter((issue) => issue.source === 'ai').map((issue) => issue.key).sort()).toEqual(['ai.busy.own', 'ai.busy.universe']);
+    const universe = await issueDetail('ai.busy.universe');
+    expect(universe?.people).toBe(1);
+    expect(universe?.models).toEqual(['Main provider · small-model']);
+    expect(universe?.fix?.kind).toBe('ai');
+    expect(universe?.draft?.body).toContain('issue: ai.busy.universe');
+    expect(universe?.draft?.body).not.toMatch(/Main provider|small-model/);
+    const theirs = await issueDetail('ai.busy.own');
+    expect(theirs?.fix).toBeNull();
+    expect(JSON.stringify(theirs)).not.toMatch(/Sara private key/);
+    await prisma.botsAiUsage.deleteMany({ where: { botId } });
+    await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [own.providerId, ours.providerId] } } });
+  });
+
+  it('brings back one that happened while the page was open', async () => {
+    expect(await moveIssue('check.could_not', 'fixed', undefined, new Date(), ago(3))).toBe(true);
+    expect((await issueDetail('check.could_not'))?.cameBack).toBe(true);
+    await moveIssue('check.could_not', 'new');
   });
 });

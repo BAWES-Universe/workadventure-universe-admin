@@ -31,6 +31,8 @@ export interface Issue {
   /** A player report: the room or world it was made in, and what the reporter wrote to the admins. */
   place?: string;
   quote?: string;
+  /** A failed AI reply: whether it was on a person's own key and not on Universe's providers. */
+  ownKey?: boolean;
   /** A Brick report: the words already made from its codes. */
   headline?: string;
   sentence?: string;

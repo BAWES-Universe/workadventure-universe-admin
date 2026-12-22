@@ -8,7 +8,7 @@ import { prisma } from '@/lib/db';
 import { reportInbox } from '@/lib/brick-reports';
 import { reportHeadline, reportSentence } from '@/lib/report-words';
 import { AI_FAILURE_REASONS } from '@/lib/ai-failure';
-import { OURS_REASONS, PERSON_REASONS, UNRESOLVED_REASONS } from '@/lib/computer-faults';
+import { OURS_REASONS, PERSON_REASONS, RELAY_REACHED, UNRESOLVED_REASONS } from '@/lib/computer-faults';
 import { getAppUseReport } from '@/lib/app-use-report';
 import { namesOf } from '@/lib/provider-apps/resolve';
 import { isAppKey } from '@/lib/provider-apps/key';
@@ -58,28 +58,41 @@ async function limitGroups(now: Date): Promise<Group[]> {
   return grouped(rows, 'limit', 'stopped');
 }
 
-// --- computer jobs that did not finish: computer_jobs, with the last fault the relay saw (computer_job_faults) ----------------------
+// --- computer jobs: computer_jobs that did not finish, with the last fault the relay saw (computer_job_faults), and those a limit or a
+// full budget is holding now. A job the person stopped or paused, one whose Brick was turned off or deleted, and one waiting only for its
+// turn or for a busy computer are not listed --------------------------------------------------------------------------------------------
 
 const FAULT_CODES = [...OURS_REASONS, ...PERSON_REASONS, ...UNRESOLVED_REASONS];
 
-/** A job the person stopped, or whose Brick was turned off or deleted, is not a failure. */
-const failedJobs = (now: Date) => Prisma.sql`
+/** A fault counts only while no later AI call of the job worked: one it got over is not why it failed. */
+const computerJobs = (now: Date) => Prisma.sql`
   FROM (
-    SELECT j."id", j."person_id", j."bot_id", j."ended_at",
-      CASE WHEN j."ended_by" IN ('pool', 'allowance', 'unanswered') THEN j."ended_by"
+    SELECT j."id", j."person_id", j."bot_id", j."ended_at" AS happened_at,
+      CASE WHEN j."ended_by" IN ('pool', 'allowance', 'unanswered', 'rule') THEN j."ended_by"
+        WHEN f."reason" = 'pool_busy' THEN 'pool'
         WHEN f."reason" IN (${Prisma.join(FAULT_CODES)}) THEN f."reason" ELSE 'unknown' END AS code
     FROM "computer_jobs" j
     LEFT JOIN LATERAL (
-      SELECT "reason" FROM "computer_job_faults" WHERE "job_id" = j."id" AND "kind" <> 'answered' ORDER BY "at" DESC LIMIT 1
+      SELECT last."reason" FROM "computer_job_faults" last
+      WHERE last."job_id" = j."id" AND last."kind" <> 'answered' AND NOT EXISTS (
+        SELECT 1 FROM "computer_job_faults" worked
+        WHERE worked."job_id" = j."id" AND worked."kind" = 'answered' AND worked."reason" <> ${RELAY_REACHED} AND worked."at" > last."at")
+      ORDER BY last."at" DESC LIMIT 1
     ) f ON TRUE
     WHERE j."ended_at" >= ${since(now)}
-      AND (j."ended_by" IN ('pool', 'allowance', 'unanswered', 'error') OR (j."status" = 'failed' AND j."ended_by" IS NULL))
+      AND (j."ended_by" IN ('pool', 'allowance', 'unanswered', 'rule', 'error') OR (j."status" = 'failed' AND j."ended_by" IS NULL))
+    UNION ALL
+    SELECT "id", "person_id", "bot_id", COALESCE("paused_at", "last_tried_at", "created_at"), 'paused_' || "paused_why"
+    FROM "computer_jobs" WHERE "status" = 'queued' AND "queued_for" = 'paused' AND "paused_why" IN ('allowance', 'rule')
+    UNION ALL
+    SELECT "id", "person_id", "bot_id", COALESCE("last_tried_at", "created_at"), 'waiting_' || "queued_for"
+    FROM "computer_jobs" WHERE "status" = 'queued' AND "queued_for" IN ('pool', 'allowance')
   ) jobs`;
 
 async function computerGroups(now: Date): Promise<Group[]> {
   const rows = await prisma.$queryRaw<Counted[]>(Prisma.sql`
     SELECT code, '' AS scope, COUNT(*)::int AS times, COUNT(DISTINCT "person_id")::int AS people, COUNT(DISTINCT "bot_id")::int AS bricks,
-      MAX("ended_at") AS last_at ${failedJobs(now)} GROUP BY code`);
+      MAX(happened_at) AS last_at ${computerJobs(now)} GROUP BY code`);
   return grouped(rows, 'computer', 'stopped');
 }
 
@@ -87,9 +100,12 @@ async function computerGroups(now: Date): Promise<Group[]> {
 
 const AI_CODE = Prisma.sql`CASE WHEN "error_reason" IS NULL THEN 'unsaved' WHEN "error_reason" IN (${Prisma.join([...AI_FAILURE_REASONS])}) THEN "error_reason" ELSE 'other' END`;
 
+/** One card for each cause on Universe's own providers, and one for each cause on people's own keys. */
+const AI_SCOPE = Prisma.sql`CASE WHEN "key_owner_id" IS NULL THEN 'universe' ELSE 'own' END`;
+
 async function aiGroups(now: Date): Promise<Group[]> {
   const rows = await prisma.$queryRaw<Counted[]>(Prisma.sql`
-    SELECT ${AI_CODE} AS code, "provider_id" AS scope, COUNT(*)::int AS times, COUNT(DISTINCT "talked_user_id")::int AS people,
+    SELECT ${AI_CODE} AS code, ${AI_SCOPE} AS scope, COUNT(*)::int AS times, COUNT(DISTINCT "talked_user_id")::int AS people,
       COUNT(DISTINCT "bot_id")::int AS bricks, MAX("timestamp") AS last_at
     FROM "bots_ai_usage" WHERE "error" AND "timestamp" >= ${since(now)} GROUP BY 1, 2`);
   return grouped(rows, 'ai', 'stopped');
@@ -108,6 +124,10 @@ async function replyGroups(now: Date): Promise<Group[]> {
 // --- goals, tasks and checks: brick_item_runs ---------------------------------------------------------------------------------------
 
 const NOT_TAKEN = 'It was not taken up in time';
+const NO_ROOM = 'There was no room in the usage for goals and tasks';
+const RUNS_USED = 'The runs a day were used up';
+/** A run that was asked for and dropped is listed only for these: the rest were changed or switched off by the person. */
+const DROPPED = [NOT_TAKEN, NO_ROOM, RUNS_USED];
 
 /**
  * The fixed sentences the bot server and Orbit write on a failed run, and the code each stands for. Any other text is what the model said
@@ -123,6 +143,8 @@ export const RUN_ERRORS: Record<string, string> = {
   'The person may not message this Brick now': 'not_allowed',
   'It did not finish in time': 'timed_out',
   [NOT_TAKEN]: 'not_taken',
+  [NO_ROOM]: 'no_room',
+  [RUNS_USED]: 'daily_runs',
   'It did not work': 'unsaved',
 };
 
@@ -133,7 +155,7 @@ const RUN_CODE = Prisma.sql`CASE r."error" ${Prisma.join(
 
 const failedRuns = (now: Date) => Prisma.sql`
   FROM "brick_item_runs" r JOIN "brick_items" i ON i."id" = r."item_id"
-  WHERE (r."state" = 'failed' OR (r."state" = 'dropped' AND r."error" = ${NOT_TAKEN})) AND r."finished_at" >= ${since(now)}`;
+  WHERE (r."state" = 'failed' OR (r."state" = 'dropped' AND r."error" IN (${Prisma.join(DROPPED)}))) AND r."finished_at" >= ${since(now)}`;
 
 async function checkGroups(now: Date): Promise<Group[]> {
   const rows = await prisma.$queryRaw<Counted[]>(Prisma.sql`
@@ -144,13 +166,15 @@ async function checkGroups(now: Date): Promise<Group[]> {
 
 // --- players reported in a room: reports ----------------------------------------------------------------------------------------------
 
+const REPORT_FIELDS = { worldId: true, roomId: true, reporterUuid: true, comment: true, status: true, createdAt: true, room: { select: { name: true } }, world: { select: { name: true } } } as const;
+
 async function playerGroups(now: Date): Promise<Group[]> {
-  const rows = await prisma.report.findMany({
-    where: { OR: [{ status: 'open' }, { createdAt: { gte: since(now) } }] },
-    orderBy: { createdAt: 'desc' },
-    take: 500,
-    select: { worldId: true, roomId: true, reporterUuid: true, comment: true, status: true, createdAt: true, room: { select: { name: true } }, world: { select: { name: true } } },
-  });
+  // Every report still to be handled comes first, so the handled ones of a busy month never push one out and the words shown are an open one's
+  const [open, handled] = await Promise.all([
+    prisma.report.findMany({ where: { status: 'open' }, orderBy: { createdAt: 'desc' }, take: 5_000, select: REPORT_FIELDS }),
+    prisma.report.findMany({ where: { status: { not: 'open' }, createdAt: { gte: since(now) } }, orderBy: { createdAt: 'desc' }, take: 500, select: REPORT_FIELDS }),
+  ]);
+  const rows = [...open, ...handled];
   const places = new Map<string, Group>();
   const reporters = new Map<string, Set<string>>();
   for (const row of rows) {
@@ -176,6 +200,7 @@ async function playerGroups(now: Date): Promise<Group[]> {
       reporters.set(scope, new Set());
     }
     group.times += 1;
+    if (row.createdAt > group.lastAt) group.lastAt = row.createdAt;
     group.people = reporters.get(scope)!.add(row.reporterUuid).size;
     group.open ||= row.status === 'open';
   }
@@ -218,6 +243,7 @@ function issueOf(group: Group, moved: Case | undefined): Issue {
     href: `/admin/issues/${encodeURIComponent(key)}`,
     place: group.place,
     quote: group.quote,
+    ownKey: group.source === 'ai' ? group.scope === 'own' : undefined,
   };
 }
 
@@ -285,6 +311,9 @@ async function appNames(keys: string[]): Promise<Map<string, string>> {
 type Parts = Pick<IssueDetail, 'meter' | 'who' | 'each' | 'models' | 'fix'>;
 const NOTHING: Parts = { meter: null, who: [], each: [], models: [], fix: null };
 const LIMITS_PAGE = { href: '/admin/ai-providers#limits', kind: 'limit' as const };
+/** The causes a limit on that page decides: the computer budget and each person's share, and a check's steps, share and runs a day. */
+const COMPUTER_LIMITED = ['pool', 'allowance', 'waiting_pool', 'waiting_allowance', 'paused_allowance'];
+const CHECK_LIMITED = ['no_result', 'no_room', 'daily_runs'];
 
 async function limitParts(group: Group, now: Date): Promise<Parts> {
   const [product, reason] = group.code.split('_limit_');
@@ -332,20 +361,27 @@ const once = (rows: { at: Date; label: string | null }[]): Parts['each'] => rows
 async function partsOf(group: Group, now: Date): Promise<Parts> {
   if (group.source === 'limit') return limitParts(group, now);
   if (group.source === 'computer') {
-    const rows = await prisma.$queryRaw<{ ended_at: Date }[]>(Prisma.sql`SELECT "ended_at" ${failedJobs(now)} WHERE code = ${group.code} ORDER BY "ended_at" DESC LIMIT ${EACH}`);
-    return { ...NOTHING, each: once(rows.map((row) => ({ at: row.ended_at, label: null }))) };
+    const rows = await prisma.$queryRaw<{ happened_at: Date }[]>(Prisma.sql`SELECT happened_at ${computerJobs(now)} WHERE code = ${group.code} ORDER BY happened_at DESC LIMIT ${EACH}`);
+    return { ...NOTHING, each: once(rows.map((row) => ({ at: row.happened_at, label: null }))), fix: COMPUTER_LIMITED.includes(group.code) ? LIMITS_PAGE : null };
   }
   if (group.source === 'ai') {
-    const rows = await prisma.$queryRaw<{ timestamp: Date; model: string | null; own: boolean }[]>(Prisma.sql`
-      SELECT "timestamp", "model", ("key_owner_id" IS NOT NULL) AS own FROM "bots_ai_usage"
-      WHERE "error" AND "timestamp" >= ${since(now)} AND "provider_id" = ${group.scope} AND ${AI_CODE} = ${group.code}
+    const rows = await prisma.$queryRaw<{ timestamp: Date; model: string | null; provider_id: string }[]>(Prisma.sql`
+      SELECT "timestamp", "model", "provider_id" FROM "bots_ai_usage"
+      WHERE "error" AND "timestamp" >= ${since(now)} AND ${AI_SCOPE} = ${group.scope} AND ${AI_CODE} = ${group.code}
       ORDER BY "timestamp" DESC LIMIT ${EACH}`);
+    const universe = group.scope === 'universe';
+    // A server provider is named as the super admin named it. A personal key's name is its owner's words, so it is never read
+    const providers = universe
+      ? await prisma.botsAiProvider.findMany({ where: { providerId: { in: rows.map((row) => row.provider_id) }, ownerId: null }, select: { providerId: true, name: true } })
+      : [];
+    const providerName = new Map(providers.map((one) => [one.providerId, one.name]));
+    const asked = (row: (typeof rows)[number]) => [providerName.get(row.provider_id), row.model].filter(Boolean).join(' · ') || null;
     return {
       ...NOTHING,
-      each: once(rows.map((row) => ({ at: row.timestamp, label: row.model }))),
-      models: [...new Set(rows.flatMap((row) => (row.model ? [row.model] : [])))],
+      each: once(rows.map((row) => ({ at: row.timestamp, label: asked(row) }))),
+      models: [...new Set(rows.flatMap((row) => asked(row) ?? []))],
       // A person's own key is theirs to change; Universe's providers are changed here
-      fix: rows.some((row) => !row.own) ? { href: '/admin/ai-providers', kind: 'ai' } : null,
+      fix: universe ? { href: '/admin/ai-providers', kind: 'ai' } : null,
     };
   }
   if (group.source === 'replies') {
@@ -355,7 +391,7 @@ async function partsOf(group: Group, now: Date): Promise<Parts> {
   if (group.source === 'check') {
     const rows = await prisma.$queryRaw<{ finished_at: Date; kind: string }[]>(Prisma.sql`
       SELECT r."finished_at", i."kind" ${failedRuns(now)} AND ${RUN_CODE} = ${group.code} ORDER BY r."finished_at" DESC LIMIT ${EACH}`);
-    return { ...NOTHING, each: once(rows.map((row) => ({ at: row.finished_at, label: row.kind }))) };
+    return { ...NOTHING, each: once(rows.map((row) => ({ at: row.finished_at, label: row.kind }))), fix: CHECK_LIMITED.includes(group.code) ? LIMITS_PAGE : null };
   }
   const rows = await prisma.report.findMany({
     where: { AND: [{ OR: [{ roomId: group.scope }, { roomId: null, worldId: group.scope }] }, { OR: [{ status: 'open' }, { createdAt: { gte: since(now) } }] }] },
@@ -380,14 +416,16 @@ export async function issueDetail(key: string, now: Date = new Date()): Promise<
 
 /**
  * Moves an issue to another tab. New forgets the move. False when there is nothing by that key to move; a player report is not moved here.
+ * `seenAt` is the last time the person saw it happen: one that happened after that, while the page was open, comes back.
  */
-export async function moveIssue(key: string, state: IssueState, issue?: string, now: Date = new Date()): Promise<boolean> {
+export async function moveIssue(key: string, state: IssueState, issue?: string, now: Date = new Date(), seenAt?: Date): Promise<boolean> {
   const group = await groupOf(key, now);
   if (!group || group.source === 'player') return false;
   if (state === 'new') {
     await prisma.issueCase.deleteMany({ where: { key } });
     return true;
   }
-  await prisma.issueCase.upsert({ where: { key }, create: { key, state, issue: issue ?? null, stateAt: now }, update: { state, stateAt: now, ...(issue ? { issue } : {}) } });
+  const stateAt = seenAt && seenAt < now ? seenAt : now;
+  await prisma.issueCase.upsert({ where: { key }, create: { key, state, issue: issue ?? null, stateAt }, update: { state, stateAt, ...(issue ? { issue } : {}) } });
   return true;
 }
