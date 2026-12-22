@@ -201,7 +201,7 @@ export default function CheckApp() {
               {lookOnly && card.offersRead && <p>If the App does not confirm read access only, Universe will still restrict what Bricks may do.</p>}
               <label className="block"><input name="access" type="radio" checked={!lookOnly} onChange={() => setLookOnly(false)} /> Allow wider access under each Brick’s tool settings</label>
             </fieldset>
-            <p>No Universe connector fee · uses your own {entry.name} account. Your {entry.name} plan and your Brick’s normal use still apply.</p>
+            <p>No Universe App fee · uses your own {entry.name} account. Your {entry.name} plan and your Brick’s normal use still apply.</p>
             <p>Connect approves these details for this connection only{target.connectionId ? ' and all Bricks already using it' : ''}.</p>
           </>}
           {error && <p role="alert" className="rounded-lg border p-3">{error}</p>}
