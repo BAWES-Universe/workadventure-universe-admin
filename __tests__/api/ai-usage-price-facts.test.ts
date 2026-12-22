@@ -79,3 +79,24 @@ describe('the usage report', () => {
     expect(stats.byBot.b1).toMatchObject({ cost: 0.000025, oldEstimateCost: 0.03, unknownCalls: 2 });
   });
 });
+
+describe('why a failed reply failed', () => {
+  const saved = async (body: object) => {
+    await track(body);
+    return usage.create.mock.calls[usage.create.mock.calls.length - 1][0].data;
+  };
+
+  it('keeps the cause and the model of a failed call', async () => {
+    expect(await saved({ error: true, errorReason: 'model_not_found', model: 'deepseek-chat' })).toMatchObject({ errorReason: 'model_not_found', model: 'deepseek-chat' });
+  });
+
+  it('keeps neither on a call that worked, and neither from a bot server that does not say', async () => {
+    expect(await saved({ errorReason: 'busy', model: 'deepseek-chat' })).toMatchObject({ errorReason: null, model: null });
+    expect(await saved({ error: true })).toMatchObject({ errorReason: null, model: null });
+  });
+
+  it('never keeps words it does not know, or a model that is really an address', async () => {
+    expect(await saved({ error: true, errorReason: 'the key sk-123 was refused', model: 'https://user:pw@host/v1' })).toMatchObject({ errorReason: 'other', model: null });
+    expect(await saved({ error: true, errorReason: 42, model: 'x'.repeat(101) })).toMatchObject({ errorReason: null, model: null });
+  });
+});

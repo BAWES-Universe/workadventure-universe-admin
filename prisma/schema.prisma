@@ -2385,6 +2385,10 @@ model BotsAiUsage {
   cost            Decimal? @db.Decimal(10, 4)
   latency         Int?
   error           Boolean  @default(false)
+  // Why a failed call failed, one word of lib/ai-failure.ts, and the model it was made on. Empty on calls that worked and on rows from
+  // before the bot server said, which have no cause saved.
+  errorReason     String?  @map("error_reason") @db.VarChar(24)
+  model           String?  @db.VarChar(100)
   timestamp       DateTime @default(now())
   // What a reply cost and how that was worked out (game #1173). Empty on rows from before it, which are the "old estimates".
   // Token counts never overlap: inputTokens is input that was neither read from nor written to a cache, outputTokens is

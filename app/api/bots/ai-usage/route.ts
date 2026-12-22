@@ -6,6 +6,7 @@ import { UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { readUsagePriceFacts } from '@/lib/ai-usage-cost';
 import { readUsageChannel, resolveUsagePerson } from '@/lib/usage-person';
 import { recordModelCall } from '@/lib/meter';
+import { readFailureFacts } from '@/lib/ai-failure';
 import { runOfBrick } from '@/lib/brick-items';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
 
@@ -119,6 +120,8 @@ export async function POST(request: NextRequest) {
         ...(facts ?? {}),
         latency,
         error,
+        // Why it failed and on which model (lib/ai-failure.ts)
+        ...readFailureFacts(body),
         timestamp: timestamp ? new Date(timestamp) : new Date(),
         // Who talked (as the bot server knows them) and whose key paid; the key's owner comes from the provider row, never from the request
         talkedUserId: talked,
