@@ -238,7 +238,8 @@ export async function listBrickFilesPage(
  * Delete a file the person sent their Brick. False when it is not one of theirs to delete: someone else's, one the Brick
  * made (those are the person's to keep, and are deleted from Your artifacts), or one that is gone. The Brick can no
  * longer find, read or send it, the text kept from it goes with it, and an uploader file waits in the removal list until
- * the bot server has taken it out of the uploader (see lib/bot-file-removals.ts), unless another row still opens the same stored file.
+ * the bot server has taken it out of the uploader (see lib/bot-file-removals.ts), unless another row still opens the same stored file
+ * or it is in somebody's list of what was shared in a nearby chat.
  */
 export async function deleteSentFile(botId: string, userId: string, fileId: string): Promise<boolean> {
   const row = await prisma.botFile.findFirst({ where: { id: fileId, botId, ownerId: userId, source: 'person' }, select: { id: true, bucket: true, fileId: true } });
@@ -251,8 +252,10 @@ export async function deleteSentFile(botId: string, userId: string, fileId: stri
     const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
     if (deleted.count === 0) return false;
     if (bucket && stored) {
-      // The uploader's file goes only when no other row still opens it
-      const stillUsed = await tx.botFile.count({ where: { bucket, fileId: stored } });
+      // The uploader's file goes only when no other row still opens it and nobody keeps it among what was shared in a nearby
+      // chat (game #1424): those people would lose it
+      const stillUsed =
+        (await tx.botFile.count({ where: { bucket, fileId: stored } })) + (await tx.nearbySharedItem.count({ where: { fileId: `${bucket}/${stored}` } }));
       if (stillUsed === 0) await tx.botFileRemoval.upsert({ where: { bucket_fileId: { bucket, fileId: stored } }, update: {}, create: { botId, bucket, fileId: stored } });
     }
     return true;

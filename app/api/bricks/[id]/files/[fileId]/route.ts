@@ -17,7 +17,7 @@ export async function OPTIONS(request: NextRequest) {
  * The owner deletes a file they sent their Brick (game #2003), the one change the files list allows. A file the Brick
  * made is not deleted here (it is theirs to keep: Your artifacts has its delete), and the answer for it is the same as for a
  * file that is not there. The Brick can no longer find, read or send the file, and the uploader's copy is taken out
- * by the bot server.
+ * by the bot server unless someone else still has it (see deleteSentFile).
  */
 export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string; fileId: string }> }) {
   try {
