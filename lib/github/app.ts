@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Universe's own GitHub App (game #2041): the door every person signs in to GitHub through. It never acts on its own: a Brick
@@ -80,6 +81,7 @@ export async function readGitHubApp(): Promise<{ app: GitHubApp | null; appId: n
     }
   } catch (error) {
     console.error('[GitHubApp] Could not read the app:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/github/app', '[GitHubApp] Could not read the app', error);
   }
   return { app, appId: typeof value?.appId === 'number' ? value.appId : null };
 }
@@ -93,6 +95,7 @@ export async function getGitHubApp(): Promise<GitHubApp | null> {
     app = (await readGitHubApp()).app;
   } catch (error) {
     console.error('[GitHubApp] Could not read the app:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/github/app', '[GitHubApp] Could not read the app', error);
   }
   // Forgotten while this was being read: what was read may be older than what was saved, so it answers this call only
   if (forgotten === startedAt) cached = { at: Date.now(), app };

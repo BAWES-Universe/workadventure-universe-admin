@@ -12,6 +12,7 @@ import { routeIsPaused } from '@/lib/computer-route-pause';
 import { POOL_BUSY_WORDS } from '@/lib/task-receipt-words';
 import { tellSentry } from '@/lib/computer-alerts';
 import { ORBIT_SOURCE, POOL_CUTOFF_CALL, admitLockKey, cutoffLockKey, hasCallAdmission, hasFinishIntent, hasOwnKeyCall, hasPoolCutoff, recordCallAdmission, recordTurnAdmitted, authorizeOwnKeyCall, recordPoolCutoff, recordPoolRefusal, retirePoolRefusals } from '@/lib/computer-faults';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A model call a Brick's computer makes (build handoff v2, section 5): room is taken BEFORE the call, and what it really cost is
@@ -89,6 +90,7 @@ export async function authorizeModelCall(
       if (!kept) return { ok: false, reason: 'refused' };
     } catch (error) {
       console.error('[Computer] Could not note an own-key call, so it is not authorized:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer-calls', '[Computer] Could not note an own-key call, so it is not authorized', error);
       return { ok: false, reason: 'refused' };
     }
     return { ok: true, ...base, reservedMicros: null };
@@ -110,6 +112,7 @@ export async function authorizeModelCall(
     // The key is looked at again by `authorizedPastCutoff`, with the time read after the room's wait for the pool's lock (and after the cutoff's, when there is one): a key that ran out meanwhile is no longer good
     const stands = await authorizedPastCutoff(base.jobId, input.callId, input.token, verified.generation, clock, { turn: input.turn, run: input.run }, base.personId, room.created ? null : base.personId).catch((error) => {
       console.error('[Computer] Could not look again at a call that was authorized:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer-calls', '[Computer] Could not look again at a call that was authorized', error);
       return false;
     });
     if (!stands) {
@@ -164,6 +167,7 @@ async function giveBackUnusedRoom(jobId: string, callId: string, clock: () => Da
       return;
     } catch (error) {
       console.error('[Computer] Could not give back room:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer-calls', '[Computer] Could not give back room', error);
       if (attempt < GIVE_BACK_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
     }
   }
@@ -230,6 +234,7 @@ async function refusedForPool(jobId: string, callId: string, route: string | nul
     );
   } catch (error) {
     console.error('[Computer] Could not note a model call refused for our capacity:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-calls', '[Computer] Could not note a model call refused for our capacity', error);
     return;
   }
   // The slow end of the job (it cancels the agent's turn, hands files over with timeouts of up to 20 s, rests the machine) is NOT part of the answer: the refusal is answered first, so the relay never sees an authorize
@@ -305,6 +310,7 @@ export async function endStuckCutoffs(now: Date, batch: number): Promise<number>
       if (await endForRefusal(job.id, { reason: 'pool', words: POOL_BUSY_WORDS }, now)) ended += 1;
     } catch (error) {
       console.error('[Computer] Could not end a job whose cutoff was decided:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer-calls', '[Computer] Could not end a job whose cutoff was decided', error);
     }
   }
   return ended;
@@ -401,6 +407,7 @@ export async function releaseUnadmittedCallRoom(jobId: string, callId: string, k
     );
   } catch (error) {
     console.error('[Computer] Could not look at a lapsed call’s admission:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-calls', '[Computer] Could not look at a lapsed call’s admission', error);
     return 'unknown';
   }
 }
@@ -428,6 +435,7 @@ async function endForRefusal(jobId: string, why: { reason: 'allowance' } | { rea
     return true;
   } catch (error) {
     console.error('[Computer] Could not end a job whose model call was refused:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-calls', '[Computer] Could not end a job whose model call was refused', error);
     return false;
   }
 }

@@ -3,6 +3,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { describeBot, recordMeterEvent } from '@/lib/meter';
 import { personKeyOf, readMeterEvent } from '@/lib/meter-values';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -72,6 +73,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ results }, { status: results.some((result) => result.status === 'retry') ? 503 : 200 });
   } catch (error) {
     console.error('[Meter] Could not record events:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/meter/events', '[Meter] Could not record events', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

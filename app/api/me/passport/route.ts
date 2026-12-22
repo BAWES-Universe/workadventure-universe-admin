@@ -5,6 +5,7 @@ import { loadPassport } from '@/lib/passport';
 import { CARD_STAMPS } from '@/lib/stamps';
 import { prisma } from '@/lib/db';
 import { SHARING_KEYS, sharePassportFromRows } from '@/lib/people-settings';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -31,6 +32,7 @@ export async function GET(request: NextRequest) {
     return respond(request, { passport, card: shown.stamps.slice(0, CARD_STAMPS), audience: sharePassportFromRows(rows) });
   } catch (error) {
     console.error('[Passport] Load failed:', error);
+    reportFailure('api/me/passport', '[Passport] Load failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

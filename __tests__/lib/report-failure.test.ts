@@ -1,0 +1,62 @@
+/**
+ * The report of one of our own failures (lib/report-failure.ts): what leaves for Sentry is the place, a code and our own frames,
+ * never the error's words or anything the SDK collected around it.
+ */
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+import * as Sentry from '@sentry/nextjs';
+import { failureCode, keepAllowlisted, reportFailure } from '@/lib/report-failure';
+
+const capture = Sentry.captureException as jest.Mock;
+beforeEach(() => capture.mockReset());
+
+const everything = () => {
+  const [sent, context] = capture.mock.calls[0];
+  return { sent: sent as Error, context, all: `${sent.name} ${sent.message} ${sent.stack} ${JSON.stringify(context)}` };
+};
+
+it('sends the place, a code and our frames, and none of the error’s words', () => {
+  const error = Object.assign(new Error('key sk-live-123 refused for sara@example.com\n    at home (secret:1:1)'), { code: 'P2002' });
+  reportFailure('api/test', 'Could not save', error);
+  const { sent, context, all } = everything();
+  expect(sent.message).toBe('api/test: Could not save (P2002)');
+  expect(context.tags).toEqual({ area: 'api/test', step: 'Could not save', code: 'P2002', report: 'allowlisted' });
+  expect(sent.stack).toContain('report-failure.test');
+  expect(all).not.toMatch(/sk-live|sara@example|secret:1:1/);
+});
+
+it('holds repeats back for ten minutes and counts them on the next one', () => {
+  const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+  for (let i = 0; i < 4; i++) reportFailure('api/test', 'Again', new TypeError('x'));
+  expect(capture).toHaveBeenCalledTimes(1);
+  now.mockReturnValue(1_000 + 10 * 60_000);
+  reportFailure('api/test', 'Again', new TypeError('x'));
+  expect(capture.mock.calls[1][1].extra).toEqual({ heldSinceLast: 3 });
+  now.mockRestore();
+});
+
+it('leaves out a sign-in that was turned away', () => {
+  reportFailure('api/test', 'Refused', new Error('Unauthorized: Invalid service token'));
+  expect(capture).not.toHaveBeenCalled();
+});
+
+it('never throws, whatever it is given or however Sentry fails', () => {
+  capture.mockImplementation(() => {
+    throw new Error('down');
+  });
+  expect(() => reportFailure('api/test', 'Down', 'a string')).not.toThrow();
+  expect(() => reportFailure('api/test', 'Nothing')).not.toThrow();
+});
+
+it('takes a code from the error, its status or its class, and nothing that looks like words', () => {
+  expect(failureCode({ code: 'ECONNREFUSED' })).toBe('ECONNREFUSED');
+  expect(failureCode({ status: 503 })).toBe('http_503');
+  expect(failureCode({ code: 'the key was sk-1', name: 'RangeError' })).toBe('RangeError');
+  expect(failureCode('boom')).toBe('no_error_object');
+});
+
+it('drops what the SDK collected around one of these reports, and leaves every other event alone', () => {
+  const report = { tags: { report: 'allowlisted' }, breadcrumbs: [{ message: 'chat text' }], request: { data: 'a key' }, user: { email: 'a@b.c' }, extra: { heldSinceLast: 2, other: 'x' }, contexts: { runtime: { name: 'node' }, nextjs: { request_path: '/x' } } };
+  expect(keepAllowlisted(report)).toEqual({ tags: { report: 'allowlisted' }, extra: { heldSinceLast: 2 }, contexts: { runtime: { name: 'node' } } });
+  const other = { breadcrumbs: [1], request: { url: '/x' } };
+  expect(keepAllowlisted(other)).toEqual({ breadcrumbs: [1], request: { url: '/x' } });
+});

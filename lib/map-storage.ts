@@ -8,6 +8,8 @@
 /**
  * WAM File Format
  */
+import { reportFailure } from '@/lib/report-failure';
+
 export interface WAMFileFormat {
   version: string;
   mapUrl: string; // External TMJ URL (absolute)
@@ -94,6 +96,7 @@ export async function checkWamExists(
     return data.maps?.[wamPath] !== undefined;
   } catch (error) {
     console.error('Error checking WAM existence:', error);
+    reportFailure('lib/map-storage', 'Error checking WAM existence', error);
     return false;
   }
 }
@@ -119,6 +122,7 @@ export async function checkWamExistsDirect(
     return response.ok;
   } catch (error) {
     console.error('Error directly checking WAM file existence:', error);
+    reportFailure('lib/map-storage', 'Error directly checking WAM file existence', error);
     return false;
   }
 }

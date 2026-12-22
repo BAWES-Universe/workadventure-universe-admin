@@ -6,6 +6,7 @@ import { prisma } from '@/lib/db';
 import { readCodeJobsBudget } from '@/lib/workbench/budget';
 import { getCodeJobLimits, getCodeJobPause, saveCodeJobLimits } from '@/lib/workbench/state';
 import { CODE_JOB_LIMIT_LABELS, CODE_JOB_LIMIT_RANGES, CODE_JOB_LIMITS_RECOMMENDED, CODE_JOB_NEEDED, checkCodeJobLimits, missingCodeJobLimits, type CodeJobLimits } from '@/lib/workbench/values';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -53,6 +54,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(await answer());
   } catch (error) {
     console.error('[CodeJob] Could not read the limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/workbench', '[CodeJob] Could not read the limits', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -69,6 +71,7 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json(await answer());
   } catch (error) {
     console.error('[CodeJob] Could not save the limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/workbench', '[CodeJob] Could not save the limits', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

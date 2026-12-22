@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { effectiveServer } from '@/lib/app-connections';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -130,6 +131,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error listing MCP servers:', error);
+    reportFailure('api/admin/mcp-servers', 'Error listing MCP servers', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

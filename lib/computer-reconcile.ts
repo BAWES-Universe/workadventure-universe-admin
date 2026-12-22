@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getComputerProvider, type ComputerProvider, type ProviderDay } from '@/lib/computer-provider';
 import { COLD_RUN_MAX_MS } from '@/lib/computer-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The daily check of our books against the computer provider's own bill (build handoff v2, section 8: "Reconciliation: daily, against
@@ -215,6 +216,7 @@ export async function reconcileComputers(now: Date = new Date(), provider: Compu
     } catch (error) {
       await prisma.appSetting.upsert({ where: { key: TRIED_KEY }, create: { key: TRIED_KEY, value: now.toISOString() }, update: { value: now.toISOString() } });
       console.error('[Computer] The provider’s bill for', day, 'could not be read:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer-reconcile', '[Computer] The provider’s bill for', error);
       return { ...result, failed: true };
     }
     const compared = compareDay(bill, await booksFor(day, now), provider.microsPerMinute());

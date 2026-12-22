@@ -11,6 +11,7 @@ import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request
 import { readKey } from '@/lib/app-direct/connect';
 import { scrubDeep } from '@/lib/app-direct/scrub';
 import { ensureKeyAppTools, fingerprintOf, toolNameOf } from '@/lib/app-direct/policy';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Using a key app (game #2044). The bot server asks Orbit to run ONE operation of an app's definition with arguments the model
@@ -126,7 +127,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     sourceRef: null,
     // Which app and which operation, never the arguments or what came back
     detail: { app: connection.name, operation: operation.id, heading: headingOf(operation), verified: operation.verified },
-  }).catch((error) => console.error('[KeyApps] Could not write the use to the books:', error instanceof Error ? error.message : 'unknown'));
+  }).catch((error) => { console.error('[KeyApps] Could not write the use to the books:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/app-direct/use', '[KeyApps] Could not write the use to the books', error); });
 
   // Reports are ordered by when the request went out, not when the answer came back: a refusal for a key that was replaced meanwhile is old news
   const startedAt = new Date();
@@ -217,6 +218,7 @@ export async function keyAppsOf(botId: string): Promise<KeyAppView[]> {
       await ensureKeyAppTools(row.id);
     } catch (error) {
       console.error('[KeyApps] Could not make the tools of one app:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/app-direct/use', '[KeyApps] Could not make the tools of one app', error);
       continue;
     }
     const hash = connection.definitionHash as string;

@@ -4,6 +4,7 @@ import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
 import type { AdminBannedData } from '@/types/workadventure';
 import { bansCoveringWorld } from '@/lib/moderation';
+import { reportFailure } from '@/lib/report-failure';
 
 /** The universe and world a room address names, or null when it isn't a room address (answered with a 400). */
 function worldOf(address: string): { universe: string; world: string } | null {
@@ -84,6 +85,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error in /api/ban GET:', error);
+    reportFailure('api/ban', 'Error in /api/ban GET', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -182,6 +184,7 @@ export async function POST(request: NextRequest) {
     }
     
     console.error('Error in /api/ban POST:', error);
+    reportFailure('api/ban', 'Error in /api/ban POST', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

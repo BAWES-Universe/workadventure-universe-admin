@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { NOT_SYSTEM_USER } from '@/lib/system-user';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import type { MemberData } from '@/types/workadventure';
+import { reportFailure } from '@/lib/report-failure';
 
 const MAX_RESULTS = 20;
 
@@ -89,6 +90,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error in /api/members:', error);
+    reportFailure('api/members', 'Error in /api/members', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

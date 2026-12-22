@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { ADMIN_EVERY_WORLD, tagsGiveAdministrator } from '@/lib/universe-members';
 import { notifyInvitation } from '@/lib/push-messages';
+import { reportFailure } from '@/lib/report-failure';
 
 const inviteToWorldSchema = z.object({
   worldId: z.string().uuid(),
@@ -224,6 +225,7 @@ export async function POST(
       );
     }
     console.error('Error inviting user:', error);
+    reportFailure('api/admin/users/[id]/invite', 'Error inviting user', error);
     return NextResponse.json(
       { error: 'Failed to invite user' },
       { status: 500 }

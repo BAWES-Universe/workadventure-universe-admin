@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { botReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -106,6 +107,7 @@ export async function GET(
     }
 
     console.error('Error getting metrics stats:', error);
+    reportFailure('api/bots/[id]/metrics/stats', 'Error getting metrics stats', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

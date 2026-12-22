@@ -4,6 +4,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { unsendableIssueMessage } from '@/lib/mcp/server-input';
 import { addCatalogEntry, catalogEntrySchema, listCatalogForAdmin } from '@/lib/app-catalog';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -20,6 +21,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ apps: await listCatalogForAdmin() });
   } catch (error) {
     console.error('[AppCatalog] Could not list:', error);
+    reportFailure('api/admin/app-catalog', '[AppCatalog] Could not list', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -38,6 +40,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ app: added }, { status: 201 });
   } catch (error) {
     console.error('[AppCatalog] Could not add:', error);
+    reportFailure('api/admin/app-catalog', '[AppCatalog] Could not add', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

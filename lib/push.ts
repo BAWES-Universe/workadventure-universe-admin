@@ -3,6 +3,7 @@ import webpush, { WebPushError } from 'web-push';
 import { prisma } from '@/lib/db';
 import { getPushSettings, type PushSettings, type QuietHours } from '@/lib/push-settings';
 import { vapidPublicKey } from '@/lib/push-vapid';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Sends a notification to every device where someone turned them on (game #863), when their settings want this kind
@@ -97,6 +98,7 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
             await prisma.pushDevice.deleteMany({ where: { id: device.id } });
           } else {
             console.error('[Push] Send failed:', error instanceof WebPushError ? error.statusCode : error instanceof Error ? error.message : 'unknown');
+            reportFailure('lib/push', '[Push] Send failed', error);
           }
           return null;
         }
@@ -109,6 +111,7 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
     return delivered.length;
   } catch (error) {
     console.error('[Push] Notify failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/push', '[Push] Notify failed', error);
     return 0;
   }
 }

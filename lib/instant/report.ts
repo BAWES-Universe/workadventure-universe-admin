@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { recordMeterEvent, type RecordedEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
 import { INSTANT_PROVIDER, isUnconfirmedRun } from '@/lib/instant/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The meter event of an Instant run (`instant:<run id>`), made from what the run itself says, and kept right.
@@ -120,6 +121,7 @@ export async function reportInstantRunIn(tx: Prisma.TransactionClient, runId: st
       } catch (error) {
         await tx.$executeRaw`ROLLBACK TO SAVEPOINT instant_event_insert`;
         console.error('[Instant] Could not write the meter event:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/instant/report', '[Instant] Could not write the meter event', error);
         return 'skipped' as const;
       }
     } else {
@@ -257,10 +259,11 @@ export async function repairInstantReporting(opts: { limit?: number; now?: Date 
     } catch (error) {
       out.failed++;
       console.error('[Instant] Could not mend the meter event of a run:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/instant/report', '[Instant] Could not mend the meter event of a run', error);
     }
   }
   // The place moves past what was looked at, mended or not (the ones that failed come round again); with nothing left to look at it goes back to the top
-  await writeCursor(cursor, ids.length >= limit ? ids[ids.length - 1].id : null).catch((error) => console.error('[Instant] Could not keep the place of the meter repair:', error instanceof Error ? error.message : 'unknown'));
+  await writeCursor(cursor, ids.length >= limit ? ids[ids.length - 1].id : null).catch((error) => { console.error('[Instant] Could not keep the place of the meter repair:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/report', '[Instant] Could not keep the place of the meter repair', error); });
   out.remaining = await instantReportingGaps();
   // A run with no meter event for more than a day is something to look at, whatever the repair did this time: said once per pass, with the counts
   if (out.remaining.missing > 0 && out.remaining.oldestMissingAt && now.getTime() - out.remaining.oldestMissingAt.getTime() > MISSING_EVENT_ALERT_MS) {

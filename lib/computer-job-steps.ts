@@ -5,6 +5,7 @@ import { ownersJob } from '@/lib/computer-job-access';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { cleanStepLabel } from '@/lib/computer-redact';
 import type { EpochSaid } from '@/lib/computer-owner';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Activity (computers full plan, piece 2): the list of steps a computer job has done so far, beside Watch and Files. Today the bar shows only the
@@ -55,6 +56,7 @@ export async function appendStep(jobId: string, label: string | null | undefined
     return true;
   } catch (error) {
     console.error('[Computer] Could not add a step to Activity:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-job-steps', '[Computer] Could not add a step to Activity', error);
     return false;
   }
 }

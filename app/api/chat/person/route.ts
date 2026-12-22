@@ -6,6 +6,7 @@ import { NOT_SYSTEM_USER } from '@/lib/system-user';
 import { parsePlayUri } from '@/lib/utils';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import type { ChatPersonData } from '@/types/workadventure';
+import { reportFailure } from '@/lib/report-failure';
 
 /** The world of the room the asker is in, or undefined for a room that isn't a world's (they are then outside any world). */
 async function askerWorldId(playUri: string | null): Promise<string | undefined> {
@@ -54,6 +55,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error in /api/chat/person:', error);
+    reportFailure('api/chat/person', 'Error in /api/chat/person', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, unauthorizedResponse, type AccessScope } from '@/lib/access-scope';
 import { loadGuestsThisWeek, loadRecentVisitors } from '@/lib/recent-visitors';
 import { viewerWorldId } from '@/lib/viewer-world';
+import { reportFailure } from '@/lib/report-failure';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,6 +25,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ visitors, guests }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('Error fetching recent visitors:', error);
+    reportFailure('api/admin/recent-visitors', 'Error fetching recent visitors', error);
     return NextResponse.json({ error: 'Failed to fetch recent visitors' }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { takeBackReportNote } from '@/lib/brick-reports';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -32,6 +33,7 @@ export async function POST(request: NextRequest) {
     return respond(request, await takeBackReportNote(body.data.id, body.data.key));
   } catch (error) {
     console.error('[Brick reports] Could not take a note back:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/brick-reports/take-back', '[Brick reports] Could not take a note back', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

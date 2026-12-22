@@ -8,6 +8,7 @@ import { nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values'
 import { activityFor, type ActivityItem } from '@/lib/task-receipts';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { creditUsage, type CreditEntry, type MoneyLine, type Unavailable } from '@/lib/credit-usage';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What a person sees about their usage (game #1999): one bar and plain words, never a count of replies and never a price.
@@ -130,6 +131,7 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
   // Never a made-up bar: if the numbers cannot be read, the part says so
   const chat: UsageBar = await chatBar(personId, now, extra).catch((error): UsageBar => {
     console.error('[Usage] Could not read the chat bar:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/meter-usage', '[Usage] Could not read the chat bar', error);
     return { left: 0, words: 'out', fullAgainAt: null, unavailable: true };
   });
   const money = await creditUsage(personId, now);
@@ -175,12 +177,14 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
   }
   } catch (error) {
     console.error('[Usage] Could not read the computer part:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/meter-usage', '[Usage] Could not read the computer part', error);
     computer = { left: 0, words: 'out', startsAgainAt: nextMonthStart(now).toISOString(), unlimited: false, asked: false, canAskForMore: false, unavailable: true };
     storage = null;
   }
   // A receipt that cannot be read leaves the list empty, never the whole page: the bars above are what the person came for
   const activity = await activityFor(personId).catch((error) => {
     console.error('[Usage] Could not read Activity:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/meter-usage', '[Usage] Could not read Activity', error);
     return [];
   });
   return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity };

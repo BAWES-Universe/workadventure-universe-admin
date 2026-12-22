@@ -5,6 +5,7 @@ import { holdCredit, settleHold } from '@/lib/credit-spend';
 import { settleRefundObligations } from '@/lib/computer-refunds';
 import { stretchOfCharge } from '@/lib/computer-stretch';
 import { pickBase, reaches } from '@/lib/credit-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Credit for computers (gifts and exceptions, paying spec v3 section 4), read by the computer's own spending.
@@ -91,6 +92,7 @@ export async function issueComputerCredit(personId: string, now: Date): Promise<
     return (await ensureIssued(personId, now)).issued.length;
   } catch (error) {
     console.error('[Computer] Could not issue credit for computers:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-credit', '[Computer] Could not issue credit for computers', error);
     return 0;
   }
 }
@@ -151,6 +153,7 @@ export async function drawComputerCredit(
     return 0;
   } catch (error) {
     console.error('[Computer] Could not draw credit for a computer step:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-credit', '[Computer] Could not draw credit for a computer step', error);
     return 0;
   }
 }

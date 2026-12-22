@@ -4,6 +4,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { decryptApiKey } from '@/lib/encryption';
 import { chatProbeBody } from '@/lib/ai-key-kinds';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * POST /api/admin/ai-providers/:id/test
@@ -71,6 +72,7 @@ export async function POST(
     return NextResponse.json(testResult);
   } catch (error) {
     console.error('Error testing provider connection:', error);
+    reportFailure('api/admin/ai-providers/[id]/test', 'Error testing provider connection', error);
     return NextResponse.json(
       {
         success: false,

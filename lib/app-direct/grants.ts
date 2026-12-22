@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { claimAppSlot, AppsFull, maxAppsPerBot } from '@/lib/bot-limits';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Default access (game #2044): a key app is available to ALL its owner's current and future Bricks, for the owner's own requests,
@@ -49,10 +50,12 @@ export async function grantKeyAppToBricks(ownerId: string, connection: { id: str
         else full += 1;
       } catch (error) {
         console.error('[KeyApps] Could not give a Brick the app:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/app-direct/grants', '[KeyApps] Could not give a Brick the app', error);
       }
     }
   } catch (error) {
     console.error('[KeyApps] Could not give every Brick the app:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-direct/grants', '[KeyApps] Could not give every Brick the app', error);
   }
   return { granted, full };
 }

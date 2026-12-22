@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, isPrivileged, viewerUserId, unauthorizedResponse, forbiddenResponse } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemUniverse } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(
   request: NextRequest,
@@ -156,6 +157,7 @@ export async function GET(
     });
   } catch (error) {
     console.error('Error fetching user analytics:', error);
+    reportFailure('api/admin/analytics/users/[id]', 'Error fetching user analytics', error);
     return NextResponse.json(
       { error: 'Failed to fetch user analytics' },
       { status: 500 }

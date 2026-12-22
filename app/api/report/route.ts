@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { findUserByIdentifier, parseWorldAddress } from '@/lib/moderation';
+import { reportFailure } from '@/lib/report-failure';
 
 /** The longest report Orbit keeps; the game's form is shorter. */
 const MAX_COMMENT = 2000;
@@ -75,6 +76,7 @@ export async function POST(request: NextRequest) {
     }
 
     console.error('Error in /api/report:', error);
+    reportFailure('api/report', 'Error in /api/report', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

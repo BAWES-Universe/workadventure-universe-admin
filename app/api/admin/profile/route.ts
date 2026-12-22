@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { z } from 'zod';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
+import { reportFailure } from '@/lib/report-failure';
 
 const visitCardSchema = z.object({
   // Your name, as everyone sees it in the game (the game reads it from here when it loads).
@@ -54,6 +55,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error fetching visit card:', error);
+    reportFailure('api/admin/profile', 'Error fetching visit card', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -122,6 +124,7 @@ export async function PUT(request: NextRequest) {
     }
     
     console.error('Error updating visit card:', error);
+    reportFailure('api/admin/profile', 'Error updating visit card', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

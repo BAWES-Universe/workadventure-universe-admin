@@ -30,6 +30,7 @@ import {
   type FilledLimits,
   type JobRequest,
 } from '@/lib/workbench/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The bounded code job executor. It is the ONLY way the provider's code sandbox runs.
@@ -306,11 +307,12 @@ async function runJob(initial: Row, plan: Plan, ctx: Ctx): Promise<void> {
     end = await work(initial, limits, plan, ctx, controller.signal, collected);
   } catch (error) {
     console.error('[CodeJob] A job could not be run:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/workbench/executor', '[CodeJob] A job could not be run', error);
   } finally {
     clearInterval(beat);
     live.delete(jobId);
   }
-  await finishJob(jobId, end, collected, limits, plan.price, ctx).catch((error) => console.error('[CodeJob] A job could not be closed here, the sweep will:', error instanceof Error ? error.message : 'unknown'));
+  await finishJob(jobId, end, collected, limits, plan.price, ctx).catch((error) => { console.error('[CodeJob] A job could not be closed here, the sweep will:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/workbench/executor', '[CodeJob] A job could not be closed here, the sweep will', error); });
 }
 
 const remainingMs = (job: { deadlineAt: Date }, ctx: Ctx): number => job.deadlineAt.getTime() - ctx.now().getTime();
@@ -346,6 +348,7 @@ async function work(job: Row, limits: FilledLimits, plan: Plan, ctx: Ctx, signal
     sessionId = (await wb.open({ jobUserId: job.providerUserId })).sessionId;
   } catch (error) {
     console.error('[CodeJob] The workspace could not be made:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/workbench/executor', '[CodeJob] The workspace could not be made', error);
     // The provider's own limit (too many requests, or its funds): nothing ran and nothing is charged, and the Brick is told it is the provider's limit
     return { state: 'failed', reason: error instanceof AdapterError && (error.status === 429 || error.status === 402) ? 'provider_limit' : 'unavailable' };
   }
@@ -393,6 +396,7 @@ async function work(job: Row, limits: FilledLimits, plan: Plan, ctx: Ctx, signal
       await wb.put({ sessionId, path: file.path, bytes: file.bytes, timeoutMs: Math.max(1, Math.min(FILE_MS, remainingMs(job, ctx))) });
     } catch (error) {
       console.error('[CodeJob] A file could not be put in the workspace:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/workbench/executor', '[CodeJob] A file could not be put in the workspace', error);
       return { state: 'failed', reason: 'unavailable' };
     }
   }
@@ -481,6 +485,7 @@ async function keepFiles(job: Row, wb: WorkbenchAdapter, sessionId: string, limi
     listed = await wb.list({ sessionId, prefix: `${OUT_DIR}/`, timeoutMs: REQUEST_MS, limit: limits.maxOutputFiles + LISTED_PAST_KEPT + 1 });
   } catch (error) {
     console.error('[CodeJob] The files could not be listed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/workbench/executor', '[CodeJob] The files could not be listed', error);
     out.notKept.push({ name: '(all)', why: 'could not be read from the workspace' });
     return;
   }
@@ -533,6 +538,7 @@ async function keepFiles(job: Row, wb: WorkbenchAdapter, sessionId: string, limi
       read = await wb.read({ sessionId, path: file.path, maxBytes: Math.min(jobRoom, ownerRoom), timeoutMs: FILE_MS });
     } catch (error) {
       console.error('[CodeJob] A file could not be read:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/workbench/executor', '[CodeJob] A file could not be read', error);
       out.notKept.push({ name, why: 'could not be read from the workspace' });
       continue;
     }
@@ -547,6 +553,7 @@ async function keepFiles(job: Row, wb: WorkbenchAdapter, sessionId: string, limi
       saved = await keepResult({ ownerId: job.personId, sourceKind: 'code_job', sourceId: job.id, makerBotId: job.botId, makerName: maker?.name ?? 'Brick', name, contentType, bytes: read.bytes, limitBytes: limits.maxKeptBytesPerPerson }, ctx.store);
     } catch (error) {
       console.error('[CodeJob] A file could not be kept:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/workbench/executor', '[CodeJob] A file could not be kept', error);
       out.notKept.push({ name, why: 'could not be saved' });
       continue;
     }
@@ -615,7 +622,7 @@ async function finishJob(jobId: string, end: End, collected: Collected, limits: 
   if (finalState && ['cancelled', 'timed_out', 'interrupted'].includes(finalState)) await dropOutputs(jobId, ctx.store).catch(() => undefined);
   await closeSession(jobId, ctx);
   // A line the meter did not take now is written by the sweep (jobs with no `meteredAt`), never lost
-  if (won) await settle(jobId, ctx.now).catch((error) => console.error('[CodeJob] A job could not be written to the meter yet:', error instanceof Error ? error.message : 'unknown'));
+  if (won) await settle(jobId, ctx.now).catch((error) => { console.error('[CodeJob] A job could not be written to the meter yet:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/workbench/executor', '[CodeJob] A job could not be written to the meter yet', error); });
   return won;
 }
 
@@ -640,6 +647,7 @@ async function closeSession(jobId: string, ctx: Ctx): Promise<void> {
       confirmed = true;
     } catch (error) {
       console.error('[CodeJob] The workspace could not be deleted yet:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/workbench/executor', '[CodeJob] The workspace could not be deleted yet', error);
     }
   }
   await prisma.codeJob.updateMany({ where: { id: jobId, providerState: { not: 'closed' } }, data: { providerState: confirmed ? 'closed' : 'unknown' } });
@@ -870,6 +878,7 @@ export async function sweepCodeJobs(deps: Deps = {}): Promise<SweepResult> {
       result.metered += 1;
     } catch (error) {
       console.error('[CodeJob] A finished job could not be written to the meter yet:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/workbench/executor', '[CodeJob] A finished job could not be written to the meter yet', error);
     }
   }
 
@@ -882,6 +891,7 @@ export async function sweepCodeJobs(deps: Deps = {}): Promise<SweepResult> {
       result.purged += 1;
     } catch (error) {
       console.error('[CodeJob] A kept job could not be removed yet:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/workbench/executor', '[CodeJob] A kept job could not be removed yet', error);
     }
   }
   // A cancelled, timed out or lost job keeps no files. A removal that failed when it ended, or a file saved while it was ending, is removed here
@@ -896,11 +906,13 @@ export async function sweepCodeJobs(deps: Deps = {}): Promise<SweepResult> {
       result.outputsRemoved += 1;
     } catch (error) {
       console.error('[CodeJob] The files of a stopped job could not be removed yet:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/workbench/executor', '[CodeJob] The files of a stopped job could not be removed yet', error);
     }
   }
   // Results whose owner's account is gone
   result.orphansRemoved = await purgeOrphanedResults(store).catch((error) => {
     console.error('[CodeJob] Results of a deleted account could not be removed yet:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/workbench/executor', '[CodeJob] Results of a deleted account could not be removed yet', error);
     return 0;
   });
   return result;

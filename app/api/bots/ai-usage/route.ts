@@ -9,6 +9,7 @@ import { recordModelCall } from '@/lib/meter';
 import { readFailureFacts } from '@/lib/ai-failure';
 import { runOfBrick } from '@/lib/brick-items';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * POST /api/bots/ai-usage
@@ -107,6 +108,7 @@ export async function POST(request: NextRequest) {
           if (brick?.ownerId) person = { personId: brick.ownerId, guest: false };
         } catch (err) {
           console.error('Error looking up whose Brick made a task call:', err);
+          reportFailure('api/bots/ai-usage', 'Error looking up whose Brick made a task call', err);
         }
       }
       const data = {
@@ -153,6 +155,7 @@ export async function POST(request: NextRequest) {
           // came after the first write was committed (the answer to the commit was lost), this write meets the row's report key and answers with
           // the row that is there: the reply is in the counts once, exactly, whether or not anything could be looked up.
           console.error('Could not write a reply row under the speech lock, writing it without:', err);
+          reportFailure('api/bots/ai-usage', 'Could not write a reply row under the speech lock, writing it without', err);
         }
       }
       return writeOnce(data);
@@ -188,6 +191,7 @@ export async function POST(request: NextRequest) {
       .catch((err) => {
         // Log error but don't block response
         console.error('Error tracking AI usage:', err);
+        reportFailure('api/bots/ai-usage', 'Error tracking AI usage', err);
       });
 
     // Return immediately (fire-and-forget)
@@ -205,6 +209,7 @@ export async function POST(request: NextRequest) {
     // For other errors, still return success (fire-and-forget)
     // Log the error but don't fail the request
     console.error('Error in usage tracking endpoint:', error);
+    reportFailure('api/bots/ai-usage', 'Error in usage tracking endpoint', error);
     return NextResponse.json({
       status: 'tracked', // Return success even on error (fire-and-forget)
     });

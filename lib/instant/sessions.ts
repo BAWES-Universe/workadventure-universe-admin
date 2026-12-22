@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Test 9 (session activation): turning on Instant for the project must give no old session any new spending power.
@@ -42,6 +43,7 @@ async function markFailed(connectionId: string, sessionId: string): Promise<void
     });
   } catch (error) {
     console.error('[Instant] Could not write a failed try down:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/sessions', '[Instant] Could not write a failed try down', error);
   }
 }
 
@@ -90,6 +92,7 @@ export async function denyInstantOnSessions(limit = 50, adapter: ReadyMadeAdapte
     } catch (error) {
       out.failed += 1;
       console.error('[Instant] Could not check a session:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/instant/sessions', '[Instant] Could not check a session', error);
       await markFailed(row.id, sessionId);
     }
   }

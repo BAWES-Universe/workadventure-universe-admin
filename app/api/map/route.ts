@@ -5,6 +5,7 @@ import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
 import { safeWamExists, createWamFile, getWamUrl, getWamPath } from '@/lib/map-storage';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
+import { reportFailure } from '@/lib/report-failure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
 export const runtime = 'nodejs';
@@ -222,6 +223,7 @@ export async function GET(request: NextRequest) {
           } catch (wamError) {
             // Log error but continue with mapUrl as fallback
             console.error('Failed to create WAM file, using mapUrl as fallback:', wamError);
+            reportFailure('api/map', 'Failed to create WAM file, using mapUrl as fallback', wamError);
           }
         } else if (wamExists) {
           // WAM exists, always use computed URL (don't trust stored database value)
@@ -377,6 +379,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error in /api/map:', error);
+    reportFailure('api/map', 'Error in /api/map', error);
     
     // On unexpected errors, return base start map as fallback
     const { searchParams } = new URL(request.url);

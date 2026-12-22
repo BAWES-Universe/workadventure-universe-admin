@@ -3,6 +3,7 @@ import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { hiddenSystemOwnerId } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/stars/places
 // The universes and worlds the current user starred themselves (stars on rooms are /api/admin/stars/rooms), newest first,
@@ -93,6 +94,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching starred places:', error);
+    reportFailure('api/admin/stars/places', 'Error fetching starred places', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

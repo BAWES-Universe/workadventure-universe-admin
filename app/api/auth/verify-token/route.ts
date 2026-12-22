@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { validateAccessToken } from '@/lib/oidc';
 import { requireAuth } from '@/lib/auth';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Test endpoint to verify OIDC token
@@ -66,6 +67,7 @@ export async function POST(request: NextRequest) {
     }
     
     console.error('Error verifying token:', error);
+    reportFailure('api/auth/verify-token', 'Error verifying token', error);
     return NextResponse.json(
       { 
         error: 'Failed to verify token',
@@ -132,6 +134,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error verifying token:', error);
+    reportFailure('api/auth/verify-token', 'Error verifying token', error);
     return NextResponse.json(
       { 
         error: 'Failed to verify token',

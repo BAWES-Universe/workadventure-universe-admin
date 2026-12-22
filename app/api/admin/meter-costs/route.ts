@@ -3,6 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { costsReport, readDay } from '@/lib/meter-costs';
 import { COSTS_MAX_DAYS } from '@/lib/costs-words';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -28,6 +29,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(await costsReport(from, to, now));
   } catch (error) {
     console.error('[Costs] Could not build the report:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/meter-costs', '[Costs] Could not build the report', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

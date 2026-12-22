@@ -12,6 +12,7 @@ import type { ActionJudge } from '@/lib/app-actions/grant';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { offWords, refusalAnswer } from '@/lib/app-actions/link-guard';
 import { ACCESS_META_KEY, accessCase, accessWords, cleanRepo, connectionKind, REACHABLE_WORDS, tokenForRepo, tokenRefused, UNKNOWN_WORDS, type GitHubAccessCard } from '@/lib/github/access';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A person's GitHub, answered by Orbit itself as an app link (game #2041): the bot server sends it the same messages it sends any
@@ -78,6 +79,7 @@ async function explainRefusal(
     return { words: found.kind === 'reachable' ? REACHABLE_WORDS : UNKNOWN_WORDS };
   } catch (error) {
     console.error('[GitHub] Could not look at a refusal:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/github/link', '[GitHub] Could not look at a refusal', error);
     return { words: UNKNOWN_WORDS };
   }
 }

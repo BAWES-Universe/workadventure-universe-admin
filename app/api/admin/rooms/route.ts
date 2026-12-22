@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 const createRoomSchema = z.object({
   worldId: z.string().uuid(),
@@ -248,6 +249,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching rooms:', error);
+    reportFailure('api/admin/rooms', 'Error fetching rooms', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -437,6 +439,7 @@ export async function POST(request: NextRequest) {
       );
     }
     console.error('Error creating room:', error);
+    reportFailure('api/admin/rooms', 'Error creating room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

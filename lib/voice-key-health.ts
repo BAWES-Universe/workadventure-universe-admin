@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/db';
 import { startOfMonth } from '@/lib/ai-keys';
 import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, judgeFailedReply, type DownReason, type ReplyVerdict } from '@/lib/ai-key-health';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Is a person's voice key working (#749), and what do its bots do while it isn't: they carry on in text until it is back (the
@@ -49,7 +50,7 @@ async function countVoiceReply(providerId: string, botId: string, now: Date) {
     });
   } catch (error) {
     // A bot that doesn't exist (P2003) was never this key's to count
-    if ((error as { code?: unknown })?.code !== 'P2003') console.error('[VoiceKeys] Could not count the voice reply:', error instanceof Error ? error.message : 'unknown');
+    if ((error as { code?: unknown })?.code !== 'P2003') { console.error('[VoiceKeys] Could not count the voice reply:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/voice-key-health', '[VoiceKeys] Could not count the voice reply', error); }
   }
 }
 

@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Things Orbit tells one person once (#374): a key of theirs is down, bots moved off a key in their universe. They show
@@ -80,5 +81,6 @@ export async function clearBotRunsOnNotices(botId: string): Promise<void> {
   } catch (error) {
     // The save has gone through; a notice left showing is only out of date
     console.error('[Notices] Could not hide the bot notices:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/notices', '[Notices] Could not hide the bot notices', error);
   }
 }

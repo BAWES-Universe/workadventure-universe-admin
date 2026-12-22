@@ -3,6 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { getVoiceLimits, saveVoiceLimits } from '@/lib/voice-limits';
 import { checkVoiceLimits } from '@/lib/voice-limit-values';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -17,6 +18,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(await getVoiceLimits());
   } catch (error) {
     console.error('[VoiceLimits] Could not list the limits:', error);
+    reportFailure('api/admin/voice-limits', '[VoiceLimits] Could not list the limits', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -41,6 +43,7 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json(await saveVoiceLimits(checked.value, user.id));
   } catch (error) {
     console.error('[VoiceLimits] Could not save the limits:', error);
+    reportFailure('api/admin/voice-limits', '[VoiceLimits] Could not save the limits', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

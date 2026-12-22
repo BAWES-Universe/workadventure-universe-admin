@@ -16,6 +16,7 @@ import { requireAuth } from '@/lib/auth'
 import { prisma } from '@/lib/db'
 import { parsePlayUri } from '@/lib/utils'
 import { companionWearableHere, wearableContextFor } from '@/lib/woka-wearable'
+import { reportFailure } from '@/lib/report-failure';
 
 export async function POST(request: NextRequest) {
   try {
@@ -101,6 +102,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
     console.error('Error in /api/save-companion-texture:', error)
+    reportFailure('api/save-companion-texture', 'Error in /api/save-companion-texture', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }

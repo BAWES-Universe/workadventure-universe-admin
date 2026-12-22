@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { addCostRow, emptyCostTotals } from '@/lib/ai-usage-cost';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/admin/ai-providers/usage
@@ -172,6 +173,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error getting usage analytics:', error);
+    reportFailure('api/admin/ai-providers/usage', 'Error getting usage analytics', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

@@ -7,6 +7,7 @@ import { readCadence, type Cadence } from '@/lib/brick-item-time';
 import { blocksSharing, findInText, type Finding } from '@/lib/brick-template-secrets';
 import { discoverStatus, reachFromHold, reconcileDiscover, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { isNeedsChangesReason } from '@/lib/discover-reasons';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Sharing a Brick as a template (game #2008, Brick 17), Orbit's half.
@@ -364,7 +365,7 @@ export async function shareTemplate(botId: string, ownerId: string, request: z.i
   });
   if (!done.ok) return done;
   // In steps of their own, after this one (never two item locks at once). Not a reason to refuse the share: the sweep finishes what fails here
-  if (done.held) await reachFromHold(done.held.contentHash, done.held.id).catch((error) => console.error('Could not reach the templates with the held content:', error instanceof Error ? error.message : 'unknown'));
+  if (done.held) await reachFromHold(done.held.contentHash, done.held.id).catch((error) => { console.error('Could not reach the templates with the held content:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/brick-templates', 'Could not reach the templates with the held content', error); });
   return { ok: true, template: (await readMakerTemplate(botId, ownerId))! };
 }
 

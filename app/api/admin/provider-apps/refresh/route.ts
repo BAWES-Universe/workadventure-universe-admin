@@ -4,6 +4,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { refreshProviderApps } from '@/lib/provider-apps/refresh';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -39,6 +40,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ outcome, ...(await state()) });
   } catch (error) {
     console.error('[ProviderApps] Refresh failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/provider-apps/refresh', '[ProviderApps] Refresh failed', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

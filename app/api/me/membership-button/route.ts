@@ -9,6 +9,7 @@ import { membershipButton } from '@/lib/membership-button';
 import { memberInclude } from '@/lib/universe-route';
 import { SYSTEM_USER_EMAIL } from '@/lib/system-user';
 import { parsePlayUri } from '@/lib/utils';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -80,6 +81,7 @@ export async function GET(request: NextRequest) {
     return respond(request, { button: membershipButton({ status: 'member', mayInvite, mayGiveRoles: can.giveRoleIds.length > 0, mayRemove: can.remove }) });
   } catch (error) {
     console.error('[MembershipButton] Failed:', error);
+    reportFailure('api/me/membership-button', '[MembershipButton] Failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

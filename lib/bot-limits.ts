@@ -12,6 +12,7 @@ import {
   type ReplyLimits,
   type ServerLimits,
 } from '@/lib/bot-limit-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Bot limits (#666), saved. A super admin's are one JSON value in app_settings ("bot-limits"); a key's are on the key
@@ -37,6 +38,7 @@ export async function getServerLimits(db: Pick<Prisma.TransactionClient, 'appSet
   } catch (error) {
     if (savepoint) await savepoint`ROLLBACK TO SAVEPOINT bot_limits_read`.catch(() => undefined);
     console.error('[BotLimits] Could not read the saved limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/bot-limits', '[BotLimits] Could not read the saved limits', error);
     return readServerLimits(null);
   }
 }

@@ -174,7 +174,7 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261222150000_ai_failure_reason",
+    "lastMigration": "20261222160000_ai_failure_reason",
     "count": 252,
     "migrations": [
       "20251205145742_init",
@@ -428,7 +428,7 @@
       "20261217110000_discover_browse",
       "20261217111000_discover_facts_actions",
       "20261217112000_discover_facts_actions_validate",
-      "20261222150000_ai_failure_reason"
+      "20261222160000_ai_failure_reason"
     ]
   }
 }

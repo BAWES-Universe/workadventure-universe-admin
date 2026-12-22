@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
+import { reportFailure } from '@/lib/report-failure';
 
 const updateWorldSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -124,6 +125,7 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching world:', error);
+    reportFailure('api/admin/worlds/[id]', 'Error fetching world', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -266,6 +268,7 @@ export async function PATCH(
       );
     }
     console.error('Error updating world:', error);
+    reportFailure('api/admin/worlds/[id]', 'Error updating world', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -336,6 +339,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error deleting world:', error);
+    reportFailure('api/admin/worlds/[id]', 'Error deleting world', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

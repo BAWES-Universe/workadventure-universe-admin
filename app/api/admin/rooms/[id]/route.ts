@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { safeWamExists, getWamUrl, getWamPath, createWamFile } from '@/lib/map-storage';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { reportFailure } from '@/lib/report-failure';
 
 const updateRoomSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -260,11 +261,13 @@ export async function GET(
             } catch (wamError) {
               // Log error but continue - WAM creation is optional
               console.error('Failed to create WAM file for room detail page:', wamError);
+              reportFailure('api/admin/rooms/[id]', 'Failed to create WAM file for room detail page', wamError);
             }
           }
         } catch (error) {
           // Log error but continue - WAM sync is optional
           console.error('Error syncing WAM URL for room:', error);
+          reportFailure('api/admin/rooms/[id]', 'Error syncing WAM URL for room', error);
         }
       }
     }
@@ -302,6 +305,7 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching room:', error);
+    reportFailure('api/admin/rooms/[id]', 'Error fetching room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -583,11 +587,13 @@ export async function PATCH(
           } catch (wamError) {
             // Log error but continue - WAM regeneration is optional
             console.error('Failed to regenerate WAM file after room update:', wamError);
+            reportFailure('api/admin/rooms/[id]', 'Failed to regenerate WAM file after room update', wamError);
             // Return room even if WAM regeneration failed
           }
         } catch (error) {
           // Log error but continue - WAM sync is optional
           console.error('Error regenerating WAM file for room:', error);
+          reportFailure('api/admin/rooms/[id]', 'Error regenerating WAM file for room', error);
         }
       }
     }
@@ -611,6 +617,7 @@ export async function PATCH(
       );
     }
     console.error('Error updating room:', error);
+    reportFailure('api/admin/rooms/[id]', 'Error updating room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -700,6 +707,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error deleting room:', error);
+    reportFailure('api/admin/rooms/[id]', 'Error deleting room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

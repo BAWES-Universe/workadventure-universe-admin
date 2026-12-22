@@ -24,6 +24,7 @@ import { revokeGitHub } from '@/lib/github/connection';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Apps a person connects once (game #2001, "Apps").
@@ -215,6 +216,7 @@ async function tellLenderOfLimit(lend: { id: string; connectionId: string; unive
     });
   } catch (error) {
     console.error('[AppLend] Could not tell the lender about the limit:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-connections', '[AppLend] Could not tell the lender about the limit', error);
   }
 }
 
@@ -600,5 +602,6 @@ export async function markConnectionReconnected(connectionId: string, personId: 
     if (connection.signInLostAt) await finishConnectionNotices(connectionId);
   } catch (error) {
     console.error('[AppConnection] Could not clear the lost sign-in:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-connections', '[AppConnection] Could not clear the lost sign-in', error);
   }
 }
