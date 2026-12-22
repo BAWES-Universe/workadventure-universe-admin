@@ -123,6 +123,8 @@ jest.mock('@/lib/db', () => {
       }),
     },
   };
+  // Whether an App's tool list was already read through Orbit once: it was, in these (own-apps-first-db covers the first read)
+  db.appSetting = { createMany: jest.fn(async () => ({ count: 0 })) };
   db.$transaction = async (fn: (tx: unknown) => unknown) => fn(db);
   // Holding a grant's row (lockGrant): one caller at a time here anyway
   db.$queryRaw = async () => [];
