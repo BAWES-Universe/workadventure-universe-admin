@@ -34,6 +34,7 @@ import { GET as listBricks } from '@/app/api/bricks/route';
 import { PATCH as patchBrick, GET as getBrick, DELETE as deleteBrickRoute } from '@/app/api/bricks/[id]/route';
 import { POST as addPeople } from '@/app/api/bricks/[id]/people/route';
 import { POST as leaveRoute } from '@/app/api/bricks/[id]/leave/route';
+import { GET as readTeamRoute, POST as changeTeamRoute } from '@/app/api/bots/[id]/team/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -271,5 +272,76 @@ run('a Brick a team shares, in a real database', () => {
     expect([sara.id, omar.id]).toContain(holder);
     expect(await prisma.brickMember.count({ where: { botId, userId: holder!, state: 'left' } })).toBe(0);
     expect(results.some((one) => one.status === 'fulfilled')).toBe(true);
+  });
+
+  describe('by asking', () => {
+    const token = process.env.BOT_SERVICE_TOKEN;
+    beforeAll(() => {
+      process.env.BOT_SERVICE_TOKEN = `service-${tag}`;
+    });
+    afterAll(() => {
+      process.env.BOT_SERVICE_TOKEN = token;
+    });
+    const service = (method: string, url: string, body?: unknown) =>
+      new NextRequest(`http://localhost${url}`, {
+        method,
+        headers: { 'content-type': 'application/json', authorization: `Bearer service-${tag}` },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    const change = async (viaBotId: string, person: Person, body: Record<string, unknown>) => {
+      const response = await changeTeamRoute(service('POST', `/api/bots/${viaBotId}/team`, { userId: person.uuid, ...body }), ids(viaBotId));
+      return { status: response.status, body: await response.json() };
+    };
+
+    it('makes a Brick and invites the people in one go, and nobody else gets in', async () => {
+      const mine = await newBrick(`My own ${tag}`);
+      const made = await change(mine, sara, {
+        newBrick: { name: `Insta ${tag}`, chatInstructions: 'Drafts posts.' },
+        invite: { people: [{ uuid: omar.uuid, part: 'runs' }, { uuid: lina.uuid, part: 'uses' }] },
+      });
+      expect(made.body.done).toEqual([{ step: 'make' }, { step: 'invite' }]);
+      const rows = await prisma.brickMember.findMany({ where: { botId: made.body.brickId }, select: { userId: true, state: true, part: true } });
+      expect(rows).toHaveLength(2);
+      expect(rows.every((row) => row.state === 'invited')).toBe(true);
+      // The same name again makes nothing and invites nobody
+      const again = await change(mine, sara, { newBrick: { name: `Insta ${tag}` }, invite: { people: [{ uuid: omar.uuid, part: 'runs' }] } });
+      expect(again.body).toMatchObject({ done: [], failed: [{ step: 'make', code: 'name_taken' }] });
+    });
+
+    it('checks the person asking on every step, whatever Brick they ask through', async () => {
+      const botId = await newBrick();
+      await join(botId, omar, 'uses');
+      // Someone who only uses it, asking through their chat with it
+      const tried = await change(botId, omar, {
+        brickId: botId,
+        settings: { name: 'Taken over' },
+        invite: { people: [{ uuid: lina.uuid, part: 'runs' }] },
+        remove: [sara.uuid],
+      });
+      expect(tried.body.done).toEqual([]);
+      expect(tried.body.failed.map((one: { code: string }) => one.code)).toEqual(['not_allowed', 'not_allowed', 'not_allowed']);
+      expect((await prisma.bot.findUniqueOrThrow({ where: { id: botId } })).name).toBe('Social Brick');
+      // They may still take themselves out
+      expect((await change(botId, omar, { brickId: botId, leave: {} })).body.done).toEqual([{ step: 'leave' }]);
+      // And after that their chat with it can ask nothing
+      expect((await change(botId, omar, { brickId: botId, leave: {} })).status).toBe(404);
+      // A stranger's chat with someone's Brick is nothing to ask from
+      expect((await change(botId, stranger, { brickId: botId, leave: {} })).status).toBe(404);
+    });
+
+    it('tells a runner who is in it and who can be added, and someone who uses it no instructions', async () => {
+      const botId = await newBrick();
+      await prisma.bot.update({ where: { id: botId }, data: { chatInstructions: 'Secret sauce' } });
+      await join(botId, omar, 'uses');
+      const read = async (person: Person, query: string) =>
+        (await readTeamRoute(service('GET', `/api/bots/${botId}/team?userId=${person.uuid}${query}`), ids(botId))).json();
+      const byRunner = await read(sara, `&brickId=${botId}&find=lin`);
+      expect(byRunner.brick.chatInstructions).toBe('Secret sauce');
+      expect(byRunner.found.people.map((one: { uuid: string }) => one.uuid)).toEqual([lina.uuid]);
+      const byUser = await read(omar, `&brickId=${botId}&find=lin`);
+      expect(byUser.brick.you).toBe('uses');
+      expect(byUser.brick.chatInstructions).toBeNull();
+      expect(byUser.found).toBeUndefined();
+    });
   });
 });

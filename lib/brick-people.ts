@@ -464,11 +464,16 @@ export const CANDIDATE_LIMIT = 30;
 
 /**
  * Who someone who runs it could add: their friends first, then people in their universes, less those already in it. With
- * `query`, only names that hold it. `universes` are the ones "everyone in" can name.
+ * `query`, only names that hold it. `universes` are the ones "everyone in" can name. Without a Brick (null), who the person
+ * could add to one they are about to make.
  */
-export async function candidates(botId: string, viewerId: string, query = ''): Promise<{ people: Candidate[]; universes: { universeId: string; name: string }[] }> {
-  if (!runsIt(await standingOf(botId, viewerId))) throw new BrickPeopleError('not_allowed');
-  const bot = await prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: { ownerId: true, members: { select: { userId: true, state: true } }, teams: { select: { universeId: true } } } });
+export async function candidates(botId: string | null, viewerId: string, query = ''): Promise<{ people: Candidate[]; universes: { universeId: string; name: string }[] }> {
+  if (botId !== null && !runsIt(await standingOf(botId, viewerId))) throw new BrickPeopleError('not_allowed');
+  // No Brick yet (one about to be made): nobody is in it
+  const bot =
+    botId === null
+      ? { ownerId: viewerId, members: [], teams: [] }
+      : await prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: { ownerId: true, members: { select: { userId: true, state: true } }, teams: { select: { universeId: true } } } });
   const universes = await universesOf(viewerId);
   const friendRows = await prisma.friendship.findMany({
     where: { OR: [{ user1Id: viewerId }, { user2Id: viewerId }], status: { in: ['accepted', 'blocked'] } },
