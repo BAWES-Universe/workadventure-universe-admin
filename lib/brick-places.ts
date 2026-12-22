@@ -38,8 +38,8 @@ function slugsOf(roomUrl: string | null | undefined): { universe: string; world:
  * The rooms `userId` may enter that match, best first; null when there is no such Brick.
  *
  * "May enter" is the game's own rule: canSeeRoom (public, or theirs, or a world they belong to) and no ban covering
- * the world. A guest or an unknown person gets public rooms only. Looked in: the universe of the Brick's room, and
- * the universes the person owns or belongs to a world of. Never every universe there is.
+ * the world. A guest or an unknown person gets public rooms only. Looked in: the universe of the Brick's room (or of
+ * where it walks or lives), and the universes the person owns or belongs to a world of. Never every universe there is.
  *
  * `roomUrl` asks about that one room; otherwise every word of `query` must be in the room's, world's or universe's
  * name or the room's description.
@@ -65,12 +65,12 @@ export async function findPlaces(
 
   const botWorld = bot.room?.world;
   const scope = [
+    // A Brick of a person's own has no room of its own: where it walks along or lives is looked in too
+    { worlds: { some: { rooms: { some: { OR: [{ brickVisits: { some: { botId } } }, { brickHomes: { some: { botId } } }] } } } } },
     ...(botWorld ? [{ id: botWorld.universeId }] : []),
     ...(viewer ? [{ ownerId: viewer.id }] : []),
     ...(memberWorldIds.size ? [{ worlds: { some: { id: { in: [...memberWorldIds] } } } }] : []),
   ];
-  if (!one && !scope.length) return [];
-
   const words = (ask.query ?? '').toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const hidden = await hiddenSystemOwnerId();
   const rooms = await prisma.room.findMany({

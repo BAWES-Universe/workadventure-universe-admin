@@ -84,7 +84,9 @@ describe('GET /api/bots/:id/places', () => {
       },
       { roomUrl: 'https://play.example.test/@/acme/garden/lobby', room: 'Lobby', world: 'Garden', universe: 'Acme' },
     ]);
-    expect(db.room.findMany.mock.calls[0][0].where).toEqual({ world: { universe: { OR: [{ id: 'u-acme' }] } } });
+    const scope = db.room.findMany.mock.calls[0][0].where.world.universe.OR;
+    expect(scope).toEqual([expect.objectContaining({ worlds: expect.anything() }), { id: 'u-acme' }]);
+    expect(JSON.stringify(scope[0])).toContain('"botId":"b1"');
   });
 
   it('shows a members-only room to a member of its world', async () => {
