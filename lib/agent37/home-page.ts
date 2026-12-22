@@ -92,6 +92,7 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
   html[lang="ar"] .now { padding-block: 20px; gap: 14px; }
   html[lang="ar"] .tile { padding-block: 18px; }
   html[lang="ar"] .search input { height: 1.9em; }
+  html[lang="ar"] .clock { white-space: nowrap; }
 </style>
 </head>
 <body class="ready">
@@ -141,11 +142,11 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
           own: "كمبيوتر {n}", fallbackName: "كمبيوتر Brick الخاص بك",
           now: "الآن", needs: "يحتاجك", last: "آخر مهمة",
           idleTitle: "جاهز لمهمته التالية", idleWhat: "اطلب من Brick في المحادثة أن يبدأ واحدة.",
-          workingWhat: "يعمل", since: "منذ", waitWhat: "اضغط «تولَّ التحكم» في الأسفل، أو أجب في المحادثة.",
+          workingWhat: "", since: "الوقت المنقضي", waitWhat: "اضغط «تولَّ التحكم» في الأسفل، أو أجب في المحادثة.",
           doneWhat: "انتهى. ملفاته في «ملفات صنعها».",
           files: "ملفات صنعها", filesSub: "تُحفظ لك بعد كل مهمة", comp: "هذا الكمبيوتر",
           spec: "{c} معالج · {m} جيجا ذاكرة · {d} جيجا تخزين", search: "ابحث في الويب",
-          foot: "أنت فقط من يمكنه مشاهدة هذه الشاشة. لا يكتب شيئًا من بياناتك." }
+          foot: "أنت وحدك من يمكنه مشاهدة هذه الشاشة. لا يكتب الـBrick أيًّا من بياناتك." }
   };
   var DEMO = {
     working: { state: "working", name: "Research Brick", title: "Blender live view", step: "Installing Blender 4.5 · step 2 of 6", since: Date.now()/1000 - 131, spec: { cpu: 2, memoryGb: 4, diskGb: 4 } },
@@ -168,7 +169,8 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
     $("state").textContent = w[state];
     $("label").textContent = state === "waiting" ? w.needs : state === "done" ? w.last : w.now;
     $("title").textContent = state === "ready" || !now.title ? w.idleTitle : clip(now.title, 120);
-    $("what").textContent = state === "working" ? w.workingWhat + " " + w.since : state === "waiting" ? w.waitWhat : state === "done" ? w.doneWhat : w.idleWhat;
+    // Arabic says "time passed", so it cannot be read as a start time; with no start time to count from it says only "working"
+    $("what").textContent = state === "working" ? (lang === "ar" && !now.since ? w.working : (w.workingWhat + " " + w.since).trim()) : state === "waiting" ? w.waitWhat : state === "done" ? w.doneWhat : w.idleWhat;
     $("step").textContent = (state === "working" || state === "waiting") && now.step ? clip(now.step, 140) : "";
     $("q").placeholder = w.search; $("filesT").textContent = w.files; $("filesS").textContent = w.filesSub; $("specT").textContent = w.comp;
     var s = now.spec || {};
@@ -181,7 +183,9 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
     var el = $("clock");
     if (!tick.since) { el.textContent = ""; return; }
     var t = Math.max(0, Math.floor(Date.now() / 1000 - tick.since)), m = Math.floor(t / 60), sec = t % 60, h = Math.floor(m / 60);
-    el.textContent = (h ? h + ":" + String(m % 60).padStart(2, "0") : m) + ":" + String(sec).padStart(2, "0");
+    // In Arabic the parts carry their units (CLDR narrow: س hours, د minutes, ث seconds), so a length of time never looks like a time of day
+    el.textContent = document.documentElement.lang === "ar" ? (h ? h + " س " : "") + (m % 60) + " د " + sec + " ث"
+      : (h ? h + ":" + String(m % 60).padStart(2, "0") : m) + ":" + String(sec).padStart(2, "0");
   }
   setInterval(tick, 1000);
   // On the machine: read the status file Orbit writes, every 3 seconds. A missing or broken file keeps the page as it is (Ready).

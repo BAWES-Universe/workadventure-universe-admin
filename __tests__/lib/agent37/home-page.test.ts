@@ -213,6 +213,28 @@ describe('the Home page itself', () => {
     page.dom.window.close();
   });
 
+  it('says in Arabic how long a job has run, with units, so it cannot be read as a time of day', async () => {
+    const at = Math.floor(Date.now() / 1000);
+    const job = { state: 'working' as const, name: 'Brick', title: 'حجز موعد', step: null, spec: null, at, lang: 'ar' as const };
+    for (const [ago, clock] of [[131, /^2 د 1\d ث$/], [3731, /^1 س 2 د 1\d ث$/], [3600, /^1 س 0 د \d ث$/]] as const) {
+      const page = await open(homeStatusFile({ ...job, since: at - ago }));
+      expect(page.text('what')).toBe('الوقت المنقضي');
+      expect(page.text('clock')).toMatch(clock);
+      page.dom.window.close();
+    }
+    // No start time: no "time passed" with nothing after it
+    const page = await open(homeStatusFile({ ...job, since: null }));
+    expect(page.text('what')).toBe('يعمل');
+    expect(page.text('clock')).toBe('');
+    page.dom.window.close();
+  });
+
+  it('says in Arabic that only the person can watch, and that the Brick types nothing of theirs', async () => {
+    const page = await open(null, '?demo=working&lang=ar');
+    expect(page.text('foot')).toBe('أنت وحدك من يمكنه مشاهدة هذه الشاشة. لا يكتب الـBrick أيًّا من بياناتك.');
+    page.dom.window.close();
+  });
+
   it('shows a picture of each state with ?demo, with no file read', async () => {
     for (const [demo, state] of [['working', 'Working'], ['waiting', 'Waiting for you'], ['ready', 'Ready'], ['done', 'Done']] as const) {
       const page = await open(null, `?demo=${demo}`);
