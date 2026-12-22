@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import type { InstantAdapter } from '@/lib/app-adapter/types';
 import { ownFees, personPayer } from '@/lib/app-fees';
+import { recordReceiptCollision } from '@/lib/app-use-collisions';
 import { prisma } from '@/lib/db';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
@@ -31,8 +32,11 @@ async function receiptMatches(tx: Tx, provider: Provider, providerCallId: string
 async function storeObservation(tx: Tx, line: Observation, source: 'reply' | 'report'): Promise<Outcome | null> {
   const { eventId, provider, providerCallId } = line;
   const matches = providerCallId ? await receiptMatches(tx, provider, providerCallId) : [];
-  const outcome = matches.some((other) => other.eventId !== eventId) ? 'unknown' : line.outcome;
+  const others = matches.filter((other) => other.eventId !== eventId).map((other) => other.eventId);
+  const outcome = others.length > 0 ? 'unknown' : line.outcome;
   const inserted = await tx.appUseOutcome.createMany({ data: [{ ...line, outcome }], skipDuplicates: true });
+  // A shared receipt is recorded once, with the observation that found it: the person whose release it takes back is shown a line, and admins are counted and alerted
+  if (inserted.count) await recordReceiptCollision(tx, line, others);
   if (!inserted.count) {
     const prior = await tx.appUseOutcome.findUnique({ where: { eventId } });
     if (!prior || prior.provider !== provider || prior.appKey !== line.appKey || prior.providerCallId !== providerCallId) return null;
