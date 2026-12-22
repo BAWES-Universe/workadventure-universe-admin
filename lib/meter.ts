@@ -140,7 +140,9 @@ export async function recordMeterEvent(input: MeterEventInput, db: Db = prisma):
 
 /** What the books say about a bot: whether it is a Brick (it has no room) and whose. Null when it is not found. */
 export async function describeBot(botId: string, db: Pick<typeof prisma, 'bot'> = prisma): Promise<{ brick: boolean; ownerId: string | null } | null> {
-  const bot = await db.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true } });
+  const bot = await db.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, visitOfBotId: true } });
+  // A room's Brick on a visit (lib/room-brick-visit.ts) is nobody's: nothing it does with nobody talking is booked to the person who took it out
+  if (bot?.visitOfBotId) return { brick: false, ownerId: null };
   return bot ? { brick: bot.roomId === null, ownerId: bot.ownerId } : null;
 }
 

@@ -59,7 +59,7 @@ export async function deleteBrick(brickId: string, ownerId: string, now: Date = 
       UPDATE "bots"
       SET "deleted_at" = ${now}, "gone_at" = ${goneAt}, "enabled_before_delete" = "enabled", "enabled" = false,
           "updated_by_id" = ${ownerId}, "updated_at" = ${now}
-      WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "deleted_at" IS NULL
+      WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "visit_of_bot_id" IS NULL AND "deleted_at" IS NULL
       RETURNING "id", "ai_provider_ref"`);
     // The key it is on moved between the read the keys to take came from and this hold: this is undone, and goes round once more with the key it is on now
     if (marked.length > 0 && marked[0].ai_provider_ref !== lockRef) throw new KeyMoved(marked[0].ai_provider_ref);
@@ -101,7 +101,7 @@ export async function undoBrickDelete(brickId: string, ownerId: string, now: Dat
       UPDATE "bots"
       SET "enabled" = COALESCE("enabled_before_delete", true), "deleted_at" = NULL, "gone_at" = NULL, "enabled_before_delete" = NULL,
           "updated_by_id" = ${ownerId}, "updated_at" = ${now}
-      WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "deleted_at" IS NOT NULL AND "gone_at" > ${now}`);
+      WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "room_id" IS NULL AND "visit_of_bot_id" IS NULL AND "deleted_at" IS NOT NULL AND "gone_at" > ${now}`);
     if (back > 0) {
       // Its template (if it was on Discover) is a candidate again: a new check, never the old listing back
       const template = await tx.brickTemplate.findUnique({ where: { botId: brickId }, select: { id: true } });
@@ -157,7 +157,7 @@ export async function removeGoneBricks(now: Date = new Date(), ownerId?: string,
   const waiting: string[] = [];
   for (let page = 0; page < pages; page++) {
     const gone = await prisma.bot.findMany({
-      where: { roomId: null, goneAt: { lte: now }, ...(ownerId ? { ownerId } : {}), ...(waiting.length ? { id: { notIn: waiting } } : {}) },
+      where: { roomId: null, visitOfBotId: null, goneAt: { lte: now }, ...(ownerId ? { ownerId } : {}), ...(waiting.length ? { id: { notIn: waiting } } : {}) },
       select: { id: true },
       // Least recently looked at first: a Brick that waited is marked below and goes behind the rest, so across sweeps none is kept from its turn
       orderBy: [{ updatedAt: 'asc' }, { goneAt: 'asc' }],

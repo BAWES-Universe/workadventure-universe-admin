@@ -7,7 +7,7 @@ import { ownsBrick } from '@/lib/brick';
  * computer module (which imports them).
  */
 export async function ownersJob(botId: string, ownerId: string, jobId: string): Promise<{ id: string; botId: string; title: string; status: string } | null> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return null;
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { id: true, botId: true, title: true, status: true } });
   return job && job.botId === botId ? job : null;

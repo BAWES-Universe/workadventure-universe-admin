@@ -58,7 +58,7 @@ export type Purged = 'purged' | 'books' | 'not_due';
  */
 export async function purgeBrick(id: string, now: Date = new Date()): Promise<Purged> {
   if (!(await computerTimeInBooks(id, now))) return 'books';
-  const where = { id, roomId: null, goneAt: { lte: now } };
+  const where = { id, roomId: null, visitOfBotId: null, goneAt: { lte: now } };
   // The key it runs on is taken with the keys that hold its run, even with no run on it yet (a refusal that is its first on it and a purge that holds the
   // Brick's row would wait for each other's rows): a Brick that moved to another key meanwhile goes round again with that key
   const done = await whileKeyMoves(id, (lockRef) =>

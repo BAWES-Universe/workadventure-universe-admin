@@ -322,10 +322,10 @@ export interface AvailableApp {
   kind: 'lent' | 'team';
 }
 
-type RoomBot = { id: string; createdById: string | null; roomId: string | null; ownerId: string | null; deletedAt: Date | null };
+type RoomBot = { id: string; createdById: string | null; roomId: string | null; ownerId: string | null; deletedAt: Date | null; visitOfBotId: string | null };
 
 async function roomBotOf(botId: string): Promise<RoomBot | null> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   return bot && bot.roomId !== null && bot.deletedAt === null ? bot : null;
 }
 
@@ -366,7 +366,7 @@ export async function botsToLetUse(userId: string, connectionId: string): Promis
   if (!connection?.universeId || !(await managesTeamApp(userId, connection))) return null;
   const bots = await prisma.bot.findMany({
     where: { deletedAt: null, room: { world: { universeId: connection.universeId } }, mcpServers: { none: { connectionId } } },
-    select: { id: true, name: true, createdById: true, roomId: true, ownerId: true, deletedAt: true },
+    select: { id: true, name: true, createdById: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true },
     orderBy: { name: 'asc' },
   });
   if (bots.length === 0) return [];

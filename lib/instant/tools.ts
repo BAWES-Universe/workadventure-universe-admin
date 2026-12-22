@@ -140,8 +140,8 @@ function standingFor({ standing, covers }: ResearchCredit, tools: readonly Offer
 export async function offeredInstantTools(botId: string | null): Promise<InstantListing> {
   // Only a person's own Brick runs Instant (no room, an owner, not deleted, switched on), exactly as the executor refuses everything else:
   // nothing is offered to any other bot, so a model is never invited to call what would only be refused
-  const bot = botId ? await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, enabled: true } }) : null;
-  const ownerId = bot && bot.roomId === null && bot.deletedAt === null && bot.enabled && bot.ownerId ? bot.ownerId : null;
+  const bot = botId ? await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, enabled: true, visitOfBotId: true } }) : null;
+  const ownerId = bot && bot.roomId === null && !bot.visitOfBotId && bot.deletedAt === null && bot.enabled && bot.ownerId ? bot.ownerId : null;
   // A Brick's owner's own App of the same service is on for it: the Universe-paid one is not offered beside it
   const own = botId && ownerId ? await brickOwnResearch(botId) : new Set<string>();
   const offered = await instantToolsWhere((toolkit) => !!ownerId && !own.has(appKeyOf(toolkit)));

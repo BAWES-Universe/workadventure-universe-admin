@@ -152,5 +152,5 @@ export const ONLY_OWNER_PICKS_MODEL = 'Only the key’s owner can pick its model
 
 /** A bot saved through a room's bot editor is a room bot (a room and no owner); a Brick's owner saving it names no room. */
 function botOf(context: BotContext): BotForKey {
-  return { id: context.botId, createdById: context.makerId, roomId: context.roomId, ownerId: context.roomId === null ? context.ownerId ?? null : null, deletedAt: null };
+  return { id: context.botId, createdById: context.makerId, roomId: context.roomId, ownerId: context.roomId === null ? context.ownerId ?? null : null, deletedAt: null, visitOfBotId: null };
 }

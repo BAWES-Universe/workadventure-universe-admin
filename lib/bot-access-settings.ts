@@ -159,9 +159,9 @@ export async function loadBotPlace(botId: string): Promise<(BotPlace & { roomId:
 
 /** Where a bot lives, but only when it is a Brick (no room); null for a room bot and for no bot. */
 export async function loadBrickHome(botId: string): Promise<(BotHome & { id: string }) | null> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || bot.roomId !== null) return null;
-  return { id: bot.id, roomId: null, ownerId: bot.ownerId, deletedAt: bot.deletedAt };
+  return { id: bot.id, roomId: null, ownerId: bot.ownerId, deletedAt: bot.deletedAt, visitOfBotId: bot.visitOfBotId };
 }
 
 /**

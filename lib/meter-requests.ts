@@ -33,7 +33,7 @@ export async function askForMore(personId: string, now: Date = new Date(), what:
         // A transfer, switch-off or deletion between reading usage and writing the ask cannot act for a former owner.
         const owner = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
           SELECT b.id FROM bots b JOIN users u ON u.id = b.owner_id
-          WHERE b.id = ${viaBrickId} AND b.owner_id = ${personId} AND b.room_id IS NULL
+          WHERE b.id = ${viaBrickId} AND b.owner_id = ${personId} AND b.room_id IS NULL AND b.visit_of_bot_id IS NULL
             AND b.enabled AND b.deleted_at IS NULL AND NOT u.is_guest
           FOR SHARE OF b, u`);
         if (!owner.length) throw new BrickAskDenied();

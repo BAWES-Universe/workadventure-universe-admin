@@ -58,7 +58,7 @@ export async function personUsage(personId: string, now: Date = new Date(), view
       const [chat, computer, bricks, kept, open, apps, extra, allowance] = await Promise.all([
         tx.meterEvent.aggregate({ where: { personKey, pool: 'chat', payerKind: 'universe', occurredAt: { gte: new Date(now.getTime() - WEEK), lte: now } }, _sum: { costMicros: true } }),
         tx.meterEvent.aggregate({ where: { personKey, pool: 'computer', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } }, _sum: { costMicros: true } }),
-        tx.bot.count({ where: { ownerId: personId, deletedAt: null } }),
+        tx.bot.count({ where: { ownerId: personId, visitOfBotId: null, deletedAt: null } }),
         tx.$queryRaw<{ bytes: bigint | null }[]>(Prisma.sql`
           SELECT COALESCE(SUM(latest.quantity), 0)::bigint AS bytes FROM (
             SELECT DISTINCT ON (bot_id) quantity FROM meter_events

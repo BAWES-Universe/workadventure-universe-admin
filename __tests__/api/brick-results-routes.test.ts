@@ -21,7 +21,7 @@ beforeEach(() => {
   jest.resetAllMocks();
   (getSessionUser as jest.Mock).mockResolvedValue({ id: 'u-sara' });
   db.user.findUnique.mockResolvedValue({ isGuest: false });
-  db.bot.findUnique.mockResolvedValue({ id: 'brick-1', roomId: null, ownerId: 'u-sara', deletedAt: null });
+  db.bot.findUnique.mockResolvedValue({ id: 'brick-1', visitOfBotId: null, roomId: null, ownerId: 'u-sara', deletedAt: null });
 });
 
 describe('opening a result', () => {
@@ -42,7 +42,7 @@ describe('opening a result', () => {
     expect((await GET(req('GET'), params)).status).toBe(401);
     db.user.findUnique.mockResolvedValueOnce({ isGuest: true });
     expect((await GET(req('GET'), params)).status).toBe(403);
-    db.bot.findUnique.mockResolvedValueOnce({ id: 'brick-1', roomId: null, ownerId: 'u-other', deletedAt: null });
+    db.bot.findUnique.mockResolvedValueOnce({ id: 'brick-1', visitOfBotId: null, roomId: null, ownerId: 'u-other', deletedAt: null });
     expect((await GET(req('GET'), params)).status).toBe(404);
     lib.readResult.mockResolvedValueOnce(null);
     expect((await GET(req('GET'), params)).status).toBe(404);
@@ -59,7 +59,7 @@ describe('deleting a result', () => {
     expect(lib.deleteResult).toHaveBeenCalledWith('brick-1', 'u-sara', 'file-1');
     lib.deleteResult.mockResolvedValueOnce(false);
     expect((await DELETE(req('DELETE'), params)).status).toBe(404);
-    db.bot.findUnique.mockResolvedValueOnce({ id: 'brick-1', roomId: null, ownerId: 'u-other', deletedAt: null });
+    db.bot.findUnique.mockResolvedValueOnce({ id: 'brick-1', visitOfBotId: null, roomId: null, ownerId: 'u-other', deletedAt: null });
     expect((await DELETE(req('DELETE'), params)).status).toBe(404);
     expect(lib.deleteResult).toHaveBeenCalledTimes(2);
   });

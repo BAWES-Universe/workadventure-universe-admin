@@ -110,6 +110,7 @@ const loadBot = (botId: string) =>
       roomId: true,
       ownerId: true,
       deletedAt: true,
+      visitOfBotId: true,
       maxReplyTokens: true,
       maxSteps: true,
       room: { select: { world: { select: { universe: { select: { id: true, name: true, ownerId: true } } } } } },
@@ -132,20 +133,21 @@ export async function credentialsForBot(botId: string, options: { asker?: string
     const asker = options.asker
       ? await prisma.user.findFirst({ where: { OR: [{ uuid: options.asker }, { email: options.asker }, { id: options.asker }] }, select: { id: true } })
       : null;
-    if (!asker || asker.id !== bot.ownerId) {
+    // The visiting record of a room bot is nobody's: whoever took it out is someone else too (lib/room-brick-visit.ts)
+    if (!asker || asker.id !== bot.ownerId || bot.visitOfBotId !== null) {
       // `roomUrl` is the room the asker is in, when the bot server knows it: a Brick with a home and a visit is then judged by that room's place
       const here = await whereIsBrick(bot.id, options.roomUrl ?? null);
       // Someone who met it and writes to it where it no longer is (lib/brick-met.ts): served as when it was there, on the lend of
       // the universe they met it in, whatever room the caller names (a direct message does not depend on where anyone is, as in
       // lib/bot-access.ts). Never the owner's key unless it was lent there, so naming a room gets them nothing more
-      const met = !here && asker && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
+      const met = !here && asker && bot.visitOfBotId === null && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
       if (here) others = { universeId: here.universeId };
       else if (met) others = { universeId: met.place?.universeId ?? null };
       // Someone named, and not its owner, while it is not visiting anywhere and they never met it (or were taken off): nobody to serve. Nothing named at all (no person,
       // no room) and not visiting is the Brick's own business, as it always was. A call that names a room is not that: the Brick is not visiting that room, so it is
       // answered for nobody, and the owner's key is never served to a call from a room the Brick is not in. The room is judged by the one lookup above, never looked up
       // again (a visit that ran out between two lookups would read as "nowhere" and serve the key).
-      else if (options.asker || options.roomUrl) return { status: 404, error: 'Bot not found' };
+      else if (options.asker || options.roomUrl || bot.visitOfBotId !== null) return { status: 404, error: 'Bot not found' };
     }
   }
   const main = await mainCredentials(bot, others);
@@ -206,7 +208,7 @@ export async function visionPlan(bot: BotForCredentials, main: ServedProvider, o
       : null);
   if (!choice || (!picked && choice.choice === 'this')) return undefined;
   if (choice.choice !== 'another') return choice;
-  const usable = await usableVisionKey(choice, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, { recheck: true, mainKeyOwnerId: own ? main.keyOwnerId ?? null : null });
+  const usable = await usableVisionKey(choice, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt, visitOfBotId: bot.visitOfBotId }, { recheck: true, mainKeyOwnerId: own ? main.keyOwnerId ?? null : null });
   if (!usable.ok) return { choice: 'this', problem: 'key' };
   const info = kindInfo((usable.key.settings as { kind?: unknown } | null)?.kind);
   return {
@@ -228,7 +230,8 @@ async function lentModelsHere(providerId: string, universeId: string): Promise<s
 }
 
 async function mainCredentials(bot: BotForCredentials, others: Others | null = null): Promise<BotAiCredentials> {
-  const ref = bot.aiProviderRef;
+  // A room bot on a visit always runs on Universe AI: its home key never travels
+  const ref = bot.visitOfBotId !== null ? UNIVERSE_AI_REF : bot.aiProviderRef;
   if (!ref) return { status: 404, error: 'This bot has no AI provider' };
 
   if (ref === UNIVERSE_AI_REF) return universeAi();
@@ -254,7 +257,7 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
     if (standIn.status === 200 && standIn.body.source === 'universe-ai') return { status: 200, body: { ...standIn.body, standingInFor: ref } };
     return { status: 403, error: 'This Brick cannot answer people here: its owner has not lent the key it runs on to this universe', code: 'key_not_lent' };
   }
-  const verdict = await checkKeyForBot({ keyId: ref, keyOwnerId: provider.ownerId, bot: { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt } });
+  const verdict = await checkKeyForBot({ keyId: ref, keyOwnerId: provider.ownerId, bot: { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt, visitOfBotId: bot.visitOfBotId } });
   if (verdict.ok) {
     const health = await recheckIfDue(provider);
     if (health.downSince) {

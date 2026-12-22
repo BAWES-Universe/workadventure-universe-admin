@@ -516,6 +516,7 @@ model Universe {
   libraryShelves LibraryShelf[]
   ownershipOffer OwnershipOffer?
 
+  visitingRecords Bot[] @relation("BotVisitUniverse")
   @@map("universes")
 }
 
@@ -1098,10 +1099,18 @@ model Bot {
   // The Brick of the same owner that made this Brick when its owner asked for it in their chat with it ("made by" in its hello). Written only by makeBrickFromChat, from the Brick that asked, never from a request body. Null for every
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
+  // The visiting record of a room bot (a room's Brick visiting another place): the home bot, and the one universe it was
+  // written for. It holds only the name, the look and the text written for that place, so memory, files, Apps and keys,
+  // all kept by bot id, start empty. `ownerId` is only who last took it out: `ownsBrick` is false for it. Both null otherwise.
+  visitOfBotId        String?  @map("visit_of_bot_id")
+  visitUniverseId     String?  @map("visit_universe_id")
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
   madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
   madeBricks  Bot[] @relation("BrickMadeBy")
+  visitOf       Bot?      @relation("BotVisitOf", fields: [visitOfBotId], references: [id], onDelete: Cascade)
+  visitRecords  Bot[]     @relation("BotVisitOf")
+  visitUniverse Universe? @relation("BotVisitUniverse", fields: [visitUniverseId], references: [id], onDelete: Cascade)
   owner User? @relation("BotOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   createdBy User? @relation("BotCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   updatedBy User? @relation("BotUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
@@ -1139,6 +1148,8 @@ model Bot {
   @@index([ownerId])
   @@index([goneAt])
   @@index([madeByBrickId])
+  @@unique([visitOfBotId, visitUniverseId])
+  @@index([visitUniverseId])
   @@map("bots")
 }
 

@@ -18,7 +18,7 @@ const findBot = prisma.bot.findUnique as jest.Mock;
 const updateBot = prisma.bot.update as jest.Mock;
 const params = { params: Promise.resolve({ id: 'brick-1' }) };
 
-const STORED = { id: 'brick-1', roomId: null, ownerId: 'u-sara', deletedAt: null as Date | null, privateBot: false, refusalReply: null, dailyReplyCap: null };
+const STORED = { id: 'brick-1', visitOfBotId: null, roomId: null, ownerId: 'u-sara', deletedAt: null as Date | null, privateBot: false, refusalReply: null, dailyReplyCap: null };
 
 function call(handler: (r: NextRequest, c: typeof params) => Promise<Response>, method: string, body?: unknown, token?: string) {
   return handler(

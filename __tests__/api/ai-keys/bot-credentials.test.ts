@@ -54,7 +54,7 @@ const ownKey = { ...lmstudio, providerId: 'key-1', name: 'My LM Studio', endpoin
 const FIELDS = ['providerId', 'name', 'type', 'enabled', 'endpoint', 'apiKeyEncrypted', 'model', 'temperature', 'maxTokens', 'supportsStreaming', 'supportsVision', 'visionModel', 'defaultVision', 'settings'];
 
 const botOn = (ref: string | null, over: object = {}) => ({
-  id: 'b1', name: 'Sam', aiProviderRef: ref, createdById: 'maker', roomId: 'room-1', deletedAt: null,
+  id: 'b1', name: 'Sam', aiProviderRef: ref, createdById: 'maker', visitOfBotId: null, roomId: 'room-1', deletedAt: null,
   room: { world: { universe: { id: 'uni-1', name: 'BAWES Universe', ownerId: 'universe-owner' } } }, ...over,
 });
 const ask = (id = 'b1') => GET(new NextRequest(`http://localhost:3333/api/bots/${id}/ai-credentials`), { params: Promise.resolve({ id }) });
@@ -188,7 +188,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     provider.findUnique.mockResolvedValue(ownKey);
     verdict.mockResolvedValue({ ok: true });
     const body = await (await ask()).json();
-    expect(verdict).toHaveBeenCalledWith({ keyId: 'key-1', keyOwnerId: 'maker', bot: { id: 'b1', createdById: 'maker', roomId: 'room-1', deletedAt: null } });
+    expect(verdict).toHaveBeenCalledWith({ keyId: 'key-1', keyOwnerId: 'maker', bot: { id: 'b1', createdById: 'maker', visitOfBotId: null, roomId: 'room-1', deletedAt: null } });
     expect(body).toMatchObject({ providerId: 'key-1', source: 'own-key', keyOwnerId: 'maker', keyKind: 'lmstudio', keyGroup: 'own-computer', keyAddressTyped: true, endpoint: 'https://lm.example.com' });
     expect(bot.updateMany).not.toHaveBeenCalled();
   });

@@ -1,0 +1,378 @@
+/**
+ * A room's Brick visits another place (lib/room-brick-visit.ts), against a real database. What these tests are for is
+ * that nothing of home reaches the other place (its instructions, memory, AI and Apps stay with the home bot), that only
+ * someone who manages the home bot takes it out, and that the visiting record is nobody's Brick. Runs only with
+ * ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database:
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/room-brick-visit-db.test.ts
+ */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+
+import { prisma } from '@/lib/db';
+import { getSessionUser } from '@/lib/auth-session';
+import { createBrick } from '@/lib/brick-create';
+import { checkBotAccess } from '@/lib/bot-access';
+import { credentialsForBot } from '@/lib/bot-ai-credentials';
+import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
+import { listBricks, listDeletedBricks } from '@/lib/brick-default';
+import { makeBrickFromChat } from '@/lib/brick-make';
+import { describeBot } from '@/lib/meter';
+import { isPurged } from '@/lib/brick-purge';
+import { ownsBrick } from '@/lib/brick';
+import { ruleOwnerFor } from '@/lib/spend-rules';
+import { payerOf } from '@/lib/paid-by';
+import { startVisit } from '@/lib/brick-visit';
+import { startRoomBrickVisit } from '@/lib/room-brick-visit';
+import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { GET as listRoute } from '@/app/api/room-bricks/route';
+import { GET as getSetup, PUT as putSetup } from '@/app/api/room-bricks/[id]/setup/route';
+import { POST as postVisit, DELETE as deleteVisit } from '@/app/api/room-bricks/[id]/visit/route';
+import { POST as postOwnVisit } from '@/app/api/bricks/[id]/visit/route';
+import { POST as roomFeed } from '@/app/api/brick-visits/room/route';
+import { POST as seenFeed } from '@/app/api/brick-visits/seen/route';
+import { GET as getConfiguration } from '@/app/api/bots/configuration/[id]/route';
+import { DELETE as deleteBrickRoute } from '@/app/api/bricks/[id]/route';
+import { POST as undoRoute } from '@/app/api/bricks/[id]/undo/route';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+
+const tag = randomUUID().slice(0, 8);
+const SERVICE_TOKEN = `service-${tag}`;
+const ADMIN_TOKEN = `admin-${tag}`;
+const BASE = 'http://play.workadventure.localhost';
+const HOME_SECRET = `the door code is 4471 ${tag}`;
+const session = getSessionUser as jest.Mock;
+
+type Person = { id: string; uuid: string; email: string };
+type Spot = { universeId: string; worldId: string; roomId: string; roomUrl: string; otherRoomUrl: string };
+/** sara manages the home world; host owns both places; omar is only a member of the home world. */
+let sara: Person;
+let omar: Person;
+let host: Person;
+let home: Spot;
+let away: Spot;
+let further: Spot;
+let shut: Spot;
+let halaId = '';
+let ownBrickId = '';
+let serverProviderId = '';
+const tokensBefore = { service: process.env.BOT_SERVICE_TOKEN, admin: process.env.ADMIN_API_TOKEN };
+
+const as = (user: Person | null) => session.mockResolvedValue(user ? { id: user.id, email: user.email, name: 'x', isSuperAdmin: false } : null);
+const ids = (id: string) => ({ params: Promise.resolve({ id }) });
+const call = (method: string, url: string, body?: unknown, headers: Record<string, string> = {}) =>
+  new NextRequest(`http://localhost${url}`, { method, headers: { 'content-type': 'application/json', ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+const take = (roomUrl: string, id = halaId) => postVisit(call('POST', `/api/room-bricks/${id}/visit`, { roomUrl }), ids(id));
+const bringBack = (id = halaId) => deleteVisit(call('DELETE', `/api/room-bricks/${id}/visit`), ids(id));
+const write = (roomUrl: string, text: string) => putSetup(call('PUT', `/api/room-bricks/${halaId}/setup`, { roomUrl, text }), ids(halaId));
+const read = (roomUrl: string) => getSetup(call('GET', `/api/room-bricks/${halaId}/setup?roomUrl=${encodeURIComponent(roomUrl)}`), ids(halaId));
+const list = async (roomUrl: string) => (await listRoute(call('GET', `/api/room-bricks?roomUrl=${encodeURIComponent(roomUrl)}`))).json();
+const feed = async (roomUrl: string, people: Person[]) => {
+  const response = await roomFeed(call('POST', '/api/brick-visits/room', { roomUrl, people: people.map((person) => person.uuid) }, { Authorization: `Bearer ${SERVICE_TOKEN}` }));
+  expect(response.status).toBe(200);
+  return (await response.json()) as { botId: string; name: string; chatInstructions: string | null; aiProviderRef: string | null; brick: { visiting?: { ownerUuid: string; roomBrickFrom?: string } } }[];
+};
+const stillAlive = async (botId: string, owner: Person, roomUrl: string) => {
+  const response = await seenFeed(call('POST', '/api/brick-visits/seen', { botId, ownerUuid: owner.uuid, roomUrl }, { Authorization: `Bearer ${SERVICE_TOKEN}` }));
+  return (await response.json()) as Record<string, unknown>;
+};
+const records = () => prisma.bot.findMany({ where: { visitOfBotId: halaId } });
+const record = async (universeId: string) => prisma.bot.findUniqueOrThrow({ where: { visitOfBotId_visitUniverseId: { visitOfBotId: halaId, visitUniverseId: universeId } } });
+const access = async (botId: string, person: Person, action: 'chat' | 'dm' | 'call' | 'summon' | 'change' | 'deleteOrSend', roomUrl?: string) =>
+  (await checkBotAccess({ botId, action, roomUrl: roomUrl ?? null, person: { signedIn: true, identifier: person.email } }))?.allowed;
+const manages = (person: Person, spot: Spot) =>
+  prisma.worldMember.upsert({ where: { userId_worldId: { userId: person.id, worldId: spot.worldId } }, update: { tags: ['admin'] }, create: { userId: person.id, worldId: spot.worldId, tags: ['admin'] } });
+const stopsManaging = (person: Person, spot: Spot) => prisma.worldMember.updateMany({ where: { userId: person.id, worldId: spot.worldId }, data: { tags: [] } });
+
+run('a room’s Brick visits another place, in a real database', () => {
+  beforeAll(async () => {
+    process.env.BOT_SERVICE_TOKEN = SERVICE_TOKEN;
+    process.env.ADMIN_API_TOKEN = ADMIN_TOKEN;
+    const person = async (name: string): Promise<Person> => {
+      const user = await prisma.user.create({ data: { uuid: `${name}-${tag}`, email: `${name}-${tag}@example.test`, name } });
+      return { id: user.id, uuid: user.uuid, email: user.email! };
+    };
+    sara = await person('sara');
+    omar = await person('omar');
+    host = await person('host');
+    const make = async (slug: string, takesVisits: boolean): Promise<Spot> => {
+      const universe = await prisma.universe.create({ data: { slug: `${slug}-${tag}`, name: `${slug} place`, ownerId: host.id, allowVisitingBricks: takesVisits } });
+      const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
+      const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
+      await prisma.room.create({ data: { worldId: world.id, slug: 'cafe', name: 'Cafe' } });
+      const base = `${BASE}/@/${universe.slug}/hq`;
+      return { universeId: universe.id, worldId: world.id, roomId: room.id, roomUrl: `${base}/lobby`, otherRoomUrl: `${base}/cafe` };
+    };
+    home = await make('home', true);
+    away = await make('away', true);
+    further = await make('further', true);
+    shut = await make('shut', false);
+    await manages(sara, home);
+    await prisma.worldMember.create({ data: { userId: omar.id, worldId: home.worldId, tags: [] } });
+    serverProviderId = `srv-${tag}`;
+    await prisma.botsAiProvider.create({ data: { providerId: serverProviderId, name: `Server ${tag}`, type: 'openai', enabled: true, isDefault: true, model: 'server-model' } });
+    ownBrickId = (await createBrick({ ownerId: sara.id, name: 'Brick' })).id;
+    halaId = (
+      await prisma.bot.create({
+        data: { roomId: home.roomId, name: 'Hala', createdById: host.id, behaviorConfig: { assignedSpace: { center: { x: 5, y: 7 }, radius: 3 } }, chatInstructions: HOME_SECRET, aiProviderRef: serverProviderId, characterTextureId: 'male1' },
+      })
+    ).id;
+  });
+
+  afterAll(async () => {
+    await prisma.botsMemory.deleteMany({ where: { userUuid: omar.uuid } });
+    await prisma.botsAiProvider.deleteMany({ where: { providerId: serverProviderId } });
+    await prisma.universe.deleteMany({ where: { id: { in: [home.universeId, away.universeId, further.universeId, shut.universeId] } } });
+    await prisma.user.deleteMany({ where: { id: { in: [sara.id, omar.id, host.id] } } });
+    if (tokensBefore.service === undefined) delete process.env.BOT_SERVICE_TOKEN;
+    else process.env.BOT_SERVICE_TOKEN = tokensBefore.service;
+    if (tokensBefore.admin === undefined) delete process.env.ADMIN_API_TOKEN;
+    else process.env.ADMIN_API_TOKEN = tokensBefore.admin;
+    await prisma.$disconnect();
+  });
+
+  beforeEach(async () => {
+    await prisma.brickVisit.deleteMany({ where: { userId: { in: [sara.id, omar.id, host.id] } } });
+    await prisma.bot.deleteMany({ where: { visitOfBotId: halaId } });
+    await prisma.bot.update({ where: { id: halaId }, data: { enabled: true } });
+    await manages(sara, home);
+    as(sara);
+  });
+
+  describe('what goes with it', () => {
+    it('walks as a record of its own with the name, the look and only what was written for that place', async () => {
+      expect((await write(away.roomUrl, '  We open at nine.\n\nAsk about the demo.  ')).status).toBe(200);
+      expect((await take(away.roomUrl)).status).toBe(200);
+      const made = await record(away.universeId);
+      expect(made).toMatchObject({ name: 'Hala', characterTextureId: 'male1', chatInstructions: 'We open at nine.\n\nAsk about the demo.', aiProviderRef: UNIVERSE_AI_REF, roomId: null, behaviorConfig: {} });
+      const here = await feed(away.roomUrl, [sara]);
+      expect(here).toHaveLength(1);
+      expect(here[0]).toMatchObject({ botId: made.id, name: 'Hala', chatInstructions: made.chatInstructions, aiProviderRef: UNIVERSE_AI_REF });
+      expect(here[0].brick.visiting).toMatchObject({ ownerUuid: sara.uuid, roomBrickFrom: 'home place' });
+      expect(JSON.stringify(here)).not.toContain(HOME_SECRET);
+      // Home is as it was: the same bot, on, in its room, with its own words
+      expect(await prisma.bot.findUniqueOrThrow({ where: { id: halaId }, select: { roomId: true, enabled: true, chatInstructions: true } })).toEqual({ roomId: home.roomId, enabled: true, chatInstructions: HOME_SECRET });
+    });
+
+    it('knows its name only where nothing was written, and one place’s words never show in another', async () => {
+      await write(away.roomUrl, 'Only for away.');
+      expect(await (await read(further.roomUrl)).json()).toEqual({ place: 'further place', text: '' });
+      expect((await take(further.roomUrl)).status).toBe(200);
+      const here = await feed(further.roomUrl, [sara]);
+      expect(here[0].chatInstructions).toBeNull();
+      expect(JSON.stringify(here)).not.toContain('Only for away.');
+      expect(JSON.stringify(here)).not.toContain(HOME_SECRET);
+      expect(await (await read(away.roomUrl)).json()).toEqual({ place: 'away place', text: 'Only for away.' });
+      // Saving words takes it nowhere, and there is one record a place however often it is saved
+      await write(away.roomUrl, 'Changed.');
+      expect((await records()).length).toBe(2);
+      expect((await prisma.brickVisit.findUniqueOrThrow({ where: { userId: sara.id } })).roomId).toBe(further.roomId);
+    });
+
+    it('runs on Universe AI for everyone, the one who took it out included, and on nothing from a room it is not in', async () => {
+      await take(away.roomUrl);
+      const { id } = await record(away.universeId);
+      for (const person of [sara, omar, host]) {
+        const answer = await credentialsForBot(id, { asker: person.uuid, roomUrl: away.roomUrl });
+        expect(answer).toMatchObject({ status: 200, body: { source: 'universe-ai', forOthers: true } });
+      }
+      expect((await credentialsForBot(id, { asker: sara.uuid, roomUrl: home.roomUrl })).status).toBe(404);
+      await bringBack();
+      for (const options of [{ asker: sara.uuid }, {}, { roomUrl: away.roomUrl }]) expect((await credentialsForBot(id, options)).status).toBe(404);
+    });
+
+    it('is talked to nearby and nothing else, by the one who took it out too', async () => {
+      await take(away.roomUrl);
+      const { id } = await record(away.universeId);
+      for (const person of [sara, omar, host]) {
+        expect(await access(id, person, 'chat', away.roomUrl)).toBe(true);
+        for (const action of ['dm', 'call', 'summon', 'change', 'deleteOrSend'] as const) expect(await access(id, person, action, away.roomUrl)).toBe(false);
+      }
+      expect(await access(id, omar, 'chat', home.roomUrl)).toBe(false);
+      expect(await access(id, omar, 'chat')).toBe(false);
+      // Talking to it there leaves no standing that would let them write to it once it has gone
+      expect(await prisma.brickMet.count({ where: { botId: id } })).toBe(0);
+    });
+
+    it('is nobody’s Brick: not in a list, not openable, not brought as one’s own, and no rules or bill as its owner', async () => {
+      await take(away.roomUrl);
+      const made = await record(away.universeId);
+      expect(ownsBrick(made, sara.id)).toBe(false);
+      expect((await listBricks(sara.id)).map((card) => card.id)).toEqual([ownBrickId]);
+      for (const headers of [{}, { Authorization: `Bearer ${ADMIN_TOKEN}` }] as Record<string, string>[]) {
+        expect((await getConfiguration(call('GET', `/api/bots/configuration/${made.id}?bricks=1`, undefined, headers), ids(made.id))).status).toBe(404);
+      }
+      expect((await postOwnVisit(call('POST', `/api/bricks/${made.id}/visit`, { roomUrl: away.roomUrl }), ids(made.id))).status).toBe(404);
+      expect(await ruleOwnerFor(made.id, sara.id, 'bot')).toBeNull();
+      expect(await payerOf(made.id)).toEqual({ kind: 'platform' });
+    });
+  });
+
+  describe('who takes it out, and for how long', () => {
+    it('is offered to those who manage it, and is "not found" to everyone else', async () => {
+      expect((await list(away.roomUrl)).bricks).toEqual([
+        { id: halaId, name: 'Hala', look: 'male1', home: { universe: 'home place', room: 'Lobby' }, atHome: false, knows: 0, visit: null },
+      ]);
+      expect((await list(home.roomUrl)).bricks[0].atHome).toBe(true);
+      as(omar);
+      expect((await list(away.roomUrl)).bricks).toEqual([]);
+      for (const response of [await take(away.roomUrl), await bringBack(), await write(away.roomUrl, 'x'), await read(away.roomUrl)]) expect(response.status).toBe(404);
+      expect(await records()).toEqual([]);
+      as(null);
+      expect((await take(away.roomUrl)).status).toBe(401);
+    });
+
+    it('is not taken where visits are off, not to its own room, and not while it is off', async () => {
+      const refused = await take(shut.roomUrl);
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ reason: 'not_taken', place: 'shut place' });
+      // Its own universe is home, its other rooms included: it is not taken round them past its own Private setting and rules
+      for (const url of [home.roomUrl, home.otherRoomUrl]) {
+        expect(await (await take(url)).json()).toMatchObject({ reason: 'at_home' });
+        expect(await (await write(url, 'x')).json()).toMatchObject({ reason: 'at_home' });
+      }
+      await prisma.bot.update({ where: { id: halaId }, data: { enabled: false } });
+      expect(await (await take(away.roomUrl)).json()).toMatchObject({ reason: 'off' });
+      expect(await prisma.brickVisit.count({ where: { userId: sara.id } })).toBe(0);
+    });
+
+    it('is out with one person at a time, and anyone who manages it can bring it back', async () => {
+      expect((await take(away.roomUrl)).status).toBe(200);
+      expect((await list(away.roomUrl)).bricks[0].visit).toEqual({ mine: true, by: 'sara', place: 'away place' });
+      as(host);
+      const taken = await take(further.roomUrl);
+      expect(taken.status).toBe(409);
+      expect(await taken.json()).toMatchObject({ reason: 'out', by: 'sara', place: 'away place' });
+      expect((await list(further.roomUrl)).bricks[0].visit).toEqual({ mine: false, by: 'sara', place: 'away place' });
+      for (let i = 0; i < 2; i++) expect((await bringBack()).status).toBe(200);
+      expect(await prisma.brickVisit.count({ where: { userId: sara.id } })).toBe(0);
+      expect((await take(further.roomUrl)).status).toBe(200);
+    });
+
+    it('lets only one of two people who tap at once have it', async () => {
+      const answers = await Promise.all([startRoomBrickVisit(halaId, sara.id, away.roomUrl), startRoomBrickVisit(halaId, host.id, further.roomUrl)]);
+      expect(answers.filter((answer) => answer.ok)).toHaveLength(1);
+      expect(await prisma.brickVisit.count({ where: { bot: { visitOfBotId: halaId } } })).toBe(1);
+    });
+
+    it('ends as one visit when the same person takes two Bricks at the same moment', async () => {
+      const nora = (await prisma.bot.create({ data: { roomId: home.roomId, name: 'Nora', behaviorConfig: {} } })).id;
+      for (let round = 0; round < 3; round++) {
+        const answers = await Promise.all([startRoomBrickVisit(halaId, sara.id, away.roomUrl), startRoomBrickVisit(nora, sara.id, away.roomUrl), startVisit(ownBrickId, sara.id, away.roomUrl)]);
+        expect(answers.every((answer) => answer.ok)).toBe(true);
+        expect(await prisma.brickVisit.count({ where: { userId: sara.id } })).toBe(1);
+      }
+      await prisma.bot.delete({ where: { id: nora } });
+    });
+
+    it('walks in place of the person’s own Brick, and goes home when they bring their own again', async () => {
+      await startVisit(ownBrickId, sara.id, away.roomUrl);
+      await take(away.roomUrl);
+      expect((await feed(away.roomUrl, [sara])).map((one) => one.name)).toEqual(['Hala']);
+      await startVisit(ownBrickId, sara.id, away.roomUrl);
+      expect((await feed(away.roomUrl, [sara])).map((one) => one.botId)).toEqual([ownBrickId]);
+      expect(await prisma.brickVisit.count({ where: { bot: { visitOfBotId: halaId } } })).toBe(0);
+    });
+
+    it('stands only in the universe it was taken to', async () => {
+      await take(away.roomUrl);
+      const { id } = await record(away.universeId);
+      // Its person walks on to another place that takes visits: the words written for `away` do not walk there
+      expect(await feed(further.roomUrl, [sara])).toEqual([]);
+      expect(await access(id, omar, 'chat', further.roomUrl)).toBe(false);
+      expect((await credentialsForBot(id, { asker: omar.uuid, roomUrl: further.roomUrl })).status).toBe(404);
+      // Another room of the same place is the same place
+      expect((await feed(away.otherRoomUrl, [sara])).map((one) => one.botId)).toEqual([id]);
+      // And never where it lives
+      for (const url of [home.roomUrl, home.otherRoomUrl]) expect(await feed(url, [sara])).toEqual([]);
+    });
+
+    it('leaves at once when its taker stops managing it, or it is switched off at home, and another manager may then take it', async () => {
+      for (const lose of [() => stopsManaging(sara, home), () => prisma.bot.update({ where: { id: halaId }, data: { enabled: false } })]) {
+        await manages(sara, home);
+        await prisma.bot.update({ where: { id: halaId }, data: { enabled: true } });
+        as(sara);
+        expect((await take(away.roomUrl)).status).toBe(200);
+        const { id } = await record(away.universeId);
+        await lose();
+        expect(await feed(away.roomUrl, [sara])).toEqual([]);
+        expect(await access(id, omar, 'chat', away.roomUrl)).toBe(false);
+        expect((await credentialsForBot(id, { asker: omar.uuid, roomUrl: away.roomUrl })).status).toBe(404);
+        expect(JSON.stringify(await stillAlive(id, sara, away.roomUrl))).toContain('false');
+      }
+      await prisma.bot.update({ where: { id: halaId }, data: { enabled: true } });
+      await stopsManaging(sara, home);
+      as(host);
+      expect((await take(further.roomUrl)).status).toBe(200);
+      expect(await prisma.brickVisit.count({ where: { userId: sara.id } })).toBe(0);
+    });
+  });
+
+  describe('the record is never handled as somebody’s Brick', () => {
+    it('cannot be deleted or brought back by the one who took it out, and never shows as theirs deleted', async () => {
+      await take(away.roomUrl);
+      const made = await record(away.universeId);
+      await stopsManaging(sara, home);
+      expect((await deleteBrickRoute(call('DELETE', `/api/bricks/${made.id}`), ids(made.id))).status).toBe(404);
+      expect((await undoRoute(call('POST', `/api/bricks/${made.id}/undo`), ids(made.id))).status).toBe(404);
+      expect(await prisma.bot.findUniqueOrThrow({ where: { id: made.id }, select: { enabled: true, deletedAt: true } })).toEqual({ enabled: true, deletedAt: null });
+      expect(await listDeletedBricks(sara.id)).toEqual([]);
+    });
+
+    it('does not stand in the way of a Brick of the same name, and books nothing on its taker', async () => {
+      await take(away.roomUrl);
+      const made = await record(away.universeId);
+      const answer = await makeBrickFromChat(ownBrickId, { userId: sara.uuid, name: 'Hala' });
+      if (!answer.ok) throw new Error(answer.error);
+      expect(answer).toMatchObject({ made: true });
+      expect(answer.brick.id).not.toBe(made.id);
+      await prisma.bot.delete({ where: { id: answer.brick.id } });
+      expect(await describeBot(made.id)).toEqual({ brick: false, ownerId: null });
+    });
+
+    it('tells a co-manager who has it out, and names the place only if they may see it', async () => {
+      await prisma.universe.update({ where: { id: away.universeId }, data: { isPublic: false } });
+      await manages(omar, home);
+      await prisma.worldMember.create({ data: { userId: sara.id, worldId: away.worldId, tags: [] } });
+      expect((await take(away.roomUrl)).status).toBe(200);
+      as(omar);
+      expect((await list(further.roomUrl)).bricks[0].visit).toEqual({ mine: false, by: 'sara', place: null });
+      expect(await (await take(further.roomUrl)).json()).toMatchObject({ reason: 'out', by: 'sara', place: null });
+      await prisma.universe.update({ where: { id: away.universeId }, data: { isPublic: true } });
+      await prisma.worldMember.deleteMany({ where: { userId: sara.id, worldId: away.worldId } });
+      await stopsManaging(omar, home);
+    });
+  });
+
+  describe('when something is deleted', () => {
+    const remember = (botId: string) => prisma.botsMemory.create({ data: { botId, userUuid: omar.uuid, memories: ['likes tea'] } });
+
+    it('takes its records and what they remembered with the home bot, and with the place it visited', async () => {
+      const doomed = (await prisma.bot.create({ data: { roomId: home.roomId, name: 'Nora', behaviorConfig: {} } })).id;
+      expect((await take(away.roomUrl, doomed)).status).toBe(200);
+      const made = await prisma.bot.findFirstOrThrow({ where: { visitOfBotId: doomed } });
+      await remember(made.id);
+      await deleteWithHiddenBotData({ id: doomed }, () => prisma.bot.delete({ where: { id: doomed } }));
+      expect(await prisma.bot.count({ where: { id: made.id } })).toBe(0);
+      expect(await prisma.brickVisit.count({ where: { botId: made.id } })).toBe(0);
+      expect(await prisma.botsMemory.count({ where: { botId: made.id } })).toBe(0);
+      // A bot server that was still standing it somewhere writes nothing back for it
+      expect(await isPurged(made.id)).toBe(true);
+
+      const gone = await prisma.universe.create({ data: { slug: `gone-${tag}`, name: 'gone place', ownerId: host.id, allowVisitingBricks: true } });
+      const world = await prisma.world.create({ data: { universeId: gone.id, slug: 'hq', name: 'HQ' } });
+      await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
+      expect((await take(`${BASE}/@/${gone.slug}/hq/lobby`)).status).toBe(200);
+      const there = await record(gone.id);
+      await remember(there.id);
+      await deleteWithHiddenBotData({ OR: [{ room: { world: { universeId: gone.id } } }, { visitUniverseId: gone.id }] }, () => prisma.universe.delete({ where: { id: gone.id } }));
+      expect(await prisma.bot.count({ where: { id: there.id } })).toBe(0);
+      expect(await prisma.botsMemory.count({ where: { botId: there.id } })).toBe(0);
+      expect(await isPurged(there.id)).toBe(true);
+    });
+  });
+});

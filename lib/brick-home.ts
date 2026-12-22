@@ -57,7 +57,7 @@ async function homeCardOf(roomId: string): Promise<HomeCard | null> {
  * room bot. No access: they cannot manage bots in that room.
  */
 export async function placeBrick(input: { brickId: string; ownerId: string; roomUrl: string } & HomeBehavior): Promise<PlaceAnswer> {
-  const brick = await prisma.bot.findUnique({ where: { id: input.brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const brick = await prisma.bot.findUnique({ where: { id: input.brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!brick || !ownsBrick(brick, input.ownerId)) return { ok: false, reason: 'not_found' };
   const place = await placeOfRoomUrl(input.roomUrl);
   if (!place) return { ok: false, reason: 'no_room' };
@@ -85,7 +85,7 @@ export async function placeBrick(input: { brickId: string; ownerId: string; room
 
 /** The home as its owner's Brick page shows it, or null when it has none (or it no longer holds). */
 export async function homeOfBrick(brickId: string, ownerId: string): Promise<HomeCard | null> {
-  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!brick || !ownsBrick(brick, ownerId)) return null;
   const home = await prisma.brickHome.findUnique({ where: { botId: brickId } });
   if (!home) return null;
@@ -107,7 +107,7 @@ export async function takeOutBrick(brickId: string, actorId: string): Promise<Ta
   const home = await prisma.brickHome.findUnique({ where: { botId: brickId }, select: { roomId: true, bot: { select: { ownerId: true } } } });
   if (!home) {
     // The owner asking twice gets the same answer; anybody else learns nothing
-    const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+    const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
     return brick && ownsBrick(brick, actorId) ? 'taken_out' : 'not_found';
   }
   const byOwner = home.bot.ownerId === actorId;

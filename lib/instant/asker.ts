@@ -11,7 +11,7 @@ import { INSTANT_APPS } from '@/lib/instant/values';
  * Returns the owner's id, or null when the asker is not the owner (same words for "not there").
  */
 export async function ownerAsker(botId: string, input: { forOwner?: boolean; requesterKey?: string }): Promise<string | null> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !bot.ownerId || !ownsBrick(bot, bot.ownerId)) return null;
   if (input.forOwner === true) return bot.ownerId;
   if (!input.requesterKey) return null;

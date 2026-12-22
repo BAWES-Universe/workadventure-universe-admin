@@ -96,11 +96,12 @@ async function cardOf(row: Row, db: Pick<typeof prisma, 'bot'> = prisma): Promis
 export async function ruleOwnerFor(botId: string, speakerId: string, scope: RuleScope | null): Promise<{ ownerPersonId: string; botName: string | null } | null> {
   const bot = await prisma.bot.findUnique({
     where: { id: botId },
-    select: { name: true, roomId: true, ownerId: true, deletedAt: true, room: { select: { world: { select: { universe: { select: { ownerId: true } } } } } } },
+    select: { name: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true, room: { select: { world: { select: { universe: { select: { ownerId: true } } } } } } },
   });
   if (!bot || bot.deletedAt !== null) return null;
   if (scope === 'person') return { ownerPersonId: speakerId, botName: bot.name };
-  const payer = bot.roomId === null ? bot.ownerId : (bot.room?.world.universe.ownerId ?? null);
+  // A room's Brick on a visit is nobody's Brick, so nobody makes rules as its owner
+  const payer = bot.visitOfBotId !== null ? null : bot.roomId === null ? bot.ownerId : (bot.room?.world.universe.ownerId ?? null);
   return payer && payer === speakerId ? { ownerPersonId: speakerId, botName: bot.name } : null;
 }
 
@@ -484,7 +485,7 @@ export async function checkSpend(attempt: SpendAttempt, now: Date = new Date(), 
  * The step's own room is held to the same rules again where it is taken.
  */
 export async function ownerSpendAllowed(botId: string, personId: string, chargeClass: ChargeClass = 'computer', now: Date = new Date(), runId: string | null = null, startKey: string | null = null, continuesJobId: string | null = null): Promise<Allowed | Refused> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !ownsBrick(bot, personId)) return { ok: true };
   // A run that already has its job asks for nothing new: asked again it finds that job (and the room it holds is already counted, so a cap
   // that room used up exactly must not hide the job the person already has)

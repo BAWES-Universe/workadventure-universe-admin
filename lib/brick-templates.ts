@@ -188,7 +188,7 @@ type Db = Prisma.TransactionClient | typeof prisma;
 export async function lookAtTemplate(botId: string, ownerId: string, choices: ShareChoices, db: Db = prisma): Promise<{ ok: true; look: TemplateLook } | Refused> {
   const bot = await db.bot.findUnique({
     where: { id: botId },
-    select: { roomId: true, ownerId: true, deletedAt: true, name: true, description: true, characterTextureId: true, chatInstructions: true, hello: true },
+    select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true, name: true, description: true, characterTextureId: true, chatInstructions: true, hello: true },
   });
   if (!bot || !ownsBrick(bot, ownerId)) return { ok: false, status: 404, error: 'Brick not found' };
 
@@ -270,7 +270,7 @@ function savedChoices(template: BrickTemplate | null, version: BrickTemplateVers
 
 /** The maker's page: whether this Brick is shared, how many Bricks were made from it, and what "latest changes" would share. */
 export async function readMakerTemplate(botId: string, ownerId: string): Promise<MakerTemplate | null> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return null;
   const template = await prisma.brickTemplate.findUnique({ where: { botId } });
   const version = template ? await prisma.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: template.id, number: template.currentVersion } } }) : null;
@@ -389,7 +389,7 @@ function versionData(templateId: string, number: number, content: Content, conte
  * not its owner's, or was never shared.
  */
 export async function stopSharing(botId: string, ownerId: string): Promise<MakerTemplate | null> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return null;
   const template = await prisma.brickTemplate.findUnique({ where: { botId }, select: { id: true, stoppedAt: true } });
   if (!template) return null;
@@ -423,7 +423,7 @@ export async function readTemplateDiscover(botId: string, ownerId: string): Prom
 }
 
 async function ownedTemplate(botId: string, ownerId: string): Promise<{ id: string } | null> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return null;
   return prisma.brickTemplate.findUnique({ where: { botId }, select: { id: true } });
 }

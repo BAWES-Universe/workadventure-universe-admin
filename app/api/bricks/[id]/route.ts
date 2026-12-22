@@ -79,7 +79,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const owner = await brickOwner(request);
     if (owner.response) return owner.response;
 
-    const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, createdById: true, aiProviderRef: true, aiModel: true, behaviorConfig: true } });
+    const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true, createdById: true, aiProviderRef: true, aiModel: true, behaviorConfig: true } });
     if (!brick || !ownsBrick(brick, owner.userId)) return brickJson(request, { error: 'Brick not found' }, 404);
 
     const parsed = changeSchema.safeParse(await request.json().catch(() => null));

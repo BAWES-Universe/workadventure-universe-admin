@@ -26,7 +26,7 @@ const session = getSessionUser as jest.Mock;
 const manages = canManageThisBot as jest.Mock;
 const mocked = settings as unknown as Record<'loadBotPlace' | 'loadBrickHome' | 'readBrickSettings' | 'readBotSettings' | 'saveBotSettings' | 'saveBotRule' | 'deleteBotRule', jest.Mock>;
 
-const PLACE = { id: 'bot-1', createdById: 'u-maker', roomId: 'room-1', universeId: 'u1', universeOwnerId: 'u-owner' };
+const PLACE = { id: 'bot-1', createdById: 'u-maker', visitOfBotId: null, roomId: 'room-1', universeId: 'u1', universeOwnerId: 'u-owner' };
 const SETTINGS = { privateBot: true, refusalReply: 'Not for you.', dailyReplyCap: null, rules: [], roles: [] };
 const params = { params: Promise.resolve({ id: 'bot-1' }) };
 
@@ -79,7 +79,7 @@ describe('who may reach the rules', () => {
 
   it('asks whether this person manages this bot, with no extra way in for its creator', async () => {
     await call(GET, 'GET');
-    expect(manages).toHaveBeenCalledWith('u-sara', 'sara@example.com', { id: 'bot-1', createdById: 'u-maker', roomId: 'room-1', ownerId: null, deletedAt: null }, { creatorPasses: false });
+    expect(manages).toHaveBeenCalledWith('u-sara', 'sara@example.com', { id: 'bot-1', createdById: 'u-maker', visitOfBotId: null, roomId: 'room-1', ownerId: null, deletedAt: null }, { creatorPasses: false });
   });
 
   it('answers 404 for a bot that does not exist', async () => {

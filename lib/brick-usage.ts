@@ -29,7 +29,7 @@ export async function brickUsageRoute<T extends z.ZodType<{ personId: string }>>
       // As in resolveUsagePerson, an OIDC email is matched only as an email, a game uuid only as a uuid.
       const identity = personId.includes('@') ? { email: personId } : { uuid: personId };
       const brick = await prisma.bot.findFirst({
-        where: { id, enabled: true, deletedAt: null, roomId: null, owner: { isGuest: false, ...identity } },
+        where: { id, enabled: true, deletedAt: null, roomId: null, visitOfBotId: null, owner: { isGuest: false, ...identity } },
         select: { ownerId: true },
       });
       if (!brick?.ownerId) return json(request, notOwner);
@@ -47,7 +47,7 @@ export function askThroughBrick(brickId: string, ownerId: string, input: z.infer
 
 /** The first delivered explanation belongs to the Brick, including after its computer is replaced. No device or session key. */
 export async function sideBySide(brickId: string, ownerId: string, input: z.infer<typeof sideBody>) {
-  const where = { id: brickId, ownerId, enabled: true, deletedAt: null, roomId: null, owner: { isGuest: false } };
+  const where = { id: brickId, ownerId, enabled: true, deletedAt: null, roomId: null, visitOfBotId: null, owner: { isGuest: false } };
   if (input.action === 'set') {
     await prisma.bot.updateMany({ where: { ...where, sideBySideToldAt: null }, data: { sideBySideToldAt: new Date() } });
   }

@@ -38,7 +38,7 @@ jest.mock('@/lib/db', () => ({
     botMemoryForget: { findMany: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botFile: { deleteMany: jest.fn() },
-    brickPurge: { count: jest.fn() },
+    brickPurge: { count: jest.fn(), createMany: jest.fn() },
   },
 }));
 
@@ -650,9 +650,18 @@ describe('deleting a bot, room, world or universe', () => {
     db.bot.findMany.mockResolvedValue([]);
     await deleteWithHiddenBotData({ roomId: 'r1' }, remove as never);
     expect(db.bot.findMany).toHaveBeenCalledWith({
-      where: { AND: [{ roomId: 'r1' }, { OR: [{ hideConversations: true }, { roomId: null }, { room: { world: { universe: { hideBotConversations: true } } } }] }] },
-      select: { id: true },
+      where: { AND: [{ OR: [{ roomId: 'r1' }, { visitOf: { is: { roomId: 'r1' } } }] }, { OR: [{ hideConversations: true }, { roomId: null }, { room: { world: { universe: { hideBotConversations: true } } } }] }] },
+      select: { id: true, visitOfBotId: true },
     });
+  });
+
+  it('leaves the purge marker for a room Brick\'s visiting records, in that same transaction, so nothing is written back for them', async () => {
+    db.bot.findMany.mockResolvedValue([{ id: 'bot-1', visitOfBotId: null }, { id: 'record-1', visitOfBotId: 'bot-1' }]);
+    db.$transaction.mockImplementation(async (steps: unknown[]) => steps.map((_, index) => (index === steps.length - 1 ? 'removed' : { count: 1 })));
+    await deleteWithHiddenBotData({ id: 'bot-1' }, remove as never);
+    expect(db.brickPurge.createMany).toHaveBeenCalledWith({ data: [expect.objectContaining({ botId: 'record-1' })], skipDuplicates: true });
+    // The record's purge lock and its marker, then the four tables and the delete
+    expect(db.$transaction.mock.calls[0][0]).toHaveLength(7);
   });
 
   it('removes the hidden bots\' transcripts, memory and forget rows in the same transaction as the delete', async () => {
@@ -703,7 +712,7 @@ describe('the universe switch', () => {
 
 describe("someone else's Brick: its chats, memory and emotions are its owner's, a super admin included (game #1992)", () => {
   const brickOf = (ownerId: string) =>
-    db.bot.findUnique.mockImplementation(async () => ({ roomId: null, ownerId, deletedAt: null, hideConversations: null, room: null }));
+    db.bot.findUnique.mockImplementation(async () => ({ visitOfBotId: null, roomId: null, ownerId, deletedAt: null, hideConversations: null, room: null }));
   const root = () => session.mockResolvedValue({ id: 'u-root', email: 'root@example.com', isSuperAdmin: true });
 
   it.each([
@@ -721,7 +730,7 @@ describe("someone else's Brick: its chats, memory and emotions are its owner's, 
   it('a super admin reading a room bot, a super admin reading their own Brick, and the admin token reading a Brick, are not shut out', async () => {
     root();
     // A room bot (it has a room): not a Brick, so not someone's to keep from a super admin
-    db.bot.findUnique.mockImplementation(async () => ({ roomId: 'room-1', ownerId: 'u-sara', deletedAt: null, hideConversations: null, room: null }));
+    db.bot.findUnique.mockImplementation(async () => ({ visitOfBotId: null, roomId: 'room-1', ownerId: 'u-sara', deletedAt: null, hideConversations: null, room: null }));
     expect((await call(getConversations)).status).toBe(200);
     // A Brick the super admin owns
     brickOf('u-root');

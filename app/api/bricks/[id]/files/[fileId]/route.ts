@@ -24,7 +24,7 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
     const { id, fileId } = await params;
     const owner = await brickOwner(request);
     if (owner.response) return owner.response;
-    const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+    const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
     if (!brick || !ownsBrick(brick, owner.userId)) return brickJson(request, { error: 'Brick not found' }, 404);
     if (!(await deleteSentFile(id, owner.userId, fileId))) return brickJson(request, { error: 'File not found' }, 404);
     return brickJson(request, { deleted: true });

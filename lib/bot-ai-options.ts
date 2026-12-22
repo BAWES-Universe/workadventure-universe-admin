@@ -79,7 +79,7 @@ export async function botAiOptions(input: {
   const bot = input.botId
     ? await prisma.bot.findUnique({
         where: { id: input.botId },
-        select: { id: true, roomId: true, ownerId: true, deletedAt: true, aiProviderRef: true, aiModel: true, behaviorConfig: true, createdById: true, createdBy: { select: { id: true, name: true } } },
+        select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true, aiProviderRef: true, aiModel: true, behaviorConfig: true, createdById: true, createdBy: { select: { id: true, name: true } } },
       })
     : null;
   if (input.botId && !bot) return { ok: false, status: 404, error: 'Bot not found' };
@@ -103,7 +103,7 @@ export async function botAiOptions(input: {
   const allowed = brickOfViewer
     || input.viewer.isSuperAdmin
     || (bot
-      ? await canManageThisBot(input.viewer.id, null, { id: bot.id, createdById: bot.createdById, roomId: roomId ?? null, ownerId: null, deletedAt: null }, { creatorPasses: false })
+      ? await canManageThisBot(input.viewer.id, null, { id: bot.id, createdById: bot.createdById, roomId: roomId ?? null, ownerId: null, deletedAt: null, visitOfBotId: null }, { creatorPasses: false })
       : await canManageBots(input.viewer.id, roomId as string));
   if (!allowed) {
     return { ok: false, status: 403, error: 'You do not have permission to manage bots in this room' };
@@ -142,7 +142,7 @@ export async function botAiOptions(input: {
   const currentModel = current && bot ? servedModel(bot, current, currentLend) : null;
 
   const saved = readVisionPick(bot?.behaviorConfig);
-  const savedKey = saved?.choice === 'another' && bot ? await savedVisionKey(saved, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, current?.ownerId ?? null, input.viewer.id) : null;
+  const savedKey = saved?.choice === 'another' && bot ? await savedVisionKey(saved, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt, visitOfBotId: bot.visitOfBotId }, current?.ownerId ?? null, input.viewer.id) : null;
 
   return {
     ok: true,
@@ -171,7 +171,7 @@ export async function botAiOptions(input: {
 /** The key picked for "Another model", by name, and why it can't be used now (null when it can). */
 async function savedVisionKey(
   saved: Extract<VisionPick, { choice: 'another' }>,
-  bot: { id: string; createdById: string | null; roomId: string | null; ownerId: string | null; deletedAt: Date | null },
+  bot: { id: string; createdById: string | null; roomId: string | null; ownerId: string | null; deletedAt: Date | null; visitOfBotId: string | null },
   mainKeyOwnerId: string | null,
   viewerId: string
 ): Promise<{ name: string; problem: AnotherProblem | null }> {

@@ -16,7 +16,7 @@ export async function OPTIONS(request: NextRequest) {
 async function ownerOf(request: NextRequest, id: string): Promise<{ response: NextResponse } | { userId: string }> {
   const owner = await brickOwner(request);
   if (owner.response) return { response: owner.response };
-  const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!brick || !ownsBrick(brick, owner.userId)) return { response: brickJson(request, { error: 'Brick not found' }, 404) };
   return { userId: owner.userId };
 }

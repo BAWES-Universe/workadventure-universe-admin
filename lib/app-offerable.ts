@@ -50,7 +50,7 @@ export async function offerableForBrick(viaBrickId: string, userId: string, quer
 /** The first chat uses the same list as offer_app. Its owner comes only from the signed-in account, never a query parameter. */
 export async function firstChatApps(viaBrickId: string, ownerId: string) {
   const brick = await prisma.bot.findFirst({
-    where: { id: viaBrickId, ownerId, roomId: null, enabled: true, deletedAt: null },
+    where: { id: viaBrickId, ownerId, roomId: null, visitOfBotId: null, enabled: true, deletedAt: null },
     select: { id: true },
   });
   if (!brick) return null;

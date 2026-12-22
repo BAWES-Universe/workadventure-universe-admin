@@ -4,6 +4,7 @@ import { getBrickLimits } from '@/lib/bot-limits';
 import { mayReadRoomBots, whoMayReadRoomBots } from '@/lib/bot-room-access';
 import { canManageBots } from '@/lib/bot-permissions';
 import { ownsBrick } from '@/lib/brick';
+import { visitRecordStands } from '@/lib/room-brick-stands';
 import { parsePlayUri } from '@/lib/utils';
 
 /**
@@ -144,7 +145,7 @@ export type StartAnswer =
  * frees it. It swaps whichever Brick was walking with them, in one statement, so two taps never leave two.
  */
 export async function startVisit(brickId: string, ownerId: string, roomUrl: string, now: Date = new Date()): Promise<StartAnswer> {
-  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, enabled: true } });
+  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true, enabled: true } });
   if (!brick || !ownsBrick(brick, ownerId)) return { ok: false, reason: 'not_found' };
   if (!brick.enabled) return { ok: false, reason: 'off' };
   const place = await placeOfRoomUrl(roomUrl);
@@ -183,7 +184,7 @@ export async function startVisit(brickId: string, ownerId: string, roomUrl: stri
 
 /** End the visit of this Brick. Only its owner's own row goes: nothing else of the Brick changes. Asked twice, the same. */
 export async function endVisit(brickId: string, ownerId: string): Promise<boolean> {
-  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!brick || !ownsBrick(brick, ownerId)) return false;
   await prisma.brickVisit.deleteMany({ where: { userId: ownerId, botId: brickId } });
   return true;
@@ -205,7 +206,7 @@ export async function endStaleVisits(now: Date = new Date()): Promise<number> {
 export async function keepVisitAlive(botId: string, ownerUuid: string, roomUrl: string, now: Date = new Date()): Promise<boolean> {
   const visit = await prisma.brickVisit.findUnique({
     where: { botId },
-    include: { user: { select: { uuid: true, isGuest: true } }, bot: { select: { enabled: true, deletedAt: true, roomId: true } } },
+    include: { user: { select: { uuid: true, isGuest: true } }, bot: { select: { enabled: true, deletedAt: true, roomId: true, visitOfBotId: true, visitUniverseId: true } } },
   });
   if (!visit || visit.user.uuid !== ownerUuid || visit.user.isGuest) return false;
   if (!visit.bot.enabled || visit.bot.deletedAt !== null || visit.bot.roomId !== null) return false;
@@ -213,6 +214,8 @@ export async function keepVisitAlive(botId: string, ownerUuid: string, roomUrl: 
   if (visit.seenAt < stale) return false;
   const place = await placeOfRoomUrl(roomUrl);
   if (!place || !place.takesVisits || !(await mayReadRoomBots(place.room, visit.userId))) return false;
+  // A room's Brick on a visit stays off the map anywhere its record may not stand
+  if (visit.bot.visitOfBotId !== null && !(await visitRecordStands(visit.bot, visit.userId, place))) return false;
   // A sighting only counts in the room the visit is in: an owner who has already walked on to another room is not seen by the
   // Brick they left, and a late sighting from there must not pull the visit back (nor end it: the Brick is alive, elsewhere)
   // The row is only touched while it is still live and still in this room, so a visit that ran out or moved between the read
@@ -246,7 +249,7 @@ export interface BrickHere {
 export async function whereIsBrick(botId: string, roomUrl: string | null, now: Date = new Date()): Promise<(BrickHere & { place: Omit<Place, 'roomUrl'> }) | null> {
   const [home, visit] = await Promise.all([
     prisma.brickHome.findUnique({ where: { botId }, include: { bot: { select: { enabled: true, deletedAt: true, roomId: true, ownerId: true } } } }),
-    prisma.brickVisit.findUnique({ where: { botId }, include: { bot: { select: { enabled: true, deletedAt: true, roomId: true } } } }),
+    prisma.brickVisit.findUnique({ where: { botId }, include: { bot: { select: { enabled: true, deletedAt: true, roomId: true, visitOfBotId: true, visitUniverseId: true } } } }),
   ]);
   const candidates: { kind: BrickHere['kind']; roomId: string; ownerId: string }[] = [];
   if (home && home.bot.enabled && home.bot.deletedAt === null && home.bot.roomId === null && home.bot.ownerId === home.placedById && (await canManageBots(home.placedById, home.roomId))) {
@@ -256,7 +259,8 @@ export async function whereIsBrick(botId: string, roomUrl: string | null, now: D
     const place = await placeOfRoomId(visit.roomId);
     // Its owner's access is checked now, not only when the visit began: where they may no longer open the room, the Brick is
     // nowhere other people can reach it
-    if (place?.takesVisits && (await mayReadRoomBots(place.room, visit.userId))) candidates.push({ kind: 'visiting', roomId: visit.roomId, ownerId: visit.userId });
+    const stands = !!place?.takesVisits && (visit.bot.visitOfBotId === null || (await visitRecordStands(visit.bot, visit.userId, place)));
+    if (stands && (await mayReadRoomBots(place!.room, visit.userId))) candidates.push({ kind: 'visiting', roomId: visit.roomId, ownerId: visit.userId });
   }
   if (candidates.length === 0) return null;
   let chosen = candidates[0];
@@ -349,9 +353,16 @@ export async function bricksForRoom(roomUrl: string, peopleUuids: string[], now:
   });
   // Only the ones that stand in this room now come back: a late sync brings no Brick to a room its person has left
   const inThisRoom = new Set((await prisma.brickVisit.findMany({ where: { userId: { in: userIds }, roomId: place.roomId }, select: { userId: true } })).map((row) => row.userId));
-  const standing = seen.filter((row) => inThisRoom.has(row.userId));
+  const inRoom = seen.filter((row) => inThisRoom.has(row.userId));
+  // A room's Brick on a visit comes back only where its record may stand: elsewhere the visit is kept, off the map
+  const stands = await Promise.all(inRoom.map((row) => row.bot.visitOfBotId === null ? true : visitRecordStands(row.bot, row.userId, place)));
+  const standing = inRoom.filter((_, at) => stands[at]);
   const late = seen.filter((row) => !inThisRoom.has(row.userId)).map((row) => row.user.uuid);
-  return { place, visiting: standing.map((row) => ({ ownerUuid: row.user.uuid, ownerName: row.user.name, bot: row.bot })), late };
+  // A room's Brick on a visit says where it is from, for its card
+  const homes = standing.flatMap((row) => row.bot.visitOfBotId ?? []);
+  const from = homes.length === 0 ? [] : await prisma.bot.findMany({ where: { id: { in: homes } }, select: { id: true, room: { select: { world: { select: { universe: { select: { name: true } } } } } } } });
+  const homeName = new Map(from.map((home) => [home.id, home.room?.world.universe.name ?? null]));
+  return { place, visiting: standing.map((row) => ({ ownerUuid: row.user.uuid, ownerName: row.user.name, bot: row.bot, roomBrickFrom: row.bot.visitOfBotId === null ? null : homeName.get(row.bot.visitOfBotId) ?? '' })), late };
 }
 
 export const VISITING_BOT_SELECT = {
@@ -369,10 +380,14 @@ export const VISITING_BOT_SELECT = {
   maxReplyTokens: true,
   maxSteps: true,
   deletedAt: true,
+  visitOfBotId: true,
+  visitUniverseId: true,
 } satisfies Prisma.BotSelect;
 
 export interface VisitingBrickRow {
   ownerUuid: string;
   ownerName: string | null;
   bot: Prisma.BotGetPayload<{ select: typeof VISITING_BOT_SELECT }>;
+  /** The home universe's name for a room's Brick on a visit (lib/room-brick-visit.ts); null for a person's own Brick. */
+  roomBrickFrom: string | null;
 }

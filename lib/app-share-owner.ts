@@ -85,7 +85,7 @@ const list = (value: Prisma.JsonValue | null | undefined): string[] | null =>
 async function ownGrant(ownerId: string, connectionId: string, botId: string): Promise<{ connection: AppConnection; grant: Grant } | null> {
   const connection = await getOwnedConnection(connectionId, ownerId);
   if (!connection) return null;
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return null;
   const grant = await prisma.botMcpServer.findFirst({ where: { botId, connectionId }, include: { tools: true, share: { include: { jobs: true } } } });
   return grant ? { connection, grant } : null;

@@ -94,7 +94,7 @@ export async function standingMeeting(botId: string, userId: string, now: Date =
 
 /** Everyone who met this Brick and still may write to it, for its owner. Names only; never what was said. */
 export async function listMet(brickId: string, ownerId: string, now: Date = new Date()) {
-  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!brick || !ownsBrick(brick, ownerId)) return null;
   const days = (await getBrickLimits()).metExpiresDays;
   const since = new Date(now.getTime() - days * DAY_MS);
@@ -118,7 +118,7 @@ export async function isTakenOff(botId: string, userId: string): Promise<boolean
  * it is taken off too (the owner may decide before they meet), and asked twice is the same. Returns how many were taken off.
  */
 export async function revokeMet(brickId: string, ownerId: string, personId: string | null, now: Date = new Date()): Promise<number | null> {
-  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!brick || !ownsBrick(brick, ownerId) || brick.deletedAt !== null) return null;
   if (personId === ownerId) return 0;
   if (personId) {
@@ -136,7 +136,7 @@ export async function revokeMet(brickId: string, ownerId: string, personId: stri
 
 /** The owner lets a person they took off write to the Brick again. They are as if they had never been taken off: they have to have met it. */
 export async function allowMet(brickId: string, ownerId: string, personId: string): Promise<boolean | null> {
-  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!brick || !ownsBrick(brick, ownerId) || brick.deletedAt !== null) return null;
   const cleared = await prisma.brickMet.updateMany({ where: { botId: brickId, userId: personId, revokedAt: { not: null } }, data: { revokedAt: null } });
   return cleared.count > 0;

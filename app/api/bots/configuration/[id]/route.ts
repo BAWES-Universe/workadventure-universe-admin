@@ -173,7 +173,8 @@ export async function GET(
     // the bot server and the Brick's owner. Anyone else gets the same answer as for a bot that does not exist, a super
     // admin included.
     if (bot.roomId === null) {
-      const mayRead = isAdminToken || ownsBrick(bot, userId);
+      // A room's Brick on a visit (lib/room-brick-visit.ts) is read from the room's own feed only: by id it is nobody's and not there
+      const mayRead = bot.visitOfBotId === null && (isAdminToken || ownsBrick(bot, userId));
       const response =
         mayRead && searchParams.get('bricks') === '1'
           ? NextResponse.json(transformBrickToServerFormat(bot, await isDefaultBrick(bot.id), await ownerUuidOf(bot.ownerId)))
@@ -259,6 +260,7 @@ export async function DELETE(
         roomId: true,
         ownerId: true,
         deletedAt: true,
+        visitOfBotId: true,
       },
     });
 

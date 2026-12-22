@@ -272,7 +272,7 @@ export const notStartedYet = (job: { status: string; queuedFor: string | null; p
 const JOB_INCLUDE = { effects: { select: { effectKey: true, kind: true, state: true, evidence: true } }, inputs: { select: { name: true }, orderBy: { createdAt: 'asc' } } } as const;
 
 export async function brickOf(botId: string, ownerId: string) {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   return bot && ownsBrick(bot, ownerId) ? bot : null;
 }
 

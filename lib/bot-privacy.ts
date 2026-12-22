@@ -1,3 +1,4 @@
+import { purgedMarkers } from '@/lib/brick-purge-lock';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
@@ -98,7 +99,7 @@ export async function hiddenBotIds(): Promise<string[]> {
  * would leave them with nothing to say they were hidden, and the lists across bots would show them. The hidden bots'
  * data goes in the same transaction as the delete. When no bot in it hides, this is just the delete, as before.
  *
- * `botsWhere` picks the bots that go with it, `remove` is the delete itself.
+ * `botsWhere` picks the bots that go with it, `remove` is the delete itself. The visiting records of those bots go with them.
  *
  * Nothing in Orbit deletes an account today. When something does, it goes through here too: the database takes the
  * account's universes (with their room bots) and its Bricks (game #1992, `{ ownerId }`) with it, and their hidden chats
@@ -107,10 +108,16 @@ export async function hiddenBotIds(): Promise<string[]> {
  * the words that person sent with notes to the Universe team.
  */
 export async function deleteWithHiddenBotData<T>(botsWhere: Prisma.BotWhereInput, remove: () => Prisma.PrismaPromise<T>): Promise<T> {
-  const hidden = await prisma.bot.findMany({ where: { AND: [botsWhere, HIDING_BOTS] }, select: { id: true } });
+  const withVisits: Prisma.BotWhereInput = { OR: [botsWhere, { visitOf: { is: botsWhere } }] };
+  const hidden = await prisma.bot.findMany({ where: { AND: [withVisits, HIDING_BOTS] }, select: { id: true, visitOfBotId: true } });
   if (hidden.length === 0) return remove();
   const botIdIn = { botId: { in: hidden.map((bot) => bot.id) } };
+  // Visiting records have no room, so they are among the hidden ones
+  const records = hidden.filter((bot) => bot.visitOfBotId);
+  // A visiting record may be standing in a room as it goes: it leaves the marker a purged Brick leaves (lib/brick-purge.ts), with nothing left to do
+  // outside, so what a bot server still holds for it is never written back as a chat nothing hides
   const results = await prisma.$transaction([
+    ...(records.length > 0 ? purgedMarkers(records.map((record) => record.id)) : []),
     prisma.botsConversation.deleteMany({ where: botIdIn }),
     prisma.botsMemory.deleteMany({ where: botIdIn }),
     prisma.botMemoryForget.deleteMany({ where: botIdIn }),

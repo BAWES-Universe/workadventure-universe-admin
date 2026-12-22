@@ -47,7 +47,7 @@ export async function lockNewBricks(tx: Prisma.TransactionClient, ownerId: strin
 export async function claimNewBrick(tx: Prisma.TransactionClient, ownerId: string, newPerHour: number, now: Date = new Date()): Promise<void> {
   const since = new Date(now.getTime() - NEW_BRICKS_WINDOW_MS);
   // Bricks only (they have an owner and no room); the one everyone gets first is not one the person made
-  const counted = { ownerId, roomId: null, createdAt: { gt: since }, defaultBrickOf: null } satisfies Prisma.BotWhereInput;
+  const counted = { ownerId, roomId: null, visitOfBotId: null, createdAt: { gt: since }, defaultBrickOf: null } satisfies Prisma.BotWhereInput;
   const made = await tx.bot.count({ where: counted });
   if (made < newPerHour) return;
   // The oldest `made - newPerHour + 1` of them must leave the hour before there is room again: the last of those sets the time

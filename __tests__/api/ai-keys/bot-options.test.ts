@@ -98,7 +98,7 @@ describe('GET /api/me/bot-ai', () => {
       ['key-4', 'hosted', true],
     ]);
     // The key the bot is on says the same
-    db.bot.findUnique.mockResolvedValue({ id: 'sam', roomId: 'room-1', aiProviderRef: 'key-4', createdBy: { id: 'mishari', name: 'Mishari' } });
+    db.bot.findUnique.mockResolvedValue({ id: 'sam', visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-4', createdBy: { id: 'mishari', name: 'Mishari' } });
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-4', name: 'My NIM', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://nim.my-gpu.example/v1', settings: { kind: 'nim' }, model: 'm', supportsVision: false, lends: [] });
     expect((await (await get('botId=sam')).json()).currentKey).toMatchObject({ group: 'hosted', addressTyped: true });
   });
@@ -112,7 +112,7 @@ describe('GET /api/me/bot-ai', () => {
   });
 
   it('shows someone else’s bot on its maker’s key by whose key it is, and offers the viewer their own keys to move it to (#709)', async () => {
-    db.bot.findUnique.mockResolvedValue({ id: 'sam', roomId: 'room-1', aiProviderRef: 'key-m', createdBy: { id: 'maker', name: 'Mishari' } });
+    db.bot.findUnique.mockResolvedValue({ id: 'sam', visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-m', createdBy: { id: 'maker', name: 'Mishari' } });
     (getSessionUser as jest.Mock).mockResolvedValue({ ...mishari, id: 'a-manager', name: 'Nora' });
     db.user.findUnique.mockResolvedValue({ id: 'a-manager', name: 'Nora' });
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-m', name: 'Work Claude', ownerId: 'maker', owner: { name: 'Mishari' }, settings: { kind: 'claude' }, lends: [] });
@@ -130,7 +130,7 @@ describe('GET /api/me/bot-ai', () => {
   });
 
   it('names a key whose owner is gone plainly', async () => {
-    db.bot.findUnique.mockResolvedValue({ id: 'sam', roomId: 'room-1', aiProviderRef: 'key-m', createdBy: null });
+    db.bot.findUnique.mockResolvedValue({ id: 'sam', visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-m', createdBy: null });
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-m', name: 'Work key', ownerId: 'left', owner: null, settings: { kind: 'unknown-kind' }, lends: [] });
     const body = await (await get('botId=sam')).json();
     expect(body.currentKey).toMatchObject({ name: 'Someone’s AI', ownerName: null, mine: false });
@@ -140,7 +140,7 @@ describe('GET /api/me/bot-ai', () => {
     (getSessionUser as jest.Mock).mockResolvedValue({ ...mishari, id: 'a-manager', name: 'Nora' });
     db.user.findUnique.mockResolvedValue({ id: 'a-manager', name: 'Nora' });
     const iconOf = async (settings: unknown) => {
-      db.bot.findUnique.mockResolvedValue({ id: 'sam', roomId: 'room-1', aiProviderRef: 'key-m', createdBy: { id: 'maker', name: 'Mishari' } });
+      db.bot.findUnique.mockResolvedValue({ id: 'sam', visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-m', createdBy: { id: 'maker', name: 'Mishari' } });
       db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-m', name: 'Key', ownerId: 'maker', settings, lends: [] });
       const { currentKey } = await (await get('botId=sam')).json();
       return { logo: currentKey.logo, plainIcon: currentKey.plainIcon };
@@ -151,7 +151,7 @@ describe('GET /api/me/bot-ai', () => {
   });
 
   it('says the longest reply the bot’s model can write, when its provider said (#673)', async () => {
-    db.bot.findUnique.mockResolvedValue({ id: 'guide', roomId: 'room-1', aiProviderRef: 'key-9', aiModel: 'openai/gpt-4o-mini', createdBy: { id: 'mishari', name: 'Mishari' } });
+    db.bot.findUnique.mockResolvedValue({ id: 'guide', visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-9', aiModel: 'openai/gpt-4o-mini', createdBy: { id: 'mishari', name: 'Mishari' } });
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-9', name: 'My OpenRouter', ownerId: 'mishari', settings: { kind: 'openrouter', modelFacts: { 'openai/gpt-4o-mini': { tools: true, output: 16384 } } }, model: 'deepseek/deepseek-v4-flash', supportsVision: false, lends: [] });
     db.botsAiProvider.findMany.mockResolvedValueOnce([]);
     const body = await (await get('botId=guide')).json();
@@ -159,7 +159,7 @@ describe('GET /api/me/bot-ai', () => {
   });
 
   it('says the key is the viewer’s when it is, for the maker’s own bot', async () => {
-    db.bot.findUnique.mockResolvedValue({ id: 'guide', roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
+    db.bot.findUnique.mockResolvedValue({ id: 'guide', visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://api.deepseek.com', settings: { kind: 'deepseek' }, model: 'deepseek-v4-flash', supportsVision: false, lends: [] });
     db.botsAiProvider.findMany.mockResolvedValueOnce([myKey]);
     const body = await (await get('botId=guide')).json();
@@ -171,7 +171,7 @@ describe('GET /api/me/bot-ai', () => {
     const runs = { guide: 3, once: 1 };
     const refusedKey = { providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://api.deepseek.com', settings: { kind: 'deepseek' }, model: 'deepseek-v4-flash', supportsVision: false, lends: [], downSince: null, refusedBricks: runs };
     const asBot = async (id: string) => {
-      db.bot.findUnique.mockResolvedValue({ id, roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
+      db.bot.findUnique.mockResolvedValue({ id, visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
       db.botsAiProvider.findUnique.mockResolvedValue(refusedKey);
       db.botsAiProvider.findMany.mockResolvedValueOnce([{ ...myKey, refusedBricks: runs }]);
       return (await get(`botId=${id}`)).json();
@@ -189,14 +189,14 @@ describe('GET /api/me/bot-ai', () => {
 
   it('lists the key’s check model among its Vision models for a bot on another model, as the server uses it for images (#575)', async () => {
     // The check model sees; the bot runs on one that doesn't, so images go to the check model on the same key
-    db.bot.findUnique.mockResolvedValue({ id: 'guide', roomId: 'room-1', aiProviderRef: 'key-1', aiModel: 'text-only', createdBy: { id: 'mishari', name: 'Mishari' } });
+    db.bot.findUnique.mockResolvedValue({ id: 'guide', visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-1', aiModel: 'text-only', createdBy: { id: 'mishari', name: 'Mishari' } });
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-1', name: 'My LM Studio', ownerId: 'mishari', settings: { kind: 'lmstudio', modelFacts: { 'text-only': { vision: false } } }, model: 'sees-all', supportsVision: true, lends: [] });
     const body = await (await get('botId=guide')).json();
     expect(body.currentKey).toMatchObject({ model: 'text-only', supportsVision: false, visionModels: ['sees-all'] });
   });
 
   it('says when the key is down and what its bots do meanwhile, so the picker can say Universe AI answers', async () => {
-    db.bot.findUnique.mockResolvedValue({ id: 'guide', roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
+    db.bot.findUnique.mockResolvedValue({ id: 'guide', visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-1', createdBy: { id: 'mishari', name: 'Mishari' } });
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', downSince: new Date(), ifDown: 'stop', lends: [] });
     db.botsAiProvider.findMany.mockResolvedValueOnce([{ ...myKey, downSince: new Date(), ifDown: 'universe-ai' }]);
     const body = await (await get('botId=guide')).json();
@@ -223,13 +223,13 @@ describe('GET /api/me/bot-ai', () => {
   });
 
   it('holds a bot to its own Manage rules: room-level Manage bots alone does not show whose key it runs on', async () => {
-    db.bot.findUnique.mockResolvedValue({ id: 'sam', roomId: 'room-1', aiProviderRef: 'key-m', createdById: 'maker', createdBy: { id: 'maker', name: 'Mishari' } });
+    db.bot.findUnique.mockResolvedValue({ id: 'sam', visitOfBotId: null, roomId: 'room-1', aiProviderRef: 'key-m', createdById: 'maker', createdBy: { id: 'maker', name: 'Mishari' } });
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-m', name: 'Mishari’s Claude', ownerId: 'maker', lends: [] });
     (canManageThisBot as jest.Mock).mockResolvedValue(false);
     const response = await get('botId=sam');
     expect(response.status).toBe(403);
     expect(JSON.stringify(await response.json())).not.toContain('Claude');
-    expect(canManageThisBot).toHaveBeenCalledWith('mishari', null, { id: 'sam', createdById: 'maker', roomId: 'room-1', ownerId: null, deletedAt: null }, { creatorPasses: false });
+    expect(canManageThisBot).toHaveBeenCalledWith('mishari', null, { id: 'sam', createdById: 'maker', visitOfBotId: null, roomId: 'room-1', ownerId: null, deletedAt: null }, { creatorPasses: false });
     expect(db.botsAiProvider.findUnique).not.toHaveBeenCalled();
   });
 
@@ -251,7 +251,7 @@ describe('GET /api/me/bot-ai: longest reply and steps (#666)', () => {
   });
 
   it('says the limits of someone else’s key the bot is on, so its page offers only lower ones', async () => {
-    db.bot.findUnique.mockResolvedValue({ id: 'b1', roomId: 'r1', aiProviderRef: 'key-9', aiModel: null, behaviorConfig: {}, createdById: 'khalid', createdBy: { id: 'khalid', name: 'Khalid' } });
+    db.bot.findUnique.mockResolvedValue({ id: 'b1', visitOfBotId: null, roomId: 'r1', aiProviderRef: 'key-9', aiModel: null, behaviorConfig: {}, createdById: 'khalid', createdBy: { id: 'khalid', name: 'Khalid' } });
     db.botsAiProvider.findUnique.mockResolvedValue({ providerId: 'key-9', name: 'Khalid key', ownerId: 'khalid', settings: {}, model: 'm', supportsVision: false, downSince: null, ifDown: null, replyLimits: { steps: 8 }, lends: [] });
     const body = await (await get('botId=b1')).json();
     expect(body.currentKey.limits).toEqual({ reply: 32000, steps: 8 });

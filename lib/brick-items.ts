@@ -356,7 +356,7 @@ export async function lockedItem(tx: Tx, where: { id: string; ownerId?: string; 
  */
 export async function holdOwnBrick(tx: Tx, botId: string, ownerId: string): Promise<boolean> {
   const found = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
-    SELECT "id" FROM "bots" WHERE "id" = ${botId} AND "enabled" = true AND "deleted_at" IS NULL AND "room_id" IS NULL AND "owner_id" = ${ownerId} FOR SHARE`);
+    SELECT "id" FROM "bots" WHERE "id" = ${botId} AND "enabled" = true AND "deleted_at" IS NULL AND "room_id" IS NULL AND "visit_of_bot_id" IS NULL AND "owner_id" = ${ownerId} FOR SHARE`);
   return found.length === 1;
 }
 

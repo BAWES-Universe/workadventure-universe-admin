@@ -30,6 +30,7 @@ export interface BotForKey {
   ownerId: string | null;
   /** Set while a Brick waits deleted (game #1996): then no key runs it, its owner's included. */
   deletedAt: Date | null;
+  visitOfBotId: string | null;
 }
 
 export async function checkKeyForBot(input: { keyId: string; keyOwnerId: string | null; bot: BotForKey }): Promise<KeyForBot> {
@@ -46,7 +47,7 @@ export async function checkKeyForBot(input: { keyId: string; keyOwnerId: string 
   });
   if (!lent) return { ok: false, reason: 'not-lent' };
   const manages = input.bot.id
-    ? await canManageThisBot(input.keyOwnerId, null, { id: input.bot.id, createdById: input.bot.createdById, roomId, ownerId: input.bot.ownerId, deletedAt: input.bot.deletedAt }, { creatorPasses: false })
+    ? await canManageThisBot(input.keyOwnerId, null, { id: input.bot.id, createdById: input.bot.createdById, roomId, ownerId: input.bot.ownerId, deletedAt: input.bot.deletedAt, visitOfBotId: input.bot.visitOfBotId }, { creatorPasses: false })
     : await canManageBots(input.keyOwnerId, roomId);
   if (!manages) return { ok: false, reason: 'no-access' };
   return { ok: true, lendModels: lendModels(lent.models) };

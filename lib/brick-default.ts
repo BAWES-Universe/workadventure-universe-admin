@@ -141,7 +141,7 @@ export async function ensureDefaultBrick(userId: string): Promise<DefaultBrickAn
  */
 export async function listBricks(userId: string): Promise<BrickCard[]> {
   const [bots, own] = await Promise.all([
-    prisma.bot.findMany({ where: { ownerId: userId, roomId: null, deletedAt: null }, select: CARD_SELECT, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }),
+    prisma.bot.findMany({ where: { ownerId: userId, roomId: null, visitOfBotId: null, deletedAt: null }, select: CARD_SELECT, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }),
     prisma.defaultBrick.findUnique({ where: { userId }, select: { botId: true } }),
   ]);
   const cards = bots.map((bot) => toCard(bot, bot.id === own?.botId));
@@ -155,7 +155,7 @@ export async function listBricks(userId: string): Promise<BrickCard[]> {
 export async function listDeletedBricks(userId: string, now: Date = new Date()): Promise<DeletedBrickCard[]> {
   const [bots, own] = await Promise.all([
     prisma.bot.findMany({
-      where: { ownerId: userId, roomId: null, deletedAt: { not: null }, goneAt: { gt: now } },
+      where: { ownerId: userId, roomId: null, visitOfBotId: null, deletedAt: { not: null }, goneAt: { gt: now } },
       select: { ...CARD_SELECT, deletedAt: true, goneAt: true },
       orderBy: [{ deletedAt: 'desc' }, { id: 'asc' }],
     }),

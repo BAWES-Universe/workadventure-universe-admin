@@ -134,7 +134,7 @@ export const useCheckSchema = z
 export async function checkAppUse(botId: string, serverId: string, input: z.infer<typeof useCheckSchema>): Promise<AppUseVerdict | null> {
   const row = await prisma.botMcpServer.findFirst({
     where: { id: serverId, botId },
-    include: { connection: true, bot: { select: { roomId: true, ownerId: true, deletedAt: true } } },
+    include: { connection: true, bot: { select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } } },
   });
   if (!row) return null;
   if (!row.connectionId) return { allowed: row.enabled, ...(row.enabled ? {} : { reason: 'off' as const }), viaConnection: false };
@@ -427,7 +427,7 @@ export async function readConnection(connectionId: string, ownerId: string): Pro
 
 /** The Bricks the person has, so the app's page can offer "Let it use Gmail" for each one that does not use it yet. */
 export async function ownBricks(ownerId: string): Promise<{ id: string; name: string }[]> {
-  return prisma.bot.findMany({ where: { ownerId, roomId: null, deletedAt: null }, select: { id: true, name: true }, orderBy: { createdAt: 'asc' } });
+  return prisma.bot.findMany({ where: { ownerId, roomId: null, visitOfBotId: null, deletedAt: null }, select: { id: true, name: true }, orderBy: { createdAt: 'asc' } });
 }
 
 /* ----------------------------------- grants ----------------------------------- */
@@ -441,7 +441,7 @@ export async function grantToBrick(ownerId: string, connectionId: string, botId:
   const connection = await getOwnedConnection(connectionId, ownerId);
   if (!connection) return null;
   // A key app's grant carries no way in at all (effectiveServer): this is also how a Brick taken off it gets it back
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return null;
   let grant: BotMcpServer;
   try {

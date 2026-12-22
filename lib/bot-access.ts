@@ -181,6 +181,7 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
       roomId: true,
       ownerId: true,
       deletedAt: true,
+      visitOfBotId: true,
       enabled: true,
       privateBot: true,
       refusalReply: true,
@@ -230,6 +231,12 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
       return named ? { ...answer, person: named } : answer;
     }
     if (ownsBrick(bot, user?.id)) return named ? { ...ALLOWED, person: named } : ALLOWED;
+    // A room's Brick on a visit (lib/room-brick-visit.ts): people there talk to it nearby and that is all. No direct
+    // message, call or anything else, for whoever took it out too
+    if (bot.visitOfBotId !== null && action !== 'chat') {
+      const answer = refusal('not_allowed', action, bot.name);
+      return named ? { ...answer, person: named } : answer;
+    }
     // Talking nearby is talking in a room, so it is only ever answered for a room the caller names, and that must be the room the
     // Brick is in. Callers that name none (the files and artifacts of a reply, a tool) get the answer of a Brick that is not there.
     // Only a direct message may come from anywhere, as with any bot.
@@ -337,7 +344,7 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
           ? await canManageThisBot(
               user.id,
               user.email,
-              { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt },
+              { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt, visitOfBotId: bot.visitOfBotId },
               { creatorPasses: true },
             )
           : false;
@@ -348,7 +355,7 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
   }
   // Met it: the Brick answers someone who is not its owner nearby or in a direct message, so they may keep writing to it
   // when it is gone (lib/brick-met.ts). Only for a person Orbit knows, and never for a person whose answer was no
-  if (visitor && answer.allowed && user && (action === 'chat' || action === 'dm')) {
+  if (visitor && bot.visitOfBotId === null && answer.allowed && user && (action === 'chat' || action === 'dm')) {
     const meeting = { botId: bot.id, userId: user.id, roomId: visitor.place.roomId, wrote: action === 'dm' };
     // A message that is itself the continuation of a conversation is not a new meeting: it only makes it a written one
     await rememberMet(visitor.met ? { ...meeting, onlyWrote: true } : meeting).catch((error: unknown) => {

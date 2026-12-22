@@ -85,6 +85,6 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
 }
 
 async function ownBrick(id: string, userId: string) {
-  const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+  const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   return brick && ownsBrick(brick, userId) ? brick : null;
 }

@@ -59,7 +59,7 @@ const ROOT = { id: 'u-root', email: 'root@example.com', name: 'Root' };
 
 const brick = {
   id: BRICK_ID,
-  roomId: null,
+  visitOfBotId: null, roomId: null,
   ownerId: SARA.id,
   deletedAt: null as Date | null,
   room: null,

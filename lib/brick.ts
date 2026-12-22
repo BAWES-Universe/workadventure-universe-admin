@@ -20,6 +20,11 @@ export interface BotHome {
   roomId: string | null;
   ownerId: string | null;
   deletedAt: Date | null;
+  /**
+   * The room bot this row stands in for while it visits another place, or null. A visiting record is nobody's Brick: it is
+   * asked for by name, like `deletedAt`, so whoever decides something about a Brick has to read it.
+   */
+  visitOfBotId: string | null;
 }
 
 /** Whether this bot is a Brick: it has no room. */
@@ -28,13 +33,14 @@ export function isBrick(bot: { roomId: string | null }): boolean {
 }
 
 /**
- * Whether this person owns this Brick, and has it now. Always false for a room bot, whoever made it. False too for a
+ * Whether this person owns this Brick, and has it now. Always false for a room bot, whoever made it, and for the visiting
+ * record of a room bot (lib/room-brick-visit.ts), whoever took it out. False too for a
  * Brick that waits deleted: until its owner takes it back with Undo it is nobody's to chat with, read or change, so
  * everything that asks here stops for it at once. Only the Bricks page's own list, Undo and the last removal read a
  * deleted Brick, and they ask the database for it by name (lib/brick-delete.ts).
  */
 export function ownsBrick(bot: BotHome, userId: string | null | undefined): boolean {
-  return bot.roomId === null && bot.deletedAt === null && !!userId && bot.ownerId === userId;
+  return bot.roomId === null && bot.visitOfBotId === null && bot.deletedAt === null && !!userId && bot.ownerId === userId;
 }
 
 /** What a part of a bot's page that needs a room says for a Brick, with a 404: there is no room to read. */

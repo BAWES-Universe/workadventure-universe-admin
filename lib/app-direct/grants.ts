@@ -38,7 +38,7 @@ export async function grantKeyAppToBricks(ownerId: string, connection: { id: str
   let granted = 0;
   let full = 0;
   try {
-    const bricks = await prisma.bot.findMany({ where: { ownerId, roomId: null, deletedAt: null }, select: { id: true }, orderBy: { createdAt: 'asc' } });
+    const bricks = await prisma.bot.findMany({ where: { ownerId, roomId: null, visitOfBotId: null, deletedAt: null }, select: { id: true }, orderBy: { createdAt: 'asc' } });
     for (const brick of bricks) {
       // One Brick that could not be given the app (a dropped connection, a deadlock Postgres broke) never keeps the others from it
       try {

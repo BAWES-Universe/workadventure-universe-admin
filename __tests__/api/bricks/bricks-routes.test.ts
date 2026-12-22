@@ -81,7 +81,7 @@ const madeCard = { id: MADE_ID, name: 'Recipe Brick', description: 'Keeps your m
 const waitingCard = { ...madeCard, enabled: false, deletedAt: '2026-11-12T09:00:00.000Z', goneAt: '2026-11-19T09:00:00.000Z' };
 const brick = {
   id: BRICK_ID,
-  roomId: null,
+  visitOfBotId: null, roomId: null,
   ownerId: SARA.id,
   deletedAt: null as Date | null,
   room: null,
@@ -754,7 +754,7 @@ describe('PATCH /api/bricks/:id: what a Brick’s owner can change', () => {
   });
 
   it('changes nothing about a Brick that waits deleted, its switch least of all: it is not there until Undo (game #1996)', async () => {
-    db.bot.findUnique.mockResolvedValue({ id: BRICK_ID, roomId: null, ownerId: SARA.id, deletedAt: new Date('2026-11-12T09:00:00Z') });
+    db.bot.findUnique.mockResolvedValue({ id: BRICK_ID, visitOfBotId: null, roomId: null, ownerId: SARA.id, deletedAt: new Date('2026-11-12T09:00:00Z') });
     for (const body of [{ enabled: true }, { name: 'Back' }]) {
       const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body }), params());
       expect(response.status).toBe(404);
@@ -764,7 +764,7 @@ describe('PATCH /api/bricks/:id: what a Brick’s owner can change', () => {
   });
 
   it('never changes a bot that lives in a room, even for the person who made it', async () => {
-    db.bot.findUnique.mockResolvedValue({ id: BRICK_ID, roomId: 'room-1', ownerId: null, deletedAt: null });
+    db.bot.findUnique.mockResolvedValue({ id: BRICK_ID, visitOfBotId: null, roomId: 'room-1', ownerId: null, deletedAt: null });
     const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { enabled: false } }), params());
     expect(response.status).toBe(404);
     expect(db.bot.update).not.toHaveBeenCalled();

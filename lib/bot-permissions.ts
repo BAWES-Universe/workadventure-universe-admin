@@ -45,6 +45,8 @@ export interface ManagedBot {
   ownerId: string | null;
   /** Set while a Brick waits deleted (game #1996): then nobody manages it, its owner included, until Undo. */
   deletedAt: Date | null;
+  /** Set on the visiting record of a room bot: nobody manages it as a bot (lib/room-brick-visit.ts). */
+  visitOfBotId: string | null;
 }
 
 /**

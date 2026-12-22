@@ -117,7 +117,7 @@ it('queries only a live, personal, enabled Brick owned by this signed-in game id
   lookup.mockResolvedValueOnce(null);
   expect(await (await ask(request({ personId: 'game-id', category: 'computer' }), context)).json()).toEqual({ status: 'not_owner' });
   expect(lookup).toHaveBeenCalledWith({
-    where: { id: 'brick', enabled: true, deletedAt: null, roomId: null, owner: { isGuest: false, uuid: 'game-id' } },
+    where: { id: 'brick', enabled: true, deletedAt: null, roomId: null, visitOfBotId: null, owner: { isGuest: false, uuid: 'game-id' } },
     select: { ownerId: true },
   });
   expect(inspect).not.toHaveBeenCalled();

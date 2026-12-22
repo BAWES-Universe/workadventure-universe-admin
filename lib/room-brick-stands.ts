@@ -1,0 +1,47 @@
+import { prisma } from '@/lib/db';
+import { canManageThisBot, type ManageMemo } from '@/lib/bot-permissions';
+
+/**
+ * Who may take a room's Brick out, and where its visiting record may stand (lib/room-brick-visit.ts). Kept apart from
+ * both visit files so that lib/brick-visit.ts can ask it without the two importing each other.
+ */
+
+/** A room bot as these questions need it. */
+export const ROOM_BRICK_SELECT = { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true, enabled: true } as const;
+
+export interface RoomBrick {
+  id: string;
+  createdById: string | null;
+  roomId: string | null;
+  ownerId: string | null;
+  deletedAt: Date | null;
+  visitOfBotId: string | null;
+  enabled: boolean;
+}
+
+/**
+ * Whether this person may take this room Brick out: they manage it now, as for its tools (its own Manage rules included,
+ * and having made it is not enough). Asked on every read, so losing that ends what they took out. A guest never does.
+ */
+export async function mayTakeOut(userId: string, brick: RoomBrick, memo?: ManageMemo): Promise<boolean> {
+  if (brick.roomId === null || brick.deletedAt !== null) return false;
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true, isGuest: true } });
+  if (!user || user.isGuest) return false;
+  return canManageThisBot(userId, user.email, brick, { creatorPasses: false, memo });
+}
+
+/**
+ * Whether a visiting record may stand in this room, taken out by this person: only in the universe its text was written
+ * for, never in its home Brick's own universe (it is at home there, under its own rules), only while the home Brick is on, and only while the
+ * person may still take it out.
+ */
+export async function visitRecordStands(
+  record: { visitOfBotId: string | null; visitUniverseId: string | null },
+  userId: string,
+  place: { roomId: string; universeId: string },
+): Promise<boolean> {
+  if (record.visitOfBotId === null || record.visitUniverseId !== place.universeId) return false;
+  const home = await prisma.bot.findUnique({ where: { id: record.visitOfBotId }, select: { ...ROOM_BRICK_SELECT, room: { select: { world: { select: { universeId: true } } } } } });
+  if (!home || !home.enabled || home.room?.world.universeId === place.universeId) return false;
+  return mayTakeOut(userId, home);
+}

@@ -71,8 +71,8 @@ export const payerFromRow = (row: PayerRow): Payer =>
  */
 export async function payerOf(botId: string, sponsor: { name: string } | null = null): Promise<Payer> {
   if (sponsor) return { kind: 'sponsor', name: sponsor.name };
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, owner: { select: { name: true } } } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true, owner: { select: { name: true } } } });
   if (!bot || bot.deletedAt !== null) return { kind: 'platform' };
-  if (bot.roomId === null && bot.ownerId) return { kind: 'person', personId: bot.ownerId, name: bot.owner?.name ?? null };
+  if (bot.roomId === null && bot.ownerId && !bot.visitOfBotId) return { kind: 'person', personId: bot.ownerId, name: bot.owner?.name ?? null };
   return { kind: 'platform' };
 }

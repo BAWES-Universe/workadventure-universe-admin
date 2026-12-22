@@ -114,7 +114,7 @@ export async function didByBrick(ownerId: string, brickId: string, before?: { at
 
 /** Whether this Brick is the signed-in person's own and not waiting deleted: what the screens' routes check first. */
 export async function ownsBrickNow(brickId: string, userId: string): Promise<boolean> {
-  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   return !!brick && ownsBrick(brick, userId);
 }
 

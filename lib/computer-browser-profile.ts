@@ -275,7 +275,7 @@ export async function restoreProfile(botId: string, jobId: string, now: Date = n
     const machine = await awakeMachine(botId);
     if (!machine) return result('left', 'not_awake');
     const hours = await keepHours();
-    const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true } });
+    const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true, visitOfBotId: true } });
     const paused = await lastPausedFromRunning(jobId);
     const outcome = await withClaim(botId, async (renew) => {
       // The state is read under the claim that issues the command, never before it: a restore that was already done by an earlier attempt is never repeated (a second one finds no parked copy and empties the live browser)
@@ -337,7 +337,7 @@ export async function parkWorthWaitingFor(botId: string, jobId: string, now: Dat
     if (!paused || now.getTime() - paused.getTime() > (await keepHours()) * HOUR_MS) return false;
     // A pause that found nothing to put away (no profile, no readable session) left this job no browser of its own to wait for: it runs beside another job as any new job does (CodeRabbit on #1025)
     if (last?.signInsKept === false) return false;
-    const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true } });
+    const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true, visitOfBotId: true } });
     return !!bot && ownsBrick(bot, job.personId);
   } catch (error) {
     console.error('[Computer] Could not tell whether a job has a browser of its own to wait for:', error instanceof Error ? error.message : 'unknown');

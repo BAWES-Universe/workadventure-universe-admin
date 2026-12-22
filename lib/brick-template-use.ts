@@ -442,7 +442,7 @@ async function readUpdate(botId: string, use: { templateId: string | null; versi
 
 /** A Brick made from a template, on its page: where it came from, what it still needs, and a template update waiting for review. Null for any other Brick, and for anyone but its owner. */
 export async function madeFromView(botId: string, ownerId: string): Promise<MadeFromView | null> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return null;
   const use = await prisma.brickTemplateUse.findUnique({ where: { botId }, include: { template: { select: { id: true, stoppedAt: true, bot: { select: { deletedAt: true } } } } } });
   if (!use) return null;
@@ -474,7 +474,7 @@ export type Taken = { ok: true; view: MadeFromView; routines: { added: number; l
  * for that version. Asked for a version that is no longer the latest, nothing is applied and the answer says so.
  */
 export async function takeUpdate(botId: string, ownerId: string, input: z.infer<typeof takeUpdateSchema>): Promise<Taken> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return { ok: false, status: 404, error: 'Brick not found' };
   const limits = await getBrickLimits();
   const done = await prisma.$transaction(async (tx) => {

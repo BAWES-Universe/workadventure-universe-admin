@@ -40,7 +40,7 @@ const OWNERS: Array<[string, string, string[], string]> = [
   ['appPageOrder', 'app_page_orders', ['lib/app-direct/pay.ts'], 'a checkout order (one order per page, buyer and wish; moves recorded in order events)'],
   ['appPageOrderEvent', 'app_page_order_events', ['lib/app-direct/pay.ts'], 'each move an order made'],
   ['computerArchive', 'computer_archives', ['lib/computer-archives.ts', 'lib/computer-cold.ts'], 'a stored copy and the deletion of its object (taken for deletion before the object is touched; the cold sweep marks a proof that failed inside its own claim)'],
-  ['brickPurge', 'brick_purges', ['lib/brick-purge.ts'], 'what is still to delete outside for a deleted Brick'],
+  ['brickPurge', 'brick_purges', ['lib/brick-purge-lock.ts', 'lib/brick-purge.ts'], 'what is still to delete outside for a deleted Brick'],
   ['botFileRemoval', 'bot_file_removals', ['lib/brick-files.ts', 'lib/brick-purge.ts'], 'a saved file still to delete from the bucket (a unique key per file)'],
   ['voiceNoteCleanup', 'voice_note_cleanups', ['lib/voice-note-cleanups.ts'], 'a voice note’s files still to delete at the provider (a lease per row)'],
   ['botsAiUsage', 'bots_ai_usage', ['app/api/bots/ai-usage/route.ts'], 'a usage report (one id per report, written once)'],

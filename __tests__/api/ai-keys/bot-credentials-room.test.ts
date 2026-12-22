@@ -22,7 +22,7 @@ const where = whereIsBrick as jest.Mock;
 beforeEach(() => {
   jest.resetAllMocks();
   // A Brick: no room, an owner, not deleted
-  db.bot.findUnique.mockResolvedValue({ id: 'brick', name: 'Brick', aiProviderRef: null, aiModel: null, behaviorConfig: null, createdById: 'owner', roomId: null, ownerId: 'owner', deletedAt: null, maxReplyTokens: null, maxSteps: null, room: null });
+  db.bot.findUnique.mockResolvedValue({ id: 'brick', name: 'Brick', aiProviderRef: null, aiModel: null, behaviorConfig: null, createdById: 'owner', visitOfBotId: null, roomId: null, ownerId: 'owner', deletedAt: null, maxReplyTokens: null, maxSteps: null, room: null });
   db.user.findFirst.mockResolvedValue(null);
 });
 

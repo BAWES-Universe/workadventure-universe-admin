@@ -159,9 +159,9 @@ export async function startCodeJob(input: StartInput, deps: Deps = {}): Promise<
   if (known) return known.personId === input.personId ? { status: 'existing', job: await viewOf(known) } : refuse('not_owner');
 
   if (!adapter) return refuse('unavailable');
-  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
   // Always the Brick's owner's own, on their own Brick: no room, the owner is who asked, not deleted
-  if (!bot || bot.roomId !== null || bot.deletedAt !== null || bot.ownerId !== input.personId) return refuse('not_owner');
+  if (!bot || bot.roomId !== null || bot.visitOfBotId || bot.deletedAt !== null || bot.ownerId !== input.personId) return refuse('not_owner');
   const limits = filledLimits(await getCodeJobLimits());
   if (!limits) return refuse('not_set');
   if ((await getCodeJobPause()).paused) return refuse('paused');

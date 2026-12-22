@@ -36,7 +36,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const { id } = await params;
     const body = await readBody(request, bodySchema);
     if (body.response) return body.response;
-    const bot = await prisma.bot.findUnique({ where: { id }, select: { roomId: true, ownerId: true, deletedAt: true } });
+    const bot = await prisma.bot.findUnique({ where: { id }, select: { roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
     const asker = await findUserByIdentifier(body.data.requesterKey);
     // The same answer for every reason: a bot that is not a Brick, a Brick that is not theirs, a guest
     if (!bot || !asker || asker.isGuest || !ownsBrick(bot, asker.id)) return json(request, { error: 'Not found' }, 404);
