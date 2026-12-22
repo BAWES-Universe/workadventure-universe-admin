@@ -15,8 +15,9 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => moc
 jest.mock('@/lib/mcp/outbound-guard', () => ({
   ...jest.requireActual('@/lib/mcp/outbound-guard'),
   checkOutboundUrl: jest.fn(async () => ({ allowed: true })),
-  // The check before a sign-in reads the App's published details: this one publishes none, so nothing leaves the test
-  pinnedFetch: jest.fn(async () => new Response(null, { status: 404 })),
+  // The App publishes no sign-in details (404). A token request is answered by the fetch a test put in place; nothing else leaves the test
+  pinnedFetch: jest.fn(async (url: string, options?: RequestInit) =>
+    url === 'https://auth.example.com/oauth2/token' && jest.isMockFunction(global.fetch) ? global.fetch(url, options) : new Response(null, { status: 404 })),
 }));
 
 import { prisma } from '@/lib/db';
@@ -47,6 +48,9 @@ import { GET as listServers } from '@/app/api/bots/[id]/mcp-servers/route';
 import { PATCH as patchServer, DELETE as deleteServer } from '@/app/api/bots/[id]/mcp-servers/[serverId]/route';
 import { POST as checkUse } from '@/app/api/bots/[id]/mcp-servers/[serverId]/use/route';
 import { GET as signInReturn } from '@/app/api/oauth/mcp-callback/route';
+
+/** Where the App sends the person back: the return address this connection was approved with, carried by the sign-in itself. */
+const returnPath = (state: string) => new URL(JSON.parse(decryptApiKey(state)).redirectUri as string).pathname;
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -543,7 +547,7 @@ run('apps a person connects once, in a real database', () => {
     const state = address.searchParams.get('state')!;
     global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'signed-in', refresh_token: 'r', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch;
 
-    const back = (s: string) => signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(s)}`));
+    const back = (s: string) => signInReturn(request(`${returnPath(s)}?code=abc&state=${encodeURIComponent(s)}`));
     const ok = await back(state);
     expect(ok.headers.get('location')).toContain('oauth=success');
     expect(JSON.parse(decryptApiKey((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!))).toMatchObject({ accessToken: 'signed-in' });
@@ -583,7 +587,7 @@ run('apps a person connects once, in a real database', () => {
       spy.mockRestore();
     }
     global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'signed-in', refresh_token: 'r', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch;
-    const back = (s: string) => signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(s)}`));
+    const back = (s: string) => signInReturn(request(`${returnPath(s)}?code=abc&state=${encodeURIComponent(s)}`));
     const answers = [];
     for (const state of states) answers.push((await back(state)).headers.get('location') ?? '');
     expect(answers.filter((location) => location.includes('oauth=success'))).toHaveLength(1);
@@ -594,7 +598,7 @@ run('apps a person connects once, in a real database', () => {
     await approveAgain(sara, connection.id);
     mockUser.current = { id: sara };
     const start = async () => new URL((await (await signInStart(request(`/api/me/apps/${connection.id}/sign-in?redirectUrl=${encodeURIComponent('http://localhost/admin')}`), params({ connectionId: connection.id }))).json()).authorizeUrl).searchParams.get('state')!;
-    const back = (s: string) => signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(s)}`));
+    const back = (s: string) => signInReturn(request(`${returnPath(s)}?code=abc&state=${encodeURIComponent(s)}`));
     const tokens = (access: string) => new Response(JSON.stringify({ access_token: access, refresh_token: `r-${access}`, expires_in: 3600 }), { status: 200 });
     // The first sign-in's token request is slow: it waits until the test lets it go
     let release: () => void = () => undefined;
@@ -916,7 +920,7 @@ run('apps a person connects once, in a real database', () => {
     const started = await (await signInStart(request(`/api/me/apps/${connection.id}/sign-in?redirectUrl=${encodeURIComponent('http://localhost/admin')}`), params({ connectionId: connection.id }))).json();
     const state = new URL(started.authorizeUrl).searchParams.get('state')!;
     global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'signed-in', refresh_token: 'r', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch;
-    const back = await signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(state)}`));
+    const back = await signInReturn(request(`${returnPath(state)}?code=abc&state=${encodeURIComponent(state)}`));
     expect(back.headers.get('location')).toContain('oauth=success');
     expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).toMatchObject({ signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: null, connectedById: sara });
     expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).reconnectedAt).not.toBeNull();

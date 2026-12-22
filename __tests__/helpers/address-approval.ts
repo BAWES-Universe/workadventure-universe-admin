@@ -10,16 +10,25 @@ import * as guard from '@/lib/mcp/outbound-guard';
  */
 
 let checks = 0;
-let silent: jest.SpyInstance | null = null;
+let putBack: () => void = () => undefined;
 async function withSilentApp<T>(run: () => Promise<T>): Promise<T> {
-  // Two checks at once share one replacement; the last one out puts the real request back
+  // Two checks at once share one replacement; the last one out puts back whatever answered before
   if (checks++ === 0) {
-    silent = jest.spyOn(guard, 'pinnedFetch').mockImplementation(async (url: string) => new Response(null, { status: url.includes('/.well-known/') ? 404 : 405 }));
+    const silent = async (url: string) => new Response(null, { status: url.includes('/.well-known/') ? 404 : 405 });
+    if (jest.isMockFunction(guard.pinnedFetch)) {
+      const mock = guard.pinnedFetch as jest.MockedFunction<typeof guard.pinnedFetch>;
+      const before = mock.getMockImplementation();
+      mock.mockImplementation(silent);
+      putBack = () => void mock.mockImplementation(before!);
+    } else {
+      const spy = jest.spyOn(guard, 'pinnedFetch').mockImplementation(silent);
+      putBack = () => spy.mockRestore();
+    }
   }
   try {
     return await run();
   } finally {
-    if (--checks === 0) silent?.mockRestore();
+    if (--checks === 0) putBack();
   }
 }
 
@@ -42,6 +51,15 @@ export function connectLink(userId: string, name: string, address: string, secre
     const card = await addressAction(userId, { action: 'check', input: { name, address, authType: 'bearer', typed: {} } });
     const made = await addressAction(userId, { action: 'connect', ticket: (card as { ticket: string }).ticket, secret, lookOnly: false });
     return (made as { connectionId: string }).connectionId;
+  });
+}
+
+/** Add an app to one Brick by its link, the way its manager does: check the address, then approve it. */
+export function connectBotServer(userId: string, botId: string, name: string, address: string): Promise<string> {
+  return withSilentApp(async () => {
+    const card = await addressAction(userId, { action: 'check', input: { botId, name, address, authType: 'none', typed: {} } });
+    const made = await addressAction(userId, { action: 'connect', ticket: (card as { ticket: string }).ticket, lookOnly: false });
+    return (made as { serverId: string }).serverId;
   });
 }
 
