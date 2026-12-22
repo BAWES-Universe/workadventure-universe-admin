@@ -347,6 +347,8 @@ export async function shareTemplate(botId: string, ownerId: string, request: z.i
     await tx.brickTemplate.update({
       where: { id: existing.id },
       data: {
+        // Whoever holds the Brick shares it: after a hand-over the new holder is its maker from their first share
+        makerId: ownerId,
         audience: choices.audience,
         choices: saved,
         currentVersion: next,

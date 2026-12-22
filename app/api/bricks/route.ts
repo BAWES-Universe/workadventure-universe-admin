@@ -4,6 +4,7 @@ import { brickJson, brickOwner, newBricksAnswer } from '@/lib/brick-api';
 import { listBricks, listDeletedBricks } from '@/lib/brick-default';
 import { removeGoneBricks } from '@/lib/brick-delete';
 import { makeBrickOnce, newBrickRequestSchema } from '@/lib/brick-make';
+import { sharedWithMe } from '@/lib/brick-people';
 import { BrickRequestKeyUsed, NewBricksLimit } from '@/lib/brick-new-limit';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { corsHeaders } from '@/lib/cors';
@@ -22,6 +23,9 @@ export async function OPTIONS(request: NextRequest) {
  *
  * With them (game #1996): `deleted`, the Bricks this person deleted that Undo can still give back, each with the day it
  * is gone for good, and `undoDays`, how long a Brick deleted now would wait, for the line on the delete question.
+ *
+ * And those a team shares: `shared`, the Bricks others share with this person; `invites`, the ones waiting for their
+ * answer, with who is in each; `ownShared`, how many people are in each of their own that is shared, by Brick id.
  */
 export async function GET(request: NextRequest) {
   try {
@@ -34,8 +38,8 @@ export async function GET(request: NextRequest) {
       Sentry.captureException(error, { tags: { area: 'bricks' } });
       console.error('Error removing Bricks whose time has passed:', error);
     });
-    const [bricks, deleted, limits] = await Promise.all([listBricks(owner.userId), listDeletedBricks(owner.userId, now), getBrickLimits()]);
-    return brickJson(request, { bricks, deleted, undoDays: limits.undoDays });
+    const [bricks, deleted, limits, people] = await Promise.all([listBricks(owner.userId), listDeletedBricks(owner.userId, now), getBrickLimits(), sharedWithMe(owner.userId)]);
+    return brickJson(request, { bricks, deleted, undoDays: limits.undoDays, shared: people.shared, invites: people.invites, ownShared: people.ownShared });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bricks' } });
     console.error('Error listing Bricks:', error);

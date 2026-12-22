@@ -1,0 +1,693 @@
+import { Prisma } from '@prisma/client';
+import * as Sentry from '@sentry/nextjs';
+import { prisma } from '@/lib/db';
+import { ownsBrick } from '@/lib/brick';
+import { wokaTexturesForMany } from '@/lib/woka-avatar';
+import { endAllApprovals } from '@/lib/bot-actions';
+import { clearBrickRefusals, lockKeysOfRun, whileKeyMoves, KeyMoved } from '@/lib/ai-key-refusals';
+import { clearBotRunsOnNotices } from '@/lib/notices';
+import { syncToolSignInNotices } from '@/lib/tool-signin';
+import { reconcileDiscover } from '@/lib/discover';
+import { dropOthersVisionKey } from '@/lib/bot-vision';
+import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+
+/**
+ * A Brick a team shares, step 1: the people and their two parts.
+ *
+ * Who is who. The Brick still has one row and one `ownerId`, the **holder**: whoever made it, until they leave and hand it
+ * on. The holder always runs it and has no row here. Everyone else it is shared with has a `brick_members` row, with a
+ * part (`runs` or `uses`) and a state; only `joined` gives anything.
+ *
+ * What a member gets. A private chat with it, served like anyone who is not the Brick's owner (lib/bot-ai-credentials.ts):
+ * on their own Universe AI allowance, and never with the holder's Apps, files, computer, tasks or memory. Someone who
+ * `runs` it may also change its name, line, personality and look, and add and remove people. Nothing else of the holder's
+ * opens to anyone: every other Brick route still asks `ownsBrick`.
+ *
+ * Somebody always runs it. The holder cannot be removed or stepped down by anyone else, and leaves only by handing it to
+ * someone (`leaveAsHolder`), which takes what is theirs off the Brick first: Apps, approvals, their goals and tasks, their
+ * own AI key, its home and visit, the people who met it and its place on Discover. A Brick with a computer cannot be
+ * handed on yet: the machine holds the holder's sign-ins and files, and nothing removes one computer from a living Brick.
+ */
+
+export type BrickPart = 'runs' | 'uses';
+export type BrickStanding = 'holder' | BrickPart;
+
+export type BrickPeopleCode =
+  | 'not_found'
+  | 'not_allowed'
+  /** Only the holder can change or end their own place. */
+  | 'holder'
+  /** Nobody else runs it: pick who does, or remove the Brick for everyone. */
+  | 'needs_successor'
+  /** It has a computer with the holder's sign-ins and files on it: it cannot be handed on yet. */
+  | 'has_computer'
+  | 'unknown_person';
+
+const STATUS: Record<BrickPeopleCode, number> = { not_found: 404, not_allowed: 403, holder: 403, needs_successor: 409, has_computer: 409, unknown_person: 400 };
+const WORDS: Record<BrickPeopleCode, string> = {
+  not_found: 'Brick not found',
+  not_allowed: 'Only someone who runs this Brick can do that',
+  holder: 'Only they can change their own place in this Brick',
+  needs_successor: 'Pick who runs it next, or remove the Brick for everyone',
+  has_computer: 'This Brick has a computer with your sign-ins and files on it, so it can’t be handed on yet',
+  unknown_person: 'You can only add friends and people in your universes',
+};
+
+export class BrickPeopleError extends Error {
+  readonly status: number;
+  constructor(readonly code: BrickPeopleCode) {
+    super(WORDS[code]);
+    this.status = STATUS[code];
+  }
+}
+
+type Db = Prisma.TransactionClient | typeof prisma;
+
+/** The universes a person is in: the ones they own and the ones they belong to, less any they are banned from. */
+export async function universesOf(userId: string, db: Db = prisma): Promise<{ id: string; name: string }[]> {
+  const [universes, bans] = await Promise.all([
+    db.universe.findMany({
+      where: { OR: [{ ownerId: userId }, { members: { some: { userId } } }] },
+      select: { id: true, name: true },
+      orderBy: [{ name: 'asc' }, { id: 'asc' }],
+    }),
+    db.ban.findMany({
+      where: { userId, worldId: null, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      select: { universeId: true },
+    }),
+  ]);
+  if (bans.some((ban) => ban.universeId === null)) return [];
+  const banned = new Set(bans.map((ban) => ban.universeId));
+  return universes.filter((universe) => !banned.has(universe.id));
+}
+
+/**
+ * A person's place in a Brick they do not hold, when it counts now: joined, the Brick there (not deleted), and, for someone
+ * who came in through "everyone in <universe>", still in that universe with the Brick still shared with it. Null otherwise.
+ */
+export async function activeMember(botId: string, userId: string | null | undefined, db: Db = prisma): Promise<{ part: BrickPart } | null> {
+  if (!userId) return null;
+  const row = await db.brickMember.findUnique({
+    where: { botId_userId: { botId, userId } },
+    select: { part: true, state: true, universeId: true, bot: { select: { roomId: true, ownerId: true, deletedAt: true } }, user: { select: { isGuest: true } } },
+  });
+  if (!row || row.state !== 'joined' || row.user.isGuest) return null;
+  if (row.bot.roomId !== null || row.bot.deletedAt !== null || row.bot.ownerId === userId) return null;
+  if (row.universeId) {
+    const [team, universes] = await Promise.all([
+      db.brickTeam.findUnique({ where: { botId_universeId: { botId, universeId: row.universeId } }, select: { botId: true } }),
+      universesOf(userId, db),
+    ]);
+    if (!team || !universes.some((universe) => universe.id === row.universeId)) return null;
+  }
+  return { part: row.part as BrickPart };
+}
+
+/** Whether this person was in this Brick and no longer is: their own chat stays theirs to read, and says so. */
+export async function wasMember(botId: string, userId: string): Promise<boolean> {
+  const row = await prisma.brickMember.findUnique({ where: { botId_userId: { botId, userId } }, select: { state: true, joinedAt: true } });
+  return !!row?.joinedAt;
+}
+
+/** How this person stands to this Brick: holder, a joined member's part, or null. */
+export async function standingOf(botId: string, userId: string, db: Db = prisma): Promise<BrickStanding | null> {
+  const bot = await db.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  if (!bot) return null;
+  if (ownsBrick(bot, userId)) return 'holder';
+  return (await activeMember(botId, userId, db))?.part ?? null;
+}
+
+const runsIt = (standing: BrickStanding | null): boolean => standing === 'holder' || standing === 'runs';
+
+interface LockedBrick {
+  id: string;
+  ownerId: string;
+  name: string;
+}
+
+/**
+ * The Brick's row, held for the change: every change of who is in it goes one at a time, so two people leaving at once
+ * can never leave nobody running it. A deleted Brick, a room bot and no Brick at all are all "not found".
+ */
+async function heldBrick(tx: Prisma.TransactionClient, botId: string): Promise<LockedBrick> {
+  const rows = await tx.$queryRaw<{ id: string; owner_id: string; name: string }[]>(
+    Prisma.sql`SELECT "id", "owner_id", "name" FROM "bots" WHERE "id" = ${botId} AND "room_id" IS NULL AND "deleted_at" IS NULL FOR UPDATE`,
+  );
+  if (rows.length === 0 || !rows[0].owner_id) throw new BrickPeopleError('not_found');
+  return { id: rows[0].id, ownerId: rows[0].owner_id, name: rows[0].name };
+}
+
+/** The actor's standing on a held Brick. Someone with no place in it is told it is not there. */
+async function actorOn(tx: Prisma.TransactionClient, brick: LockedBrick, actorId: string): Promise<BrickStanding> {
+  const standing = brick.ownerId === actorId ? 'holder' : (await activeMember(brick.id, actorId, tx))?.part ?? null;
+  if (!standing) throw new BrickPeopleError('not_found');
+  return standing;
+}
+
+async function accountByUuid(db: Db, uuid: string): Promise<{ id: string }> {
+  const user = await db.user.findUnique({ where: { uuid }, select: { id: true, isGuest: true } });
+  if (!user || user.isGuest) throw new BrickPeopleError('unknown_person');
+  return { id: user.id };
+}
+
+/** Whether `actorId` may add `targetId`: friends or in a universe together, and neither has blocked the other. */
+async function mayAdd(db: Db, actorId: string, targetId: string): Promise<boolean> {
+  const [user1Id, user2Id] = actorId < targetId ? [actorId, targetId] : [targetId, actorId];
+  const friendship = await db.friendship.findUnique({ where: { user1Id_user2Id: { user1Id, user2Id } }, select: { status: true } });
+  if (friendship?.status === 'blocked') return false;
+  if (friendship?.status === 'accepted') return true;
+  const mine = new Set((await universesOf(actorId, db)).map((universe) => universe.id));
+  return (await universesOf(targetId, db)).some((universe) => mine.has(universe.id));
+}
+
+export interface Invitation {
+  people: { uuid: string; part: BrickPart }[];
+  /** "Everyone in <universe>": each of them is offered it, to use. */
+  universeId?: string;
+}
+
+/**
+ * Someone who runs it adds people, or everyone in one of their universes. Each person added by name is asked first
+ * (`invited`); they see who is in it before they join. Someone already in it keeps their part (changing it is its own
+ * step), and the holder is already in. Nothing is made and nobody is invited when any one of them cannot be added.
+ */
+export async function invite(botId: string, actorId: string, invitation: Invitation, now: Date = new Date()): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const brick = await heldBrick(tx, botId);
+    if (!runsIt(await actorOn(tx, brick, actorId))) throw new BrickPeopleError('not_allowed');
+    if (invitation.universeId) {
+      if (!(await universesOf(actorId, tx)).some((universe) => universe.id === invitation.universeId)) throw new BrickPeopleError('unknown_person');
+      await tx.brickTeam.upsert({
+        where: { botId_universeId: { botId, universeId: invitation.universeId } },
+        create: { botId, universeId: invitation.universeId, addedById: actorId, createdAt: now },
+        update: {},
+      });
+    }
+    for (const person of invitation.people) {
+      const target = await accountByUuid(tx, person.uuid);
+      if (target.id === brick.ownerId || target.id === actorId) continue;
+      if (!(await mayAdd(tx, actorId, target.id))) throw new BrickPeopleError('unknown_person');
+      if (await activeMember(botId, target.id, tx)) continue;
+      const fresh = { part: person.part, state: 'invited', universeId: null, invitedById: actorId, invitedAt: now, joinedAt: null, endedAt: null };
+      await tx.brickMember.upsert({ where: { botId_userId: { botId, userId: target.id } }, create: { botId, userId: target.id, ...fresh }, update: fresh });
+    }
+  });
+}
+
+/**
+ * The invited person answers. An invitation by name is taken or turned down; so is the offer everyone in a universe gets,
+ * which makes their row then. Answering again the same way changes nothing.
+ */
+export async function answerInvite(botId: string, userId: string, join: boolean, now: Date = new Date()): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const brick = await heldBrick(tx, botId);
+    if (brick.ownerId === userId) return;
+    const user = await tx.user.findUnique({ where: { id: userId }, select: { isGuest: true } });
+    if (!user || user.isGuest) throw new BrickPeopleError('not_found');
+    const row = await tx.brickMember.findUnique({ where: { botId_userId: { botId, userId } } });
+    const answer = join ? { state: 'joined', joinedAt: now, endedAt: null } : { state: 'declined', endedAt: now };
+    if (row?.state === 'invited') {
+      await tx.brickMember.update({ where: { botId_userId: { botId, userId } }, data: answer });
+      return;
+    }
+    if (row?.state === (join ? 'joined' : 'declined') && (!join || (await activeMember(botId, userId, tx)))) return;
+    const offer = await teamOffer(tx, botId, userId, row);
+    if (!offer) throw new BrickPeopleError('not_found');
+    const through = { part: 'uses', universeId: offer.universeId, invitedById: offer.addedById, invitedAt: offer.createdAt, ...answer };
+    await tx.brickMember.upsert({ where: { botId_userId: { botId, userId } }, create: { botId, userId, ...through }, update: through });
+  });
+}
+
+/**
+ * The universe through which this Brick is offered to this person now, if any. Someone who answered, left, or was taken
+ * out with the universe itself is offered it again only when it is shared with a universe of theirs after that; someone a
+ * person removed is only ever added back by name.
+ */
+async function teamOffer(
+  db: Db,
+  botId: string,
+  userId: string,
+  row: { state: string; universeId: string | null; endedAt: Date | null } | null,
+): Promise<{ universeId: string; addedById: string | null; createdAt: Date } | null> {
+  if (row && (row.state === 'removed' || row.state === 'invited')) return null;
+  const mine = (await universesOf(userId, db)).map((universe) => universe.id);
+  if (mine.length === 0) return null;
+  const teams = await db.brickTeam.findMany({
+    where: { botId, universeId: { in: mine } },
+    select: { universeId: true, addedById: true, createdAt: true },
+    orderBy: [{ createdAt: 'asc' }, { universeId: 'asc' }],
+  });
+  if (!row) return teams[0] ?? null;
+  // Joined but no longer counting (they left the universe they came through): another of theirs may still offer it
+  if (row.state === 'joined') return teams.find((team) => team.universeId !== row.universeId) ?? null;
+  return teams.find((team) => !row.endedAt || team.createdAt > row.endedAt) ?? null;
+}
+
+/** Someone who runs it changes another person's part. The holder's own place is only theirs to give up. */
+export async function changePart(botId: string, actorId: string, personUuid: string, part: BrickPart): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const brick = await heldBrick(tx, botId);
+    if (!runsIt(await actorOn(tx, brick, actorId))) throw new BrickPeopleError('not_allowed');
+    const target = await accountByUuid(tx, personUuid);
+    if (target.id === brick.ownerId) throw new BrickPeopleError('holder');
+    const row = await tx.brickMember.findUnique({ where: { botId_userId: { botId, userId: target.id } }, select: { state: true } });
+    if (!row || (row.state !== 'joined' && row.state !== 'invited')) throw new BrickPeopleError('not_found');
+    // Someone who runs it is in it by name: their place no longer hangs on the universe they came in through
+    await tx.brickMember.update({ where: { botId_userId: { botId, userId: target.id } }, data: { part, ...(part === 'runs' ? { universeId: null } : {}) } });
+  });
+}
+
+/**
+ * Someone who runs it removes a person, or a person leaves. Access ends at once; what they shared stays, and their own
+ * chat stays theirs to read. The holder leaves only through `leaveAsHolder`.
+ */
+export async function removePerson(botId: string, actorId: string, personUuid: string, now: Date = new Date()): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const brick = await heldBrick(tx, botId);
+    const target = await accountByUuid(tx, personUuid);
+    const self = target.id === actorId;
+    if (!self && !runsIt(await actorOn(tx, brick, actorId))) throw new BrickPeopleError('not_allowed');
+    if (target.id === brick.ownerId) throw new BrickPeopleError('holder');
+    const row = await tx.brickMember.findUnique({ where: { botId_userId: { botId, userId: target.id } }, select: { state: true } });
+    if (!row || (row.state !== 'joined' && row.state !== 'invited')) return;
+    await tx.brickMember.update({ where: { botId_userId: { botId, userId: target.id } }, data: { state: self ? 'left' : 'removed', endedAt: now } });
+    await forgetMeetings(tx, botId, [target.id]);
+  });
+}
+
+/**
+ * Someone taken out of a Brick keeps no standing from having walked past it: having met it would let them go on writing to it
+ * (lib/brick-met.ts). One its holder took off stays taken off.
+ */
+async function forgetMeetings(tx: Prisma.TransactionClient, botId: string, userIds: string[]): Promise<void> {
+  if (userIds.length > 0) await tx.brickMet.deleteMany({ where: { botId, userId: { in: userIds }, revokedAt: null } });
+}
+
+/** Someone who runs it stops sharing with everyone in a universe. Those who came in through it are out; the others stay. */
+export async function removeTeam(botId: string, actorId: string, universeId: string, now: Date = new Date()): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const brick = await heldBrick(tx, botId);
+    if (!runsIt(await actorOn(tx, brick, actorId))) throw new BrickPeopleError('not_allowed');
+    await tx.brickTeam.deleteMany({ where: { botId, universeId } });
+    const out = await tx.brickMember.findMany({ where: { botId, universeId, state: { in: ['joined', 'invited'] } }, select: { userId: true } });
+    await forgetMeetings(tx, botId, out.map((row) => row.userId));
+    await tx.brickMember.updateMany({ where: { botId, universeId, state: { in: ['joined', 'invited'] } }, data: { state: 'left', endedAt: now } });
+  });
+}
+
+/**
+ * The holder leaves and someone else holds it: the person they name (someone joined), else whoever has run it longest.
+ * Everything of the leaver's comes off the Brick first, in the same step, so the next holder never gets an App, a sign-in,
+ * a task, a key or a home of theirs. Their own chat and what it remembers about them stay theirs: memory and chats are
+ * kept per person, and nobody else reads them.
+ */
+export async function leaveAsHolder(botId: string, holderId: string, handToUuid?: string | null, now: Date = new Date()): Promise<void> {
+  await whileKeyMoves(botId, (lockRef) =>
+    prisma.$transaction(async (tx) => {
+      // The keys holding this Brick's run are taken before its row, the order a key edit takes them in
+      await lockKeysOfRun(botId, tx, lockRef, holderId);
+      // The lock a Pick and a new share of its template take, as a delete does
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${botId}`}))`;
+      const brick = await heldBrick(tx, botId);
+      if (brick.ownerId !== holderId) throw new BrickPeopleError('not_found');
+      const successorId = await pickSuccessor(tx, botId, handToUuid);
+      if (await tx.brickComputer.findUnique({ where: { botId }, select: { botId: true } })) throw new BrickPeopleError('has_computer');
+      const bot = await tx.bot.findUniqueOrThrow({ where: { id: botId }, select: { aiProviderRef: true, behaviorConfig: true } });
+      if (bot.aiProviderRef !== lockRef) throw new KeyMoved(bot.aiProviderRef);
+
+      // Approvals first, while the Apps they were for are still there to be named
+      await endAllApprovals(tx, botId, now);
+      await tx.botMcpServer.deleteMany({ where: { botId } });
+      await tx.spendRule.deleteMany({ where: { botId, createdById: holderId } });
+      await tx.appKeyRequest.deleteMany({ where: { botId, ownerId: holderId } });
+      await tx.brickItem.updateMany({ where: { botId, ownerId: holderId, state: { not: 'deleted' } }, data: { state: 'deleted', nextDueAt: null, revision: { increment: 1 } } });
+      await tx.brickHome.deleteMany({ where: { botId } });
+      await tx.brickVisit.deleteMany({ where: { botId } });
+      await tx.brickMet.deleteMany({ where: { botId } });
+      // If it was the leaver's everyday Brick, they get a new one the next time the game asks
+      await tx.defaultBrick.deleteMany({ where: { userId: holderId, botId } });
+      const template = await tx.brickTemplate.findUnique({ where: { botId }, select: { id: true } });
+      if (template) {
+        await tx.brickTemplate.update({ where: { id: template.id }, data: { stoppedAt: now, pickedAt: null, pickedById: null } });
+        await reconcileDiscover(tx, { kind: 'brick_template', id: template.id }, { now });
+      }
+
+      // It runs on Universe AI from here: the leaver's key is theirs, and so is any key they picked for images
+      const config = await dropOthersVisionKey(bot.behaviorConfig, successorId, tx);
+      await clearBrickRefusals(botId, tx);
+      await tx.brickMember.deleteMany({ where: { botId, userId: successorId } });
+      await tx.brickMember.upsert({
+        where: { botId_userId: { botId, userId: holderId } },
+        create: { botId, userId: holderId, part: 'runs', state: 'left', joinedAt: now, endedAt: now, invitedAt: now },
+        update: { part: 'runs', state: 'left', universeId: null, joinedAt: now, endedAt: now },
+      });
+      await tx.bot.update({
+        where: { id: botId },
+        data: {
+          ownerId: successorId,
+          createRequestKey: null,
+          createRequestName: null,
+          madeByBrickId: null,
+          aiProviderRef: UNIVERSE_AI_REF,
+          aiModel: null,
+          aiAssignmentRev: { increment: 1 },
+          ...(config ? { behaviorConfig: config as Prisma.InputJsonValue } : {}),
+          updatedById: holderId,
+        },
+      });
+    }),
+  );
+  // Outside the change and never failing it: the cards that pointed at the leaver's Apps and key are now out of date
+  for (const tidy of [() => syncToolSignInNotices(botId), () => clearBotRunsOnNotices(botId)]) {
+    await tidy().catch((error: unknown) => Sentry.captureException(error, { tags: { area: 'brick-people' } }));
+  }
+}
+
+async function pickSuccessor(tx: Prisma.TransactionClient, botId: string, handToUuid?: string | null): Promise<string> {
+  if (handToUuid) {
+    const target = await accountByUuid(tx, handToUuid);
+    if (!(await activeMember(botId, target.id, tx))) throw new BrickPeopleError('unknown_person');
+    return target.id;
+  }
+  const runners = await tx.brickMember.findMany({
+    where: { botId, part: 'runs', state: 'joined' },
+    select: { userId: true },
+    orderBy: [{ joinedAt: 'asc' }, { userId: 'asc' }],
+  });
+  for (const runner of runners) if (await activeMember(botId, runner.userId, tx)) return runner.userId;
+  throw new BrickPeopleError('needs_successor');
+}
+
+export interface PersonView {
+  uuid: string;
+  name: string | null;
+  characterTextures: { id: string; url: string }[];
+  part: BrickPart;
+  /** The holder: they run it, and only they give that up. */
+  holder: boolean;
+  you: boolean;
+  /** Asked and not yet answered. Only people who run it see who these are. */
+  invited: boolean;
+}
+
+export interface PeopleView {
+  brick: { id: string; name: string; description: string | null; characterTextureId: string | null };
+  you: BrickStanding | 'invited';
+  people: PersonView[];
+  teams: { universeId: string; name: string }[];
+  /** The holder leaving must pick who holds it next. */
+  needsSuccessor: boolean;
+}
+
+/**
+ * Who is in a Brick, for someone in it or asked to join it (they see who is in it before they accept). Anyone else is told
+ * it is not there, a super admin included.
+ */
+export async function peopleView(botId: string, viewerId: string): Promise<PeopleView> {
+  const bot = await prisma.bot.findUnique({
+    where: { id: botId },
+    select: {
+      id: true,
+      name: true,
+      description: true,
+      characterTextureId: true,
+      roomId: true,
+      ownerId: true,
+      deletedAt: true,
+      members: { select: { userId: true, part: true, state: true, universeId: true, joinedAt: true, invitedAt: true, endedAt: true } },
+      teams: { select: { universeId: true, universe: { select: { name: true } } }, orderBy: { createdAt: 'asc' } },
+    },
+  });
+  if (!bot || bot.roomId !== null || bot.deletedAt !== null || !bot.ownerId) throw new BrickPeopleError('not_found');
+  const standing = await standingOf(botId, viewerId);
+  const mine = bot.members.find((member) => member.userId === viewerId) ?? null;
+  const you = standing ?? (mine?.state === 'invited' || (await teamOffer(prisma, botId, viewerId, mine)) ? 'invited' : null);
+  if (!you) throw new BrickPeopleError('not_found');
+
+  const listed: { userId: string; part: BrickPart; holder: boolean; invited: boolean }[] = [{ userId: bot.ownerId, part: 'runs', holder: true, invited: false }];
+  const members = [...bot.members].sort((a, b) => (a.joinedAt ?? a.invitedAt).getTime() - (b.joinedAt ?? b.invitedAt).getTime() || a.userId.localeCompare(b.userId));
+  for (const member of members) {
+    if (member.userId === bot.ownerId) continue;
+    const invited = member.state === 'invited';
+    if (invited ? !runsIt(standing) : member.state !== 'joined' || !(await activeMember(botId, member.userId))) continue;
+    listed.push({ userId: member.userId, part: member.part as BrickPart, holder: false, invited });
+  }
+  const ids = listed.map((one) => one.userId);
+  const [users, wokas] = await Promise.all([
+    prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, uuid: true, name: true } }),
+    wokaTexturesForMany(ids).catch(() => new Map<string, { id: string; url: string }[]>()),
+  ]);
+  const byId = new Map(users.map((user) => [user.id, user]));
+  const people = listed.flatMap((one) => {
+    const user = byId.get(one.userId);
+    return user ? [{ uuid: user.uuid, name: user.name, characterTextures: wokas.get(one.userId) ?? [], part: one.part, holder: one.holder, you: one.userId === viewerId, invited: one.invited }] : [];
+  });
+  return {
+    brick: { id: bot.id, name: bot.name, description: bot.description, characterTextureId: bot.characterTextureId },
+    you,
+    people,
+    teams: bot.teams.map((team) => ({ universeId: team.universeId, name: team.universe.name })),
+    needsSuccessor: !people.some((person) => !person.holder && !person.invited && person.part === 'runs'),
+  };
+}
+
+export interface Candidate {
+  uuid: string;
+  name: string | null;
+  characterTextures: { id: string; url: string }[];
+  friend: boolean;
+  /** A universe you are both in, for the line under their name. */
+  universe: string | null;
+}
+
+export const CANDIDATE_LIMIT = 30;
+
+/**
+ * Who someone who runs it could add: their friends first, then people in their universes, less those already in it. With
+ * `query`, only names that hold it. `universes` are the ones "everyone in" can name.
+ */
+export async function candidates(botId: string, viewerId: string, query = ''): Promise<{ people: Candidate[]; universes: { universeId: string; name: string }[] }> {
+  if (!runsIt(await standingOf(botId, viewerId))) throw new BrickPeopleError('not_allowed');
+  const bot = await prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: { ownerId: true, members: { select: { userId: true, state: true } }, teams: { select: { universeId: true } } } });
+  const universes = await universesOf(viewerId);
+  const friendRows = await prisma.friendship.findMany({
+    where: { OR: [{ user1Id: viewerId }, { user2Id: viewerId }], status: { in: ['accepted', 'blocked'] } },
+    select: { user1Id: true, user2Id: true, status: true },
+  });
+  const other = (row: { user1Id: string; user2Id: string }) => (row.user1Id === viewerId ? row.user2Id : row.user1Id);
+  const friends = new Set(friendRows.filter((row) => row.status === 'accepted').map(other));
+  const blocked = friendRows.filter((row) => row.status === 'blocked').map(other);
+  const taken = [viewerId, ...(bot.ownerId ? [bot.ownerId] : []), ...bot.members.filter((member) => member.state === 'joined' || member.state === 'invited').map((member) => member.userId), ...blocked];
+  const universeIds = universes.map((universe) => universe.id);
+  const named = query.trim();
+  const base: Prisma.UserWhereInput = { isGuest: false, ...(named ? { name: { contains: named, mode: 'insensitive' } } : {}) };
+  const select = {
+    id: true,
+    uuid: true,
+    name: true,
+    universeMemberships: { where: { universeId: { in: universeIds } }, select: { universeId: true } },
+    ownedUniverses: { where: { id: { in: universeIds } }, select: { id: true } },
+  } satisfies Prisma.UserSelect;
+  const order: Prisma.UserOrderByWithRelationInput[] = [{ name: 'asc' }, { id: 'asc' }];
+  const [fromFriends, fromUniverses] = await Promise.all([
+    prisma.user.findMany({ where: { ...base, id: { in: [...friends], notIn: taken } }, select, orderBy: order, take: CANDIDATE_LIMIT }),
+    universeIds.length === 0
+      ? Promise.resolve([])
+      : prisma.user.findMany({
+          where: { ...base, id: { notIn: [...taken, ...friends] }, OR: [{ universeMemberships: { some: { universeId: { in: universeIds } } } }, { ownedUniverses: { some: { id: { in: universeIds } } } }] },
+          select,
+          orderBy: order,
+          take: CANDIDATE_LIMIT,
+        }),
+  ]);
+  const found = [...fromFriends, ...fromUniverses].slice(0, CANDIDATE_LIMIT);
+  const wokas = await wokaTexturesForMany(found.map((user) => user.id)).catch(() => new Map<string, { id: string; url: string }[]>());
+  const nameOf = new Map(universes.map((universe) => [universe.id, universe.name]));
+  const shared = new Set(bot.teams.map((team) => team.universeId));
+  return {
+    people: found.map((user) => ({
+      uuid: user.uuid,
+      name: user.name,
+      characterTextures: wokas.get(user.id) ?? [],
+      friend: friends.has(user.id),
+      universe: nameOf.get(user.universeMemberships[0]?.universeId ?? user.ownedUniverses[0]?.id ?? '') ?? null,
+    })),
+    universes: universes.filter((universe) => !shared.has(universe.id)).map((universe) => ({ universeId: universe.id, name: universe.name })),
+  };
+}
+
+/** A Brick shared with this person that they are in, as their Bricks page shows it. */
+export interface SharedBrickCard {
+  id: string;
+  name: string;
+  description: string | null;
+  characterTextureId: string | null;
+  enabled: boolean;
+  isDefault: false;
+  hello: string | null;
+  createdAt: string;
+  part: BrickPart;
+  /** The holder, the person it came from. */
+  holderName: string | null;
+  /** How many people are in it, its holder included. */
+  people: number;
+}
+
+/** A Brick this person is asked to join, with who is in it, so they see that before they answer. */
+export interface BrickInviteCard {
+  id: string;
+  name: string;
+  description: string | null;
+  characterTextureId: string | null;
+  part: BrickPart;
+  invitedBy: string | null;
+  /** The names of the others in it. */
+  with: string[];
+  /** Offered to everyone in this universe, rather than to them by name. */
+  universe: string | null;
+}
+
+export interface SharedWithMe {
+  shared: SharedBrickCard[];
+  invites: BrickInviteCard[];
+  /** How many people are in each of the person's own Bricks that is shared, by Brick id. */
+  ownShared: Record<string, number>;
+}
+
+async function peopleCount(botId: string): Promise<number> {
+  const rows = await prisma.brickMember.findMany({ where: { botId, state: 'joined' }, select: { userId: true } });
+  let count = 1;
+  for (const row of rows) if (await activeMember(botId, row.userId)) count++;
+  return count;
+}
+
+/** The Bricks others share with this person, the invitations waiting for them, and how shared their own Bricks are. */
+export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
+  const universes = await universesOf(userId);
+  const universeName = new Map(universes.map((universe) => [universe.id, universe.name]));
+  const alive = { roomId: null, deletedAt: null } satisfies Prisma.BotWhereInput;
+  const select = {
+    id: true,
+    name: true,
+    description: true,
+    characterTextureId: true,
+    enabled: true,
+    hello: true,
+    createdAt: true,
+    ownerId: true,
+    owner: { select: { name: true } },
+  } satisfies Prisma.BotSelect;
+
+  const [rows, offered, own] = await Promise.all([
+    prisma.brickMember.findMany({
+      where: { userId, state: { in: ['invited', 'joined'] }, bot: alive },
+      select: { part: true, state: true, universeId: true, invitedBy: { select: { name: true } }, bot: { select } },
+      orderBy: [{ invitedAt: 'asc' }, { botId: 'asc' }],
+    }),
+    universes.length === 0
+      ? Promise.resolve([])
+      : prisma.brickTeam.findMany({
+          where: { universeId: { in: universes.map((universe) => universe.id) }, bot: { ...alive, NOT: { ownerId: userId } } },
+          select: { botId: true, universeId: true, addedBy: { select: { name: true } }, bot: { select } },
+          orderBy: [{ createdAt: 'asc' }, { botId: 'asc' }],
+        }),
+    prisma.bot.findMany({
+      where: { ...alive, ownerId: userId, OR: [{ members: { some: { state: 'joined' } } }, { teams: { some: {} } }] },
+      select: { id: true },
+    }),
+  ]);
+
+  const result: SharedWithMe = { shared: [], invites: [], ownShared: {} };
+  const seen = new Set<string>();
+  const others = async (botId: string, ownerId: string): Promise<string[]> => {
+    const members = await prisma.brickMember.findMany({ where: { botId, state: 'joined' }, select: { userId: true, user: { select: { name: true } } }, orderBy: [{ joinedAt: 'asc' }, { userId: 'asc' }] });
+    const names: string[] = [];
+    const holder = await prisma.user.findUnique({ where: { id: ownerId }, select: { name: true } });
+    if (holder?.name) names.push(holder.name);
+    for (const member of members) if (member.user.name && member.userId !== userId && (await activeMember(botId, member.userId))) names.push(member.user.name);
+    return names;
+  };
+  const card = (bot: (typeof rows)[number]['bot']) => ({ id: bot.id, name: bot.name, description: bot.description, characterTextureId: bot.characterTextureId });
+
+  for (const row of rows) {
+    if (row.bot.ownerId === userId) continue;
+    if (row.state === 'joined') {
+      if (!(await activeMember(row.bot.id, userId))) continue;
+      seen.add(row.bot.id);
+      result.shared.push({
+        ...card(row.bot),
+        enabled: row.bot.enabled,
+        isDefault: false,
+        hello: row.bot.hello,
+        createdAt: row.bot.createdAt.toISOString(),
+        part: row.part as BrickPart,
+        holderName: row.bot.owner?.name ?? null,
+        people: await peopleCount(row.bot.id),
+      });
+    } else {
+      seen.add(row.bot.id);
+      result.invites.push({ ...card(row.bot), part: row.part as BrickPart, invitedBy: row.invitedBy?.name ?? null, with: await others(row.bot.id, row.bot.ownerId!), universe: null });
+    }
+  }
+  for (const team of offered) {
+    if (seen.has(team.botId)) continue;
+    const row = await prisma.brickMember.findUnique({ where: { botId_userId: { botId: team.botId, userId } }, select: { state: true, universeId: true, endedAt: true } });
+    const offer = await teamOffer(prisma, team.botId, userId, row);
+    if (!offer) continue;
+    seen.add(team.botId);
+    result.invites.push({ ...card(team.bot), part: 'uses', invitedBy: team.addedBy?.name ?? null, with: await others(team.botId, team.bot.ownerId!), universe: universeName.get(offer.universeId) ?? null });
+  }
+  for (const bot of own) result.ownShared[bot.id] = await peopleCount(bot.id);
+  return result;
+}
+
+/** The person leaves. The holder hands it on on the way out (`leaveAsHolder`); anyone else is simply out. */
+export async function leaveBrick(botId: string, userId: string, handTo?: string | null): Promise<void> {
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
+  if (bot && ownsBrick(bot, userId)) return leaveAsHolder(botId, userId, handTo);
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { uuid: true } });
+  if (!user) throw new BrickPeopleError('not_found');
+  await removePerson(botId, userId, user.uuid);
+}
+
+/** What everyone who runs a Brick can change about it; what it runs on, its switch, its companion and how it moves stay its holder's. */
+export interface SharedSettings {
+  name?: string;
+  description?: string | null;
+  chatInstructions?: string | null;
+  characterTextureId?: string;
+}
+
+export interface BrickSettings {
+  id: string;
+  name: string;
+  description: string | null;
+  chatInstructions: string | null;
+  characterTextureId: string | null;
+}
+
+const SETTINGS = { id: true, name: true, description: true, chatInstructions: true, characterTextureId: true } satisfies Prisma.BotSelect;
+
+/** What someone who runs it reads to change it. Anyone else is told it is not there. */
+export async function readSettings(botId: string, userId: string): Promise<BrickSettings> {
+  if (!runsIt(await standingOf(botId, userId))) throw new BrickPeopleError('not_found');
+  return prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: SETTINGS });
+}
+
+export async function changeSettings(botId: string, userId: string, change: SharedSettings): Promise<BrickSettings> {
+  return prisma.$transaction(async (tx) => {
+    const brick = await heldBrick(tx, botId);
+    if (!runsIt(await actorOn(tx, brick, userId))) throw new BrickPeopleError('not_allowed');
+    return tx.bot.update({
+      where: { id: botId },
+      data: {
+        ...(change.name !== undefined ? { name: change.name } : {}),
+        ...(change.description !== undefined ? { description: change.description?.trim() || null } : {}),
+        ...(change.chatInstructions !== undefined ? { chatInstructions: change.chatInstructions?.trim() || null } : {}),
+        ...(change.characterTextureId !== undefined ? { characterTextureId: change.characterTextureId } : {}),
+        updatedById: userId,
+      },
+      select: SETTINGS,
+    });
+  });
+}

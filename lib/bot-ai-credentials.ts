@@ -4,6 +4,7 @@ import { providerPayload } from '@/lib/ai-provider-payload';
 import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-pay';
 import { whereIsBrick } from '@/lib/brick-visit';
 import { isTakenOff, standingMeeting } from '@/lib/brick-met';
+import { activeMember } from '@/lib/brick-people';
 import { addNotice } from '@/lib/notices';
 import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
@@ -49,6 +50,11 @@ type ServedProvider = ReturnType<typeof providerPayload> & {
    * the bot server believes about where the Brick stands.
    */
   forOthers?: boolean;
+  /**
+   * Set with `forOthers` when the asker is someone this Brick is shared with (lib/brick-people.ts): the bot server speaks to
+   * them as one of its team, not as a stranger it is visiting with. Their part says whether they run it.
+   */
+  member?: { part: 'runs' | 'uses' };
   vision?: VisionPlan;
   limits?: ServedLimits;
   /** Own key only: the number of the bot's choice of key and model this answer is for (`bots.ai_assignment_rev`); a report of the reply names it back. */
@@ -128,6 +134,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
   // that names nobody is treated as someone else's (never the owner's key or things): an old bot server that names nobody is
   // answered on Universe AI for that while, not refused, and nothing is served on the owner's key by default.
   let others: Others | null = null;
+  let member: { part: 'runs' | 'uses' } | null = null;
   if (bot.roomId === null) {
     const asker = options.asker
       ? await prisma.user.findFirst({ where: { OR: [{ uuid: options.asker }, { email: options.asker }, { id: options.asker }] }, select: { id: true } })
@@ -138,8 +145,12 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       // Someone who met it and writes to it where it no longer is (lib/brick-met.ts): served as when it was there, on the lend of
       // the universe they met it in, whatever room the caller names (a direct message does not depend on where anyone is, as in
       // lib/bot-access.ts). Never the owner's key unless it was lent there, so naming a room gets them nothing more
-      const met = !here && asker && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
-      if (here) others = { universeId: here.universeId };
+      // Someone it is shared with writes to it from anywhere. They are served like anyone who is not its holder: on their own
+      // Universe AI allowance (or a key lent where the Brick is), never with the holder's apps, files or computer
+      member = asker ? await activeMember(bot.id, asker.id) : null;
+      const met = !member && !here && asker && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
+      if (member) others = { universeId: here?.universeId ?? null };
+      else if (here) others = { universeId: here.universeId };
       else if (met) others = { universeId: met.place?.universeId ?? null };
       // Someone named, and not its owner, while it is not visiting anywhere and they never met it (or were taken off): nobody to serve. Nothing named at all (no person,
       // no room) and not visiting is the Brick's own business, as it always was. A call that names a room is not that: the Brick is not visiting that room, so it is
@@ -150,7 +161,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
   }
   const main = await mainCredentials(bot, others);
   if (main.status !== 200 || main.body.source === 'resting') return main;
-  const answer = { status: 200 as const, body: { ...(await withLimits(bot, main.body)), ...(others ? { forOthers: true } : {}) } };
+  const answer = { status: 200 as const, body: { ...(await withLimits(bot, main.body)), ...(others ? { forOthers: true } : {}), ...(member ? { member } : {}) } };
   // Only a bot on Universe AI or a person's own key has its images decided here; a pinned server provider stays as it was
   if (answer.body.source === 'provider') return answer;
   const vision = await visionPlan(bot, answer.body, others);

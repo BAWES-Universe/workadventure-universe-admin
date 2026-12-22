@@ -9,6 +9,7 @@ import { bansCoveringWorld } from '@/lib/moderation';
 import { ownsBrick } from '@/lib/brick';
 import { whereIsBrick, type Place } from '@/lib/brick-visit';
 import { isTakenOff, rememberMet, standingMeeting } from '@/lib/brick-met';
+import { activeMember, wasMember } from '@/lib/brick-people';
 import * as Sentry from '@sentry/nextjs';
 import { canManageThisBot } from '@/lib/bot-permissions';
 
@@ -230,6 +231,8 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
       return named ? { ...answer, person: named } : answer;
     }
     if (ownsBrick(bot, user?.id)) return named ? { ...ALLOWED, person: named } : ALLOWED;
+    // Someone it is shared with writes to it from anywhere, as long as they are in it (lib/brick-people.ts)
+    if (action === 'dm' && user && bot.enabled && (await activeMember(bot.id, user.id))) return named ? { ...ALLOWED, person: named } : ALLOWED;
     // Talking nearby is talking in a room, so it is only ever answered for a room the caller names, and that must be the room the
     // Brick is in. Callers that name none (the files and artifacts of a reply, a tool) get the answer of a Brick that is not there.
     // Only a direct message may come from anywhere, as with any bot.
@@ -254,6 +257,10 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
     }
     if (!visitor && !metElsewhere) {
       const answer = refusal('not_allowed', action, bot.name);
+      // Someone who was in it: their chat is still theirs to read, and says why it takes no more
+      if (action === 'dm' && user && bot.deletedAt === null && (await wasMember(bot.id, user.id)) && !(await activeMember(bot.id, user.id))) {
+        answer.reason = `You’re no longer in ${bot.name}. This chat is still yours to read.`;
+      }
       return named ? { ...answer, person: named } : answer;
     }
   }
