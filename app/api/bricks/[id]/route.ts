@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { brickJson, brickOwner } from '@/lib/brick-api';
-import { listBricks } from '@/lib/brick-default';
+import { DEFAULT_BRICK_LOOK, listBricks } from '@/lib/brick-default';
 import { deleteBrick } from '@/lib/brick-delete';
 import { ownsBrick } from '@/lib/brick';
 import { checkAiProviderRef, checkBotModel, keyVersionOf, type ProbedKey } from '@/lib/ai-provider-ref';
@@ -63,6 +63,11 @@ const changeSchema = z
     behaviorType: z.enum(['idle', 'patrol', 'social']).optional(),
     behaviorConfig: brickBehaviorConfigSchema.optional(),
     companionTextureId: z.string().trim().min(1).max(100, 'companionTextureId must be at most 100 characters').nullable().optional(),
+    /**
+     * What the person was shown when they asked for this save (Undo on a "what changed" card): the save is made only while the
+     * Brick still is that, so it never puts old values over something changed since. Answers 409 when it is not.
+     */
+    expected: z.object({ name: z.string().optional(), characterTextureId: z.string().optional(), chatInstructions: z.string().optional() }).strict().optional(),
   })
   .strict();
 
@@ -111,8 +116,14 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       // the same order, so a save here and an edit of its key at the same moment never wait on each other. Only a save that can move it needs them
       // A key a model was checked on is taken with them (before the Brick's row, in the same order): a save that moves the Brick onto it compares that key's row at commit, so an edit of that key waits here
       if (movesIt) await (probed ? lockKeysOfRun(id, tx, lockRef, owner.userId, probed.keyId) : lockKeysOfRun(id, tx, lockRef, owner.userId));
-      const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
+      const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null; name: string; character_texture_id: string | null; chat_instructions: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model", "name", "character_texture_id", "chat_instructions" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
       if (held.length === 0) return null;
+      // A save that says what it expects to replace is compared under the hold: a look never set is the one everyone gets
+      const is = change.expected;
+      if (is) {
+        const same = (expected: string | undefined, now: string | null) => expected === undefined || expected.trim() === (now ?? '').trim();
+        if (!same(is.name, held[0].name) || !same(is.characterTextureId, held[0].character_texture_id ?? DEFAULT_BRICK_LOOK) || !same(is.chatInstructions, held[0].chat_instructions)) return { conflict: true as const };
+      }
       // A model picked on its own was checked against the key it was on when it was read: when another save moved it since, that model may not be on the key it is on now
       if (change.aiModel !== undefined && change.aiProviderRef === undefined && held[0].ai_provider_ref !== brick.aiProviderRef) return { conflict: true as const };
       // The model was approved by a live check of the key as it was read. The key is read again here, at the commit: when its address, its key or its kind
