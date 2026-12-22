@@ -12,8 +12,10 @@ export async function claimDiagnostic(now: Date) {
     ...active, sentryEventId: null, eventKey: { not: null },
     OR: [{ eventLease: null }, { eventLease: { lte: now } }],
   };
+  // Never offered first, then the longest since it was offered: ones a bot server has given up on go to the back and never
+  // keep newer ones from being sent.
   const row = await prisma.brickReportNote.findFirst({
-    where: eligible, orderBy: { createdAt: 'asc' },
+    where: eligible, orderBy: [{ eventLease: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }],
     select: { id: true, kind: true, area: true, operation: true, failure: true, retried: true, code: true, context: true, eventKey: true },
   });
   if (!row?.eventKey || !row.code || !EVENT_KEY.test(row.eventKey) || !reasonsFor(row.operation, row.failure).includes(row.code)) return null;

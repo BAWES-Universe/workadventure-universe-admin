@@ -832,6 +832,20 @@ run('Brick reports', () => {
     await prisma.brickReportNotice.delete({ where: { key } });
   });
 
+  it('offers a report never offered before one a bot server gave up on, however much older that one is', async () => {
+    const [brick] = await freshPair();
+    const call = async () => (await (await work(request('/api/bricks/reports/work', { method: 'POST', token: SERVICE_TOKEN, body: { action: 'claim' } }))).json()).diagnostic;
+    const payload = () => note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'stale_job' });
+    const older = await send(payload());
+    await confirmReportReceipts(brick, [older.json.id as string]);
+    const given = await call();
+    await prisma.brickReportNote.update({ where: { id: older.json.id as string }, data: { eventLease: new Date(0) } });
+    const newer = await send(payload());
+    await confirmReportReceipts(brick, [newer.json.id as string]);
+    expect((await call()).key).not.toBe(given.key);
+    expect((await call()).key).toBe(given.key);
+  });
+
   it('moves an earlier report between tabs as it always did, and a note on a fixed problem brings it back to New', async () => {
     const [saraBrick, omarBrick] = await freshPair();
     const first = await send(note(saraBrick, 'memory', { area: 'memory' }));
