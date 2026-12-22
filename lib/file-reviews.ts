@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { brickOf } from '@/lib/computer';
 import { lockPeople, rememberingOf } from '@/lib/bot-memory-person';
@@ -23,6 +24,13 @@ export const REVIEW_MAX_ITEMS = 200;
 export const NOTE_CHARS = 600;
 /** The most problems counted for one file. */
 export const FINDINGS_MAX = 99;
+/** The most problems listed with their place for one file: 25, the number of fields a Discord embed takes. A file with more is still counted in `findings`. */
+export const PROBLEMS_PER_FILE = 25;
+/** One problem in words: 150 characters, the limit of a Slack header block. */
+export const PROBLEM_CHARS = 150;
+/** The highest page and tab number taken (a technical bound: a file of this size cannot be uploaded). */
+export const PAGE_MAX = 100_000;
+export const TAB_MAX = 1_000;
 
 export const STOP_REASONS = ['you_stopped', 'allowance', 'connection', 'no_progress', 'unfinished', 'file_changed'] as const;
 export type StopReason = (typeof STOP_REASONS)[number];
@@ -74,12 +82,22 @@ export function signatureOf(file: { id: string; name: string; bytes: number; sto
   return createHash('sha256').update(`${file.id}|${file.name}|${file.bytes}|${store}`).digest('hex');
 }
 
+/** One problem found in a file, and where it is when the Brick knows: a page (PDF) or a tab (spreadsheet), counted from 1. */
+export interface ReviewProblem {
+  text: string;
+  page: number | null;
+  tab: number | null;
+  /** Read on the Brick's computer, not in the chat. */
+  onComputer: boolean;
+}
+
 export interface ReviewItemView {
   name: string;
   state: 'pending' | 'reviewed' | 'unreadable';
   reason: UnreadableReason | null;
   note: string | null;
   findings: number;
+  problems: ReviewProblem[];
 }
 
 export interface ReviewView {
@@ -100,7 +118,23 @@ export interface ReviewView {
   items: ReviewItemView[];
 }
 
-type ItemRow = { ordinal: number; name: string; state: string; reason: string | null; note: string | null; findings: number };
+const placeOf = (value: unknown, max: number): number | null => (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max ? value : null);
+
+/** The problems of one file as they are kept: a short line each, with a place only when it is a real number. Null when the list is not one. */
+export function problemsOf(value: unknown): ReviewProblem[] | null {
+  if (!Array.isArray(value) || value.length > FINDINGS_MAX) return null;
+  const out: ReviewProblem[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') return null;
+    const row = raw as Record<string, unknown>;
+    const whole = noteOf(row.text);
+    if (!whole) return null;
+    if (out.length < PROBLEMS_PER_FILE) out.push({ text: [...whole].slice(0, PROBLEM_CHARS).join(''), page: placeOf(row.page, PAGE_MAX), tab: placeOf(row.tab, TAB_MAX), onComputer: row.onComputer === true });
+  }
+  return out;
+}
+
+type ItemRow = { ordinal: number; name: string; state: string; reason: string | null; note: string | null; findings: number; problems: unknown };
 type ReviewRow = { id: string; title: string; fileName: string; fileBytes: number; status: string; stopReason: string | null; items: ItemRow[] };
 
 function viewOf(row: ReviewRow, number: number): ReviewView {
@@ -111,6 +145,7 @@ function viewOf(row: ReviewRow, number: number): ReviewView {
     reason: item.state === 'unreadable' ? ((UNREADABLE_REASONS as readonly string[]).includes(item.reason ?? '') ? (item.reason as UnreadableReason) : 'other') : null,
     note: item.note,
     findings: item.findings,
+    problems: problemsOf(item.problems) ?? [],
   }));
   return {
     id: row.id,
@@ -258,7 +293,7 @@ export async function recordItem(
   botId: string,
   personId: string,
   reviewId: string,
-  input: { name: unknown; state: unknown; reason?: unknown; note?: unknown; findings?: unknown },
+  input: { name: unknown; state: unknown; reason?: unknown; note?: unknown; findings?: unknown; problems?: unknown },
   now: Date = new Date()
 ): Promise<Recorded> {
   const name = itemNameOf(input.name);
@@ -266,6 +301,10 @@ export async function recordItem(
   const rawName = input.name;
   const findings = input.findings === undefined ? 0 : typeof input.findings === 'number' && Number.isInteger(input.findings) && input.findings >= 0 && input.findings <= FINDINGS_MAX ? input.findings : -1;
   if (findings < 0) return { ok: false, reason: 'bad_input' };
+  const problems = input.problems === undefined ? [] : problemsOf(input.problems);
+  if (problems === null) return { ok: false, reason: 'bad_input' };
+  // Never fewer than the problems listed: the card's count and its list say the same
+  const counted = Math.max(findings, Array.isArray(input.problems) ? input.problems.length : 0);
   const note = input.note === undefined || input.note === null || input.note === '' ? null : noteOf(input.note);
   if (input.note !== undefined && input.note !== null && input.note !== '' && note === null) return { ok: false, reason: 'bad_input' };
   const reason = input.state === 'unreadable' ? ((UNREADABLE_REASONS as readonly string[]).includes(String(input.reason)) ? (input.reason as UnreadableReason) : 'other') : null;
@@ -291,7 +330,14 @@ export async function recordItem(
     if (!item) return { ok: false as const, reason: 'unknown_item' as const };
     await tx.fileReviewItem.update({
       where: { id: item.id },
-      data: { state: input.state as string, reason, note: input.state === 'reviewed' ? note : null, findings: input.state === 'reviewed' ? findings : 0, reviewedAt: input.state === 'reviewed' ? now : null },
+      data: {
+        state: input.state as string,
+        reason,
+        note: input.state === 'reviewed' ? note : null,
+        findings: input.state === 'reviewed' ? counted : 0,
+        problems: (input.state === 'reviewed' ? problems : []) as unknown as Prisma.InputJsonValue,
+        reviewedAt: input.state === 'reviewed' ? now : null,
+      },
     });
     await tx.fileReview.update({ where: { id: reviewId }, data: { updatedAt: now } });
     const row = await tx.fileReview.findUniqueOrThrow({ where: { id: reviewId }, include: INCLUDE });

@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
-import { FINDINGS_MAX, NOTE_CHARS, STOP_REASONS, UNREADABLE_REASONS, endReview, findReview, recordItem, reviewGate, reviewOriginSchema } from '@/lib/file-reviews';
+import { FINDINGS_MAX, NOTE_CHARS, PAGE_MAX, PROBLEM_CHARS, STOP_REASONS, TAB_MAX, UNREADABLE_REASONS, endReview, findReview, recordItem, reviewGate, reviewOriginSchema } from '@/lib/file-reviews';
 
 export const runtime = 'nodejs';
 
@@ -20,6 +20,11 @@ const bodySchema = z.discriminatedUnion('action', [
       reason: z.enum(UNREADABLE_REASONS).optional(),
       note: z.string().max(NOTE_CHARS * 8).optional(),
       findings: z.number().int().min(0).max(FINDINGS_MAX).optional(),
+      /** Each problem with where it is, so the finished card can link it (a page of a PDF, a tab of a spreadsheet). */
+      problems: z
+        .array(z.object({ text: z.string().min(1).max(PROBLEM_CHARS * 8), page: z.number().int().min(1).max(PAGE_MAX).optional(), tab: z.number().int().min(1).max(TAB_MAX).optional(), onComputer: z.boolean().optional() }).strict())
+        .max(FINDINGS_MAX)
+        .optional(),
     })
     .strict(),
   // The review ends: finished only when every file it can read is reviewed, otherwise stopped, with why
