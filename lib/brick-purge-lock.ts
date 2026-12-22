@@ -14,18 +14,6 @@ const lockName = (botId: string) => `brick_purge:${botId}`;
 
 type Tx = Prisma.TransactionClient;
 
-/**
- * The statements that leave the marker for bots that go without a purge of their own (a room Brick's visiting records, lib/bot-privacy.ts), to run in
- * the same transaction as their delete and before it: each takes the purge's lock, then nothing a bot server holds for it is written back. Nothing is
- * left to do outside, so the marker is written as done. Here rather than in lib/brick-purge.ts, which the deletes of rooms and universes must not import.
- */
-export function purgedMarkers(botIds: string[], now: Date = new Date()) {
-  return [
-    ...botIds.map((botId) => prisma.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockName(botId)}))`),
-    prisma.brickPurge.createMany({ data: botIds.map((botId) => ({ botId, purgedAt: now, doneAt: now })), skipDuplicates: true }),
-  ];
-}
-
 /** The purge takes the lock for itself, alone. */
 export async function lockPurgeAlone(tx: Tx, botId: string): Promise<void> {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockName(botId)}))`;

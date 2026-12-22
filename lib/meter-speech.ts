@@ -12,7 +12,7 @@ type Db = Pick<typeof prisma, 'meterEvent' | 'bot'>;
  * failure leaves the note as it was and the same `heard` report is simply sent again.
  */
 export async function recordSpeechHeard(turn: { id: string; scope: string; personKey: string; botId: string | null; payer: string }, seconds: number, costMicros: number | null, now: Date = new Date(), db: Db = prisma): Promise<void> {
-  const bot = turn.botId ? await db.bot.findUnique({ where: { id: turn.botId }, select: { roomId: true, ownerId: true } }) : null;
+  const bot = turn.botId ? await db.bot.findUnique({ where: { id: turn.botId }, select: { roomId: true, ownerId: true, visitOfBotId: true } }) : null;
   const personId = turn.personKey.startsWith('person:') ? turn.personKey.slice('person:'.length) : null;
   const paidByOwner = turn.payer === 'owner';
   await recordMeterEvent(
@@ -24,7 +24,8 @@ export async function recordSpeechHeard(turn: { id: string; scope: string; perso
       personKey: turn.personKey,
       personId,
       botId: turn.botId,
-      brick: bot ? bot.roomId === null : null,
+      // A room's Brick on a visit is nobody's Brick (as in `describeBot`, lib/meter.ts)
+      brick: bot ? bot.roomId === null && !bot.visitOfBotId : null,
       payerKind: paidByOwner ? 'person' : 'universe',
       payerPersonId: paidByOwner ? (bot?.ownerId ?? null) : null,
       route: paidByOwner ? 'own-key' : 'universe-ai',

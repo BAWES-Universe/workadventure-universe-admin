@@ -18,6 +18,7 @@ import { createBrick } from '@/lib/brick-create';
 import { checkBotAccess } from '@/lib/bot-access';
 import { credentialsForBot } from '@/lib/bot-ai-credentials';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
+import { recordSpeechHeard } from '@/lib/meter-speech';
 import { listBricks, listDeletedBricks } from '@/lib/brick-default';
 import { makeBrickFromChat } from '@/lib/brick-make';
 import { describeBot } from '@/lib/meter';
@@ -332,6 +333,10 @@ run('a room’s Brick visits another place, in a real database', () => {
       expect(answer.brick.id).not.toBe(made.id);
       await prisma.bot.delete({ where: { id: answer.brick.id } });
       expect(await describeBot(made.id)).toEqual({ brick: false, ownerId: null });
+      const turn = { id: `turn-${tag}`, scope: 'nearby', personKey: `person:${omar.id}`, botId: made.id, payer: 'universe' };
+      await recordSpeechHeard(turn, 3, null);
+      expect(await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `speech:note:${turn.id}` }, select: { brick: true, payerPersonId: true } })).toEqual({ brick: false, payerPersonId: null });
+      await prisma.meterEvent.delete({ where: { eventId: `speech:note:${turn.id}` } });
     });
 
     it('tells a co-manager who has it out, and names the place only if they may see it', async () => {
@@ -351,6 +356,15 @@ run('a room’s Brick visits another place, in a real database', () => {
   describe('when something is deleted', () => {
     const remember = (botId: string) => prisma.botsMemory.create({ data: { botId, userUuid: omar.uuid, memories: ['likes tea'] } });
 
+    it('leaves the marker and nothing under its id however the row goes, a bare delete included', async () => {
+      await take(away.roomUrl);
+      const made = await record(away.universeId);
+      await remember(made.id);
+      await prisma.bot.delete({ where: { id: made.id } });
+      expect(await isPurged(made.id)).toBe(true);
+      expect(await prisma.botsMemory.count({ where: { botId: made.id } })).toBe(0);
+    });
+
     it('takes its records and what they remembered with the home bot, and with the place it visited', async () => {
       const doomed = (await prisma.bot.create({ data: { roomId: home.roomId, name: 'Nora', behaviorConfig: {} } })).id;
       expect((await take(away.roomUrl, doomed)).status).toBe(200);
@@ -369,7 +383,7 @@ run('a room’s Brick visits another place, in a real database', () => {
       expect((await take(`${BASE}/@/${gone.slug}/hq/lobby`)).status).toBe(200);
       const there = await record(gone.id);
       await remember(there.id);
-      await deleteWithHiddenBotData({ OR: [{ room: { world: { universeId: gone.id } } }, { visitUniverseId: gone.id }] }, () => prisma.universe.delete({ where: { id: gone.id } }));
+      await deleteWithHiddenBotData({ room: { world: { universeId: gone.id } } }, () => prisma.universe.delete({ where: { id: gone.id } }));
       expect(await prisma.bot.count({ where: { id: there.id } })).toBe(0);
       expect(await prisma.botsMemory.count({ where: { botId: there.id } })).toBe(0);
       expect(await isPurged(there.id)).toBe(true);

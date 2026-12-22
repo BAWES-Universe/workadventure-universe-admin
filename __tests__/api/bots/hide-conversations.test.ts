@@ -38,7 +38,7 @@ jest.mock('@/lib/db', () => ({
     botMemoryForget: { findMany: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botFile: { deleteMany: jest.fn() },
-    brickPurge: { count: jest.fn(), createMany: jest.fn() },
+    brickPurge: { count: jest.fn() },
   },
 }));
 
@@ -650,18 +650,9 @@ describe('deleting a bot, room, world or universe', () => {
     db.bot.findMany.mockResolvedValue([]);
     await deleteWithHiddenBotData({ roomId: 'r1' }, remove as never);
     expect(db.bot.findMany).toHaveBeenCalledWith({
-      where: { AND: [{ OR: [{ roomId: 'r1' }, { visitOf: { is: { roomId: 'r1' } } }] }, { OR: [{ hideConversations: true }, { roomId: null }, { room: { world: { universe: { hideBotConversations: true } } } }] }] },
-      select: { id: true, visitOfBotId: true },
+      where: { AND: [{ roomId: 'r1' }, { OR: [{ hideConversations: true }, { roomId: null }, { room: { world: { universe: { hideBotConversations: true } } } }] }] },
+      select: { id: true },
     });
-  });
-
-  it('leaves the purge marker for a room Brick\'s visiting records, in that same transaction, so nothing is written back for them', async () => {
-    db.bot.findMany.mockResolvedValue([{ id: 'bot-1', visitOfBotId: null }, { id: 'record-1', visitOfBotId: 'bot-1' }]);
-    db.$transaction.mockImplementation(async (steps: unknown[]) => steps.map((_, index) => (index === steps.length - 1 ? 'removed' : { count: 1 })));
-    await deleteWithHiddenBotData({ id: 'bot-1' }, remove as never);
-    expect(db.brickPurge.createMany).toHaveBeenCalledWith({ data: [expect.objectContaining({ botId: 'record-1' })], skipDuplicates: true });
-    // The record's purge lock and its marker, then the four tables and the delete
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(7);
   });
 
   it('removes the hidden bots\' transcripts, memory and forget rows in the same transaction as the delete', async () => {
