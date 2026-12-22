@@ -1,5 +1,12 @@
 -- One receipt per Connect tap. Pending rows consume a check ticket before registration.
 -- Credentials stay only on the encrypted connection. A recheck never rebinds another App.
+--
+-- The foreign keys lock `users`, `app_connections` and `bot_mcp_servers` against writes while they are added. Without a limit a long
+-- transaction there makes the deploy wait with no end while new writes queue behind it. When the lock is not got in 5 s nothing is
+-- changed: `prisma migrate resolve --rolled-back 20261219110000_app_address_approvals`, then deploy again in a quieter moment.
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+
 CREATE TABLE "app_address_approvals" (
   "id" text PRIMARY KEY,
   "approved_by" text REFERENCES "users"("id") ON DELETE SET NULL,
@@ -21,3 +28,5 @@ FROM "app_connections" WHERE "kind" = 'mcp' AND "source" IN ('listed', 'link');
 INSERT INTO "app_address_approvals" ("id", "server_id", "approval", "approved_at")
 SELECT 'before:' || "id", "id", jsonb_build_object('legacy', true, 'id', 'before', 'resource', "server_url", 'authType', "auth_type", 'lookOnly', false), now()
 FROM "bot_mcp_servers" WHERE "connection_id" IS NULL;
+
+COMMIT;
