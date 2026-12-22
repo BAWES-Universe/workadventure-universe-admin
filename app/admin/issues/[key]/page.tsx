@@ -39,6 +39,8 @@ export default function IssuePage() {
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState(false);
   const [told, setTold] = useState<'changed' | 'unavailable' | 'busy' | 'by_hand' | 'failed' | null>(null);
+  // An issue that was opened but could not be linked here
+  const [opened, setOpened] = useState<string | null>(null);
   const latest = useRef(0);
   const ar = useArabic();
   const say = (en: string, arabic: string) => (ar ? arabic : en);
@@ -74,10 +76,11 @@ export default function IssuePage() {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/admin/issues/${encodeURIComponent(key)}${path}`, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!response.ok) {
-        const answer = (await response.json().catch(() => ({}))) as { error?: string };
+        const answer = (await response.json().catch(() => ({}))) as { error?: string; issue?: string };
+        if (answer.issue) setOpened(answer.issue);
         if (answer.error === 'no_github') return setTold('by_hand');
         if (answer.error === 'changed' || answer.error === 'unavailable' || answer.error === 'busy') setTold(answer.error);
-        else setTold('failed');
+        else if (!answer.issue) setTold('failed');
         return await load();
       }
       setPreview(false);
@@ -186,6 +189,7 @@ export default function IssuePage() {
               )}
             </div>
           )}
+          {opened && <p role="alert">{say('The issue was opened but isn’t linked here: ', 'أُنشئت المهمة لكنها غير مربوطة هنا: ')}<a href={opened} target="_blank" rel="noreferrer">{say('Open the issue', 'فتح المهمة')}</a></p>}
           {told === 'changed' && <p role="status">{say('The counts changed since you opened the draft. Check it, then press Create again.', 'تغيرت الأعداد منذ فتحت المسودة. راجعها ثم اضغط إنشاء مرة أخرى.')}</p>}
           {told === 'unavailable' && <p role="alert">{say('GitHub didn’t answer. Press Create again: it won’t open a second one.', 'لم يرد GitHub. اضغط إنشاء مرة أخرى: لن تُفتح مهمة ثانية.')}</p>}
           {told === 'busy' && <p role="status">{say('The issue is already being created. Wait a moment, then try again.', 'المهمة قيد الإنشاء بالفعل. انتظر قليلًا ثم أعد المحاولة.')}</p>}
