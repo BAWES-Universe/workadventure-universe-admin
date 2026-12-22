@@ -22,6 +22,8 @@ import { POST as postException } from '@/app/api/admin/grants/exceptions/route';
 import { DELETE as deleteException } from '@/app/api/admin/grants/exceptions/[id]/route';
 import { ensureIssued } from '@/lib/credit-issue';
 import { askForMore, openRequestFor } from '@/lib/meter-requests';
+import { issuerFor, saveDefaultFor } from '@/lib/grants-admin';
+import { readRequest } from '@/lib/grants-route';
 import { POST as postGift } from '@/app/api/admin/grants/gifts/route';
 import { PATCH as patchGift } from '@/app/api/admin/grants/gifts/[id]/route';
 import { GET as getFind } from '@/app/api/admin/grants/find/route';
@@ -112,6 +114,13 @@ run('the grants routes, on the real books', () => {
   });
 
   const overview = async () => (await call<any>(getOverview, '/api/admin/grants', { method: 'GET' })).json();
+  /** What the dated Instant Apps grant saves in the end. The route above the old box refuses it now (see its own test). */
+  const setInstant = async (body: Record<string, unknown>) => {
+    const checked = readRequest('default', body, 'instant_apps');
+    if (!checked.ok) throw new Error(checked.error);
+    await saveDefaultFor(checked.value as Parameters<typeof saveDefaultFor>[0], issuerFor({ id: admin.id }, true));
+    return { status: 200 };
+  };
 
   it('keeps every route for a super admin only', async () => {
     session.user = { id: 'someone', email: 'someone@example.test' };
@@ -133,11 +142,17 @@ run('the grants routes, on the real books', () => {
     expect(o.totals.budgetMicros).toBe(1_000_000 * MILLION);
   });
 
+  it('no longer saves the Instant Apps default through the old route: its amount is dated, and set on Grants', async () => {
+    const refused = await call<any>(putDefault, '/x', { method: 'PUT', body: { amountMicros: 2 * MILLION, interval: 'once', recipients: { kind: 'all' } } }, ctx({ category: 'instant_apps' }));
+    expect(refused.status).toBe(409);
+    expect((await overview()).money.instant_apps).toMatchObject({ set: false, amountMicros: null });
+  });
+
   it('saves a default as typed, reads it back, and a monthly change is a new version of the same default', async () => {
-    const saved = await call<any>(putDefault, '/x', { method: 'PUT', body: { amountMicros: 2 * MILLION, interval: 'once', recipients: { kind: 'all' } } }, ctx({ category: 'instant_apps' }));
+    const saved = await setInstant({ amountMicros: 2 * MILLION, interval: 'once', recipients: { kind: 'all' } });
     expect(saved.status).toBe(200);
     expect((await overview()).money.instant_apps).toMatchObject({ set: true, amountMicros: 2 * MILLION, interval: 'once', recipients: { kind: 'all' } });
-    await call(putDefault, '/x', { method: 'PUT', body: { amountMicros: 3 * MILLION, interval: 'monthly', recipients: { kind: 'all' }, startsOn: 'next' } }, ctx({ category: 'instant_apps' }));
+    await setInstant({ amountMicros: 3 * MILLION, interval: 'monthly', recipients: { kind: 'all' }, startsOn: 'next' });
     expect((await overview()).money.instant_apps).toMatchObject({ amountMicros: 3 * MILLION, interval: 'monthly' });
     expect(await prisma.grantProgram.count({ where: { categoryId: 'instant_apps', kind: 'default', status: 'active' } })).toBe(1);
   });
@@ -147,15 +162,15 @@ run('the grants routes, on the real books', () => {
     await askForMore(asker, new Date(Date.now() - 60_000), 'apps');
     await askForMore(asker, new Date(Date.now() - 60_000), 'computer');
     expect(await openRequestFor(asker, 'apps')).not.toBeNull();
-    await call(putDefault, '/x', { method: 'PUT', body: { amountMicros: 10 * MILLION, interval: 'once', recipients: { kind: 'all' } } }, ctx({ category: 'instant_apps' }));
+    await setInstant({ amountMicros: 10 * MILLION, interval: 'once', recipients: { kind: 'all' } });
     await ensureIssued(asker);
     expect(await openRequestFor(asker, 'apps')).toBeNull();
     expect(await openRequestFor(asker, 'computer')).not.toBeNull();
   });
 
   it('saves "None" by ending the default, and then says so rather than "Not set"', async () => {
-    await call(putDefault, '/x', { method: 'PUT', body: { amountMicros: 2 * MILLION, interval: 'once', recipients: { kind: 'all' } } }, ctx({ category: 'instant_apps' }));
-    const none = await call(putDefault, '/x', { method: 'PUT', body: { interval: 'none' } }, ctx({ category: 'instant_apps' }));
+    await setInstant({ amountMicros: 2 * MILLION, interval: 'once', recipients: { kind: 'all' } });
+    const none = await setInstant({ interval: 'none' });
     expect(none.status).toBe(200);
     expect((await overview()).money.instant_apps).toMatchObject({ set: true, amountMicros: null, interval: 'none' });
   });
@@ -317,7 +332,7 @@ run('the grants routes, on the real books', () => {
   });
 
   it('never ends a default or an exception through the gift routes', async () => {
-    await call(putDefault, '/x', { method: 'PUT', body: { amountMicros: 2 * MILLION, interval: 'once', recipients: { kind: 'all' } } }, ctx({ category: 'instant_apps' }));
+    await setInstant({ amountMicros: 2 * MILLION, interval: 'once', recipients: { kind: 'all' } });
     const omar = await person('Omar');
     await call(postException, '/x', { method: 'POST', body: { audience: { kind: 'people', userIds: [omar] }, instant_apps: { mode: 'own', amountMicros: 1 * MILLION, interval: 'once' }, computers: { mode: 'same' } } });
     const programs = await prisma.grantProgram.findMany({ where: { kind: { in: ['default', 'exception'] } }, select: { id: true } });
