@@ -79,6 +79,15 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, amount
 }
 
 /**
+ * Whether the limit everyone shares has no room for one more use at the usual price. Giving one person more changes nothing then, and
+ * must not be offered or announced as if it did.
+ */
+export async function sharedAppLimitUsedUp(db: Tx | typeof prisma = prisma, now: Date = new Date()): Promise<boolean> {
+  const { appUseMicros } = await getMeterSettings(db);
+  return (await stoppedBy(db, null, { memberMicros: 0, providerExposureMicros: appUseMicros || 1 }, now)) === 'month';
+}
+
+/**
  * Whether a paid App step for this person would be let through now, so a job is not sent to an App that the spending stop would refuse
  * (the call itself still takes its room under the lock; this only reads). A free step always fits. A read that fails counts as no room.
  */

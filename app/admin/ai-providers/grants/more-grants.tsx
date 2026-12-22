@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { SectionHeader } from '../../components/ds';
@@ -15,7 +16,7 @@ const products: Record<ExtraProduct, string> = {
 };
 
 type Person = { id: string; name: string; woka?: string[] };
-type Ask = { id: string; personId: string; name: string; woka: string[]; product: ExtraProduct; requestedAt: string };
+type Ask = { id: string; personId: string; name: string; woka: string[]; product: ExtraProduct; requestedAt: string; shared?: boolean };
 type Decision = { action: 'give' | 'everyone' | 'later'; product: ExtraProduct; requestId?: string; personId?: string };
 type Command = Decision & { commandId: string };
 const date = (stamp: string) => new Date(stamp).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -107,9 +108,16 @@ export function MoreGrants({ onSaved }: { onSaved: () => void }) {
                   <time className="text-sm text-muted-foreground" dateTime={ask.requestedAt}>{date(ask.requestedAt)}</time>
                 </div>
               </div>
+              {ask.shared && <p className="text-sm">The limit everyone shares is used up, so giving more would change nothing. Raise it, then answer here so they’re told.</p>}
               <div className="flex flex-wrap gap-2">
-                <Button className={button} disabled={disabled} onClick={() => start({ action: 'give', requestId: ask.id, product: ask.product })}>{give(ask.name)}</Button>
-                <Button className={button} variant="outline" disabled={disabled} onClick={() => start({ action: 'everyone', requestId: ask.id, product: ask.product })}>{give('everyone')}</Button>
+                {ask.shared ? (
+                  <Button asChild className={button}><Link href="/admin/ai-providers">Open Limits</Link></Button>
+                ) : (
+                  <>
+                    <Button className={button} disabled={disabled} onClick={() => start({ action: 'give', requestId: ask.id, product: ask.product })}>{give(ask.name)}</Button>
+                    <Button className={button} variant="outline" disabled={disabled} onClick={() => start({ action: 'everyone', requestId: ask.id, product: ask.product })}>{give('everyone')}</Button>
+                  </>
+                )}
                 <Button className={button} variant="ghost" disabled={disabled} onClick={() => start({ action: 'later', requestId: ask.id, product: ask.product })}>Not now</Button>
               </div>
             </li>

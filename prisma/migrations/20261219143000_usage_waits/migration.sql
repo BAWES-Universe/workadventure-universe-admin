@@ -13,6 +13,8 @@ CREATE TABLE usage_waits (
   ended_at timestamptz,
   ended_by text,
   occurrences jsonb NOT NULL DEFAULT '{}',
+  -- What ran out is the limit everyone shares, not this person's own
+  shared boolean NOT NULL DEFAULT false,
   offered_at timestamptz,
   told_at timestamptz,
   back_offered_at timestamptz,

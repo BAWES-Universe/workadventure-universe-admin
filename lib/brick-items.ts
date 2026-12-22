@@ -784,6 +784,8 @@ export interface HeldNotice {
   type?: 'held' | 'back' | 'gift';
   product?: 'apps' | 'instant' | 'goals';
   skipped?: number;
+  /** What ran out is the limit everyone shares, not this person's own. */
+  shared?: true;
   itemId: string;
   brickId: string;
   userId: string;

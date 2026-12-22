@@ -5489,6 +5489,8 @@ model UsageWait {
   endedAt       DateTime? @map("ended_at") @db.Timestamptz(6)
   endedBy       String? @map("ended_by")
   occurrences   Json @default("{}")
+  /// What ran out is the limit everyone shares, not this person's own
+  shared        Boolean   @default(false)
   offeredAt     DateTime? @map("offered_at") @db.Timestamptz(6)
   toldAt        DateTime? @map("told_at") @db.Timestamptz(6)
   backOfferedAt DateTime? @map("back_offered_at") @db.Timestamptz(6)

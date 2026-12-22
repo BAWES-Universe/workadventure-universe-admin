@@ -364,7 +364,8 @@ async function meterUse(input: { taskKey?: string; botId: string; connectionId: 
       ...(Object.keys(priced.inner).length > 0 ? { inner: priced.inner } : {}),
     },
   }, occurredAt, { exempt });
-  if (recorded.stopped === 'person') await holdMonthly(input.ownerId,input.botId,'apps');
+  // Their own limit and the one everyone shares are both told in the person's notice, with what they can do
+  if (recorded.stopped === 'person' || recorded.stopped === 'month') await holdMonthly(input.ownerId,input.botId,'apps',null,recorded.stopped === 'month');
   return { ...recorded, eventId, provider: provider as 'composio' | 'universe', batch: priced.kind === 'batch' };
 }
 
@@ -380,7 +381,9 @@ export const APP_STOPPED_WORDS = 'Apps are resting right now: the month’s limi
 export const APP_BUSY_WORDS = 'Apps are busy right now. Nothing was done. Try again in a moment.';
 
 /** The words for a use that was held back, by why: the limit's own, or "busy" when the check itself failed. */
-const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : APP_STOPPED_WORDS);
+/** A limit that ran out (the person's own or the shared one) is told in the person's notice: the Brick only says nothing ran. */
+const NOTICE_WORDS = 'Nothing ran. A separate notice shows the person their options. Do not repeat the notice or quote amounts.';
+const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : stopped === 'person' || stopped === 'month' ? NOTICE_WORDS : APP_STOPPED_WORDS);
 
 export type ReadyMadeLinkOutcome =
   | { status: 'done'; answer: LinkAnswer }
@@ -514,7 +517,7 @@ export async function linkReadyMade(input: { taskKey?: string; botId: string; co
 
 /** The answer of a link to a call that was held back: a tool result that says so (an error the Brick reads and tells the person), as the link itself would send one. */
 function stoppedAnswer(id: unknown, why: string): LinkAnswer {
-  const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: why === 'person' ? 'Nothing ran. A separate notice shows the person their options. Do not repeat the notice or quote amounts.' : heldWords(why) }], isError: true } };
+  const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: heldWords(why) }], isError: true } };
   return { status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify(body) };
 }
 
@@ -665,7 +668,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   }
 
   const written = await meterUse({ botId: input.botId, connectionId: connection.id, credentialOwnerId: connection.providerAccountId ? connection.ownerId : null, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
-  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: written.stopped === 'person' ? 'Nothing ran. A separate notice shows the person their options. Do not repeat the notice or quote amounts.' : APP_STOPPED_WORDS, stopped: true } };
+  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: heldWords(written.stopped), stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {

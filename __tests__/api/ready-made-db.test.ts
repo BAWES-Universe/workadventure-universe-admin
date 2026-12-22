@@ -991,7 +991,9 @@ run('ready-made apps through the adapter, in a real database', () => {
       await withLimits({ appUseCeilingMicros: 800 + (await monthSpentByOthers()), appUseMemberCeilingMicros: 1_000_000 }, async () => {
         expect((await useIt({ serverId })).status).toBe(200);
         expect((await useIt({ serverId })).status).toBe(200);
-        expect(await (await useIt({ serverId })).json()).toMatchObject({ ok: false, data: { stopped: true } });
+        expect(await (await useIt({ serverId })).json()).toMatchObject({ ok: false, data: { error: expect.stringContaining('A separate notice'), stopped: true } });
+        // The notice says it is the limit everyone shares, not the person's own
+        expect(await prisma.usageWait.findFirst({ where: { personId: sara, product: 'apps', endedAt: null }, select: { shared: true } })).toEqual({ shared: true });
         expect(adapter.use).toHaveBeenCalledTimes(2);
       });
     });
@@ -1053,7 +1055,7 @@ run('ready-made apps through the adapter, in a real database', () => {
       await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
         const stopped = await (await call({ callId: `call-${randomUUID()}`, message: { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } } })).json();
         expect(stopped.status).toBe(200);
-        expect(JSON.parse(stopped.body)).toMatchObject({ id: 7, result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('Nothing was done') }] } });
+        expect(JSON.parse(stopped.body)).toMatchObject({ id: 7, result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('A separate notice') }] } });
         expect(adapter.callLink).not.toHaveBeenCalled();
         expect(await paidUses()).toBe(0);
         // A listing is not a use and costs nothing: it still goes through

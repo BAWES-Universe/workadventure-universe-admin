@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
-import { decideExtra, requestExtra } from '@/lib/extra-gifts';
+import { decideExtra, pendingExtraRequests, requestExtra } from '@/lib/extra-gifts';
+import { getMeterSettings, saveMeterSettings } from '@/lib/meter';
 import { extraRoom, extraLotPrefix } from '@/lib/extra-room';
 import { collectGiftNotices, acknowledgeUsage, collectUsageNotices, holdMonthly } from '@/lib/usage-waits';
 
@@ -35,6 +36,40 @@ run('allowance notices and gifts, disposable database', () => {
       expect(await acknowledgeUsage(n.itemId,n.waitId)).toBe(true);
     }
     expect((await collectUsageNotices(new Date(),10,10000)).filter(n=>n.userId===tag)).toEqual([]);
+  });
+  it('says when it is the limit everyone shares that ran out, and gives nobody more until it is raised',async()=>{
+    const before = await prisma.appSetting.findUnique({where:{key:'meter'}});
+    try {
+      await prisma.usageWait.deleteMany({where:{personId}});
+      await holdMonthly(personId,botId,'apps',null,true);
+      const [notice] = (await collectUsageNotices(new Date(),10,10000)).filter(n=>n.userId===tag);
+      expect(notice).toMatchObject({type:'held',product:'apps',shared:true});
+      await acknowledgeUsage(notice.itemId,notice.waitId);
+      // Their own running out later is a different thing, told anew
+      await holdMonthly(personId,botId,'apps');
+      const [own] = (await collectUsageNotices(new Date(),10,10000)).filter(n=>n.userId===tag);
+      expect(own.waitId).not.toBe(notice.waitId);
+      expect(own).not.toHaveProperty('shared');
+
+      await saveMeterSettings({appUseCeilingMicros:0,appUseMemberCeilingMicros:1000},personId);
+      const {id} = await requestExtra({personId,botId,product:'apps'});
+      expect((await pendingExtraRequests()).find(row=>row.id===id)).toMatchObject({shared:true});
+      const give = () => decideExtra({actorId:personId,action:'give',requestId:id,product:'apps',commandId:randomUUID()});
+      await expect(give()).rejects.toThrow('The limit everyone shares for Apps is used up');
+      expect((await collectGiftNotices(new Date(),10,10000)).filter(n=>n.userId===tag)).toEqual([]);
+
+      await saveMeterSettings({appUseCeilingMicros:1_000_000_000},personId);
+      expect((await pendingExtraRequests()).find(row=>row.id===id)).not.toHaveProperty('shared');
+      expect((await give()).given).toBe(1);
+      expect((await getMeterSettings()).appUseMemberCeilingMicros).toBe(1000);
+      const [gift] = (await collectGiftNotices(new Date(),10,10000)).filter(n=>n.userId===tag);
+      await acknowledgeUsage(gift.itemId,gift.waitId);
+      await prisma.$executeRaw`DELETE FROM usage_gift_delivery WHERE gift_id=${gift.itemId}`;
+      await prisma.usageWait.deleteMany({where:{personId}});
+    } finally {
+      if (before) await prisma.appSetting.update({where:{key:'meter'},data:{value:before.value as never}});
+      else await prisma.appSetting.deleteMany({where:{key:'meter'}});
+    }
   });
   it('one request, one decision, one gift and one acknowledgement survive retries',async()=>{
     const ask = () => requestExtra({personId,botId,product:'goals'});

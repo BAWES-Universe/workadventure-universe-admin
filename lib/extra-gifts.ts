@@ -10,6 +10,7 @@ import { extraLotPrefix } from './extra-room';
 import { getMeterSettingsStrict } from './meter';
 import { NOT_SYSTEM_USER_SQL } from './system-user';
 import { endUsageWait } from './usage-waits';
+import { sharedAppLimitUsedUp } from './app-use-cap';
 
 export type ExtraProduct = 'apps' | 'instant' | 'goals';
 export class ExtraGiftError extends Error {}
@@ -45,8 +46,10 @@ export async function pendingExtraRequests() {
     where: { answeredAt: null, what: { in: Object.values(requestKind) } },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });
+  const shared = requests.some(row => productFor(row.what) === 'apps') && await sharedAppLimitUsedUp();
   return requests.map(row => ({
     id: row.id, personId: row.personId, botId: row.askedByBrickId, product: productFor(row.what)!, requestedAt: row.createdAt.toISOString(),
+    ...(shared && productFor(row.what) === 'apps' ? { shared: true as const } : {}),
   }));
 }
 
@@ -141,6 +144,10 @@ export async function decideExtra(input: Decision) {
       ORDER BY u.id FOR SHARE`);
     if (action !== 'later' && (!people.length || (target && !people.some(row => row.id === target)))) {
       throw new ExtraGiftError('Choose a signed-in person.');
+    }
+    // A gift only extends a person's own share: with the shared limit used up it would change nothing, and the person would be told it had
+    if (action !== 'later' && product === 'apps' && await sharedAppLimitUsedUp(tx)) {
+      throw new ExtraGiftError('The limit everyone shares for Apps is used up, so giving more would change nothing. Raise it under Limits first.');
     }
     const now = new Date();
     const end = monthEnd(now);

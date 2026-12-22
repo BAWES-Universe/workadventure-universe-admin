@@ -11,7 +11,7 @@ type Entry = { due: string; kind: string; cadence: Cadence | null; zone: string 
 type Wait = {
   id: string; item_id: string; person_id: string; bot_id: string; kind: ItemKind;
   product: ExtraProduct; zone: string; resumes_at: Date; ended_at: Date | null;
-  occurrences: Record<string,Entry>;
+  occurrences: Record<string,Entry>; shared: boolean;
 };
 
 export function routineTitle(entries: Entry[]): string {
@@ -50,14 +50,17 @@ export async function holdRoutine(tx:Tx, item:WaitingItem, due:Date, resumes:Dat
 }
 
 async function recordWait(tx:Tx,personId:string,botId:string,product:ExtraProduct,now:Date,resumes:Date,zone:string,
-    itemId:string=randomUUID(),kind='schedule',items:Record<string,Entry>={}) {
+    itemId:string=randomUUID(),kind='schedule',items:Record<string,Entry>={},shared=false) {
   // The partial unique index arbitrates across Bricks. Keep the FIRST due
   // time for each distinct routine. Never copy its text into the outbox.
   if (resumes <= now) return;
   await tx.$executeRaw`UPDATE usage_waits SET ended_at=resumes_at, ended_by='reset'
     WHERE person_id=${personId} AND product=${product} AND ended_at IS NULL AND resumes_at<=${now}`;
-  await tx.$executeRaw`INSERT INTO usage_waits(id,person_id,product,bot_id,item_id,kind,zone,started_at,resumes_at,occurrences)
-    VALUES (${randomUUID()},${personId},${product},${botId},${itemId},${kind},${zone},${now},${resumes},${JSON.stringify(items)}::jsonb)
+  // Running out of your own and everyone's running out are two different things to be told: a new wait, so a new notice
+  await tx.$executeRaw`UPDATE usage_waits SET ended_at=${now}, ended_by='reset'
+    WHERE person_id=${personId} AND product=${product} AND ended_at IS NULL AND shared<>${shared}`;
+  await tx.$executeRaw`INSERT INTO usage_waits(id,person_id,product,bot_id,item_id,kind,zone,started_at,resumes_at,occurrences,shared)
+    VALUES (${randomUUID()},${personId},${product},${botId},${itemId},${kind},${zone},${now},${resumes},${JSON.stringify(items)}::jsonb,${shared})
     ON CONFLICT (person_id,product) WHERE ended_at IS NULL DO UPDATE
     SET occurrences=EXCLUDED.occurrences || usage_waits.occurrences, resumes_at=EXCLUDED.resumes_at
     WHERE NOT (usage_waits.occurrences @> EXCLUDED.occurrences) OR usage_waits.resumes_at<>EXCLUDED.resumes_at`;
@@ -80,12 +83,12 @@ async function zoneFor(personId:string) {
   return typeof pref?.value === 'string' && isTimeZone(pref.value) ? pref.value : 'UTC';
 }
 
-export async function holdMonthly(personId:string,botId:string,product:'instant'|'apps',renewsAt?:string|null) {
+export async function holdMonthly(personId:string,botId:string,product:'instant'|'apps',renewsAt?:string|null,shared=false) {
   const now = new Date();
   const until = renewsAt ? new Date(renewsAt) : monthOf(now).end;
   try {
     const zone = await zoneFor(personId);
-    await prisma.$transaction(tx=>recordWait(tx,personId,botId,product,now,until,zone));
+    await prisma.$transaction(tx=>recordWait(tx,personId,botId,product,now,until,zone,undefined,undefined,undefined,shared));
     return true;
   } catch {
     // A notice delivery problem can never make a refused execution run.
@@ -132,6 +135,7 @@ export async function collectUsageNotices(now:Date,limit:number,retry:number,kin
     const type = row.ended_at ? 'back' : 'held';
     notices.push({...target,itemId:row.item_id,kind:row.kind,words:routineTitle(entries),timeZone:row.zone,
       resumesAt:row.resumes_at.toISOString(),waitId:type+'.'+row.id,type,product:row.product,
+      ...(row.shared && type === 'held' ? {shared:true} : {}),
       ...(row.ended_at ? {skipped:skippedRuns(entries,row.ended_at)} : {})});
   }
   return notices;
