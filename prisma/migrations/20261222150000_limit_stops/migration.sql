@@ -1,0 +1,16 @@
+-- Uses a monthly limit turned away, so the Limits page can say which limit ran out, for whom and how often (lib/limit-stops.ts).
+-- One row a day for each person, Brick, product, item and reason, counted up: a Brick that keeps trying adds no rows. An id or item
+-- that is not known is the empty string. A new table that nothing points at, so the deploy locks no existing table and an Orbit from
+-- before it never reads or writes it.
+CREATE TABLE "limit_stops" (
+    "day" DATE NOT NULL,
+    "person_id" TEXT NOT NULL,
+    "bot_id" TEXT NOT NULL,
+    "product" VARCHAR(10) NOT NULL,
+    "item" VARCHAR(60) NOT NULL,
+    "reason" VARCHAR(10) NOT NULL,
+    "times" INTEGER NOT NULL DEFAULT 1,
+    "last_at" TIMESTAMP(3) NOT NULL,
+
+    CONSTRAINT "limit_stops_pkey" PRIMARY KEY ("day","person_id","bot_id","product","item","reason")
+);

@@ -8,6 +8,7 @@ import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
 import { ComputersAndMoney } from './computers-money';
+import { SpendingLimits, type MeterSettings } from './spending-limits';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
 import {
   ARTIFACT_LIMITS_RECOMMENDED,
@@ -756,6 +757,20 @@ export function brickLimits(values: BrickLimits): Limit[] {
         { value: 4, label: '4 hours', meaning: 'Keeps sign-ins for the shortest time.' },
         { value: 24, label: '1 day', meaning: 'Time to come back to it.' },
         { value: 72, label: '3 days', meaning: 'For people who step away.' },
+      ],
+    },
+    {
+      id: 'checkRounds',
+      label: 'Steps one check may take',
+      hint: 'A reminder, briefing, watch or goal thinks and uses Apps in steps. On its last one it reports what it found and what is left.',
+      unit: 'steps',
+      value: values.checkRounds,
+      recommended: recommended.checkRounds,
+      note: 'Applies from the next check. More steps use more of the person’s usage.',
+      options: [
+        { value: 8, label: '8 steps', meaning: 'A short check.' },
+        { value: 20, label: '20 steps', meaning: 'Several lookups.' },
+        { value: 40, label: '40 steps', meaning: 'Long checks.' },
       ],
     },
     {
@@ -1692,6 +1707,9 @@ export function UniverseAiLimits() {
   const [money, setMoney] = useState<MoneyLimitSettings>({});
   const [rollout, setRollout] = useState<RolloutStanding | null>(null);
   const [allowanceFailed, setAllowanceFailed] = useState(false);
+  // All of the meter's settings, for the limits on Apps, computers and speech; the count makes what is read from them read again
+  const [meter, setMeter] = useState<MeterSettings | null>(null);
+  const [meterSaves, setMeterSaves] = useState(0);
   // Instant Apps' own limits come from their own route; when it is not there (or not readable) the group is simply not shown
   const [instant, setInstant] = useState<InstantLimitViews | null>(null);
   const [instantUsed, setInstantUsed] = useState<number | null>(null);
@@ -1733,6 +1751,7 @@ export function UniverseAiLimits() {
       setAllowance({ micros: settings.memberAllowanceMicros });
       setMoney(settings);
       setRollout(standing ?? null);
+      setMeter(settings as unknown as MeterSettings);
     } catch {
       setAllowanceFailed(true);
     }
@@ -1779,6 +1798,8 @@ export function UniverseAiLimits() {
       return false;
     }
     setAllowance({ micros: (result.data as { settings: { memberAllowanceMicros: number | null } }).settings.memberAllowanceMicros });
+    setMeter((result.data as { settings: MeterSettings }).settings);
+    setMeterSaves((n) => n + 1);
     addToast({ description: 'Saved', variant: 'success', duration: 2000 });
     return true;
   }
@@ -1792,8 +1813,25 @@ export function UniverseAiLimits() {
     }
     const saved = result.data as { settings: MoneyLimitSettings; rollout?: RolloutStanding | null };
     setMoney(saved.settings);
+    setMeter(saved.settings as unknown as MeterSettings);
+    setMeterSaves((n) => n + 1);
     // An answer with no standing (it could not be read) clears the old one, so the row never pairs the new budget with old figures
     if (saved.rollout !== undefined) setRollout(saved.rollout);
+    addToast({ description: 'Saved', variant: 'success', duration: 2000 });
+    return true;
+  }
+
+  async function saveMeter(change: MeterSettings): Promise<boolean> {
+    const result = await sendLimits('/api/admin/meter-settings', change);
+    if (!result.ok) {
+      addToast({ description: result.error, variant: 'error' });
+      return false;
+    }
+    const saved = result.data as { settings: MeterSettings & MoneyLimitSettings; rollout?: RolloutStanding | null };
+    setMeter(saved.settings);
+    setMoney(saved.settings);
+    if (saved.rollout !== undefined) setRollout(saved.rollout);
+    setMeterSaves((n) => n + 1);
     addToast({ description: 'Saved', variant: 'success', duration: 2000 });
     return true;
   }
@@ -1854,6 +1892,8 @@ export function UniverseAiLimits() {
   return (
     <section className="grid min-w-0 gap-5" aria-labelledby="limits" data-testid="universe-ai-limits">
       <SectionHeader id="limits" title="Limits" />
+      {/* First, because running out is what people come here about; read on its own, so a failure below never hides it */}
+      <SpendingLimits part="apps" settings={meter} onSave={saveMeter} saves={meterSaves} />
       {failed ? (
         <LoadError label="the limits" retry={load} />
       ) : !limits ? (
@@ -1885,7 +1925,8 @@ export function UniverseAiLimits() {
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
           {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
-          <ComputersAndMoney />
+          <ComputersAndMoney saves={meterSaves} />
+          <SpendingLimits part="computers" settings={meter} onSave={saveMeter} />
           <LimitGroup
             title="Bricks"
             note="Every member starts with these, so nothing is switched on per person. The starting values come from our own test on the dev server."
@@ -1896,6 +1937,7 @@ export function UniverseAiLimits() {
           {instant && <LimitGroup title="Instant Apps" note="Apps that work without connecting anything. Universe pays for each run, so each limit is yours to set. Instant Apps do not run until the required ones have a number." limits={instantLimits(instant, instantUsed)} onChange={saveInstant} />}
           {codeJobs && <LimitGroup title="Apps: code jobs" note="Short pieces of code an App's Brick may run in a separate, temporary workspace with no access to anyone's accounts. They are on by default, with these starting values; change any of them here. A job stops at its time and size limits, whatever it was doing." limits={codeJobLimits(codeJobs)} onChange={saveCodeJobs} />}
           {allowance && <LimitGroup title="Credit and give-backs" note="What Universe funds and returns. None of these has a built-in value: set each one yourself." limits={moneyLimits(money, rollout)} onChange={saveMoney} />}
+          <SpendingLimits part="speech" settings={meter} onSave={saveMeter} saves={meterSaves} />
           {voiceFailed ? (
             <LoadError label="the voice limits" retry={loadVoice} />
           ) : !voice ? (

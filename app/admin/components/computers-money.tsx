@@ -100,7 +100,8 @@ const isView = (body: unknown): body is ComputerMoney => {
   return typeof view.checkedAt === 'string' && !!view.budget && !!view.work && !!view.jobs && !!view.settings && !!view.crossCheck && !!view.month;
 };
 
-export function ComputersAndMoney() {
+/** `saves` changes when a limit is saved on the page, so what is shown here is read again. */
+export function ComputersAndMoney({ saves = 0 }: { saves?: number } = {}) {
   const [view, setView] = useState<ComputerMoney | null>(null);
   const [state, setState] = useState<'loading' | 'off' | 'failed' | 'ready'>('loading');
 
@@ -123,7 +124,7 @@ export function ComputersAndMoney() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, saves]);
 
   if (state === 'off') return null;
   if (state === 'loading') return <LoadingRows label="computers and money" rows={3} />;
@@ -306,13 +307,13 @@ export function ComputersAndMoney() {
         label="Monthly computer budget"
         testId="money-budget-setting"
         value={settings.budgetMicros === null ? 'Not set' : money(settings.budgetMicros)}
-        hint="In force now. Read only in this step: it is still changed by an admin outside this page until the saving step is reviewed."
+        hint="In force now. Change it under “Computers, shared limits” below."
       />
       <Value
         label="Jobs running at once"
         testId="money-slots"
         value={`${settings.atOnceMember ?? '—'} per member · ${settings.atOnceAll ?? '—'} everyone`}
-        hint="Shown, not changed here."
+        hint="Change them under “Computers, shared limits” below."
       />
       <Value label="Safety reserve and disk price" testId="money-reserve" value={`${settings.reserveMicros === null ? '—' : money(settings.reserveMicros)} reserve`} hint={settings.storageMicrosPerGbMonth === null ? 'Disk price not set.' : `Kept disks cost ${money(settings.storageMicrosPerGbMonth)} per GB a month.`} />
 

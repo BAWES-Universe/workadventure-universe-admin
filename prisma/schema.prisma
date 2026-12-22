@@ -5441,3 +5441,21 @@ model DiscoverCase {
   @@index([reporterId, createdAt])
   @@map("discover_cases")
 }
+
+// Uses a monthly limit turned away (lib/limit-stops.ts): one row a day for each person, Brick, product, item and reason, counted up.
+model LimitStop {
+  day      DateTime @db.Date
+  personId String   @map("person_id")
+  botId    String   @map("bot_id")
+  // apps (connected ready-made Apps) | speech (audio heard and voice spoken on Universe AI)
+  product  String   @db.VarChar(10)
+  // The App for apps; empty for speech
+  item     String   @db.VarChar(60)
+  // person (their own limit) | month (everyone's) | not_set (a limit is empty)
+  reason   String   @db.VarChar(10)
+  times    Int      @default(1)
+  lastAt   DateTime @map("last_at")
+
+  @@id([day, personId, botId, product, item, reason])
+  @@map("limit_stops")
+}
