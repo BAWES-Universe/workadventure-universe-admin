@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
+import { forgetMet, metWith } from './people-met';
 import { parsePlayUri } from './utils';
 import { wokaTexturesForMany } from './woka-avatar';
 import {
@@ -232,7 +233,15 @@ export interface FriendsList {
     lastSeenAt: string | null;
   }[];
   /** Requests carry the person's Woka layers and never their chat ID, which is built from their email. */
-  incoming: { uuid: string; name: string | null; characterTextures: WokaLayers; sharedWorld: string | null; requestedAt: string }[];
+  incoming: {
+    uuid: string;
+    name: string | null;
+    characterTextures: WokaLayers;
+    sharedWorld: string | null;
+    /** The room of your latest bubble with them and when, or null when you haven't shared one. */
+    met: { room: string; at: string } | null;
+    requestedAt: string;
+  }[];
   outgoing: { uuid: string; name: string | null; characterTextures: WokaLayers; sentAt: string }[];
   blocked: { uuid: string; name: string | null }[];
 }
@@ -255,7 +264,13 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   const friendIds = friendRows.map((row) => otherId(me.id, row));
   const settings = await loadPeopleSettingsFor(friendIds);
   const lastSeen = await lastRoomEntries(friendIds.filter((id) => settings.get(id)?.friendsSeeLocation !== false));
-  const shared = await sharedWorldNames(me.id, incomingRows.map((row) => otherId(me.id, row)));
+  const incomingIds = incomingRows.map((row) => otherId(me.id, row));
+  const shared = await sharedWorldNames(me.id, incomingIds);
+  // An extra line on a request: without it, the list still loads.
+  const met = await metRooms(me.id, incomingIds).catch((error) => {
+    console.error('[Friends] Where requesters were met could not be read:', error);
+    return new Map<string, { room: string; at: string }>();
+  });
   // Never fails the list: someone without a Woka here is drawn with the game's default one.
   const drawn = rows.filter((row) => relationshipFor(me.id, row) !== 'blocked_by_me' && relationshipFor(me.id, row) !== 'blocked_by_them');
   const wokas = await wokaTexturesForMany(drawn.map((row) => otherId(me.id, row))).catch(() => new Map<string, WokaLayers>());
@@ -282,6 +297,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         name: user.name,
         characterTextures: wokas.get(id) ?? [],
         sharedWorld: shared.get(id) ?? null,
+        met: met.get(id) ?? null,
         requestedAt: row.createdAt.toISOString(),
       });
     } else if (relationship === 'request_sent') {
@@ -297,6 +313,18 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   list.outgoing.sort(byName);
   list.blocked.sort(byName);
   return list;
+}
+
+/** For each of `otherIds` that `meId` has met in a room that still exists: its name and when. */
+async function metRooms(meId: string, otherIds: string[]): Promise<Map<string, { room: string; at: string }>> {
+  const met = await metWith(meId, otherIds);
+  const places = await placeNames([...met.values()].slice(0, MAX_PLACES).map((entry) => entry.playUri));
+  const result = new Map<string, { room: string; at: string }>();
+  for (const [id, entry] of met) {
+    const room = places[entry.playUri]?.room;
+    if (room) result.set(id, { room, at: entry.metAt.toISOString() });
+  }
+  return result;
 }
 
 /** Each user's latest room entry. */
@@ -379,7 +407,12 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
 
       const settings = await loadPeopleSettings(target.id);
       if (settings.friendRequestsFrom === 'nobody') throw new FriendsError('not_accepting_requests', 403);
-      if (settings.friendRequestsFrom === 'shared_world' && !(await sharedWorldNames(me.id, [target.id])).has(target.id)) {
+      // "People I've met or share a world with"
+      if (
+        settings.friendRequestsFrom === 'shared_world' &&
+        !(await sharedWorldNames(me.id, [target.id])).has(target.id) &&
+        !(await metWith(me.id, [target.id])).has(target.id)
+      ) {
         throw new FriendsError('no_shared_world', 403);
       }
       const open = await prisma.friendship.count({ where: { requestedById: me.id, status: { in: OPEN_REQUEST } } });
@@ -419,6 +452,7 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       } else {
         await prisma.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
       }
+      await forgetMet(me.id, target.id);
       return 'blocked_by_me';
     case 'unblock':
       if (current !== 'blocked_by_me') return current;
