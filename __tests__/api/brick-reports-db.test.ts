@@ -986,6 +986,19 @@ run('Brick reports', () => {
     lostReceipt = false;
     await prisma.brickReportNote.update({ where: { id: late.json.id as string }, data: { deliveredAt: new Date(Date.now() + 5) } });
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
+    // A second one confirmed the same way holds the case open too
+    lostReceipt = true;
+    const also = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'stale_job' }));
+    lostReceipt = false;
+    await prisma.brickReportNote.update({ where: { id: also.json.id as string }, data: { deliveredAt: new Date() } });
+    // The old fix is no evidence for this return: neither Fixed by state alone, nor through Working on
+    await expect(prisma.brickReportProblem.update({ where: { id: problemId }, data: { state: 'fixed' } })).rejects.toThrow(/only after Working on/);
+    await expect(prisma.$transaction(async (tx) => {
+      await tx.brickReportProblem.update({ where: { id: problemId }, data: { state: 'working' } });
+      await tx.brickReportProblem.update({ where: { id: problemId }, data: { state: 'fixed' } });
+    })).rejects.toThrow();
+    await takeBackReportNote(also.json.id as string, also.json.takeBackKey as string);
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
     // Taking that note back puts it back to Fixed, as for any note that reopened it
     await takeBackReportNote(late.json.id as string, late.json.takeBackKey as string);
     expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });

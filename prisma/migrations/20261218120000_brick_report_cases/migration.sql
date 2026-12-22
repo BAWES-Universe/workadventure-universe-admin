@@ -30,23 +30,49 @@ BEGIN
 END $$;
 CREATE TRIGGER "brick_report_notes_keep_their_case" BEFORE INSERT ON "brick_report_notes"
     FOR EACH ROW WHEN (NEW."code" IS NULL) EXECUTE FUNCTION "brick_report_note_keeps_its_case"();
--- A report that arrives after its case was Fixed brings the case back, whichever Orbit confirms its receipt (an older one only stamps the
--- delivery). The row is locked, so a Mark fixed under way is seen once it is done.
+-- A report that arrives after its case was Fixed brings the case back, and one that arrives while such a report holds it open holds it too,
+-- whichever Orbit confirms its receipt (an older one only stamps the delivery). Runs once the whole statement has its notes, then takes the
+-- cases in order of id, so confirmations never wait on each other in a circle. The row lock lets a Mark fixed under way finish first.
 CREATE FUNCTION "brick_report_late_delivery"() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
-  held TEXT;
+  arrived RECORD;
+  held RECORD;
 BEGIN
-  SELECT "state" INTO held FROM "brick_report_problems" WHERE "id" = NEW."problem_id" FOR UPDATE;
-  IF held = 'fixed' THEN
-    UPDATE "brick_report_problems"
-       SET "state" = 'new', "came_back" = true, "reopened_by_note" = true, "state_at" = (now() AT TIME ZONE 'utc'), "last_seen_at" = NEW."created_at"
-     WHERE "id" = NEW."problem_id";
-    NEW."reopened" := true;
+  FOR arrived IN
+    SELECT n."problem_id" AS case_id, array_agg(n."id") AS notes, max(n."created_at") AS latest
+      FROM newer n JOIN older o ON o."id" = n."id"
+     WHERE o."delivered_at" IS NULL AND n."delivered_at" IS NOT NULL AND n."taken_back_at" IS NULL AND n."problem_id" IS NOT NULL
+     GROUP BY n."problem_id" ORDER BY n."problem_id"
+  LOOP
+    SELECT "state", "reopened_by_note" INTO held FROM "brick_report_problems" WHERE "id" = arrived.case_id FOR NO KEY UPDATE;
+    IF held."state" = 'fixed' THEN
+      UPDATE "brick_report_problems"
+         SET "state" = 'new', "came_back" = true, "reopened_by_note" = true, "state_at" = (now() AT TIME ZONE 'utc'), "last_seen_at" = arrived.latest
+       WHERE "id" = arrived.case_id;
+    END IF;
+    IF held."state" = 'fixed' OR held."reopened_by_note" THEN
+      UPDATE "brick_report_notes" SET "reopened" = true WHERE "id" = ANY(arrived.notes) AND NOT "reopened";
+    END IF;
+  END LOOP;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER "brick_report_notes_late_delivery" AFTER UPDATE ON "brick_report_notes"
+    REFERENCING OLD TABLE AS older NEW TABLE AS newer FOR EACH STATEMENT EXECUTE FUNCTION "brick_report_late_delivery"();
+-- A case that came back keeps the issue and release of the fix that did not hold, which the check above would accept again. Working on
+-- therefore starts with no release, and a case goes from New to Fixed only when no report that arrived after the fix is left (the last one
+-- was taken back).
+CREATE FUNCTION "brick_report_case_needs_new_evidence"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW."state" = 'working' THEN
+    NEW."release" := NULL;
+    NEW."live_at" := NULL;
+  ELSIF OLD."state" <> 'working' AND EXISTS (SELECT 1 FROM "brick_report_notes" WHERE "problem_id" = NEW."id" AND "reopened" AND "taken_back_at" IS NULL) THEN
+    RAISE EXCEPTION 'A case that came back is Fixed only after Working on';
   END IF;
   RETURN NEW;
 END $$;
-CREATE TRIGGER "brick_report_notes_late_delivery" BEFORE UPDATE OF "delivered_at" ON "brick_report_notes"
-    FOR EACH ROW WHEN (OLD."delivered_at" IS NULL AND NEW."delivered_at" IS NOT NULL AND NEW."taken_back_at" IS NULL)
-    EXECUTE FUNCTION "brick_report_late_delivery"();
+CREATE TRIGGER "brick_report_case_needs_new_evidence" BEFORE UPDATE OF "state" ON "brick_report_problems"
+    FOR EACH ROW WHEN (NEW."code" <> '' AND OLD."state" <> NEW."state" AND NEW."state" IN ('working', 'fixed'))
+    EXECUTE FUNCTION "brick_report_case_needs_new_evidence"();
 COMMIT;
 RESET lock_timeout;

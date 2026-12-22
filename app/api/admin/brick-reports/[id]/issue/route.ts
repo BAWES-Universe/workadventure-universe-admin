@@ -41,7 +41,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         if (problem.code === null || problem.state !== 'new') return no('moved');
         const draft = issuePreview(problem);
         if (draft.title !== reviewed.data.title || draft.body !== reviewed.data.body) return no('changed');
-        const made = await createReportIssue(user.id, draft, problem.issue, { since: problem.firstSeenAt, until: Date.now() + GITHUB_MS });
+        // The case's own start: the page's "first seen" is the oldest report still kept, which may be later than an issue already opened
+        const { firstSeenAt } = await tx.brickReportProblem.findUniqueOrThrow({ where: { id }, select: { firstSeenAt: true } });
+        const made = await createReportIssue(user.id, draft, problem.issue, { since: firstSeenAt.toISOString(), until: Date.now() + GITHUB_MS });
         if (made === 'no_github') return no(made);
         if (made === 'unavailable') return no(made, 503);
         // Moved meanwhile (closed as not a problem, or its notes taken back): say where the issue is, so it can be closed
