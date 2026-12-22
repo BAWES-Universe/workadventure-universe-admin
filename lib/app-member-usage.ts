@@ -29,10 +29,10 @@ export async function quickAllowance(personId:string, now:Date) {
     for (const kind of warningLevels(used,total,level)) {
       const key = 'apps.notice.' + createHash('sha256').update(JSON.stringify([personId,start.toISOString(),kind])).digest('hex');
       const {count} = await tx.appSetting.createMany({data:[{key,value:{at:now.toISOString(),kind,level}}],skipDuplicates:true});
-      if (count) warnings.push(kind === 'used' ? 'Your quick connect allowance is used up.' : 'Your quick connect allowance reached ' + level + '%.');
+      if (count) warnings.push(kind === 'used' ? 'Your App allowance is used up.' : 'Your App allowance reached ' + level + '%.');
     }
     return {totalMicros:total, availableMicros:total === null || sum.unknown ? null : Math.max(0,total-used),
-      renewsAt:end.toISOString(), stops:'Quick connect using your allowance pauses. Own connections and quick connect with your key use separate arrangements.', warnings};
+      renewsAt:end.toISOString(), stops:'For Apps that Universe pays for. Apps on your own account or key don’t use it, and keep working if it runs out.', warnings};
   });
 }
 
