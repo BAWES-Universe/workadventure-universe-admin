@@ -5,7 +5,8 @@ import { servedVoiceLimits } from '@/lib/voice-limits';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { textReserve, voiceReplies } from '@/lib/voice-limit-values';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
-import { checkSpeechCap } from '@/lib/speech-cap';
+import { checkSpeechCap, type SpeechStop } from '@/lib/speech-cap';
+import { recordLimitStop } from '@/lib/limit-stops';
 import { lockSpeech, speechReserved, SPEECH_LOCK } from '@/lib/speech-reserved';
 
 /**
@@ -112,14 +113,20 @@ export async function checkVoiceAllowance(
     // Nobody to count, but the month's speech for everyone together still has its stop (lib/speech-cap.ts), and the reply holds its seconds
     // like any other (under `anon:<bot>`, so asking again for the same reply is the same reply, and releasing it frees them)
     const replySeconds = (await servedVoiceLimits()).limits.replySeconds;
-    return prisma.$transaction(async (tx): Promise<VoiceAllowance> => {
+    let capped = null as SpeechStop | null;
+    const answer = await prisma.$transaction(async (tx): Promise<VoiceAllowance> => {
       await lockSpeech(tx);
       if (await tx.voiceReplyUse.findUnique({ where: { botId_turnId: { botId, turnId } }, select: { id: true } })) return { allowed: true };
       const stop = await checkSpeechCap({ personId: null, seconds: replySeconds, inFlight: await speechReserved(tx, { personKey: null, replySeconds, now }) }, now, tx);
-      if (stop) return { allowed: false, resetsAt: stop.resetsAt };
+      if (stop) {
+        capped = stop;
+        return { allowed: false, resetsAt: stop.resetsAt };
+      }
       await tx.voiceReplyUse.create({ data: { botId, turnId, personKey: `anon:${botId}`, seconds: replySeconds, createdAt: now } });
       return { allowed: true };
     }, SPEECH_LOCK);
+    if (capped) await recordLimitStop({ product: 'speech', personId: null, botId, reason: capped.stopped }, now);
+    return answer;
   }
 
   const person = await resolveUsagePerson(userId, input.isGuest);
@@ -135,7 +142,8 @@ export async function checkVoiceAllowance(
 
   // One person's replies are settled one at a time (a lock held to the end of the transaction), so two replies asked for at once
   // can't both take the last place, nothing is written for a reply that is turned down, and nothing has to be taken back
-  return prisma.$transaction(async (tx): Promise<VoiceAllowance> => {
+  let capped = null as SpeechStop | null;
+  const answer = await prisma.$transaction(async (tx): Promise<VoiceAllowance> => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${personKey}))`;
     const already = await tx.voiceReplyUse.findUnique({ where: { botId_turnId: { botId, turnId } }, select: { id: true } });
     const spoken = await tx.voiceReplyUse.count({ where: { personKey, createdAt: { gte: since } } });
@@ -154,11 +162,17 @@ export async function checkVoiceAllowance(
     await lockSpeech(tx);
     const inFlight = await speechReserved(tx, { personKey, replySeconds: served.limits.replySeconds, now });
     const stop = await checkSpeechCap({ personId: person.personId, seconds: served.limits.replySeconds, inFlight }, now, tx);
-    if (stop) return { allowed: false, resetsAt: stop.resetsAt };
+    if (stop) {
+      capped = stop;
+      return { allowed: false, resetsAt: stop.resetsAt };
+    }
     await tx.voiceReplyUse.create({ data: { botId, turnId, personKey, seconds: served.limits.replySeconds, createdAt: now } });
     const left = Math.min(byVoice - 1, byText);
     return withLeft(Number.isFinite(left) ? Math.max(0, Math.floor(left)) : null, resetsAt);
   }, SPEECH_LOCK);
+  // Written once the speech lock is let go
+  if (capped) await recordLimitStop({ product: 'speech', personId: person.personId, botId, reason: capped.stopped }, now);
+  return answer;
 }
 
 /**
