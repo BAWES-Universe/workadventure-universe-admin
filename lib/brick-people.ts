@@ -547,7 +547,15 @@ export interface BrickInviteCard {
   universe: string | null;
 }
 
+/** A Brick this person was in and no longer is: their chat with it stays theirs to read, under its name and look. */
+export interface FormerBrickCard {
+  id: string;
+  name: string;
+  characterTextureId: string | null;
+}
+
 export interface SharedWithMe {
+  former: FormerBrickCard[];
   shared: SharedBrickCard[];
   invites: BrickInviteCard[];
   /** How many people are in each of the person's own Bricks that is shared, by Brick id. */
@@ -580,7 +588,7 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
 
   const [rows, offered, own] = await Promise.all([
     prisma.brickMember.findMany({
-      where: { userId, state: { in: ['invited', 'joined'] }, bot: alive },
+      where: { userId, OR: [{ state: { in: ['invited', 'joined'] } }, { joinedAt: { not: null } }], bot: alive },
       select: { part: true, state: true, universeId: true, invitedBy: { select: { name: true } }, bot: { select } },
       orderBy: [{ invitedAt: 'asc' }, { botId: 'asc' }],
     }),
@@ -597,7 +605,7 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
     }),
   ]);
 
-  const result: SharedWithMe = { shared: [], invites: [], ownShared: {} };
+  const result: SharedWithMe = { shared: [], invites: [], ownShared: {}, former: [] };
   const seen = new Set<string>();
   const others = async (botId: string, ownerId: string): Promise<string[]> => {
     const members = await prisma.brickMember.findMany({ where: { botId, state: 'joined' }, select: { userId: true, user: { select: { name: true } } }, orderBy: [{ joinedAt: 'asc' }, { userId: 'asc' }] });
@@ -611,8 +619,9 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
 
   for (const row of rows) {
     if (row.bot.ownerId === userId) continue;
-    if (row.state === 'joined') {
-      if (!(await activeMember(row.bot.id, userId))) continue;
+    if (row.state === 'left' || row.state === 'removed' || (row.state === 'joined' && !(await activeMember(row.bot.id, userId)))) {
+      result.former.push({ id: row.bot.id, name: row.bot.name, characterTextureId: row.bot.characterTextureId });
+    } else if (row.state === 'joined') {
       seen.add(row.bot.id);
       result.shared.push({
         ...card(row.bot),
@@ -624,7 +633,7 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
         holderName: row.bot.owner?.name ?? null,
         people: await peopleCount(row.bot.id),
       });
-    } else {
+    } else if (row.state === 'invited') {
       seen.add(row.bot.id);
       result.invites.push({ ...card(row.bot), part: row.part as BrickPart, invitedBy: row.invitedBy?.name ?? null, with: await others(row.bot.id, row.bot.ownerId!), universe: null });
     }

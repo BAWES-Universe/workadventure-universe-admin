@@ -25,7 +25,8 @@ export async function OPTIONS(request: NextRequest) {
  * is gone for good, and `undoDays`, how long a Brick deleted now would wait, for the line on the delete question.
  *
  * And those a team shares: `shared`, the Bricks others share with this person; `invites`, the ones waiting for their
- * answer, with who is in each; `ownShared`, how many people are in each of their own that is shared, by Brick id.
+ * answer, with who is in each; `ownShared`, how many people are in each of their own that is shared, by Brick id;
+ * `former`, the ones they were in, whose chats stay theirs to read.
  */
 export async function GET(request: NextRequest) {
   try {
@@ -39,7 +40,7 @@ export async function GET(request: NextRequest) {
       console.error('Error removing Bricks whose time has passed:', error);
     });
     const [bricks, deleted, limits, people] = await Promise.all([listBricks(owner.userId), listDeletedBricks(owner.userId, now), getBrickLimits(), sharedWithMe(owner.userId)]);
-    return brickJson(request, { bricks, deleted, undoDays: limits.undoDays, shared: people.shared, invites: people.invites, ownShared: people.ownShared });
+    return brickJson(request, { bricks, deleted, undoDays: limits.undoDays, shared: people.shared, invites: people.invites, ownShared: people.ownShared, former: people.former });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bricks' } });
     console.error('Error listing Bricks:', error);

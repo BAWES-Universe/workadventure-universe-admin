@@ -183,6 +183,9 @@ run('a Brick a team shares, in a real database', () => {
     expect(await activeMember(botId, omar.id)).toBeNull();
     expect(await dm(botId, omar)).toMatchObject({ allowed: false, reason: 'You’re no longer in Social Brick. This chat is still yours to read.' });
     expect(await credentialsForBot(botId, { asker: omar.uuid })).toMatchObject({ status: 404 });
+    const theirs = await sharedWithMe(omar.id);
+    expect(theirs.former).toContainEqual(expect.objectContaining({ id: botId, name: 'Social Brick' }));
+    expect(theirs.shared.map((one) => one.id)).not.toContain(botId);
     // Removed is removed: only being added by name brings them back
     await invite(botId, sara.id, { people: [], universeId });
     expect((await sharedWithMe(omar.id)).invites.find((one) => one.id === botId)).toBeUndefined();
