@@ -3749,6 +3749,61 @@ run('the bounded Instant executor, in a real database', () => {
     });
   });
 
+  describe('a run the clean-up only reaches a day later is never charged, and is not one of today’s failures', () => {
+    const DAY = 24 * 60 * MIN;
+    const started = (days: number) => new Date(Date.now() - days * DAY);
+    const age = (id: string, at: Date) => prisma.instantRun.update({ where: { id }, data: { sentAt: at, createdAt: at } });
+    const eventOf = (runId: string) => prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${runId}` } });
+
+    it('a run that worked, with its hold still open, gets the whole hold back; what the provider is owed stays on our books', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      f.state.settleOk = false;
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      expect(row).toMatchObject({ state: 'succeeded', customerState: 'held' });
+      await age(row.id, started(3));
+      f.state.settleOk = true;
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'succeeded', customerState: 'released', customerMicros: BigInt(0), providerState: 'settled' });
+      expect(Number((await runOf(row.id)).providerMicros)).toBeGreaterThan(0);
+      expect(f.left()).toBe(1_000_000);
+    });
+
+    it('a day-old run the books had already charged is recorded at what they took, not at zero', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      f.state.settleOk = false;
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const hold = f.holds.get(`instant:${row.id}`)!;
+      hold.state = 'charged';
+      hold.charged = 7_600;
+      await age(row.id, started(3));
+      f.state.settleOk = true;
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ customerState: 'charged', customerMicros: BigInt(7_600) });
+    });
+
+    it('runs that were never answered for days are let go, dated when they ran, and do not pause Instant', async () => {
+      await setLimits({ pauseFailureRateBps: 1, pauseMinRuns: 1 });
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = started(3);
+      await age(row.id, at);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'failed', reason: 'unclear', customerState: 'released', providerState: 'settled', finishedAt: at });
+      expect((await eventOf(row.id)).occurredAt).toEqual(at);
+      expect(f.left()).toBe(1_000_000);
+      expect(await evaluatePause()).toBe(false);
+    });
+  });
+
   describe('the route', () => {
     const post = (body: unknown, token: string | null = SERVICE_TOKEN) =>
       runRoute(new NextRequest('http://localhost/api/instant/run', { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) }));

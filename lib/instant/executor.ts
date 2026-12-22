@@ -486,10 +486,12 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
   if (!run || run.customerState !== 'held') return run;
   if (run.state === 'succeeded') {
     if (run.providerState !== 'settled' || run.providerMicros === null) return run;
+    const letGo = isLetGoForAge(run.detail);
     const limits = await getInstantLimits();
     const providerMicros = asNumber(run.providerMicros);
     // The markup the hold was made with, never today's: a settlement said again after a markup change asks the books for the same amount
-    const charge = customerChargeFor(providerMicros, asNumber(run.holdMicros), run.markupBps ?? limits.markupBps);
+    // Zero rather than a release: a settlement the books already took answers with what was really charged, and an open hold goes back whole
+    const charge = letGo ? 0 : customerChargeFor(providerMicros, asNumber(run.holdMicros), run.markupBps ?? limits.markupBps);
     let confirmed: number | null = null;
     try {
       // Read as what a books adapter may actually send: the amount is checked at run time, whatever the type promises
@@ -510,7 +512,7 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
       // Under the run's own lock, like every other writer of the run (late evidence, a lookup, the repair of an event): a repair that read the run
       // before this step cannot write the event with "not known" after this step has looked for it and found nothing to update
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`instant:run:${run.id}`}, 0))`;
-      await tx.instantRun.updateMany({ where: { id: runId, customerState: 'held' }, data: { customerState: 'charged', customerMicros: BigInt(confirmed) } });
+      await tx.instantRun.updateMany({ where: { id: runId, customerState: 'held' }, data: { customerState: letGo && confirmed === 0 ? 'released' : 'charged', customerMicros: BigInt(confirmed) } });
       // The meter event of the run says what the person was charged only from here, at the amount the books confirmed: the one writer of the event
       await reportInstantRunIn(tx, runId, ctx.now ?? new Date(), { insertIsBestEffort: true });
     });
@@ -791,6 +793,36 @@ export async function markLateTold(jobId: string, personId: string, botId: strin
  *    our own exposure to Composio is closed at the top price as an estimate until the monthly check says otherwise.
  * Safe to run twice at once and any number of times.
  */
+/**
+ * A run whose person's side is still open a day after it started is old: the clean-up did not reach it in time, and a charge turning
+ * up now would be for something long forgotten. Its hold goes back and the person is never charged, whatever the log says. What the
+ * provider may be owed is still booked, dated when the run was, so an old failure is never counted as one of today's (the pause).
+ */
+const OLD_RUN_MINUTES = 24 * 60;
+const startedAt = (run: Row): Date => run.sentAt ?? run.createdAt;
+const isOld = (run: Row, now: Date, limits: InstantLimits): boolean =>
+  run.customerState === 'held' && now.getTime() - startedAt(run).getTime() >= Math.max(OLD_RUN_MINUTES, limits.unreachableWaitMinutes ?? 0) * MINUTE;
+const isLetGoForAge = (detail: unknown): boolean => isObject(detail) && detail.old === true;
+
+async function closeOld(run: Row, line: InstantLog | null, tx: Prisma.TransactionClient, now: Date): Promise<void> {
+  const unsent = run.state === 'reserving' || run.state === 'held';
+  const unanswered = run.state === 'sent' || run.state === 'ambiguous';
+  const finishedAt = run.finishedAt ?? startedAt(run);
+  const saved = await tx.instantRun.update({
+    where: { id: run.id },
+    data: {
+      // An unanswered one is let go unconfirmed like any other: a log found later corrects the provider's side only
+      detail: { ...(isObject(run.detail) ? (run.detail as Prisma.JsonObject) : {}), old: true, ...(unanswered ? { releasedUnconfirmed: true } : {}) },
+      finishedAt,
+      ...(unsent ? { state: 'refused', reason: 'unclear', providerState: 'none' } : unanswered ? { state: 'failed', reason: 'unclear' } : {}),
+    },
+  });
+  if (unsent || saved.providerState !== 'pending') return;
+  const measured = line?.chargeMicros ?? null;
+  if (measured !== null) await settleProvider(saved, tx, measured, 'measured', now, { nothingRan: saved.reason === 'invalid_request' });
+  else await settleProvider(saved, tx, asNumber(saved.topMicros), 'estimated', now);
+}
+
 export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
   const limits = await getInstantLimits();
   const instant = instantAdapter(ctx.adapter);
@@ -804,6 +836,11 @@ export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
   await withRun(runId, async (run, tx) => {
     const now = ctx.now;
     const waitedPast = (from: Date | null, minutes: number) => !from || now.getTime() - from.getTime() >= minutes * MINUTE;
+
+    if (isOld(run, now, limits)) {
+      await closeOld(run, looked?.line ?? null, tx, now);
+      return;
+    }
 
     // Crashed between its steps: it never went out, so it never cost anything
     if ((run.state === 'reserving' || run.state === 'held') && waitedPast(run.createdAt, limits.sentWaitMinutes)) {

@@ -38,7 +38,8 @@ function row(settings: Settings, id: string, words: Pick<Limit, 'label' | 'hint'
 export function appLimitRows(settings: Settings, report: AppUseReport | null): Limit[] {
   const everyone = report?.everyone;
   const back = report ? day(report.month.end) : null;
-  const out = report?.people.filter((person) => person.atLimit || person.stopped.length > 0).length ?? 0;
+  // Only those at their own limit now: one turned away by everyone's limit, or before a limit was raised, has not run out of theirs
+  const out = report?.people.filter((person) => person.atLimit).length ?? 0;
   const everyoneStatus =
     !everyone || !back
       ? undefined
@@ -64,8 +65,8 @@ export function appLimitRows(settings: Settings, report: AppUseReport | null): L
     row(
       settings,
       'appUseMicros',
-      { label: 'Apps: one price for every step', hint: 'Counts every paid App step at this price instead of the provider’s price list.', unit: 'dollars', clearable: { label: 'Use the price list', meaning: 'Each step counts at the provider’s own price.' } },
-      { min: 0, max: 1_000 },
+      { label: 'Apps: one price for every step', hint: 'Counts every paid App step at this price instead of the provider’s price list. To stop Apps, set a limit to 0.', unit: 'dollars', clearable: { label: 'Use the price list', meaning: 'Each step counts at the provider’s own price.' } },
+      { min: 0.000001, max: 1_000 },
     ),
   ];
 }
