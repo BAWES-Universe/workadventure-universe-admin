@@ -1,7 +1,7 @@
 import { brickApps } from '@/lib/instant/asker';
 import { prisma } from '@/lib/db';
 import { choicesForOwner, pickConnection, selectionForBrick } from '@/lib/app-selection';
-import { providerPause, reportProviderLimit, resumeProvider } from '@/lib/app-route-events';
+import { PROVIDER_RETRY_MS, providerPause, reportProviderLimit, resumeProvider } from '@/lib/app-route-events';
 import { createComposioAdapter } from '@/lib/app-adapter/composio';
 
 jest.mock('@/lib/db', () => ({
@@ -85,6 +85,19 @@ it('pauses keyed quick connect, preserves independent grants and requires the cu
   expect(await resumeProvider('admin', alert!.revision)).toBe(true);
   expect(await providerPause()).toBeNull();
   expect(events).toHaveLength(2);
+});
+
+it('lets a call try again by itself after the wait, and holds again if the account is still empty', async () => {
+  await reportProviderLimit();
+  const first = await providerPause();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse(first!.at) + PROVIDER_RETRY_MS);
+  try {
+    expect(await providerPause()).toBeNull();
+    await reportProviderLimit();
+    expect(events).toHaveLength(2);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it('resolves a direct grant and an unresolved quick account only after an explicit owner choice', async () => {

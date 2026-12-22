@@ -144,8 +144,8 @@ export function CapabilityPauses() {
       {limit && (
         <div role="alert" className="grid gap-2 rounded-xl border border-amber-500 p-4 text-sm">
           <strong>Shared account limit reached {since(limit.at)}</strong>
-          <p>Quick connect, including personal keys, Instant Apps and code jobs are paused. Own connections still work. Check the balance before resuming.</p>
-          <Button disabled={busy !== null} onClick={() => void checkedBalance()}>Balance checked, resume these routes</Button>
+          <p>Quick connect, including personal keys, Instant Apps and code jobs are paused. Own connections still work. They try again by themselves every 15 minutes, so adding to the balance is enough.</p>
+          <Button disabled={busy !== null} onClick={() => void checkedBalance()}>Balance added, try now</Button>
         </div>
       )}
       {failed ? (

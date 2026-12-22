@@ -31,16 +31,25 @@ export async function appendEvent(prefix: string, by: string | null, make: (prio
 const PROVIDER = 'apps-provider-limit:';
 export const PROVIDER_PAUSE = 'Quick connect is paused because the shared account reached its limit. Your own connections still work.';
 
+/**
+ * How long calls are held after the provider says its account is empty, before one is let through to find out again (a circuit
+ * breaker's wait). Nobody has to resume anything: adding to the balance is enough.
+ */
+export const PROVIDER_RETRY_MS = 15 * 60_000;
+
+type Event = Awaited<ReturnType<typeof lastEvent>>;
+const holding = (event: Event) =>
+  Boolean(event) && (event!.value as { paused?: unknown } | null)?.paused !== false && Date.now() - event!.updatedAt.getTime() < PROVIDER_RETRY_MS;
+
 export async function providerPause(db: ReadDb = prisma) {
   const event = await lastEvent(PROVIDER, db);
-  return event && (event.value as { paused?: unknown } | null)?.paused !== false
-    ? { revision: event.key, at: event.updatedAt.toISOString() }
-    : null;
+  return event && holding(event) ? { revision: event.key, at: event.updatedAt.toISOString() } : null;
 }
 
 /** The provider's own account is empty. A temporary 429 or a tool's error text is not this signal. */
 export async function reportProviderLimit(within?: Prisma.TransactionClient) {
-  await appendEvent(PROVIDER, null, async (last) => (last?.value as { paused?: boolean } | null)?.paused ? null : { paused: true }, within);
+  // Said again while already holding, it changes nothing. Said again by the call that was let through to find out, it holds again
+  await appendEvent(PROVIDER, null, async (last) => (holding(last) ? null : { paused: true }), within);
 }
 
 export async function resumeProvider(by: string, revision: string) {
