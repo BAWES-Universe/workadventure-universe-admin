@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import type { ArtifactEvent } from './events';
 
@@ -20,7 +20,11 @@ const MAX_PENDING = 2048;
 
 // Volume limits. Opening a page (/a/:id, or a window in the game) is something anyone can script, so what it can write is bounded, in the
 // database, so every Orbit process shares the one budget. These bound rows; they are not rate limits on the page, which always opens.
-//  - OPEN_ROWS_PER_MINUTE: opening rows, per App version, in any one minute. The surplus is simply not stored (PostHog still counts the open).
+//  - OPEN_ROWS_PER_MINUTE: rows of each kind (page openings, Discover impressions, Discover openings, saves: counted separately, each with its own
+//    budget), per App version, in each clock (UTC) minute. The surplus is simply not stored (PostHog still counts a surplus opening, impression or
+//    Discover opening, but not a surplus save: a save is exported only when recordSave stored a new fact).
+//    It is a bucket, not a sliding window, so a late-committing write cannot make a 121st row in its minute; across a boundary up to twice the
+//    number of one kind can be stored in a short interval (documented in docs/analytics/artifacts.md; change both together).
 //  - ANONYMOUS_RENDERS_PER_MINUTE: guest renders, per App version, in any one minute. A guest has no identity to limit, so the App is the key.
 //  - One verified render per account per App version per hour: more of them from the same account says nothing new about
 //    how many different people saw the App, and each one would move the App's "last verified render" time.
@@ -91,7 +95,8 @@ export async function sweepFacts(): Promise<number> {
     const count = await run(
       `DELETE FROM artifact_facts WHERE id IN (
          SELECT id FROM artifact_facts
-         WHERE action = 'open' AND verified_rendered_at IS NULL AND anonymous_rendered_at IS NULL
+         WHERE action IN ('open', 'impression', 'template_impression', 'discover_open', 'template_open')
+           AND verified_rendered_at IS NULL AND anonymous_rendered_at IS NULL
            AND occurred_at < (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - make_interval(days => $1::int)
          ORDER BY occurred_at LIMIT $2::int)`,
       [RETENTION_DAYS, SWEEP_BATCH],
@@ -119,12 +124,70 @@ function sweepSometimes(): void {
   void sweepFacts().catch(() => undefined);
 }
 
+/** The same member's save of the same App version is the same fact: a key derived from them, shaped like the ids made elsewhere. */
+function saveFactId(action: string, artifactId: string, version: number, userId: string): string {
+  const hex = createHash('sha256').update(['save', action, artifactId, version, userId].join('\0')).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * A member's save (a page or a template). Answers whether a NEW fact was stored: false for a save of a version they had saved before, one over
+ * the minute's budget, or one the database could not take. A reversible save is something a member can undo and do again: the fact is one per
+ * member and App version whatever the number of times they save it (the key is derived, so removing and saving again finds it), and a
+ * minute's worth of them is bounded like openings are. Anything else that counts saves (the PostHog export) goes by this answer.
+ */
+export async function recordSave(event: ArtifactEvent, userId: string, occurredAt: number, via?: Pool): Promise<boolean> {
+  if (event.name !== 'discover_activity' || event.action !== 'star') return false;
+  const action = event.kind === 'brick_template' ? 'template_star' : 'star';
+  const at = new Date(occurredAt).toISOString();
+  return write(
+    `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at)
+     SELECT $1::text, $2::text, $3::text, $4::int, $5::text, $6::timestamp
+       WHERE (SELECT count(*) FROM artifact_facts
+               WHERE artifact_id = $3 AND version = $4 AND action = $2
+                 AND occurred_at >= date_trunc('minute', $6::timestamp) AND occurred_at < date_trunc('minute', $6::timestamp) + interval '1 minute') < $7::int
+     ON CONFLICT (id) DO NOTHING`,
+    [saveFactId(action, event.artifactId, event.version, userId), action, event.artifactId, event.version, userId, at, OPEN_ROWS_PER_MINUTE], lockOf(event.artifactId, event.version), via,
+  );
+}
+
 /** Called after the response. The viewer is always the Orbit account, never a guest identifier or a Brick id. */
 export async function recordFact(event: ArtifactEvent, userId: string | null, occurredAt: number, via?: Pool): Promise<void> {
   if (!('artifactId' in event)) return;
   const at = new Date(occurredAt).toISOString();
   const base = [event.artifactId, event.version, userId, at];
   switch (event.name) {
+    case 'discover_activity': {
+      const template = event.kind === 'brick_template';
+      if (event.action === 'made' && !template) return;
+      // Completions are emitted only after successful server-side writes. Copies already have
+      // their own source and version below. A tile selection never advances a render clock.
+      if (event.action === 'star' || event.action === 'made') {
+        if (!userId) return;
+        const action = event.action === 'made' ? 'template_use' : template ? 'template_star' : 'star';
+        if (action === 'template_use') {
+          await write(
+            `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [randomUUID(), action, ...base], undefined, via,
+          );
+          return;
+        }
+        await recordSave(event, userId, occurredAt, via);
+        return;
+      }
+      const action = event.action === 'open' ? (template ? 'template_open' : 'discover_open') : (template ? 'template_impression' : 'impression');
+      sweepSometimes();
+      await write(
+        `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at)
+         SELECT $1::text, $6::text, $2::text, $3::int, $4::text, $5::timestamp
+           WHERE (SELECT count(*) FROM artifact_facts
+                   WHERE artifact_id = $2 AND version = $3 AND action = $6
+                     AND occurred_at >= date_trunc('minute', $5::timestamp) AND occurred_at < date_trunc('minute', $5::timestamp) + interval '1 minute') < $7::int`,
+        [randomUUID(), ...base, action, OPEN_ROWS_PER_MINUTE], lockOf(event.artifactId, event.version), via,
+      );
+      return;
+    }
     case 'artifact_opened': {
       const person = event.viewer === 'guest' || event.viewer === 'brick' ? null : userId;
       sweepSometimes();
@@ -133,7 +196,7 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
            SELECT $1::text, 'open', $2::text, $3::int, $4::text, $5::timestamp, $6::text, $7::text
            WHERE (SELECT count(*) FROM artifact_facts
                   WHERE artifact_id = $2 AND version = $3 AND action = 'open'
-                    AND occurred_at > $5::timestamp - interval '1 minute' AND occurred_at <= $5::timestamp) < $8::int
+                    AND occurred_at >= date_trunc('minute', $5::timestamp) AND occurred_at < date_trunc('minute', $5::timestamp) + interval '1 minute') < $8::int
            ON CONFLICT (id) DO NOTHING`,
         [event.openingId, event.artifactId, event.version, person, at, event.surface, event.viewer, OPEN_ROWS_PER_MINUTE],
         lockOf(event.artifactId, event.version), via,
@@ -159,7 +222,7 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
       await write(
         `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at, source_id, source_version)
            VALUES ($1, 'copy', $2, $3, $4, $5, $6, $7)`,
-        [randomUUID(), ...base, event.sourceId, event.source_version ?? null],
+        [randomUUID(), ...base, event.sourceId, event.source_version ?? null], undefined, via,
       );
   }
 }
@@ -191,7 +254,7 @@ export async function acceptRender(opening: Opening, via?: Pool): Promise<boolea
          AND (EXISTS (SELECT 1 FROM artifact_facts e WHERE e.id = $1) OR (
            SELECT count(*) FROM artifact_facts o
            WHERE o.artifact_id = $2 AND o.version = $3 AND o.action = 'open'
-             AND o.occurred_at > $5::timestamp - interval '1 minute' AND o.occurred_at <= $5::timestamp
+             AND o.occurred_at >= date_trunc('minute', $5::timestamp) AND o.occurred_at < date_trunc('minute', $5::timestamp) + interval '1 minute'
          ) < $9::int)
          AND ($4::text IS NOT NULL OR (
            SELECT count(*) FROM artifact_facts g

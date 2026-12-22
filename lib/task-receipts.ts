@@ -37,6 +37,7 @@ import {
 import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, outcomeNote, outcomeTextOf, type NoteFacts } from '@/lib/task-receipt-words';
 import { isOver } from '@/lib/computer-values';
 import { isUnconfirmedRun } from '@/lib/instant/values';
+import { givenBackAgainActivity } from '@/lib/app-use-collisions';
 
 /**
  * One receipt per task (paying spec 3, part O4): the Activity list on the Usage page. A line for each task, and on tap what it used
@@ -860,5 +861,11 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
     const job: Header['job'] = !over ? null : givenBackJob(jobRow.status, jobRow.endedBy) ? 'returned' : jobRow.status === 'failed' ? 'failed' : jobRow.status === 'stopped' ? 'stopped' : 'worked';
     return itemOf({ ...header, state, job, stoppedBy: jobRow?.status === 'stopped' ? jobRow.endedBy ?? null : null, refund: job === 'returned' ? { returnedMicros: money?.returnedMicros ?? 0, pendingMicros: money?.pendingMicros ?? 0 } : { returnedMicros: 0, pendingMicros: 0 }, deciding: job === 'failed' ? money?.deciding ?? null : null, unreachable: job === 'returned' && money?.unreachable === true, reached: job === 'returned' && money?.reached === true, heldRuns: new Set(header.actions.filter((action) => held.has(action.run)).map((action) => action.run)), releasedRuns: new Map(header.actions.filter((action) => released.has(action.run)).map((action) => [action.run, released.get(action.run) as number] as const)), letGoRuns: new Set(header.actions.filter((action) => letGo.has(action.run)).map((action) => action.run)) }, forHeader, names.get(header.botId) ?? 'Brick', personId);
   });
-  return items.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : -1)).slice(0, limit);
+  // A release that went back on hold because its provider receipt matched a second call: its own dated line, so a status never changes with nothing to read (D12 Add 1).
+  // A line that cannot be read leaves the rest of the list, never the whole of it
+  const givenBackAgain = await givenBackAgainActivity(personId, limit).catch((error): ActivityItem[] => {
+    console.error('[Usage] Could not read the receipts that went back on hold:', error instanceof Error ? error.message : 'unknown');
+    return [];
+  });
+  return [...items, ...givenBackAgain].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : -1)).slice(0, limit);
 }
