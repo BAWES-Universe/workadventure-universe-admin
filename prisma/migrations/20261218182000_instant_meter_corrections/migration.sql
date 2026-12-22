@@ -1,3 +1,10 @@
+-- Adds a table that points at meter_events, the table every reply, App use and computer minute writes to. The foreign key takes a SHARE ROW EXCLUSIVE
+-- lock on it, so a long transaction on meter_events would make this wait with no end while every new meter write queued behind it. The 5 s limit makes the
+-- deploy fail instead, before anything is changed. If it fails that way: prisma migrate resolve --rolled-back 20261218182000_instant_meter_corrections,
+-- then deploy again in a quieter moment.
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+
 -- Keep each Instant fee and receipt snapshot alongside the original use.
 CREATE TABLE "instant_meter_corrections" (
     "id" BIGSERIAL PRIMARY KEY,
@@ -24,3 +31,5 @@ LEFT JOIN LATERAL (
     WHERE e.kind = 'app_use' AND e.route = 'instant' AND event_id = e.event_id
     ORDER BY id DESC LIMIT 1
 ) c ON TRUE;
+
+COMMIT;

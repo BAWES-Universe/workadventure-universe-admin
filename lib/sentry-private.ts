@@ -15,10 +15,16 @@ export function isPrivateFileTrace(context: { name?: string; attributes?: Record
   return Object.values(context.attributes ?? {}).some(holdsPrivateAddress);
 }
 
-/** The sampler for Sentry.init: never a private file's request, everything else at the usual rate. */
+// Searches, private collections, profiles and reports arrive in request bodies.
+// Never take a trace of those requests or keep their data in fetch breadcrumbs.
+const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(?:cases|collections))(?:[/?#]|$)/;
+const isDiscoverRequest = (value: unknown) => typeof value === 'string' && DISCOVER_ROUTE.test(value);
+
+/** The sampler for Sentry.init: private files and gallery bodies stay out of traces. */
 export function tracesSamplerAt(rate: number) {
   return (context: { name?: string; attributes?: Record<string, unknown>; normalizedRequest?: { url?: string }; inheritOrSampleWith: (fallback: number) => number }): number =>
-    isPrivateFileTrace(context) ? 0 : context.inheritOrSampleWith(rate);
+    isPrivateFileTrace(context) || isDiscoverRequest(context.name) || isDiscoverRequest(context.normalizedRequest?.url)
+      || Object.values(context.attributes ?? {}).some(isDiscoverRequest) ? 0 : context.inheritOrSampleWith(rate);
 }
 
 /** The same text with every pass taken out. */
@@ -68,9 +74,9 @@ const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/rea
 
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;
-  const holdsKeyRoute = (value: unknown) => typeof value === 'string' && KEY_ROUTE.test(value);
+  const sensitiveRoute = (value: unknown) => isDiscoverRequest(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
   const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown } } }).contexts;
-  if (request && (holdsKeyRoute(request.url) || holdsKeyRoute(contexts?.nextjs?.request_path))) {
+  if (request && (sensitiveRoute(request.url) || sensitiveRoute(contexts?.nextjs?.request_path))) {
     delete request.data;
     delete request.cookies;
     delete request.headers;
@@ -78,6 +84,6 @@ export function scrubKeyRequest<E extends object>(event: E): E {
   }
   // The breadcrumbs the SDK keeps of a failed fetch carry its request body too
   const breadcrumbs = (event as { breadcrumbs?: { data?: { url?: unknown; request_body?: unknown } }[] }).breadcrumbs;
-  if (Array.isArray(breadcrumbs)) for (const crumb of breadcrumbs) if (crumb?.data && holdsKeyRoute(crumb.data.url)) delete crumb.data.request_body;
+  if (Array.isArray(breadcrumbs)) for (const crumb of breadcrumbs) if (crumb?.data && sensitiveRoute(crumb.data.url)) delete crumb.data.request_body;
   return event;
 }

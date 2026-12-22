@@ -22,6 +22,7 @@ const canaries = {
 
 // Independent of the implementation. Even adding an OPTIONAL field to just one event must break this test.
 const examples: [ArtifactEvent, object, string][] = [
+  [{ name: 'discover_activity', ...app, kind: 'brick_template', action: 'made' }, { ...common, kind: 'brick_template', action: 'made' }, person(userId)],
   [{ name: 'artifact_made', ...app, kind: 'app', made_by: 'copy', scope: 'me' }, { ...common, kind: 'app', made_by: 'copy', scope: 'me' }, person(userId)],
   [{ name: 'artifact_version', ...app }, common, person(userId)],
   [{ name: 'artifact_opened', ...opening }, view, person(userId)],
