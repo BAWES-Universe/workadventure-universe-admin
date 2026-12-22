@@ -165,6 +165,11 @@ export const fakePrisma = {
       Object.assign(row, data);
       return { ...row };
     }),
+    createMany: jest.fn(async ({ data }: { data: Omit<FakeFriendship, 'id' | 'createdAt'>[] }) => {
+      const fresh = data.filter((one) => !db.friendships.some((f) => f.user1Id === one.user1Id && f.user2Id === one.user2Id));
+      for (const one of fresh) db.friendships.push({ id: `f${++nextId}`, createdAt: new Date(Date.now() + nextId), ...one });
+      return { count: fresh.length };
+    }),
     updateMany: jest.fn(async ({ where, data }: { where: Where; data: Partial<FakeFriendship> }) => {
       const rows = db.friendships.filter((f) => matches(f, where));
       for (const row of rows) Object.assign(row, data);
@@ -219,8 +224,10 @@ export const fakePrisma = {
   // Both forms: a list of writes, or a function given the client.
   $transaction: jest.fn(async (work: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)): Promise<unknown> =>
     typeof work === 'function' ? work(fakePrisma) : Promise.all(work)),
-  // Only the pair lock is sent raw: one fake database has nothing to take turns with.
+  // Only the locks are sent raw: one fake database has nothing to take turns with.
   $executeRaw: jest.fn(async () => 0),
+  $queryRaw: jest.fn(async (_sql: TemplateStringsArray, ids: { values: string[] }) =>
+    db.users.filter((u) => ids.values.includes(u.id)).map((u) => ({ id: u.id }))),
 };
 
 export function addUser(id: string, name: string, extra: Partial<FakeUser> = {}): FakeUser {

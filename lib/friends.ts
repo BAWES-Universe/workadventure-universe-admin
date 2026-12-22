@@ -3,7 +3,7 @@ import { prisma } from './db';
 import { effectiveRules, parseHouseRules, placesAt, reach, strictest } from './house-rules';
 import { fetchPresenceSnapshot } from './live-presence';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
-import { forgetMet, lockPair, metWith } from './people-met';
+import { forgetMet, lockAccounts, lockPair, metWith } from './people-met';
 import { parsePlayUri } from './utils';
 import { wokaTexturesForMany } from './woka-avatar';
 import {
@@ -479,29 +479,45 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       await prisma.friendship.deleteMany({ where: { ...pair, status: 'accepted' } });
       return 'none';
     case 'block':
-      if (current === 'blocked_by_me' || current === 'blocked_by_them') {
-        await forgetMet(me.id, target.id);
-        return current;
-      }
-      // The block and the end of "you've met" happen together, or neither does.
-      await prisma.$transaction(async (tx) => {
-        await lockPair(tx, me.id, target.id);
-        if (row) {
-          await tx.friendship.update({
-            where: { id: row.id },
-            data: { status: 'blocked', requestedById: me.id, acceptedAt: null },
-          });
-        } else {
-          await tx.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
-        }
-        await forgetMet(me.id, target.id, tx);
-      });
-      return 'blocked_by_me';
+      return block(me, target);
     case 'unblock':
       if (current !== 'blocked_by_me') return current;
       await prisma.friendship.deleteMany({ where: { ...pair, status: 'blocked', requestedById: me.id } });
       return 'none';
   }
+}
+
+/**
+ * Blocks `target`. It decides on what is there once the pair is held, not on an earlier read: the other person can
+ * block, cancel or unfriend at the same moment. Cancel and unfriend take no pair lock, so each write says what it
+ * expects to find and the loop goes round when that has changed. A block the other person made first stays theirs.
+ */
+async function block(me: Account, target: Account): Promise<Relationship> {
+  const pair = orderedPair(me.id, target.id);
+  const blocked = { status: 'blocked', requestedById: me.id, acceptedAt: null };
+  // The block and the end of "you've met" happen together, or neither does.
+  return prisma.$transaction(async (tx) => {
+    await lockPair(tx, me.id, target.id);
+    // Either account can be deleted at the same moment.
+    if ((await lockAccounts(tx, [me.id, target.id])).size < 2) throw new FriendsError('player_not_found', 404);
+    let after: Relationship = 'blocked_by_me';
+    for (;;) {
+      const updated = await tx.friendship.updateMany({ where: { ...pair, status: { not: 'blocked' } }, data: blocked });
+      if (updated.count > 0) break;
+      const row = await tx.friendship.findUnique({
+        where: { user1Id_user2Id: pair },
+        select: { user1Id: true, user2Id: true, status: true, requestedById: true },
+      });
+      if (row?.status === 'blocked') {
+        after = relationshipFor(me.id, row);
+        break;
+      }
+      // skipDuplicates: a request arriving now leaves the transaction usable, and the next round blocks over it.
+      if (!row && (await tx.friendship.createMany({ data: [{ ...pair, ...blocked }], skipDuplicates: true })).count > 0) break;
+    }
+    await forgetMet(me.id, target.id, tx);
+    return after;
+  });
 }
 
 async function accept(me: Account, target: Account): Promise<Relationship> {
