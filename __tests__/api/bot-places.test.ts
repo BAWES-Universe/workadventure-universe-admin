@@ -1,0 +1,119 @@
+/**
+ * GET /api/bots/:id/places: the rooms a Brick may show to the person it is talking to. Only rooms that person may
+ * enter, looked for in the Brick's universe and their own places.
+ */
+import { NextRequest } from 'next/server';
+
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    bot: { findUnique: jest.fn() },
+    user: { findFirst: jest.fn() },
+    worldMember: { findMany: jest.fn() },
+    room: { findMany: jest.fn() },
+    ban: { findMany: jest.fn() },
+  },
+}));
+jest.mock('@/lib/system-user', () => ({ hiddenSystemOwnerId: jest.fn(async () => null) }));
+process.env.BOT_SERVICE_TOKEN = 'test-bot-token';
+
+import { prisma } from '@/lib/db';
+import { GET } from '@/app/api/bots/[id]/places/route';
+
+const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
+
+function ask(query: Record<string, string>, authorized = true) {
+  const url = new URL('http://localhost:3333/api/bots/b1/places');
+  for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+  const headers: Record<string, string> = {};
+  if (authorized) headers.Authorization = `Bearer ${process.env.BOT_SERVICE_TOKEN}`;
+  return GET(new NextRequest(url, { headers }), { params: Promise.resolve({ id: 'b1' }) });
+}
+
+function room(name: string, over: { isPublic?: boolean; world?: string; picture?: string; universe?: string } = {}) {
+  const world = over.world ?? 'office';
+  const universe = over.universe ?? 'acme';
+  return {
+    name,
+    slug: name.toLowerCase(),
+    description: null,
+    isPublic: over.isPublic ?? true,
+    templateMap: over.picture ? { previewImageUrl: over.picture } : null,
+    world: {
+      id: `w-${world}`,
+      name: world[0].toUpperCase() + world.slice(1),
+      slug: world,
+      isPublic: true,
+      universeId: `u-${universe}`,
+      universe: { name: universe[0].toUpperCase() + universe.slice(1), slug: universe, isPublic: true, ownerId: 'owner' },
+    },
+  };
+}
+
+const places = async (response: Response) => (await response.json()).places;
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  process.env.PLAY_URL = 'https://play.example.test';
+  db.bot.findUnique.mockResolvedValue({ room: { world: { id: 'w-office', universeId: 'u-acme' } } });
+  db.user.findFirst.mockResolvedValue(null);
+  db.worldMember.findMany.mockResolvedValue([]);
+  db.ban.findMany.mockResolvedValue([]);
+  db.room.findMany.mockResolvedValue([
+    room('Lounge', { picture: 'https://cdn.example.test/lounge.png' }),
+    room('Vault', { isPublic: false }),
+    room('Lobby', { world: 'garden' }),
+  ]);
+});
+
+describe('GET /api/bots/:id/places', () => {
+  it('needs the service token', async () => {
+    expect((await ask({ userId: 'x' }, false)).status).toBe(401);
+    expect(db.room.findMany).not.toHaveBeenCalled();
+  });
+
+  it('gives a guest public rooms only, with the address, names and template picture', async () => {
+    const response = await ask({ userId: 'guest-1' });
+    expect(response.status).toBe(200);
+    expect(await places(response)).toEqual([
+      {
+        roomUrl: 'https://play.example.test/@/acme/office/lounge',
+        room: 'Lounge',
+        world: 'Office',
+        universe: 'Acme',
+        pictureUrl: 'https://cdn.example.test/lounge.png',
+      },
+      { roomUrl: 'https://play.example.test/@/acme/garden/lobby', room: 'Lobby', world: 'Garden', universe: 'Acme' },
+    ]);
+    expect(db.room.findMany.mock.calls[0][0].where).toEqual({ world: { universe: { OR: [{ id: 'u-acme' }] } } });
+  });
+
+  it('shows a members-only room to a member of its world', async () => {
+    db.user.findFirst.mockResolvedValue({ id: 'me', email: 'me@example.test', isGuest: false });
+    db.worldMember.findMany.mockResolvedValue([{ worldId: 'w-office' }]);
+    const found = await places(await ask({ userId: 'me', q: 'vault' }));
+    expect(found.map((place: { room: string }) => place.room)).toEqual(['Vault']);
+  });
+
+  it('never shows a room of a world the person is banned from', async () => {
+    db.user.findFirst.mockResolvedValue({ id: 'me', email: 'me@example.test', isGuest: false });
+    db.ban.findMany.mockResolvedValue([{ worldId: 'w-office', universeId: 'u-acme' }]);
+    const found = await places(await ask({ userId: 'me' }));
+    expect(found.map((place: { room: string }) => place.room)).toEqual(['Lobby']);
+  });
+
+  it('says nothing about a room the person may not enter, asked by its address', async () => {
+    db.room.findMany.mockResolvedValue([room('Vault', { isPublic: false })]);
+    const response = await ask({ userId: 'guest-1', roomUrl: 'https://play.example.test/@/acme/office/vault' });
+    expect(await places(response)).toEqual([]);
+  });
+
+  it('matches every word of what was asked against the room, world and universe', async () => {
+    const found = await places(await ask({ userId: 'guest-1', q: 'garden lobby' }));
+    expect(found.map((place: { room: string }) => place.room)).toEqual(['Lobby']);
+  });
+
+  it('answers 404 for a Brick that does not exist', async () => {
+    db.bot.findUnique.mockResolvedValue(null);
+    expect((await ask({ userId: 'guest-1' })).status).toBe(404);
+  });
+});
