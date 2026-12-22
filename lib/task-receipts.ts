@@ -24,6 +24,7 @@ import {
   settlingForRun,
   takenForRun,
   withComputerRefund,
+  isComputerLine,
   type ActionOutcome,
   type ActivityOutcome,
   type LineEvent,
@@ -776,7 +777,7 @@ function pausedItem(item: ActivityItem, why: PausedWhy, pausedAt: Date | null, u
     outcomeNote: pausedNote(pausedWords(why)),
     spentMicros: unbooked ? null : item.spentMicros,
     // While a pause's time is not in the books yet, the computer's line would be only the earlier pauses' minutes and amount: neither is said
-    lines: unbooked ? item.lines.map((line) => (line.label.startsWith('Computer') ? { label: 'Computer', note: 'Price not known yet' } : line)) : item.lines,
+    lines: unbooked ? item.lines.map((line) => (isComputerLine(line) ? { label: 'Computer', note: 'Price not known yet' } : line)) : item.lines,
     paused: { why },
   };
 }

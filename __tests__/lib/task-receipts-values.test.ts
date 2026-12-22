@@ -1,4 +1,4 @@
-import { actionOutcomeOfRun, activityIdOf, categoryOf, computerTakenOf, withComputerRefund, jobActivityIdOf, outcomeOfActions, outcomeOfRuns, readActions, readActivityId, receiptLines, receiptLink, spentOf, stateOfOutcome, takenForRun, type LineEvent } from '@/lib/task-receipts-values';
+import { actionOutcomeOfRun, activityIdOf, categoryOf, computerTakenOf, withComputerRefund, jobActivityIdOf, outcomeOfActions, outcomeOfRuns, readActions, readActivityId, receiptLines, receiptLink, isComputerLine, spentOf, stateOfOutcome, takenForRun, type LineEvent } from '@/lib/task-receipts-values';
 
 const event = (over: Partial<LineEvent>): LineEvent => ({ kind: 'app_use', route: 'instant', quantity: 1, costMicros: 30_000, detail: null, ...over });
 
@@ -209,5 +209,14 @@ describe('what one Instant run took (takenForRun)', () => {
     expect(takenForRun(events, 'c')).toBeNull();
     expect(takenForRun(events, 'd')).toBeNull();
     expect(takenForRun(events, 'zzz')).toBeNull();
+  });
+});
+
+describe('which line is the computer’s', () => {
+  it('is its own label only, never a Brick whose name starts with "Computer"', () => {
+    const lines = receiptLines([event({ kind: 'computer_time', route: 'computer', quantity: 5400, costMicros: 1 }), event({ kind: 'model_call', route: 'own-key', costMicros: null })], 'Computer Helper');
+    expect(lines.map((line) => isComputerLine(line))).toEqual([true, false]);
+    expect(isComputerLine({ label: 'Computer' })).toBe(true);
+    expect(isComputerLine({ label: "Computer, Inc's own thinking" })).toBe(false);
   });
 });

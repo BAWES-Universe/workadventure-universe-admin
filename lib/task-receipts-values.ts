@@ -234,12 +234,20 @@ interface Group {
 }
 
 /**
+ * Whether a receipt line is the computer's: its label is "Computer", with its time after a comma when there is one. A Brick's own name is in other
+ * labels and may itself start with "Computer" ("Computer Helper's own thinking").
+ */
+export function isComputerLine(line: Pick<ReceiptLine, 'label'>): boolean {
+  return /^Computer(?:, [\d a-z]+)?$/.test(line.label);
+}
+
+/**
  * The computer's line of a receipt, once it is known what became of a cost that was given back. A cost the books have not yet acknowledged giving back is
  * "Refund pending", never "Nothing": the credit is not back until they say so. One that came back says so and what came back. Any other line is left as it is.
  */
 export function withComputerRefund(lines: readonly ReceiptLine[], refund: { returnedMicros: number; pendingMicros: number }): ReceiptLine[] {
   return lines.map((line) => {
-    if (!line.label.startsWith('Computer') || line.amountMicros !== undefined || line.note !== 'Nothing') return line;
+    if (!isComputerLine(line) || line.amountMicros !== undefined || line.note !== 'Nothing') return line;
     if (refund.pendingMicros > 0) return { label: line.label, note: 'Refund pending' };
     if (refund.returnedMicros > 0) return { label: line.label, note: 'Given back', returnedMicros: refund.returnedMicros };
     return line;
