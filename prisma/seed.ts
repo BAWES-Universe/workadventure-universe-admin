@@ -144,19 +144,18 @@ async function seedDefaultRoom(): Promise<boolean> {
       return false;
     }
   } else if (!room.mapUrl) {
+    const defaultRoom = {
+      id: room.id, worldId: world.id, slug: 'default',
+      world: { slug: 'default', universe: { slug: 'default' } },
+    };
     const updated = await prisma.room.updateMany({
-      where: { id: room.id, mapUrl: room.mapUrl },
+      where: { ...defaultRoom, mapUrl: room.mapUrl },
       data: { mapUrl: defaultMapUrl },
     });
     if (updated.count) console.log('✓ Updated default room with map:', defaultMapUrl);
     // Another seed or an editor may have selected the map first. Discover against
     // the current selection only while this is still the default room.
-    room = await prisma.room.findUnique({
-      where: {
-        id: room.id, worldId: world.id, slug: 'default',
-        world: { slug: 'default', universe: { slug: 'default' } },
-      },
-    });
+    room = await prisma.room.findUnique({ where: defaultRoom });
     if (!room?.mapUrl) {
       console.warn('Skipping storage setup because the default room changed.');
       return false;
@@ -187,7 +186,7 @@ async function seedDefaultRoom(): Promise<boolean> {
       } else {
         // WAM exists, update room with the URL
         await prisma.room.update({
-          where: discoveryBinding(room, existing.url),
+          where: discoveryBinding(room, existing.url, universe.slug, world.slug),
           data: { wamUrl: existing.url },
         });
         console.log('✓ WAM file already exists in map-storage, updated room with URL');

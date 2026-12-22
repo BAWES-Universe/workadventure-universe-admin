@@ -118,7 +118,10 @@ export async function GET(
         const addresses = roomWamAddresses(storage, domain, world.universe.slug, world.slug, slug, room.wamUrl);
         const file = await findRoomWam(storage, token, addresses);
         if (file && file.url !== room.wamUrl) {
-          await prisma.room.update({ where: discoveryBinding(room, file.url), data: { wamUrl: file.url } });
+          await prisma.room.update({
+            where: discoveryBinding(room, file.url, world.universe.slug, world.slug),
+            data: { wamUrl: file.url },
+          });
           room = { ...room, wamUrl: file.url };
         }
       } catch (error) {
@@ -171,6 +174,7 @@ export async function PATCH(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  let madePrivate = false;
   try {
     // Check if using admin token or session
     const authHeader = request.headers.get('authorization');
@@ -383,12 +387,29 @@ export async function PATCH(
       return NextResponse.json(await prisma.room.update(update));
     }
 
+    // A WAM change can become visible even if the following database commit fails.
+    // Commit a requested restriction first. Never replay a change to public during repair.
+    if (existing.isPublic && updateData.isPublic === false) {
+      await prisma.room.update({
+        where: {
+          ...roomBinding(existing), isPublic: true,
+          world: { slug: existing.world.slug, universe: { slug: existing.world.universe.slug } },
+        },
+        data: { isPublic: false },
+        select: { id: true },
+      });
+      madePrivate = true;
+    }
+    const expectedPublic = madePrivate ? false : existing.isPublic;
+
     // Only a real map switch takes a row lock. Keep it through the bounded HEAD and PATCH
     // so a late save cannot reverse a newer switch. A failed switch can be retried.
     let confirmedUrl: string | undefined;
     const room = await prisma.$transaction(async tx => {
       const deadline = Date.now() + 19_000;
-      const saved = await tx.room.update(update);
+      const saved = await tx.room.update({
+        ...update, where: { ...update.where, isPublic: expectedPublic },
+      });
       // Lock the names we authorized before deriving any storage key. A rename may
       // have committed while this transaction waited for the room or either parent.
       const { world, slug } = existing;
@@ -426,7 +447,7 @@ export async function PATCH(
           // The original selection may have been switched away and back. Take the row lock
           // with a provisional update and commit only if the durable file still confirms it.
           const candidate = await tx.room.update({
-            where: { ...roomBinding(existing), templateMapId: existing.templateMapId },
+            where: { ...roomBinding(existing), isPublic: expectedPublic, templateMapId: existing.templateMapId },
             data: selection, include: update.include,
           });
           if (!await lockRoomParents(tx, candidate.worldId, existing.world.universe.slug, existing.world.slug) ||
@@ -451,6 +472,13 @@ export async function PATCH(
     });
     return NextResponse.json(room);
   } catch (error) {
+    if (madePrivate) {
+      const conflict = error instanceof Error && 'code' in error && error.code === 'P2025';
+      const status = error instanceof RoomAddressError ? error.status : conflict ? 409 : 503;
+      return NextResponse.json({
+        error: 'The room was made private before switching maps. Reload to check the map and visibility before retrying.',
+      }, { status });
+    }
     if (error instanceof RoomAddressError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }

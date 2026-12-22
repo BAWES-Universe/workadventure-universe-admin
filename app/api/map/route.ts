@@ -226,7 +226,7 @@ export async function GET(request: NextRequest) {
           }
           if (existing && roomData.wamUrl !== wamUrl) {
             await prisma.room.update({
-              where: discoveryBinding(roomData, existing.url),
+              where: discoveryBinding(roomData, existing.url, universeSlug, worldSlug),
               data: { wamUrl },
             });
           }

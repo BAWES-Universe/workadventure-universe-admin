@@ -162,6 +162,25 @@ it('recovers a confirmed switch after a failed commit with one guarded database 
   }
 });
 
+it('keeps a private switch guarded through a failed commit and repair', async () => {
+  jest.spyOn(prisma, '$transaction').mockImplementationOnce(async (run: (db: typeof prisma) => Promise<unknown>) => {
+    await run(prisma);
+    throw new Error('Commit failed');
+  });
+  const initial = { ...room, wamUrl: canonical };
+  (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(initial).mockResolvedValueOnce(null);
+  (prisma.room.update as jest.Mock).mockImplementation(async ({ data }) => ({ ...initial, isPublic: false, ...data }));
+
+  expect((await save({ mapUrl, isPublic: false })).status).toBe(200);
+  const [restrict, change, repair] = (prisma.room.update as jest.Mock).mock.calls.map(([request]) => request);
+  expect(restrict.where).toMatchObject({ id: room.id, isPublic: true, mapUrl: initial.mapUrl });
+  expect(restrict.data).toEqual({ isPublic: false });
+  expect(change.where.isPublic).toBe(false);
+  expect(repair.where.isPublic).toBe(false);
+  expect(repair.data).toEqual({ mapUrl, wamUrl: canonical, templateMapId: null });
+  expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'PATCH', 'GET']);
+});
+
 it.each(['committed', 'metadata changed', 'newer map'])('confirms a lost database reply when %s', async outcome => {
   const tx = jest.spyOn(prisma, '$transaction').mockImplementationOnce(async (run: (db: typeof prisma) => Promise<unknown>) => {
     await run(prisma);

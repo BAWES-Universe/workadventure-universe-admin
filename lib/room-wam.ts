@@ -11,9 +11,13 @@ export function roomBinding(room: RoomBinding) {
 
 // Concurrent visits may discover the same file. Only discovery can accept that exact
 // result in addition to the original link. A switch repair still needs the original binding.
-export function discoveryBinding(room: RoomBinding, target: string) {
+export function discoveryBinding(room: RoomBinding, target: string, universe: string, world: string) {
   const { wamUrl, ...selection } = roomBinding(room);
-  return { ...selection, OR: [{ wamUrl }, { wamUrl: target }] };
+  return {
+    ...selection,
+    world: { slug: world, universe: { slug: universe } },
+    OR: [{ wamUrl }, { wamUrl: target }],
+  };
 }
 
 // Preserve the old file key, never its origin. Only take the stored host segment when

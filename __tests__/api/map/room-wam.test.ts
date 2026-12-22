@@ -113,7 +113,10 @@ describe('room WAM storage requests', () => {
     expect(fetch).toHaveBeenCalledWith(missing, expect.objectContaining({ method: 'HEAD' }));
     expect(fetch).toHaveBeenCalledWith(wamUrl, expect.objectContaining({ method: 'HEAD' }));
     expect(prisma.room.update).toHaveBeenCalledWith({
-      where: { id: room.id, worldId: room.worldId, slug: room.slug, mapUrl, OR: [{ wamUrl: missing }, { wamUrl }] },
+      where: {
+        id: room.id, worldId: room.worldId, slug: room.slug, mapUrl,
+        world: { slug: 'w', universe: { slug: 'u' } }, OR: [{ wamUrl: missing }, { wamUrl }],
+      },
       data: { wamUrl },
     });
     expect(writes).toEqual([]);

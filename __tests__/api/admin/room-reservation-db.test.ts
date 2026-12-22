@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '@prisma/client';
 import { NextRequest } from 'next/server';
+import { PATCH as switchMap } from '@/app/api/admin/rooms/[id]/route';
 import { GET as visit } from '@/app/api/map/route';
 import { reserveRoomAddress } from '@/lib/room-wam';
 
@@ -50,6 +51,40 @@ run('room address reservations on PostgreSQL', () => {
       for (const response of responses) expect((await response.json()).wamUrl).toBe(wamUrl);
       expect((await prisma.room.findUniqueOrThrow({ where: { id: room.id } })).wamUrl).toBe(wamUrl);
       expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET']);
+    } finally {
+      await prisma.user.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it('makes the room private before switching files, even if storage never confirms the result', async () => {
+    const play = 'https://play.example.test';
+    jest.replaceProperty(process, 'env', {
+      ...process.env, PUBLIC_MAP_STORAGE_URL: 'https://storage.example.test', MAP_STORAGE_API_TOKEN: 'test',
+      PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
+    });
+    const owner = await prisma.user.create({ data: { uuid: randomUUID(), name: 'Switch test' } });
+    try {
+      const universe = await prisma.universe.create({ data: { name: 'Test', slug: randomUUID(), ownerId: owner.id } });
+      const world = await prisma.world.create({ data: { name: 'Office', slug: 'office', universeId: universe.id } });
+      const room = await prisma.room.create({ data: {
+        name: 'Lounge', slug: 'lounge', worldId: world.id, mapUrl: play + '/old.tmj', isPublic: true,
+      } });
+      const readRoom = () => prisma.room.findUniqueOrThrow({ where: { id: room.id } });
+      const visibility: boolean[] = [];
+      jest.spyOn(global, 'fetch').mockImplementation(async (_url, request) => {
+        if (request?.method === 'HEAD') return new Response(null);
+        // A separate database connection sees only committed visibility.
+        if (request?.method === 'PATCH') visibility.push((await readRoom()).isPublic);
+        return new Response(null, { status: 503 });
+      });
+      const result = await switchMap(new NextRequest(play + '/api/admin/rooms/' + room.id, {
+        method: 'PATCH', headers: { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN },
+        body: JSON.stringify({ mapUrl: play + '/private.tmj', isPublic: false }),
+      }), { params: Promise.resolve({ id: room.id }) });
+      expect(visibility).toEqual([false]);
+      expect(result.status).toBe(503);
+      expect((await result.json()).error).toContain('private');
+      expect(await readRoom()).toMatchObject({ mapUrl: room.mapUrl, isPublic: false });
     } finally {
       await prisma.user.delete({ where: { id: owner.id } });
     }
