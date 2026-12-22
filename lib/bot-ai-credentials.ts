@@ -54,7 +54,7 @@ type ServedProvider = ReturnType<typeof providerPayload> & {
    * Set with `forOthers` when the asker is someone this Brick is shared with (lib/brick-people.ts): the bot server speaks to
    * them as one of its team, not as a stranger it is visiting with. Their part says whether they run it.
    */
-  member?: { part: 'runs' | 'uses' };
+  member?: { part: 'runs' | 'uses'; holderName: string | null };
   vision?: VisionPlan;
   limits?: ServedLimits;
   /** Own key only: the number of the bot's choice of key and model this answer is for (`bots.ai_assignment_rev`); a report of the reply names it back. */
@@ -161,7 +161,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
   }
   const main = await mainCredentials(bot, others);
   if (main.status !== 200 || main.body.source === 'resting') return main;
-  const answer = { status: 200 as const, body: { ...(await withLimits(bot, main.body)), ...(others ? { forOthers: true } : {}), ...(member ? { member } : {}) } };
+  const answer = { status: 200 as const, body: { ...(await withLimits(bot, main.body)), ...(others ? { forOthers: true } : {}), ...(member ? { member: { part: member.part, holderName: bot.ownerId ? await ownerName(bot.ownerId) : null } } : {}) } };
   // Only a bot on Universe AI or a person's own key has its images decided here; a pinned server provider stays as it was
   if (answer.body.source === 'provider') return answer;
   const vision = await visionPlan(bot, answer.body, others);

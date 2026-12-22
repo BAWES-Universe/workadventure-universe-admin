@@ -151,7 +151,7 @@ run('a Brick a team shares, in a real database', () => {
     expect(await credentialsForBot(botId, { asker: omar.uuid })).toMatchObject({ status: 404 });
     await join(botId, omar, 'uses');
     const served = await credentialsForBot(botId, { asker: omar.uuid });
-    expect(served).toMatchObject({ status: 200, body: { source: 'universe-ai', forOthers: true, member: { part: 'uses' } } });
+    expect(served).toMatchObject({ status: 200, body: { source: 'universe-ai', forOthers: true, member: { part: 'uses', holderName: 'sara' } } });
     expect(JSON.stringify(served)).not.toContain('key-model');
     const own = await credentialsForBot(botId, { asker: sara.uuid });
     expect(own).toMatchObject({ status: 200, body: { source: 'own-key' } });
