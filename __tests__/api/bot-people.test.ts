@@ -123,6 +123,11 @@ describe('GET /api/bots/:id/people', () => {
     expect((await lookUp('Lina', 'uuid-a', 'brick-1', TOKEN, 'uuid-2')).body).toEqual({ people: [], more: false });
   });
 
+  it('finds the picked one by id alone, whatever their name reads as now', async () => {
+    const { body } = await lookUp('Lina Before She Renamed Herself '.repeat(4), 'uuid-a', 'brick-1', TOKEN, 'uuid-l');
+    expect(body.people).toMatchObject([{ uuid: 'uuid-l', name: 'Lina' }]);
+  });
+
   it('reaches the exact name past a long list of names that only contain it', async () => {
     for (let at = 0; at < 30; at++) addUser(`x${at}`, `Aa Lina ${at}`);
     const { body } = await lookUp('Lina');
@@ -212,6 +217,9 @@ describe('POST /api/bots/:id/people/ask', () => {
       expect(cleanReason(once)).toBe(once);
       expect(once).not.toContain('  ');
     }
+    // Letters hidden behind a flag do not ride along, and a long run of them is cleared at once
+    expect(cleanReason(`🏴${'\u{e0061}'.repeat(200)}`)).toBe('🏴');
+    expect(cleanReason(`a${'\u{e0061}'.repeat(100_000)}`)).toBe('a');
     expect(cleanReason('a \u200f b')).toBe('a b');
     expect(cleanReason('x\u{e0041}\u2060y')).toBe('xy');
     expect(cleanReason('🏴\u{e0067}\u{e0062}\u{e007f}')).toBe('🏴\u{e0067}\u{e0062}\u{e007f}');

@@ -20,6 +20,14 @@ describe('tellGameFriendsChanged', () => {
     expect(init).toMatchObject({ method: 'POST', headers: { Authorization: 'admin-token' }, body: '{"userUuids":["u1","u2"]}' });
   });
 
+  it('says in the log when the game does not take it', async () => {
+    fetchSpy.mockResolvedValue(new Response('no', { status: 404 }));
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    await tellGameFriendsChanged(['u1']);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('404'));
+    log.mockRestore();
+  });
+
   it('never fails the send when the game cannot be reached', async () => {
     fetchSpy.mockRejectedValue(new Error('down'));
     const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);

@@ -9,10 +9,13 @@ import { MAX_OPEN_REQUESTS } from '@/lib/friends';
 import { addUser, db } from '../../helpers/friends-db';
 import { notifyFriendAccepted, notifyFriendRequest } from '@/lib/push-messages';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
+import { visibleStamps } from '@/lib/passport';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/friends-db').fakePrisma }));
 jest.mock('@/lib/push-messages', () => ({ notifyFriendRequest: jest.fn(), notifyFriendAccepted: jest.fn() }));
 jest.mock('@/lib/woka-avatar', () => ({ wokaTexturesForMany: jest.fn() }));
+// Who may see a passport is its own rule, tested with it; here it says what this viewer is shown.
+jest.mock('@/lib/passport', () => ({ visibleStamps: jest.fn(async () => []) }));
 
 const BASE = 'http://localhost:3333/api/friends';
 const TOKEN = 'test-admin-token';
@@ -456,6 +459,19 @@ describe('/api/friends: words sent with a request ("Ask to meet")', () => {
     const res = await send(act, '/action', 'POST', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind, reason });
     return { status: res.status, body: await res.json() };
   }
+
+  it('names a world beside the words only when the sender shows it and the person asked has been there', async () => {
+    shareWorld('a', 'l');
+    await ask('a', 'l', 'Hi Lina');
+    // Both are members, but Adam shows nothing: the world is not named
+    expect((await friendsOf('l')).incoming[0].sharedWorld).toBeNull();
+    jest.mocked(visibleStamps).mockResolvedValueOnce([
+      { worldId: 'w9', world: 'Elsewhere', universe: { id: 'u', name: 'U' }, visits: 1, since: '' },
+      { worldId: 'w1', world: 'Main Hall', universe: { id: 'u', name: 'U' }, visits: 1, since: '' },
+    ]);
+    expect((await friendsOf('l')).incoming[0].sharedWorld).toBe('Main Hall');
+    expect(visibleStamps).toHaveBeenLastCalledWith('l', 'a', expect.any(Number));
+  });
 
   it('shows the words to the person asked, and to nobody as their own', async () => {
     expect(await ask('a', 'l', '  Hi Lina,\n  I\u2019m Adam.\u202e ')).toEqual({ status: 200, body: { relationship: 'request_sent' } });

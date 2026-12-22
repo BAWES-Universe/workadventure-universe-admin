@@ -8,6 +8,8 @@ import {
   orderedPair,
   searchPeople,
   sharedWorldNames,
+  STAMPS_READ,
+  worldsBeenIn,
   type Account,
   type Relationship,
   type WokaLayers,
@@ -43,8 +45,6 @@ export interface FoundPerson {
 export const MAX_PEOPLE = 5;
 const MAX_PLACES_SHOWN = 3;
 const MAX_LINKS = 5;
-/** Stamps read to find a shared world: the whole passport's cap. */
-const STAMPS_READ = 60;
 
 type Match = { uuid: string; name: string; look: WokaLayers; relationship: FoundPerson['relationship'] };
 
@@ -58,17 +58,16 @@ function rank(name: string, query: string): number {
 async function matches(me: Account, query: string, uuid?: string): Promise<Match[]> {
   const wanted = query.toLocaleLowerCase();
   // The exact name is asked for on its own: a common part of a name can fill the search before it is reached
-  const [friends, exact, partial] = await Promise.all([
+  const [friends, found] = await Promise.all([
     listFriends(me),
-    searchPeople(me, query, { uuid, exactName: true }),
-    searchPeople(me, query, { uuid }),
+    uuid
+      ? searchPeople(me, query, { uuid })
+      : Promise.all([searchPeople(me, query, { exactName: true }), searchPeople(me, query)]).then((lists) => lists.flat()),
   ]);
-  const found = [...exact, ...partial];
   const all = new Map<string, Match>();
   // Your own friends are found even with Find me by name off.
   for (const friend of friends.friends) {
-    if (uuid && friend.uuid !== uuid) continue;
-    if (!(friend.name ?? '').toLocaleLowerCase().includes(wanted)) continue;
+    if (uuid ? friend.uuid !== uuid : !(friend.name ?? '').toLocaleLowerCase().includes(wanted)) continue;
     all.set(friend.uuid, { uuid: friend.uuid, name: friend.name ?? '', look: friend.characterTextures, relationship: 'friends' });
   }
   for (const person of found) {
@@ -86,7 +85,7 @@ export async function lookUpPeople(
   uuid?: string,
 ): Promise<{ people: FoundPerson[]; more: boolean }> {
   const query = rawQuery.trim();
-  if (query.length < SEARCH_MIN_LENGTH || query.length > SEARCH_MAX_LENGTH) throw new FriendsError('query_length', 400);
+  if (!uuid && (query.length < SEARCH_MIN_LENGTH || query.length > SEARCH_MAX_LENGTH)) throw new FriendsError('query_length', 400);
   const all = await matches(me, query, uuid);
   const shown = all.slice(0, MAX_PEOPLE);
   if (shown.length === 0) return { people: [], more: false };
@@ -98,10 +97,9 @@ export async function lookUpPeople(
   const idOf = new Map(users.map((user) => [user.uuid, user.id]));
   const ids = users.map((user) => user.id);
 
-  const [cards, memberships, visits, settings, anyShared, noted] = await Promise.all([
+  const [cards, beenIn, settings, anyShared, noted] = await Promise.all([
     prisma.visitCard.findMany({ where: { userId: { in: ids } }, select: { userId: true, bio: true, links: true } }),
-    prisma.worldMember.findMany({ where: { userId: me.id }, select: { worldId: true } }),
-    prisma.roomAccess.findMany({ where: { userId: me.id }, select: { worldId: true }, distinct: ['worldId'] }),
+    worldsBeenIn(me.id),
     loadPeopleSettingsFor(ids),
     sharedWorldNames(me.id, ids),
     prisma.friendship.findMany({
@@ -114,7 +112,6 @@ export async function lookUpPeople(
       select: { user1Id: true, user2Id: true },
     }),
   ]);
-  const beenIn = new Set([...memberships, ...visits].map((row) => row.worldId));
   const notedIds = new Set(noted.flatMap((row) => [row.user1Id, row.user2Id]));
 
   const people: FoundPerson[] = [];

@@ -3,6 +3,7 @@ import { prisma } from './db';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
 import { parsePlayUri } from './utils';
 import { wokaTexturesForMany } from './woka-avatar';
+import { visibleStamps } from './passport';
 import {
   PEOPLE_PREFERENCE_KEYS,
   SHARE_ROOM_KEY,
@@ -48,11 +49,12 @@ export const MAX_OPEN_REQUESTS = 50;
 export const REASON_MAX_LENGTH = 300;
 
 /**
- * Invisible marks (controls, direction marks, breaks, word joiners, and tag characters outside a flag emoji): they can
- * make words read differently from what was approved. Joiners that Arabic and emoji need (U+200C, U+200D) stay.
+ * Invisible marks (controls, direction marks, breaks, word joiners and tag characters): they can make words read
+ * differently from what was approved. A flag emoji spelled with tags stays, and so do the joiners Arabic and emoji
+ * need (U+200C, U+200D).
  */
-const UNSAFE_IN_REASON =
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff]|(?<!\u{1f3f4}[\u{e0020}-\u{e007e}]*)[\u{e0000}-\u{e007f}]/gu;
+const FLAG_OR_UNSAFE =
+  /(\u{1f3f4}[\u{e0030}-\u{e0039}\u{e0061}-\u{e007a}]{2,6}\u{e007f})|[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff\u{e0000}-\u{e007f}]/gu;
 
 /**
  * The words sent with a friend request, as one line, or null for none. Too long is refused rather than cut: the person
@@ -62,7 +64,11 @@ export function cleanReason(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'string') throw new FriendsError('invalid_reason', 400);
   // Spaces are folded again after the marks go, so cleaning the words twice gives the same words
-  const text = value.replace(/\s+/g, ' ').replace(UNSAFE_IN_REASON, '').replace(/\s+/g, ' ').trim();
+  const text = value
+    .replace(/\s+/g, ' ')
+    .replace(FLAG_OR_UNSAFE, (_mark, flag: string | undefined) => flag ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!text) return null;
   if ([...text].length > REASON_MAX_LENGTH) throw new FriendsError('reason_too_long', 400);
   return text;
@@ -212,6 +218,33 @@ export async function sharedWorldNames(meId: string, otherIds: string[]): Promis
   return result;
 }
 
+/** The most stamps read to find a shared world: the whole passport's cap. */
+export const STAMPS_READ = 60;
+
+/** Every world `userId` is a member of or has visited. */
+export async function worldsBeenIn(userId: string): Promise<Set<string>> {
+  const [memberships, visits] = await Promise.all([
+    prisma.worldMember.findMany({ where: { userId }, select: { worldId: true } }),
+    prisma.roomAccess.findMany({ where: { userId }, select: { worldId: true }, distinct: ['worldId'] }),
+  ]);
+  return new Set([...memberships, ...visits].map((row) => row.worldId));
+}
+
+/**
+ * For requests that came with words ("Ask to meet"), the world to name beside them: one the sender shows `meId` on
+ * their passport and `meId` has been in too. Never a private world, or one they show to nobody.
+ */
+async function shownSharedWorlds(meId: string, senderIds: string[]): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (senderIds.length === 0) return result;
+  const mine = await worldsBeenIn(meId);
+  for (const id of senderIds) {
+    const stamp = (await visibleStamps(meId, id, STAMPS_READ)).find((one) => mine.has(one.worldId));
+    if (stamp) result.set(id, stamp.world);
+  }
+  return result;
+}
+
 /** Whether both accounts are members of one world. Unlike sharedWorldNames, recent visits do not count. */
 export async function sharesMemberWorld(meId: string, otherId: string): Promise<boolean> {
   const rows = await prisma.worldMember.findMany({
@@ -292,7 +325,8 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   const friendIds = friendRows.map((row) => otherId(me.id, row));
   const settings = await loadPeopleSettingsFor(friendIds);
   const lastSeen = await lastRoomEntries(friendIds.filter((id) => settings.get(id)?.friendsSeeLocation !== false));
-  const shared = await sharedWorldNames(me.id, incomingRows.map((row) => otherId(me.id, row)));
+  const shared = await sharedWorldNames(me.id, incomingRows.filter((row) => !row.reason).map((row) => otherId(me.id, row)));
+  const shown = await shownSharedWorlds(me.id, incomingRows.filter((row) => row.reason).map((row) => otherId(me.id, row)));
   // Never fails the list: someone without a Woka here is drawn with the game's default one.
   const drawn = rows.filter((row) => relationshipFor(me.id, row) !== 'blocked_by_me' && relationshipFor(me.id, row) !== 'blocked_by_them');
   const wokas = await wokaTexturesForMany(drawn.map((row) => otherId(me.id, row))).catch(() => new Map<string, WokaLayers>());
@@ -319,7 +353,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         uuid: user.uuid,
         name: user.name,
         characterTextures: wokas.get(id) ?? [],
-        sharedWorld: shared.get(id) ?? null,
+        sharedWorld: (row.reason ? shown.get(id) : shared.get(id)) ?? null,
         requestedAt: row.createdAt.toISOString(),
         reason: row.reason ?? null,
       });
@@ -535,15 +569,17 @@ export async function searchPeople(
   only: { uuid?: string; exactName?: boolean } = {},
 ): Promise<SearchResult[]> {
   const query = rawQuery.trim();
-  if (query.length < SEARCH_MIN_LENGTH || query.length > SEARCH_MAX_LENGTH) {
+  // A picked account is found by its id: the name on the card may since have changed, or be written differently
+  if (!only.uuid && (query.length < SEARCH_MIN_LENGTH || query.length > SEARCH_MAX_LENGTH)) {
     throw new FriendsError('query_length', 400);
   }
   const users = await prisma.user.findMany({
     where: {
       isGuest: false,
       id: { not: me.id },
-      name: only.exactName ? { equals: query, mode: 'insensitive' } : { contains: query, mode: 'insensitive' },
-      ...(only.uuid ? { uuid: only.uuid } : {}),
+      ...(only.uuid
+        ? { uuid: only.uuid }
+        : { name: only.exactName ? { equals: query, mode: 'insensitive' } : { contains: query, mode: 'insensitive' } }),
       // Findable unless they switched it off: nothing is stored until someone changes the default.
       NOT: { preferences: { some: { key: PEOPLE_PREFERENCE_KEYS.findableByName, value: { equals: false } } } },
     },
