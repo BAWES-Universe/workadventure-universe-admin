@@ -9,6 +9,7 @@ export type FakeFriendship = {
   user2Id: string;
   status: string;
   requestedById: string | null;
+  reason?: string | null;
   createdAt: Date;
   acceptedAt: Date | null;
 };
@@ -149,7 +150,7 @@ export const fakePrisma = {
       if (db.friendships.some((f) => f.user1Id === data.user1Id && f.user2Id === data.user2Id)) {
         throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'test' });
       }
-      const row = { id: `f${++nextId}`, createdAt: new Date(Date.now() + nextId), acceptedAt: null, ...data };
+      const row = { id: `f${++nextId}`, createdAt: new Date(Date.now() + nextId), acceptedAt: null, reason: null, ...data };
       db.friendships.push(row);
       return { ...row };
     }),

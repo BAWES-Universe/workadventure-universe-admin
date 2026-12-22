@@ -41,6 +41,28 @@ export const FRIEND_ACTIONS: readonly FriendAction[] = ['request', 'accept', 'ig
 /** Most requests one person can have waiting at once, so nobody can spray requests. */
 export const MAX_OPEN_REQUESTS = 50;
 
+/**
+ * The most words a friend request carries ("Ask to meet"): the length of a LinkedIn invitation note. Counted in code
+ * points, as the column counts them.
+ */
+export const REASON_MAX_LENGTH = 300;
+
+/** Invisible direction and break marks: they can make words read differently from what was approved. */
+const UNSAFE_IN_REASON = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
+
+/**
+ * The words sent with a friend request, as one line, or null for none. Too long is refused rather than cut: the person
+ * approved exactly these words.
+ */
+export function cleanReason(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new FriendsError('invalid_reason', 400);
+  const text = value.replace(/\s+/g, ' ').replace(UNSAFE_IN_REASON, '').trim();
+  if (!text) return null;
+  if ([...text].length > REASON_MAX_LENGTH) throw new FriendsError('reason_too_long', 400);
+  return text;
+}
+
 /** A visit this recent to the same world counts as sharing it. */
 export const SHARED_WORLD_VISIT_DAYS = 30;
 
@@ -230,9 +252,19 @@ export interface FriendsList {
     since: string | null;
     /** When they last entered a room, or null when they hide where they are. */
     lastSeenAt: string | null;
+    /** The words that came with the request that made you friends, and whose they were; null without any. */
+    hello: { text: string; fromMe: boolean } | null;
   }[];
   /** Requests carry the person's Woka layers and never their chat ID, which is built from their email. */
-  incoming: { uuid: string; name: string | null; characterTextures: WokaLayers; sharedWorld: string | null; requestedAt: string }[];
+  incoming: {
+    uuid: string;
+    name: string | null;
+    characterTextures: WokaLayers;
+    sharedWorld: string | null;
+    requestedAt: string;
+    /** What they wrote with the request, in their own words; null without any. */
+    reason: string | null;
+  }[];
   outgoing: { uuid: string; name: string | null; characterTextures: WokaLayers; sentAt: string }[];
   blocked: { uuid: string; name: string | null }[];
 }
@@ -241,7 +273,7 @@ export interface FriendsList {
 export async function listFriends(me: Account): Promise<FriendsList> {
   const rows = await prisma.friendship.findMany({
     where: { OR: [{ user1Id: me.id }, { user2Id: me.id }] },
-    select: { user1Id: true, user2Id: true, status: true, requestedById: true, createdAt: true, acceptedAt: true },
+    select: { user1Id: true, user2Id: true, status: true, requestedById: true, createdAt: true, acceptedAt: true, reason: true },
   });
   const otherIds = rows.map((row) => otherId(me.id, row));
   const users = otherIds.length === 0 ? [] : await prisma.user.findMany({
@@ -275,6 +307,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         shareLocation: settings.get(id)?.friendsSeeLocation ?? true,
         since: row.acceptedAt?.toISOString() ?? null,
         lastSeenAt: lastSeen.get(id)?.toISOString() ?? null,
+        hello: row.reason ? { text: row.reason, fromMe: row.requestedById === me.id } : null,
       });
     } else if (relationship === 'request_received' && row.status === 'pending') {
       list.incoming.push({
@@ -283,6 +316,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         characterTextures: wokas.get(id) ?? [],
         sharedWorld: shared.get(id) ?? null,
         requestedAt: row.createdAt.toISOString(),
+        reason: row.reason ?? null,
       });
     } else if (relationship === 'request_sent') {
       list.outgoing.push({ uuid: user.uuid, name: user.name, characterTextures: wokas.get(id) ?? [], sentAt: row.createdAt.toISOString() });
@@ -353,27 +387,36 @@ export async function placeNames(playUris: string[]): Promise<Record<string, Pla
 }
 
 /** Applies `action` from `me` towards `target` and returns how the pair looks afterwards. */
-export async function applyFriendAction(me: Account, target: Account, action: FriendAction): Promise<Relationship> {
+export async function applyFriendAction(
+  me: Account,
+  target: Account,
+  action: FriendAction,
+  reason: string | null = null,
+): Promise<Relationship> {
   if (me.id === target.id) throw new FriendsError('cannot_friend_yourself', 400);
   try {
-    return await runAction(me, target, action);
+    return await runAction(me, target, action, reason);
   } catch (error) {
     // Both sides sent a request at the same moment: the other row won, so act on it instead.
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      return runAction(me, target, action);
+      return runAction(me, target, action, reason);
     }
     throw error;
   }
 }
 
-async function runAction(me: Account, target: Account, action: FriendAction): Promise<Relationship> {
+async function runAction(me: Account, target: Account, action: FriendAction, reason: string | null): Promise<Relationship> {
   const pair = orderedPair(me.id, target.id);
   const row = await findPair(me.id, target.id);
   const current = relationshipFor(me.id, row);
 
   switch (action) {
     case 'request': {
-      if (current === 'friends' || current === 'request_sent') return current;
+      if (current === 'friends') return current;
+      if (current === 'request_sent') {
+        if (reason) await addReason(me, target, reason);
+        return current;
+      }
       if (current === 'blocked_by_me' || current === 'blocked_by_them') throw new FriendsError('blocked', 403);
       if (current === 'request_received') return accept(me, target);
 
@@ -385,7 +428,7 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       const open = await prisma.friendship.count({ where: { requestedById: me.id, status: { in: OPEN_REQUEST } } });
       if (open >= MAX_OPEN_REQUESTS) throw new FriendsError('too_many_open_requests', 429);
 
-      await prisma.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id } });
+      await prisma.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id, reason } });
       notifyFriendRequest(target, me);
       return 'request_sent';
     }
@@ -414,7 +457,7 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       if (row) {
         await prisma.friendship.update({
           where: { id: row.id },
-          data: { status: 'blocked', requestedById: me.id, acceptedAt: null },
+          data: { status: 'blocked', requestedById: me.id, acceptedAt: null, reason: null },
         });
       } else {
         await prisma.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
@@ -425,6 +468,21 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       await prisma.friendship.deleteMany({ where: { ...pair, status: 'blocked', requestedById: me.id } });
       return 'none';
   }
+}
+
+/**
+ * Puts words on a request that is already waiting without any. One request carries one set of words: other words are
+ * refused, so nobody is told theirs were sent when they were not. A "Not now" row takes them too, which tells nothing.
+ */
+async function addReason(me: Account, target: Account, reason: string): Promise<void> {
+  const pair = orderedPair(me.id, target.id);
+  const { count } = await prisma.friendship.updateMany({
+    where: { ...pair, status: { in: OPEN_REQUEST }, requestedById: me.id, reason: null },
+    data: { reason },
+  });
+  if (count > 0) return;
+  const row = await prisma.friendship.findUnique({ where: { user1Id_user2Id: pair }, select: { reason: true } });
+  if (row?.reason !== reason) throw new FriendsError('already_asked', 409);
 }
 
 async function accept(me: Account, target: Account): Promise<Relationship> {

@@ -438,3 +438,72 @@ describe('/api/friends', () => {
     expect((await (await get(getSettings, '/settings', { userUuid: 'uuid-a' })).json()).settings.ringFrom).toBe('friends');
   });
 });
+
+describe('/api/friends: words sent with a request ("Ask to meet")', () => {
+  const env = process.env.ADMIN_API_TOKEN;
+  beforeAll(() => { process.env.ADMIN_API_TOKEN = TOKEN; });
+  afterAll(() => { process.env.ADMIN_API_TOKEN = env; });
+
+  beforeEach(() => {
+    db.reset();
+    jest.clearAllMocks();
+    jest.mocked(wokaTexturesForMany).mockResolvedValue(new Map());
+    addUser('a', 'Adam');
+    addUser('l', 'Lina');
+  });
+
+  async function ask(from: string, to: string, reason: unknown, kind = 'request') {
+    const res = await send(act, '/action', 'POST', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind, reason });
+    return { status: res.status, body: await res.json() };
+  }
+
+  it('shows the words to the person asked, and to nobody as their own', async () => {
+    expect(await ask('a', 'l', '  Hi Lina,\n  I\u2019m Adam.\u202e ')).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+    expect((await friendsOf('l')).incoming[0].reason).toBe('Hi Lina, I\u2019m Adam.');
+    expect((await friendsOf('a')).outgoing[0]).not.toHaveProperty('reason');
+  });
+
+  it('keeps the words as the first thing between friends, saying whose they were', async () => {
+    await ask('a', 'l', 'Hi Lina');
+    await action('l', 'a', 'accept');
+    expect((await friendsOf('a')).friends[0].hello).toEqual({ text: 'Hi Lina', fromMe: true });
+    expect((await friendsOf('l')).friends[0].hello).toEqual({ text: 'Hi Lina', fromMe: false });
+  });
+
+  it('has no words for a plain request', async () => {
+    await action('a', 'l', 'request');
+    expect((await friendsOf('l')).incoming[0].reason).toBeNull();
+    await action('l', 'a', 'accept');
+    expect((await friendsOf('l')).friends[0].hello).toBeNull();
+  });
+
+  it('adds words to a waiting plain request once, and refuses other words after that', async () => {
+    await action('a', 'l', 'request');
+    expect((await ask('a', 'l', 'Hi Lina')).status).toBe(200);
+    expect((await ask('a', 'l', 'Hi Lina')).status).toBe(200);
+    expect(await ask('a', 'l', 'Other words')).toEqual({ status: 409, body: { error: 'already_asked' } });
+    expect((await friendsOf('l')).incoming[0].reason).toBe('Hi Lina');
+    expect(notifyFriendRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers the same after "Not now" as while waiting, and shows them nothing new', async () => {
+    await ask('a', 'l', 'Hi Lina');
+    await action('l', 'a', 'ignore');
+    expect((await ask('a', 'l', 'Hi Lina')).body).toEqual({ relationship: 'request_sent' });
+    expect((await friendsOf('l')).incoming).toEqual([]);
+  });
+
+  it('drops the words when either blocks', async () => {
+    await ask('a', 'l', 'Hi Lina');
+    await action('l', 'a', 'block');
+    expect(db.friendships[0].reason).toBeNull();
+  });
+
+  it('refuses words that are too long or not words, and stores nothing', async () => {
+    expect(await ask('a', 'l', 'x'.repeat(301))).toEqual({ status: 400, body: { error: 'reason_too_long' } });
+    expect(await ask('a', 'l', { text: 'hi' })).toEqual({ status: 400, body: { error: 'invalid_reason' } });
+    expect(db.friendships).toHaveLength(0);
+    // 300 characters outside the basic plane are 300, not 600.
+    expect((await ask('a', 'l', '\u{1F600}'.repeat(300))).status).toBe(200);
+  });
+});
