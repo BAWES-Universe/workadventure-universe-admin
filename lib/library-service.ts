@@ -238,13 +238,13 @@ export async function libraryAccess(universeId: string, userId: string | null | 
   return { universeId, userId, owner, add: true, organize: mayOrganize(owner, roles), manage: mayManage(owner, roles) };
 }
 
-interface Who {
+export interface Who {
   id: string;
   name: string;
 }
 
 /** The account a call names: signed in, not a guest. Null otherwise. */
-async function resolveUser(person: Person): Promise<Who | null> {
+export async function resolveUser(person: Person): Promise<Who | null> {
   if (!person.signedIn || !person.identifier) return null;
   const user = await findUserByIdentifier(person.identifier);
   if (!user || user.isGuest) return null;
@@ -252,7 +252,7 @@ async function resolveUser(person: Person): Promise<Who | null> {
 }
 
 /** The person and their place in this Universe's Library, or the one answer for everything else. */
-async function requireMember(universeId: string, person: Person, now: Date): Promise<{ who: Who; access: LibraryAccess }> {
+export async function requireMember(universeId: string, person: Person, now: Date): Promise<{ who: Who; access: LibraryAccess }> {
   const who = await resolveUser(person);
   const access = who ? await libraryAccess(universeId, who.id, now) : null;
   if (!who || !access) throw notFound();
@@ -272,7 +272,7 @@ type ItemRow = Prisma.LibraryItemGetPayload<{ include: { shelfItems: { select: {
 const ITEM_INCLUDE = { shelfItems: { select: { shelfId: true } } } as const;
 
 /** An item as a member of its Universe may see it, with their place there. Never what a non-member may. */
-async function loadForMember(itemId: string, person: Person, now: Date): Promise<{ item: ItemRow; who: Who; access: LibraryAccess }> {
+export async function loadForMember(itemId: string, person: Person, now: Date): Promise<{ item: ItemRow; who: Who; access: LibraryAccess }> {
   const item = await prisma.libraryItem.findUnique({ where: { id: itemId }, include: ITEM_INCLUDE });
   if (!item) throw notFound();
   const { who, access } = await requireMember(item.universeId, person, now);
@@ -295,6 +295,10 @@ export interface LibraryItemView {
   /** Only the owner and Administrators are ever shown a withdrawn item. */
   withdrawn: boolean;
   shelfIds: string[];
+  /** The person looking added it themselves (they may update it). */
+  mine?: boolean;
+  /** How many members reported it to the team. Only those who arrange or manage the Library are told. */
+  reports?: number;
 }
 
 function viewOf(item: ItemRow): LibraryItemView {
@@ -311,6 +315,16 @@ function viewOf(item: ItemRow): LibraryItemView {
     withdrawn: item.withdrawnAt !== null,
     shelfIds: item.shelfItems.map((row) => row.shelfId),
   };
+}
+
+/** The views of a page as this person sees them: which they added, and (arrangers and managers only) what was reported. */
+async function viewsFor(rows: ItemRow[], access: LibraryAccess): Promise<LibraryItemView[]> {
+  const reports =
+    (access.organize || access.manage) && rows.length > 0
+      ? await prisma.libraryReport.groupBy({ by: ['itemId'], where: { itemId: { in: rows.map((row) => row.id) } }, _count: { _all: true } })
+      : [];
+  const counted = new Map(reports.map((row) => [row.itemId, row._count._all]));
+  return rows.map((row) => ({ ...viewOf(row), mine: row.addedById === access.userId, ...(counted.has(row.id) ? { reports: counted.get(row.id) } : {}) }));
 }
 
 type VersionRow = Prisma.LibraryItemVersionGetPayload<object>;
@@ -754,7 +768,8 @@ export async function openTeamCopy(itemId: string, person: Person, version?: num
     url = passAddress(token, row.number, kind);
     urlExpiresAt = expiresAt.toISOString();
   }
-  return { item: viewOf(item), version: { ...versionViewOf(row), url, ...(urlExpiresAt ? { urlExpiresAt } : {}), content }, you: rightsOf(access) };
+  const [view] = await viewsFor([item], access);
+  return { item: view, version: { ...versionViewOf(row), url, ...(urlExpiresAt ? { urlExpiresAt } : {}), content }, you: rightsOf(access) };
 }
 
 /** The versions of a team copy, newest first. Members only, like everything else. */
@@ -821,7 +836,7 @@ export async function listTeamLibrary(input: ListInput, ctx: Context = defaultCo
     rows = await prisma.libraryItem.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], skip: offset, take: LIBRARY_PAGE_SIZE + 1, include: ITEM_INCLUDE });
   }
   const more = rows.length > LIBRARY_PAGE_SIZE;
-  return { items: rows.slice(0, LIBRARY_PAGE_SIZE).map(viewOf), next: more ? offset + LIBRARY_PAGE_SIZE : null, you: rightsOf(access) };
+  return { items: await viewsFor(rows.slice(0, LIBRARY_PAGE_SIZE), access), next: more ? offset + LIBRARY_PAGE_SIZE : null, you: rightsOf(access) };
 }
 
 // ---- A Brick reading for a member ---------------------------------------------------------------------------------
