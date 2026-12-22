@@ -2581,6 +2581,22 @@ run('the team Library (real database)', () => {
       expect(await prisma.libraryReport.count({ where: { itemId } })).toBe(0);
     });
 
+    test('adding and updating a team copy write the daily publishing record, and say whether it completed the day', async () => {
+      const who = 'member';
+      const work = await makeArtifact(who, { versions: 2 });
+      const added = await addTeamCopy({ universeId: id, person: personOf(who), artifactId: work.id, version: 1 }, ctx());
+      const updated = await updateTeamCopy({ itemId: added.item.id, person: personOf(who), version: 2 }, ctx());
+      const rows = await prisma.dailyPublication.findMany({ where: { userId: people[who].id, artifactId: work.id }, orderBy: { version: 'asc' } });
+      expect(rows.map((row) => [row.action, row.destination, row.teamId, row.teamCopyId, row.teamCopyVersion, row.version])).toEqual([
+        ['publish', 'library', id, added.item.id, 1, 1],
+        ['publish', 'library', id, added.item.id, 2, 2],
+      ]);
+      expect(added.dayEarned).toBe(rows[0].dayEarned);
+      expect(added.localDate).toBe(rows[0].localDate);
+      // One earned day however many publishes
+      expect(updated.dayEarned).toBe(false);
+    });
+
     test('the two routes ask for the game server’s token and keep to their bodies', async () => {
       const call = (route: typeof teamsRoute, body: unknown, token: string | null) =>
         route(new NextRequest('http://orbit.test/api/library', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } }), {
