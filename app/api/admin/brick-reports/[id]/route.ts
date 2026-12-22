@@ -58,7 +58,7 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     const earlier = problem.code === null;
     const release = patch.state === 'fixed' && patch.release ? 'v' + patch.release.replace(/^v/, '') : undefined;
     if (!earlier) {
-      if (patch.state === 'working' && (!patch.issue || problem.state !== 'new' || !(await verifiedReportIssue(user.id, patch.issue, issuePreview(problem).title)))) return invalid();
+      if (patch.state === 'working' && (!patch.issue || problem.state !== 'new' || !(await verifiedReportIssue(user.id, patch.issue, issuePreview(problem).mark)))) return invalid();
       // Mark fixed carries the working state the operator read: another operator's move to New and a new issue since is a different state
       if (patch.state === 'fixed' && (!release || problem.state !== 'working' || !problem.issue || !patch.since || !problem.stateAt || new Date(patch.since).getTime() !== new Date(problem.stateAt).getTime())) return invalid();
     }

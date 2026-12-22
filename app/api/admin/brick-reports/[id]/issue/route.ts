@@ -1,38 +1,55 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { prisma } from '@/lib/db';
 import { issuePreview } from '@/lib/report-codes';
 import { createReportIssue } from '@/lib/report-issue';
 import { reportProblem, setReportState } from '@/lib/brick-reports';
 
 export const runtime = 'nodejs';
 
-// Problems whose issue is being opened right now: a second press (another tab) must not open a second one
-const opening = new Set<string>();
+/** The draft the operator had on screen when they pressed Create. */
+const reviewedSchema = z.object({ title: z.string(), body: z.string() }).strict();
+/** Long enough for a token renewal, the look through open issues and the create. */
+const LOCK_MS = 120_000;
 
 /**
- * POST /api/admin/brick-reports/:id/issue - the operator approved the draft on screen: opens it in the repository with their own GitHub
- * connection, links it and moves the problem to Working on. The draft is rebuilt here from the problem; nothing in the request is published.
- * `no_github` when their connection can't do it: the page then offers the draft on GitHub and the link box. Super admins only.
+ * POST /api/admin/brick-reports/:id/issue { title, body } - the operator approved the draft on screen: opens it in the repository with
+ * their own GitHub connection, links it and moves the problem to Working on. The draft is rebuilt here from the problem and only that is
+ * published; the request's copy is just compared with it, so `changed` means the counts moved since they read it. `no_github` when their
+ * connection can't do it: the page then offers the draft on GitHub and the link box. `unavailable` when GitHub did not answer clearly.
+ * Super admins only.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
   const { id } = await params;
-  if (opening.has(id)) return NextResponse.json({ error: 'moved' }, { status: 409 });
-  opening.add(id);
+  const reviewed = reviewedSchema.safeParse(await request.json().catch(() => null));
+  if (!reviewed.success) return NextResponse.json({ error: 'Invalid body' }, { status: 400 });
+  const no = (error: string, status = 409, issue?: string) => NextResponse.json({ error, ...(issue ? { issue } : {}) }, { status });
   try {
-    const problem = await reportProblem(id);
-    if (!problem) return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    if (problem.code === null || problem.state !== 'new') return NextResponse.json({ error: 'moved' }, { status: 409 });
-    const issue = await createReportIssue(user.id, issuePreview(problem));
-    if (!issue) return NextResponse.json({ error: 'no_github' }, { status: 409 });
-    if (!(await setReportState(id, 'working', new Date(), { issue }))) return NextResponse.json({ error: 'moved' }, { status: 409 });
-    return NextResponse.json({ issue });
+    return await prisma.$transaction(
+      async (tx) => {
+        // One open at a time per report, across tabs, operators and Orbit processes. Held by the database until this returns.
+        const [{ locked }] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtextextended(${'brick-report-issue:' + id}, 0)) AS locked`;
+        if (!locked) return no('busy');
+        const problem = await reportProblem(id);
+        if (!problem) return no('Not found', 404);
+        if (problem.code === null || problem.state !== 'new') return no('moved');
+        const draft = issuePreview(problem);
+        if (draft.title !== reviewed.data.title || draft.body !== reviewed.data.body) return no('changed');
+        const made = await createReportIssue(user.id, draft, problem.issue);
+        if (made === 'no_github') return no(made);
+        if (made === 'unavailable') return no(made, 503);
+        // Moved meanwhile (closed as not a problem, or its notes taken back): say where the issue is, so it can be closed
+        if (!(await setReportState(id, 'working', new Date(), { issue: made.issue }))) return no('moved', 409, made.issue);
+        return NextResponse.json({ issue: made.issue });
+      },
+      { timeout: LOCK_MS },
+    );
   } catch {
     console.error('[Brick reports] Could not open an issue');
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
-  } finally {
-    opening.delete(id);
   }
 }

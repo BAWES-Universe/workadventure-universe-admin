@@ -15,7 +15,18 @@ import { prisma } from '@/lib/db';
 import { POST as work } from '@/app/api/bricks/reports/work/route';
 import { issuePreview } from '@/lib/report-codes';
 jest.mock('@/lib/github/api', () => ({ gitHubRequest: jest.fn() }));
+// The operator's connection is the real one (none, in these tests) unless a test gives them one
+jest.mock('@/lib/github/connection', () => {
+  const real = jest.requireActual('@/lib/github/connection');
+  return { ...real, existingGitHub: jest.fn(real.existingGitHub) };
+});
+jest.mock('@/lib/github/access', () => {
+  const real = jest.requireActual('@/lib/github/access');
+  return { ...real, tokenForRepo: jest.fn(real.tokenForRepo) };
+});
 import { gitHubRequest } from '@/lib/github/api';
+import { tokenForRepo } from '@/lib/github/access';
+import { existingGitHub } from '@/lib/github/connection';
 import { createBrick } from '@/lib/brick-create';
 import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
 import {
@@ -890,14 +901,14 @@ run('Brick reports', () => {
     mockUser.current = { id: boss, email: 'boss@example.test' };
     const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
     const patch = (body: object) => problemPatch(request('/api/admin/brick-reports/' + problemId, { method: 'PATCH', body }), params({ id: problemId }));
-    const title = issuePreview((await reportProblem(problemId))!).title;
-    const api = jest.mocked(gitHubRequest).mockResolvedValue({ ok: true, status: 200, location: null, data: { html_url: issue, title, state: 'open' } });
+    const { title, body } = issuePreview((await reportProblem(problemId))!);
+    const api = jest.mocked(gitHubRequest).mockResolvedValue({ ok: true, status: 200, location: null, data: { html_url: issue, title, body, state: 'open' } });
     expect((await patch({ state: 'working' })).status).toBe(409);
     expect((await patch({ state: 'working', issue: 'https://example.invalid/1' })).status).toBe(409);
     expect(api).not.toHaveBeenCalled();
     expect((await patch({ state: 'fixed' })).status).toBe(409);
     expect((await patch({ state: 'fixed', release: 'v1.44.3' })).status).toBe(409);
-    api.mockResolvedValueOnce({ ok: true, status: 200, location: null, data: { html_url: issue, title, state: 'open', pull_request: {} } });
+    api.mockResolvedValueOnce({ ok: true, status: 200, location: null, data: { html_url: issue, title, body, state: 'open', pull_request: {} } });
     expect((await patch({ state: 'working', issue })).status).toBe(409);
     expect((await patch({ state: 'working', issue })).status).toBe(200);
     expect((await patch({ state: 'fixed' })).status).toBe(409);
@@ -1014,7 +1025,7 @@ run('Brick reports', () => {
       expect(problem).toMatchObject({ operationKey: `app:${key}`, appName: 'Acme Mail' });
       const draft = issuePreview(problem);
       expect(draft.title + draft.body).not.toContain('Acme');
-      const post = () => openIssue(request(`/api/admin/brick-reports/${problemId}/issue`, { method: 'POST' }), params({ id: problemId }));
+      const post = (reviewed: object = { title: draft.title, body: draft.body }) => openIssue(request(`/api/admin/brick-reports/${problemId}/issue`, { method: 'POST', body: reviewed }), params({ id: problemId }));
       mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
       expect((await post()).status).toBe(403);
       mockUser.current = { id: boss, email: 'boss@example.test' };
@@ -1022,9 +1033,39 @@ run('Brick reports', () => {
       // No GitHub connection: nothing is asked of GitHub
       expect(await (await post()).json()).toEqual({ error: 'no_github' });
       expect(api).not.toHaveBeenCalled();
+
+      jest.mocked(existingGitHub).mockResolvedValue({ id: 'conn' });
+      jest.mocked(tokenForRepo).mockResolvedValue({ status: 'ok', token: 'operator-token' } as never);
+      const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
+      const ok = (data: unknown) => ({ ok: true, status: 200, location: null, data }) as never;
+      // Only what was on screen is published: a draft that reads differently by now is shown again first
+      expect((await post({ title: draft.title })).status).toBe(400);
+      expect(await (await post({ title: draft.title, body: draft.body + 'x' })).json()).toEqual({ error: 'changed' });
+      expect(api).not.toHaveBeenCalled();
+      // Two presses at once open one issue
+      api.mockImplementation((async (_token: string, path: string, init?: { method?: string }) => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return ok(init?.method === 'POST' ? { html_url: issue } : []);
+      }) as never);
+      const both = await Promise.all([post(), post()]);
+      expect(both.map((one) => one.status).sort()).toEqual([200, 409]);
+      expect(api.mock.calls.filter(([, , init]) => init?.method === 'POST')).toHaveLength(1);
+      expect(await reportProblem(problemId)).toMatchObject({ state: 'working', issue });
+      // Closed as not a problem while GitHub was creating it: the answer says where the issue is
+      await setReportState(problemId, 'new');
+      api.mockImplementation((async (_token: string, path: string, init?: { method?: string }) => {
+        if (init?.method === 'POST') await setReportState(problemId, 'not_a_problem');
+        if (path.endsWith('/99999999')) return { ok: false, status: 404, location: null, data: {} };
+        return ok(init?.method === 'POST' ? { html_url: issue } : []);
+      }) as never);
+      const late = await post({ title: draft.title, body: draft.body });
+      expect(late.status).toBe(409);
+      expect(await late.json()).toEqual({ error: 'moved', issue });
     } finally {
       await prisma.appCatalogEntry.deleteMany({ where: { key } });
       api.mockReset();
+      jest.mocked(existingGitHub).mockReset().mockResolvedValue(null);
+      jest.mocked(tokenForRepo).mockReset();
     }
   });
 });

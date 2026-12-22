@@ -50,17 +50,17 @@ const DOING: Record<string, Pair> = {
   other: ['using a tool', 'استخدام أداة'],
 };
 
-/** After "X: " in a headline, and after "and it " in a sentence. */
+/** `short` follows "X: " in a headline; `long` follows "While doing X, " in a sentence and says who did what. */
 const FAILURES: Record<string, { short: Pair; long: Pair }> = {
-  failed: { short: ['failed', 'فشل'], long: ['failed', 'فشل ذلك'] },
-  signed_out: { short: ['needs a new sign-in', 'يلزم تسجيل الدخول من جديد'], long: ['needed a new sign-in', 'لزم تسجيل الدخول من جديد'] },
-  timed_out: { short: ['took too long', 'استغرق وقتًا طويلًا'], long: ['took too long', 'استغرق ذلك وقتًا طويلًا'] },
-  not_allowed: { short: ['not allowed', 'غير مسموح'], long: ['was not allowed', 'لم يكن مسموحًا'] },
-  no_result: { short: ['gave nothing back', 'بلا نتيجة'], long: ['gave nothing back', 'لم ترجع أي نتيجة'] },
-  missing_ability: { short: ['can’t do it yet', 'غير ممكن بعد'], long: ['found it can’t do that yet', 'تبين أنه لا يمكنه ذلك بعد'] },
-  corrected: { short: ['person was unhappy', 'لم يرضَ الشخص'], long: ['was corrected', 'تم تصحيحه'] },
-  idea: { short: ['idea', 'فكرة'], long: ['had an idea', 'كانت لديه فكرة'] },
-  repeated: { short: ['repeated an alert', 'كرر تنبيهًا'], long: ['repeated an alert', 'كرر تنبيهًا'] },
+  failed: { short: ['failed', 'فشل'], long: ['the step failed', 'فشلت الخطوة'] },
+  signed_out: { short: ['needs a new sign-in', 'يلزم تسجيل الدخول من جديد'], long: ['a new sign-in was needed', 'لزم تسجيل الدخول من جديد'] },
+  timed_out: { short: ['took too long', 'استغرق وقتًا طويلًا'], long: ['the step took too long', 'استغرقت الخطوة وقتًا طويلًا'] },
+  not_allowed: { short: ['not allowed', 'غير مسموح'], long: ['the step was not allowed', 'لم تكن الخطوة مسموحة'] },
+  no_result: { short: ['gave nothing back', 'بلا نتيجة'], long: ['the step gave nothing back', 'لم ترجع الخطوة أي نتيجة'] },
+  missing_ability: { short: ['can’t do it yet', 'غير ممكن بعد'], long: ['the Brick found it can’t do that yet', 'تبين أن Brick لا يمكنه ذلك بعد'] },
+  corrected: { short: ['person was unhappy', 'لم يرضَ الشخص'], long: ['the person corrected the Brick', 'صحّح الشخص ما فعله Brick'] },
+  idea: { short: ['idea', 'فكرة'], long: ['the Brick had an idea', 'خطرت لـ Brick فكرة'] },
+  repeated: { short: ['repeated an alert', 'كرر تنبيهًا'], long: ['the Brick repeated an alert', 'كرر Brick تنبيهًا'] },
 };
 
 const AREAS: Record<string, Pair> = {
@@ -151,7 +151,7 @@ export function reportSentence({ code, tool, failure, appName }: WordsOf, ar = f
   const app = appName ?? (ar ? 'أحد التطبيقات' : 'An App');
   if (CODES[code]) return capital(CODES[code].sentence[at].replace('{app}', app));
   const how = (FAILURES[failure] ?? FAILURES.failed).long[at];
-  if (tool === 'app') return ar ? `استخدم Brick ${app} و${how}.` : `The Brick was using ${appName ?? 'an App'} and it ${how}.`;
+  if (tool === 'app') return ar ? `أثناء استخدام ${app}، ${how}.` : `While using ${appName ?? 'an App'}, ${how}.`;
   if (!DOING[tool]) return '';
-  return ar ? `أثناء ${DOING[tool][1]}، ${how}.` : `The Brick was ${DOING[tool][0]} and it ${how}.`;
+  return ar ? `أثناء ${DOING[tool][1]}، ${how}.` : `While ${DOING[tool][0]}, ${how}.`;
 }

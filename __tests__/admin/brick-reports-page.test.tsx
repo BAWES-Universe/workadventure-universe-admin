@@ -237,7 +237,10 @@ describe('one problem', () => {
     fireEvent.click(await screen.findByTestId('brick-report-preview-trigger'));
     fireEvent.click(screen.getByTestId('brick-report-create'));
     await waitFor(() => expect(screen.getByText('Working on')).toBeTruthy());
-    expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1/issue', { method: 'POST' });
+    expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1/issue', expect.objectContaining({ method: 'POST' }));
+    const sent = JSON.parse(fetchMock.mock.calls.find(([url]) => String(url).endsWith('/issue'))![1].body);
+    expect(Object.keys(sent)).toEqual(['title', 'body']);
+    expect(sent.body).toContain('report: p1');
     expect(screen.queryByTestId('brick-report-preview')).toBeNull();
   });
 
@@ -266,5 +269,34 @@ describe('one problem', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'not_a_problem' }) }));
     fireEvent.click(screen.getByText('Back to New'));
     await waitFor(() => expect(screen.getByTestId('brick-report-not-a-problem')).toBeTruthy());
+  });
+
+  it.each([
+    ['unavailable', 503, 'GitHub didn’t answer. Press Create again: it won’t open a second one.'],
+    ['changed', 409, 'The counts changed since you opened the draft. Check it, then press Create again.'],
+  ])('after %s the Create button stays, with what to do', async (error, status, words) => {
+    fetchMock.mockImplementation((url: string) => (url.endsWith('/issue') ? ok({ error }, status) : ok(detail())));
+    render(<BrickReportPage />);
+    fireEvent.click(await screen.findByTestId('brick-report-preview-trigger'));
+    fireEvent.click(screen.getByTestId('brick-report-create'));
+    expect(await screen.findByText(words)).toBeTruthy();
+    expect(screen.getByTestId('brick-report-create')).toBeTruthy();
+    expect(screen.queryByLabelText('Issue link')).toBeNull();
+  });
+
+  it('shows where an issue is that the report could no longer take, and closing the draft brings Create back after the by-hand way', async () => {
+    const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
+    let answer: object = { error: 'no_github' };
+    fetchMock.mockImplementation((url: string) => (url.endsWith('/issue') ? ok(answer, 409) : ok(detail())));
+    render(<BrickReportPage />);
+    const trigger = await screen.findByTestId('brick-report-preview-trigger');
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByTestId('brick-report-create'));
+    await screen.findByLabelText('Issue link');
+    fireEvent.click(trigger);
+    fireEvent.click(trigger);
+    answer = { error: 'moved', issue };
+    fireEvent.click(screen.getByTestId('brick-report-create'));
+    expect((await screen.findByText('Open the issue')).getAttribute('href')).toBe(issue);
   });
 });

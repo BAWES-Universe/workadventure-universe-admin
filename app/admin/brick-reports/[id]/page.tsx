@@ -54,22 +54,39 @@ export default function BrickReportPage() {
   const [copied, setCopied] = useState(false);
   // Their GitHub connection couldn't open it: offer the draft on GitHub and the link box instead
   const [byHand, setByHand] = useState(false);
-  const create = async () => {
+  // What Create found out: the counts moved, GitHub didn't answer, or it opened an issue the report could no longer take
+  const [told, setTold] = useState<{ why: 'changed' | 'unavailable' | 'busy' } | { why: 'unlinked'; issue: string } | null>(null);
+  const togglePreview = (open: boolean) => {
+    setPreview(open);
+    setByHand(false);
+    setTold(null);
+  };
+  const create = async (draft: { title: string; body: string }) => {
     if (moving) return;
     setMoving(true);
     setMoveFailed(false);
+    setTold(null);
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
-      const response = await authenticatedFetch(`/api/admin/brick-reports/${encodeURIComponent(id)}/issue`, { method: 'POST' });
-      if (response.status === 409 && ((await response.json()) as { error?: string }).error === 'no_github') {
-        setByHand(true);
-        return;
+      const response = await authenticatedFetch(`/api/admin/brick-reports/${encodeURIComponent(id)}/issue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: draft.title, body: draft.body }),
+      });
+      if (!response.ok) {
+        const answer = (await response.json().catch(() => ({}))) as { error?: string; issue?: string };
+        if (answer.error === 'no_github') return setByHand(true);
+        if (answer.error === 'unavailable' || answer.error === 'busy') return setTold({ why: answer.error });
+        if (answer.error === 'changed') setTold({ why: 'changed' });
+        else if (answer.issue) setTold({ why: 'unlinked', issue: answer.issue });
+        else setMoveFailed(true);
+        return await load();
       }
-      if (!response.ok) throw new Error('issue');
       setPreview(false);
       await load();
     } catch {
-      setMoveFailed(true);
+      // The answer never came: pressing Create again finds what was opened, if anything was
+      setTold({ why: 'unavailable' });
     } finally {
       setMoving(false);
     }
@@ -116,7 +133,7 @@ export default function BrickReportPage() {
       </section>
       <section className={styles.block}>
         <div className={styles.btns}>
-          {problem.state === 'new' && !earlier && <button type="button" className={`${styles.tab} ${styles.go}`} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => setPreview(!preview)}>{ar ? 'فتح مهمة' : 'Open an issue'}</button>}
+          {problem.state === 'new' && !earlier && <button type="button" className={`${styles.tab} ${styles.go}`} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => togglePreview(!preview)}>{ar ? 'فتح مهمة' : 'Open an issue'}</button>}
           <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => setCopied(true)).catch(() => setMoveFailed(true))}>
             {copied ? ar ? 'تم النسخ' : 'Copied' : ar ? 'نسخ للمساعد' : 'Copy for an agent'}
           </button>
@@ -125,13 +142,17 @@ export default function BrickReportPage() {
           {(problem.state === 'new' || problem.state === 'working') && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-not-a-problem" onClick={() => void move('not_a_problem')}>{states(ar).not_a_problem}</button>}
           {problem.state !== 'new' && <button type="button" disabled={moving} className={styles.tab} onClick={() => void move('new')}>{ar ? 'إعادة إلى جديد' : 'Back to New'}</button>}
         </div>
+        {told?.why === 'changed' && <p role="status">{ar ? 'تغيرت الأعداد منذ فتحت المسودة. راجعها ثم اضغط إنشاء مرة أخرى.' : 'The counts changed since you opened the draft. Check it, then press Create again.'}</p>}
+        {told?.why === 'unavailable' && <p role="alert">{ar ? 'لم يرد GitHub. اضغط إنشاء مرة أخرى: لن تُفتح مهمة ثانية.' : 'GitHub didn’t answer. Press Create again: it won’t open a second one.'}</p>}
+        {told?.why === 'busy' && <p role="status">{ar ? 'المهمة قيد الإنشاء بالفعل. انتظر قليلًا ثم أعد المحاولة.' : 'This issue is already being created. Wait a moment, then try again.'}</p>}
+        {told?.why === 'unlinked' && <p role="alert">{ar ? 'أُنشئت المهمة، لكن حالة البلاغ تغيرت فلم تُربط به: ' : 'The issue was opened, but the report moved meanwhile, so it isn’t linked: '}<a href={told.issue} target="_blank" rel="noreferrer">{ar ? 'فتح المهمة' : 'Open the issue'}</a></p>}
         {preview && problem.state === 'new' && <div className={styles.draft} data-testid="brick-report-preview">
           <span className={styles.note}>{ar ? 'هذا ما سيُنشر على GitHub بالضبط: رموز وأعداد فقط.' : 'This is exactly what gets posted on GitHub. Codes and counts only.'}</span>
           <strong dir="ltr">{draft.title}</strong>
           <pre dir="ltr">{draft.body}</pre>
           {!byHand ? <div className={styles.btns}>
-            <button type="button" disabled={moving} className={`${styles.tab} ${styles.go}`} data-testid="brick-report-create" onClick={() => void create()}>{ar ? 'إنشاء المهمة' : 'Create the issue'}</button>
-            <button type="button" className={styles.tab} onClick={() => setPreview(false)}>{ar ? 'إلغاء' : 'Cancel'}</button>
+            <button type="button" disabled={moving} className={`${styles.tab} ${styles.go}`} data-testid="brick-report-create" onClick={() => void create(draft)}>{ar ? 'إنشاء المهمة' : 'Create the issue'}</button>
+            <button type="button" className={styles.tab} onClick={() => togglePreview(false)}>{ar ? 'إلغاء' : 'Cancel'}</button>
           </div> : <>
             <p role="status">{ar ? 'تعذر إنشاؤها من هنا. افتحها على GitHub ثم الصق رابطها.' : 'Couldn’t create it from here. Open it on GitHub, then paste its link.'}</p>
             <a href={draft.url} target="_blank" rel="noreferrer">{ar ? 'فتح المسودة على GitHub' : 'Open the draft on GitHub'}</a>

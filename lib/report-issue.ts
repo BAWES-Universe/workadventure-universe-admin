@@ -3,38 +3,69 @@ import { gitHubRequest } from './github/api';
 import { existingGitHub } from './github/connection';
 import { REPORT_REPO } from './report-codes';
 
-/** Publication is the operator's explicit approval in the repository. A URL alone proves nothing. */
-export async function verifiedReportIssue(owner: string, url: string, title: string): Promise<boolean> {
-  const prefix = 'https://github.com/' + REPORT_REPO + '/issues/';
-  const number = url.slice(prefix.length);
-  if (!url.startsWith(prefix) || !/^[1-9]\d*$/.test(number)) return false;
+type Listed = { html_url: string; title: string; state: string; body?: string | null; pull_request?: unknown };
+
+const ISSUES = '/repos/' + REPORT_REPO + '/issues';
+const PREFIX = 'https://github.com/' + REPORT_REPO + '/issues/';
+/** Pages of open issues (100 each, pull requests among them) looked through for this report's issue. */
+const PAGES = 10;
+
+/** The report's own issue: open, not a pull request, carrying its mark on a line of its own. A title can be shared or edited; the mark can't. */
+const carries = (issue: Listed, mark: string) => !issue.pull_request && issue.state === 'open' && !!issue.body?.split(/\r?\n/).includes(mark);
+
+const numberOf = (url: string) => {
+  const number = url.slice(PREFIX.length);
+  return url.startsWith(PREFIX) && /^[1-9]\d*$/.test(number) ? number : null;
+};
+
+async function operatorToken(owner: string) {
   const connection = await existingGitHub(owner);
-  const token = connection ? await tokenForRepo(connection.id, REPORT_REPO) : null;
-  const response = await gitHubRequest<{ html_url: string; pull_request?: unknown; title: string; state: string }>(
-    token?.status === 'ok' ? token.token : null, '/repos/' + REPORT_REPO + '/issues/' + number,
-  );
-  return response.ok && !response.data.pull_request && response.data.html_url === url && response.data.state === 'open' && response.data.title === title;
+  return connection ? await tokenForRepo(connection.id, REPORT_REPO) : null;
 }
 
-type Listed = { html_url: string; title: string; body?: string | null; pull_request?: unknown };
+/** Publication is the operator's explicit approval in the repository. A URL alone proves nothing. */
+export async function verifiedReportIssue(owner: string, url: string, mark: string): Promise<boolean> {
+  const number = numberOf(url);
+  if (!number) return false;
+  const token = await operatorToken(owner);
+  const response = await gitHubRequest<Listed>(token?.status === 'ok' ? token.token : null, ISSUES + '/' + number);
+  return response.ok && response.data.html_url === url && carries(response.data, mark);
+}
 
 /**
- * Opens the approved draft with the operator's own GitHub connection, never a bot's. This report's open issue (same title, carrying its
- * mark) is linked instead of opening a second one (a retry after a lost answer finds it), and nothing is created when the list can't be
- * read. Null when it can't be done.
+ * `no_github`: nothing was opened and their connection can't do it, so opening it by hand is safe. `unavailable`: GitHub did not answer
+ * clearly, so it may or may not exist; pressing Create again finds it by its mark and never opens a second.
  */
-export async function createReportIssue(owner: string, { title, body, mark }: { title: string; body: string; mark: string }): Promise<string | null> {
+export type CreatedIssue = { issue: string } | 'no_github' | 'unavailable';
+
+const refused = (answer: { ok: boolean; status: number; rateLimited?: boolean }) =>
+  !answer.ok && answer.status >= 400 && answer.status < 500 && answer.status !== 408 && !answer.rateLimited ? 'no_github' : 'unavailable';
+
+/**
+ * Opens the approved draft with the operator's own GitHub connection, never a bot's. This report's open issue (the one it linked before,
+ * or any carrying its mark) is linked instead of opening a second one, and nothing is created when the open issues can't be read.
+ */
+export async function createReportIssue(owner: string, { title, body, mark }: { title: string; body: string; mark: string }, linked?: string | null): Promise<CreatedIssue> {
   try {
-    const connection = await existingGitHub(owner);
-    const token = connection ? await tokenForRepo(connection.id, REPORT_REPO) : null;
-    if (token?.status !== 'ok') return null;
-    const issues = '/repos/' + REPORT_REPO + '/issues';
-    const listed = await gitHubRequest<Listed[]>(token.token, issues + '?state=open&sort=created&direction=desc&per_page=100');
-    if (!listed.ok || !Array.isArray(listed.data)) return null;
-    const same = listed.data.find((one) => !one.pull_request && one.title === title && one.body?.split(/\r?\n/).includes(mark));
-    const url = same ? same.html_url : await gitHubRequest<Listed>(token.token, issues, { method: 'POST', body: { title, body } }).then((made) => (made.ok ? made.data.html_url : null));
-    return url && url.startsWith('https://github.com/' + REPORT_REPO + '/issues/') ? url : null;
+    const token = await operatorToken(owner);
+    if (token?.status !== 'ok') return token?.status === 'unavailable' ? 'unavailable' : 'no_github';
+    const before = linked ? numberOf(linked) : null;
+    if (before) {
+      const one = await gitHubRequest<Listed>(token.token, ISSUES + '/' + before);
+      if (one.ok && carries(one.data, mark)) return { issue: PREFIX + before };
+      if (!one.ok && one.status !== 404 && one.status !== 410) return refused(one);
+    }
+    for (let page = 1; page <= PAGES; page++) {
+      const listed = await gitHubRequest<Listed[]>(token.token, ISSUES + '?state=open&sort=created&direction=desc&per_page=100&page=' + page);
+      if (!listed.ok || !Array.isArray(listed.data)) return refused(listed);
+      const same = listed.data.find((one) => carries(one, mark));
+      if (same) return numberOf(same.html_url) ? { issue: same.html_url } : 'unavailable';
+      if (listed.data.length < 100) break;
+    }
+    const made = await gitHubRequest<Listed>(token.token, ISSUES, { method: 'POST', body: { title, body } });
+    if (!made.ok) return refused(made);
+    return numberOf(made.data.html_url) ? { issue: made.data.html_url } : 'unavailable';
   } catch {
-    return null;
+    return 'unavailable';
   }
 }
