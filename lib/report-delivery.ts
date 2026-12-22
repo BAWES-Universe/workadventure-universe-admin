@@ -49,10 +49,12 @@ const FIX_PAGES = 20;
  * live (a rollout that was reversed). Nothing here issues a grant, starts a job or looks up a sender from the words of the report.
  */
 export async function claimFixNotice(release: string | undefined, now: Date) {
-  if (!release || !VERSION.test(release)) return null;
+  // A live release is named with its v (v1.44.5): anything else is not one, and gets no notice
+  if (!release || !release.startsWith('v') || !VERSION.test(release)) return null;
   // The release that runs is the fix's, or a later one: a production that jumps from v1.44.3 to v1.44.5 still has the fix entered as v1.44.4.
   // Every page is walked in order of id, so a page of fixes for releases that are not running yet never hides one that is.
   const held: string[] = [];
+  const heldRelease: string[] = [];
   let after: string | undefined;
   for (let page = 0; page < FIX_PAGES; page++) {
     const waiting = await prisma.brickReportProblem.findMany({
@@ -63,7 +65,10 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
     });
     for (const fix of waiting) {
       const has = !!fix.release && VERSION.test(fix.release) && versionAtLeast(release, fix.release);
-      if (has) held.push(fix.id);
+      if (has) {
+        held.push(fix.id);
+        heldRelease.push(fix.release as string);
+      }
       if (has && !fix.liveAt) await prisma.brickReportProblem.updateMany({ where: { id: fix.id, state: 'fixed', release: fix.release, liveAt: null }, data: { liveAt: now } });
       // Marked live by a release that is not the one running now (it was rolled back): not live any more, and no notice goes for it
       if (!has && fix.liveAt) await prisma.brickReportProblem.updateMany({ where: { id: fix.id, state: 'fixed', release: fix.release, liveAt: { not: null } }, data: { liveAt: null } });
@@ -83,7 +88,7 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
       JOIN brick_report_problems p ON p.id = n.problem_id
       JOIN bots b ON b.id = n.bot_id
       JOIN users u ON b.owner_id = u.id
-      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND p.release IS NOT NULL AND p.id = ANY(${held}::text[])
+      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND p.release IS NOT NULL AND (p.id, p.release) IN (SELECT * FROM unnest(${held}::text[], ${heldRelease}::text[]))
         AND n.delivered_at IS NOT NULL AND n.taken_back_at IS NULL
         AND b.deleted_at IS NULL AND b.gone_at IS NULL AND u.matrix_chat_id IS NOT NULL
         AND n.owner_hash = encode(sha256(convert_to(u.id,'UTF8')), 'hex')

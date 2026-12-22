@@ -7,7 +7,7 @@ type Listed = { html_url: string; title: string; state: string; body?: string | 
 
 const ISSUES = '/repos/' + REPORT_REPO + '/issues';
 const PREFIX = 'https://github.com/' + REPORT_REPO + '/issues/';
-/** Pages of open issues (100 each, pull requests among them) looked through for this report's issue. */
+/** Pages of open issues (100 each, pull requests among them) looked through for this report's issue. Only those touched since the report's case began. */
 const PAGES = 10;
 
 /** The report's own issue: open, not a pull request, carrying its mark on a line of its own. A title can be shared or edited; the mark can't. */
@@ -41,11 +41,22 @@ export type CreatedIssue = { issue: string } | 'no_github' | 'unavailable';
 const refused = (answer: { ok: boolean; status: number; rateLimited?: boolean }) =>
   !answer.ok && answer.status >= 400 && answer.status < 500 && answer.status !== 408 && !answer.rateLimited ? 'no_github' : 'unavailable';
 
+/** When to look from and when to give up: `since` is the case's first report, `until` the latest moment a request may still start. */
+export type Search = { since?: string; until?: number };
+
 /**
  * Opens the approved draft with the operator's own GitHub connection, never a bot's. This report's open issue (the one it linked before,
- * or any carrying its mark) is linked instead of opening a second one, and nothing is created when the open issues can't be read.
+ * or any carrying its mark) is linked instead of opening a second one, and nothing is created when the open issues can't all be read.
  */
-export async function createReportIssue(owner: string, { title, body, mark }: { title: string; body: string; mark: string }, linked?: string | null): Promise<CreatedIssue> {
+export async function createReportIssue(
+  owner: string,
+  { title, body, mark }: { title: string; body: string; mark: string },
+  linked?: string | null,
+  { since, until = Infinity }: Search = {},
+): Promise<CreatedIssue> {
+  // A day earlier, for a clock that differs from GitHub's
+  const from = since ? '&since=' + encodeURIComponent(new Date(new Date(since).getTime() - 24 * 60 * 60 * 1000).toISOString()) : '';
+  const late = () => Date.now() > until;
   try {
     const token = await operatorToken(owner);
     if (token?.status !== 'ok') return token?.status === 'unavailable' ? 'unavailable' : 'no_github';
@@ -55,13 +66,17 @@ export async function createReportIssue(owner: string, { title, body, mark }: { 
       if (one.ok && carries(one.data, mark)) return { issue: PREFIX + before };
       if (!one.ok && one.status !== 404 && one.status !== 410) return refused(one);
     }
-    for (let page = 1; page <= PAGES; page++) {
-      const listed = await gitHubRequest<Listed[]>(token.token, ISSUES + '?state=open&sort=created&direction=desc&per_page=100&page=' + page);
+    let all = false;
+    for (let page = 1; page <= PAGES && !all; page++) {
+      if (late()) return 'unavailable';
+      const listed = await gitHubRequest<Listed[]>(token.token, ISSUES + '?state=open&sort=created&direction=desc&per_page=100&page=' + page + from);
       if (!listed.ok || !Array.isArray(listed.data)) return refused(listed);
       const same = listed.data.find((one) => carries(one, mark));
       if (same) return numberOf(same.html_url) ? { issue: same.html_url } : 'unavailable';
-      if (listed.data.length < 100) break;
+      all = listed.data.length < 100;
     }
+    // Not all of them seen: it may be there, so nothing is opened
+    if (!all || late()) return 'unavailable';
     const made = await gitHubRequest<Listed>(token.token, ISSUES, { method: 'POST', body: { title, body } });
     if (!made.ok) return refused(made);
     return numberOf(made.data.html_url) ? { issue: made.data.html_url } : 'unavailable';

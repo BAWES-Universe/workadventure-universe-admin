@@ -806,6 +806,8 @@ run('Brick reports', () => {
     lostReceipt = false;
     expect(await reportProblem(problem)).toMatchObject({ state: 'fixed', times: 2, cameBack: false });
     await takeBackReportNote(pending.json.id as string, pending.json.takeBackKey as string);
+    // A release named without its v is not a live release
+    expect((await call({ ...claim, release: '1.44.5' })).notice).toBeNull();
     expect((await call({ ...claim, release: 'v1.44.3' })).notice).toBeNull();
     // Production jumped over the fix's own release: a later one has the fix, so the notices go
     const live = { ...claim, release: 'v1.44.5' };
@@ -955,6 +957,7 @@ run('Brick reports', () => {
     const sent = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'start_expired' }));
     const problemId = await problemOf(sent.json.id);
     await expect(prisma.brickReportProblem.update({ where: { id: problemId }, data: { state: 'fixed' } })).rejects.toThrow();
+    await expect(prisma.brickReportProblem.update({ where: { id: problemId }, data: { state: 'working' } })).rejects.toThrow();
     await expect(prisma.$executeRaw`UPDATE brick_report_problems SET state = 'fixed', issue = 'x' WHERE id = ${problemId}`).rejects.toThrow();
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new' });
     // An earlier case (no code) keeps moving by state alone
@@ -964,7 +967,7 @@ run('Brick reports', () => {
     expect(await reportProblem(earlierId)).toMatchObject({ state: 'fixed' });
   });
 
-  it('a note an older Orbit confirmed after the fix brings the fixed problem back the next time it is read; one delivered before the fix does not', async () => {
+  it('a note an older Orbit confirmed after the fix brings the fixed problem back at once; one delivered before the fix does not', async () => {
     const [brick] = await freshPair();
     const sent = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'stale_job' }));
     const problemId = await problemOf(sent.json.id);
@@ -973,13 +976,15 @@ run('Brick reports', () => {
     // Read after the fix: the note was delivered before it, so nothing comes back
     expect((await reportNoteStatus(sent.json.id as string, sent.json.takeBackKey as string)).state).toBe('live');
     expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
+    // An older Orbit finds a case without its code: its report never joins this one
+    await expect(prisma.$executeRaw`
+      INSERT INTO brick_report_notes (id, problem_id, kind, area, operation, failure, title, take_back_hash, take_back_sealed)
+      SELECT md5(id), problem_id, kind, area, operation, failure, title, md5(take_back_hash), take_back_sealed FROM brick_report_notes WHERE id = ${sent.json.id as string}`).rejects.toThrow(/cannot join a coded case/);
     // The new note arrives (this Orbit keeps it) and the older Orbit confirms its receipt: it stamps the delivery and nothing else
     lostReceipt = true;
     const late = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'stale_job' }));
     lostReceipt = false;
     await prisma.brickReportNote.update({ where: { id: late.json.id as string }, data: { deliveredAt: new Date(Date.now() + 5) } });
-    expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
-    expect((await reportNoteStatus(late.json.id as string, late.json.takeBackKey as string)).state).toBe('live');
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
     // Taking that note back puts it back to Fixed, as for any note that reopened it
     await takeBackReportNote(late.json.id as string, late.json.takeBackKey as string);

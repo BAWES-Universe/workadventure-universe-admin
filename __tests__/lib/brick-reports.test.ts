@@ -159,6 +159,8 @@ describe('report sentences', () => {
   it('say who did what, for any way a step can fail', () => {
     const words = { code: 'unknown', area: 'apps', appName: 'Gmail' };
     expect(reportSentence({ ...words, tool: 'app', failure: 'idea' })).toBe('While using Gmail, the Brick had an idea.');
+    // An App's name is put in as it is written, whatever signs it holds
+    expect(reportSentence({ ...words, code: 'app_http_400', tool: 'app', failure: 'failed', appName: 'Price $$ $&' })).toContain('Price $$ $&');
     expect(reportSentence({ ...words, tool: 'app', failure: 'corrected' })).toBe('While using Gmail, the person corrected the Brick.');
     expect(reportSentence({ ...words, tool: 'read_page', failure: 'timed_out' })).toBe('While reading a web page, the step took too long.');
   });

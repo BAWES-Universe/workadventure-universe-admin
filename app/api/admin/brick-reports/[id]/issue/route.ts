@@ -13,6 +13,8 @@ export const runtime = 'nodejs';
 const reviewedSchema = z.object({ title: z.string(), body: z.string() }).strict();
 /** Long enough for a token renewal, the look through open issues and the create. */
 const LOCK_MS = 120_000;
+/** No GitHub request starts after this, so the last one ends (GITHUB_TIMEOUT_MS) while the lock is still held. */
+const GITHUB_MS = 80_000;
 
 /**
  * POST /api/admin/brick-reports/:id/issue { title, body } - the operator approved the draft on screen: opens it in the repository with
@@ -39,11 +41,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         if (problem.code === null || problem.state !== 'new') return no('moved');
         const draft = issuePreview(problem);
         if (draft.title !== reviewed.data.title || draft.body !== reviewed.data.body) return no('changed');
-        const made = await createReportIssue(user.id, draft, problem.issue);
+        const made = await createReportIssue(user.id, draft, problem.issue, { since: problem.firstSeenAt, until: Date.now() + GITHUB_MS });
         if (made === 'no_github') return no(made);
         if (made === 'unavailable') return no(made, 503);
         // Moved meanwhile (closed as not a problem, or its notes taken back): say where the issue is, so it can be closed
-        if (!(await setReportState(id, 'working', new Date(), { issue: made.issue }))) return no('moved', 409, made.issue);
+        // The issue is public by now: whatever stops the link, the answer carries its address
+        const linked = await setReportState(id, 'working', new Date(), { issue: made.issue }).catch(() => false);
+        if (!linked) return no('moved', 409, made.issue);
         return NextResponse.json({ issue: made.issue });
       },
       { timeout: LOCK_MS },
