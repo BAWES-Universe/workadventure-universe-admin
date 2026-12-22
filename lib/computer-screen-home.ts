@@ -14,6 +14,7 @@ import { cleanStepLabel } from '@/lib/computer-redact';
 import { getComputerProvider } from '@/lib/computer-provider';
 import { BRICK_SHAPE } from '@/lib/agent37/rates';
 import { HOME_STATUS_FILE, HOME_STATUS_FOLDER } from '@/lib/agent37/home-page';
+import { LANGUAGE_KEY } from '@/lib/user-preferences';
 
 export type HomeState = 'ready' | 'working' | 'waiting' | 'done';
 
@@ -31,6 +32,8 @@ export interface HomeStatus {
   spec: { cpu: number; memoryGb: number; diskGb: number } | null;
   /** When this was written, in seconds. */
   at: number;
+  /** Set when the Brick's owner plays in Arabic: the page then reads right to left. Every other language reads the page in English. */
+  lang?: 'ar';
 }
 
 const NAME_MAX = 40;
@@ -45,6 +48,19 @@ const WAITING_WORDS: Record<string, string> = {
   submit: 'Waiting for you to submit',
   answer: 'Waiting for your answer',
 };
+
+const WAITING_WORDS_AR: Record<string, string> = {
+  details: 'بانتظار بياناتك',
+  signin: 'بانتظار أن تسجّل الدخول',
+  upload: 'بانتظار أن ترفع الملف',
+  pay: 'بانتظار أن تدفع',
+  submit: 'بانتظار أن ترسل',
+  answer: 'بانتظار ردك',
+};
+
+/** What a waiting job waits for, in the page's language. */
+const waitingLine = (waitingFor: string | null, arabic: boolean): string =>
+  arabic ? (WAITING_WORDS_AR[waitingFor ?? ''] ?? 'بانتظارك') : (WAITING_WORDS[waitingFor ?? ''] ?? 'Waiting for you');
 
 const clip = (text: string | null | undefined, max: number): string | null => {
   const one = (text ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -64,18 +80,20 @@ export interface HomeJob {
 }
 
 /** The step line while a job works: the cleaned step it reported, with where it is in the task when it said how many there are. Null when it has said nothing. */
-function stepLine(job: HomeJob): string | null {
+function stepLine(job: HomeJob, arabic: boolean): string | null {
   const label = cleanStepLabel(job.stepLabel);
   if (!label) return null;
-  const where = job.stepTotal && job.stepDone > 0 ? ` · step ${Math.min(job.stepDone, job.stepTotal)} of ${job.stepTotal}` : '';
-  return `${label}${where}`;
+  if (!job.stepTotal || job.stepDone <= 0) return label;
+  const done = Math.min(job.stepDone, job.stepTotal);
+  return `${label} · ${arabic ? `الخطوة ${done} من ${job.stepTotal}` : `step ${done} of ${job.stepTotal}`}`;
 }
 
 /** The status for a Brick: the job that holds its computer (working or waiting), else the one that just finished well, else Ready. Pure: the caller reads the rows. */
-export function homeStatusOf(input: { name: string | null; holding: HomeJob | null; last: HomeJob | null; now?: Date }): HomeStatus {
+export function homeStatusOf(input: { name: string | null; holding: HomeJob | null; last: HomeJob | null; now?: Date; language?: unknown }): HomeStatus {
   const now = input.now ?? new Date();
   const spec = { cpu: BRICK_SHAPE.cpu, memoryGb: BRICK_SHAPE.memory, diskGb: BRICK_SHAPE.disk };
-  const base = { name: clip(input.name, NAME_MAX), spec, at: Math.floor(now.getTime() / 1000) };
+  const arabic = typeof input.language === 'string' && /^ar(-|$)/i.test(input.language);
+  const base = { name: clip(input.name, NAME_MAX), spec, at: Math.floor(now.getTime() / 1000), ...(arabic ? { lang: 'ar' as const } : {}) };
   const job = input.holding;
   if (job && (job.status === 'running' || job.status === 'waiting')) {
     const waiting = job.status === 'waiting';
@@ -83,7 +101,7 @@ export function homeStatusOf(input: { name: string | null; holding: HomeJob | nu
       ...base,
       state: waiting ? 'waiting' : 'working',
       title: clip(job.title, TITLE_MAX),
-      step: waiting ? (WAITING_WORDS[job.waitingFor ?? ''] ?? 'Waiting for you') : clip(stepLine(job), STEP_MAX),
+      step: waiting ? waitingLine(job.waitingFor, arabic) : clip(stepLine(job, arabic), STEP_MAX),
       since: !waiting && job.startedAt ? Math.floor(job.startedAt.getTime() / 1000) : null,
     };
   }
@@ -277,6 +295,16 @@ export function showAfterHandsChanged(botId: string): void {
   void showOnScreen(botId, pendingFinal.delete(botId) ? { final: true } : {});
 }
 
+/** The person changed their language: the Home page of each of their computers that is awake is written again. Never throws. */
+export async function showOwnersScreens(ownerId: string): Promise<void> {
+  try {
+    const awake = await prisma.brickComputer.findMany({ where: { machine: 'working', bot: { ownerId } }, select: { botId: true } });
+    for (const one of awake) await showOnScreen(one.botId);
+  } catch (error) {
+    console.error('[Computer] Could not update a person’s Home pages:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 /** `showOnScreen` for the Brick a job belongs to. */
 export async function showJobOnScreen(jobId: string, options: ShowOptions = {}): Promise<boolean> {
   try {
@@ -298,13 +326,13 @@ async function writeOnce(botId: string, final: boolean): Promise<boolean> {
   // Not while the machine is changing hands: the take over and the hand back run the fence, and a command of ours that overlapped a try would be stopped or counted as left running (the same rule as the keep-awake no-op)
   if (row.controlState === 'fencing' || row.controlState === 'returning') return false;
   const [bot, holding] = await Promise.all([
-    prisma.bot.findUnique({ where: { id: botId }, select: { name: true } }),
+    prisma.bot.findUnique({ where: { id: botId }, select: { name: true, owner: { select: { preferences: { where: { key: LANGUAGE_KEY }, select: { value: true } } } } } }),
     prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: jobSelect }),
   ]);
   // Nobody holds the machine: only the clean-up that closes the last job out writes then (it is already on the machine)
   if (!holding && !final) return false;
   const last = holding ? null : await prisma.computerJob.findFirst({ where: { botId, endedAt: { not: null } }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], select: jobSelect });
-  const status = homeStatusOf({ name: bot?.name ?? null, holding, last });
+  const status = homeStatusOf({ name: bot?.name ?? null, holding, last, language: bot?.owner?.preferences[0]?.value });
   // The take-over fence may have started while the rows were read (it waits for a write that runs at most so long): a command begun now would overlap its tries
   if (held.has(botId)) return false;
   const done = await provider.exec(row.providerRef, homeWriteCommand(status), { timeoutMs: WRITE_TIMEOUT_MS });

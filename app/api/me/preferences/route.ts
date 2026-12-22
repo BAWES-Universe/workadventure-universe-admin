@@ -4,11 +4,13 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import {
+  LANGUAGE_KEY,
   PREFERENCE_VALUE_MAX_BYTES,
   isAllowedPreferenceKey,
   isAllowedPreferenceValue,
   preferenceValueSize,
 } from '@/lib/user-preferences';
+import { showOwnersScreens } from '@/lib/computer-screen-home';
 
 export const runtime = 'nodejs';
 
@@ -78,6 +80,8 @@ export async function PUT(request: NextRequest) {
       update: { value: jsonValue },
       select: { key: true, value: true, updatedAt: true },
     });
+    // A computer that is awake shows the new language now, not only at its next job. Not waited for: the save is done
+    if (key === LANGUAGE_KEY) void showOwnersScreens(user.id);
     return respond(request, saved);
   } catch (error) {
     console.error('[Preferences] Write failed:', error);

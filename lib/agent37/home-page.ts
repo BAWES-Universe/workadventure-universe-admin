@@ -85,6 +85,13 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
   .search { display: flex; gap: 0; flex: 1; } .search input { flex: 1; min-width: 0; font: inherit; font-size: 28px; color: #fff; background: transparent; border: 0; outline: 0; }
   .search input::placeholder { color: rgba(255,255,255,.78); font-weight: 700; }
   footer { font-size: 22px; color: rgba(255,255,255,.45); display: flex; justify-content: space-between; }
+  /* Arabic letters are taller: tighter lines keep the privacy line on screen, and the search box keeps room for the dots under its letters */
+  html[lang="ar"] body { line-height: 1.3; padding-top: 32px; padding-bottom: 20px; gap: 22px; }
+  html[lang="ar"] h1 { line-height: 1.45; }
+  html[lang="ar"] .title { line-height: 1.5; letter-spacing: 0; padding-bottom: .15em; }
+  html[lang="ar"] .now { padding-block: 20px; gap: 14px; }
+  html[lang="ar"] .tile { padding-block: 18px; }
+  html[lang="ar"] .search input { height: 1.9em; }
 </style>
 </head>
 <body class="ready">

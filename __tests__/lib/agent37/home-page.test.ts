@@ -23,6 +23,11 @@ describe('what the image holds for the Home page', () => {
     expect(imageFiles().find((entry) => entry.name === 'universe-policy.json')).toMatchObject({ mode: 0o644, text: HOME_POLICY });
   });
 
+  it('has a font for Arabic, which the page names', () => {
+    expect(DOCKERFILE).toMatch(/apt-get install -y --no-install-recommends .*\bfonts-noto-core\b/);
+    expect(HOME_PAGE).toContain('"Noto Sans Arabic"');
+  });
+
   it('makes the start page, the Home button and new tabs open the Home page', () => {
     const policy = JSON.parse(HOME_POLICY);
     expect(policy.HomepageLocation).toBe(HOME_PAGE_URL);
@@ -195,6 +200,16 @@ describe('the Home page itself', () => {
     expect(page.dom.window.document.documentElement.dir).toBe('rtl');
     expect(page.dom.window.document.documentElement.lang).toBe('ar');
     expect(page.text('state')).toBe('يعمل');
+    page.dom.window.close();
+  });
+
+  it('turns right to left for the status Orbit writes for someone who plays in Arabic', async () => {
+    const at = Math.floor(Date.now() / 1000);
+    const page = await open(homeStatusFile({ state: 'waiting', name: 'Brick', title: 'حجز موعد', step: 'بانتظار أن تسجّل الدخول', since: null, spec: null, at, lang: 'ar' }));
+    expect(page.dom.window.document.documentElement.dir).toBe('rtl');
+    expect(page.text('name')).toBe('كمبيوتر Brick');
+    expect(page.text('state')).toBe('بانتظارك');
+    expect(page.text('step')).toBe('بانتظار أن تسجّل الدخول');
     page.dom.window.close();
   });
 
