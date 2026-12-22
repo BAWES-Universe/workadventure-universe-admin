@@ -112,6 +112,12 @@ export function messageLine(notification: GatewayNotification, previews: boolean
  * mock t-3-lock). The bot server sets it on those messages only, never on an answer in a chat the person is in.
  */
 export const OWN_INITIATIVE_KEY = 'net.bawes.universe.alone';
+/**
+ * What a Brick's words in a call wait on: the person's OK, for this (game #2004, mock l-5). The bot server sets it only on
+ * the answer it said in a live call after putting an approval card into the chat.
+ */
+export const CALL_ASK_KEY = 'net.bawes.universe.call_ask';
+const CALL_STAYS_ON = 'The call stays on while you look.';
 /** The news line that fills the title of the push: longer than this and the message is shown the ordinary way. */
 const HEADLINE_LENGTH = 70;
 
@@ -166,6 +172,13 @@ export function pushText(
 ): { title: string; body: string } {
   const ordinary = { title: senderName, body: messageLine(notification, previews, senderName) };
   const content = notification.content;
+  const waitsFor = ourBot && previews && notification.type === 'm.room.message' ? plainWords(text(content?.[CALL_ASK_KEY]) ?? '') : '';
+  if (waitsFor) {
+    // The last sentence always fits: what is asked is cut instead
+    const room = PREVIEW_LENGTH - CALL_STAYS_ON.length - 2;
+    const asked = waitsFor.length > room ? `${waitsFor.slice(0, room - 1)}…` : waitsFor.replace(/\.$/, '');
+    return { title: `${senderName} needs your OK`, body: `${asked}${asked.endsWith('…') ? '' : '.'} ${CALL_STAYS_ON}` };
+  }
   if (!ourBot || !previews || notification.type !== 'm.room.message' || content?.msgtype === undefined || content[OWN_INITIATIVE_KEY] !== true) return ordinary;
   if (content.msgtype !== 'm.text' && content.msgtype !== 'm.notice') return ordinary;
   const words = plainWords(text(content.body) ?? '');
