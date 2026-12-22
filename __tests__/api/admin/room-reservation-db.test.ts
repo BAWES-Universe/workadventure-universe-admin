@@ -1,14 +1,59 @@
 import { randomUUID } from 'node:crypto';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '@prisma/client';
+import { NextRequest } from 'next/server';
+import { GET as visit } from '@/app/api/map/route';
 import { reserveRoomAddress } from '@/lib/room-wam';
+
+// Use one disposable connection pool for the fixtures and both route requests.
+const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
+jest.mock('@/lib/db', () => ({ get prisma() { return prisma; } }));
+jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn() }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
 run('room address reservations on PostgreSQL', () => {
-  const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
   afterEach(() => jest.restoreAllMocks());
   afterAll(async () => prisma.$disconnect());
+
+  it('opens both simultaneous visits when the second records the same existing file', async () => {
+    const storage = 'https://storage.example.test';
+    const play = 'https://play.example.test';
+    jest.replaceProperty(process, 'env', {
+      ...process.env, PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: 'test',
+      PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
+    });
+    const owner = await prisma.user.create({ data: { uuid: randomUUID(), name: 'Visit test' } });
+    try {
+      const universe = await prisma.universe.create({ data: { name: 'Test', slug: randomUUID(), ownerId: owner.id } });
+      const world = await prisma.world.create({ data: { name: 'Office', slug: 'office', universeId: universe.id } });
+      const path = `${universe.slug}/office/lounge`;
+      const wamUrl = `${storage}/play.example.test/${path}/map.wam`;
+      const room = await prisma.room.create({ data: {
+        name: 'Lounge', slug: 'lounge', worldId: world.id, mapUrl: play + '/office.tmj',
+        wamUrl: wamUrl.replace(storage, 'https://old.example.test'),
+      } });
+      // Hold the first response until both requests have read the old link.
+      let release!: () => void;
+      const both = new Promise<void>(resolve => { release = resolve; });
+      let reads = 0;
+      jest.spyOn(global, 'fetch').mockImplementation(async () => {
+        if (++reads === 2) release();
+        await both;
+        return Response.json({ maps: { [wamUrl.slice(storage.length + 1)]: {} } });
+      });
+      const open = () => visit(new NextRequest(`${play}/api/map?playUri=${play}/@/${path}`, {
+        headers: { authorization: `Bearer ${process.env.ADMIN_API_TOKEN}` },
+      }));
+      const responses = await Promise.all([open(), open()]);
+      expect(responses.map(r => r.status)).toEqual([200, 200]);
+      for (const response of responses) expect((await response.json()).wamUrl).toBe(wamUrl);
+      expect((await prisma.room.findUniqueOrThrow({ where: { id: room.id } })).wamUrl).toBe(wamUrl);
+      expect(jest.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET']);
+    } finally {
+      await prisma.user.delete({ where: { id: owner.id } });
+    }
+  });
 
   it('rolls back the inserted room if the world was renamed after reading its address', async () => {
     jest.replaceProperty(process, 'env', {

@@ -107,13 +107,15 @@ describe('room WAM storage requests', () => {
   it('repairs a missing historical link on details reload without writing any file', async () => {
     const missing = wamUrl.replace('/play.', '/retired.');
     (prisma.room.findUnique as jest.Mock).mockResolvedValue({ ...room, wamUrl: missing });
-    jest.mocked(fetch).mockResolvedValueOnce(Response.json({ maps: {} }))
-      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    jest.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 404 }));
     const response = await details(new NextRequest(address), params);
     expect((await response.json()).wamUrl).toBe(wamUrl);
     expect(fetch).toHaveBeenCalledWith(missing, expect.objectContaining({ method: 'HEAD' }));
     expect(fetch).toHaveBeenCalledWith(wamUrl, expect.objectContaining({ method: 'HEAD' }));
-    expect(prisma.room.update).toHaveBeenCalledWith({ where: { id: room.id, worldId: room.worldId, slug: room.slug, mapUrl, wamUrl: missing }, data: { wamUrl } });
+    expect(prisma.room.update).toHaveBeenCalledWith({
+      where: { id: room.id, worldId: room.worldId, slug: room.slug, mapUrl, OR: [{ wamUrl: missing }, { wamUrl }] },
+      data: { wamUrl },
+    });
     expect(writes).toEqual([]);
   });
 
@@ -208,7 +210,7 @@ describe('room WAM storage requests', () => {
 
   it('refuses to restore an obsolete link when a switch commits during discovery', async () => {
     (prisma.room.update as jest.Mock).mockImplementationOnce(async ({ where }) => {
-      if (where.wamUrl === room.wamUrl && where.mapUrl === mapUrl) {
+      if (where.mapUrl === mapUrl && where.OR.every((link: { wamUrl: string | null }) => link.wamUrl !== 'new-file')) {
         throw Object.assign(new Error('Binding changed'), { code: 'P2025' });
       }
       return room;

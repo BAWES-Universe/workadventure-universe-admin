@@ -3,8 +3,8 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { createWamFile, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
-import { findRoomWam, roomBinding, roomWamAddresses } from '@/lib/room-wam';
+import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
+import { discoveryBinding, findRoomWam, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
@@ -206,7 +206,10 @@ export async function GET(request: NextRequest) {
       let wamUrl: string | undefined = undefined;
       
       // Only proceed with WAM creation if map-storage is configured
-      if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
+      if (![universeSlug, worldSlug, roomSlug].every(validWamSegment)) {
+        // Older parent slugs can be valid room names but invalid storage keys.
+        console.warn('Opening the base map because the room address is unsupported by map-storage', roomData.id);
+      } else if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
         const addresses = roomWamAddresses(
           publicMapStorageUrl, new URL(playUrl).hostname, universeSlug, worldSlug, roomSlug, roomData.wamUrl
         );
@@ -223,7 +226,7 @@ export async function GET(request: NextRequest) {
           }
           if (existing && roomData.wamUrl !== wamUrl) {
             await prisma.room.update({
-              where: roomBinding(roomData),
+              where: discoveryBinding(roomData, existing.url),
               data: { wamUrl },
             });
           }

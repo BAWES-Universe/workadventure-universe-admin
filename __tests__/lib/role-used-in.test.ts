@@ -16,6 +16,7 @@ jest.mock('@/lib/db', () => ({
 
 import { areasLockedTo, computeUsedIn, MAX_MAPS_READ } from '@/lib/role-used-in';
 import { fromKeys } from '@/lib/permissions';
+import { findRoomWam, roomWamAddresses } from '@/lib/room-wam';
 
 const wam = (properties: unknown[], name: string | null = 'Finance desk') => ({ areas: [{ name, properties }] });
 const locked = (readTags: string[], writeTags: string[], extra: object = {}) => ({ type: 'restrictedRightsPropertyData', readTags, writeTags, ...extra });
@@ -158,6 +159,30 @@ describe('computeUsedIn', () => {
         domain => 'https://maps.example.test/' + domain + '/u/hq/lobby/map.wam'
       ));
       expect(new Set(fetcher.mock.calls.map(([, init]) => init.signal)).size).toBe(1);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('reports the same file a visitor opens when the list still names a missing preferred key', async () => {
+    const storage = 'https://maps.example.test';
+    const preferred = 'alias/u/hq/lobby/map.wam';
+    const alternate = storage + '/d/u/hq/lobby/map.wam';
+    const stored = storage + '/' + preferred;
+    roomFindMany.mockResolvedValue([room('lobby', 'Lobby', 'hq', true, stored)]);
+    jest.replaceProperty(process, 'env', { ...process.env, PLAY_URL: 'https://d' });
+    jest.spyOn(global, 'fetch').mockImplementation(async url => {
+      if (url === storage + '/maps') return Response.json({ maps: { [preferred]: {} } });
+      if (url === alternate) return Response.json(wam([locked(['accountant'], [])]));
+      return new Response(null, { status: 404 });
+    });
+    try {
+      const addresses = roomWamAddresses(storage, 'd', 'u', 'hq', 'lobby', stored);
+      const opened = await findRoomWam(storage, 'test', addresses);
+      const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER });
+      expect(opened?.url).toBe(alternate);
+      expect(fetch).toHaveBeenCalledWith(stored, expect.objectContaining({ method: 'HEAD' }));
+      expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [{ areaName: 'Finance desk' }] });
     } finally {
       jest.restoreAllMocks();
     }

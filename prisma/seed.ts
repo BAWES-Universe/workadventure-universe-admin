@@ -3,7 +3,7 @@ import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import 'dotenv/config';
 import { createWamFile } from '../lib/map-storage';
-import { findRoomWam, reserveRoomAddress, RoomAddressError, roomBinding, roomWamAddresses } from '../lib/room-wam';
+import { discoveryBinding, findRoomWam, reserveRoomAddress, RoomAddressError, roomWamAddresses } from '../lib/room-wam';
 
 // Ensure DATABASE_URL is set
 if (!process.env.DATABASE_URL) {
@@ -149,6 +149,18 @@ async function seedDefaultRoom(): Promise<boolean> {
       data: { mapUrl: defaultMapUrl },
     });
     if (updated.count) console.log('✓ Updated default room with map:', defaultMapUrl);
+    // Another seed or an editor may have selected the map first. Discover against
+    // the current selection only while this is still the default room.
+    room = await prisma.room.findUnique({
+      where: {
+        id: room.id, worldId: world.id, slug: 'default',
+        world: { slug: 'default', universe: { slug: 'default' } },
+      },
+    });
+    if (!room?.mapUrl) {
+      console.warn('Skipping storage setup because the default room changed.');
+      return false;
+    }
   } else {
     console.log('✓ Default room already exists');
   }
@@ -175,7 +187,7 @@ async function seedDefaultRoom(): Promise<boolean> {
       } else {
         // WAM exists, update room with the URL
         await prisma.room.update({
-          where: roomBinding(room),
+          where: discoveryBinding(room, existing.url),
           data: { wamUrl: existing.url },
         });
         console.log('✓ WAM file already exists in map-storage, updated room with URL');

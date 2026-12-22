@@ -2,9 +2,18 @@ import type { Prisma, PrismaClient, Room } from '@prisma/client';
 import { lockRoomParents, checkWamExistsDirect, getWamPath, getWamUrl, safeWamExists, validWamSegment } from './map-storage';
 
 // A switch or another discovery may have selected a different file while this read was in flight.
-export function roomBinding(room: Pick<Room, 'id' | 'worldId' | 'slug' | 'wamUrl' | 'mapUrl'>) {
+type RoomBinding = Pick<Room, 'id' | 'worldId' | 'slug' | 'wamUrl' | 'mapUrl'>;
+
+export function roomBinding(room: RoomBinding) {
   const { id, worldId, slug, wamUrl, mapUrl } = room;
   return { id, worldId, slug, wamUrl, mapUrl };
+}
+
+// Concurrent visits may discover the same file. Only discovery can accept that exact
+// result in addition to the original link. A switch repair still needs the original binding.
+export function discoveryBinding(room: RoomBinding, target: string) {
+  const { wamUrl, ...selection } = roomBinding(room);
+  return { ...selection, OR: [{ wamUrl }, { wamUrl: target }] };
 }
 
 // Preserve the old file key, never its origin. Only take the stored host segment when
@@ -32,9 +41,11 @@ export function roomWamAddresses(
 }
 
 export async function findRoomWam(storage: string, token: string, addresses: ReturnType<typeof roomWamAddresses>) {
+  // A stale list entry must not select a different host from the role inventory's direct reads.
+  const exists = addresses.length > 1 ? checkWamExistsDirect : safeWamExists;
   for (const address of addresses) {
     // An alternate is considered only after the preceding address returned a direct 404.
-    if (await safeWamExists(storage, address.path, token)) return address;
+    if (await exists(storage, address.path, token)) return address;
   }
 }
 

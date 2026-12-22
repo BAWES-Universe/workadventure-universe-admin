@@ -52,6 +52,29 @@ it('keeps visits via aliases, new rooms and map switches on the public play host
   expect(fetch).toHaveBeenCalledWith(canonical, expect.objectContaining({ method: 'PATCH' }));
 });
 
+it('opens the base map without a storage lookup for a legacy parent slug containing consecutive dots', async () => {
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  (prisma.room.findFirst as jest.Mock).mockResolvedValueOnce({
+    ...room, world: { ...room.world, slug: 'old..name' }, wamUrl: canonical,
+  });
+  const response = await visit(new NextRequest(play + '/api/map?playUri=' + play + '/@/u/old..name/r'));
+  expect(response.status).toBe(200);
+  const details = await response.json();
+  expect(details).toMatchObject({ mapUrl: room.mapUrl, editable: false, group: 'u/old..name' });
+  expect(details.wamUrl).toBeUndefined();
+  expect(warn).toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(prisma.room.update).not.toHaveBeenCalled();
+});
+
+it('aborts a switch when the universe slug changes while waiting for the parent lock', async () => {
+  jest.mocked(prisma.$queryRaw).mockResolvedValueOnce([]);
+  expect((await save({ mapUrl })).status).toBe(409);
+  expect(prisma.room.update).toHaveBeenCalledTimes(1);
+  expect(prisma.$queryRaw).toHaveBeenCalledWith(expect.anything(), room.worldId, 'w', 'u');
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it.each(['../other', 'a/b', 'a?b', 'a#b', '%2e%2e'])('rejects an ambiguous room segment %s before storage', async slug => {
   expect((await save({ slug, mapUrl })).status).toBe(400);
   expect(fetch).not.toHaveBeenCalled();

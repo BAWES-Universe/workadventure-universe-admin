@@ -13,6 +13,7 @@ jest.mock('@/lib/oidc', () => ({
   validateAccessToken: jest.fn(async (token: string) => (token === 'oidc-token' ? { sub: 'user-1' } : null)),
 }));
 jest.mock('@/lib/map-storage', () => ({
+  ...jest.requireActual('@/lib/map-storage'),
   safeWamExists: jest.fn(async () => true),
   createWamFile: jest.fn(),
   getWamUrl: jest.fn(() => 'https://maps.example.test/secret-universe/secret-world/secret-room/map.wam'),

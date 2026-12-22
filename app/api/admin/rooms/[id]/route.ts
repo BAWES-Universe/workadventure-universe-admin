@@ -3,8 +3,8 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
-import { findRoomWam, reserveRoomAddress, RoomAddressError, roomBinding, roomWamAddresses } from '@/lib/room-wam';
+import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
+import { discoveryBinding, findRoomWam, reserveRoomAddress, RoomAddressError, roomBinding, roomWamAddresses } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 
@@ -118,7 +118,7 @@ export async function GET(
         const addresses = roomWamAddresses(storage, domain, world.universe.slug, world.slug, slug, room.wamUrl);
         const file = await findRoomWam(storage, token, addresses);
         if (file && file.url !== room.wamUrl) {
-          await prisma.room.update({ where: roomBinding(room), data: { wamUrl: file.url } });
+          await prisma.room.update({ where: discoveryBinding(room, file.url), data: { wamUrl: file.url } });
           room = { ...room, wamUrl: file.url };
         }
       } catch (error) {
@@ -389,7 +389,13 @@ export async function PATCH(
     const room = await prisma.$transaction(async tx => {
       const deadline = Date.now() + 19_000;
       const saved = await tx.room.update(update);
-      const { world, slug } = saved;
+      // Lock the names we authorized before deriving any storage key. A rename may
+      // have committed while this transaction waited for the room or either parent.
+      const { world, slug } = existing;
+      if (saved.worldId !== existing.worldId ||
+          !await lockRoomParents(tx, saved.worldId, world.universe.slug, world.slug)) {
+        throw new RoomAddressError(409, 'The world address changed. Reload before saving.');
+      }
       const addresses = roomWamAddresses(storage, new URL(play).hostname, world.universe.slug, world.slug, slug, saved.wamUrl);
       for (const { path, url } of addresses) {
         try {
@@ -423,8 +429,7 @@ export async function PATCH(
             where: { ...roomBinding(existing), templateMapId: existing.templateMapId },
             data: selection, include: update.include,
           });
-          if (candidate.world.slug !== existing.world.slug ||
-              candidate.world.universe.slug !== existing.world.universe.slug ||
+          if (!await lockRoomParents(tx, candidate.worldId, existing.world.universe.slug, existing.world.slug) ||
               !await storedMapMatches(selection.wamUrl, candidate.mapUrl!, token, deadline)) {
             throw new RoomAddressError(409, 'The saved map changed during recovery. Reload before trying again.');
           }
