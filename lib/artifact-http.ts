@@ -226,7 +226,8 @@ export const mineSchema = z.object({ person: personSchema }).strict();
 /** Where a page of a list starts: 0 for the first, then the `next` the previous page gave. */
 export const listOffset = z.number().int().min(0).max(1_000_000);
 
-export const ownedListSchema = z.object({ person: personSchema, offset: listOffset.optional() }).strict();
+/** `kind: 'music'`: only the person's songs, each with its size, for the player's "Your music" list (game #1643). */
+export const ownedListSchema = z.object({ person: personSchema, offset: listOffset.optional(), kind: z.literal('music').optional() }).strict();
 
 /** `botId`: a direct chat with a bot also lists what that bot made for this person in other chats (nearby chat, say). */
 export const chatListSchema = z.object({
