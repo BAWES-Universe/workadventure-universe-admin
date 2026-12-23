@@ -404,7 +404,6 @@ describe('recordReply', () => {
 
   it.each([
     [401, 'rejected'],
-    [403, 'rejected'],
     [402, 'credit'],
     [404, 'model'],
   ])('a %s from the provider marks the key Down at once, as "%s"', async (status, reason) => {
@@ -412,6 +411,57 @@ describe('recordReply', () => {
     await recordReply('key-1', { ok: false, status });
     expect(db.updateMany.mock.calls[0][0].data).toMatchObject({ downReason: reason });
     expect(db.update).not.toHaveBeenCalled();
+  });
+
+  describe('a 403, which a provider also answers for one message it will not take', () => {
+    const forbidden = { ok: false as const, rejected: true, status: 403 };
+    const list = { ok: true, models: ['deepseek-chat'], facts: {} };
+    const withModel = (over: Partial<KeyRow & { failedReplies: number }> = {}) => row({ model: 'deepseek-chat', ...over });
+    const downWrites = () => db.updateMany.mock.calls.filter(([call]) => call.data.downSince instanceof Date);
+
+    it('leaves the key Working, and counts nothing, when a check with our own words answers', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      await recordReply('key-1', forbidden);
+      // A listed model is still asked for a reply: a list that answers does not show the key may chat
+      expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'deepseek-chat' }));
+      expect(downWrites()).toHaveLength(0);
+      expect(db.update).not.toHaveBeenCalled();
+      expect(notice).not.toHaveBeenCalled();
+    });
+
+    it('marks the key Down as "rejected" when the check is refused too', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: false, reason: 'rejected', status: 403, message: 'no' });
+      await recordReply('key-1', forbidden);
+      expect(downWrites()).toHaveLength(1);
+      expect(downWrites()[0][0].data).toMatchObject({ downReason: 'rejected' });
+      expect(notice).toHaveBeenCalledTimes(1);
+    });
+
+    it('takes the check for a 403 the reporter did not call a rejection too', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue({ ok: false, reason: 'rejected', message: 'no' });
+      await recordReply('key-1', { ok: false, status: 403 });
+      expect(downWrites()).toHaveLength(1);
+    });
+
+    it('checks at most once in five minutes: the time is claimed first, and a claim that loses asks the provider nothing', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      db.updateMany.mockResolvedValue({ count: 0 });
+      const before = Date.now();
+      await recordReply('key-1', forbidden);
+      expect(probe).not.toHaveBeenCalled();
+      expect(chat).not.toHaveBeenCalled();
+      expect(db.updateMany).toHaveBeenCalledTimes(1);
+      const { where, data } = db.updateMany.mock.calls[0][0];
+      expect(where).toMatchObject({ providerId: 'key-1', downSince: null });
+      expect(where.OR[0]).toEqual({ healthCheckedAt: null });
+      expect(data.healthCheckedAt.getTime()).toBeGreaterThanOrEqual(before);
+      expect(data.healthCheckedAt.getTime() - where.OR[1].healthCheckedAt.lt.getTime()).toBe(RECHECK_MS);
+    });
   });
 
   it('a 413 says this one conversation was too long: nothing is counted for the key, and it is not a refusal either', async () => {

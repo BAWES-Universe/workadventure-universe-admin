@@ -33,7 +33,7 @@ export type DownReason = 'stopped' | 'rejected' | 'errors' | 'credit' | 'model';
 /**
  * What a failed reply says about the key, from the HTTP status the provider answered with (none: a dropped connection or
  * a timeout). One place decides this, so the bot server only reports what happened:
- *   - 401/403: the key is rejected, Down at once;
+ *   - 401/403: the key is rejected, Down at once (a 403 on a text reply is checked first: see `recordReply`);
  *   - 402: out of credit, Down at once;
  *   - 404: the model is gone, Down at once;
  *   - 400, 413, 422 and other client errors: this one message was the problem (a conversation too long, a bad tool
@@ -225,7 +225,7 @@ export type KeyCheck =
  * lists others, one of those (its suggested model, else the first) becomes the check model and is asked instead, so a key
  * is never marked Down for one model it dropped (`checkModel` says which, for `checkAndRecord` to save).
  */
-export async function checkKey(key: KeyRow): Promise<KeyCheck> {
+export async function checkKey(key: KeyRow, { askChat = false }: { askChat?: boolean } = {}): Promise<KeyCheck> {
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
   if (!info) return { ok: false, reason: 'stopped', message: 'This key’s type is not known.' };
   let apiKey: string | undefined;
@@ -239,7 +239,7 @@ export async function checkKey(key: KeyRow): Promise<KeyCheck> {
   if (!models.ok && !models.noList) return failed(models);
   // A provider with no model list (typed model) is asked for a chat reply every time: nothing else proves the key
   // A kind whose model list is public proves nothing about the key, so only a chat reply does
-  if (key.model && (!models.ok || info.keyCheck.type === 'chat' || key.downSince || !models.models.includes(cleanModelId(key.model, info.kind)))) {
+  if (key.model && (askChat || !models.ok || info.keyCheck.type === 'chat' || key.downSince || !models.models.includes(cleanModelId(key.model, info.kind)))) {
     const chat = await probeChat({ kind: info.kind, address, apiKey, model: key.model, ...(models.ok ? {} : { noList: true }) });
     // The provider took the key and the model but refused this tiny request (a reasoning model that wants a bigger cap, say):
     // that is the request's problem, not the key's, and a real reply's 400 is not counted against a key either
@@ -282,8 +282,8 @@ const KEY_SELECT = {
 } as const;
 
 /** Checks the key now and updates its state: Working if it answers, Down if not. Used by Check now and the 5-minute recheck. */
-export async function checkAndRecord(key: KeyRow): Promise<KeyCheck> {
-  const result = await checkKey(key);
+export async function checkAndRecord(key: KeyRow, options?: { askChat?: boolean }): Promise<KeyCheck> {
+  const result = await checkKey(key, options);
   // Every write below is on the key as it was checked (its address, secret and kind): an edit that lands meanwhile is never marked Down or Working for what the OLD address said
   const asChecked = { providerId: key.providerId, ...keyConfigWhere(key) };
   if ('busy' in result) {
@@ -332,8 +332,27 @@ async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Pr
 }
 
 /**
+ * A provider also answers 403 for one message it will not take (OpenRouter does for a message its moderation flags), and whoever talks to the
+ * Brick writes that message. So a 403 on a reply only asks for a check, with our own fixed words, and the check decides. At most one in
+ * RECHECK_MS for a key: the time is claimed in one statement, so many 403s at once make one check.
+ */
+async function checkForbiddenKey(key: KeyRow, now = new Date()): Promise<void> {
+  const claimed = await prisma.botsAiProvider.updateMany({
+    where: {
+      providerId: key.providerId,
+      ownerId: { not: null },
+      downSince: null,
+      OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }],
+    },
+    data: { healthCheckedAt: now },
+  });
+  if (claimed.count > 0) await checkAndRecord(key, { askChat: true });
+}
+
+/**
  * A reply on a personal key worked or failed (the bot server tells us, by bot id, only for replies it really sent
- * through the key). A success clears a run of failures; two failures in a row, or a rejection, mark the key Down. A Down
+ * through the key). A success clears a run of failures; two failures in a row, or a rejection, mark the key Down (a 403 only when a
+ * check of the key fails too: `checkForbiddenKey`). A Down
  * key is not on the replies' path, so only a check brings it back. A missing model (404) is about that bot's model only
  * (#575): the bot moves to another model its lend allows and the key stays Working, when the provider's list says so.
  */
@@ -369,6 +388,8 @@ export async function recordReply(
     }
     return;
   }
+  // Whatever the reporter made of it: a bot server calls every 403 a rejection
+  if (outcome.status === 403) return checkForbiddenKey(key);
   const verdict = judgeFailedReply(outcome.status, outcome.rejected === true);
   if (!verdict.counts) {
     // Counted for nothing toward Down (the key is not the problem), but a run of them is what the owner is told about
