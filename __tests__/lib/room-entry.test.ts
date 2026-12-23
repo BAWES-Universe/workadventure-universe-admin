@@ -6,15 +6,23 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     worldMember: { findMany: jest.fn() },
     role: { findMany: jest.fn() },
+    room: { findMany: jest.fn() },
+    user: { findUnique: jest.fn() },
   },
 }));
 
 import { prisma } from '@/lib/db';
-import { nextEnterRoleIds, roomsOpenByRole, type EntryRole } from '@/lib/room-entry';
+import { isLockedOut, lockedRooms, nextEnterRoleIds, roomsOpenByRole, type EntryRole } from '@/lib/room-entry';
+import { keyForName } from '@/lib/universe-route';
 import { flag } from '@/lib/permissions';
 import { canSeeRoom } from '@/lib/room-visibility';
 
-const db = prisma as unknown as { worldMember: { findMany: jest.Mock }; role: { findMany: jest.Mock } };
+const db = prisma as unknown as {
+  worldMember: { findMany: jest.Mock };
+  role: { findMany: jest.Mock };
+  room: { findMany: jest.Mock };
+  user: { findUnique: jest.Mock };
+};
 
 const world = { id: 'w', isPublic: false, universe: { isPublic: false, ownerId: 'owner' } };
 const finance = { id: 'finance', isPublic: false, enterRoleIds: ['r-accountant'], world };
@@ -96,8 +104,53 @@ describe('saving the choice', () => {
     expect(nextEnterRoleIds(['a'], ['secret', 'e'], offered)).toEqual(['a', 'secret']);
   });
 
+  it('keeps a hidden role when the last visible one is unticked, and only Member opens the room to everyone', () => {
+    expect(nextEnterRoleIds([], ['a', 'secret'], offered)).toEqual(['secret']);
+    expect(nextEnterRoleIds(['m'], ['a', 'secret'], offered)).toEqual([]);
+  });
+
   it('refuses a role that is not offered to them', () => {
     expect(nextEnterRoleIds(['secret'], [], offered)).toBeNull();
     expect(nextEnterRoleIds(['elsewhere'], [], offered)).toBeNull();
+  });
+});
+
+describe('rooms kept out of lists and lookups', () => {
+  /** Ali's tags in the world: the first query asks for roles, the second whether they edit its rooms. */
+  const ali = (...tags: string[]) =>
+    db.worldMember.findMany.mockImplementation(async ({ where }: { where: { tags?: { hasSome: string[] } } }) =>
+      where.tags ? (where.tags.hasSome.some((tag) => tags.includes(tag)) ? [{ worldId: 'w' }] : []) : tagged(...tags),
+    );
+  const lockedFor = async (viewer: Parameters<typeof lockedRooms>[0]) => [...(await lockedRooms(viewer, { id: 'finance' }))];
+
+  beforeEach(() => db.room.findMany.mockResolvedValue([finance]));
+
+  it('keeps a restricted room from members without a listed role and from nobody signed in', async () => {
+    ali('member');
+    expect(await lockedFor({ id: 'ali' })).toEqual(['finance']);
+    expect(await lockedFor(null)).toEqual(['finance']);
+  });
+
+  it('shows it to a listed role, the world’s editors, the owner and super admins', async () => {
+    ali('accountant', 'member');
+    expect(await lockedFor({ id: 'ali' })).toEqual([]);
+    ali('editor', 'member');
+    expect(await lockedFor({ id: 'ali' })).toEqual([]);
+    expect(await lockedFor({ id: 'owner' })).toEqual([]);
+    expect(await lockedFor({ id: 'root', isSuperAdmin: true })).toEqual([]);
+  });
+
+  it('only ever looks at rooms open to chosen roles, so other rooms stay as they were', async () => {
+    db.room.findMany.mockResolvedValue([]);
+    expect(await isLockedOut('ali', 'lobby')).toBe(false);
+    expect(db.room.findMany.mock.calls[0][0].where).toEqual({ AND: [{ id: 'lobby' }, { isPublic: false, enterRoleIds: { isEmpty: false } }] });
+    expect(db.worldMember.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('role keys', () => {
+  it('never gives a custom role the key the game knows a Brick by', () => {
+    expect(keyForName('Bot', new Set())).toBe('bot-2');
+    expect(keyForName('Voice Bot', new Set())).toBe('voice-bot-2');
   });
 });

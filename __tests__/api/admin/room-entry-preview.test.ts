@@ -5,7 +5,8 @@ import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findUnique: jest.fn() },
+    room: { findUnique: jest.fn(), findFirst: jest.fn() },
+    roomAccess: { groupBy: jest.fn(async () => []) },
     user: { findMany: jest.fn() },
     worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
     role: { findMany: jest.fn() },

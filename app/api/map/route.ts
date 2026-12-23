@@ -3,6 +3,8 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
+import { isLockedOut } from '@/lib/room-entry';
+import { isRestricted } from '@/lib/room-visibility';
 import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
@@ -192,8 +194,19 @@ export async function GET(request: NextRequest) {
       // or written for them either. Signed in means the token is a real one: the address carries whatever the caller
       // typed, so a made-up token is the same as none.
       const isPublicRoom = roomData.isPublic && roomData.world.isPublic && roomData.world.universe.isPublic;
-      if (!isPublicRoom && !(authToken && (await validateAccessToken(authToken)))) {
+      const signedIn = !isPublicRoom && authToken ? await validateAccessToken(authToken) : null;
+      if (!isPublicRoom && !signedIn) {
         return NextResponse.json(getSignInBootstrap(request));
+      }
+      // Somebody signed in whom a room's chosen roles keep out is told no more than that either: the door then refuses them
+      if (signedIn && isRestricted(roomData)) {
+        const account = await prisma.user.findFirst({
+          where: { OR: [{ uuid: signedIn.sub }, ...(typeof signedIn.email === 'string' ? [{ email: signedIn.email }] : [])] },
+          select: { id: true },
+        });
+        if (account && (await isLockedOut(account.id, roomData.id))) {
+          return NextResponse.json(getSignInBootstrap(request));
+        }
       }
 
       // Step 4-6: Prepare map-storage paths and check/create WAM file

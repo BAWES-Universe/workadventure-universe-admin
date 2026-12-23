@@ -6,11 +6,13 @@
  * matched to the roles that exist now, so a deleted role opens nothing, even when a new role takes over its key.
  * Admin, and any role with Administrator, gets past every room rule.
  */
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { flag, parsePermissions } from '@/lib/permissions';
 import { accessFor } from '@/lib/role-access';
 import { isRestricted } from '@/lib/room-visibility';
 import { ADMIN_KEY, EDITOR_KEY, EVERYONE_KEY, MEMBER_KEY } from '@/lib/roles';
+import { isSuperAdmin } from '@/lib/super-admin';
 import { seesHiddenRoles } from '@/lib/universe-route';
 
 export interface GatedRoom {
@@ -65,6 +67,48 @@ export async function roomsOpenByRole(userId: string | null | undefined, rooms: 
   return (await roomsOpenByRoleFor([userId], rooms)).get(userId) ?? new Set();
 }
 
+/** What makes a room one open to chosen roles only, as a database filter (isRestricted says the same of a row). */
+export const RESTRICTED_ROOMS = { isPublic: false, enterRoleIds: { isEmpty: false } } satisfies Prisma.RoomWhereInput;
+
+/**
+ * Of the rooms `where` matches, the ids of those open to chosen roles only that this person may neither enter nor edit.
+ * For the lists and lookups that otherwise name any room: these they leave out. Nobody signed in may enter none of
+ * them; a super admin may enter all.
+ */
+export async function lockedRooms(
+  viewer: { id: string; isSuperAdmin?: boolean } | null,
+  where: Prisma.RoomWhereInput,
+): Promise<Set<string>> {
+  if (viewer?.isSuperAdmin) return new Set();
+  const rooms = await prisma.room.findMany({
+    where: { AND: [where, RESTRICTED_ROOMS] },
+    select: { id: true, isPublic: true, enterRoleIds: true, world: { select: { id: true, universe: { select: { ownerId: true } } } } },
+  });
+  if (rooms.length === 0) return new Set();
+  if (!viewer) return new Set(rooms.map((room) => room.id));
+  const others = rooms.filter((room) => room.world.universe.ownerId !== viewer.id);
+  if (others.length === 0) return new Set();
+  const [open, edited] = await Promise.all([
+    roomsOpenByRole(viewer.id, others),
+    prisma.worldMember.findMany({
+      where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] }, tags: { hasSome: [ADMIN_KEY, EDITOR_KEY] } },
+      select: { worldId: true },
+    }),
+  ]);
+  const edits = new Set(edited.map((membership) => membership.worldId));
+  return new Set(others.filter((room) => !open.has(room.id) && !edits.has(room.world.id)).map((room) => room.id));
+}
+
+/**
+ * Whether the room is closed to this account, where only the id is known: what somebody may not enter, they may not
+ * act inside either, by placing or keeping a Brick there.
+ */
+export async function isLockedOut(userId: string, roomId: string): Promise<boolean> {
+  if ((await lockedRooms({ id: userId }, { id: roomId })).size === 0) return false;
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+  return !isSuperAdmin(user?.email ?? null);
+}
+
 /** Whether their tags there let them edit the world's rooms: the same check the room's own save makes. */
 export async function editsRoomsIn(userId: string, worldId: string): Promise<boolean> {
   return !!(await prisma.worldMember.findFirst({
@@ -109,8 +153,9 @@ export async function entryRoles(
 }
 
 /**
- * What to save for "Who can enter", or null when a chosen role is not one this person can choose. Choosing Member (or
- * nothing) means every member, saved as empty. Roles this person cannot see stay on the list when they change the rest.
+ * What to save for "Who can enter", or null when a chosen role is not one this person can choose. Choosing Member means
+ * every member, saved as empty. Roles this person cannot see stay on the list when they change the rest, also when they
+ * untick the last one they can see.
  */
 export function nextEnterRoleIds(
   chosen: readonly string[],
@@ -119,6 +164,6 @@ export function nextEnterRoleIds(
 ): string[] | null {
   const byId = new Map(offered.roles.map((role) => [role.id, role]));
   if (!chosen.every((id) => byId.has(id))) return null;
-  if (chosen.length === 0 || chosen.some((id) => byId.get(id)?.key === MEMBER_KEY)) return [];
+  if (chosen.some((id) => byId.get(id)?.key === MEMBER_KEY)) return [];
   return [...new Set([...chosen, ...current.filter((id) => offered.hidden.has(id))])];
 }

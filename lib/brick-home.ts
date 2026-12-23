@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { canManageBots } from '@/lib/bot-permissions';
+import { isLockedOut } from '@/lib/room-entry';
 import { checkKeyForOthers } from '@/lib/ai-key-pay';
 import { ownsBrick } from '@/lib/brick';
 import { listBricks, type BrickCard } from '@/lib/brick-default';
@@ -61,7 +62,9 @@ export async function placeBrick(input: { brickId: string; ownerId: string; room
   if (!brick || !ownsBrick(brick, input.ownerId)) return { ok: false, reason: 'not_found' };
   const place = await placeOfRoomUrl(input.roomUrl);
   if (!place) return { ok: false, reason: 'no_room' };
-  if (!(await canManageBots(input.ownerId, place.roomId))) return { ok: false, reason: 'no_access' };
+  if (!(await canManageBots(input.ownerId, place.roomId)) || (await isLockedOut(input.ownerId, place.roomId))) {
+    return { ok: false, reason: 'no_access' };
+  }
   // The Brick's row is held while the home is written, as deleting it does: a Brick deleted a moment ago gets no home that
   // Undo would bring back. It stands in one place only, so a live visit of it ends here: placing it is the later word.
   const placed = await prisma.$transaction(async (tx) => {
@@ -170,7 +173,7 @@ export interface RoomBricks {
  */
 export async function bricksOfRoom(roomUrl: string, viewerId: string): Promise<RoomBricks | null> {
   const place = await placeOfRoomUrl(roomUrl);
-  if (!place || !(await canManageBots(viewerId, place.roomId))) return null;
+  if (!place || !(await canManageBots(viewerId, place.roomId)) || (await isLockedOut(viewerId, place.roomId))) return null;
   await dropHomesWithoutAccess(place.roomId);
   const homes = await prisma.brickHome.findMany({
     where: { roomId: place.roomId, bot: { enabled: true, deletedAt: null } },

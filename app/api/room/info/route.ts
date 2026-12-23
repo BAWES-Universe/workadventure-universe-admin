@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { universeColour } from '@/lib/universe-colour';
+import { isRestricted } from '@/lib/room-visibility';
 
 /**
  * GET /api/room/info
@@ -58,6 +59,8 @@ export async function GET(request: NextRequest) {
       },
       select: {
         name: true,
+        isPublic: true,
+        enterRoleIds: true,
         world: {
           select: {
             name: true,
@@ -72,7 +75,8 @@ export async function GET(request: NextRequest) {
       },
     });
     
-    if (!roomData) {
+    // Anyone may ask this, so a room open to chosen roles only is not named at all
+    if (!roomData || isRestricted(roomData)) {
       return NextResponse.json(
         { error: 'Room not found' },
         { status: 404 }

@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { isRestricted } from '@/lib/room-visibility';
 import { prisma } from './db';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
 import { parsePlayUri } from './utils';
@@ -342,12 +343,13 @@ export async function placeNames(playUris: string[]): Promise<Record<string, Pla
         world: { slug: world, universe: { slug: universe } },
       })),
     },
-    select: { slug: true, name: true, world: { select: { slug: true, name: true, universe: { select: { slug: true, name: true } } } } },
+    select: { slug: true, name: true, isPublic: true, enterRoleIds: true, world: { select: { slug: true, name: true, universe: { select: { slug: true, name: true } } } } },
   });
   for (const [playUri, wanted] of slugs) {
     const found = rooms.find((room) =>
       room.slug === wanted.room && room.world.slug === wanted.world && room.world.universe.slug === wanted.universe);
-    if (found) result[playUri] = { universe: found.world.universe.name, world: found.world.name, room: found.name };
+    // This answer goes to whoever asks about a friend, so a room open to chosen roles only is not named
+    if (found) result[playUri] = { universe: found.world.universe.name, world: found.world.name, room: isRestricted(found) ? 'Private room' : found.name };
   }
   return result;
 }

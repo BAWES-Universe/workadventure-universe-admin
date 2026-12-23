@@ -29,8 +29,9 @@ describe('Who can enter', () => {
     const onChoose = show([], null);
     fireEvent.click(chip('Accountant'));
     expect(onChoose).toHaveBeenLastCalledWith(['c']);
+    // Member is sent by name, so it can be told apart from unticking the last visible role
     fireEvent.click(chip('Member'));
-    expect(onChoose).toHaveBeenLastCalledWith([]);
+    expect(onChoose).toHaveBeenLastCalledWith(['m']);
   });
 
   it('says who is let in', () => {

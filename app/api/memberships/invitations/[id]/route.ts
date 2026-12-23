@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { RESTRICTED_ROOMS } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
@@ -94,7 +95,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
             thumbnailUrl: true,
             universe: { select: { id: true, name: true, slug: true, ownerId: true } },
             _count: { select: { rooms: true, members: true } },
-            rooms: { select: { slug: true, name: true }, orderBy: { createdAt: 'asc' }, take: 1 },
+            // Never a room open to chosen roles only: somebody invited may not hold one of them
+            rooms: { where: { NOT: RESTRICTED_ROOMS }, select: { slug: true, name: true }, orderBy: { createdAt: 'asc' }, take: 1 },
           },
         },
       },

@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { mayReadRoomBots, whoMayReadRoomBots } from '@/lib/bot-room-access';
 import { canManageBots } from '@/lib/bot-permissions';
+import { isLockedOut } from '@/lib/room-entry';
 import { ownsBrick } from '@/lib/brick';
 import { parsePlayUri } from '@/lib/utils';
 
@@ -250,7 +251,8 @@ export async function whereIsBrick(botId: string, roomUrl: string | null, now: D
     prisma.brickVisit.findUnique({ where: { botId }, include: { bot: { select: { enabled: true, deletedAt: true, roomId: true } } } }),
   ]);
   const candidates: { kind: BrickHere['kind']; roomId: string; ownerId: string }[] = [];
-  if (home && home.bot.enabled && home.bot.deletedAt === null && home.bot.roomId === null && home.bot.ownerId === home.placedById && (await canManageBots(home.placedById, home.roomId))) {
+  // A home in a room since closed to its owner is kept, and empty until they may enter again
+  if (home && home.bot.enabled && home.bot.deletedAt === null && home.bot.roomId === null && home.bot.ownerId === home.placedById && (await canManageBots(home.placedById, home.roomId)) && !(await isLockedOut(home.placedById, home.roomId))) {
     candidates.push({ kind: 'home', roomId: home.roomId, ownerId: home.placedById });
   }
   if (visit && visit.roomId && visit.bot.enabled && visit.bot.deletedAt === null && visit.bot.roomId === null && now.getTime() - visit.seenAt.getTime() <= (await visitEndsAfterMs())) {

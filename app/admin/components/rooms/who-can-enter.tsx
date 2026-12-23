@@ -54,13 +54,16 @@ export function WhoCanEnter({
 }) {
   const { roles, hidden } = entry;
   const picked = (chosen ?? saved).filter((id) => roles.some((role) => role.id === id && role.key !== 'member'));
-  // A saved list can name only roles that were since deleted: that is nobody, not every member
-  const everyMember = chosen !== null ? chosen.length === 0 : saved.length === 0;
+  const member = roles.find((role) => role.key === 'member');
+  // A saved list can name only roles since deleted, or hidden from this viewer: that is not every member
+  const everyMember =
+    chosen !== null ? (chosen.length === 0 && hidden === 0) || (!!member && chosen.includes(member.id)) : saved.length === 0 && hidden === 0;
   const names = roles.filter((role) => picked.includes(role.id));
   const adminPicked = names.some((role) => role.key === 'admin');
 
   function toggle(role: EntryRole) {
-    if (role.key === 'member') return onChoose([]);
+    // Member is said out loud, so unticking the last role somebody can see never opens a room a hidden role keeps
+    if (role.key === 'member') return onChoose([role.id]);
     const base = everyMember ? [] : picked;
     onChoose(base.includes(role.id) ? base.filter((id) => id !== role.id) : [...base, role.id]);
   }
@@ -105,6 +108,10 @@ export interface LeavingPreview {
   leaving: { name: string; woka: string[]; role: { name: string; color: string } | null }[];
   /** People who must leave too but don't share where they are with this viewer. */
   unnamed: number;
+  /** The room would be open to chosen roles only, not to every member. */
+  restricted?: boolean;
+  /** The game could not say who is inside. */
+  unknown?: boolean;
 }
 
 /** Before saving: who is inside now and will have to leave. */
@@ -129,11 +136,15 @@ export function LeavingSheet({
     <FormSheet
       open={!!preview}
       onOpenChange={(open) => !open && !saving && onCancel()}
-      title={`${count} ${count === 1 ? 'person' : 'people'} will leave ${roomName}`}
+      title={preview?.unknown ? 'Couldn’t check who is inside' : `${count} ${count === 1 ? 'person' : 'people'} will leave ${roomName}`}
     >
       <p className="text-sm leading-7 text-muted-foreground">
-        {roles.length === 0 ? (
+        {preview?.unknown ? (
+          `Anyone in ${roomName} who may no longer enter will leave it.`
+        ) : !preview?.restricted ? (
           'They’re inside now and haven’t joined this world.'
+        ) : roles.length === 0 ? (
+          'They’re inside now, without a role that opens it.'
         ) : (
           <>
             They’re inside now, without{' '}
@@ -158,7 +169,7 @@ export function LeavingSheet({
           {preview.unnamed} who {preview.unnamed === 1 ? 'doesn’t' : 'don’t'} share where they are.
         </p>
       )}
-      {roles.length > 0 && <p className="text-sm text-muted-foreground">To keep someone, give them the role first.</p>}
+      {!preview?.unknown && preview?.restricted && <p className="text-sm text-muted-foreground">To keep someone, give them the role first.</p>}
       <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
         <Button variant="outline" className="h-11 px-5" onClick={onCancel} disabled={saving}>
           Cancel

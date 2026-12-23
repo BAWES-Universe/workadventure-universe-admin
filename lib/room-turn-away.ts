@@ -10,11 +10,17 @@ import { SHARING_KEYS, shareRoomFromRows } from '@/lib/people-settings';
 import { roomsOpenByRoleFor } from '@/lib/room-entry';
 import { canSeeRoom, isRestricted, type VisibleRoomRecord } from '@/lib/room-visibility';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { buildPlayUri } from '@/lib/utils';
+import { buildPlayUri, parsePlayUri } from '@/lib/utils';
 
 /** The game takes at most this many people in one request. */
 const BATCH = 500;
 const TIMEOUT_MS = 5000;
+/** How many rooms are asked about at once. */
+const ROOMS_AT_ONCE = 10;
+/** A second look, for somebody who was let in just before the change and arrived just after the first one. */
+export const LOOK_AGAIN_MS = 10_000;
+/** Other addresses a room was opened at (before a rename, say) that are still worth asking about. */
+const OLD_ADDRESSES = 20;
 
 export const CLOSED_ROOM_SELECT = {
   id: true,
@@ -36,13 +42,17 @@ export const CLOSED_ROOM_SELECT = {
 
 export type ClosedRoom = Prisma.RoomGetPayload<{ select: typeof CLOSED_ROOM_SELECT }>;
 
-/** The screen somebody sees at the door, or (`inside`) when the room closes to them while they are in it. */
+/**
+ * The screen somebody sees at the door, or (`inside`) when the room closes to them while they are in it. Roles are
+ * named only to the world's members (`nameRoles`): what a world calls its people is not told to a passer-by.
+ */
 export async function closedRoomScreen(
   room: { name: string; enterRoleIds?: string[] | null; isPublic: boolean; world: { name: string; universeId: string } },
   inside: boolean,
+  nameRoles: boolean,
 ): Promise<{ code: 'MEMBERS_ONLY'; title: string; subtitle: string; details: string }> {
   // A role whose badge is off is never named to the people it keeps out
-  const roles = isRestricted(room)
+  const roles = isRestricted(room) && nameRoles
     ? await prisma.role.findMany({
         where: { universeId: room.world.universeId, id: { in: room.enterRoleIds ?? [] }, showBadge: true },
         select: { name: true },
@@ -76,17 +86,63 @@ function roomUrlOf(playUrl: string, room: ClosedRoom): string {
   return buildPlayUri(playUrl, room.world.universe.slug, room.world.slug, room.slug);
 }
 
-/** The ids of the people (not Bricks) in the room right now. Null when the game can't be asked. */
+/**
+ * Every address people in this room may be connected at: today's, and the ones its recent visits came through, so
+ * renaming a room, world or universe leaves nobody behind. An address another room has since taken is left alone.
+ */
+async function addressesOf(playUrl: string, room: ClosedRoom): Promise<string[]> {
+  const current = roomUrlOf(playUrl, room);
+  const paths = new Set([new URL(current).pathname]);
+  const addresses = [current];
+  const seen = await prisma.roomAccess.groupBy({
+    by: ['playUri'],
+    where: { roomId: room.id },
+    _max: { accessedAt: true },
+    orderBy: { _max: { accessedAt: 'desc' } },
+    take: OLD_ADDRESSES,
+  });
+  for (const { playUri } of seen) {
+    let slugs: { universe: string; world: string; room: string };
+    let path: string;
+    try {
+      path = new URL(playUri).pathname;
+      slugs = parsePlayUri(playUri);
+    } catch {
+      continue;
+    }
+    if (paths.has(path)) continue;
+    paths.add(path);
+    const now = await prisma.room.findFirst({
+      where: { slug: slugs.room, world: { slug: slugs.world, universe: { slug: slugs.universe } } },
+      select: { id: true },
+    });
+    if (!now || now.id === room.id) addresses.push(playUri);
+  }
+  return addresses;
+}
+
+/** The ids of the people the game has at one address. Throws when the game can't tell. */
+async function peopleAt(game: { playUrl: string; token: string }, roomUrl: string): Promise<string[]> {
+  const url = new URL('/room/people', game.playUrl);
+  url.searchParams.set('roomUrl', roomUrl);
+  const response = await fetch(url, { headers: { Authorization: game.token }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`The game answered ${response.status} to who is in a room`);
+  const body = (await response.json()) as { userUuids?: unknown };
+  if (!Array.isArray(body.userUuids)) throw new Error('The game did not say who is in a room');
+  return body.userUuids.filter((id): id is string => typeof id === 'string');
+}
+
+/**
+ * The ids of the people (not Bricks) in the room right now. Empty where there is no game to ask. Null when the game
+ * could not be asked, which is not the same as nobody.
+ */
 export async function peopleInside(room: ClosedRoom): Promise<string[] | null> {
   const game = gameAddress();
-  if (!game) return null;
+  if (!game) return [];
   try {
-    const url = new URL('/room/people', game.playUrl);
-    url.searchParams.set('roomUrl', roomUrlOf(game.playUrl, room));
-    const response = await fetch(url, { headers: { Authorization: game.token }, signal: AbortSignal.timeout(TIMEOUT_MS) });
-    if (!response.ok) return null;
-    const body = (await response.json()) as { userUuids?: unknown };
-    return Array.isArray(body.userUuids) ? body.userUuids.filter((id): id is string => typeof id === 'string') : null;
+    const addresses = await addressesOf(game.playUrl, room);
+    const inside = await Promise.all(addresses.map((address) => peopleAt(game, address)));
+    return [...new Set(inside.flat())];
   } catch (error) {
     console.error('Could not ask the game who is in a room:', error);
     return null;
@@ -98,6 +154,8 @@ export interface Leaving {
   /** Null: nobody Orbit knows, so a guest. */
   userId: string | null;
   name: string | null;
+  /** A member of the room's world, who may be told which roles open it. */
+  member: boolean;
 }
 
 /**
@@ -131,7 +189,8 @@ export async function whoCannotStay(
       (account && members.get(account.id)) || new Set(),
       (account && openByRole.get(account.id)) || new Set(),
     );
-    if (!stays) leaving.push({ userUuid, userId: account?.id ?? null, name: user?.name ?? null });
+    const member = !!account && !!members.get(account.id)?.has(room.world.id);
+    if (!stays) leaving.push({ userUuid, userId: account?.id ?? null, name: user?.name ?? null, member });
   }
   return leaving;
 }
@@ -172,49 +231,69 @@ export async function hiddenFrom(viewerId: string | null, userIds: string[]): Pr
 
 async function turnAwayFrom(room: ClosedRoom): Promise<void> {
   const game = gameAddress();
-  const inside = await peopleInside(room);
-  if (!game || !inside?.length) return;
-  const leaving = await whoCannotStay(room, inside);
-  if (leaving.length === 0) return;
-  const screen = await closedRoomScreen(room, true);
-  for (let from = 0; from < leaving.length; from += BATCH) {
-    const response = await fetch(new URL('/room/turn-away', game.playUrl), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: game.token },
-      body: JSON.stringify({
-        roomUrl: roomUrlOf(game.playUrl, room),
-        userUuids: leaving.slice(from, from + BATCH).map((person) => person.userUuid),
-        screen,
-      }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
+  if (!game) return;
+  for (const roomUrl of await addressesOf(game.playUrl, room)) {
+    const inside = await peopleAt(game, roomUrl);
+    if (inside.length === 0) continue;
+    const leaving = await whoCannotStay(room, inside);
+    for (const member of [true, false]) {
+      const people = leaving.filter((person) => person.member === member);
+      if (people.length === 0) continue;
+      const screen = await closedRoomScreen(room, true, member);
+      for (let from = 0; from < people.length; from += BATCH) {
+        const response = await fetch(new URL('/room/turn-away', game.playUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: game.token },
+          body: JSON.stringify({ roomUrl, userUuids: people.slice(from, from + BATCH).map((person) => person.userUuid), screen }),
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        });
+        if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
+      }
+    }
   }
 }
 
-/**
- * After a change that can close rooms: whoever is inside one and may no longer enter leaves now. Call it once the change
- * is saved. It never fails the change: somebody it could not reach is turned away at the door next time.
- */
-export async function turnAwayThoseInside(where: Prisma.RoomWhereInput): Promise<void> {
-  if (!gameAddress()) return;
-  try {
-    const rooms = await prisma.room.findMany({ where: { AND: [where, { isPublic: false }] }, select: CLOSED_ROOM_SELECT });
-    const results = await Promise.allSettled(rooms.map(turnAwayFrom));
+async function onePass(rooms: ClosedRoom[]): Promise<void> {
+  for (let from = 0; from < rooms.length; from += ROOMS_AT_ONCE) {
+    const results = await Promise.allSettled(rooms.slice(from, from + ROOMS_AT_ONCE).map(turnAwayFrom));
     for (const result of results) {
       if (result.status === 'rejected') {
         console.error('Could not turn people away from a room:', result.reason);
         Sentry.captureException(result.reason);
       }
     }
+  }
+}
+
+/** Not open to just anyone: the room itself, or its world or universe, is private. */
+const CLOSABLE: Prisma.RoomWhereInput = {
+  OR: [{ isPublic: false }, { world: { isPublic: false } }, { world: { universe: { isPublic: false } } }],
+};
+
+/**
+ * After a change that can close rooms: whoever is inside one and may no longer enter leaves now, with a second look
+ * shortly after. Call it once the change is saved. It never fails the change: somebody it could not reach is turned
+ * away at the door next time.
+ */
+export async function turnAwayThoseInside(where: Prisma.RoomWhereInput): Promise<void> {
+  if (!gameAddress()) return;
+  try {
+    const find = () => prisma.room.findMany({ where: { AND: [where, CLOSABLE] }, select: CLOSED_ROOM_SELECT });
+    const rooms = await find();
+    if (rooms.length === 0) return;
+    await onePass(rooms);
+    // The rules are read again, so a change undone meanwhile turns nobody away
+    setTimeout(() => {
+      void find().then(onePass).catch((error) => Sentry.captureException(error));
+    }, LOOK_AGAIN_MS).unref?.();
   } catch (error) {
     console.error('Could not turn people away after a change:', error);
     Sentry.captureException(error);
   }
 }
 
-/** After somebody's roles change: the rooms open to chosen roles only, in this universe (named, or one of its worlds). */
+/** After somebody's roles or membership change, in this universe (named, or through one of its worlds). */
 export async function turnAwayAfterRoleChange(place: { universeId: string } | { worldId: string }): Promise<void> {
   const world = 'universeId' in place ? { universeId: place.universeId } : { universe: { worlds: { some: { id: place.worldId } } } };
-  await turnAwayThoseInside({ world, enterRoleIds: { isEmpty: false } });
+  await turnAwayThoseInside({ world });
 }

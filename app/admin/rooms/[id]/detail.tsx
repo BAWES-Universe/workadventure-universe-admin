@@ -364,8 +364,9 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ isPublic: formData.isPublic, ...(chosenRoles ? { enterRoleIds: chosenRoles } : {}) }),
         });
-        const preview = check.ok ? ((await check.json()) as LeavingPreview) : null;
-        if (preview?.leaving && preview.leaving.length + preview.unnamed > 0) {
+        // A check that failed is not an empty room: say so before saving
+        const preview: LeavingPreview = check.ok ? ((await check.json()) as LeavingPreview) : { leaving: [], unnamed: 0, unknown: true };
+        if (preview.unknown || (preview.leaving?.length ?? 0) + (preview.unnamed ?? 0) > 0) {
           setLeaving({ preview, body: requestBody });
           return;
         }

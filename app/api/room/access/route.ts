@@ -364,7 +364,7 @@ export async function GET(request: NextRequest) {
           details: "Ask one of its admins to invite you, then come back.",
         };
         // A room open to chosen roles says which room and which role
-        if (isRestricted(entering)) Object.assign(error, await closedRoomScreen(entering, false));
+        if (isRestricted(entering)) Object.assign(error, await closedRoomScreen(entering, false, isAuthenticated && !!membership));
         return NextResponse.json(error);
       }
 

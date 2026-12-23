@@ -4,7 +4,8 @@
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findMany: jest.fn() },
+    room: { findMany: jest.fn(), findFirst: jest.fn() },
+    roomAccess: { groupBy: jest.fn() },
     user: { findMany: jest.fn() },
     worldMember: { findMany: jest.fn() },
     role: { findMany: jest.fn() },
@@ -12,9 +13,12 @@ jest.mock('@/lib/db', () => ({
 }));
 
 import { prisma } from '@/lib/db';
-import { closedRoomScreen, turnAwayThoseInside } from '@/lib/room-turn-away';
+import { closedRoomScreen, LOOK_AGAIN_MS, peopleInside, turnAwayThoseInside } from '@/lib/room-turn-away';
 
-const db = prisma as unknown as Record<'room' | 'user' | 'worldMember' | 'role', { findMany: jest.Mock }>;
+const db = prisma as unknown as Record<'room' | 'user' | 'worldMember' | 'role', { findMany: jest.Mock }> & {
+  room: { findFirst: jest.Mock };
+  roomAccess: { groupBy: jest.Mock };
+};
 
 const room = {
   id: 'finance',
@@ -29,8 +33,15 @@ const realFetch = global.fetch;
 const fetchMock = jest.fn();
 const env = { ...process.env };
 
+afterEach(() => {
+  jest.clearAllTimers();
+});
+
 beforeEach(() => {
+  jest.useFakeTimers();
   jest.clearAllMocks();
+  db.roomAccess.groupBy.mockResolvedValue([]);
+  db.room.findFirst.mockResolvedValue(null);
   process.env.PLAY_URL = 'https://play.test';
   process.env.ADMIN_API_TOKEN = 'token';
   global.fetch = fetchMock as unknown as typeof fetch;
@@ -49,25 +60,37 @@ afterAll(() => {
 
 describe('the screen', () => {
   it('says which room and which role', async () => {
-    expect(await closedRoomScreen(room, true)).toEqual({
+    expect(await closedRoomScreen(room, true, true)).toEqual({
       code: 'MEMBERS_ONLY',
       title: 'You can’t stay in Finance',
       subtitle: 'It’s open only to Accountant',
       details: 'To come back, ask an admin of HQ for this role.',
     });
-    expect(await closedRoomScreen(room, false)).toMatchObject({
+    expect(await closedRoomScreen(room, false, true)).toMatchObject({
       title: 'You can’t enter Finance',
       details: 'Ask an admin of HQ for this role.',
     });
   });
 
+  it('names no role to somebody who is not a member of the world', async () => {
+    const screen = await closedRoomScreen(room, false, false);
+    expect(screen.subtitle).toBe('It’s open only to some roles');
+    expect(db.role.findMany).not.toHaveBeenCalled();
+  });
+
   it('names no role whose badge is off', async () => {
     db.role.findMany.mockResolvedValue([]);
-    const screen = await closedRoomScreen(room, false);
+    const screen = await closedRoomScreen(room, false, true);
     expect(screen.subtitle).toBe('It’s open only to some roles');
     expect(db.role.findMany.mock.calls[0][0]).toMatchObject({ where: { showBadge: true } });
   });
 });
+
+/** What the game was asked to do. */
+const sent = () =>
+  fetchMock.mock.calls
+    .filter(([url]) => (url as URL).pathname === '/room/turn-away')
+    .map(([, init]) => JSON.parse((init as RequestInit).body as string));
 
 describe('turning away the people inside', () => {
   const users = [
@@ -94,20 +117,53 @@ describe('turning away the people inside', () => {
         : new Response('ok'),
     );
     await turnAwayThoseInside({ id: 'finance' });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    const [url, init] = fetchMock.mock.calls[1] as [URL, RequestInit];
-    expect(url.pathname).toBe('/room/turn-away');
-    expect(JSON.parse(init.body as string)).toMatchObject({
-      roomUrl: 'https://play.test/@/acme/hq/finance',
-      userUuids: ['u-omar', 'guest-1'],
-      screen: { title: 'You can’t stay in Finance' },
-    });
+    expect(sent()).toEqual([
+      { roomUrl: 'https://play.test/@/acme/hq/finance', userUuids: ['u-omar'], screen: expect.objectContaining({ subtitle: 'It’s open only to Accountant' }) },
+      { roomUrl: 'https://play.test/@/acme/hq/finance', userUuids: ['guest-1'], screen: expect.objectContaining({ subtitle: 'It’s open only to some roles' }) },
+    ]);
   });
 
-  it('looks only at rooms that are not public', async () => {
+  it('looks again shortly after, for somebody who arrived just after the first look', async () => {
+    let inside = ['u-ali'];
+    fetchMock.mockImplementation(async (url: URL) =>
+      url.pathname === '/room/people' ? new Response(JSON.stringify({ userUuids: inside })) : new Response('ok'),
+    );
+    await turnAwayThoseInside({ id: 'finance' });
+    expect(sent()).toEqual([]);
+    inside = ['u-ali', 'u-omar'];
+    await jest.advanceTimersByTimeAsync(LOOK_AGAIN_MS);
+    expect(sent()).toMatchObject([{ userUuids: ['u-omar'] }]);
+  });
+
+  it('also asks at the address the room was opened at before a rename, unless another room has it now', async () => {
+    db.roomAccess.groupBy.mockResolvedValue([
+      { playUri: 'https://play.test/@/acme/hq/money' },
+      { playUri: 'https://play.test/@/acme/hq/taken' },
+    ]);
+    db.room.findFirst.mockImplementation(async ({ where }: { where: { slug: string } }) => (where.slug === 'taken' ? { id: 'other' } : null));
+    fetchMock.mockImplementation(async (url: URL) =>
+      url.pathname === '/room/people'
+        ? new Response(JSON.stringify({ userUuids: url.searchParams.get('roomUrl')?.endsWith('/money') ? ['u-omar'] : [] }))
+        : new Response('ok'),
+    );
+    await turnAwayThoseInside({ id: 'finance' });
+    const asked = fetchMock.mock.calls.filter(([url]) => (url as URL).pathname === '/room/people').map(([url]) => (url as URL).searchParams.get('roomUrl'));
+    expect(asked).toEqual(['https://play.test/@/acme/hq/finance', 'https://play.test/@/acme/hq/money']);
+    expect(sent()).toMatchObject([{ roomUrl: 'https://play.test/@/acme/hq/money', userUuids: ['u-omar'] }]);
+  });
+
+  it('says it does not know who is inside when the game cannot say, rather than nobody', async () => {
+    fetchMock.mockResolvedValue(new Response('busy', { status: 503 }));
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await peopleInside(room)).toBeNull();
+  });
+
+  it('looks only at rooms that are not open to just anyone', async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ userUuids: [] })));
     await turnAwayThoseInside({ id: 'finance' });
-    expect(db.room.findMany.mock.calls[0][0]).toMatchObject({ where: { AND: [{ id: 'finance' }, { isPublic: false }] } });
+    expect(db.room.findMany.mock.calls[0][0]).toMatchObject({
+      where: { AND: [{ id: 'finance' }, { OR: [{ isPublic: false }, { world: { isPublic: false } }, { world: { universe: { isPublic: false } } }] }] },
+    });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

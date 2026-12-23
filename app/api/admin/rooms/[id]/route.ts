@@ -159,9 +159,20 @@ export async function GET(
       isStarred = !!userFavorite;
     }
 
+    // The saved list is for the people who can change it, without the roles whose badge they may not see
+    let enterRoleIds: string[] | undefined;
+    if (canEdit) {
+      enterRoleIds = room.enterRoleIds ?? [];
+      if (enterRoleIds.length > 0 && !isAdminToken) {
+        const { hidden } = await entryRoles(room.world.universe.id, sessionUser);
+        enterRoleIds = enterRoleIds.filter((roleId) => !hidden.has(roleId));
+      }
+    }
+
     // Return room with canEdit flag and star information
     const responseData = {
       ...room,
+      enterRoleIds,
       canEdit,
       manages,
       isStarred,
@@ -187,6 +198,7 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   let madePrivate = false;
+  let listSaved = false;
   // Set once a change that can close the room is about to be saved
   let closingRoomId: string | null = null;
   try {
@@ -443,6 +455,11 @@ export async function PATCH(
         select: { id: true },
       });
       madePrivate = true;
+    } else if (!existing.isPublic && updateData.enterRoleIds !== undefined &&
+        [...updateData.enterRoleIds].sort().join() !== [...(existing.enterRoleIds ?? [])].sort().join()) {
+      // A new list of who can enter is a restriction too: saved first, so a failed switch never loses it
+      await prisma.room.update({ where: { ...roomBinding(existing), isPublic: false }, data: { enterRoleIds: updateData.enterRoleIds }, select: { id: true } });
+      listSaved = true;
     }
     const expectedPublic = madePrivate ? false : existing.isPublic;
 
@@ -515,6 +532,12 @@ export async function PATCH(
     });
     return NextResponse.json(room);
   } catch (error) {
+    if (listSaved) {
+      console.error('Who can enter was saved, the rest of the change was not:', error);
+      return NextResponse.json({
+        error: 'Who can enter was saved. Reload to check the map before retrying.',
+      }, { status: error instanceof RoomAddressError ? error.status : 503 });
+    }
     if (madePrivate) {
       const conflict = error instanceof Error && 'code' in error && error.code === 'P2025';
       const status = error instanceof RoomAddressError ? error.status : conflict ? 409 : 503;

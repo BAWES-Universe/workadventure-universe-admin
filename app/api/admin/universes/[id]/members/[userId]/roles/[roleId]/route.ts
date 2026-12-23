@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { lockedRooms, RESTRICTED_ROOMS } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 import { EVERYONE_KEY, MEMBER_KEY, syncWorldMembers } from '@/lib/roles';
 import { CLOSED_ROOM_SELECT, hiddenFrom, peopleInside, turnAwayAfterRoleChange, whoCannotStay } from '@/lib/room-turn-away';
@@ -93,11 +94,13 @@ export async function GET(request: NextRequest, { params }: Params) {
     if (!outranks(access, userId, user.id, theirHighest)) return needs('a role above theirs');
 
     // Someone who doesn't share where they are with the asker is not placed for them
-    if ((await hiddenFrom(user.id, [userId])).has(userId)) return NextResponse.json({ rooms: [] });
+    if ((await hiddenFrom(user.id, [userId])).has(userId)) return NextResponse.json({ rooms: [], others: 0 });
+    // `keepWorlds`: the role only stops working elsewhere, so rooms in these worlds are not affected
+    const keep = new URL(request.url).searchParams.get('keepWorlds')?.split(',').filter(Boolean) ?? [];
     const person = await prisma.user.findUnique({ where: { id: userId }, select: { uuid: true, email: true } });
     const rooms = person
       ? await prisma.room.findMany({
-          where: { world: { universeId: id }, isPublic: false, enterRoleIds: { isEmpty: false } },
+          where: { ...RESTRICTED_ROOMS, world: { universeId: id, ...(keep.length > 0 ? { id: { notIn: keep } } : {}) } },
           select: CLOSED_ROOM_SELECT,
           orderBy: { name: 'asc' },
         })
@@ -105,10 +108,16 @@ export async function GET(request: NextRequest, { params }: Params) {
     const closing = await Promise.all(
       rooms.map(async (room) => {
         const here = (await peopleInside(room))?.filter((inside) => inside === person?.uuid || inside === person?.email) ?? [];
-        return (await whoCannotStay(room, here, roleId)).length > 0 ? room.name : null;
+        return (await whoCannotStay(room, here, roleId)).length > 0 ? room : null;
       }),
     );
-    return NextResponse.json({ rooms: closing.filter((name): name is string => name !== null) });
+    const leaving = closing.filter((room): room is NonNullable<typeof room> => room !== null);
+    // A room the asker may not see is counted, not named
+    const unseen = leaving.length > 0 ? await lockedRooms(user, { id: { in: leaving.map((room) => room.id) } }) : new Set<string>();
+    return NextResponse.json({
+      rooms: leaving.filter((room) => !unseen.has(room.id)).map((room) => room.name),
+      others: unseen.size,
+    });
   } catch (error) {
     return failed(error, 'check the role');
   }

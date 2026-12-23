@@ -11,6 +11,7 @@ import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
+import { turnAwayThoseInside } from '@/lib/room-turn-away';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 
 const updateUniverseSchema = z.object({
@@ -299,6 +300,11 @@ export async function PATCH(
         },
       },
     });
+    
+    // Closing the universe, or passing it on, can close rooms to somebody inside them
+    if ((existing.isPublic && data.isPublic === false) || (data.ownerId && data.ownerId !== existing.ownerId)) {
+      await turnAwayThoseInside({ world: { universeId: id } });
+    }
     
     return NextResponse.json(universe);
   } catch (error) {

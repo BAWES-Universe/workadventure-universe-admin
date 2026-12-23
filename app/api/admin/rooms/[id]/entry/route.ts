@@ -50,11 +50,15 @@ export async function POST(request: NextRequest, { params }: Params) {
   const { isPublic, enterRoleIds } = parsed.data;
   const next = enterRoleIds ? nextEnterRoleIds(enterRoleIds, room.enterRoleIds, offered) : room.enterRoleIds;
   if (!next) return NextResponse.json({ error: 'Choose roles from this universe.' }, { status: 400 });
-  if (isPublic) return NextResponse.json({ leaving: [], unnamed: 0 });
+  const restricted = !isPublic && next.length > 0;
+  const nobody = { leaving: [], unnamed: 0, restricted };
+  if (isPublic) return NextResponse.json(nobody);
 
   const inside = await peopleInside(room);
-  const leaving = inside ? await whoCannotStay({ ...room, isPublic, enterRoleIds: next }, inside) : [];
-  if (leaving.length === 0) return NextResponse.json({ leaving: [], unnamed: 0 });
+  // Silence from the game is not an empty room: the screen says it could not check
+  if (inside === null) return NextResponse.json({ ...nobody, unknown: true });
+  const leaving = await whoCannotStay({ ...room, isPublic, enterRoleIds: next }, inside);
+  if (leaving.length === 0) return NextResponse.json(nobody);
 
   const hidden = await hiddenFrom(viewerId, leaving.flatMap((person) => (person.userId ? [person.userId] : [])));
   const named = leaving.filter((person) => !person.userId || !hidden.has(person.userId));
@@ -71,6 +75,7 @@ export async function POST(request: NextRequest, { params }: Params) {
   const shown = new Set(offered.roles.map((role) => role.id));
   const tags = new Map(memberships.map((row) => [row.userId, row.tags]));
   return NextResponse.json({
+    restricted,
     // People who don't share where they are leave too, and are only counted
     unnamed: leaving.length - named.length,
     leaving: named.map((person) => {
