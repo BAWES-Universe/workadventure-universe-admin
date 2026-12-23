@@ -73,7 +73,7 @@ describe('Universe AI limits', () => {
     answer();
     render(<UniverseAiLimits />);
     expect(await screen.findByText('Replies on Universe AI')).toBeTruthy();
-    for (const label of ['Longest reply', 'Steps in one reply', 'Keep going when cut off', 'Messages it remembers', 'Reads from a page or file', 'Room to work in one reply', 'Newest files it sees', 'Files found in one search', 'Reads from an earlier file', 'Wait for the AI', 'Text kept from a file', 'Files bots can find again', 'Guests’ files', 'Size of one version', 'Versions kept', 'Time to save', 'Media added in one save', 'Files in one artifact', 'Replies for a signed-in person', 'Replies for a guest', 'Replies for all guests on one bot']) {
+    for (const label of ['Longest reply', 'Steps in one reply', 'Keep going when cut off', 'Messages it remembers', 'Reads from a page or file', 'Room to work in one reply', 'Newest files it sees', 'Files found in one search', 'Reads from an earlier file', 'Wait for the AI', 'Text kept from a file', 'Files Bricks can find again', 'Guests’ files', 'Size of one version', 'Versions kept', 'Time to save', 'Media added in one save', 'Files in one artifact', 'Replies for a signed-in person', 'Replies for a guest', 'Replies for all guests on one Brick']) {
       expect(screen.getByText(label)).toBeTruthy();
     }
     expect(screen.getAllByText('32,000 tokens').length).toBeGreaterThan(0);
@@ -351,7 +351,7 @@ describe('Universe AI limits', () => {
   it('shows the 7 voice limits after Fair usage and saves one on its own route (#792)', async () => {
     answer();
     render(<UniverseAiLimits />);
-    expect(await screen.findByText('Voice, for all bots')).toBeTruthy();
+    expect(await screen.findByText('Voice, for all Bricks')).toBeTruthy();
     expect(screen.getByText('People with their own voice key can change the first four on their key.')).toBeTruthy();
     for (const label of ['Longest turn', 'Longest spoken reply', 'Longest reply in time', 'Listening a day', 'Keep talking without its name', 'Replies kept for text', 'Voice replies for a guest']) {
       expect(screen.getByText(label)).toBeTruthy();

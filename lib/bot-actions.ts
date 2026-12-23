@@ -289,7 +289,7 @@ export async function createRequest(
   if (existing) return again(existing);
 
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true } });
-  if (!bot) throw new BotActionError(404, 'bot_not_found', 'Bot not found');
+  if (!bot) throw new BotActionError(404, 'bot_not_found', 'Brick not found');
 
   let waitMinutes = input.reviewMinutes ?? DEFAULTS.reviewMinutes;
   if (input.conversationKey.startsWith('task:')) {

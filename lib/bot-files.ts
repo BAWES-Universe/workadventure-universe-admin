@@ -133,8 +133,8 @@ export async function passBotGate(call: BotCall): Promise<{ hidden: boolean }> {
     action: call.chat.kind === 'dm' ? 'dm' : 'chat',
     person: { signedIn: call.person.signedIn, identifier: call.person.identifier },
   });
-  if (!access) throw new BotFileError('bot_not_found', 404, 'No such bot.');
-  if (!access.allowed) throw new BotFileError('not_allowed', 403, access.reason ?? 'This person cannot use this bot.');
+  if (!access) throw new BotFileError('bot_not_found', 404, 'No such Brick.');
+  if (!access.allowed) throw new BotFileError('not_allowed', 403, access.reason ?? 'This person cannot use this Brick.');
   const privacy = await loadBotPrivacy(call.botId);
   return { hidden: privacy?.hidden === true };
 }
@@ -149,7 +149,7 @@ async function isForgotten(botId: string, who: Who): Promise<boolean> {
   return forgetting.everyone || (who.personRef !== null && forgetting.userUuids.has(who.personRef));
 }
 
-const forgotten = () => new BotFileError('forgotten', 409, 'The bot was asked to forget this person.');
+const forgotten = () => new BotFileError('forgotten', 409, 'The Brick was asked to forget this person.');
 
 export function shortIdOf(number: number): string {
   return `f${number}`;

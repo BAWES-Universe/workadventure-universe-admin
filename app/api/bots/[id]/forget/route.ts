@@ -49,7 +49,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
 
     if (!(await isBotHidden(id))) {
-      return json(request, { error: 'Forget is for bots whose chat telemetry is off.' }, 409);
+      return json(request, { error: 'Forget is for Bricks whose chat telemetry is off.' }, 409);
     }
 
     if ('everyone' in parsed.data) {
@@ -63,7 +63,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
-    if (!person) return json(request, { error: 'The bot does not remember that person.' }, 404);
+    if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
     // A row the release before #505 left under their email is moved first, so the Forget is of the person, not of one row
     await adoptEmailRows(id);
     const who = storedPlayerId(currentIdOf(person.userUuid));

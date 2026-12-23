@@ -97,7 +97,7 @@ describe('a voice key on the AI keys page', () => {
     expect(screen.getByTestId('ai-key-status').textContent).toBe('Working');
     // "If this is down" is only a line: no picker
     const ifDown = screen.getByTestId('ai-key-if-down');
-    expect(ifDown.textContent).toContain('Bots reply in text until it’s back. No other voice is used.');
+    expect(ifDown.textContent).toContain('Bricks reply in text until it’s back. No other voice is used.');
     expect(within(ifDown).queryByRole('radiogroup')).toBeNull();
     expect(screen.queryByTestId('ai-keys-empty')).toBeNull();
   });
@@ -123,7 +123,7 @@ describe('a voice key on the AI keys page', () => {
     render(<AiKeysPage />);
     const text = (await screen.findByTestId('ai-key-down-text')).textContent ?? '';
     expect(text).toMatch(/^Down since .*: ElevenLabs is out of credit\. Sales Researcher replies in text until it’s back\./);
-    expect(text).toContain(`Universe checks again, at most every ${RECHECK_MINUTES} minutes, whenever a bot needs it, and switches back as soon as the key answers.`);
+    expect(text).toContain(`Universe checks again, at most every ${RECHECK_MINUTES} minutes, whenever a Brick needs it, and switches back as soon as the key answers.`);
     expect(screen.getByTestId('ai-key-status').textContent).toBe('Down');
   });
 
@@ -253,7 +253,7 @@ describe('a voice key on the AI keys page', () => {
     answer({ voice: [voiceKey] });
     render(<AiKeysPage />);
     await screen.findByText('My ElevenLabs', { selector: 'h2' });
-    expect(screen.getByText('Deletes it everywhere. Its bot replies in text.')).toBeTruthy();
+    expect(screen.getByText('Deletes it everywhere. Its Brick replies in text.')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog.textContent).toContain('Sales Researcher in Sandbox Universe replies in text.');
@@ -314,7 +314,7 @@ describe('the limits of a voice key', () => {
     fireEvent.click(await screen.findByTestId('ai-key-limits-change'));
     const dialog = await screen.findByRole('dialog');
     expect(dialog.textContent).toContain('Limits for My ElevenLabs');
-    expect(dialog.textContent).toContain('For bots that use this key.');
+    expect(dialog.textContent).toContain('For Bricks that use this key.');
     for (const id of ['turnSeconds', 'replyCharacters', 'replySeconds', 'listenMinutesPerDay']) expect(within(dialog).getByTestId(`limit-${id}`)).toBeTruthy();
     expect(within(dialog).getAllByText('Recommended').length).toBeGreaterThanOrEqual(4);
     fireEvent.click(within(dialog).getByTestId('limit-turnSeconds'));
@@ -351,7 +351,7 @@ describe('lending a voice key', () => {
     render(<AiKeysPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'Lend to a universe' }));
     const dialog = await screen.findByRole('dialog');
-    expect(dialog.textContent).toContain('Universes where you can manage bots. Lending moves no bot: in a bot you made there, pick this key under Voice.');
+    expect(dialog.textContent).toContain('Universes where you can manage Bricks. Lending moves no Brick: in a Brick you made there, pick this key under Voice.');
     expect(await within(dialog).findByText('Plugn')).toBeTruthy();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Lend' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/me/voice-keys/vk-1/lend', expect.objectContaining({ method: 'POST', body: JSON.stringify({ universeId: 'u-2' }) })));
@@ -364,7 +364,7 @@ describe('lending a voice key', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Lend to a universe' }));
     const dialog = await screen.findByRole('dialog');
     await within(dialog).findByText('Plugn');
-    expect(dialog.textContent).toContain('Every model on this key’s list. Each bot picks one on its page.');
+    expect(dialog.textContent).toContain('Every model on this key’s list. Each Brick picks one on its page.');
     expect(dialog.textContent).not.toContain('adds later');
   });
 
@@ -411,7 +411,7 @@ describe('the You card', () => {
     expect(status.textContent).toBe('All working');
     expect(screen.getByRole('heading', { level: 2 }).textContent).toContain('2');
     expect(screen.getByText('598 replies on your keys this month')).toBeTruthy();
-    expect(within(screen.getAllByTestId('ai-keys-card-key')[1]).getByText('Lent to Sandbox Universe · 1 bot')).toBeTruthy();
+    expect(within(screen.getAllByTestId('ai-keys-card-key')[1]).getByText('Lent to Sandbox Universe · 1 Brick')).toBeTruthy();
   });
 
   it('turns amber and says what the bots do when a voice key is down', async () => {
