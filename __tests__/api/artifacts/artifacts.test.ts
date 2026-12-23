@@ -1140,6 +1140,34 @@ describe('artifacts', () => {
       expect((await page(id)).byName).toBe('AH(Melon)');
     });
 
+    it('takes a name sent with a share only as the first offer: a window left behind cannot undo what was chosen since', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const kept = () => db.artifacts.find((a) => a.id === id)!.nameOnLink;
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      await sharing(id, { nameOnLink: false });
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect(kept()).toBe(false);
+      await sharing(id, { openScope: 'chat' });
+      expect((await sharing(id, { openScope: 'link', nameOnLink: true })).status).toBe(200);
+      expect(kept()).toBe(false);
+    });
+
+    it('keeps a link that was already open without a name nameless when it is closed and opened again', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const kept = () => db.artifacts.find((a) => a.id === id)!.nameOnLink;
+      // Open by link with no choice: a page from before, or one shared from a window without the switch
+      await sharing(id, { openScope: 'link' });
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect(kept()).toBeNull();
+      await sharing(id, { openScope: 'chat' });
+      expect(kept()).toBe(false);
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect(kept()).toBe(false);
+      expect((await page(id)).byName).toBeNull();
+    });
+
     it('never puts an email address on the page as a name, and takes only true or false', async () => {
       const made = await makeApp();
       const id = made.artifact.id;

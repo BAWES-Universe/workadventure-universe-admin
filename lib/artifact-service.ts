@@ -977,8 +977,13 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     }
     if (input.nameOnLink !== undefined) {
       if (typeof input.nameOnLink !== 'boolean') throw new ArtifactError('invalid_name_on_link', 422, 'Whether the link shows your name is true or false.');
-      data.nameOnLink = input.nameOnLink;
+      // Sent along with sharing it by link, the choice is the offer of a window that shows the switch: it stands only
+      // while there is no choice yet and the link is not open already. A window left behind cannot undo what was chosen since.
+      const offer = data.openScope !== undefined && isOpenByLink({ openScope: data.openScope });
+      if (!offer || (artifact.nameOnLink === null && !isOpenByLink(artifact))) data.nameOnLink = input.nameOnLink;
     }
+    // A link that was open without a choice showed no name: closing it keeps it that way when it is opened again
+    if (artifact.nameOnLink === null && isOpenByLink(artifact) && data.openScope !== undefined && !isOpenByLink({ openScope: data.openScope })) data.nameOnLink = false;
     if (Object.keys(data).length === 0) throw new ArtifactError('nothing_to_change', 422, 'Send who can open it, who can ask for changes, or whether the link shows your name.');
     // What this request wrote, as read with the write's own condition (the write below lands only on the openScope read here)
     const wrote = () => observeCommit(artifact.id, {
@@ -1018,7 +1023,12 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
     const count = await prisma.$transaction(async (tx) => {
-      const where = { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, ...(onlyName ? { updatedAt: artifact.updatedAt } : {}) };
+      // A write of the choice also lands only on the choice it was decided against
+      const where = {
+        id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope,
+        ...(onlyName ? { updatedAt: artifact.updatedAt } : {}),
+        ...(data.nameOnLink === undefined ? {} : { nameOnLink: artifact.nameOnLink }),
+      };
       const { count: written } = await tx.artifact.updateMany({ where, data });
       // Narrower access takes the listing off in the same step (Discover, D13)
       if (written === 1) await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
