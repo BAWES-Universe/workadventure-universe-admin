@@ -482,6 +482,20 @@ run('The files a finished computer job made reach the chat as cards, in a real d
       expect((await mine([id])).map((report) => report.handed.length)).toEqual([1]);
     });
 
+    it('does not wait for the books over a time of nothing, which the sweep would never come for', async () => {
+      const sara = await person('sara');
+      const id = await started(sara);
+      const books = meter.recordMeterEvent as jest.Mock;
+      books.mockRejectedValue(new Error('books down'));
+      try {
+        await finishJob(id, 'failed', NOW);
+      } finally {
+        books.mockImplementation(actualRecord);
+      }
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id } })).toMatchObject({ secondsRun: 0 });
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id } })).endClosedAt).not.toBeNull();
+    });
+
     it('does not take a copy that is still being saved for one a stopped server left, however long it runs within the archive’s limit', async () => {
       const sara = await person('sara');
       const id = await started(sara);
@@ -491,7 +505,8 @@ run('The files a finished computer job made reach the chat as cards, in a real d
       // As the real save does: a row says a copy of this Brick is under way
       const write = await prisma.savedCopyWrite.create({ data: { botId: sara.brickId, startedAt: minutes(9), expiresAt: minutes(129) } });
       try {
-        await sweepComputers(minutes(20));
+        // Past the archive's own limit and still within the time putting it in place may take
+        await sweepComputers(minutes(30));
         expect(await machineOf(sara.brickId)).toBe('resting');
         copy.release();
         await finishing;

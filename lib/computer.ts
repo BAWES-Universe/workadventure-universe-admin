@@ -416,9 +416,7 @@ async function saveCopy(botId: string, ref: string, provider: Provider): Promise
     // A copy the provider handed back instead of saving (a stopped machine answers with its last one) can be older than this save began: nothing newer than IT exists, so it is the cutoff
     // (the earlier of the two). A fresh save keeps `began`, as the copy's own time is after it.
     const cutoff = copy.savedAt.getTime() < began.getTime() ? copy.savedAt : began;
-    await prisma.brickComputer.updateMany({ where: { botId }, data: { filesBytes: BigInt(Math.max(0, Math.trunc(copy.bytes))), filesSavedAt: copy.savedAt } });
-    // Only ever forward: it is also what a slower, older save is refused by when it comes to publish (lib/agent37/saved-copies)
-    await prisma.brickComputer.updateMany({ where: { botId, OR: [{ filesSaveBeganAt: null }, { filesSaveBeganAt: { lt: cutoff } }] }, data: { filesSaveBeganAt: cutoff } });
+    await prisma.brickComputer.updateMany({ where: { botId }, data: { filesBytes: BigInt(Math.max(0, Math.trunc(copy.bytes))), filesSavedAt: copy.savedAt, filesSaveBeganAt: cutoff } });
     // The copy is kept in our own storage, beside the machine's disk: what is kept is written when its size changes
     await recordKeptBytes({ botId, reason: 'saved', machineBytes: provider.diskBytes?.() ?? null, copyBytes: Math.max(0, Math.trunc(copy.bytes)) });
     // A plain copy newer than the cold-storage ones now exists, so those are not kept (they cost bucket space and say nothing newer)
@@ -3267,6 +3265,9 @@ const SLOW_ENDING_MS = 30_000;
 const BILL_TRIES = 3;
 const BILL_RETRY_MS = 200;
 
+/** The longest a save of the computer's files can still be at work after it was written down: the archive's own limit, and then putting the copy in place. */
+const SAVE_AT_WORK_MS = ARCHIVE_TIMEOUT_MS + 12 * 60_000;
+
 /** Times the steps of one ending, for the one line that says where an end's time went. */
 function stepClock(): { time: <T>(step: string, work: () => Promise<T>) => Promise<T>; took: Record<string, number>; total: () => number } {
   const took: Record<string, number> = {};
@@ -3572,7 +3573,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       if (held) {
         // What ran is written to the books first, and a write that fails is written again by the next sweep (same event id, so never twice)
         const { cost, recorded } = await recordComputerTime({ id: job.id, botId: job.botId, personId: job.personId, runId: job.runId, startedAt: job.startedAt, reservationKey: job.reservationKey }, seconds, now, { endedBy, status }, undefined, pricedUntil, BILL_TRIES);
-        billed = recorded;
+        // A time of nothing owes nothing, and the sweep does not come for it: it is not waited for
+        billed = recorded || seconds <= 0;
         await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now);
       } else {
         await releaseRoom({ key: job.reservationKey }, now);
@@ -4098,8 +4100,8 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   for (const machine of stuck) {
     // A sleep of ours that can still land (live, or a dead sender's inside its life, longer than these 5 minutes) keeps the claim: the machine is not called working under it
     if (machine.providerRef && (await openPowerOpOf(prisma, machine.providerRef))) continue;
-    // A rest whose copy of the files is still being saved is not a stopped server's: a copy may take longer than these 5 minutes, up to the longest the archive may take
-    if ((await prisma.savedCopyWrite.count({ where: { botId: machine.botId, startedAt: { gt: new Date(now.getTime() - ARCHIVE_TIMEOUT_MS) } } })) > 0) continue;
+    // A rest whose copy of the files is still being saved is not a stopped server's: a copy may take much longer than these 5 minutes
+    if ((await prisma.savedCopyWrite.count({ where: { botId: machine.botId, startedAt: { gt: new Date(now.getTime() - SAVE_AT_WORK_MS) } } })) > 0) continue;
     if ((await prisma.computerJob.count({ where: { botId: machine.botId, status: { in: ['running', 'waiting'] } } })) === 0) {
       // Only the claim that was seen to be stale: a rest that finished since, or a newer claim, is left as it is
       await prisma.brickComputer.updateMany({ where: { botId: machine.botId, machine: 'resting', restClaimedAt: machine.restClaimedAt }, data: { machine: 'working', restClaimedAt: null } });
