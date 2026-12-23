@@ -4,7 +4,9 @@ import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { MAX_ACTION_ROWS } from '@/lib/app-actions/grant';
 import { asksFirstApp, withAskFirst, withoutProvider } from '@/lib/app-actions/sort';
 import type { Heading } from '@/lib/mcp-tool-policy';
-import { logoPath, mineFor, ownSignInWords, type DirectoryApp } from '@/lib/provider-apps/directory';
+import { logoPath, mineFor, type DirectoryApp } from '@/lib/provider-apps/directory';
+import { hasOwnSignIn, ownSignInWords } from '@/lib/app-own-sign-in-read';
+import { confirmIfPending } from '@/lib/app-connections';
 import { resolveApp } from '@/lib/provider-apps/resolve';
 import { forgetAfterRefresh } from '@/lib/provider-apps/refresh';
 import type { Connect } from '@/lib/provider-apps/values';
@@ -94,6 +96,13 @@ export interface DirectoryDetail extends DirectoryApp {
   guideUrl: string | null;
 }
 
+/** An older ready-made sign-in the person finished late counts before the page offers them the App's own sign-in. */
+async function readyMadeSettled(ownerId: string, key: string): Promise<void> {
+  if (!(await hasOwnSignIn(key))) return;
+  const pending = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key, providerConfirmedAt: null } });
+  if (pending) await confirmIfPending(pending);
+}
+
 /** The App's page for a person, or null when it is not listed or is turned off. */
 export async function directoryDetail(ownerId: string, key: string, options: { all?: boolean } = {}): Promise<DirectoryDetail | null> {
   const app = await resolveApp(key);
@@ -118,7 +127,7 @@ export async function directoryDetail(ownerId: string, key: string, options: { a
           })
         : prisma.appAction.groupBy({ by: ['heading'], where: { toolkit: key }, _count: { _all: true } }),
     read ? prisma.appAction.findMany({ where: { toolkit: key }, orderBy: [{ position: 'asc' }], take: SAMPLE, select: { slug: true, title: true, heading: true } }) : Promise.resolve([]),
-    mineFor(ownerId, [key]),
+    readyMadeSettled(ownerId, key).then(() => mineFor(ownerId, [key])),
     app.connect === 'key' ? providerDetail(key) : Promise.resolve(null),
   ]);
   // With its own sign-in on, the App is one tap whatever the ready-made way asks for: no key fields, no setup to ask for

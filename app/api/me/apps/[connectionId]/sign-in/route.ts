@@ -5,6 +5,7 @@ import { getManagedConnection } from '@/lib/app-team-access';
 import { startOAuth } from '@/lib/mcp/oauth-start';
 import { gitHubSignInUrl } from '@/lib/github/connection';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
+import { withSetupAsItIsNow } from '@/lib/app-own-sign-in';
 
 export const runtime = 'nodejs';
 
@@ -21,8 +22,10 @@ export async function OPTIONS(request: NextRequest) {
 export async function GET(request: NextRequest, { params }: { params: Promise<{ connectionId: string }> }) {
   return appsRoute(request, METHODS, 'starting a sign-in', async (user, respond) => {
     const { connectionId } = await params;
-    const connection = await getManagedConnection(connectionId, user.id);
-    if (!connection) return respond({ error: NOT_FOUND }, 404);
+    const managed = await getManagedConnection(connectionId, user.id);
+    if (!managed) return respond({ error: NOT_FOUND }, 404);
+    // An App's own sign-in may have moved since this connection was made (lib/app-own-sign-in.ts)
+    const connection = await withSetupAsItIsNow(managed);
     // A person's GitHub signs in through Universe's GitHub App (game #2041)
     if (connection.source === 'github') {
       if (connection.ownerId !== user.id) return respond({ error: NOT_FOUND }, 404);

@@ -11,13 +11,43 @@ import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
 export interface OwnSignIn {
   on: boolean;
   serverUrl: string;
+  /** The App's address, its sign-in page and where the sign-in is exchanged are all https. */
+  secure: boolean;
+}
+
+const https = (address: string | null | undefined): boolean => !!address && /^https:\/\//i.test(address.trim());
+
+function allHttps(serverUrl: string, authConfig: string | null): boolean {
+  if (!https(serverUrl) || !authConfig) return false;
+  try {
+    const config = parseOAuthConfig(decryptApiKey(authConfig));
+    return https(config?.authorizeUrl) && https(config?.tokenUrl);
+  } catch {
+    return false;
+  }
 }
 
 /** Of these App keys, the ones that have their own sign-in now, or had it (`on: false`). */
 export async function ownSignIns(keys: readonly string[]): Promise<Map<string, OwnSignIn>> {
   if (keys.length === 0) return new Map();
-  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, key: { in: [...keys] } }, select: { key: true, serverUrl: true, enabled: true } });
-  return new Map(entries.map((entry) => [entry.key, { on: entry.enabled, serverUrl: entry.serverUrl }]));
+  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, key: { in: [...keys] } }, select: { key: true, serverUrl: true, enabled: true, authConfig: true } });
+  return new Map(entries.map((entry) => [entry.key, { on: entry.enabled, serverUrl: entry.serverUrl, secure: allHttps(entry.serverUrl, entry.authConfig) }]));
+}
+
+/** What a person is told before they connect: where the App's own sign-in goes. Nothing while it is off. */
+export function ownSignInWords(own: OwnSignIn | undefined): { host: string; secure: boolean } | undefined {
+  if (!own?.on) return undefined;
+  return { host: new URL(own.serverUrl).host, secure: own.secure };
+}
+
+/** Whether this App key has (or had) its own sign-in. */
+export async function hasOwnSignIn(key: string): Promise<boolean> {
+  return (await prisma.appCatalogEntry.count({ where: { key, ownSignIn: true } })) > 0;
+}
+
+/** Every App that has its own sign-in, on or off. */
+export async function ownSignInAppKeys(): Promise<Set<string>> {
+  return new Set((await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true }, select: { key: true } })).map((entry) => entry.key));
 }
 
 /** Every App that has its own sign-in on now. */

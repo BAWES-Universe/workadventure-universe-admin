@@ -23,7 +23,11 @@ import { GET as appPage } from '@/app/api/me/apps/directory/[key]/route';
 import { GET as catalog } from '@/app/api/me/apps/catalog/route';
 import { offerableForBrick } from '@/lib/app-offerable';
 import { demandReport } from '@/lib/app-demand';
-import { createConnection } from '@/lib/app-connections';
+import { checkAppUse, createConnection, grantToBrick, listConnections } from '@/lib/app-connections';
+import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
+import { pauseCapability, resumeCapability } from '@/lib/capability-pause';
+import { listReadyMadeForPerson } from '@/lib/app-adapter/ready-made';
+import { GET as startSignIn } from '@/app/api/me/apps/[connectionId]/sign-in/route';
 import { createBrick } from '@/lib/brick-create';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -247,5 +251,71 @@ run('an App with its own sign-in, in a real database', () => {
     expect(after).toMatchObject({ connect: 'key', connectionId: made.body.id });
     expect(after.ownSignIn).toBeUndefined();
     expect(await prisma.appConnection.findUnique({ where: { id: made.body.id! } })).toMatchObject({ catalogKey: KEY });
+  });
+
+  it('says an https address whose sign-in is not https is not secure', async () => {
+    appAnswers({ base: `http://auth.${tag}.example` });
+    expect((await turnOn()).status).toBe(409);
+    expect((await save({ on: true, serverUrl: ADDRESS, acceptInsecure: true })).status).toBe(200);
+    setAdapterForTests(adapter());
+    expect((await page()).ownSignIn).toEqual({ host: `mcp.${tag}.example`, secure: false });
+    expect((await offerableForBrick(brick, `sara-${tag}`, `attio ${tag}`))!.find((app) => app.key === KEY)?.ownSignIn).toEqual({ host: `mcp.${tag}.example`, secure: false });
+  });
+
+  it('tells a chat card where it connects, and leaves it off the one-tap list until then', async () => {
+    setAdapterForTests(adapter());
+    await turnOn();
+    const offer = async () => (await offerableForBrick(brick, `sara-${tag}`, `attio ${tag}`))!.find((app) => app.key === KEY);
+    expect((await offer())?.ownSignIn).toEqual({ host: `mcp.${tag}.example`, secure: true });
+    expect((await listReadyMadeForPerson(sara)).map((app) => app.key)).not.toContain(KEY);
+    await signedIn((await connect()).body.id!);
+    expect((await offer())?.ownSignIn).toBeUndefined();
+  });
+
+  it('stops a connection made with it when the App is switched off or Apps are paused', async () => {
+    setAdapterForTests(adapter());
+    await turnOn();
+    const made = (await connect()).body.id!;
+    await signedIn(made);
+    const grant = (await grantToBrick(sara, made, brick))!;
+    const use = (callId: string) => checkAppUse(brick, grant.id, { forOwner: true, callId });
+    expect(await use(`a-${tag}`)).toMatchObject({ allowed: true });
+
+    await pauseCapability('apps', boss);
+    expect(await use(`b-${tag}`)).toMatchObject({ allowed: false, reason: 'paused' });
+    await resumeCapability('apps', boss);
+
+    try {
+      await changeReadyMadeApps({ apps: { [KEY]: { enabled: false } } }, boss);
+      forgetOverrides();
+      forgetProviderRows();
+      expect(await use(`c-${tag}`)).toMatchObject({ allowed: false, reason: 'off' });
+      expect((await listConnections(sara)).find((one) => one.id === made)?.switchedOff).toBe(true);
+    } finally {
+      await changeReadyMadeApps({ apps: { [KEY]: null } }, boss);
+    }
+  });
+
+  it('signs a lost sign-in in again at the address as it is now', async () => {
+    setAdapterForTests(adapter());
+    await turnOn();
+    const made = (await connect()).body.id!;
+    await signedIn(made);
+    await prisma.appConnection.update({ where: { id: made }, data: { signInLostAt: new Date() } });
+    const moved = `https://mcp2.${tag}.example/mcp`;
+    expect((await save({ on: true, serverUrl: moved })).status).toBe(200);
+    asSara();
+    const started = await (await startSignIn(request(`/api/me/apps/${made}/sign-in`), params({ connectionId: made }))).json();
+    expect(new URL(started.authorizeUrl).searchParams.get('resource')).toBe(moved);
+    expect(await prisma.appConnection.findUnique({ where: { id: made } })).toMatchObject({ serverUrl: moved });
+  });
+
+  it('counts an older ready-made sign-in finished late before offering its own', async () => {
+    const ready = adapter();
+    (ready.connectionStatus as jest.Mock).mockResolvedValue('active');
+    setAdapterForTests(ready);
+    const late = await createConnection(sara, { name: 'Attio', serverUrl: 'https://ready.example/mcp', authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: KEY, providerAccountId: `ca_${tag}`, connectKind: 'signIn' });
+    await turnOn();
+    expect((await page()).connectionId).toBe(late.id);
   });
 });

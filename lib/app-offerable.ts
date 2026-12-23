@@ -7,7 +7,7 @@ import { getGitHubApp } from '@/lib/github/app';
 import { GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
 import { brickOwnRowsOf, ownCopyWorks, sameApp } from '@/lib/app-same';
 import { topicKey } from '@/lib/brick-offers';
-import { ownSignIns, theirConnection } from '@/lib/app-own-sign-in-read';
+import { ownSignInWords, ownSignIns, theirConnection } from '@/lib/app-own-sign-in-read';
 
 /** One app on the list as the bot server needs it to tell a Brick what it may offer its owner. Never the link or the sign-in. */
 export interface OfferableApp {
@@ -25,6 +25,8 @@ export interface OfferableApp {
   connected: boolean;
   /** This Brick already has a grant on it. */
   usable: boolean;
+  /** Only when connecting it now goes to the App's own sign-in: the chat card says where, before they tap. */
+  ownSignIn?: { host: string; secure: boolean };
 }
 
 const nameKey = (name: string) => name.trim().toLowerCase();
@@ -166,7 +168,9 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     // One they already connected is still shown as it is; one they only have by their own link or key is not suggested
     const theirs = theirConnection(ownWays.get(app.key), byToolkit.get(app.key), byCatalogKey.get(app.key));
     if (!theirs && alreadyAdded(app, true)) continue;
-    out.push({ key: app.key, name: app.name, blurb: '', kind: 'readyMade', ...view(theirs) });
+    const state = view(theirs);
+    const ownSignIn = state.connected ? undefined : ownSignInWords(ownWays.get(app.key));
+    out.push({ key: app.key, name: app.name, blurb: '', kind: 'readyMade', ...state, ...(ownSignIn ? { ownSignIn } : {}) });
   }
   return out;
 }

@@ -1,3 +1,4 @@
+import type { AppConnection } from '@prisma/client';
 import type { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
@@ -138,6 +139,37 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   return saved();
 }
 
+/** What makes a sign-in: the address, the client and where the person is sent. Never the tokens. */
+function setupOf(serverUrl: string, authConfig: string | null): string | null {
+  if (!authConfig) return null;
+  try {
+    const config = JSON.parse(decryptApiKey(authConfig)) as Record<string, unknown>;
+    return JSON.stringify([serverUrl, config.clientId, config.clientSecret, config.authorizeUrl, config.tokenUrl, config.scopes]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A sign-in that has to be made (again) takes the App's address and setup as they are now, when a super admin changed them. A connection that
+ * works is left alone. Written only over what was read: a sign-in finishing in another window at the same moment keeps what it saved.
+ */
+async function takeSetupAsItIsNow(connection: AppConnection, entry: { serverUrl: string; authConfig: string | null }): Promise<AppConnection> {
+  if (connectedState(connection).connected || setupOf(connection.serverUrl, connection.authConfig) === setupOf(entry.serverUrl, entry.authConfig)) return connection;
+  await prisma.appConnection.updateMany({
+    where: { id: connection.id, authConfig: connection.authConfig, signInGeneration: connection.signInGeneration },
+    data: { serverUrl: entry.serverUrl, authConfig: entry.authConfig },
+  });
+  return prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } });
+}
+
+/** Before a sign-in of a connection begins: one made with an App's own sign-in, while that is on, takes its address and setup as they are now. */
+export async function withSetupAsItIsNow(connection: AppConnection): Promise<AppConnection> {
+  if (connection.source !== 'listed' || !connection.catalogKey) return connection;
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: connection.catalogKey, ownSignIn: true, enabled: true } });
+  return entry ? takeSetupAsItIsNow(connection, entry) : connection;
+}
+
 /**
  * "Connect" on an App whose own sign-in is on: the person's connection with that sign-in (made now, or the one they started before) and the
  * address of the App's sign-in page. Null when this is not the way for them: the App's own sign-in is off, the App is off, or they already
@@ -156,14 +188,10 @@ export async function connectOwnSignIn(
 
   const made = await connectFromCatalog(ownerId, key);
   if (!made) return null;
-  let connection = await prisma.appConnection.findUnique({ where: { id: made.id } });
-  if (!connection) return null;
-  const state = connectedState(connection);
-  if (state.connected) return { id: connection.id, redirectUrl: null, created: false };
-  // A sign-in that was started and never finished takes the address and sign-in as they are now
-  if (!made.created && !state.reconnectRequired && !connection.signInLostAt) {
-    connection = await prisma.appConnection.update({ where: { id: connection.id }, data: { serverUrl: entry.serverUrl, authConfig: entry.authConfig } });
-  }
+  const found = await prisma.appConnection.findUnique({ where: { id: made.id } });
+  if (!found) return null;
+  const connection = await takeSetupAsItIsNow(found, entry);
+  if (connectedState(connection).connected) return { id: connection.id, redirectUrl: null, created: false };
   if (!connection.authConfig) return { failed: 'This App’s sign-in is not set up', status: 500 };
   const started = startOAuth({
     request,

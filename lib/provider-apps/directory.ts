@@ -5,7 +5,7 @@ import { GROUPS } from '@/lib/provider-apps/groups';
 import { closeNames, likeEscape, queryWords } from '@/lib/provider-apps/search';
 import { effectiveConnect, type Connect } from '@/lib/provider-apps/values';
 import { ensureProviderApps, forgetAfterRefresh } from '@/lib/provider-apps/refresh';
-import { ownSignInKeys, ownSignIns, theirConnection, type OwnSignIn } from '@/lib/app-own-sign-in-read';
+import { ownSignInKeys, ownSignInWords, ownSignIns, theirConnection, type OwnSignIn } from '@/lib/app-own-sign-in-read';
 
 /**
  * What a person sees of the Apps: one directory of every App on the provider's list (cached in `provider_apps`), searched, grouped and
@@ -57,13 +57,6 @@ export interface Theirs {
   connections: Map<string, string>;
   asked: Set<string>;
   own: Map<string, OwnSignIn>;
-}
-
-/** Where an App's own sign-in connects, as the App's page shows it, or nothing while it is off. */
-export function ownSignInWords(own: OwnSignIn | undefined): { host: string; secure: boolean } | undefined {
-  if (!own?.on) return undefined;
-  const url = new URL(own.serverUrl);
-  return { host: url.host, secure: url.protocol === 'https:' };
 }
 
 /** What the card of an App shows, with what a super admin changed (the name, a sign-in setup of their own) laid over it. */
@@ -240,6 +233,8 @@ export async function directoryGroups(ownerId: string): Promise<{ total: number;
  * The short list older game clients ask for: Apps that connect with one tap or with nothing (and ones a super admin gave a sign-in setup of
  * their own), plus every App the person has connected themselves whatever its way in. Apps a super admin turned off are left out, and an
  * App a super admin added by hand (the provider does not list it) is there under the name given.
+ * An App with its own sign-in on is left out until they have a ready-made connection of it: this list connects with one tap, and where
+ * that sign-in goes is said on the App's own page first.
  */
 export async function connectableForPerson(ownerId: string): Promise<{ key: string; name: string; connectionId: string | null }[]> {
   await ensureProviderApps(25_000);
@@ -257,10 +252,12 @@ export async function connectableForPerson(ownerId: string): Promise<{ key: stri
   // (not an App the provider lists: one it lists and that is left out above, such as one that needs a setup that is not done, stays left out)
   const listed = new Set((await prisma.providerApp.findMany({ where: { key: { in: [...overrides.keys()] } }, select: { key: true } })).map((row) => row.key));
   for (const [key, override] of overrides) if (override.name && !found.has(key) && !listed.has(key) && (override.enabled ?? true)) found.set(key, override.name);
+  const ownOn = new Set(await ownSignInKeys());
   const apps: { key: string; name: string; connectionId: string | null }[] = [];
   for (const [key, listedName] of found) {
     const override = overrides.get(key);
     if (override?.enabled === false) continue;
+    if (ownOn.has(key) && !connections.has(key)) continue;
     apps.push({ key, name: override?.name ?? listedName, connectionId: connections.get(key) ?? null });
   }
   return apps.sort((a, b) => a.name.localeCompare(b.name));
