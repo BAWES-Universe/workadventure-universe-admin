@@ -367,10 +367,43 @@ run('payments for pages, in a real database', () => {
       const open = await order('wish-open-1');
       expect((await list(jobId)).body.test.orders[0]).toMatchObject({ state: 'checking', note: null, contact: null });
       expect(await kept(open)).toMatchObject(words);
-      // The service says it failed: its last word
+      // The service says it failed. The same checkout can still be paid inside the late window, so the words wait for it to close
       status = 'DECLINED';
       expect((await settle(open))?.status).toBe('not_paid');
+      expect(await kept(open)).toEqual({ status: 'not_paid', ...words });
+      const window = (await getBrickLimits()).latePaymentHours * 3_600_000;
+      await sweepPageOrders(new Date(Date.now() + window - 3_600_000));
+      expect(await kept(open)).toEqual({ status: 'not_paid', ...words });
+      await sweepPageOrders(new Date(Date.now() + window + 3_600_000));
       expect(await kept(open)).toEqual({ status: 'not_paid', note: null, contact: null });
+
+      // Failed, then paid on the same checkout: the seller gets the words with the sale
+      status = 'INITIATED';
+      const retried = await order('wish-retried-3');
+      status = 'DECLINED';
+      expect((await settle(retried))?.status).toBe('not_paid');
+      // Asked again while closed, and still failed
+      await prisma.appPageOrder.update({ where: { id: retried }, data: { checkedAt: null } });
+      expect((await settle(retried))?.status).toBe('not_paid');
+      await sweepPageOrders(new Date());
+      expect(await kept(retried)).toEqual({ status: 'not_paid', ...words });
+      status = 'CAPTURED';
+      await prisma.appPageOrder.update({ where: { id: retried }, data: { checkedAt: null } });
+      expect((await settle(retried))?.status).toBe('paid');
+      expect(await kept(retried)).toEqual({ status: 'paid', ...words });
+
+      // Paid for something else: a person looks at it, so the words stay until the long wait's end
+      status = 'INITIATED';
+      const other = await order('wish-other-4');
+      status = 'CAPTURED';
+      gateway({ record: (id) => paidRecord(id, { status, amount: 9 }) });
+      expect((await settle(other))?.status).toBe('cant_confirm');
+      await sweepPageOrders(new Date(Date.now() + window + 3_600_000));
+      expect(await kept(other)).toEqual({ status: 'cant_confirm', ...words });
+      await sweepPageOrders(new Date(Date.now() + 200 * 86_400_000));
+      expect(await kept(other)).toEqual({ status: 'cant_confirm', note: null, contact: null });
+      status = 'INITIATED';
+      gateway({ record: (id) => paidRecord(id, { status, amount: 3 }) });
 
       // Ran out of time with no last word: it may still be paid, so the words wait, hidden, until the buyer would be told nothing was confirmed
       status = 'INITIATED';

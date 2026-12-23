@@ -469,8 +469,11 @@ function checkoutTerms(job: CheckoutJob | null, seesLatest: boolean, displayed: 
   return { job, connection, definition, payment: definition.payment };
 }
 
-/** Orders that can no longer be paid: the service has had its last word, or it never gave this order a payment to ask about. */
-const NEVER_PAID: Prisma.AppPageOrderWhereInput = { OR: [{ reconciled: true }, { providerRef: null }] };
+/**
+ * Orders that can never be paid: the service never gave them a payment to ask about. A "failed" from the service is not this: the same
+ * checkout can still be paid until the late window closes, so those words are erased then, by the sweep.
+ */
+const NEVER_PAID: Prisma.AppPageOrderWhereInput = { providerRef: null };
 /** What a buyer wrote for the seller, taken off an order. */
 const NO_BUYER_WORDS = { note: null, contact: null };
 
@@ -1172,7 +1175,7 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
   // A closed order that the service still does not call completed stays closed. When the service names a final failed state nothing more is asked
   // after the late window: that is its last word. Anything else (started, authorised only) is not, and stays in the long wait.
   if (wasClosed) {
-    if (failed) await prisma.appPageOrder.updateMany({ where: { id: order.id, status: 'not_paid' }, data: { reconciled: true, ...NO_BUYER_WORDS } }).catch(() => undefined);
+    if (failed) await prisma.appPageOrder.updateMany({ where: { id: order.id, status: 'not_paid' }, data: { reconciled: true } }).catch(() => undefined);
     return failed && pastWindow ? nothingMoreToAsk(view('not_paid')) : view('not_paid');
   }
   // Only a state the service names as final closes an order early; anything else (started, authorised only, a state we never heard of) stays
@@ -1535,8 +1538,22 @@ export async function sweepPageOrders(now: Date = new Date(), deps: GuardDeps = 
   for (const order of never) {
     if (await moveOrder(order.id, { from: 'creating', to: 'not_paid', reason: 'start_never_finished', data: { closedAt: new Date(order.createdAt.getTime() + limits.checkoutOpenHours * HOUR) } }).catch(() => false)) sweep.ended += 1;
   }
+  // What the buyer wrote for the seller on an order that was not paid. The service said "failed": it is kept until the late window has
+  // closed, and a look claimed just before that has had time to answer
+  const answeredBefore = now.getTime() - limits.latePaymentHours * HOUR - limits.keyCallSeconds * 1000 - START_GRACE_MS;
+  await prisma.appPageOrder.updateMany({
+    where: {
+      status: 'not_paid',
+      reconciled: true,
+      AND: [
+        { OR: [{ note: { not: null } }, { contact: { not: null } }] },
+        { OR: [{ closedAt: { lt: new Date(answeredBefore) } }, { closedAt: null, createdAt: { lt: new Date(answeredBefore - limits.checkoutOpenHours * HOUR) } }] },
+      ],
+    },
+    data: NO_BUYER_WORDS,
+  });
   // A service may never give a last word about a checkout nobody paid: once the buyer would be told that no payment could be confirmed, what
-  // they wrote for the seller is not kept any longer (the looks at the service go on)
+  // they wrote for the seller is not kept any longer (the looks at the service go on). A payment for something else waits this long too
   const saidOverBefore = now.getTime() - LONG_WAIT_WORDS_MS - limits.latePaymentHours * HOUR;
   await prisma.appPageOrder.updateMany({
     where: {
