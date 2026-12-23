@@ -267,6 +267,15 @@ describe('/api/friends', () => {
       await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-b', settings: { friendsSeeLocation: false } });
       expect((await friendsOf('a')).friends[0]).toEqual(expect.objectContaining({ shareLocation: false, lastSeenAt: null }));
     });
+
+    it('turning the switch back on never shares with more than friends', async () => {
+      const room = () => db.preferences.find((p) => p.userId === 'b' && p.key === 'people.shareRoom')?.value;
+      db.preferences.push({ userId: 'b', key: 'people.shareRoom', value: 'friends' });
+      await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-b', settings: { friendsSeeLocation: false } });
+      expect(room()).toBe('nobody');
+      await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-b', settings: { friendsSeeLocation: true } });
+      expect(room()).toBe('friends');
+    });
   });
 
   describe('search', () => {
