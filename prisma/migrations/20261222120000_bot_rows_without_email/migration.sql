@@ -137,6 +137,17 @@ FROM "bot_memory_item_forgets" f JOIN "bot_memory_apart" a ON f."bot_id" = a."bo
 DELETE FROM "bot_memory_item_forgets" f USING "bot_memory_apart" a WHERE f."bot_id" = a."bot_id" AND f."user_uuid" = a."from_id";
 DROP TABLE "bot_memory_apart";
 
+-- Where both of one person's rows hold memories, the one that stays in use takes the name and mood it lacks from the other
+UPDATE "bots_memory" n SET
+  "user_name" = COALESCE(n."user_name", o."user_name"),
+  "emotions" = COALESCE(NULLIF(n."emotions", 'null'::jsonb), o."emotions"),
+  "last_emotion_update" = COALESCE(n."last_emotion_update", o."last_emotion_update")
+FROM "bot_email_ids" e, "bots_memory" o
+WHERE o."bot_id" = n."bot_id" AND (
+  (n."user_uuid" = e."id" AND o."user_uuid" = e."email" AND n."updated_at" >= o."updated_at")
+  OR (n."user_uuid" = e."email" AND o."user_uuid" = e."id" AND n."updated_at" > o."updated_at")
+);
+
 -- Where the person already has a memory row under the new id, the newer of the two stays in use. The older one is kept beside
 -- it, still theirs to see and forget (user_id), under an "earlier-" id: Orbit never hands one to a bot server, and what is
 -- forgotten under the new id holds for it too.

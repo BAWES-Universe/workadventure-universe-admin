@@ -534,7 +534,7 @@ describe('the bot server really forgets (it saves a person again whenever they t
   });
 
   it('refuses a report that names nothing, or too much, or anything else', async () => {
-    for (const body of [{}, { ids: [] }, { ids: [1] }, { ids: [''] }, { ids: ['a'], everyone: true }, { ids: Array.from({ length: 501 }, (_, i) => `f${i}`) }, null]) {
+    for (const body of [{}, { ids: [] }, { ids: [1] }, { ids: [''] }, { ids: ['a'], everyone: true }, { ids: Array.from({ length: 20_001 }, (_, i) => `f${i}`) }, null]) {
       expect((await call(forgotten, 'POST', { token: 'service-secret', body })).status).toBe(400);
     }
     expect(db.botMemoryForget.deleteMany).not.toHaveBeenCalled();

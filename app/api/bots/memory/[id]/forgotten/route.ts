@@ -8,8 +8,11 @@ import { ITEM_FORGET_BATCH, acknowledgeItemForgets } from '@/lib/bot-memory-pers
 
 export const runtime = 'nodejs';
 
-/** More than a bot is ever asked to forget at once; the bot server sends what it was told, in one go. */
-const MAX_IDS = 500;
+/**
+ * The bot server sends every row it was told of in one go, and one person may be a row under each id they are known by, so this
+ * is far above what one bot is told at once. A report that is turned down leaves those people's saves waiting.
+ */
+const MAX_IDS = 20_000;
 
 const ids = z.array(z.string().min(1).max(100)).max(MAX_IDS);
 // Things forgotten come in batches of up to ITEM_FORGET_BATCH, and a whole batch is acknowledged in one report

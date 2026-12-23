@@ -74,6 +74,12 @@ run('bot rows without email ids', () => {
         -- Two accounts again, the row under the email the older one
         ('b16', '${ANA}', 'u-bo', NULL, '{"n":"theirs"}', NULL, '2026-10-01'),
         ('b16', 'ana@example.com', 'u-ana', NULL, '{"n":"mine"}', NULL, '2026-09-01');
+      -- One person, memories under each id, and the newer row has no name or mood (b17 newer by email, b18 newer by id)
+      INSERT INTO bots_memory (bot_id, user_uuid, user_id, user_name, memories, emotions, last_emotion_update, updated_at) VALUES
+        ('b17', '${ANA}', 'u-ana', 'Ana', '{"n":"older"}', '{"mood":6}', '2026-09-01', '2026-09-01'),
+        ('b17', 'ana@example.com', NULL, NULL, '{"n":"newer"}', NULL, NULL, '2026-10-01'),
+        ('b18', '${ANA}', 'u-ana', NULL, '{"n":"newer"}', NULL, NULL, '2026-11-01'),
+        ('b18', 'ana@example.com', NULL, 'Ana', '{"n":"older"}', '{"mood":7}', '2026-10-01', '2026-10-01');
     `);
     // A file needs its Brick
     await db.client.query(`INSERT INTO bots (id, name, owner_id, updated_at) VALUES ('b1', 'Nora', 'u-ana', now())`);
@@ -121,6 +127,13 @@ run('bot rows without email ids', () => {
     expect(await rows(`SELECT bot_id, user_uuid, user_id, user_name, memories->>'n' AS n, emotions->>'mood' AS mood, to_char(updated_at, 'MM-DD') AS day FROM bots_memory WHERE bot_id IN ('b7', 'b8') ORDER BY bot_id`)).toEqual([
       { bot_id: 'b7', user_uuid: ANA, user_id: 'u-ana', user_name: 'Ana', n: 'kept', mood: '2', day: '10-01' },
       { bot_id: 'b8', user_uuid: ANA, user_id: 'u-ana', user_name: 'Ana', n: 'kept', mood: '3', day: '11-01' },
+    ]);
+  });
+
+  it('gives the row that stays in use the name and mood it lacks from the older one', async () => {
+    expect(await rows(`SELECT bot_id, user_name, memories->>'n' AS n, emotions->>'mood' AS mood, to_char(last_emotion_update, 'MM-DD') AS felt FROM bots_memory WHERE bot_id IN ('b17', 'b18') AND user_uuid = '${ANA}' ORDER BY bot_id`)).toEqual([
+      { bot_id: 'b17', user_name: 'Ana', n: 'newer', mood: '6', felt: '09-01' },
+      { bot_id: 'b18', user_name: 'Ana', n: 'newer', mood: '7', felt: '10-01' },
     ]);
   });
 
