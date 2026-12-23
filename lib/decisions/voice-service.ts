@@ -1,6 +1,6 @@
 import type { DecisionStore } from './store';
 import type { RevisionRecord } from './types';
-import { VOICE_CALIBRATION, interpretVoice, review, type VoiceInput, type VoiceResult } from './voice';
+import { VOICE_CALIBRATION, interpretVoice, review, type VoiceCause, type VoiceInput, type VoiceResult } from './voice';
 import type { AskVoice } from './voice-routes';
 
 export function usableVoiceRevision(revision: RevisionRecord) {
@@ -9,6 +9,10 @@ export function usableVoiceRevision(revision: RevisionRecord) {
 
 /** Told what a sent call cost. */
 export type Settle = (actualMicros: number | null) => Promise<void>;
+/** Why no money was reserved for a call, so that it is not sent. */
+export type SpendStop = Extract<VoiceCause, 'model_stopped' | 'minute_limit' | 'month_limit' | 'amount_not_set' | 'books_busy'>;
+/** The call's settle, or why it is held back (null: held back, with no cause to name). */
+export type Reserved = Settle | SpendStop | null;
 
 type Run = {
   ask: AskVoice;
@@ -18,12 +22,13 @@ type Run = {
   caller?: AbortSignal;
   current?: () => Promise<boolean>;
   /** Reserves and records one paid call BEFORE it is sent (lib/voice-spend.ts). */
-  spend: (upperMicros: number) => Promise<Settle | null>;
-  onLimit?: () => void;
+  spend: (upperMicros: number) => Promise<Reserved>;
+  /** Told why the check could not be made, for the log: the caller is not. */
+  why: (cause: VoiceCause | 'limit') => void;
 };
 
 /** One absolute deadline for provider lookup, attempts, decoding and pointer checks, even if a transport ignores abort. */
-async function run({ ask, revision, input, started, caller, current, spend, onLimit }: Run): Promise<VoiceResult> {
+async function run({ ask, revision, input, started, caller, current, spend, why }: Run): Promise<VoiceResult> {
   const calibration = VOICE_CALIBRATION.safeParse(revision.calibration);
   if (!calibration.success) return review('uncalibrated');
   if (!usableVoiceRevision(revision)) return review('unavailable');
@@ -48,27 +53,28 @@ async function run({ ask, revision, input, started, caller, current, spend, onLi
     if (current && !(await current())) return 'route_changed' as const;
     if (expired()) return 'timeout' as const;
     // The call is reserved and written to the books before it goes out, each time one is sent (a retry is a second paid call)
-    settle = await spend(upperMicros);
-    if (!settle) return 'limit' as const;
+    const reserved = await spend(upperMicros);
+    settle = typeof reserved === 'function' ? reserved : null;
+    if (!settle) {
+      why(typeof reserved === 'string' ? reserved : 'limit');
+      return 'limit' as const;
+    }
     return expired() ? 'timeout' as const : null;
   }
 
   async function decide(): Promise<VoiceResult> {
     if (current && !(await current())) return review('route_changed');
     if (expired()) return review('timeout');
-    let result = await ask(revision, input, controller.signal, beforeSend, used);
+    let result = await ask(revision, input, controller.signal, beforeSend, used, why);
     // Only an explicit transient refusal may be tried once more. Never repeat a completed answer.
     if (result === 'transient' && !expired()) {
       if (current && !(await current())) return review('route_changed');
       if (expired()) return review('timeout');
-      result = await ask(revision, input, controller.signal, beforeSend, used);
+      result = await ask(revision, input, controller.signal, beforeSend, used, why);
     }
     if (expired()) return review('timeout');
     // A ceiling that stopped the call answers like any call that could not be made: for the caller it is `unavailable`, and the log says why
-    if (result === 'limit') {
-      onLimit?.();
-      return review('unavailable');
-    }
+    if (result === 'limit') return review('unavailable');
     if (result === 'route_changed' || result === 'timeout' || result === 'invalid_result') return review(result);
     if (typeof result !== 'number') return review('unavailable');
     if (current && !(await current())) return review('route_changed');
@@ -86,18 +92,18 @@ async function run({ ask, revision, input, started, caller, current, spend, onLi
   }
 }
 
-type LogRow = Pick<VoiceResult, 'outcome' | 'score'> & { reason: VoiceResult['reason'] | 'limit'; revisionId: string | null; latencyMs: number };
+type LogRow = Pick<VoiceResult, 'outcome' | 'score'> & { reason: VoiceResult['reason'] | VoiceCause | 'limit'; revisionId: string | null; latencyMs: number };
 
 export function createVoiceService(deps: {
   store: Pick<DecisionStore, 'getSlot' | 'getRevision'>;
   ask: AskVoice;
   log: (row: LogRow) => Promise<unknown>;
   /** Reserves and records one paid call before it is sent; null stops it. Absent: no call is ever sent (nothing is assumed). */
-  spend?: (call: { revisionId: string | null; source: 'live'; maximumMicros: number }) => Promise<Settle | null>;
+  spend?: (call: { revisionId: string | null; source: 'live'; maximumMicros: number }) => Promise<Reserved>;
 }) {
   return async (input: VoiceInput, caller: AbortSignal, started = performance.now()): Promise<VoiceResult> => {
     let revisionId: string | null = null;
-    let limited = false;
+    let cause: VoiceCause | 'limit' | null = null;
     async function evaluate() {
       const first = await deps.store.getSlot('voice-check');
       revisionId = first.liveRevisionId;
@@ -108,7 +114,7 @@ export function createVoiceService(deps: {
       return run({
         revision, input, started, caller, ask: deps.ask,
         spend: async (maximumMicros) => (deps.spend ? deps.spend({ revisionId, source: 'live', maximumMicros }) : null),
-        onLimit: () => { limited = true; },
+        why: (named) => { cause = named; },
         current: async () => {
           const slot = await deps.store.getSlot('voice-check');
           return slot.generation === first.generation && slot.liveRevisionId === first.liveRevisionId;
@@ -126,7 +132,8 @@ export function createVoiceService(deps: {
       : await Promise.race([evaluate(), cancelled]).catch(() => review('unavailable'));
     caller.removeEventListener('abort', onCancel);
     const { outcome, score } = result;
-    const reason = limited && result.reason === 'unavailable' ? ('limit' as const) : result.reason;
+    // A cause replaces only the two words that hide one: a first try's refusal says nothing about a second try that answered
+    const reason = (result.reason === 'unavailable' || result.reason === 'invalid_result') && cause ? cause : result.reason;
     const latencyMs = Math.max(0, Math.round(performance.now() - started));
     // Do not wait on telemetry between the final Live check and the reply.
     void deps.log({ outcome, reason, score, revisionId, latencyMs }).catch(() => {});

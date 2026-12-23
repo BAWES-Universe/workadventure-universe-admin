@@ -35,6 +35,11 @@ It owns the outer transport cancellation. Orbit counts from request entry agains
 and late replies. The only voice decision record contains a row ID, revision, outcome, fixed reason, optional score and latency. No subject, job or
 transcript is created.
 
+The log's reason is the answer's own (`addressed`, `not_addressed`, `uncertain`, `timeout`, `route_changed`, `uncalibrated`, `no_live_route`,
+`invalid_result`, `unavailable`). Where the caller is only told `unavailable` or `invalid_result` and the cause is known, the log has the cause:
+`key_refused`, `no_credit`, `provider_busy`, `provider_error`, `request_refused`, `no_answer`, `other_model`, `model_changed`, `model_stopped`,
+`minute_limit`, `month_limit`, `amount_not_set`, `books_busy`. A new word is added to `VOICE_CAUSES` and to the database's check together.
+
 ## Spending stop and the decision log
 
 Every call to a voice-check provider is paid. Before a spoken line is sent, under one lock (`lib/voice-spend.ts`), its most possible cost is

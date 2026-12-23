@@ -1,8 +1,10 @@
+import { readFileSync } from 'node:fs';
 import { createConfigService } from '@/lib/decisions/config';
 import { createVoiceService } from '@/lib/decisions/voice-service';
 import { createVoiceAdapter, type AskVoice, type VoiceTarget } from '@/lib/decisions/voice-routes';
+import type { SpendStop } from '@/lib/decisions/voice-service';
 import type { CompanyId } from '@/lib/decisions/companies';
-import { interpretVoice, type VoiceInput } from '@/lib/decisions/voice';
+import { VOICE_CAUSES, interpretVoice, type VoiceInput } from '@/lib/decisions/voice';
 import { MemoryDecisionStore } from '../../helpers/decisions-memory-store';
 import { PROBE_SAMPLES, makeWorld } from '../../helpers/decisions-world';
 
@@ -24,7 +26,7 @@ function setup(askVoice: AskVoice = probes, allow = true) {
   const engine = { repinAfterChange: jest.fn() };
   // A paid call is counted before it is sent (lib/voice-spend.ts); here it is a stand-in that says yes or no
   const settle = jest.fn(async (_actual: number | null) => {});
-  const spend = jest.fn<Promise<typeof settle | null>, [unknown]>().mockResolvedValue(allow ? settle : null);
+  const spend = jest.fn<Promise<typeof settle | SpendStop | null>, [unknown]>().mockResolvedValue(allow ? settle : null);
   const config = createConfigService({ store, engine, askVoice, samples: PROBE_SAMPLES });
   const log = jest.fn<Promise<void>, [unknown]>().mockResolvedValue(undefined);
   const decide = (ask: AskVoice, caller = new AbortController().signal, start?: number) =>
@@ -209,6 +211,60 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it.each([
+    [401, 'key_refused'], [403, 'key_refused'], [402, 'no_credit'], [429, 'provider_busy'], [503, 'provider_busy'],
+    [500, 'provider_error'], [400, 'request_refused'], [404, 'request_refused'],
+  ])('logs why a %i could not be used, and tells the caller only that the check was unavailable', async (status, cause) => {
+    const { promote, decide, log } = setup();
+    await promote();
+    log.mockClear();
+    const request = jest.fn(async () => new Response(input.line, { status, headers: { 'retry-after': '1' } }));
+    expect(await decide(createVoiceAdapter(async () => target(), request))).toEqual({ outcome: 'review', reason: 'unavailable', addressed: null, score: null });
+    expect(log.mock.calls).toEqual([[expect.objectContaining({ reason: cause, outcome: 'review', score: null })]]);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('TEST_MARKER');
+  });
+
+  it('logs no answer, a changed model, another model\'s answer, and each thing that holds the money back', async () => {
+    const { promote, decide, log, spend } = setup();
+    await promote();
+    const logged = async (ask: AskVoice) => {
+      log.mockClear();
+      const result = await decide(ask);
+      return [result.reason, (log.mock.calls[0][0] as { reason: string }).reason];
+    };
+    const request = jest.fn(async () => { throw new Error(input.line); });
+    expect(await logged(createVoiceAdapter(async () => target(), request))).toEqual(['unavailable', 'no_answer']);
+    expect(await logged(createVoiceAdapter(async () => target('another-model'), request))).toEqual(['unavailable', 'model_changed']);
+    expect(await logged(createVoiceAdapter(async () => null, request))).toEqual(['unavailable', 'model_changed']);
+    expect(await logged(createVoiceAdapter(async () => target(), async () => Response.json({ model: 'another-model', answers: { addressed: { noul: 1 } } }))))
+      .toEqual(['invalid_result', 'other_model']);
+    for (const stop of ['model_stopped', 'minute_limit', 'month_limit', 'amount_not_set', 'books_busy'] as const) {
+      spend.mockResolvedValue(stop);
+      expect(await logged(createVoiceAdapter(async () => target(), request))).toEqual(['unavailable', stop]);
+    }
+  });
+
+  it('keeps no cause from a first try when the second one answers', async () => {
+    const { promote, decide, log } = setup();
+    await promote();
+    log.mockClear();
+    let tries = 0;
+    const ask = jest.fn<ReturnType<AskVoice>, Parameters<AskVoice>>(async (_r, _i, _s, beforeSend, _used, failed) => {
+      await beforeSend(5);
+      if (++tries === 1) { failed?.('provider_busy'); return 'transient'; }
+      return .95;
+    });
+    expect(await decide(ask)).toMatchObject({ reason: 'addressed' });
+    expect(log.mock.calls).toEqual([[expect.objectContaining({ reason: 'addressed' })]]);
+  });
+
+  it('allows in the database every word the log can be given', () => {
+    const sql = readFileSync('prisma/migrations/20261218160000_voice_decision/migration.sql', 'utf8');
+    const allowed = /"reason" IN \(([\s\S]*?)\)\),/.exec(sql)![1].match(/'[a-z_]+'/g)!.map((word) => word.slice(1, -1));
+    expect(allowed).toEqual(expect.arrayContaining([...VOICE_CAUSES]));
+    for (const cause of VOICE_CAUSES) expect(cause.length).toBeLessThanOrEqual(30);
   });
 
   it('honors transport cancellation while the initial slot read is pending', async () => {

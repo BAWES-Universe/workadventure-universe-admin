@@ -21,6 +21,21 @@ export const VOICE_CALIBRATION = z.object({
 }).strict().refine((c) => c.clearAt < c.sendAt);
 export type VoiceCalibration = z.infer<typeof VOICE_CALIBRATION>;
 
+/**
+ * Why a check could not be made or used. Only the log row has it (the caller is told `unavailable` or `invalid_result`), and the database
+ * allows exactly these besides the answer's own reasons. None of them carries the company's words.
+ */
+export const VOICE_CAUSES = [
+  // The company: it refused the key, has no money for the call, is busy, failed, turned the request down, was not reached, or
+  // answered as another model
+  'key_refused', 'no_credit', 'provider_busy', 'provider_error', 'request_refused', 'no_answer', 'other_model',
+  // The saved model is gone, or no longer reads as the one that was tried
+  'model_changed',
+  // Held back before anything was sent: the model charged more than its price, or one of the two ceilings, or the books did not answer
+  'model_stopped', 'minute_limit', 'month_limit', 'amount_not_set', 'books_busy',
+] as const;
+export type VoiceCause = (typeof VOICE_CAUSES)[number];
+
 export type VoiceFailure = 'no_live_route' | 'route_changed' | 'timeout' | 'invalid_result' | 'unavailable' | 'uncalibrated';
 export type VoiceResult =
   | { outcome: 'send'; reason: 'addressed'; addressed: true; score: number }

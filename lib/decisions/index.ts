@@ -36,9 +36,9 @@ export const decideVoice = createVoiceService({
     const { revisionId, maximumMicros } = call;
     // A model that charged more than its own price allows is not asked again: the speaker is asked instead
     const connectionId = revisionId ? (await prismaDecisionStore.getRevision(revisionId))?.providerId : undefined;
-    if (connectionId && (await prismaDecisionStore.isOvercharged(connectionId))) return null;
+    if (connectionId && (await prismaDecisionStore.isOvercharged(connectionId))) return 'model_stopped';
     const reserved = await reserveVoiceCall(call);
-    if (reserved.status !== 'ok') return null;
+    if (reserved.status !== 'ok') return ({ minute: 'minute_limit', month: 'month_limit', not_set: 'amount_not_set', busy: 'books_busy' } as const)[reserved.status];
     return async (actual) => {
       await settleVoiceCall(reserved.period, maximumMicros, actual);
       if (connectionId && actual !== null && actual > maximumMicros) {
