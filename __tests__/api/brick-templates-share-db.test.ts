@@ -168,6 +168,21 @@ run('sharing a Brick as a template, in a real database', () => {
       expect(await templateRow(brickId)).toBeNull();
     });
 
+    it('refuses the address of an app itself as an example, its own or another of the maker’s', async () => {
+      await prisma.botMcpServer.create({ data: { botId: brickId, name: 'ACE-Step', serverUrl: 'https://songs.example.test/mcp?k=1' } });
+      await prisma.appConnection.create({ data: { ownerId: sara.id, name: 'Notes', serverUrl: 'https://notes.example.test/private', authType: 'none', source: 'link' } });
+      for (const link of ['https://songs.example.test/mcp', 'https://SONGS.example.test/mcp/', 'https://notes.example.test/private']) {
+        const { look: read } = await (await look(brickId, { examples: { 'link:ace-step': link } })).json();
+        expect(read.findings).toEqual([{ kind: 'secret', where: 'example link:ace-step', what: 'the address of the app itself', sample: '' }]);
+        expect(read.needs).toEqual([{ kind: 'app', key: 'link:ace-step', label: 'ACE-Step', required: true }]);
+      }
+      expect((await share(brickId, { examples: { 'link:ace-step': 'https://songs.example.test/mcp' } })).status).toBe(422);
+      expect(await templateRow(brickId)).toBeNull();
+      // Another page of the same site is an ordinary example
+      const { look: read } = await (await look(brickId, { examples: { 'link:ace-step': 'https://songs.example.test/how-to' } })).json();
+      expect(read.blocked).toBe(false);
+    });
+
     it('offers only routines that come back by themselves and are the maker’s own: not a goal, a one-off, a check a goal set or someone else’s', async () => {
       const daily = await itemFor(brickId, sara.id, { kind: 'schedule', words: 'Every morning send me one recipe' });
       const every = await itemFor(brickId, sara.id, { kind: 'watch', words: 'Tell me when a new recipe is added', condition: 'a new recipe appears', cadence: { type: 'every', minutes: 60 } });

@@ -41,12 +41,12 @@ const afterCredentialParam = (head: string) => {
   return name !== undefined && namesCredential(name);
 };
 /** Split at separators and where a capital follows a small letter ("apiKey"), then every word is looked at on its own */
-const namesCredential = (name: string) =>
+const namesCredential = (name: string, words: ReadonlySet<string> = CREDENTIAL_WORDS) =>
   name
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
     .toLowerCase()
-    .split(/[_.-]+/)
-    .some((word) => CREDENTIAL_WORDS.has(word));
+    .split(/[_.\-[\]]+/)
+    .some((word) => words.has(word));
 const mixesCases = (value: string) => /[a-z]/.test(value) && /[A-Z]/.test(value) && /\d/.test(value);
 
 const PATTERNS: Pattern[] = [
@@ -109,21 +109,49 @@ export function findInText(text: string | null | undefined, where: string): Find
 /** Whether anything found must be taken out before sharing. */
 export const blocksSharing = (findings: Finding[]): boolean => findings.some((finding) => finding.kind === 'secret');
 
-/** A run this long with small letters, capitals and several digits, and no separator, is a token in a link and not a page's name. */
-const looksLikeToken = (run: string) => mixesCases(run) && run.replace(/\D/g, '').length >= 4;
+/** A link is held to more names than words are: any value of one of these is a way in. */
+const LINK_CREDENTIAL_WORDS: ReadonlySet<string> = new Set([...CREDENTIAL_WORDS, 'pass', 'passcode', 'jwt', 'session', 'sessionid', 'code', 'tokens', 'hapikey']);
 
-const decoded = (text: string) => {
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const LONG_HEX = /[0-9a-f]{32,}/i;
+/** After one of these a long hex run names a version of a page ("/commit/1a2b..."), not a key. */
+const BEFORE_A_VERSION = new Set(['blob', 'tree', 'commit', 'raw']);
+const digitsIn = (value: string) => value.replace(/\D/g, '').length;
+
+/** Whether one part of a link, between its separators, looks like a key and not like the name of a page. */
+function looksLikeKey(part: string, before: string | undefined): boolean {
+  if (UUID.test(part)) return true;
+  if (LONG_HEX.test(part) && !BEFORE_A_VERSION.has(before ?? '')) return true;
+  // 20 or more with small letters, capitals and several digits, whether or not "-" and "_" cut it up
+  if (part.match(/[A-Za-z0-9_-]{20,}/g)?.some((run) => mixesCases(run) && digitsIn(run) >= 3)) return true;
+  // 32 or more letters and digits with nothing between them, in any case (hex is judged above)
+  return !!part.match(/[A-Za-z0-9]{32,}/g)?.some((run) => !/^[0-9a-f]+$/i.test(run) && /[A-Za-z]/.test(run) && digitsIn(run) >= 4);
+}
+
+/** A link as a browser reads it: what is written as %2D is the same character. A broken escape is left as it is. */
+const decoded = (text: string) =>
+  text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+
+/** Where a link leads, as host and path: how an example is told apart from an app's own address. Null for what is no link. */
+export function addressOf(link: string): string | null {
   try {
-    return decodeURIComponent(text);
+    const url = new URL(link);
+    return `${url.host}${decoded(url.pathname).replace(/\/+$/, '')}`.toLowerCase();
   } catch {
-    return text;
+    return null;
   }
-};
+}
 
 /**
  * The example link a maker adds for an app people must run themselves. It goes out with the template, so it is held to more
- * than words are: https only, no sign-in in it, and nothing in it that looks like a key (in its path, its query or what
- * follows a #). Says what is wrong with it in words, or null when it may be shared.
+ * than words are: https only, no sign-in in it, and nothing in it that looks like a key (in its host, its path, its query
+ * or what follows a #). Says what is wrong with it in words, or null when it may be shared.
  */
 export function exampleRefusal(link: string): string | null {
   let url: URL;
@@ -134,15 +162,17 @@ export function exampleRefusal(link: string): string | null {
   }
   if (url.protocol !== 'https:') return 'a link that does not start with https://';
   if (url.username || url.password) return 'a link with a sign-in in it';
-  // As it is written and as a browser would read it: a key written as %2D is the same key
+  // As it is written and as a browser would read it
   for (const text of [url.href, decoded(url.href)]) {
     const secret = findInText(text, 'example').find((finding) => finding.kind === 'secret');
     if (secret) return secret.what;
-    // Any value of a parameter named like a credential ("?key=", "#access_token="), however short
-    for (const [, name] of text.matchAll(/[?&#;]([A-Za-z0-9_.-]+)=[^&#;]/g)) {
-      if (namesCredential(name)) return 'a link with a key in it';
+    // Any value of a parameter named like a credential ("?key=", "#access_token=", "?user[token]="), however short
+    for (const [, name] of text.matchAll(/[?&#;]([A-Za-z0-9_.\-[\]]+)=[^&#;]/g)) {
+      if (namesCredential(name, LINK_CREDENTIAL_WORDS)) return 'a link with a key in it';
     }
-    if (text.slice(url.origin.length).match(/[A-Za-z0-9]{32,}/g)?.some(looksLikeToken)) return 'a link with a key in it';
   }
+  const parts = decoded(`${url.pathname}${url.search}${url.hash}`).split(/[/?&#=;:,]+/).filter(Boolean);
+  if (parts.some((part, index) => looksLikeKey(part, parts[index - 1]))) return 'a link with a key in it';
+  if (url.hostname.split('.').some((label) => UUID.test(label) || LONG_HEX.test(label))) return 'a link with a key in it';
   return null;
 }

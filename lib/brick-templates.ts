@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { readCadence, type Cadence } from '@/lib/brick-item-time';
-import { blocksSharing, exampleRefusal, findInText, type Finding } from '@/lib/brick-template-secrets';
+import { addressOf, blocksSharing, exampleRefusal, findInText, type Finding } from '@/lib/brick-template-secrets';
 import { discoverStatus, reachFromHold, reconcileDiscover, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { isNeedsChangesReason } from '@/lib/discover-reasons';
 
@@ -171,6 +171,19 @@ export async function usedNeeds(botId: string, db: Prisma.TransactionClient | ty
   return [...found.values()];
 }
 
+/**
+ * Where the maker's apps answer, as host and path. An app added by hand often has its key in its own address, so pasting
+ * that address as the example is the likely mistake, whatever the address looks like.
+ */
+async function ownAddresses(botId: string, ownerId: string, db: Prisma.TransactionClient | typeof prisma): Promise<Set<string>> {
+  const [servers, connections] = await Promise.all([
+    db.botMcpServer.findMany({ where: { botId }, select: { serverUrl: true, connection: { select: { serverUrl: true } } } }),
+    db.appConnection.findMany({ where: { ownerId }, select: { serverUrl: true } }),
+  ]);
+  const links = [...servers.flatMap((server) => [server.serverUrl, server.connection?.serverUrl]), ...connections.map((connection) => connection.serverUrl)];
+  return new Set(links.flatMap((link) => (link ? (addressOf(link) ?? []) : [])));
+}
+
 /** The routines of this Brick its maker may add to a template: their own, coming back by themselves, not set by a goal. */
 export async function routineChoices(botId: string, ownerId: string, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<RoutineChoice[]> {
   const rows = await db.brickItem.findMany({
@@ -204,11 +217,12 @@ export async function lookAtTemplate(botId: string, ownerId: string, choices: Sh
   const optional = new Set(choices.optionalNeeds);
   // A link that may not be shared is left out of what would be shared, said as found, and holds sharing back
   const refused: Finding[] = [];
+  const addresses = Object.values(choices.examples).some(Boolean) ? await ownAddresses(botId, ownerId, db) : new Set<string>();
   const needs: Need[] = (await usedNeeds(botId, db)).map((need) => {
     const entry: Need = { ...need, required: !optional.has(need.key) };
     const link = need.key.startsWith('link:') && Object.hasOwn(choices.examples, need.key) ? choices.examples[need.key] : '';
     if (!link) return entry;
-    const what = exampleRefusal(link);
+    const what = exampleRefusal(link) ?? (addresses.has(addressOf(link)!) ? 'the address of the app itself' : null);
     if (what) refused.push({ kind: 'secret', where: `example ${need.key}`, what, sample: '' });
     return what ? entry : { ...entry, example: new URL(link).href };
   });

@@ -1,4 +1,4 @@
-import { blocksSharing, exampleRefusal, findInText } from '@/lib/brick-template-secrets';
+import { addressOf, blocksSharing, exampleRefusal, findInText } from '@/lib/brick-template-secrets';
 
 const kinds = (text: string) => findInText(text, 'instructions').map((finding) => `${finding.kind}:${finding.what}`);
 
@@ -130,5 +130,48 @@ describe('an example link a maker adds', () => {
     }
     expect(exampleRefusal(`https://example.com/?x=ghp_${'a'.repeat(36)}`)).toBe('a GitHub token');
     expect(exampleRefusal(`https://example.com/sk%2D${'a1'.repeat(12)}`)).toBe('an AI or API key');
+  });
+});
+
+describe('an example link that carries its key in its address', () => {
+  // Made up, and put together here so that nothing in this file reads as a real key
+  const mixed = (length: number) => 'aB3dE5gH7jK9mN2pQ4sT6vW8yZ1cF0hL'.repeat(3).slice(0, length);
+  const hex = (length: number) => '9f8e7d6c5b4a3f2e1d0c'.repeat(5).slice(0, length);
+  const uuid = ['1b4e28ba', '2fa1', '11d2', '883f', '0016d3cca427'].join('-');
+
+  it('is refused', () => {
+    for (const link of [
+      `https://example.com/services/T0A1B2C3D/B0E4F5G6H/${mixed(24)}`,
+      `https://example.com/api/hooks/123456789012345678/${mixed(30)}-${mixed(12)}_${mixed(20)}`,
+      `https://example.com/bot123456789:${mixed(16)}-${mixed(18)}/getMe`,
+      `https://example.com/s/${uuid}/mcp`,
+      `https://example.com/mcp/${hex(64)}`,
+      `https://example.com/mcp/${hex(32)}/sse`,
+      `https://example.com/mcp/${mixed(36).toLowerCase()}`,
+      `https://example.com/document/d/1${mixed(20)}-${mixed(12)}_${mixed(8)}/edit`,
+      `https://${hex(32)}.example.com/`,
+      `https://example.com/page#/open/${uuid}`,
+      ...['pass', 'passcode', 'jwt', 'session', 'sessionid', 'sessionId', 'code', 'tokens', 'hapikey', 'key[]', 'user[token]', 'user%5Btoken%5D'].map((name) => `https://example.com/?${name}=x9`),
+    ]) {
+      expect([link, exampleRefusal(link)]).toEqual([link, 'a link with a key in it']);
+    }
+  });
+
+  it('leaves ordinary pages alone', () => {
+    for (const link of [
+      `https://github.com/ace-step/ACE-Step/tree/${hex(40)}/docs`,
+      `https://github.com/ace-step/ACE-Step/commit/${hex(40)}`,
+      'https://huggingface.co/ACE-Step/ACE-Step-v1-3.5B',
+      'https://docs.example.com/how-to-run-your-own-music-server-2026',
+      'https://example.com/?postcode=12345&passengers=2',
+    ]) {
+      expect([link, exampleRefusal(link)]).toEqual([link, null]);
+    }
+  });
+
+  it('is told apart by host and path, whatever the scheme, the query or a last slash', () => {
+    expect(addressOf('https://Songs.example.test/mcp/?x=1#y')).toBe('songs.example.test/mcp');
+    expect(addressOf('http://songs.example.test/mcp')).toBe('songs.example.test/mcp');
+    expect(addressOf('not a link')).toBeNull();
   });
 });
