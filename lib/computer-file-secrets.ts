@@ -170,31 +170,35 @@ const SAID_OF_A_PASSWORD = new Set(
     'مهمة مهم ضرورية ضروري سرية سري طويلة قصيرة قوية ضعيفة جديدة قديمة'
   ).split(' '),
 );
-/** A web address with no login, query or fragment: the page where a password is reset, not a password or a link that carries one. */
-const PLAIN_ADDRESS = /^(?:https?:\/\/|www\.)[^\s@?#]*$/i;
-/** What a check, a job or a mark came to: after a bare "Pass:" this is not a password. */
-const RESULTS = new Set(
-  'pass passes passed passing fail fails failed failure succeed succeeded success successful successfully skipped pending done complete completed approved rejected accepted yes okay good fine excellent satisfactory merit distinction'.split(' '),
-);
-/** A word that says what stands near it is a sign-in. */
-const SIGN_IN = /(?<![a-z])(?:wi-?fi|ssid|network|router|user(?:name)?|login|log[ -]in|sign[ -]?in|admin|root|ssh|ftp|smtp|server|account|e-?mail)(?![a-z])/i;
+/** A web address with no login in it: the page where a password is reset, unless what it carries reads as a secret. */
+const WEB_ADDRESS = /^(?:https?:\/\/|www\.)[^\s@]*$/i;
+/** The longest address looked through, the usual limit for a URL. A longer one cannot be judged. */
+const ADDRESS_MAX = 2048;
 
 /**
- * A plain word after a bare "Pass:" that is a mark or a result, not a password: "pass: succeeded", and "Pass: Grade C or above", where the line
- * goes on as a sentence does and no sign-in is named just before. A value with a digit or a sign in it is neither.
+ * Whether the address that starts at `from` may carry a secret: a part of its query or fragment that reads as a token (16 characters or more, or 8
+ * or more with a digit), or a `pass=` value. An ordinary `/forgot?lang=en` or `/help#reset` carries none. The whole address is read, past where the
+ * shape that found it stopped.
  */
-function markOrResult(value: string, before: string, after: string): boolean {
-  const word = value.replace(/[.,;:!?،؛؟]+$/u, '');
-  if (/[\p{N}!@#$%^&*+=~]/u.test(word)) return false;
-  if (RESULTS.has(word.toLowerCase())) return true;
-  return word === value && /^[*_"'`]{0,4}[ \t]{1,8}[\p{L}\p{N}]/u.test(after) && !SIGN_IN.test(before);
+function addressCarriesSecret(text: string, from: number): boolean {
+  const link = /^[^\s"<>`]*/.exec(text.slice(from, from + ADDRESS_MAX + 1))![0];
+  if (link.length > ADDRESS_MAX) return true;
+  const at = link.search(/[?#]/);
+  if (at < 0) return false;
+  const carried = link.slice(at);
+  if (/[?#&]pass=[^&#]{4}/i.test(carried)) return true;
+  return carried.split(/[?#&=]/).some((part) => (part.length >= 16 || (part.length >= 8 && /\d/.test(part))) && !PLACEHOLDER.test(part));
 }
 
+/** What a check, a job or a mark came to: after a bare "Pass:" one of these is not a password, and any other word is taken as one. */
+const RESULTS = new Set(
+  'pass passes passed passing fail fails failed failure succeed succeeded success successful successfully skipped pending done complete completed approved rejected accepted yes okay good fine excellent satisfactory merit distinction grade'.split(' '),
+);
 /** Whether this whole value, written where a password goes, reads as one. A plain word said in a sentence counts only when the sentence ends on it. */
 function looksLikePassword(value: string, ends: boolean, said: boolean): boolean {
   const word = value.replace(/[.,;:!?،؛؟]+$/u, '');
   if ([...word].length < 4 || PLACEHOLDER.test(word) || NOT_A_PASSWORD.has(word.toLowerCase())) return false;
-  if (PLAIN_ADDRESS.test(word) || (said && SAID_OF_A_PASSWORD.has(word.toLowerCase()))) return false;
+  if (said && SAID_OF_A_PASSWORD.has(word.toLowerCase())) return false;
   // Code and markup, not a value: `<password>`, `request.body.password`, `z.string()`
   if (/^[<[({$%#|>\\/-]|[()[\]{}<>]/.test(word) || /^[A-Za-z_]+(\.[A-Za-z_]+)+$/.test(word)) return false;
   return /[\p{N}!@#$%^&*+=~]/u.test(word) || !said || ends || word !== value;
@@ -216,11 +220,11 @@ function notedPassword(text: string, final: boolean): boolean {
       const ends = /^[*_"'`]{0,4}[ \t]{0,4}[\r\n.,;!?)،؛؟]/u.test(after) || (final && /^[*_"'`]{0,4}[ \t]{0,4}$/u.test(after));
       // Only the Arabic colon form is a label; هي and هو make it a sentence
       const sentence = shape === ARABIC_PASSWORD ? /[ \t](هي|هو)[ \t]/u.test(found[0]) : said;
-      if (shape === SHORT_PASSWORD) {
-        // What follows on the line says what it is: not here yet, it is looked at again with the next piece
-        if (!final && /^[*_"'`]{0,4}[ \t]{0,8}$/u.test(after)) continue;
-        // A bare "pass" also labels counts, times, marks and results: there a password has a letter in it
-        if (!/\p{L}/u.test(found[1]) || markOrResult(found[1], text.slice(Math.max(0, found.index - 80), found.index), after)) continue;
+      // A bare "pass" also labels counts, times, marks and results: there a password has a letter in it and is none of those words
+      if (shape === SHORT_PASSWORD && (!/\p{L}/u.test(found[1]) || RESULTS.has(found[1].replace(/[.,;:!?،؛؟]+$/u, '').toLowerCase()))) continue;
+      if (WEB_ADDRESS.test(found[1])) {
+        if (addressCarriesSecret(text, end - found[1].length)) return true;
+        continue;
       }
       if (looksLikePassword(found[1], ends, sentence)) return true;
     }
@@ -231,7 +235,10 @@ function notedPassword(text: string, final: boolean): boolean {
 function writtenSecret(text: string): boolean {
   for (const found of text.matchAll(WRITTEN_SECRET)) {
     const value = found[1];
-    if (/^(pass|pwd)/i.test(found[0]) && PLAIN_ADDRESS.test(value)) continue;
+    if (/^(pass|pwd)/i.test(found[0]) && WEB_ADDRESS.test(value)) {
+      if (addressCarriesSecret(text, found.index + found[0].length - value.length)) return true;
+      continue;
+    }
     if (/\d/.test(value) && /[A-Za-z]/.test(value) && !PLACEHOLDER.test(value)) return true;
   }
   return false;

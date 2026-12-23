@@ -164,6 +164,8 @@ describe('contents that are left out, whatever the file is called', () => {
     ['what a sentence says of a password', 'guide.md', 'The password is important. The password is confidential.\nكلمة المرور هي مهمة.\n'],
     ['other kinds of pass', 'trip.md', 'Boarding pass: attached\nDay pass: adults\nTests\npass: true\n- pass: 1500\nlow_pass: 3000\n'],
     ['marks and results after a short label', 'marks.md', 'Pass: Grade C or above\n- pass: succeeded\n- **Pass:** Grade C or above\nPass: **Merit** and higher\nPass: failed.\npass: Skipped\nFinal pass: waiting for review\n'],
+    ['links to where a password is reset, with an ordinary query or fragment', 'guide.md', 'Forgot password: https://site.test/forgot?lang=en\nReset password: https://site.test/help#reset\npassword: www.site.test/account?lang=en&step=2\nThe password is https://site.test/help#reset.\n'],
+    ['the same in settings', 'app.json', '{"password": "https://site.test/forgot?lang=en&step=2"}'],
     ['password fields named in scripts', 'form.py', 'fields = {"password": "password", "new_password": "required"}\nRESET_PASSWORD = "reset"\nif password == "":\n    pass\n'],
     ['a shell script that asks for one', 'ask.sh', 'PASSWORD=$1\nPASSWORD="$(cat "$FILE")"\nread -rs -p "Password: " PASSWORD\nASK_PASSWORD=always\nPASSWORD=changeme\n'],
   ])('keeps %s', async (_what, path, content) => expect(await holds(path, content)).toBe(false));
@@ -191,6 +193,16 @@ describe('contents that are left out, whatever the file is called', () => {
     ['a short label with a digit and more on its line', 'notes.md', 'Pass: sunflower7 until Friday\n'],
     ['a reset link that carries a token', 'guide.md', 'Reset password: https://host.test/reset?token=abcd1234efgh5678\n'],
     ['a link that carries a token after its #', 'guide.md', 'password: www.host.test/reset#abcd1234efgh5678\n'],
+    ['a short label under an address of email', 'notes.txt', 'sara@gmail.com\nPass: sunflower until Friday\n'],
+    ['a short label under a named mail service', 'notes.txt', 'Gmail: sara@gmail.com\nPass: sunflower for now\n'],
+    ['a short label under an Arabic heading', 'notes.md', 'واي فاي المكتب\nPass: sunflower للضيوف\n'],
+    ['a short label under a service’s name', 'notes.md', 'Netflix\nPass: sunflower for the family\n'],
+    ['a link whose token is letters only', 'guide.md', 'Reset password: https://host.test/reset?token=qwertyuiopasdfgh\n'],
+    ['a link with a password in its query', 'guide.md', 'password: https://host.test/in?user=sara&pass=sunflower\n'],
+    ['a link whose token follows a comma', 'guide.md', 'password: https://host.test/r?tags=a,b&t=abcd1234efgh\n'],
+    ['a link whose token comes far along', 'guide.md', `Reset password: https://host.test/${'help/'.repeat(60)}?t=abcd1234efgh5678\n`],
+    ['a link whose token comes far along, in settings', 'app.json', `{"password": "https://host.test/${'help/'.repeat(60)}?t=abcd1234efgh5678"}`],
+    ['a link too long to judge', 'guide.md', `password: https://host.test/${'a'.repeat(2100)}\n`],
     ['a quoted password holding a quote', 'db.py', 'password = "Hunter2\\"abc"\n'],
     ['a quoted password holding a quote near its start', 'db.py', 'password = "Hu\\"nter2abc"\n'],
     ['a quoted password holding a quote, then a space', 'db.py', 'password = "Hunter2\\"abc def"\n'],
@@ -347,7 +359,7 @@ describe('contents that are left out, whatever the file is called', () => {
     expect(await holds('broken.gz', Buffer.alloc(200_000, 1), 65536)).toBe(false);
   });
 
-  it.each([['eyJ-'], ['eyJaaaaaaaaaa.eyJ'], ['password: '], ['the password for '], ['كلمة المرور '], ['password="'], ['sk-']])('stays quick on a big file of %j repeated', async (unit) => {
+  it.each([['eyJ-'], ['eyJaaaaaaaaaa.eyJ'], ['password: '], ['password=https://a?'], ['the password for '], ['كلمة المرور '], ['password="'], ['sk-']])('stays quick on a big file of %j repeated', async (unit) => {
     const from = Date.now();
     await holds('notes.txt', unit.repeat(Math.ceil((1024 * 1024) / unit.length)));
     expect(Date.now() - from).toBeLessThan(5000);
