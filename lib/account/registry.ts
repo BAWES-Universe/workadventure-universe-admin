@@ -178,6 +178,8 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   BotsMemory: { parts: [{ mine: (p) => ({ OR: [{ userId: p.userId }, { userUuid: { in: p.refs }, userId: null }] }), erase: 'step' }], names_nobody: ['userName'] },
   // Marks the bot server reads so it cannot save the memory back. It removes each one once it has dropped the person
   BotMemoryForget: { parts: [{ mine: ref('userUuid'), erase: 'step', file: false }] },
+  // The note that one was reported, kept an hour (lib/forget-notes-sweep.ts): one written after the account went goes that way too
+  BotMemoryForgetDone: { parts: [{ mine: ref('userUuid'), erase: 'delete', file: false }] },
   BotMemoryItemForget: { parts: [{ mine: ref('userUuid'), erase: 'delete', file: false }] },
   BotsMetric: nothing('Numbers per Brick.'),
   BotsTestResult: nothing('Test results per Brick.'),

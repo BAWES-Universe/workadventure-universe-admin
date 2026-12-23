@@ -95,6 +95,7 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       await tx.botsConversation.deleteMany({ where: botId });
       await tx.botsMemory.deleteMany({ where: botId });
       await tx.botMemoryForget.deleteMany({ where: botId });
+      await tx.botMemoryForgetDone.deleteMany({ where: botId });
       await tx.botMemoryItemForget.deleteMany({ where: botId });
       await tx.botsMetric.deleteMany({ where: botId });
       await tx.botsTestResult.deleteMany({ where: botId });

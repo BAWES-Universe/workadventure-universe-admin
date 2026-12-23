@@ -170,6 +170,9 @@ export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  // Before anything is awaited: a whole Forget reported from here on still holds for this save (saveMemoryRow), also one
+  // reported while the body was still coming in
+  const arrived = new Date();
   try {
     requireServiceToken(request);
 
@@ -362,7 +365,7 @@ export async function POST(
               },
             });
             return row;
-          }, finalUserId);
+          }, finalUserId, arrived);
           // Purged while this save was running: nothing was written, and nothing more is
           if (saved === null) break;
           if (saved !== false) written.push(userUuid);
@@ -490,7 +493,7 @@ export async function POST(
               },
             });
             return row;
-          }, finalUserId);
+          }, finalUserId, arrived);
           if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         }
       } catch (err) {

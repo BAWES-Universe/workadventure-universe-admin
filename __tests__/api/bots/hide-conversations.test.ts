@@ -38,6 +38,7 @@ jest.mock('@/lib/db', () => ({
     botsMemory: { findMany: jest.fn(), findFirst: jest.fn(), count: jest.fn(), aggregate: jest.fn(), upsert: jest.fn(), delete: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botsAiUsage: { count: jest.fn() },
     botMemoryForget: { findMany: jest.fn(), findFirst: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
+    botMemoryForgetDone: { findFirst: jest.fn(), createMany: jest.fn(), deleteMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botFile: { findMany: jest.fn(), deleteMany: jest.fn() },
     botsMetric: { deleteMany: jest.fn() },
@@ -680,10 +681,11 @@ describe('deleting a bot, room, world or universe', () => {
     expect(db.botsConversation.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryForget.deleteMany).toHaveBeenCalledWith(where);
+    expect(db.botMemoryForgetDone.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryItemForget.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMetric.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsTestResult.deleteMany).toHaveBeenCalledWith(where);
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(10);
+    expect(db.$transaction.mock.calls[0][0]).toHaveLength(11);
   });
 
   it('takes nothing if the delete cannot happen', async () => {

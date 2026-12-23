@@ -143,6 +143,7 @@ export async function deleteWithBotData<T>(botsWhere: Prisma.BotWhereInput, remo
     prisma.botsConversation.deleteMany({ where: botIdIn }),
     prisma.botsMemory.deleteMany({ where: botIdIn }),
     prisma.botMemoryForget.deleteMany({ where: botIdIn }),
+    prisma.botMemoryForgetDone.deleteMany({ where: botIdIn }),
     prisma.botMemoryItemForget.deleteMany({ where: botIdIn }),
     prisma.botsMetric.deleteMany({ where: botIdIn }),
     prisma.botsTestResult.deleteMany({ where: botIdIn }),
@@ -169,6 +170,15 @@ export interface Forgetting {
  * cannot lose it.
  */
 export const FORGET_GRACE_MS = 60_000;
+
+/** How long a reported Forget is remembered: far longer than any save takes to be written. */
+const FORGET_DONE_KEPT_MS = 60 * 60 * 1000;
+
+/** The notes of reported Forgets that have had their time go: run by a timer (lib/forget-notes-sweep.ts), never inside a report. */
+export async function sweepForgetNotes(now: Date = new Date()): Promise<number> {
+  const { count } = await prisma.botMemoryForgetDone.deleteMany({ where: { doneAt: { lt: new Date(now.getTime() - FORGET_DONE_KEPT_MS) } } });
+  return count;
+}
 
 /** A row stamped by an older Orbit whose minute is over. Rows without a stamp are never old. */
 function isStaleLegacyForget(row: { reportedAt: Date | null }, now: number): boolean {
@@ -210,6 +220,7 @@ export async function takeForgets(botId: string): Promise<Forgetting> {
  * or rows that are already gone are ignored, so a repeated report is harmless. Returns how many of those rows it removed.
  * One Forget may be kept under an email and under the saved id made from it (#505). A bot server that reports the email one
  * has done both, so the saved id's goes too, unless that one was asked for later.
+ * Each is noted as reported (botMemoryForgetDone), so a save that was checked while it still waited is not written afterwards.
  */
 export async function acknowledgeForgets(botId: string, ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
@@ -218,12 +229,14 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
     async (tx) => {
       let removed = 0;
       const reported = new Set(ids);
+      const now = new Date();
       // In parts: one report can carry every Forget a bot was sent, more than one statement takes
       for (let from = 0; from < ids.length; from += 500) {
         const part = ids.slice(from, from + 500);
         const told = (await tx.botMemoryForget.findMany({ where: { botId, id: { in: part } }, select: { userUuid: true, createdAt: true } })) ?? [];
         const { count } = await tx.botMemoryForget.deleteMany({ where: { botId, id: { in: part } } });
         removed += count;
+        if (told.length > 0) await tx.botMemoryForgetDone.createMany({ data: told.map(({ userUuid }) => ({ botId, userUuid: userUuid === null ? null : storedPlayerId(userUuid), doneAt: now })) });
         const twins = told.flatMap(({ userUuid, createdAt }) => (userUuid && isEmailId(userUuid) ? [{ userUuid: storedPlayerId(userUuid), createdAt: { lte: createdAt } }] : []));
         if (twins.length === 0) continue;
         // A twin that was reported too, and would have gone with a later part, is counted here: by what this delete took, as

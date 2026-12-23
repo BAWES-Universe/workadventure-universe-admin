@@ -19,8 +19,8 @@ import { createBrick } from '@/lib/brick-create';
 import { memoryItemKey } from '@/lib/bot-memory-items';
 import { storedPlayerId } from '@/lib/player-id';
 import { passBotGate, seenByAll } from '@/lib/bot-files';
-import { dropForgottenFrom } from '@/lib/bot-privacy';
-import { adoptEmailRows, forgetKeys, ITEM_FORGET_BATCH, lockPeople, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
+import { dropForgottenFrom, sweepForgetNotes } from '@/lib/bot-privacy';
+import { adoptEmailRows, forgetFormerHolders, forgetKeys, ITEM_FORGET_BATCH, lockPeople, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
 import { findFiles } from '@/lib/bot-file-search';
 import { acknowledgeForgets, takeForgets } from '@/lib/bot-privacy';
 import { GET as listMine } from '@/app/api/bots/[id]/my-memory/route';
@@ -124,6 +124,7 @@ run('what a bot remembers about a person (real database)', () => {
     const botIds = [melodyId, saraBrick];
     await prisma.botMemoryItemForget.deleteMany({ where: { botId: { in: botIds } } });
     await prisma.botMemoryForget.deleteMany({ where: { botId: { in: botIds } } });
+    await prisma.botMemoryForgetDone.deleteMany({ where: { botId: { in: botIds } } });
     await prisma.botsMemory.deleteMany({ where: { botId: { in: botIds } } });
     for (const botId of botIds) {
       await prisma.botsMemory.create({ data: { botId, userUuid: people.sara.uuid, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
@@ -451,6 +452,81 @@ run('what a bot remembers about a person (real database)', () => {
     const handed = ((await answer.json()) as { memories: { userUuid: string }[] }).memories.map((one) => one.userUuid);
     expect(handed).not.toContain(storedPlayerId(email));
     expect(handed).not.toContain(email);
+  });
+
+  it('writes nothing from a save that arrived before the bot server reported a whole Forget, of the person or of everyone', async () => {
+    const write = jest.fn(async () => 'written');
+    for (const userUuid of [people.sara.uuid, null]) {
+      const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid } });
+      const arrived = new Date();
+      await settle();
+      expect(await acknowledgeForgets(melodyId, [forget.id])).toBe(1);
+      expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, undefined, arrived)).toBe(false);
+      expect(write).not.toHaveBeenCalled();
+      // One that arrives afterwards is from what the bot server holds now
+      await settle();
+      expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, undefined, new Date())).toBe('written');
+      write.mockClear();
+    }
+    // Somebody else's Forget holds nobody else's save
+    const other = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.omar.uuid } });
+    const arrived = new Date();
+    await settle();
+    await acknowledgeForgets(melodyId, [other.id]);
+    expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, undefined, arrived)).toBe('written');
+  });
+
+  it('writes nothing from a save whose body was still coming in when a whole Forget was reported', async () => {
+    // As a Forget leaves it: the row gone, the mark waiting for the bot server
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: people.sara.uuid } });
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
+    const body = { memories: [{ userUuid: people.sara.uuid, isGuest: false, memories: memoryOf() }] };
+    const late = asCurrentBotServer(`/api/bots/memory/${melodyId}`, body);
+    jest.spyOn(late, 'json').mockImplementation(async () => {
+      await settle();
+      await acknowledgeForgets(melodyId, [forget.id]);
+      return body;
+    });
+    expect((await save(late, params(melodyId))).status).toBe(200);
+    await settle();
+    expect(await rows(melodyId, people.sara.uuid)).toBeNull();
+  });
+
+  it('drops the note of a reported Forget after an hour, with no later report', async () => {
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
+    await acknowledgeForgets(melodyId, [forget.id]);
+    const notes = () => prisma.botMemoryForgetDone.count({ where: { botId: melodyId } });
+    const now = Date.now();
+    await sweepForgetNotes(new Date(now + 59 * 60 * 1000));
+    expect(await notes()).toBe(1);
+    await sweepForgetNotes(new Date(now + 61 * 60 * 1000));
+    expect(await notes()).toBe(0);
+  });
+
+  it('asks for no second Forget when another save set the former account’s row aside first', async () => {
+    const email = `raced-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const user = await prisma.user.create({ data: { uuid: `raced-${tag}`, email: `raced-now-${tag}@example.test`, name: 'Raced', isGuest: false } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: user.id, isGuest: false, memories: memoryOf() } });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The other save: it holds the lock, moves the row, and the bot server has reported its Forget by the time this one gets in
+    const other = prisma.$transaction(async (tx) => {
+      await lockPeople(tx, melodyId, [saved]);
+      await gate;
+      await tx.botsMemory.update({ where: { botId_userUuid: { botId: melodyId, userUuid: saved } }, data: { userUuid: `aside-${tag}` } });
+    });
+    await settle();
+    const mine = forgetFormerHolders(melodyId, [{ userUuid: saved }]);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    release();
+    await other;
+    await mine;
+    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(0);
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: `aside-${tag}` } });
+    await prisma.user.delete({ where: { id: user.id } });
   });
 
   it('writes nothing for an account that lost the address after the save was checked', async () => {
