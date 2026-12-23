@@ -263,12 +263,15 @@ export interface FileRemoval {
  * What the bot server still has to take out of the uploader, the oldest first. One whose stored file a bot's list still
  * names waits (two bots in one nearby chat keep the same upload): however that last row goes (deleted, its bot or room
  * deleted, a Forget, its days up), the file is handed out then. The uploader takes a file out by its id alone.
+ * A full batch goes to the back of the list once read, so ones the uploader keeps refusing never hold up the rest.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
-  return prisma.$queryRaw<FileRemoval[]>`SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "bot_file_removals" r
+  const removals = await prisma.$queryRaw<FileRemoval[]>`SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "bot_file_removals" r
     WHERE NOT EXISTS (SELECT 1 FROM "bot_files" f WHERE f."file_id" = r."file_id")
     ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
     ORDER BY r."created_at" LIMIT ${take}`;
+  if (removals.length === take) await prisma.botFileRemoval.updateMany({ where: { id: { in: removals.map((removal) => removal.id) } }, data: { createdAt: new Date() } });
+  return removals;
 }
 
 /** The bot server confirms it removed these (or that they were gone already). Unknown ids are ignored. */

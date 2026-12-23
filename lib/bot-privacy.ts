@@ -141,6 +141,7 @@ export async function deleteWithBotData<T>(botsWhere: Prisma.BotWhereInput, remo
     prisma.$queryRaw`SELECT 1 FROM "bots" WHERE "id" IN (${Prisma.join(ids)}) FOR UPDATE`,
     prisma.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
       SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" ${filesOnlyTheseBotsHold(ids)}
+      ORDER BY f."bucket", f."file_id"
       ON CONFLICT DO NOTHING`,
     remove(),
     prisma.botsConversation.deleteMany({ where: botIdIn }),

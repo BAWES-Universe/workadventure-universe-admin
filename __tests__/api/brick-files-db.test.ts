@@ -295,6 +295,14 @@ run('a Brick’s files (real database)', () => {
     await purged([first]);
   });
 
+  it('moves a full batch to the back of the list, so files the uploader keeps refusing do not hold up the rest', async () => {
+    const data = [1, 2, 3].map((n) => ({ botId: brickId, bucket: 'refs', fileId: `batch-${n}-${tag}.pdf`, createdAt: new Date(n * 1000) }));
+    await prisma.botFileRemoval.createMany({ data });
+    const next = async () => (await pendingFileRemovals(brickId, 2)).map((removal) => removal.fileId).sort();
+    expect(await next()).toEqual([data[0].fileId, data[1].fileId]);
+    expect(await next()).toContain(data[2].fileId);
+  });
+
   it('queues no removal for a file that is only a link', async () => {
     const link = await file(brickId, people.sara.id, { bucket: null, fileId: null, url: 'https://example.test/a.pdf' });
     expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${link.id}`, 'DELETE'), fileParams(brickId, link.id))).status).toBe(200);
