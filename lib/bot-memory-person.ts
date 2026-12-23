@@ -115,10 +115,16 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
     // Nor for a bot that was deleted
     if (!(await botStands(tx, botId))) return null;
     await lockPeople(tx, botId, [userUuid]);
+    // A whole Forget already waiting, asked for since this save was checked. One this save asks for itself just below is not it
+    const waiting = await tx.botMemoryForget.findFirst({ where: { botId, userUuid, reportedAt: null }, select: { id: true } });
     await setApartFormer(tx, botId, userUuid);
-    // The account the sender named may have lost the address since this save was checked: whoever has it now keeps their row.
-    // false: not written.
-    if (typeof named === 'string' && named !== '' && !(await mayNameAccount(named, userUuid, tx))) return false;
+    // The account this save is for may have lost the address since it was checked: whoever has it now keeps their row, and the bot
+    // server drops the copy it holds, or its next save would be taken for theirs. false: not written.
+    if (typeof named === 'string' && named !== '' && !(await mayNameAccount(named, userUuid, tx))) {
+      await turnAway(tx, botId, userUuid, named);
+      return false;
+    }
+    if (waiting) return false;
     const rows = memories ? await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } }) : [];
     const keys: ForgottenKey[] = rows.map(({ itemKey, createdAt }) => ({ itemKey, createdAt }));
     return write(tx, keys.length > 0 ? withoutForgotten(memories, keys) : memories);
@@ -461,11 +467,25 @@ async function setApartFormer(tx: MemoryTx, botId: string, userUuid: string, exc
   const history = await historyRows(tx, botId, userUuid, row.userId);
   if (history.length > 0) await stripForgotten(tx, botId, userUuid, { OR: history });
   await moveItemForgets(tx, botId, userUuid, to, false);
-  // The bot server may still hold that row's memory with no account on it, which a save could not be told apart by: it drops
-  // what it holds under this id, and saves under it wait until it says it did
+  // The bot server may still hold that row's memory with no account on it, which a save could not be told apart by
+  await queueWholeForget(tx, botId, userUuid);
+  return true;
+}
+
+/** The bot server drops what it holds under this id: saves under it wait until it says it did. */
+async function queueWholeForget(tx: MemoryTx, botId: string, userUuid: string): Promise<void> {
   const waiting = await tx.botMemoryForget.findFirst({ where: { botId, userUuid, reportedAt: null }, select: { id: true } });
   if (!waiting) await tx.botMemoryForget.create({ data: { botId, userUuid } });
-  return true;
+}
+
+/**
+ * A save held for an account that no longer has the address. The bot server drops them whole and starts fresh, and its next
+ * save would replace what is saved for whoever has the address now: that row is kept as their history first, where it is
+ * known whose it is.
+ */
+async function turnAway(tx: MemoryTx, botId: string, userUuid: string, former: string): Promise<void> {
+  await keepAsHistory(tx, botId, userUuid, former);
+  await queueWholeForget(tx, botId, userUuid);
 }
 
 /** The ids a former account's row was moved off: each has its whole Forget waiting now. */
@@ -504,11 +524,8 @@ export async function forgetFormerHolders(botId: string, saves: { userId?: unkno
       if (await purgedUnderLock(tx, botId)) return;
       await lockPeople(tx, botId, [userUuid]);
       await setApartFormer(tx, botId, userUuid);
-      // The row under the id is someone else's by now. That bot server drops them whole and starts fresh, and its next save
-      // would replace what is saved for them: the row is kept as their history first, where it is known whose it is
-      if (namesFormer) await keepAsHistory(tx, botId, userUuid, userId as string);
-      const waiting = await tx.botMemoryForget.findFirst({ where: { botId, userUuid, reportedAt: null }, select: { id: true } });
-      if (!waiting) await tx.botMemoryForget.create({ data: { botId, userUuid } });
+      if (namesFormer) await turnAway(tx, botId, userUuid, userId as string);
+      else await queueWholeForget(tx, botId, userUuid);
     });
   }
 }
