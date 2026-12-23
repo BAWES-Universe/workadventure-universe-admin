@@ -404,7 +404,6 @@ describe('recordReply', () => {
 
   it.each([
     [401, 'rejected'],
-    [402, 'credit'],
     [404, 'model'],
   ])('a %s from the provider marks the key Down at once, as "%s"', async (status, reason) => {
     db.findFirst.mockResolvedValue(row());
@@ -439,6 +438,61 @@ describe('recordReply', () => {
       expect(downWrites()).toHaveLength(1);
       expect(downWrites()[0][0].data).toMatchObject({ downReason: 'rejected' });
       expect(notice).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['credit', 402],
+      ['rejected', 402],
+      ['gone', 403],
+    ])('after the reply, a check that says "%s" takes the key Down', async (reason, status) => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: false, reason, status, message: 'no' });
+      await recordReply('key-1', { ok: false, status });
+      expect(downWrites()).toHaveLength(1);
+      expect(downWrites()[0][0].data).toMatchObject({ downReason: reason === 'gone' ? 'model' : reason });
+    });
+
+    it('leaves the key Working after a 402 when the check answers', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      await recordReply('key-1', { ok: false, status: 402 });
+      expect(downWrites()).toHaveLength(0);
+      expect(db.update).not.toHaveBeenCalled();
+    });
+
+    it.each(['unreachable', 'busy', 'other'])('does not take the key Down on one check that came to nothing ("%s")', async (reason) => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: false, reason, message: 'no' });
+      await recordReply('key-1', forbidden);
+      expect(downWrites()).toHaveLength(0);
+      expect(notice).not.toHaveBeenCalled();
+    });
+
+    it('counts a 403 the check passed as that Brick’s request turned down', async () => {
+      const raw = prisma.$executeRaw as unknown as jest.Mock;
+      raw.mockReset().mockResolvedValue(1);
+      (prisma.$queryRaw as unknown as jest.Mock).mockReset().mockImplementation(async (strings: string[]) => (strings.join('?').includes('FROM "bots_ai_providers"') ? [{ model: 'deepseek-chat' }] : [{ ai_provider_ref: 'key-1', ai_model: null }]));
+      (prisma.$transaction as jest.Mock).mockReset().mockImplementation(async (work: (tx: unknown) => unknown) => work({ $queryRaw: prisma.$queryRaw, $executeRaw: raw }));
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
+      expect((raw.mock.calls[0][0] as string[]).join('?')).toContain('jsonb_set("refused_bricks"');
+    });
+
+    it.each([
+      [{ ok: true }, 0],
+      [{ ok: false, reason: 'rejected', status: 403, message: 'no' }, 1],
+    ])('asks a listed model when the key was saved with no check model', async (answer, downs) => {
+      db.findFirst.mockResolvedValue(withModel({ model: null }));
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue(answer);
+      await recordReply('key-1', forbidden);
+      expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'deepseek-chat', withTool: true }));
+      expect(downWrites()).toHaveLength(downs);
     });
 
     it('takes the check for a 403 the reporter did not call a rejection too', async () => {

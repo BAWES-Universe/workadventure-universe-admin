@@ -13,6 +13,7 @@ import { claimVoiceKeyTry, reportVoiceKeyCall } from '@/lib/voice-key-health';
 import { voiceProviderTable, type ProviderRow } from '../helpers/voice-provider-rows';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+jest.mock('@/lib/encryption', () => ({ decryptApiKey: () => 'sk-voice', encryptApiKey: (value: string) => value }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: {} }));
 jest.mock('@/lib/voice-keys', () => ({
@@ -94,13 +95,53 @@ describe('what the bot server reports', () => {
   it.each([
     [402, 'credit'],
     [401, 'rejected'],
-    [403, 'rejected'],
   ])('marks a key Down at once for a %s, with the reason', async (status, reason) => {
     const response = await call({ ok: false, status });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ status: 'down', downReason: reason });
     expect(rows[0]).toMatchObject({ downPart: null });
     expect(rows[0].downSince).toBeInstanceOf(Date);
+  });
+
+  describe('a 403, which may be about the words of one call', () => {
+    const asked = (status: number) => jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('{}', { status }));
+    beforeEach(() => {
+      rows[0] = row({ apiKeyEncrypted: 'enc' });
+    });
+
+    it('leaves the key Working, and counts nothing, when its company still takes the key', async () => {
+      const fetched = asked(200);
+      expect(await (await call({ ok: false, status: 403, rejected: true })).json()).toMatchObject({ status: 'working' });
+      expect(fetched).toHaveBeenCalledTimes(1);
+      expect(rows[0]).toMatchObject({ failedSpeech: 0, downSince: null });
+    });
+
+    it('marks the key Down as "rejected" when its company turns the key away', async () => {
+      asked(401);
+      expect(await (await call({ ok: false, status: 403, rejected: true })).json()).toMatchObject({ status: 'down', downReason: 'rejected' });
+    });
+
+    it('leaves the key Working when its company gives no answer about it', async () => {
+      asked(503);
+      expect(await (await call({ ok: false, status: 403, rejected: true })).json()).toMatchObject({ status: 'working' });
+    });
+
+    it('asks the company at most once in five minutes', async () => {
+      const fetched = asked(200);
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(0));
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(4));
+      expect(fetched).toHaveBeenCalledTimes(1);
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(6));
+      expect(fetched).toHaveBeenCalledTimes(2);
+    });
+
+    it('only restarts the wait of a key that is already Down', async () => {
+      const fetched = asked(200);
+      rows[0] = row({ downSince: THEN, downReason: 'credit', healthCheckedAt: THEN });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(10));
+      expect(rows[0]).toMatchObject({ downReason: 'credit', healthCheckedAt: at(10) });
+      expect(fetched).not.toHaveBeenCalled();
+    });
   });
 
   it('marks a key Down for a 404 on listening (its model is gone), but not for a 404 on speaking (the voice that bot named)', async () => {

@@ -7,8 +7,8 @@ import { recordReply } from '@/lib/ai-key-health';
  * POST /api/bots/:id/ai-health { ok: boolean, rejected?: boolean, status?: number, providerId?: string, model?: string, assignment?: number }
  * The bot server tells Orbit how a reply went when it was sent through a bot's own AI key (`source: "own-key"` in
  * /api/bots/:id/ai-credentials). `status` is what the provider answered with, if it did; lib/ai-key-health.ts decides what
- * counts against the key (a rejection, no credit or a missing model at once, other availability errors two in a row,
- * and a 400 never) (#374). Which key it is
+ * counts against the key (a 401 or a missing model at once, a 402 or 403 only when a check of the key agrees, other
+ * availability errors two in a row, and a 400 never) (#374). Which key it is
  * comes from the bot, never from the request, so a report can only ever count against the key the bot runs on. A report also says which key
  * and model the reply was sent on (`providerId`, `model`): one for a key the bot has since left is dropped, and a Brick's run of refused replies is
  * changed only by a report that names the key AND the model it is on now (a model alone could be the same model on another key the Brick moved
