@@ -8,6 +8,7 @@ import { getBrickLimits, getServerLimits, getServerLimitsOrThrow, servedLimits }
 import { providerPayload } from '@/lib/ai-provider-payload';
 import { UNIVERSE_AI_MISSING, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { DEFAULT_BRICK_LOOK, DEFAULT_BRICK_NAME, ensureDefaultBrick } from '@/lib/brick-default';
+import { canSeeRoom, canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 
 /**
  * The Brick for guests (game #1997): a guest opens Chats and finds a Brick that helps with this place, and keeps the chat
@@ -78,10 +79,13 @@ export async function placeFor(roomUrl: unknown): Promise<GuestPlace> {
   } catch {
     return none;
   }
-  const universe = await prisma.universe.findUnique({ where: { slug: parsed.universe }, select: { id: true, name: true, description: true } });
-  if (!universe) return none;
-  const world = await prisma.world.findFirst({ where: { universeId: universe.id, slug: parsed.world }, select: { id: true, name: true, description: true } });
-  const room = world ? await prisma.room.findFirst({ where: { worldId: world.id, slug: parsed.room }, select: { name: true, description: true } }) : null;
+  const universe = await prisma.universe.findUnique({ where: { slug: parsed.universe }, select: { id: true, name: true, description: true, isPublic: true, ownerId: true } });
+  // The address is the guest's own word: each level is named by the same rule as entering it, with nobody's access
+  if (!universe || !canSeeUniverse(universe, null, false)) return none;
+  const inWorld = await prisma.world.findFirst({ where: { universeId: universe.id, slug: parsed.world }, select: { id: true, name: true, description: true, isPublic: true } });
+  const world = inWorld && canSeeWorld({ ...inWorld, universe }, null, new Set()) ? inWorld : null;
+  const inRoom = world ? await prisma.room.findFirst({ where: { worldId: world.id, slug: parsed.room }, select: { name: true, description: true, isPublic: true } }) : null;
+  const room = world && inRoom && canSeeRoom({ isPublic: inRoom.isPublic, world: { ...world, universe } }, null, new Set()) ? inRoom : null;
   const place = {
     universeKey: universe.id,
     universe: { name: universe.name, description: universe.description },
