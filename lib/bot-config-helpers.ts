@@ -345,3 +345,17 @@ export function keepVisionPick(
     stored && typeof stored === 'object' ? (stored as Record<string, unknown>).vision : undefined;
   return storedValue && typeof storedValue === 'object' ? { ...incoming, vision: storedValue } : incoming;
 }
+
+/**
+ * The same for "Answer length": a save that replaces the whole behavior config without an `answerLength` key must not turn
+ * a Brick back to long answers. An explicit value from the caller wins.
+ */
+export function keepAnswerLength(
+  stored: unknown,
+  incoming: Record<string, unknown>
+): Record<string, unknown> {
+  if ('answerLength' in incoming) return incoming;
+  const storedValue =
+    stored && typeof stored === 'object' ? (stored as Record<string, unknown>).answerLength : undefined;
+  return typeof storedValue === 'string' ? { ...incoming, answerLength: storedValue } : incoming;
+}
