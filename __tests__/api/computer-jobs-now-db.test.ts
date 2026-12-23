@@ -209,6 +209,33 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
     expect((await reportsToTell()).find((one) => one.jobId === failed.id)).toMatchObject({ why: null });
   });
 
+  it('an ended job says which of their files reached its computer and which never did', async () => {
+    const khalid = await person('k-inputs');
+    const failed = await job(khalid, 'Rave page', { status: 'failed', endedBy: 'error', startedAt: minutes(-30), endedAt: minutes(-20) });
+    await prisma.computerJobInput.create({ data: { jobId: failed.id, botFileId: 'f-a', name: 'song.mp3', bytes: 1, state: 'removed' } });
+    await prisma.computerJobInput.create({ data: { jobId: failed.id, botFileId: 'f-b', name: 'notes.txt', bytes: 1, state: 'removed', copiedAt: minutes(-25) } });
+    const { jobs } = await look(khalid);
+    expect(jobs.ended[0]).toMatchObject({ brought: ['notes.txt'], missed: ['song.mp3'] });
+  });
+
+  it('a live job says where each of their files is: there, still being copied, or never got there', async () => {
+    const khalid = await person('k-live-inputs');
+    const running = await job(khalid, 'Rave page', { status: 'running', startedAt: minutes(-3) });
+    const input = (botFileId: string, name: string, state: string) => prisma.computerJobInput.create({ data: { jobId: running.id, botFileId, name, bytes: 1, state } });
+    await input('f-a', 'song.mp3', 'copied');
+    await input('f-b', 'art.png', 'pending');
+    await input('f-c', 'clip.mp4', 'copying');
+    await input('f-d', 'big.zip', 'failed');
+    const { jobs } = await look(khalid);
+    expect(jobs.live[0].brought).toHaveLength(4);
+    expect(jobs.live[0].brought).toEqual(expect.arrayContaining([
+      { name: 'song.mp3', state: 'there' },
+      { name: 'art.png', state: 'copying' },
+      { name: 'clip.mp4', state: 'copying' },
+      { name: 'big.zip', state: 'failed' },
+    ]));
+  });
+
   it('an ended job says how it ended, the cleaned reason of one that could not go on, and the files it handed over', async () => {
     const khalid = await person('k-ended');
     const failed = await job(khalid, 'Shop website', { status: 'failed', endedBy: 'error', startedAt: minutes(-30), endedAt: minutes(-20), endNote: 'The site [would not](https://evil.example) load' });

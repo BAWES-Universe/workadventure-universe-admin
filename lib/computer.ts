@@ -1466,9 +1466,13 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
     }
     return null;
   };
+  // "Try again" carries the files of the job it carries on: they gave them for this work, and the computer's copies went when that job ended. Each is copied as a file added to the job, so one that
+  // was removed or is no longer theirs is left out and Brick is told, never a reason to refuse the retry. A file named for this start is not doubled
+  const earlierFiles = link ? (await prisma.computerJobInput.findMany({ where: { jobId: link.continuesJobId }, select: { botFileId: true, name: true, bytes: true }, orderBy: { createdAt: 'asc' } })).filter((one) => !files?.some((file) => file.id === one.botFileId)) : [];
+  const inputs = [...(files ?? []).map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })), ...earlierFiles.map((one) => ({ botFileId: one.botFileId, name: one.name, bytes: one.bytes, added: true }))];
   let created;
   try {
-    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(files?.length ? { inputs: { create: files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
+    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(inputs.length ? { inputs: { create: inputs } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
     if (input.acks && input.startKey) {
       // A start that acks: decided under the person's lock in the SAME transaction that makes the job, so two starts at once cannot both pass. An earlier start of this person on this Brick that the game has not confirmed
       // (the oldest is named) makes this one make nothing; a job this very key made (a start of it at the same moment) is the answer instead

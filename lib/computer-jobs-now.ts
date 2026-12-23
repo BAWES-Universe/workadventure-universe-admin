@@ -39,8 +39,11 @@ export interface LiveJobNow {
   startedAt: Date | null;
   /** It has the computer on record but the computer is still waking: nothing of it has run yet. Only ever there when true. */
   starting?: true;
-  /** The chat files this job was given, by name: empty when none was, so a Brick never says its computer has a file it was not sent. */
-  brought: string[];
+  /**
+   * The chat files this job was given, by name, and where each is: `there` (copied onto its computer), `copying` (not there yet) or `failed` (never got there).
+   * Empty when none was, so a Brick never says its computer has a file it was not sent, or one that has not arrived.
+   */
+  brought: Array<{ name: string; state: 'there' | 'copying' | 'failed' }>;
 }
 
 export interface EndedJobNow {
@@ -53,6 +56,9 @@ export interface EndedJobNow {
   endedAt: Date | null;
   /** The files it handed over and the ones that appeared while it ran, by name only. */
   files: string[];
+  /** The chat files that reached the job's computer, and those meant for it that never did, by name. */
+  brought: string[];
+  missed: string[];
   /** For a job that could not go on: the one sentence it gave, cleaned. Null otherwise. */
   why: string | null;
   /** What reached a site, or was tried and is not known, as the report says it (kind, state, where). Empty when nothing went out. */
@@ -76,7 +82,7 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       prisma.computerJob.findMany({
         where: { botId, personId, status: { in: LIVE } },
         orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
-        select: { id: true, continues: PREVIOUS_ATTEMPT, title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true, stretchStarted: true, secondsRun: true, inputs: { where: { state: { in: ['pending', 'copying', 'copied'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
+        select: { id: true, continues: PREVIOUS_ATTEMPT, title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true, stretchStarted: true, secondsRun: true, inputs: { where: { state: { in: ['pending', 'copying', 'copied', 'failed'] } }, select: { name: true, state: true }, orderBy: { createdAt: 'asc' } } },
       }),
       prisma.computerJob.findMany({
         where: { botId, personId, status: { in: ['done', 'failed', 'stopped'] }, endedAt: { gte: new Date(now.getTime() - JOBS_NOW_ENDED_WITHIN_MS) } },
@@ -98,6 +104,7 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
           endWaitingFor: true,
           outwardStep: true,
           effects: { select: { effectKey: true, kind: true, state: true, evidence: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
+          inputs: { select: { name: true, copiedAt: true }, orderBy: { createdAt: 'asc' } },
         },
       }),
       prisma.brickComputer.findUnique({ where: { botId }, select: { controlState: true } }),
@@ -125,7 +132,10 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       startedAt: row.startedAt,
       // A job is put on the computer as `running` before the computer is up, and its stretch starts only once it is (`markReady`)
       ...(row.status === 'running' && row.control !== 'person' && !row.stretchStarted && row.secondsRun === 0 && row.stepDone === 0 ? { starting: true as const } : {}),
-      brought: row.inputs.map((one) => fileNameOf(one.name)).filter((name): name is string => !!name),
+      brought: row.inputs.flatMap((one) => {
+        const name = fileNameOf(one.name);
+        return name ? [{ name, state: one.state === 'copied' ? ('there' as const) : one.state === 'failed' ? ('failed' as const) : ('copying' as const) }] : [];
+      }),
     }));
   const handedRows =
     endedRows.length === 0
@@ -151,6 +161,8 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       endedBy: row.endedBy,
       endedAt: row.endedAt,
       files: files.slice(0, JOBS_NOW_FILES_MAX),
+      brought: row.inputs.filter((one) => one.copiedAt !== null).map((one) => fileNameOf(one.name)).filter((name): name is string => !!name),
+      missed: row.inputs.filter((one) => one.copiedAt === null).map((one) => fileNameOf(one.name)).filter((name): name is string => !!name),
       why: facts.get(row.id)?.why ?? null,
       wentOut: effectsOf(row),
       outward: outwardOf(row),
