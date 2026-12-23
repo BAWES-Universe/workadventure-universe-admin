@@ -1,0 +1,28 @@
+# How the page opener has to run. Orbit and this box share one volume, which holds the unix socket; nothing else connects them.
+services:
+  page-opener:
+    build: .
+    # No network at all, enforced outside the browser: not the internet, not Orbit, not the database, not cloud metadata addresses
+    network_mode: none
+    user: "pwuser"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      # Playwright's published profile: Docker's default, plus the user namespaces Chromium's own sandbox needs
+      - seccomp=./seccomp_profile.json
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpus: 2
+    pids_limit: 512
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    shm_size: 512m
+    init: true
+    restart: unless-stopped
+    volumes:
+      - page-opener-socket:/run/page-opener
+
+volumes:
+  page-opener-socket:
+    name: page-opener-socket

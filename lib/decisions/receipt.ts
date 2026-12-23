@@ -111,6 +111,8 @@ export async function commitReceipt(tx: Tx, answer: CommittedVerdict, contains: 
   if (applied === waiting && previous.length) {
     await tx.decisionReceipt.updateMany({ where: question, data: { applied: !waiting } });
   }
+  // Decided: what opening the page gave is not needed any more
+  if (!waiting) await tx.pageOpening.updateMany({ where: { ...question, status: 'ready' }, data: { status: 'done', words: null, pictures: Prisma.DbNull } });
   const data = { claim, verdict: { ...verdict }, applied: !waiting };
   await tx.decisionReceipt.upsert({ where: { jobId }, create: { ...question, jobId, slot, ...data }, update: data });
 }

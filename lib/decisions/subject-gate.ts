@@ -12,7 +12,7 @@ import type { DecisionSlotId, DecisionSubject, Verdict } from '@/lib/decisions/t
  * Library copy, a Just-you or link-only item, a held one a person is reviewing and anything the gate was not told about
  * never become a DecisionSubject, so there is no path for them into a provider.
  */
-export type GateRefusal = 'not_on_discover' | 'team_library' | 'private' | 'gone' | 'not_authorized';
+export type GateRefusal = 'not_on_discover' | 'team_library' | 'private' | 'gone' | 'not_authorized' | 'not_opened';
 
 export type GateLoad = { ok: true; subject: DecisionSubject } | { ok: false; reason: GateRefusal };
 

@@ -8,6 +8,7 @@ import { JOBS, JOB_IDS, type JobId } from '@/lib/decisions/jobs';
 import type { DecisionScreen } from '@/lib/decisions/screen';
 import { LoadError, LoadingRows, SectionHeader } from '../../components/ds';
 import { AddSheet } from './add-sheet';
+import { OpenerDown } from './opener';
 import { Dot, jobPath, modelOf, useDecisionScreen } from './shared';
 import { useDecisionWords } from './words';
 
@@ -40,7 +41,8 @@ function JobRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
         {!live && !candidate && <span className="text-xs text-muted-foreground">{words.none}</span>}
         {live && screen.month.limitMicros === null && <span className="text-xs text-amber-600 dark:text-amber-400">{w.needMonth}</span>}
         {job === 'community' && live && !pictures?.live && <span className="text-xs text-muted-foreground">{w.picturesWait}</span>}
-        {job === 'community' && live && <span className="text-xs text-muted-foreground">{w.scriptsWait}</span>}
+        {job === 'community' && live && <span className="text-xs text-muted-foreground">{pictures?.live ? w.outsideWait : w.scriptsWait}</span>}
+        {job === 'community' && live && pictures?.live && <OpenerDown />}
       </span>
       <span className="shrink-0 rounded-full border border-border px-4 py-2 text-sm font-medium">{live || candidate ? w.change : w.choose}</span>
     </Link>

@@ -5589,3 +5589,42 @@ model DecisionReceipt {
   @@unique([subjectRef, fingerprint, slot])
   @@map("decision_receipts")
 }
+
+// What opening a version in the page opener gave. One row per listing: the words and pictures are kept only until the verdict
+// is stored; the status, the cause and what was covered stay.
+model PageOpening {
+  subjectRef  String    @map("subject_ref") @db.VarChar(120)
+  fingerprint String    @db.VarChar(120)
+  // static: reading shows all of it. pending: to be opened. ready: opened, waiting for its verdict. unverifiable: could not be
+  // shown. done: decided, content deleted
+  status      String    @db.VarChar(20)
+  cause       String?   @db.VarChar(40)
+  attempts    Int       @default(0)
+  claim       Int       @default(0)
+  runAfter    DateTime  @default(now()) @map("run_after")
+  leaseUntil  DateTime? @map("lease_until")
+  words       String?
+  pictures    Json?
+  covered     Json?
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@id([subjectRef, fingerprint])
+  @@index([status, runAfter])
+  @@map("page_openings")
+}
+
+// How pages are opened. Every column empty means its starting value (lib/page-opener/settings.ts).
+model PageOpenerSettings {
+  id           String   @id @db.VarChar(10)
+  loadSeconds  Int?     @map("load_seconds")
+  laterSeconds Int?     @map("later_seconds")
+  atOnce       Int?     @map("at_once")
+  maxPageMb    Int?     @map("max_page_mb")
+  maxPictures  Int?     @map("max_pictures")
+  maxTextKb    Int?     @map("max_text_kb")
+  retries      Int?
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@map("page_opener_settings")
+}

@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { createPageStep, type PageStep } from '@/lib/page-opener/openings';
 import { listChecking, listOnDiscover, recheckListing } from '@/lib/discover';
 import { decisionEngine, discoverGate } from '@/lib/decisions';
 import { pendingCollections, recheckCollections } from './collections';
@@ -25,6 +26,8 @@ export interface PassOptions {
   /** Time for the picture preflights of one pass. */
   producerBudgetMs?: number;
   now?: () => number;
+  /** Opens the pages that reading cannot show, before their checks are put in line. */
+  pages?: PageStep;
 }
 
 async function attempt(stage: string, work: () => Promise<unknown>): Promise<void> {
@@ -95,6 +98,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
   const store = options.store ?? prismaDecisionStore;
   const clock = options.now ?? Date.now;
   const budgetMs = options.producerBudgetMs ?? PRODUCER_BUDGET_MS;
+  const pages = options.pages ?? createPageStep();
 
   /**
    * A paid answer that was rejected is asked for again only as often as the number of retries (typed, or the standard one). A subject that used that
@@ -126,8 +130,12 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
     const watched = (s: (typeof slots)[number]) => !!s.candidateRevisionId && s.watchRevisionId === s.candidateRevisionId;
     const shadow = slots.some(watched);
     if (!live && !shadow) return; // Nothing to ask. Leave the queue in Checking, without reading content.
+    // Pages are opened only when something would look at the pictures
+    const picture = slots.find((s) => s.slot === 'picture-check');
+    const opens = !!picture && (!!picture.liveRevisionId || watched(picture));
 
     const started = clock();
+    let reading = 0;
     async function queue(ref: string, watchingOnly: boolean, known?: string) {
       await attempt('enqueue', async () => {
         // listChecking already gives us a text job's complete identity. The remaining reads get an ID and
@@ -135,6 +143,19 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
         const purpose = watchingOnly || !live ? 'shadow' : 'live';
         const current = known ? { eligible: true, held: false, fingerprint: known } : await gate.recheck(ref, purpose);
         if (!current.eligible || current.held) return;
+        if (opens && ref.startsWith('l:')) {
+          // The first look at a version reads its files. Those first looks have their own time budget in a pass: past it, a
+          // version waits for the next pass rather than be checked before anyone knows whether it has to be opened
+          const left = budgetMs - reading;
+          if (left <= 0) return;
+          const settle = !watchingOnly && !!picture?.liveRevisionId;
+          const before = clock();
+          try {
+            if (await withDeadline(() => pages.check(ref, current.fingerprint, settle), Math.min(GATE_TIMEOUT_MS, left)) === 'wait') return;
+          } finally {
+            reading += clock() - before;
+          }
+        }
         for (const slot of JOB_SLOTS) {
           const route = slots.find((s) => s.slot === slot);
           if (!route || (!watched(route) && (watchingOnly || !route.liveRevisionId))) continue;
@@ -191,6 +212,8 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
         for (const id of ids) await queue('c:' + id, true);
       });
     }
+    // Not awaited: a page can take a minute, and the other checks do not wait for it
+    if (opens) pages.kick();
     // Jobs keep their own leases and backoff. Service the two queues independently of a failed producer.
     for (const slot of JOB_SLOTS) await attempt(slot, () => engine.runDue(slot, PAGE));
   };

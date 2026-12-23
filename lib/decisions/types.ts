@@ -63,6 +63,8 @@ export interface DecisionSubject {
   shelfNames?: Array<{ id: string; labelEn: string; labelAr: string }>;
   /** The version is under a hold: no model answer can ever clear it. */
   held: boolean;
+  /** How much of `text` is read, when it is not the engine's usual bound (an opened page carries its own). */
+  textLimit?: number;
 }
 
 export interface Usage {

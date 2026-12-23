@@ -263,8 +263,8 @@ export function createEngine(deps: EngineDeps) {
     subjectRef: subject.subjectRef,
     fingerprint: subject.fingerprint,
     // A version is read up to a bound: what lies past it was not read, and says so
-    text: subject.text.slice(0, MAX_TEXT_CHARS),
-    textTruncated: subject.textTruncated || subject.text.length > MAX_TEXT_CHARS,
+    text: subject.text.slice(0, subject.textLimit ?? MAX_TEXT_CHARS),
+    textTruncated: subject.textTruncated || subject.text.length > (subject.textLimit ?? MAX_TEXT_CHARS),
     media: subject.media.slice(0, MAX_MEDIA_ITEMS),
     mediaTruncated: subject.media.length > MAX_MEDIA_ITEMS,
     required: requiredFor(job.slot, subject.contains),

@@ -33,13 +33,15 @@ const automatic = { automatic: true };
 const live = { slot: 'discover-check', liveRevisionId: 'current' };
 const watching = { slot: 'discover-check', candidateRevisionId: 'observer', watchRevisionId: 'observer' };
 const due = (listingId: string) => ({ listingId, queuedAt: new Date(100), version: 1, epoch: 1, shownTitle: 'Fictional' });
+/** Pages that need no opening: what opening does to the pass is tested with the page opener. */
+const nothingToOpen = { check: async () => 'go' as const, kick: () => {}, idle: async () => {} };
 const page = Array.from({ length: 25 }, (_, i) => due(String(i)));
 
 function fixtures() {
   const { engine, gate, store } = makeWorld();
   const enqueue = jest.spyOn(engine, 'enqueue').mockResolvedValue({ status: 'refused', reason: 'queue_full' });
   const run = jest.spyOn(engine, 'runDue').mockResolvedValue([]);
-  const pass = createDecisionPass(engine, gate, { store });
+  const pass = createDecisionPass(engine, gate, { pages: nothingToOpen, store });
   return { engine, gate, store, enqueue, run, pass };
 }
 
@@ -312,7 +314,7 @@ describe('L2 and CodeRabbit: one pass cannot hold the runner for good or delay d
   it('a preflight that hangs is given up when the budget of the pass is over, not only at its own longer deadline', async () => {
     jest.useFakeTimers();
     const { engine, gate, store, run } = fixtures();
-    const pass = createDecisionPass(engine, gate, { store, producerBudgetMs: 1000, now: () => 0 });
+    const pass = createDecisionPass(engine, gate, { pages: nothingToOpen, store, producerBudgetMs: 1000, now: () => 0 });
     slots.mockResolvedValue([live, { slot: 'picture-check', liveRevisionId: 'image' }]);
     checking.mockResolvedValue([due('stuck')]);
     jest.spyOn(gate, 'load').mockImplementation(() => new Promise(() => {}));
@@ -326,7 +328,7 @@ describe('L2 and CodeRabbit: one pass cannot hold the runner for good or delay d
     const { engine, gate, store } = fixtures();
     const spy = jest.spyOn(engine, 'enqueue');
     let clock = 0;
-    const pass = createDecisionPass(engine, gate, { store, producerBudgetMs: 100, now: () => clock });
+    const pass = createDecisionPass(engine, gate, { pages: nothingToOpen, store, producerBudgetMs: 100, now: () => clock });
     slots.mockResolvedValue([live, { slot: 'picture-check', liveRevisionId: 'image' }]);
     checking.mockResolvedValue(['a', 'b', 'c'].map(due));
     for (const id of ['a', 'b', 'c']) gate.put(subjectOf('l:' + id, 'Paper', { contains: ['image', 'text'] }));

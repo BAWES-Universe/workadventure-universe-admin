@@ -15,6 +15,7 @@ import type { DecisionScreen } from '@/lib/decisions/screen';
 import type { SlotTest } from '@/lib/decisions/setup';
 import { PAID_RETRIES, type DecisionSlotId } from '@/lib/decisions/types';
 import { LoadError, LoadingRows, PageHeader, SectionHeader } from '../../../components/ds';
+import { PageOpening } from '../opener';
 import { Confirm, Dot, Field, MonthAmount, Spinner, callDecisions, companyName, day, modelOf, money, problemLine, scoreLine, testProblem, useDecisionScreen, useDraft, type Failure } from '../shared';
 import { useDecisionWords } from '../words';
 
@@ -233,7 +234,7 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
         {job === 'community' && live && (
           <p className="text-xs text-muted-foreground">
             {!pictures?.live && <>{w.picturesWait} </>}
-            {w.scriptsWait}
+            {pictures?.live ? w.outsideWait : w.scriptsWait}
           </p>
         )}
       </section>
@@ -292,6 +293,7 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
         </summary>
         <div className="grid gap-5 pt-3">
           <TryCard job={job} screen={screen} onTried={reload} />
+          {job === 'community' && <PageOpening />}
           {main?.live && <Sure slot={main.slot} live={main.live} label={job === 'voice' ? w.sure : w.sureText} change={change} busy={busy} />}
           {pictures?.live && <Sure slot={pictures.slot} live={pictures.live} label={w.surePictures} change={change} busy={busy} />}
           {job === 'voice' ? <PerMinute screen={screen} change={change} busy={busy} /> : main && <Retries view={main} change={change} busy={busy} />}

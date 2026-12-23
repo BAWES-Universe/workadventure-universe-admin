@@ -1,0 +1,15 @@
+{
+  "name": "page-opener",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Opens one published page in a throwaway browser and takes pictures of it, for the Discover checks. It runs in its own container with no network.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test --test-concurrency=1 test/open.check.js test/server.check.js"
+  },
+  "dependencies": {
+    "playwright-core": "1.63.0"
+  },
+  "engines": { "node": ">=20" }
+}

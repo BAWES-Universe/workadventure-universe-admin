@@ -21,7 +21,10 @@ const check = { epoch: 2, version: 7, state: 'checking', due: true, title: 'Lant
 const query = jest.fn();
 const versions = jest.fn();
 const shelves = jest.fn();
-const tx = { $queryRaw: query, decisionReceipt: { findFirst: verdict }, brickTemplateVersion: { findUniqueOrThrow: versions }, discoverShelf: { findMany: shelves } } as unknown as Prisma.TransactionClient;
+const opening = jest.fn();
+const openerSettings = jest.fn();
+const tx = { $queryRaw: query, decisionReceipt: { findFirst: verdict }, brickTemplateVersion: { findUniqueOrThrow: versions }, discoverShelf: { findMany: shelves },
+  pageOpening: { findUnique: opening }, pageOpenerSettings: { findUnique: openerSettings } } as unknown as Prisma.TransactionClient;
 const load = () => readSubject(tx, 'l:dawn', 'live');
 
 function source(body: string, fields = {}) {
