@@ -49,6 +49,17 @@ describe('sending a notification', () => {
     process.env = env;
   });
 
+  it('still counts what the devices took when noting it fails', async () => {
+    (prisma.pushDevice.updateMany as jest.Mock).mockRejectedValueOnce(new Error('db down'));
+    expect(await sendPush('user-a', 'friendRequests', message)).toBe(2);
+  });
+
+  it('still counts the other device when a gone one cannot be removed', async () => {
+    send.mockRejectedValueOnce(new (WebPushError as unknown as new (message: string, statusCode: number) => Error)('gone', 410));
+    (prisma.pushDevice.deleteMany as jest.Mock).mockRejectedValueOnce(new Error('db down'));
+    expect(await sendPush('user-a', 'friendRequests', message)).toBe(1);
+  });
+
   it('sends the title and line to every switched-on device, one topic per tag, and notes when', async () => {
     expect(await sendPush('user-a', 'friendRequests', message)).toBe(2);
 
@@ -58,7 +69,7 @@ describe('sending a notification', () => {
     expect(subscription).toEqual({ endpoint: devices[0].endpoint, keys: { p256dh: 'p1', auth: 'a1' } });
     expect(JSON.parse(payload)).toEqual(message);
     expect(options).toMatchObject({ TTL: 86400, urgency: 'normal', topic: pushTopic(message.tag), timeout: 10_000 });
-    expect(prisma.pushDevice.updateMany).toHaveBeenCalledWith({ where: { id: { in: ['d1', 'd2'] } }, data: { lastNotifiedAt: expect.any(Date) } });
+    expect(prisma.pushDevice.updateMany).toHaveBeenCalledWith({ where: { id: { in: ['d1', 'd2'] }, userId: 'user-a' }, data: { lastNotifiedAt: expect.any(Date) } });
   });
 
   it('keeps a topic to 32 URL-safe characters, the same for the same tag', () => {

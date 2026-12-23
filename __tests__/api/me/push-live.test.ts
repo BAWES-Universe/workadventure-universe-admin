@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { OPTIONS, POST } from '@/app/api/me/push/live/route';
 import { getSessionUser } from '@/lib/auth-session';
-import { friendWentLive } from '@/lib/push-friends';
+import { friendWentLive, inBackground } from '@/lib/push-friends';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/push-friends', () => ({ friendWentLive: jest.fn(async () => undefined), inBackground: jest.fn() }));
@@ -23,6 +23,16 @@ describe('POST /api/me/push/live', () => {
     const response = await POST(post({ playUri: 'https://play.example/@/bawes/main/caf%C3%A9' }));
     expect(response.status).toBe(200);
     expect(friendWentLive).toHaveBeenCalledWith('u1', { universe: 'bawes', world: 'main', room: 'café', domain: 'play.example' });
+    // Sent on in the background: the answer never waits for the friends to be told.
+    expect(inBackground).toHaveBeenCalledWith((friendWentLive as jest.Mock).mock.results[0].value);
+  });
+
+  it('takes a link of up to 2000 characters', async () => {
+    const start = 'https://play.example/@/bawes/main/lobby?q=';
+    const link = (length: number) => start + 'x'.repeat(length - start.length);
+    expect((await POST(post({ playUri: link(2000) }))).status).toBe(200);
+    expect((await POST(post({ playUri: link(2001) }))).status).toBe(400);
+    expect(friendWentLive).toHaveBeenCalledTimes(1);
   });
 
   it('needs a sign-in and an allowed origin', async () => {

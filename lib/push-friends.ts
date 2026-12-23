@@ -8,6 +8,7 @@ import { sendPush, type PushKind, type PushMessage, type PushOptions } from '@/l
 import { getActivity, isFront } from '@/lib/push-activity';
 import { getPushSettings } from '@/lib/push-settings';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { isSuperAdmin } from '@/lib/super-admin';
 
 /**
  * The two notifications about friends (game #863, both off until switched on): "A friend in your room" goes to the
@@ -20,6 +21,10 @@ import { canSeeRoom } from '@/lib/room-visibility';
 export const FRIEND_IN_ROOM_EVERY_MS = 24 * 60 * 60 * 1000;
 /** Going live again after stopping, or a second tab, is the same news. */
 export const FRIEND_LIVE_EVERY_MS = 60 * 60 * 1000;
+/** One person's reports of going live are acted on this often: the rest would tell nobody anything new. */
+export const LIVE_REPORT_EVERY_MS = 60 * 1000;
+/** A claim not confirmed within this long (the server stopped in the middle of sending) frees itself. */
+export const CLAIM_LEASE_MS = 2 * 60 * 1000;
 
 const roomFields = {
   id: true,
@@ -45,33 +50,47 @@ async function isBanned(userId: string, room: Room): Promise<boolean> {
   return ban !== null;
 }
 
+async function areFriends(oneId: string, otherId: string): Promise<boolean> {
+  const pair = await prisma.friendship.findUnique({ where: { user1Id_user2Id: orderedPair(oneId, otherId) }, select: { status: true } });
+  return pair?.status === 'accepted';
+}
+
 /** A person who shares their room with someone, or null. */
-async function sharingPerson(userId: string): Promise<{ uuid: string; name: string } | null> {
+async function sharingPerson(userId: string): Promise<{ uuid: string; name: string; email: string | null } | null> {
   const person = await prisma.user.findFirst({
     where: { id: userId, isGuest: false },
-    select: { uuid: true, name: true, preferences: { where: { key: { in: [...SHARING_KEYS] } }, select: { key: true, value: true } } },
+    select: { uuid: true, name: true, email: true, preferences: { where: { key: { in: [...SHARING_KEYS] } }, select: { key: true, value: true } } },
   });
   if (!person || shareRoomFromRows(person.preferences) === 'nobody') return null;
-  return { uuid: person.uuid, name: person.name?.trim() || 'Someone' };
+  return { uuid: person.uuid, name: person.name?.trim() || 'Someone', email: person.email };
 }
 
 /**
- * Sends unless the same tag already reached this person within `everyMs`. The claim is one row, so it holds across
- * restarts and servers. A send that reached no device (quiet hours, none switched on) does not count.
+ * Takes the one row for this person and tag, when there is none or the one there is older than `everyMs`, and writes
+ * `sentAt` on it. It holds across restarts and servers: of two at once, one gets it.
+ */
+async function claim(userId: string, tag: string, everyMs: number, sentAt: Date): Promise<boolean> {
+  const renewed = await prisma.pushSend.updateMany({
+    where: { userId, tag, sentAt: { lte: new Date(Date.now() - everyMs) } },
+    data: { sentAt },
+  });
+  if (renewed.count > 0) return true;
+  // No row is updated when there is none yet, or when the one there is still recent: only the first creates one.
+  const created = await prisma.pushSend.createMany({ data: [{ userId, tag, sentAt }], skipDuplicates: true });
+  return created.count > 0;
+}
+
+/**
+ * Sends unless the same tag already reached this person within `everyMs`. A send that reached no device (quiet hours,
+ * none switched on) does not count. Until the send is known to have gone, the claim only lasts `CLAIM_LEASE_MS`.
  */
 export async function sendPushEvery(everyMs: number, userId: string, kind: PushKind, message: PushMessage, options: PushOptions): Promise<number> {
-  const now = new Date();
-  const renewed = await prisma.pushSend.updateMany({
-    where: { userId, tag: message.tag, sentAt: { lte: new Date(now.getTime() - everyMs) } },
-    data: { sentAt: now },
-  });
-  if (renewed.count === 0) {
-    // No row is updated when there is none yet, or when the one there is still recent: only the first creates one.
-    const created = await prisma.pushSend.createMany({ data: [{ userId, tag: message.tag, sentAt: now }], skipDuplicates: true });
-    if (created.count === 0) return 0;
-  }
+  const lease = new Date(Date.now() - everyMs + CLAIM_LEASE_MS);
+  if (!(await claim(userId, message.tag, everyMs, lease))) return 0;
   const sent = await sendPush(userId, kind, message, options);
-  if (sent === 0) await prisma.pushSend.deleteMany({ where: { userId, tag: message.tag, sentAt: now } });
+  const mine = { userId, tag: message.tag, sentAt: lease };
+  if (sent === 0) await prisma.pushSend.deleteMany({ where: mine });
+  else await prisma.pushSend.updateMany({ where: mine, data: { sentAt: new Date() } });
   return sent;
 }
 
@@ -83,8 +102,7 @@ export async function friendCameIn(visitorId: string, roomId: string): Promise<v
   if (ownerId === visitorId) return;
   // Off unless switched on, so this answers for nearly everyone before anything else is read.
   if (!(await getPushSettings(ownerId)).friendInRoom) return;
-  const pair = await prisma.friendship.findUnique({ where: { user1Id_user2Id: orderedPair(ownerId, visitorId) }, select: { status: true } });
-  if (pair?.status !== 'accepted') return;
+  if (!(await areFriends(ownerId, visitorId))) return;
   const visitor = await sharingPerson(visitorId);
   if (!visitor || isFront(await getActivity(ownerId), new Date()) || (await isBanned(ownerId, room))) return;
   await sendPushEvery(
@@ -103,11 +121,13 @@ export async function friendWentLive(broadcasterId: string, slugs: { universe: s
     select: roomFields,
   });
   if (!room) return;
-  // The game says where they are live: only a room they can be in themselves is believed.
-  const own = await memberWorldIdsOf(broadcasterId, [room.world.id]);
-  if (!canSeeRoom(room, { id: broadcasterId, isSuperAdmin: false }, own) || (await isBanned(broadcasterId, room))) return;
   const broadcaster = await sharingPerson(broadcasterId);
   if (!broadcaster) return;
+  // The game says where they are live: only a room they can be in themselves is believed.
+  const own = await memberWorldIdsOf(broadcasterId, [room.world.id]);
+  const asBroadcaster = { id: broadcasterId, isSuperAdmin: isSuperAdmin(broadcaster.email) };
+  if (!canSeeRoom(room, asBroadcaster, own) || (await isBanned(broadcasterId, room))) return;
+  if (!(await claim(broadcasterId, 'live-report', LIVE_REPORT_EVERY_MS, new Date()))) return;
 
   const rows = await prisma.friendship.findMany({
     where: { status: 'accepted', OR: [{ user1Id: broadcasterId }, { user2Id: broadcasterId }] },
@@ -117,7 +137,7 @@ export async function friendWentLive(broadcasterId: string, slugs: { universe: s
   if (friendIds.length === 0) return;
   const withDevices = await prisma.pushDevice.findMany({
     where: { userId: { in: friendIds }, enabled: true },
-    select: { userId: true },
+    select: { userId: true, user: { select: { email: true } } },
     distinct: ['userId'],
   });
 
@@ -127,11 +147,15 @@ export async function friendWentLive(broadcasterId: string, slugs: { universe: s
     tag: `friend-live:${broadcaster.uuid}`,
     url: playPath(room),
   };
-  for (const { userId } of withDevices) {
+  for (const { userId, user } of withDevices) {
     try {
       if (!(await getPushSettings(userId)).friendLive) continue;
-      if (!canSeeRoom(room, { id: userId, isSuperAdmin: false }, await memberWorldIdsOf(userId, [room.world.id]))) continue;
+      const asFriend = { id: userId, isSuperAdmin: isSuperAdmin(user.email) };
+      if (!canSeeRoom(room, asFriend, await memberWorldIdsOf(userId, [room.world.id]))) continue;
       if (isFront(await getActivity(userId), new Date()) || (await isBanned(userId, room))) continue;
+      // Asked again just before sending: telling many friends takes a while, and either may have changed their mind.
+      if (!(await areFriends(broadcasterId, userId))) continue;
+      if (!(await sharingPerson(broadcasterId))) return;
       // Live talks are short: a device that comes online much later is not told.
       await sendPushEvery(FRIEND_LIVE_EVERY_MS, userId, 'friendLive', message, { ttl: 15 * 60 });
     } catch (error) {

@@ -2,7 +2,7 @@ import { memberWorldIdsOf } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { sendPush } from '@/lib/push';
 import { getActivity } from '@/lib/push-activity';
-import { friendCameIn, friendWentLive, FRIEND_IN_ROOM_EVERY_MS } from '@/lib/push-friends';
+import { CLAIM_LEASE_MS, friendCameIn, friendWentLive, FRIEND_IN_ROOM_EVERY_MS } from '@/lib/push-friends';
 import { DEFAULT_PUSH_SETTINGS, getPushSettings } from '@/lib/push-settings';
 
 jest.mock('@/lib/push', () => ({ sendPush: jest.fn(async () => 1) }));
@@ -25,7 +25,7 @@ const room = (isPublic = true) => ({
   slug: 'lobby',
   name: 'Lobby',
   isPublic,
-  world: { id: 'w1', slug: 'main', isPublic: true, universe: { slug: 'bawes', isPublic: true, ownerId: 'owner' } },
+  world: { id: 'w1', universeId: 'un1', slug: 'main', isPublic: true, universe: { slug: 'bawes', isPublic: true, ownerId: 'owner' } },
 });
 
 const ali = (preferences: { key: string; value: unknown }[] = []) => ({ uuid: 'ali-uuid', name: 'Ali', preferences });
@@ -44,7 +44,7 @@ beforeEach(() => {
   (prisma.user.findFirst as jest.Mock).mockResolvedValue(ali());
   (prisma.friendship.findUnique as jest.Mock).mockResolvedValue({ status: 'accepted' });
   (prisma.friendship.findMany as jest.Mock).mockResolvedValue([{ user1Id: 'ali', user2Id: 'noura' }]);
-  (prisma.pushDevice.findMany as jest.Mock).mockResolvedValue([{ userId: 'noura' }]);
+  (prisma.pushDevice.findMany as jest.Mock).mockResolvedValue([{ userId: 'noura', user: { email: 'noura@example.test' } }]);
   (prisma.pushSend.updateMany as jest.Mock).mockResolvedValue({ count: 0 });
   (prisma.pushSend.createMany as jest.Mock).mockResolvedValue({ count: 1 });
 });
@@ -89,6 +89,18 @@ describe('a friend in your room', () => {
     expect(prisma.pushSend.createMany).not.toHaveBeenCalled();
   });
 
+  it('holds the claim for a short while until the send is known to have gone', async () => {
+    const day = () => Date.now() - FRIEND_IN_ROOM_EVERY_MS;
+    await friendCameIn('ali', 'r1');
+    const [{ sentAt }] = (prisma.pushSend.createMany as jest.Mock).mock.calls[0][0].data;
+    // Written as old enough to free itself after the lease, so a server that stops mid-send costs minutes, not a day.
+    expect(Math.abs(day() + CLAIM_LEASE_MS - sentAt.getTime())).toBeLessThan(5_000);
+    // Then set to now: the day counts from the send.
+    const confirm = (prisma.pushSend.updateMany as jest.Mock).mock.calls[1][0];
+    expect(confirm.where).toEqual({ userId: 'owner', tag: 'friend-here:ali-uuid', sentAt });
+    expect(Math.abs(Date.now() - confirm.data.sentAt.getTime())).toBeLessThan(5_000);
+  });
+
   it('does not count a send that reached no device', async () => {
     (sendPush as jest.Mock).mockResolvedValue(0);
     await friendCameIn('ali', 'r1');
@@ -127,6 +139,40 @@ describe('a friend goes live', () => {
     (prisma.ban.findFirst as jest.Mock).mockImplementation(async ({ where }) => (where.AND[1].userId === banned ? { id: 'ban' } : null));
     await friendWentLive('ali', slugs);
     expect(sendPush).not.toHaveBeenCalled();
+    // Bans of this world, its universe, or everywhere.
+    expect((prisma.ban.findFirst as jest.Mock).mock.calls[0][0].where.AND[0]).toMatchObject({
+      isActive: true,
+      AND: [{ OR: [{ worldId: 'w1' }, { worldId: null, universeId: 'un1' }, { worldId: null, universeId: null }] }, expect.anything()],
+    });
+  });
+
+  it('acts on one report a minute from the same person', async () => {
+    (prisma.pushSend.createMany as jest.Mock).mockImplementation(async ({ data }) => ({ count: data[0].tag === 'live-report' ? 0 : 1 }));
+    await friendWentLive('ali', slugs);
+    expect(prisma.friendship.findMany).not.toHaveBeenCalled();
+    expect(sendPush).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the friendship ended', () => (prisma.friendship.findUnique as jest.Mock).mockResolvedValue(null)],
+    [
+      'sharing was switched off',
+      () => (prisma.user.findFirst as jest.Mock).mockResolvedValueOnce(ali()).mockResolvedValue(ali([{ key: 'people.shareRoom', value: 'nobody' }])),
+    ],
+  ])('says nothing when %s while friends were being told', async (_case, arrange) => {
+    arrange();
+    await friendWentLive('ali', slugs);
+    expect(sendPush).not.toHaveBeenCalled();
+  });
+
+  it.each(['ali', 'noura'])('lets a super admin (%s) count as able to get into a private room', async (admin) => {
+    process.env.SUPER_ADMINS = `${admin}@example.test`;
+    (prisma.room.findFirst as jest.Mock).mockResolvedValue(room(false));
+    (prisma.user.findFirst as jest.Mock).mockResolvedValue({ ...ali(), email: 'ali@example.test' });
+    (memberWorldIdsOf as jest.Mock).mockImplementation(async (id: string) => new Set(id === admin ? [] : ['w1']));
+    await friendWentLive('ali', slugs);
+    delete process.env.SUPER_ADMINS;
+    expect(sendPush).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a members-only room to those who can get in', async () => {

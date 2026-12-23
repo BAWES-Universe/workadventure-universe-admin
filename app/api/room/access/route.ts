@@ -606,8 +606,9 @@ export async function GET(request: NextRequest) {
       // else is answered as a guest, with no tags and no permissions of the account it names.
       const verifiedUserId = isAuthenticated && user ? user.id : null;
       const verifiedTags = verifiedUserId ? membershipTags : [];
-      // "A friend in your room", to the universe's owner (game #863). Never holds up entering.
-      if (verifiedUserId && !isBotIdentifier(finalUuid)) inBackground(friendCameIn(verifiedUserId, roomData.id));
+      // "A friend in your room", to the universe's owner (game #863). Never holds up entering. Somebody sent to pick
+      // a Woka or companion first is not in yet: the game asks again once they have.
+      if (verifiedUserId && isTexturesValid && isCompanionValid && !isBotIdentifier(finalUuid)) inBackground(friendCameIn(verifiedUserId, roomData.id));
       let permissions: bigint;
       try {
         permissions = await permissionsForWorld({
