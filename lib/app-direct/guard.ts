@@ -34,8 +34,9 @@ for (const [net, bits] of [
   ['240.0.0.0', 4],
 ] as const) blocked.addSubnet(net, bits, 'ipv4');
 for (const [net, bits] of [
-  ['::', 128],
-  ['::1', 128],
+  // ::/96 holds ::, ::1 and the old IPv4-compatible ::a.b.c.d however it is written; ::ffff:0:0:0/96 (SIIT) carries an IPv4 too
+  ['::', 96],
+  ['::ffff:0:0:0', 96],
   ['64:ff9b::', 96],
   ['64:ff9b:1::', 48],
   ['100::', 64],

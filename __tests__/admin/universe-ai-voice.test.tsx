@@ -195,6 +195,22 @@ describe('the Voice part', () => {
     expect(patches()[0].body).toEqual({ enabled: false, voiceMatches: { toProviderId: 'v-eleven', voices: {} } });
   });
 
+  it('shows a Brick whose own voice can’t be read on the starting voice until it is matched, not in text', async () => {
+    const brick = (botId: string, name: string, later: boolean) => ({ botId, name, voiceOn: true, from: { voiceId: 'jessica', name: 'Jessica' }, want: { language: later ? null : 'fr' }, match: null, later });
+    matchesAnswer = { to: { id: 'v-eleven', name: 'ElevenLabs', startingVoice: 'Aria' }, failure: null, oldFailure: 'Couldn’t reach Cartesia.', bricks: [brick('b1', 'Mais', true), brick('b2', 'Louis', false)], voices: [{ ...VOICES[0], tone: '' }] };
+    render(<VoiceSection />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Disable Cartesia' }));
+    const sheet = await screen.findByRole('dialog');
+    const list = await within(sheet).findByTestId('off-matches');
+    expect(list.textContent).toContain('Couldn’t reach Cartesia. Until they can be matched, these Bricks speak with ElevenLabs’s starting voice.');
+    const [waiting, unmatched] = within(sheet).getAllByTestId('off-match');
+    expect(waiting.textContent).toContain('becomesAria');
+    expect(waiting.textContent).not.toContain('Its language isn’t known');
+    expect(unmatched.textContent).toContain('Answers in text');
+    fireEvent.click(within(waiting).getByRole('button', { name: 'Change Mais’s voice' }));
+    expect(within(waiting).getByRole('radio', { name: 'Answer in text' }).getAttribute('aria-checked')).toBe('false');
+  });
+
   it('says a listening company\'s bot listens with Universe AI\'s current company while it is off', async () => {
     providers = [soniox(), eleven(), cartesia(), { ...deepgram(), enabled: true, bots: { recognition: 1, speech: 0, total: 1 } }];
     render(<VoiceSection />);

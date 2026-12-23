@@ -17,8 +17,9 @@ const schema = z.object({
   toProviderId: z.string(),
   // By Brick: what its own voice was like, and the voice it speaks with meanwhile (null: none matched, so it answers in text).
   // With no `voice`, nothing is decided, because that company's voices couldn't be read: the Brick borrows the starting voice
-  // until they can be. `pick` is the voice the super admin picked for it, still to be looked up
-  voices: z.record(z.string(), z.object({ want, voice: matched.nullable().optional(), pick: z.string().optional() })),
+  // until they can be. `pick` is the voice the super admin picked for it, still to be looked up. `oldVoiceId` is its own voice,
+  // kept when `want` couldn't be taken from it because the company going off didn't give its list
+  voices: z.record(z.string(), z.object({ want, voice: matched.nullable().optional(), pick: z.string().optional(), oldVoiceId: z.string().optional() })),
   // When those voices were last asked for
   triedAt: z.string().optional(),
 });
@@ -63,7 +64,7 @@ function retryLater(providerId: string): void {
 
 /**
  * One Brick's entry, or undefined when it borrows the starting voice: the company has nothing saved (turned off before voices
- * were matched), or nothing is decided yet because the new company's voices couldn't be read. Those are asked for again here.
+ * were matched), or nothing is decided yet because a company's voices couldn't be read. Those are asked for again here.
  */
 export async function offMatchFor(providerId: string, botId: string): Promise<OffMatch | undefined> {
   const saved = await readOffMatches(providerId);

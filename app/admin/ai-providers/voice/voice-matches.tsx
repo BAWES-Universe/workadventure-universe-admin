@@ -32,11 +32,14 @@ interface Brick {
   from: { voiceId: string; name: string };
   want: { language: string | null };
   match: string | null;
+  /** Its own voice couldn't be read: it is matched later. */
+  later?: boolean;
 }
 
 export interface OffPlan {
   to: { id: string; name: string; startingVoice?: string | null } | null;
   failure: string | null;
+  oldFailure?: string | null;
   bricks: Brick[];
   voices: MatchVoice[];
 }
@@ -143,26 +146,28 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
   const list = plan.bricks.filter((brick) => brick.voiceOn);
   const one = list.length === 1;
   const byId = new Map(plan.voices.map((voice) => [voice.voiceId, voice]));
-  // While the voices can't be read, its Bricks borrow the starting voice, when there is one
-  const meanwhile = plan.failure ? (plan.to?.startingVoice ?? null) : null;
+  // While voices can't be read, the Bricks waiting for them borrow the starting voice, when there is one
+  const failure = plan.failure ?? (list.some((brick) => brick.later) ? (plan.oldFailure ?? null) : null);
+  const meanwhile = plan.to?.startingVoice ?? null;
   return (
     <div className="grid min-w-0 gap-3" data-testid="off-matches">
       <p className="text-sm text-muted-foreground">
         {bots(list.length)} {one ? 'speaks' : 'speak'} with {name}. While it’s off, {one ? 'it' : 'each'} speaks with the closest voice on {to}.
       </p>
-      {plan.failure && (
+      {failure && (
         <Refused>
-          {plan.failure} Until they can be matched, these Bricks {meanwhile ? `speak with ${to}’s starting voice` : 'answer in text'}.
+          {failure} Until they can be matched, these Bricks {meanwhile ? `speak with ${to}’s starting voice` : 'answer in text'}.
         </Refused>
       )}
       <ul className="m-0 grid max-h-[46dvh] min-w-0 list-none overflow-auto rounded-2xl border border-foreground/10 p-0">
         {(all ? list : list.slice(0, SHOWN_BRICKS)).map((brick) => {
           const picked = Object.hasOwn(changes, brick.botId) ? changes[brick.botId] : brick.match;
           const voice = picked ? byId.get(picked) : undefined;
+          const waits = Boolean(plan.failure || brick.later) && !Object.hasOwn(changes, brick.botId);
           const language = brick.want.language && voice && (voice.everyLanguage || voice.languages.includes(brick.want.language)) ? brick.want.language : (voice?.languages[0] ?? null);
           const said = voice
             ? [voice.gender === 'woman' ? 'Woman' : voice.gender === 'man' ? 'Man' : '', voice.tone, language ? languageName(language) : ''].filter(Boolean).join(', ')
-            : Object.hasOwn(changes, brick.botId) || plan.failure
+            : Object.hasOwn(changes, brick.botId) || waits
               ? ''
               : brick.want.language
                 ? `No ${languageName(brick.want.language)} voice found on ${to}`
@@ -181,7 +186,7 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
                     <bdi>{brick.from.name}</bdi>
                     <ArrowRight size={13} aria-hidden="true" className="rtl:rotate-180" />
                     <span className="sr-only">becomes</span>
-                    <bdi className="font-semibold text-foreground">{voice ? voice.name : (meanwhile ?? 'Answers in text')}</bdi>
+                    <bdi className="font-semibold text-foreground">{voice ? voice.name : ((waits ? meanwhile : null) ?? 'Answers in text')}</bdi>
                   </span>
                   {said && <span className="text-[13px] text-muted-foreground">{said}</span>}
                 </span>
@@ -198,7 +203,7 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
                   <span className="w-11 shrink-0" aria-hidden="true" />
                 )}
               </div>
-              {changing === brick.botId && <Picker voices={plan.voices} picked={picked} brick={brick.name} onPick={(voiceId) => change(brick.botId, voiceId)} />}
+              {changing === brick.botId && <Picker voices={plan.voices} picked={waits ? '' : picked} brick={brick.name} onPick={(voiceId) => change(brick.botId, voiceId)} />}
             </li>
           );
         })}

@@ -268,6 +268,66 @@ describe('the new company’s voices can’t be read', () => {
   });
 });
 
+describe('the voices of the company going off can’t be read', () => {
+  beforeEach(() => void unreadable.add('eleven'));
+  const later = async () => {
+    waitOver();
+    await speaks();
+    await settle();
+  };
+
+  it('decides nothing for a Brick with no fixed language, and matches it from its own voice once that can be read', async () => {
+    await patch('eleven', { enabled: false });
+    expect(await speaks()).toBe('cart:katie');
+    // Still unreadable on the next try: still nothing decided
+    await later();
+    expect(asked('eleven')).toBe(2);
+    expect(await speaks()).toBe('cart:katie');
+    unreadable.clear();
+    await later();
+    expect(await speaks()).toBe('cart:brooke');
+  });
+
+  it('when the new company’s can’t be read either', async () => {
+    unreadable.add('cart');
+    await patch('eleven', { enabled: false });
+    unreadable.delete('cart');
+    await later();
+    expect(await speaks()).toBe('cart:katie');
+    unreadable.clear();
+    await later();
+    expect(await speaks()).toBe('cart:brooke');
+  });
+
+  it('after Universe AI moves on, still waits for them', async () => {
+    await patch('eleven', { enabled: false });
+    expect((await patch('third', { defaultSpeech: true })).status).toBe(200);
+    expect(await speaks()).toBe('third:ivy');
+    unreadable.clear();
+    await later();
+    expect(await speaks()).toBe('third:wanda');
+  });
+
+  it('uses what the super admin picked, and matches it again from its own voice after a move', async () => {
+    await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': 'ronald' } } });
+    expect(await speaks()).toBe('cart:ronald');
+    await patch('third', { defaultSpeech: true });
+    expect(await speaks()).toBe('third:ivy');
+    unreadable.clear();
+    await later();
+    expect(await speaks()).toBe('third:wanda');
+  });
+
+  it('keeps a pick of text, and still matches a fixed language at once', async () => {
+    await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': null } } });
+    expect(await speaks()).toBe('text');
+    await patch('eleven', { enabled: true });
+    revisions[0].profile = { ...PROFILE, language: { mode: 'fixed', code: 'en' } };
+    await patch('eleven', { enabled: false });
+    expect(await speaks()).toBe('cart:ronald');
+  });
+});
+
 describe('turned on and off at nearly the same time', () => {
   it('a late Enable leaves the newer Disable’s matches', async () => {
     await patch('eleven', { enabled: false });

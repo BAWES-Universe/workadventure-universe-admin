@@ -111,6 +111,16 @@ describe('changing a provider’s type', () => {
     expect(saved()).toMatchObject({ endpoint: null, apiKeyEncrypted: null, apiKeyLast4: null });
   });
 
+  it('from one company to another keeps neither, and a default needs the new key', async () => {
+    const before = row({ ...company, endpoint: 'https://proxy.example.com', apiKeyEncrypted: 'iv:tag:company', apiKeyLast4: 'abcd' });
+    db.voiceProvider.findUnique.mockResolvedValue({ ...before, defaultSpeech: true });
+    expect((await change({ adapter: 'cartesia' })).status).toBe(409);
+    expect(db.voiceProvider.update).not.toHaveBeenCalled();
+    db.voiceProvider.findUnique.mockResolvedValue(before);
+    expect((await change({ adapter: 'cartesia' })).status).toBe(200);
+    expect(saved()).toMatchObject({ endpoint: null, apiKeyEncrypted: null, apiKeyLast4: null });
+  });
+
   it('asks a default for the company’s key, and takes a new one', async () => {
     db.voiceProvider.findUnique.mockResolvedValue(row({ ...company, adapter: 'openai-compatible', apiKeyEncrypted: 'iv:tag:server', defaultSpeech: true }));
     expect((await change({ adapter: 'elevenlabs' })).status).toBe(409);

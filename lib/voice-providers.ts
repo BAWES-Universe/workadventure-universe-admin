@@ -233,10 +233,9 @@ export async function updateVoiceProvider(
       voicesTiedToModels(input.adapter ?? row.adapter) &&
       startingModel(changed?.models ?? input.models) !== startingModel(readModels(row.models));
     const dropsVoice = changesCompany || changesStartingModel;
-    // A key and an address belong to what they were typed for: moving to or from an own server keeps neither
-    const leaves = changesCompany && movesOwnServer(row.adapter, input.adapter!);
-    const apiKey = input.apiKey === undefined && leaves ? null : input.apiKey;
-    const typedEndpoint = input.endpoint === undefined && leaves ? null : input.endpoint;
+    // A key and an address belong to what they were typed for: a change of type keeps neither
+    const apiKey = input.apiKey === undefined && changesCompany ? null : input.apiKey;
+    const typedEndpoint = input.endpoint === undefined && changesCompany ? null : input.endpoint;
     const next = {
       recognition: input.recognition ?? row.recognition,
       speech: input.speech ?? row.speech,
@@ -288,9 +287,6 @@ export async function updateVoiceProvider(
   });
 }
 
-/** Whether a change of type is to or from a speech server the super admin runs. */
-const movesOwnServer = (from: string, to: string) => from !== to && (isOwnSpeechAdapter(from) || isOwnSpeechAdapter(to));
-
 /**
  * The address to save when a change makes or moves an own speech server, or undefined when it does neither. A server already
  * saved must answer at the new address and have the models it had (movedOwnSpeechAddress); one only becoming an own server
@@ -300,7 +296,7 @@ async function changedOwnAddress(id: string, input: z.infer<typeof updateVoicePr
   const row = await prisma.voiceProvider.findUnique({ where: { id } });
   if (!row || row.ownerId !== null || !isOwnSpeechAdapter(input.adapter ?? row.adapter)) return undefined;
   // A company's address is never taken for the server's
-  const kept = movesOwnServer(row.adapter, input.adapter ?? row.adapter) ? null : row.endpoint;
+  const kept = (input.adapter ?? row.adapter) === row.adapter ? row.endpoint : null;
   const address = input.endpoint === undefined ? kept : input.endpoint;
   if (!address) throw new VoiceProviderRefused('Paste the https address of your server.');
   if (!isOwnSpeechAdapter(row.adapter) || address === row.endpoint) return ownServerAddress(address);
