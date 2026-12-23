@@ -767,6 +767,24 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await prisma.botMemoryItemForget.count({ where: { botId: melodyId, userUuid: saved, itemKey } })).toBe(1);
   });
 
+  it('takes it out of that row too when a save from the older chat moved it aside just before, and of none where two accounts’ rows were', async () => {
+    const address = `moved-off-${tag}@example.test`;
+    const saved = storedPlayerId(address);
+    const itemKey = memoryItemKey('pref', null, COFFEE);
+    const holds = async (userId: string) => JSON.stringify((await prisma.botsMemory.findFirst({ where: { botId: melodyId, userId, userUuid: { startsWith: 'apart-' } } }))?.memories).includes(COFFEE);
+    const forgetThat = () => forgetByKey(asBotServer(`/api/bots/memory/${melodyId}/items`, { userUuid: saved, itemKey, kind: 'pref' }), params(melodyId));
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: memoryOf() } });
+    await saveMemoryRow(melodyId, saved, null, async () => null);
+    expect(await holds(people.omar.id)).toBe(true);
+    await forgetThat();
+    expect(await holds(people.omar.id)).toBe(false);
+    // A second account's row from the same address: whose chat asks cannot be told, so neither loses it
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
+    await saveMemoryRow(melodyId, saved, null, async () => null);
+    await forgetThat();
+    expect(await holds(people.sara.id)).toBe(true);
+  });
+
   const poll = async (saved = false) => {
     const request = saved ? asCurrentBotServer(`/api/bots/${melodyId}/privacy`) : asBotServer(`/api/bots/${melodyId}/privacy`);
     return ((await (await privacy(request, params(melodyId))).json()) as { forget?: { userUuids: string[]; rows: { id: string; userUuid: string | null }[] } }).forget;

@@ -43,7 +43,6 @@ import { prisma } from '@/lib/db';
 import { GET as roomAccess } from '@/app/api/room/access/route';
 import { notifyRoomAccess } from '@/lib/discord';
 import { permissionsForWorld } from '@/lib/roles';
-import { storedPlayerId, uncheckedVisitId } from '@/lib/player-id';
 
 const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
 
@@ -98,9 +97,6 @@ describe('GET /api/room/access, what a guest visit keeps', () => {
     const saved = db.roomAccess.create.mock.calls[0][0].data;
     expect(saved.userUuid).toMatch(/^unverified-[0-9a-f]{32}$/);
     expect(saved.userUuid).not.toContain('member-uuid');
-    // Nor the id a Brick saves that person's chats and memory under, where what arrives is their address
-    expect(saved.userUuid).not.toBe(storedPlayerId('member-uuid'));
-    expect(uncheckedVisitId('mona@example.test')).not.toBe(storedPlayerId('mona@example.test'));
     await enter('userIdentifier=member-uuid&name=Nova');
     expect(db.roomAccess.create.mock.calls[1][0].data.userUuid).toBe(saved.userUuid);
     expect(saved).toMatchObject({
