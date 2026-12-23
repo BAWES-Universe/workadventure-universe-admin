@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { LoadError, LoadingRows } from './ds';
 import type { ComputerMoney } from '@/lib/computer-money';
@@ -105,20 +105,26 @@ export function ComputersAndMoney({ saves = 0 }: { saves?: number } = {}) {
   const [view, setView] = useState<ComputerMoney | null>(null);
   const [state, setState] = useState<'loading' | 'off' | 'failed' | 'ready'>('loading');
 
+  // Only the newest read is shown: one that began before a save may answer after the one that followed it
+  const reads = useRef(0);
+
   const load = useCallback(async () => {
+    const read = ++reads.current;
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch('/api/admin/computer-money', { cache: 'no-store' });
+      if (read !== reads.current) return;
       // Nothing for this person: nothing is shown and nothing about the page changes
       if (response.status === 404 || response.status === 403) return setState('off');
       if (!response.ok) throw new Error('load');
       const body: unknown = await response.json();
+      if (read !== reads.current) return;
       // An answer that is not this view's shape (another service answering the address) is not shown: the page stays as it was
       if (!isView(body)) return setState('off');
       setView(body);
       setState('ready');
     } catch {
-      setState('failed');
+      if (read === reads.current) setState('failed');
     }
   }, []);
 

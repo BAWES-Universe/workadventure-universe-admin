@@ -3787,8 +3787,8 @@ run('the bounded Instant executor, in a real database', () => {
       expect(await runOf(row.id)).toMatchObject({ customerState: 'charged', customerMicros: BigInt(7_600) });
     });
 
-    it('runs that were never answered for days are let go, dated when they ran, and do not pause Instant', async () => {
-      await setLimits({ pauseFailureRateBps: 1, pauseMinRuns: 1 });
+    it('runs that were never answered for days are let go, dated when they ran, and do not pause Instant, however long the pause looks back', async () => {
+      await setLimits({ pauseFailureRateBps: 1, pauseMinRuns: 1, pauseWindowMinutes: 7 * 24 * 60 });
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
       p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
@@ -3801,6 +3801,41 @@ run('the bounded Instant executor, in a real database', () => {
       expect((await eventOf(row.id)).occurredAt).toEqual(at);
       expect(f.left()).toBe(1_000_000);
       expect(await evaluatePause()).toBe(false);
+    });
+
+    it('a sweep that began before the day was over sends no charge after it', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      f.state.settleOk = false;
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = started(2);
+      await age(row.id, at);
+      f.state.settleOk = true;
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: new Date(at.getTime() + 60 * MIN) });
+      expect(await runOf(row.id)).toMatchObject({ customerState: 'released', customerMicros: BigInt(0) });
+      expect(f.left()).toBe(1_000_000);
+    });
+
+    it('a day-old line with a charge and no answer is booked as the estimate, corrected when the answer comes, and never pauses Instant', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 25 * 60 * MIN);
+      await age(row.id, at);
+      const over = Number(row.topMicros) * 2;
+      p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', over), status: 'unknown' as const, atMs: at.getTime() }]);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'failed', reason: 'unclear', providerBasis: 'estimated', customerState: 'released' });
+      // The answer turns up: it is still looked for, and corrects the vendor side only
+      p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', over), atMs: at.getTime() }]);
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + 60 * MIN) });
+      expect(await runOf(row.id)).toMatchObject({ providerBasis: 'measured', customerState: 'released', customerMicros: BigInt(0) });
+      expect((await getInstantPause()).paused).toBe(false);
     });
 
     it('a longer wait for the log never lets a day-old run be charged, and its receipt says what the log says', async () => {

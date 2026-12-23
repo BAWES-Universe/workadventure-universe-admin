@@ -150,7 +150,7 @@ export async function routeJob(input: { botId: string; personId?: string | null;
     if (app) {
       const best = chooseRoute([appQuote({ app: app.name, steps: plan.steps, stepMicros: app.stepMicros }), computer]);
       // An App whose paid steps the spending stop would refuse (the month's or this person's Limit is used up) is no way at all: the computer does it
-      const stopped = best.route === 'app' && !app.capExempt && app.stepMicros !== null && app.stepMicros > 0 && !(await appUseHasRoom(input.personId ?? null, app.stepMicros * cleanSteps(plan.steps), now, { toolkit: app.toolkit ?? null, botId: input.botId }));
+      const stopped = best.route === 'app' && !app.capExempt && app.stepMicros !== null && app.stepMicros > 0 && !(await appUseHasRoom(input.personId ?? null, app.stepMicros * cleanSteps(plan.steps), now));
       if (best.route === 'app' && !stopped) return { ok: false, app: app.name };
     }
   }
