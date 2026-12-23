@@ -171,6 +171,31 @@ async function main() {
       await mustFail(model(pressed));
       await receipt('stopped');
 
+      // The owner clears the chat while the helper works: the run is called off and nothing is sent. Another chat, or another
+      // Brick's, leaves it alone. The record stays.
+      const running = await start();
+      await mustPass(model(running));
+      await mustPass({ op: 'cleared', fromId, roomId: '!other:example.test' });
+      await mustPass({ op: 'cleared', fromId: toId, roomId });
+      await mustPass(model(running));
+      await mustPass({ op: 'cleared', fromId, roomId });
+      await mustFail(model(running));
+      await mustFail(end(running));
+      assert.equal((await poll()).notice, null);
+      const wiped = await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: running.id } });
+      assert.deepEqual([wiped.status, wiped.pairKey, wiped.claim], ['stopped', null, null]);
+      assert(wiped.deliveredAt && !wiped.deliveredEventId);
+      assert(await readWorkRecord(ownerId, running.id));
+      // Nor is an answer that was waiting to be sent
+      const answered = await start();
+      await mustPass(model(answered));
+      await mustPass(end(answered));
+      await mustPass({ op: 'cleared', fromId, roomId });
+      assert.equal((await poll()).notice, null);
+      const unsent = await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: answered.id } });
+      assert.equal(unsent.status, 'answered');
+      assert(unsent.deliveredAt && !unsent.deliveredEventId);
+
       const moved = await start();
       await mustPass(model(moved));
       await prisma.bot.update({ where: { id: toId }, data: { enabled: false } });

@@ -262,6 +262,20 @@ export async function resolveWorkAction(tx: Tx, id: string, now: Date, outcome: 
 
 const isOutcome = (s: string): s is WorkNotice['status'] => s === 'answered' || s === 'stopped' || s === 'ended';
 
+// The chat the work began in is gone, so nothing more is run for it and nothing more is sent there. The records stay.
+async function cleared(tx: Tx, input: Extract<WorkCommand, { op: 'cleared' }>) {
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM brick_work_cards
+    WHERE from_id = ${input.fromId} AND room_id = ${input.roomId}
+    AND (pair_key IS NOT NULL OR (delivered_at IS NULL AND status IN ('answered','stopped','ended')))
+    ORDER BY id FOR UPDATE`;
+  const now = new Date();
+  for (const { id } of rows) {
+    await close(tx, await tx.brickWorkCard.findUniqueOrThrow({ where: { id } }), 'stopped', now, 'stopped');
+    await tx.brickWorkCard.update({ where: { id }, data: { ...release, deliveredAt: now } });
+  }
+  return accepted;
+}
+
 async function noticeFor(tx: Tx, row: Card): Promise<WorkNotice | null> {
   const { id, claim, fromId, matrixUserId, roomId, status, answer, reason, effects, toName, ask } = row;
   if (!claim || row.deliveredAt || !isOutcome(status)) return null;
@@ -330,6 +344,7 @@ async function sweepOrphans(tx: Tx) {
 export async function workCardCommand(input: WorkCommand) {
   switch (input.op) {
     case 'ask': case 'list': case 'stop': return prisma.$transaction(tx => origin(tx, input));
+    case 'cleared': return prisma.$transaction(tx => cleared(tx, input));
     case 'claim': {
       await prisma.$transaction(async tx => {
         await sweepWorkActions(tx, new Date());

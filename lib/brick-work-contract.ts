@@ -19,6 +19,8 @@ export const workCommand = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('ask'), ...origin, toName: value, ask: value, route, files, eventId }),
   z.strictObject({ op: z.literal('list'), ...origin }),
   z.strictObject({ op: z.literal('stop'), ...origin, id }),
+  // The chat the work began in is gone: the owner cleared it, or it is no longer the two of them.
+  z.strictObject({ op: z.literal('cleared'), fromId: id, roomId }),
   z.strictObject({ op: z.literal('claim') }),
   z.strictObject({ op: z.literal('check'), ...proof, action: z.enum(['model', 'answer', 'file', 'app']), fileId: value.optional(), route: route.optional() }),
   z.strictObject({ op: z.literal('finish'), ...proof, answer: value, route }),
