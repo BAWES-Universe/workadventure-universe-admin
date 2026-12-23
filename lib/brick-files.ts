@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import type { FileLimits } from '@/lib/bot-files';
 import { resultTotalsOf, resultsOf, type ResultDelivery } from '@/lib/computer-file-cards';
+import { readFilesList } from '@/lib/computer-files';
 
 /**
  * A Brick's files in one place (game #2003): what it made for its person, what they sent it, and, later, what is on its
@@ -28,12 +29,12 @@ export interface BrickFile {
 }
 
 /**
- * What is on the Brick's computer, from Orbit's last reading of it (game #2000). Never read from the computer itself:
- * looking at files never starts a computer that is off, and a resting one is not woken to be listed. Null until a Brick
- * has one.
+ * What is kept of the files on the Brick's computer, from Orbit's own record (game #2000). Never read from the computer
+ * itself: looking at files never starts a computer that is off, and a resting one is not woken to be listed. Null until a
+ * copy of them was saved. Browsing and downloading read that copy (lib/computer-browse).
  */
 export interface BrickComputerFiles {
-  /** on | resting | off: only `on` can be browsed; the rest show the last saved copy. */
+  /** `on` while Computer is on (working or resting), `off` once it is turned off. */
   state: 'on' | 'resting' | 'off';
   files: number;
   bytes: number;
@@ -193,7 +194,7 @@ async function totalOf(where: Prisma.BotFileWhereInput): Promise<{ count: number
 export async function listBrickFiles(botId: string, userId: string, limits: FileLimits, now: Date = new Date()): Promise<BrickFiles> {
   const madeWhere = liveWhere(botId, userId, 'made', limits, now);
   const sentWhere = liveWhere(botId, userId, 'sent', limits, now);
-  const [made, sent, madeTotal, sentTotal, artifacts, results, resultTotals] = await Promise.all([
+  const [made, sent, madeTotal, sentTotal, artifacts, results, resultTotals, computer] = await Promise.all([
     readPage(madeWhere, null, MADE_SHOWN),
     readPage(sentWhere, null, FILES_PAGE),
     totalOf(madeWhere),
@@ -202,15 +203,27 @@ export async function listBrickFiles(botId: string, userId: string, limits: File
     // What the Brick's computer made for the person: the latest of them, and all of them counted
     resultsOf(botId, userId),
     resultTotalsOf(botId, userId),
+    computerOf(botId),
   ]);
   return {
     made: { ...made, total: madeTotal.count + artifacts, artifacts, fileTotal: madeTotal.count },
     sent: { ...sent, total: sentTotal.count },
-    // Nothing on a computer until a Brick has one (game #2000)
-    computer: null,
+    computer,
     results: results.map((result) => ({ id: result.id, name: result.name, sizeBytes: result.bytes, job: result.jobTitle, at: result.at.toISOString(), delivery: result.delivery })),
     count: madeTotal.count + sentTotal.count + resultTotals.count,
     bytes: madeTotal.bytes + sentTotal.bytes + resultTotals.bytes,
+  };
+}
+
+/** What Orbit's own record says is kept of the computer's files. Null until a copy was saved: there is nothing to browse or download before that. */
+async function computerOf(botId: string): Promise<BrickComputerFiles | null> {
+  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { enabled: true, filesBytes: true, filesSavedAt: true, filesList: true } });
+  if (!row?.filesSavedAt) return null;
+  return {
+    state: row.enabled ? 'on' : 'off',
+    files: readFilesList(row.filesList)?.items.length ?? 0,
+    bytes: Number(row.filesBytes),
+    savedAt: row.filesSavedAt.toISOString(),
   };
 }
 

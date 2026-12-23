@@ -251,7 +251,7 @@ function decryptor(key: Buffer): Transform {
 }
 
 /** A stored copy, decrypted as a stream, and its size. Nothing is checked until the end: a copy that fails its tag ends the stream with an error. */
-export async function openSealedStream(key: string, signal?: AbortSignal): Promise<{ stream: Readable; bytes: number }> {
+export async function openSealedStream(key: string, signal?: AbortSignal): Promise<{ stream: Readable; bytes: number; version?: string }> {
   const { s3, bucket } = artifactBucket();
   let found;
   try {
@@ -282,15 +282,15 @@ export async function openSealedStream(key: string, signal?: AbortSignal): Promi
   stream.on('close', () => {
     if (!body.destroyed) body.destroy();
   });
-  return { stream, bytes };
+  return { stream, bytes, version: found.ETag };
 }
 
-/** The size of a stored copy's tar.gz and when it was written; null when nothing is stored there. */
-export async function sealedInfo(key: string): Promise<SavedCopyInfo | null> {
+/** The size of a stored copy's tar.gz and when it was written; null when nothing is stored there. `version` changes whenever the object does. */
+export async function sealedInfo(key: string): Promise<(SavedCopyInfo & { version?: string }) | null> {
   const { s3, bucket } = artifactBucket();
   try {
     const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
-    return { bytes: Math.max(0, (head.ContentLength ?? 0) - COPY_OVERHEAD), savedAt: head.LastModified ?? new Date() };
+    return { bytes: Math.max(0, (head.ContentLength ?? 0) - COPY_OVERHEAD), savedAt: head.LastModified ?? new Date(), version: head.ETag };
   } catch (error) {
     const status = (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
     if (status === 404 || (error as { name?: string }).name === 'NotFound') return null;
