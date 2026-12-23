@@ -16,11 +16,18 @@ export async function recordLimitStop(
   // No ids of the person or their Brick in the logs: the page has them
   console.warn(`[LimitStop] A monthly limit turned a use away: product=${input.product} item=${item || 'none'} reason=${input.reason}`);
   try {
-    await prisma.$executeRaw`
-      INSERT INTO "limit_stops" ("day", "person_id", "bot_id", "product", "item", "reason", "times", "last_at")
-      VALUES (${now.toISOString().slice(0, 10)}::date, ${input.personId ?? ''}, ${input.botId ?? ''}, ${input.product}, ${item}, ${input.reason}, 1, ${now})
-      ON CONFLICT ("day", "person_id", "bot_id", "product", "item", "reason")
-      DO UPDATE SET "times" = "limit_stops"."times" + 1, "last_at" = EXCLUDED."last_at"`;
+    // The Brick is waiting for its answer: a slow database never holds it for long over a count
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SET LOCAL statement_timeout = '2s'`;
+        await tx.$executeRaw`
+          INSERT INTO "limit_stops" ("day", "person_id", "bot_id", "product", "item", "reason", "times", "last_at")
+          VALUES (${now.toISOString().slice(0, 10)}::date, ${input.personId ?? ''}, ${input.botId ?? ''}, ${input.product}, ${item}, ${input.reason}, 1, ${now})
+          ON CONFLICT ("day", "person_id", "bot_id", "product", "item", "reason")
+          DO UPDATE SET "times" = "limit_stops"."times" + 1, "last_at" = GREATEST("limit_stops"."last_at", EXCLUDED."last_at")`;
+      },
+      { maxWait: 2000, timeout: 3000 },
+    );
   } catch (error) {
     console.error('[LimitStop] Could not keep that a use was turned away:', error instanceof Error ? error.message : 'unknown');
   }

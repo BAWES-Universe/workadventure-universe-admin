@@ -5,8 +5,9 @@
  * ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database. It clears the meter's settings and books.
  */
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { prisma } from '@/lib/db';
-import { recordAppUseWithinCap } from '@/lib/app-use-cap';
+import { appUseHasRoom, recordAppUseWithinCap } from '@/lib/app-use-cap';
 import { getAppUseReport } from '@/lib/app-use-report';
 import { recordLimitStop } from '@/lib/limit-stops';
 import type { MeterEventInput } from '@/lib/meter-values';
@@ -85,6 +86,49 @@ run('App limits on the Limits page', () => {
     expect(report.everyone.usedMicros).toBe(0);
     expect(report.people).toEqual([]);
     expect(await prisma.limitStop.count()).toBe(0);
+  });
+
+  it('lists everyone who ran out, however many, and keeps the latest time of a stop that was written late', async () => {
+    await limits(1_000_000, 2_000);
+    const many = await Promise.all(Array.from({ length: 21 }, () => prisma.user.create({ data: { uuid: randomUUID(), name: 'Many', email: `${randomUUID()}@example.test` } })));
+    for (const person of many) await send(use(person.id, 2_000));
+    expect((await getAppUseReport(now)).people.filter((person) => person.atLimit)).toHaveLength(21);
+
+    await recordLimitStop({ product: 'apps', personId: anna, botId: 'brick-1', reason: 'person' }, now);
+    await recordLimitStop({ product: 'apps', personId: anna, botId: 'brick-1', reason: 'person' }, new Date(now.getTime() - 60_000));
+    const report = await getAppUseReport(now);
+    expect(report.people.find((person) => person.id === anna)?.stopped).toEqual([{ reason: 'person', times: 2, lastAt: now.toISOString() }]);
+  });
+
+  it('keeps no stop for asking whether a route has room', async () => {
+    await limits(0, 0);
+    expect(await appUseHasRoom(anna, 100, now)).toBe(false);
+    expect(await prisma.limitStop.count()).toBe(0);
+  });
+
+  it('drops an App price of 0 written by any version, and keeps the rest of what it writes', async () => {
+    const value = async () => (await prisma.appSetting.findUniqueOrThrow({ where: { key: 'meter' } })).value;
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 0, appUseCeilingMicros: 0 } } });
+    expect(await value()).toEqual({ appUseCeilingMicros: 0 });
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 5 } } });
+    expect(await value()).toEqual({ appUseMicros: 5 });
+  });
+
+  it('the migration removes a saved App price of 0 and nothing else', async () => {
+    const statement = readFileSync('prisma/migrations/20261222150000_limit_stops/migration.sql', 'utf8').split('\n').find((line) => line.startsWith('UPDATE "app_settings"')) as string;
+    const value = async () => (await prisma.appSetting.findUniqueOrThrow({ where: { key: 'meter' } })).value;
+    // A row saved before the migration: written with its trigger off
+    await prisma.$executeRawUnsafe('ALTER TABLE "app_settings" DISABLE TRIGGER "meter_drop_zero_app_price"');
+    try {
+      await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 0, appUseCeilingMicros: 0 } } });
+    } finally {
+      await prisma.$executeRawUnsafe('ALTER TABLE "app_settings" ENABLE TRIGGER "meter_drop_zero_app_price"');
+    }
+    await prisma.$executeRawUnsafe(statement);
+    expect(await value()).toEqual({ appUseCeilingMicros: 0 });
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 5 } } });
+    await prisma.$executeRawUnsafe(statement);
+    expect(await value()).toEqual({ appUseMicros: 5 });
   });
 
   it('counts the speech used and turned away apart from the Apps', async () => {

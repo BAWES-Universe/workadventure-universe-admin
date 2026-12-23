@@ -59,11 +59,13 @@ export async function getAppUseReport(now: Date = new Date()): Promise<AppUseRep
   const byPerson = new Map(used.filter((row) => row.person_id).map((row) => [row.person_id as string, row]));
   const ids = new Set<string>([...byPerson.keys()].slice(0, TOP_PEOPLE));
   for (const stop of stops) if (stop.person_id) ids.add(stop.person_id);
+  // Everyone who has used theirs up is listed and counted, however many: the page says how many ran out
+  const step = cheapestStep(settings.appUseMicros);
+  const out = (limit: number | null, total: number) => limit !== null && total + step > limit;
+  for (const [id, row] of byPerson) if (out(settings.appUseMemberCeilingMicros, Number(row.total))) ids.add(id);
   const users = ids.size ? await prisma.user.findMany({ where: { id: { in: [...ids] } }, select: { id: true, name: true, email: true } }) : [];
   const names = new Map(users.map((user) => [user.id, user.name || user.email || 'Someone without a name']));
 
-  const step = cheapestStep(settings.appUseMicros);
-  const out = (limit: number | null, total: number) => limit !== null && total + step > limit;
   const people = [...ids]
     .map((id): AppUsePerson => {
       const row = byPerson.get(id);

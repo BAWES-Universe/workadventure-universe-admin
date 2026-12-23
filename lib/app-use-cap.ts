@@ -71,12 +71,11 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
  * Whether a paid App step for this person would be let through now, so a job is not sent to an App that the spending stop would refuse
  * (the call itself still takes its room under the lock; this only reads). A free step always fits. A read that fails counts as no room.
  */
-export async function appUseHasRoom(personId: string | null, priceMicros: number, now: Date = new Date(), turnedAway?: { toolkit: string | null; botId: string }): Promise<boolean> {
+export async function appUseHasRoom(personId: string | null, priceMicros: number, now: Date = new Date()): Promise<boolean> {
   if (priceMicros <= 0) return true;
   try {
-    const reason = await stoppedBy(prisma, personId, priceMicros, now);
-    if (reason && turnedAway) await recordLimitStop({ product: 'apps', item: turnedAway.toolkit, personId, botId: turnedAway.botId, reason }, now);
-    return reason === null;
+    // Only reads, and records no stop: choosing another route turns nobody away
+    return (await stoppedBy(prisma, personId, priceMicros, now)) === null;
   } catch (error) {
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
     return false;

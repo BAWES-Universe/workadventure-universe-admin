@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { LoadError, LoadingRows } from './ds';
 import { LimitGroup, type Limit } from './limits';
 import type { AppUsePerson, AppUseReport } from '@/lib/app-use-report';
@@ -141,8 +141,12 @@ export function SpendingLimits({ part, settings, onSave, saves = 0 }: { part: 'a
   const [report, setReport] = useState<AppUseReport | null>(null);
   const [reportFailed, setReportFailed] = useState(false);
 
+  // Only the newest read is shown: one that began before a save may answer after the one that followed it
+  const reads = useRef(0);
+
   async function loadReport() {
     if (part === 'computers') return;
+    const read = ++reads.current;
     setReportFailed(false);
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -150,9 +154,9 @@ export function SpendingLimits({ part, settings, onSave, saves = 0 }: { part: 'a
       if (!response.ok) throw new Error('load');
       const body = (await response.json()) as AppUseReport;
       if (!body?.everyone || !Array.isArray(body.people)) throw new Error('load');
-      setReport(body);
+      if (read === reads.current) setReport(body);
     } catch {
-      setReportFailed(true);
+      if (read === reads.current) setReportFailed(true);
     }
   }
 
