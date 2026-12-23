@@ -37,6 +37,7 @@ import {
   sharedWithMe,
 } from '@/lib/brick-people';
 import { gitHubJudgeFor } from '@/lib/github/judge';
+import { grantToBrick } from '@/lib/app-connections';
 import { allowMet, revokeMet } from '@/lib/brick-met';
 import { GET as myMemory } from '@/app/api/bots/[id]/my-memory/route';
 import { GET as listBricks } from '@/app/api/bricks/route';
@@ -121,7 +122,7 @@ run('a Brick a team shares, in a real database', () => {
       await prisma.bot.update({ where: { id: botId }, data: { voiceRevision: 1 } });
       const adapters = new Set(['soniox']);
       expect((await botHearing(botId, adapters)).payer).toBe('owner');
-      expect(await botHearing(botId, adapters, { teammate: { universeIds: [] } })).toMatchObject({ payer: 'universe-ai', provider: { id: server.id } });
+      expect(await botHearing(botId, adapters, { others: { universeIds: [] } })).toMatchObject({ payer: 'universe-ai', provider: { id: server.id } });
 
       // The bot server asks as for the holder ("own-key"); the teammate's note is still Universe AI's, on their allowance
       const note = () => reserveVoiceNote({ scope: 'bot', botId, userId: omar.uuid, isGuest: false, clientTurnId: randomUUID(), contentHash: randomUUID(), seconds: 5, adapters: ['soniox'], source: 'own-key' });
@@ -412,6 +413,13 @@ run('a Brick a team shares, in a real database', () => {
       expect(await served(stranger)).toMatchObject(onKey);
       expect(await served(omar)).toMatchObject({ status: 200, body: { source: 'own-key', forOthers: true, member: { part: 'uses' } } });
       expect(await served(omar, { roomUrl, nearby: true })).toMatchObject(onKey);
+      // Banned from that universe: still in the Brick, on their own allowance
+      const ban = await prisma.ban.create({ data: { userId: omar.id, universeId } });
+      expect(await served(omar)).toMatchObject(onOwn);
+      expect(await served(omar, { roomUrl, nearby: true })).toMatchObject(onOwn);
+      await prisma.ban.delete({ where: { id: ban.id } });
+      // Said nearby with no room known: no lend can be judged
+      expect(await served(omar, { nearby: true })).toMatchObject(onOwn);
       // Said in a room the Brick is not in: never taken as said where the key is lent
       expect(await served(omar, { roomUrl: awayUrl, nearby: true })).toMatchObject(onOwn);
 
@@ -463,11 +471,14 @@ run('a Brick a team shares, in a real database', () => {
       await prisma.bot.update({ where: { id: botId }, data: { voiceRevision: 1 } });
       await prisma.voiceKeyLend.create({ data: { providerId: hers.id, universeId } });
       const adapters = new Set(['soniox']);
-      expect(await botHearing(botId, adapters, { teammate: { universeIds: [universeId] } })).toMatchObject({ payer: 'owner', provider: { id: hers.id } });
+      expect(await botHearing(botId, adapters, { others: { universeIds: [universeId] } })).toMatchObject({ payer: 'owner', provider: { id: hers.id } });
 
       const note = () => reserveVoiceNote({ scope: 'bot', botId, userId: omar.uuid, isGuest: false, clientTurnId: randomUUID(), contentHash: randomUUID(), seconds: 5, adapters: ['soniox'], source: 'universe-ai' });
       expect(await note()).toMatchObject({ ok: true });
-      expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId } })).toMatchObject({ payer: 'owner', providerId: hers.id });
+      expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId } })).toMatchObject({ payer: 'owner', providerId: hers.id, universeKey: universeId });
+      // Someone it was never lent for: a stranger who reaches it nowhere the key is lent is heard on their own allowance
+      expect(await reserveVoiceNote({ scope: 'bot', botId, userId: stranger.uuid, isGuest: false, clientTurnId: randomUUID(), contentHash: randomUUID(), seconds: 5, adapters: ['soniox'], source: 'own-key' })).toMatchObject({ ok: true });
+      expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId, personKey: `person:${stranger.id}` } })).toMatchObject({ payer: 'universe-ai', replySource: 'universe-ai', providerId: server.id });
 
       // The key's own day of listening is for everyone on it
       const today = new Date(new Date().toISOString().slice(0, 10));
@@ -512,6 +523,9 @@ run('a Brick a team shares, in a real database', () => {
     expect((await gitHubJudgeFor(botId, connection.id))!.judge('github_read_file').setting).toBe('rightAway');
     await prisma.botMcpServer.updateMany({ where: { botId }, data: { changeSetting: 'rightAway' } });
     expect(await push()).toBe('rightAway');
+    // Connected again after it was shared: it starts on asking first, like any other App
+    await prisma.botMcpServer.deleteMany({ where: { botId } });
+    expect(await grantToBrick(sara.id, connection.id, botId)).toMatchObject({ changeSetting: 'asksFirst', deleteSendSetting: 'asksFirst' });
     await prisma.appConnection.delete({ where: { id: connection.id } });
   });
 

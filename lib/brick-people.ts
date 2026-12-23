@@ -21,8 +21,9 @@ import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
  * part (`runs` or `uses`) and a state; only `joined` gives anything.
  *
  * What a member gets. A private chat with it, served like anyone who is not the Brick's owner (lib/bot-ai-credentials.ts):
- * on their own Universe AI allowance, and never with the holder's Apps, files, computer, tasks or memory. Someone who
- * `runs` it may also change its name, line, personality and look, and add and remove people. Nothing else of the holder's
+ * on the holder's AI key where it is lent for that chat (lib/brick-lend.ts), on their own Universe AI allowance otherwise,
+ * and never with the holder's Apps, files, computer, tasks or memory. Someone who `runs` it may also change its name, line,
+ * personality and look, and add and remove people. Nothing else of the holder's
  * opens to anyone: every other Brick route still asks `ownsBrick`.
  *
  * Somebody always runs it. The holder cannot be removed or stepped down by anyone else, and leaves only by handing it to

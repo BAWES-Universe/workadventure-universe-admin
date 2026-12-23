@@ -46,6 +46,8 @@ export interface NoteHearing {
   model: string | null;
   /** A language the maker fixed for the bot, or null to follow the person. */
   language: string | null;
+  /** For someone who is not a Brick's holder, heard on the holder's key: the universe whose lend covers it. */
+  lentIn?: string;
 }
 
 /** The adapters the bot server can send a file to, from `?adapters=soniox,deepgram`. Null when the bot server did not say. */
@@ -104,7 +106,7 @@ function ownerKeyCanHear(profile: VoiceProfile, row: VoiceProvider, lent: string
  * What this bot hears voice notes with now. Throws BotSettingsError(404) for a bot that isn't there (a deleted Brick, a room bot
  * with no room), as the voice routes do.
  */
-export async function botHearing(botId: string, adapters: Set<string>, options: { teammate?: { universeIds: string[] } } = {}): Promise<NoteHearing> {
+export async function botHearing(botId: string, adapters: Set<string>, options: { others?: { universeIds: string[] } } = {}): Promise<NoteHearing> {
   const home = await homeOf(botId);
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } });
   const revision = bot?.voiceRevision != null ? await prisma.botVoiceRevision.findUnique({ where: { botId_number: { botId, number: bot.voiceRevision } } }) : null;
@@ -119,13 +121,13 @@ export async function botHearing(botId: string, adapters: Set<string>, options: 
     return fallback.route === 'none' ? fallback : { ...fallback, reason: 'own-key-unusable' as const };
   };
   if (row && row.ownerId !== null) {
-    // A teammate's note is heard on the holder's key only where that key is lent for them (lib/brick-lend.ts); otherwise,
-    // or when the key can't hear it, Universe AI hears it on the teammate's own allowance
-    if (options.teammate) {
-      for (const universeId of options.teammate.universeIds) {
+    // Anyone but a Brick's holder (`others`) is heard on the holder's key only where that key is lent for them
+    // (lib/brick-lend.ts); otherwise, or when the key can't hear it, Universe AI hears it on their own allowance
+    if (options.others) {
+      for (const universeId of options.others.universeIds) {
         const lend = await prisma.voiceKeyLend.findUnique({ where: { providerId_universeId: { providerId: row.id, universeId } }, select: { models: true } });
         if (lend && (await lendAccess(row.ownerId, universeId)) && ownerKeyCanHear(profile, row, readLendModels(lend.models), adapters)) {
-          return { v: 1, route: 'owner-key', reason: null, payer: 'owner', provider: served(row), model: profile.recognition.model, language };
+          return { v: 1, route: 'owner-key', reason: null, payer: 'owner', provider: served(row), model: profile.recognition.model, language, lentIn: universeId };
         }
       }
       return universeAiHearing(adapters, undefined, language);

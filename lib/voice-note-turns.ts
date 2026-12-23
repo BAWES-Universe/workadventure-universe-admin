@@ -11,7 +11,7 @@ import { resolveUsagePerson } from '@/lib/usage-person';
 import { placeFor } from '@/lib/guest-brick';
 import { botHearing, universeAiHearing, type NoteHearing } from '@/lib/voice-note-hearing';
 import { activeMember } from '@/lib/brick-people';
-import { lendUniversesFor, lentUniverseFor } from '@/lib/brick-lend';
+import { lendUniversesFor, lentUniverseFor, type NotHolder } from '@/lib/brick-lend';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 
 /**
@@ -273,7 +273,6 @@ export async function reserveVoiceNote(
   let personKey: string;
   let target: string;
   let botId: string | null = null;
-  let teammate = false;
   let universeKey: string | null = null;
   // An email is only ever a signed-in person's (lib/usage-person.ts), whatever the bot server said
   const signedIn = input.isGuest !== true || userId.includes('@');
@@ -285,7 +284,6 @@ export async function reserveVoiceNote(
     if (!person.personId && person.guest !== true) throw new VoiceNoteError('Who sent this note can\'t be looked up now', 503);
     personKey = person.personId ? `person:${person.personId}` : `guest:${userId}`;
     target = botId;
-    teammate = await isTeammate(botId, personKey);
   } else {
     universeKey = (await placeFor(input.roomUrl)).universeKey;
     personKey = `guest:${userId}`;
@@ -307,12 +305,14 @@ export async function reserveVoiceNote(
   if (seconds > limits.longestNoteSeconds + MEASURE_SLACK_SECONDS) return { ok: false, reason: 'too-long', longestSeconds: limits.longestNoteSeconds };
 
   // Who pays is fixed here, for this attempt. Throws BotSettingsError(404) for a bot that isn't there
-  // For someone a Brick is shared with: the universes whose lends of the holder's keys cover this note (lib/brick-lend.ts).
+  // For anyone but a Brick's holder: the universes whose lends of the holder's keys cover this note (lib/brick-lend.ts).
   // A note said nearby names its room; a direct message names none
-  const memberId = teammate ? personKey.slice('person:'.length) : null;
+  const notHolder = scope === 'bot' ? await notHolderOf(botId!, personKey) : null;
   const where = { roomUrl: typeof input.roomUrl === 'string' ? input.roomUrl : null, nearby: typeof input.roomUrl === 'string' && !!input.roomUrl };
-  const covering = memberId ? await lendUniversesFor(botId!, memberId, where) : [];
-  const hearing = scope === 'bot' ? await botHearing(botId!, adapters, memberId ? { teammate: { universeIds: covering } } : {}) : await universeAiHearing(adapters);
+  const covering = notHolder ? await lendUniversesFor(botId!, notHolder, where) : [];
+  const hearing = scope === 'bot' ? await botHearing(botId!, adapters, notHolder ? { others: { universeIds: covering } } : {}) : await universeAiHearing(adapters);
+  // Kept with the turn, so it is heard later on the same lend or not on the holder's key at all
+  if (scope === 'bot' && hearing.lentIn) universeKey = hearing.lentIn;
   if (hearing.route === 'none' || !hearing.payer) return { ok: false, reason: 'no-hearing' };
 
   // The note and its answer are one reply, checked before anything is heard: the bot's own daily cap whatever it answers on, and
@@ -322,12 +322,12 @@ export async function reserveVoiceNote(
   let replySource: 'universe-ai' | 'provider' | 'own-key' | null = null;
   if (scope === 'bot') {
     if (input.source !== 'universe-ai' && input.source !== 'provider' && input.source !== 'own-key') throw new VoiceNoteError('source must be universe-ai, provider or own-key', 400);
-    // The bot server says what the Brick answers on for its holder. A teammate is answered on the holder's key only where it is
+    // The bot server says what the Brick answers on for its holder. Anyone else is answered on the holder's key only where it is
     // lent for them (lib/bot-ai-credentials.ts), and on their own allowance otherwise, so their note is checked and counted that way
     let source: 'universe-ai' | 'provider' | 'own-key' = input.source;
-    if (memberId) {
+    if (notHolder && (notHolder.member || input.source === 'own-key')) {
       const bot = input.source === 'own-key' ? await prisma.bot.findUnique({ where: { id: botId! }, select: { id: true, ownerId: true, aiProviderRef: true } }) : null;
-      source = bot && (await lentUniverseFor(bot, memberId, where)) ? 'own-key' : 'universe-ai';
+      source = bot && (await lentUniverseFor(bot, notHolder, where)) ? 'own-key' : 'universe-ai';
     }
     replySource = source;
     const allowance = await checkReplyAllowance(botId!, { userId, isGuest: input.isGuest, source }, now, slots);
@@ -474,11 +474,19 @@ async function isTeammate(botId: string, personKey: string): Promise<boolean> {
   return personKey.startsWith('person:') && !!(await activeMember(botId, personKey.slice('person:'.length)));
 }
 
-/** A turn's hearing again, for a teammate on whoever it was reserved to be paid by: a note on their own allowance stays there. */
+/** Who sent a note to a Brick, when it is not its holder (lib/brick-lend.ts). Null for the holder, and for any other bot. */
+async function notHolderOf(botId: string, personKey: string): Promise<NotHolder | null> {
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true } });
+  if (!bot || bot.roomId !== null) return null;
+  const id = personKey.startsWith('person:') ? personKey.slice('person:'.length) : null;
+  return id !== null && id === bot.ownerId ? null : { id, member: await isTeammate(botId, personKey) };
+}
+
+/** A turn's hearing again. For anyone but the holder, only on the lend it was reserved on: a note on their own allowance stays there. */
 async function turnHearing(turn: VoiceNoteTurn, adapters: Set<string>): Promise<NoteHearing> {
-  if (!(await isTeammate(turn.botId!, turn.personKey))) return botHearing(turn.botId!, adapters);
-  const universeIds = turn.payer === 'owner' ? await lendUniversesFor(turn.botId!, turn.personKey.slice('person:'.length)) : [];
-  return botHearing(turn.botId!, adapters, { teammate: { universeIds } });
+  if (!(await notHolderOf(turn.botId!, turn.personKey))) return botHearing(turn.botId!, adapters);
+  const universeIds = turn.payer === 'owner' && turn.universeKey ? [turn.universeKey] : [];
+  return botHearing(turn.botId!, adapters, { others: { universeIds } });
 }
 
 /**

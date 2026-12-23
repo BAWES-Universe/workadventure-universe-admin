@@ -151,7 +151,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       // never with the holder's apps, files or computer
       member = asker ? await activeMember(bot.id, asker.id) : null;
       const met = !member && !here && asker && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
-      if (member) others = { universeId: await lentUniverseFor(bot, asker!.id, { roomUrl: options.roomUrl, nearby: options.nearby }) };
+      if (member) others = { universeId: await lentUniverseFor(bot, { id: asker!.id, member: true }, { roomUrl: options.roomUrl, nearby: options.nearby }) };
       else if (here) others = { universeId: here.universeId };
       else if (met) others = { universeId: met.place?.universeId ?? null };
       // Someone named, and not its owner, while it is not visiting anywhere and they never met it (or were taken off): nobody to serve. Nothing named at all (no person,

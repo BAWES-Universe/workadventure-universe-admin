@@ -475,7 +475,8 @@ export async function grantToBrick(ownerId: string, connectionId: string, botId:
     grant = await prisma.$transaction(async (tx) => {
       // The Brick's row is held and its owner asked again: one handed over a moment ago gets nothing of the old owner's
       await lockBotForApps(tx, botId);
-      if (!(await tx.bot.findFirst({ where: { id: botId, ownerId }, select: { id: true } }))) return null;
+      const held = await tx.bot.findFirst({ where: { id: botId, ownerId }, select: { sharedAt: true } });
+      if (!held) return null;
       return tx.botMcpServer.create({
         // The link is the connection's and is never copied: the column is not null, so it stays empty here and is read through effectiveServer
         data: {
@@ -486,7 +487,8 @@ export async function grantToBrick(ownerId: string, connectionId: string, botId:
           authType: 'none',
           connectedById: ownerId,
           // GitHub works as its owner says in chat (merging included), with no question cards of its own (game #2041)
-          ...(connection.source === 'github' ? { changeSetting: 'rightAway', deleteSendSetting: 'rightAway' } : {}),
+          // On a Brick someone else has been in, it starts on the ordinary ask-first defaults, which the owner may change
+          ...(connection.source === 'github' && !held.sharedAt ? { changeSetting: 'rightAway', deleteSendSetting: 'rightAway' } : {}),
         },
       });
     });

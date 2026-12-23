@@ -130,7 +130,8 @@ export async function checkReplyAllowance(
   // A Brick's "maker" is whoever holds it now: handing it on moves the holder, not who first made it
   const holderId = bot.roomId === null && bot.ownerId ? bot.ownerId : bot.createdById;
   const who: Asker = guest ? 'guest' : person.personId === holderId ? 'maker' : 'member';
-  // Someone in a Brick a team shares: their replies never run on the holder's key, so the card offers them another way on
+  // Someone in a Brick a team shares: where no key of the holder's is lent for them they are on their own allowance, and when
+  // that runs out the card offers them another way on
   const team = who === 'member' && bot.roomId === null && !!(await activeMember(botId, person.personId));
   // A signed-in person is counted by their account, so it is the same pool on every device; a guest by their id
   const personKey = person.personId ? `person:${person.personId}` : `guest:${userId}`;
