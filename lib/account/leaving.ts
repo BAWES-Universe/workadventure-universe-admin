@@ -15,6 +15,9 @@ export type MessageChoice = (typeof MESSAGE_CHOICES)[number];
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** Why an account on the administrator list stays: an address on it runs Orbit for whoever signs in with it. */
+export const ADMINISTRATOR_STAYS = 'This account is an Orbit administrator. Take its email off the administrator list first.';
+
 /** Something other people use, which has to be handed on or deleted before the account can go. */
 export interface Shared {
   id: string;

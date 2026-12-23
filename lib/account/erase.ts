@@ -1,7 +1,6 @@
 import * as Sentry from '@sentry/nextjs';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { storedPlayerId } from '@/lib/player-id';
 import { addNotice } from '@/lib/notices';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick, sweepPurges } from '@/lib/brick-purge';
@@ -16,7 +15,9 @@ import { eraseFactsOfPerson } from '@/lib/artifact-analytics/facts';
 import { personHash } from '@/lib/artifact-analytics/identity';
 import { ACCOUNT_DATA, GONE } from '@/lib/account/registry';
 import { accountCode, personOf, signInCode, type Person } from '@/lib/account/ids';
-import { sharedThings, type Paused } from '@/lib/account/leaving';
+import { ADMINISTRATOR_STAYS, sharedThings, type Paused } from '@/lib/account/leaving';
+import { isSetAsideId } from '@/lib/player-id';
+import { isSuperAdmin } from '@/lib/super-admin';
 import { queueCleanups, type Cleanup } from '@/lib/account/cleanup';
 import { accountStore } from '@/lib/account/file-store';
 
@@ -66,9 +67,12 @@ async function run(userId: string, now: Date): Promise<Erased> {
   const request = await prisma.accountDeletion.findUnique({ where: { userId } });
   if (!request) return 'skipped';
   if (request.status === 'waiting') {
-    // Checked again at the final step: somebody can have joined something of theirs during the wait
+    // Checked again at the final step: somebody can have joined something of theirs, or listed their address as an administrator's,
+    // during the wait (or since the backup that brought the account back)
+    const account = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+    if (isSuperAdmin(account?.email ?? null)) return hold(userId, ADMINISTRATOR, now);
     const shared = await sharedThings(userId);
-    if (shared.length > 0) return hold(userId, shared.map((thing) => thing.name), now);
+    if (shared.length > 0) return hold(userId, sharedHold(shared.map((thing) => thing.name)), now);
     const started = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${userId} FOR UPDATE`;
       return tx.accountDeletion.updateMany({ where: { userId, status: 'waiting', dueAt: { lte: now } }, data: { status: 'erasing' } });
@@ -114,18 +118,41 @@ async function run(userId: string, now: Date): Promise<Erased> {
   return 'erased';
 }
 
-/** Something of theirs is in use by others: nothing is erased, they can still keep the account and hand it on. */
-async function hold(userId: string, names: string[], now: Date): Promise<Erased> {
-  await prisma.accountDeletion.updateMany({ where: { userId, status: 'waiting' }, data: { dueAt: new Date(now.getTime() + DAY_MS), lastError: `shared: ${names.length}`, nextTryAt: null } });
+interface Hold {
+  /** What an administrator reads in the list of waiting deletions. */
+  reason: string;
+  /** What the person is told, once a month. */
+  body: string;
+  key: string;
+  report: string;
+}
+
+const sharedHold = (names: string[]): Hold => ({
+  reason: `shared: ${names.length}`,
+  body: `Other people use ${names.join(', ')}. Keep your account, hand these on or delete them, then ask again.`,
+  key: 'account-held',
+  report: 'An account deletion is held because other people use something of it',
+});
+
+const ADMINISTRATOR: Hold = {
+  reason: 'administrator: its email is on the administrator list',
+  body: ADMINISTRATOR_STAYS,
+  key: 'account-held-administrator',
+  report: 'An account deletion is held because its email is on the administrator list',
+};
+
+/** Nothing is erased: the day moves on until what is in the way is gone, and they can still keep the account. */
+async function hold(userId: string, why: Hold, now: Date): Promise<Erased> {
+  await prisma.accountDeletion.updateMany({ where: { userId, status: 'waiting' }, data: { dueAt: new Date(now.getTime() + DAY_MS), lastError: why.reason, nextTryAt: null } });
   await addNotice({
     userId,
     kind: 'account_held',
-    dedupeKey: `account-held:${now.toISOString().slice(0, 7)}`,
+    dedupeKey: `${why.key}:${now.toISOString().slice(0, 7)}`,
     title: 'Your account is not deleted yet',
-    body: `Other people use ${names.join(', ')}. Keep your account, hand these on or delete them, then ask again.`,
+    body: why.body,
     href: '/admin/you',
   });
-  Sentry.captureMessage('An account deletion is held because other people use something of it', { level: 'warning', tags: { area: 'account', step: 'hold' } });
+  Sentry.captureMessage(why.report, { level: 'warning', tags: { area: 'account', step: 'hold' } });
   return 'held';
 }
 
@@ -197,16 +224,12 @@ async function eraseChatsAndMemory(person: Person): Promise<void> {
     prisma.botsConversation.findMany({ where: mine, select: { botId: true, userUuid: true }, distinct: ['botId', 'userUuid'] }),
     prisma.botsMemory.findMany({ where: mine, select: { botId: true, userUuid: true } }),
   ]);
-  const refs = new Set(person.refs);
-  const always = [person.uuid, storedPlayerId(person.uuid)].filter((ref) => refs.has(ref));
-  const marks = new Map<string, Set<string>>();
-  for (const row of [...talks, ...memories]) {
-    const ids = marks.get(row.botId) ?? new Set(always);
-    if (row.userUuid && refs.has(row.userUuid)) ids.add(row.userUuid);
-    marks.set(row.botId, ids);
-  }
+  // A bot server may hold them under any of their ids with no row here that says so (the only one left can be history), and
+  // would save them back: each id gets a Forget, as with "Forget everything". No bot server holds a row set aside.
+  const names = person.refs.filter((ref) => !isSetAsideId(ref));
+  const botIds = [...new Set([...talks, ...memories].map((row) => row.botId))];
   await prisma.$transaction([
-    prisma.botMemoryForget.createMany({ data: [...marks].flatMap(([botId, ids]) => [...ids].map((userUuid) => ({ botId, userUuid }))) }),
+    prisma.botMemoryForget.createMany({ data: botIds.flatMap((botId) => names.map((userUuid) => ({ botId, userUuid }))) }),
     prisma.botsConversation.deleteMany({ where: mine }),
     prisma.botsMemory.deleteMany({ where: mine }),
   ]);

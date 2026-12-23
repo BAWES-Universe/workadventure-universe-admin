@@ -31,6 +31,33 @@ export const GONE = 'Someone who left';
 
 export const erasedToken = (userId: string): string => `erased-${accountCode(userId).slice(0, 32)}`;
 
+/** "earlier-<hash>" of a history id, without the row number a second one carries. */
+const historyOf = (id: string): string => id.split('-').slice(0, 2).join('-');
+
+/**
+ * The ids of what is kept as history of them (#505): made from their sign-ins, or from an address they had before (a row that
+ * names them says which), numbered ones too, whether a row or only a mark of a thing forgotten is left under it. `others` are
+ * those another account has a row under, or whose address is another account's now: they are left alone.
+ */
+async function historyIds(userId: string, own: string[]): Promise<{ ids: string[]; others: string[] }> {
+  const named = await prisma.botsMemory.findMany({ where: { userId, userUuid: { startsWith: 'earlier-' } }, select: { userUuid: true }, distinct: ['userUuid'] });
+  const bases = [...new Set([...own, ...named.map((row) => historyOf(row.userUuid))])];
+  const numbered = { OR: bases.map((base) => ({ userUuid: { startsWith: `${base}-` } })) };
+  const found = await Promise.all([
+    prisma.botsMemory.findMany({ where: numbered, select: { userUuid: true }, distinct: ['userUuid'] }),
+    prisma.botMemoryItemForget.findMany({ where: numbered, select: { userUuid: true }, distinct: ['userUuid'] }),
+  ]);
+  const ids = [...new Set([...bases, ...named.map((row) => row.userUuid), ...found.flat().map((row) => row.userUuid)])];
+  const theirs = await prisma.botsMemory.findMany({
+    where: { userUuid: { in: [...ids, ...bases.map((base) => base.replace('earlier-', 'unverified-'))] }, AND: [{ userId: { not: null } }, { userId: { not: userId } }] },
+    select: { userUuid: true },
+    distinct: ['userUuid'],
+  });
+  // A live row of another account under the saved id: the address is theirs now, and so is what was forgotten under its history
+  const held = new Set(theirs.map((row) => row.userUuid.replace('unverified-', 'earlier-')));
+  return { ids, others: ids.filter((id) => held.has(id) || held.has(historyOf(id))) };
+}
+
 export async function personOf(userId: string): Promise<Person | null> {
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, uuid: true, email: true, matrixChatId: true } });
   if (!user) return null;
@@ -58,13 +85,14 @@ export async function personOf(userId: string): Promise<Person | null> {
     prisma.botMemoryForget.findMany({ where: apart, select: { userUuid: true }, distinct: ['userUuid'] }),
   ]);
   const setAside = held.flat().flatMap((row) => (row.userUuid && new RegExp(`-${userId}(-[0-9]+)?$`).test(row.userUuid) ? [row.userUuid] : []));
-  const all = [...new Set([user.id, ...made, ...made.flatMap((id) => earlierIdOf(id) ?? []), ...setAside])].filter(Boolean);
+  const history = await historyIds(userId, made.flatMap((id) => earlierIdOf(id) ?? []));
+  const all = [...new Set([user.id, ...made, ...history.ids, ...setAside])].filter(Boolean);
   // "Each account to its own rows": an id another account answers to is left to that account
   const others = await prisma.user.findMany({
     where: { id: { not: userId }, OR: [{ uuid: { in: all } }, { email: { in: all } }, { id: { in: all } }] },
     select: { id: true, uuid: true, email: true },
   });
-  const taken = new Set(others.flatMap((other) => [other.id, other.uuid, ...(other.email ? [other.email, storedPlayerId(other.email)] : [])]));
+  const taken = new Set([...history.others, ...others.flatMap((other) => [other.id, other.uuid, ...(other.email ? [other.email, storedPlayerId(other.email)] : [])])]);
   const refs = all.filter((ref) => !taken.has(ref));
   return {
     userId: user.id,

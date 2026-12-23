@@ -290,6 +290,18 @@ run('bot data goes for good (real database)', () => {
     expect(await prisma.botsMemory.count({ where: { botId, userUuid: 'quiet' } })).toBe(1);
   });
 
+  it('hands no bot server the id of a row kept as history or set apart', async () => {
+    const botId = await newBot();
+    const longAgo = new Date(Date.now() - 90 * DAY);
+    await remember(botId, `earlier-${'a'.repeat(32)}`, longAgo);
+    await remember(botId, `apart-${'b'.repeat(32)}-someone`, longAgo);
+
+    await clean('olderThanDays=30');
+
+    expect(await prisma.botsMemory.count({ where: { botId } })).toBe(0);
+    expect(await prisma.botMemoryForget.count({ where: { botId } })).toBe(0);
+  });
+
   it('leaves one Forget of everyone per bot when all memory is deleted, and none for a bot that is gone', async () => {
     const botId = await newBot();
     // Nothing saved yet: the bot server may still hold someone

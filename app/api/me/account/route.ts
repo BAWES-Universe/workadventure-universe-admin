@@ -3,6 +3,7 @@ import { getAccountSession } from '@/lib/auth-session';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { fileState } from '@/lib/account/file';
 import { sharedThings } from '@/lib/account/leaving';
+import { isSuperAdmin } from '@/lib/super-admin';
 import { fromOrbit, reply } from '@/lib/account/route';
 
 export const runtime = 'nodejs';
@@ -22,8 +23,8 @@ export async function GET(request: NextRequest) {
     fileUntil: file.until,
     goneOn: user.leaving?.dueAt ?? null,
     blocked,
-    // Asked for, but not erased while others use what is in `blocked`: the day moves on until that is handed on or deleted
-    held: !!user.leaving && blocked.length > 0,
+    // Asked for, but not erased while others use what is in `blocked`, or the address is on the administrator list: the day moves on
+    held: !!user.leaving && (blocked.length > 0 || isSuperAdmin(user.email)),
     undoDays: limits.accountUndoDays,
     fileDays: limits.accountFileDays,
   });

@@ -276,6 +276,23 @@ run('a person’s data file and account deletion', () => {
     }
   });
 
+  it('looks at the administrator list again on the day: an address listed during the wait keeps its account', async () => {
+    const s = await seed();
+    await requestDeletion(s.leaver.id, 'erase', new Date(Date.now() - 40 * 24 * 60 * 60 * 1000));
+    const before = process.env.SUPER_ADMINS;
+    process.env.SUPER_ADMINS = s.email;
+    try {
+      expect(await eraseAccount(s.leaver.id)).toBe('held');
+      expect(await prisma.user.count({ where: { id: s.leaver.id } })).toBe(1);
+      expect((await prisma.accountDeletion.findUniqueOrThrow({ where: { userId: s.leaver.id } })).lastError).toMatch(/^administrator/);
+      expect(await (await myAccount(await signedIn(s.leaver, '/api/me/account'))).json()).toMatchObject({ held: true });
+    } finally {
+      if (before === undefined) delete process.env.SUPER_ADMINS;
+      else process.env.SUPER_ADMINS = before;
+    }
+    await prisma.accountDeletion.delete({ where: { userId: s.leaver.id } });
+  });
+
   it('switches their things off while they wait, and back on with "Keep my account"', async () => {
     const s = await seed();
     const asked = await requestDeletion(s.leaver.id, 'keep');
@@ -337,6 +354,56 @@ run('a person’s data file and account deletion', () => {
 
     expect(erasedList.get(accountCode(s.leaver.id))).toBe('erase');
     expect(await prisma.accountCleanup.count({ where: { code: accountCode(s.leaver.id) } })).toBe(0);
+  });
+
+  // A row kept as history or set apart (#505) is under an id made from an address, sometimes one they no longer have
+  const historyOf = (email: string) => storedPlayerId(email).replace('unverified-', 'earlier-');
+  const memoryRow = (botId: string, userUuid: string, userId: string) => prisma.botsMemory.create({ data: { botId, userUuid, userId, memories: { facts: ['old'] } } });
+  const forgottenThing = (botId: string, userUuid: string) => prisma.botMemoryItemForget.create({ data: { botId, userUuid, itemKey: 'c'.repeat(32), kind: 'fact', droppedAt: new Date() } });
+
+  it('leaves nothing under the ids of history: numbered ones, and ones from an address they had before', async () => {
+    const s = await seed();
+    const history = historyOf(s.email);
+    const older = historyOf(`before-${s.tag}@example.com`);
+    for (const id of [history, `${history}-77`, older]) {
+      await memoryRow(s.otherBrick.id, id, s.leaver.id);
+      await forgottenThing(s.otherBrick.id, id);
+    }
+    // Only the mark is left of this one
+    await forgottenThing(s.otherBrick.id, `${history}-88`);
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    const under = { OR: [{ userUuid: { startsWith: history } }, { userUuid: { startsWith: older } }] };
+    expect(await prisma.botsMemory.count({ where: under })).toBe(0);
+    expect(await prisma.botMemoryItemForget.count({ where: under })).toBe(0);
+  });
+
+  it('leaves what is under an address’s history to the account that has the address now', async () => {
+    const s = await seed();
+    const address = `passed-on-${s.tag}@example.com`;
+    const older = historyOf(address);
+    // Theirs once: the row that names them goes with them
+    await memoryRow(s.otherBrick.id, older, s.leaver.id);
+    await memoryRow(s.otherBrick.id, storedPlayerId(address), s.other.id);
+    await forgottenThing(s.otherBrick.id, older);
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    expect(await prisma.botsMemory.count({ where: { botId: s.otherBrick.id, userId: s.leaver.id } })).toBe(0);
+    expect(await prisma.botsMemory.count({ where: { botId: s.otherBrick.id, userUuid: storedPlayerId(address), userId: s.other.id } })).toBe(1);
+    expect(await prisma.botMemoryItemForget.count({ where: { botId: s.otherBrick.id, userUuid: older } })).toBe(1);
+  });
+
+  it('tells bot servers to drop them under every id they may be held by, and never the id of a row set aside', async () => {
+    const s = await seed();
+    const saved = storedPlayerId(s.email);
+    const bot = await prisma.bot.create({ data: { roomId: s.theirs.room.id, name: 'Only history', createdById: s.other.id } });
+    await memoryRow(bot.id, historyOf(s.email), s.leaver.id);
+    await memoryRow(bot.id, `apart-${'a'.repeat(32)}-${s.leaver.id}`, s.leaver.id);
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    const told = (await prisma.botMemoryForget.findMany({ where: { botId: bot.id }, select: { userUuid: true } })).map((row) => row.userUuid as string);
+    expect(told).toEqual(expect.arrayContaining([s.leaver.uuid, saved]));
+    expect(told.filter((id) => /^(earlier|apart)-/.test(id))).toEqual([]);
   });
 
   it('keeps their words without their name when they chose to', async () => {
