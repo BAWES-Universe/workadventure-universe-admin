@@ -17,6 +17,7 @@ import {
   Sparkles,
   Github,
   Inbox,
+  HardDrive,
 } from 'lucide-react';
 import { LucideIcon } from 'lucide-react';
 import { Planet } from '@/app/admin/components/ds/planet-icon';
@@ -67,6 +68,7 @@ export const NAV_ITEMS: NavItem[] = [
   { href: '/admin/bots', label: 'Bricks', icon: Bot, requiresSuperAdmin: true, group: 'admin' },
   // Everything that failed or was reported, Brick reports among it, grouped by cause
   { href: '/admin/issues', label: 'Issues', icon: Inbox, requiresSuperAdmin: true, group: 'admin' },
+  { href: '/admin/server', label: 'Server', icon: HardDrive, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/discover/cases', label: 'Pages on Discover', icon: Inbox, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/ai-providers', label: 'Universe AI', icon: Sparkles, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/ai-providers/usage', label: 'AI usage', icon: BarChart3, requiresSuperAdmin: true, group: 'admin' },

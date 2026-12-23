@@ -1,0 +1,54 @@
+/** A backup's problem in plain words, in English and Arabic. Used by the Server page and the Issues page. */
+import type { BackupProblem } from './server-types';
+
+/** "orbit" → "Orbit", "old-uploads" → "Old uploads". */
+export const titled = (name: string) => {
+  const words = name.replace(/[-_]+/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
+
+/** What a copied thing is called: "App database", "Uploads". */
+export function itemName(item: { name: string; database: boolean }, ar = false): string {
+  const name = titled(item.name);
+  if (!item.database || /database$/i.test(name)) return name;
+  return ar ? `قاعدة بيانات ${name}` : `${name} database`;
+}
+
+const daysAr = (n: number) => (n === 1 ? 'يوم' : n === 2 ? 'يومين' : n <= 10 ? `${n} أيام` : `${n} يومًا`);
+const hoursAr = (n: number) => (n === 1 ? 'ساعة' : n === 2 ? 'ساعتين' : n <= 10 ? `${n} ساعات` : `${n} ساعة`);
+
+export function backupSentence({ code, item, days = 0, hours = 0 }: BackupProblem, ar = false): string {
+  const thing = item ? itemName(item, ar) : null;
+  const the = thing ? (item!.database ? `The ${item!.name} database` : thing) : 'A part';
+  const say = (en: string, arabic: string) => (ar ? arabic : en);
+  switch (code) {
+    case 'database_unreachable':
+      return say(`${the} didn’t answer, so it was not copied.`, `لم ترد ${thing ?? 'قاعدة البيانات'}، فلم تُنسخ.`);
+    case 'store_unreachable':
+      return say('The place that keeps the copies didn’t answer.', 'المكان الذي يحفظ النسخ لم يرد.');
+    case 'unreachable':
+      return say(`${the} was not copied: a server didn’t answer.`, `لم يُنسخ ${thing ?? 'جزء'}: لم يرد أحد الخوادم.`);
+    case 'no_room':
+      return say('There was no room left to make the copy.', 'لم يبق مكان لإنشاء النسخة.');
+    case 'password':
+      return say('The password for the stored copies was turned down.', 'رُفضت كلمة مرور النسخ المحفوظة.');
+    case 'restore_test':
+      return say(`${the} was copied, but the copy did not restore correctly.`, `نُسخت ${thing ?? 'البيانات'}، لكن النسخة لم تُسترجع بشكل صحيح.`);
+    case 'copies_check':
+      return say('The stored copies did not pass their check.', 'لم تجتز النسخ المحفوظة الفحص.');
+    case 'old_copies':
+      return say('The new copy was made, but old copies could not be removed.', 'أُنشئت النسخة الجديدة، لكن تعذر حذف النسخ القديمة.');
+    case 'deletion_list':
+      return say('The hourly list of deleted items was not saved.', 'لم تُحفظ قائمة المحذوفات لكل ساعة.');
+    case 'stopped':
+      return say('The backup stopped before it copied anything. No known cause was sent.', 'توقف النسخ الاحتياطي قبل نسخ أي شيء. لم يُرسل سبب معروف.');
+    case 'quiet':
+      return say(`No backup for ${days} ${days === 1 ? 'day' : 'days'}, and no reason was sent.`, `لا نسخة احتياطية منذ ${daysAr(days)}، ولم يُرسل سبب.`);
+    case 'never':
+      return say('No full backup has finished yet.', 'لم تكتمل أي نسخة كاملة بعد.');
+    case 'list_quiet':
+      return say(`The hourly list of deleted items has not arrived for ${hours} hours.`, `لم تصل قائمة المحذوفات منذ ${hoursAr(hours)}.`);
+    default:
+      return say(`${the} was not copied. No known cause was sent.`, `لم يُنسخ ${thing ?? 'جزء'}. لم يُرسل سبب معروف.`);
+  }
+}

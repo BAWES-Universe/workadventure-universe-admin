@@ -91,6 +91,7 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/issues', title: 'Issues', parent: '/admin' },
   { pattern: '/admin/issues/[key]', title: 'Issues', parent: '/admin/issues' },
   { pattern: '/admin/brick-reports', title: 'Issues', parent: '/admin' },
+  { pattern: '/admin/server', title: 'Server', parent: '/admin' },
   { pattern: '/admin/discover/cases', title: 'Pages on Discover', parent: '/admin' },
   { pattern: '/admin/brick-reports/[id]', title: 'Brick reports', parent: '/admin/issues' },
   { pattern: '/admin/ai-providers', title: 'Universe AI', parent: '/admin' },

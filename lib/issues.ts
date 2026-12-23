@@ -14,6 +14,7 @@ import { namesOf } from '@/lib/provider-apps/resolve';
 import { isAppKey } from '@/lib/provider-apps/key';
 import { getCodeJobPause } from '@/lib/workbench/state';
 import { issueDraft } from '@/lib/issue-words';
+import { backupCards } from '@/lib/backup-view';
 import { reportFailure } from '@/lib/report-failure';
 import type { Issue, IssueDetail, IssueEffect, IssueList, IssueSource, IssueState, IssueTab } from '@/lib/issue-types';
 
@@ -35,6 +36,7 @@ interface Group {
   lastAt: Date;
   place?: string;
   quote?: string;
+  backup?: Issue['backup'];
   /** Player reports: whether any is still to be handled, and where that is done. */
   open?: boolean;
   worldId?: string;
@@ -223,7 +225,20 @@ async function playerGroups(now: Date): Promise<Group[]> {
 
 // --- together ----------------------------------------------------------------------------------------------------------------------
 
+// --- backups: what the backup job last reported (app_settings). Gone from the page once a backup works again -------------------------
+
+async function backupGroups(now: Date): Promise<Group[]> {
+  return (await backupCards(now)).flatMap((card): Group[] => {
+    if (card.state === 'ok' || !card.problem) return [];
+    // A failed one last happened when it last ran; a late one has had nothing since its last good backup
+    const at = card.state === 'failed' ? card.lastTryAt : (card.lastGoodAt ?? card.lastTryAt);
+    const backup = { source: card.source, problem: card.problem, goodAt: card.lastGoodAt };
+    return [{ source: 'backup', code: card.state, scope: card.source, effect: 'unfinished', times: 1, people: null, bricks: null, lastAt: at ? new Date(at) : now, backup }];
+  });
+}
+
 const SOURCES: Record<Group['source'], (now: Date) => Promise<Group[]>> = {
+  backup: backupGroups,
   limit: limitGroups,
   computer: computerGroups,
   ai: aiGroups,
@@ -244,6 +259,8 @@ function issueOf(group: Group, moved: Case | undefined): Issue {
   if (group.source === 'player') state = group.open ? 'new' : 'fixed';
   // A stop that is still on is never marked away: it leaves the page when code jobs are turned back on
   if (group.source === 'codejobs') state = 'new';
+  // Nor is a failing backup: it leaves when one works again
+  if (group.source === 'backup') state = 'new';
   const key = keyOf(group);
   return {
     key,
@@ -261,6 +278,7 @@ function issueOf(group: Group, moved: Case | undefined): Issue {
     place: group.place,
     quote: group.quote,
     ownKey: group.source === 'ai' ? group.scope === 'own' : undefined,
+    backup: group.backup,
   };
 }
 
@@ -378,6 +396,7 @@ const once = (rows: { at: Date; label: string | null }[]): Parts['each'] => rows
 async function partsOf(group: Group, now: Date): Promise<Parts> {
   if (group.source === 'limit') return limitParts(group, now);
   if (group.source === 'codejobs') return { ...NOTHING, resume: true };
+  if (group.source === 'backup') return { ...NOTHING, fix: { href: '/admin/server', kind: 'server' } };
   if (group.source === 'computer') {
     const rows = await prisma.$queryRaw<{ happened_at: Date }[]>(Prisma.sql`SELECT happened_at ${computerJobs(now)} WHERE code = ${group.code} ORDER BY happened_at DESC LIMIT ${EACH}`);
     return { ...NOTHING, each: once(rows.map((row) => ({ at: row.happened_at, label: null }))), fix: COMPUTER_LIMITED.includes(group.code) ? LIMITS_PAGE : null };
@@ -426,7 +445,7 @@ export async function issueDetail(key: string, now: Date = new Date()): Promise<
   const moved = await prisma.issueCase.findUnique({ where: { key } });
   const detail: IssueDetail = { ...issueOf(group, moved ?? undefined), ...(await partsOf(group, now)), draft: null };
   // No draft for a safety stop: what stopped it is not for a public issue
-  if (group.source !== 'player' && group.source !== 'codejobs') {
+  if (group.source !== 'player' && group.source !== 'codejobs' && group.source !== 'backup') {
     const { title, body } = issueDraft(detail);
     detail.draft = { title, body };
   }
@@ -434,13 +453,13 @@ export async function issueDetail(key: string, now: Date = new Date()): Promise<
 }
 
 /**
- * Moves an issue to another tab. New forgets the move. False when there is nothing by that key to move; a player report and a stop of code
- * jobs are not moved here.
+ * Moves an issue to another tab. New forgets the move. False when there is nothing by that key to move; a player report, a stop of code
+ * jobs and a failing backup are not moved here.
  * `seenAt` is the last time the person saw it happen: one that happened after that, while the page was open, comes back.
  */
 export async function moveIssue(key: string, state: IssueState, issue?: string, now: Date = new Date(), seenAt?: Date): Promise<boolean> {
   const group = await groupOf(key, now);
-  if (!group || group.source === 'player' || group.source === 'codejobs') return false;
+  if (!group || group.source === 'player' || group.source === 'codejobs' || group.source === 'backup') return false;
   if (state === 'new') {
     await prisma.issueCase.deleteMany({ where: { key } });
     return true;

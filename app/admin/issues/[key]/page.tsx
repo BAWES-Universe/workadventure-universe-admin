@@ -17,6 +17,7 @@ const FIX: Record<NonNullable<IssueDetail['fix']>['kind'], [string, string]> = {
   limit: ['Change this limit', 'تغيير هذا الحد'],
   ai: ['Open Universe AI', 'فتح Universe AI'],
   safety: ['Open the Safety page', 'فتح صفحة الأمان'],
+  server: ['Open the Server page', 'فتح صفحة الخادم'],
 };
 const LABELS: Record<string, [string, string]> = {
   reminder: ['Reminder', 'تذكير'],
@@ -116,7 +117,8 @@ export default function IssuePage() {
 
   const words = issueWords(issue);
   const draft = issue.draft;
-  const stop = issue.source === 'codejobs';
+  // A stop of code jobs and a failing backup have no people or list of times, and leave the page on their own
+  const stop = issue.source === 'codejobs' || issue.source === 'backup';
   const handledElsewhere = issue.source === 'player' || stop;
   const resets = issue.meter ? new Date(issue.meter.resetsAt).toLocaleDateString(ar ? 'ar-SA-u-ca-gregory' : 'en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' }) : '';
   return (
@@ -136,6 +138,17 @@ export default function IssuePage() {
               <bdi>{money(issue.meter.usedMicros)} {say('of', 'من')} {money(issue.meter.limitMicros)}</bdi> · {say('starts again', 'يبدأ من جديد')} {resets}
             </p>
           </>
+        )}
+        {issue.backup && (
+          <p className={shared.note}>
+            {issue.backup.goodAt ? (
+              <>
+                {say('Last good backup', 'آخر نسخة سليمة')} <bdi>{atWords(issue.backup.goodAt, ar)}</bdi>
+              </>
+            ) : (
+              say('No good backup yet.', 'لا توجد نسخة سليمة بعد.')
+            )}
+          </p>
         )}
         {issue.models.length > 0 && <p className={shared.note}>{say('Model', 'النموذج')}: <bdi dir="ltr">{issue.models.join(', ')}</bdi></p>}
         {issue.fix && (

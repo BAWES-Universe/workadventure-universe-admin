@@ -19,6 +19,7 @@ const SOURCE: Record<IssueSource, [string, string]> = {
   replies: ['Reply limit', 'حد الردود'],
   check: ['Check', 'فحص'],
   codejobs: ['Code jobs', 'مهام البرمجة'],
+  backup: ['Backup', 'نسخ احتياطي'],
   player: ['Player', 'لاعب'],
   brick: ['Brick report', 'بلاغ Brick'],
 };
@@ -65,6 +66,16 @@ export function IssueCard({ issue, ar }: { issue: Issue; ar: boolean }) {
         {issue.source === 'codejobs' ? (
           <span>
             {ar ? 'منذ' : 'since'} <bdi>{atWords(issue.lastAt, ar)}</bdi>
+          </span>
+        ) : issue.backup ? (
+          <span>
+            {issue.backup.goodAt ? (
+              <>
+                {ar ? 'آخر نسخة سليمة' : 'last good backup'} <bdi>{atWords(issue.backup.goodAt, ar)}</bdi>
+              </>
+            ) : (
+              ar ? 'لا توجد نسخة سليمة بعد' : 'no good backup yet'
+            )}
           </span>
         ) : (
           <>

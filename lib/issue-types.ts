@@ -2,11 +2,13 @@
  * The shapes the Issues page reads, shared by the server (lib/issues.ts) and the screens. Words are made on the screen from these fixed
  * codes and counts, so nothing a person typed travels as a title or a cause.
  */
+import type { BackupProblem } from './server-types';
+
 export const ISSUE_TABS = ['new', 'working', 'fixed'] as const;
 export type IssueTab = (typeof ISSUE_TABS)[number];
 export type IssueState = IssueTab | 'not_a_problem';
 
-export type IssueSource = 'limit' | 'computer' | 'ai' | 'replies' | 'check' | 'codejobs' | 'player' | 'brick';
+export type IssueSource = 'limit' | 'computer' | 'ai' | 'replies' | 'check' | 'codejobs' | 'backup' | 'player' | 'brick';
 /** What it did: stopped somebody's work, left something unfinished, or was reported by a person. */
 export type IssueEffect = 'stopped' | 'unfinished' | 'reported';
 
@@ -28,6 +30,8 @@ export interface Issue {
   issue: string | null;
   /** Where the row leads. */
   href: string;
+  /** A backup that failed or is late: which one, why, and when it last worked. */
+  backup?: { source: string; problem: BackupProblem; goodAt: string | null };
   /** A player report: the room or world it was made in, and what the reporter wrote to the admins. */
   place?: string;
   quote?: string;
@@ -62,7 +66,7 @@ export interface IssueDetail extends Issue {
   /** The model a failed reply was asked of. */
   models: string[];
   /** The page that changes what caused it, when one can. */
-  fix: { href: string; kind: 'limit' | 'ai' | 'safety' } | null;
+  fix: { href: string; kind: 'limit' | 'ai' | 'safety' | 'server' } | null;
   /** Code jobs are stopped for everyone, and the page offers to turn them back on. */
   resume?: boolean;
   /** Exactly what Open an issue would post: codes and counts only. */

@@ -138,4 +138,25 @@ run('the Issues page', () => {
     await resumeCodeJobs(ownerId);
     expect((await listIssues('new')).issues.some((issue) => issue.source === 'codejobs')).toBe(false);
   });
+
+  it('shows a failing backup until one works again, without the job’s error text', async () => {
+    const key = `backup-status:${tag}`;
+    const good = ago(30).toISOString();
+    const failed = { startedAt: ago(1).toISOString(), finishedAt: ago(1).toISOString(), ok: false, items: [{ kind: 'postgres', name: 'app', ok: false, error: 'pg_dump exited 1: private words' }] };
+    await prisma.appSetting.create({ data: { key, value: { full: failed, lastGoodFullAt: good } } });
+    try {
+      const row = (await listIssues('new')).issues.find((issue) => issue.source === 'backup');
+      expect(row).toMatchObject({ key: `backup.failed.${tag}`, effect: 'unfinished', lastAt: failed.finishedAt, backup: { source: tag, goodAt: good } });
+      expect(JSON.stringify(row)).not.toContain('private words');
+      const detail = await issueDetail(`backup.failed.${tag}`);
+      expect(detail?.fix).toEqual({ href: '/admin/server', kind: 'server' });
+      expect(detail?.draft).toBeNull();
+      expect(await moveIssue(`backup.failed.${tag}`, 'fixed')).toBe(false);
+      const worked = { ...failed, finishedAt: now.toISOString(), ok: true, items: [] };
+      await prisma.appSetting.update({ where: { key }, data: { value: { full: worked, lastGoodFullAt: worked.finishedAt } } });
+      expect((await listIssues('new')).issues.some((issue) => issue.source === 'backup')).toBe(false);
+    } finally {
+      await prisma.appSetting.delete({ where: { key } });
+    }
+  });
 });

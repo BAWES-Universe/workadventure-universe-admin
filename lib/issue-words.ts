@@ -3,6 +3,7 @@
  * in English only, by the draft a GitHub issue is opened with.
  */
 import type { Issue, IssueDetail } from './issue-types';
+import { backupSentence, titled } from './backup-words';
 
 type Words = { title: string; titleAr: string; cause: string; causeAr: string };
 
@@ -99,7 +100,7 @@ const CODE_JOBS: Record<string, [string, string]> = {
 
 const word = (table: Record<string, [string, string]>, code: string, fallback: string) => table[code] ?? table[fallback];
 
-export function issueWords(issue: Pick<Issue, 'source' | 'code' | 'people' | 'place' | 'quote' | 'ownKey' | 'headline' | 'sentence' | 'headlineAr' | 'sentenceAr'>): Words {
+export function issueWords(issue: Pick<Issue, 'source' | 'code' | 'people' | 'place' | 'quote' | 'ownKey' | 'backup' | 'headline' | 'sentence' | 'headlineAr' | 'sentenceAr'>): Words {
   const { source, code, people: count } = issue;
   if (source === 'limit') {
     const [product, reason] = code.split('_limit_');
@@ -130,6 +131,16 @@ export function issueWords(issue: Pick<Issue, 'source' | 'code' | 'people' | 'pl
     const [cause, causeAr] = word(CODE_JOBS, code, 'manual');
     return { title: 'Code jobs stopped for everyone', titleAr: 'توقفت مهام البرمجة للجميع', cause, causeAr };
   }
+  if (source === 'backup' && issue.backup) {
+    const name = titled(issue.backup.source);
+    const late = code === 'late';
+    return {
+      title: `${name} backup ${late ? 'is late' : 'failed'}`,
+      titleAr: late ? `تأخر النسخ الاحتياطي لـ ${name}` : `فشل النسخ الاحتياطي لـ ${name}`,
+      cause: backupSentence(issue.backup.problem),
+      causeAr: backupSentence(issue.backup.problem, true),
+    };
+  }
   if (source === 'player') {
     const place = issue.place ?? 'a room';
     const quote = issue.quote ? `“${issue.quote}”` : 'No comment was written.';
@@ -145,6 +156,7 @@ const UNITS: Record<Issue['source'], [string, string, string]> = {
   replies: ['time', 'times', 'مرة'],
   check: ['run', 'runs', 'تشغيل'],
   codejobs: ['stop', 'stops', 'إيقاف'],
+  backup: ['time', 'times', 'مرة'],
   player: ['report', 'reports', 'بلاغ'],
   brick: ['report', 'reports', 'بلاغ'],
 };
