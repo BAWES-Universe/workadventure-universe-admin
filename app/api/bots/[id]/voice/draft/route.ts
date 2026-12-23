@@ -11,7 +11,8 @@ export async function OPTIONS(request: NextRequest) {
 
 /**
  * PUT /api/bots/:id/voice/draft { recognition?: { providerId, model }, speech?: { providerId, model, voiceId, voiceName? },
- * expression?: "restrained" | "natural" | "expressive", language?: { mode: "follow" } | { mode: "fixed", code } }
+ * expression?: "restrained" | "natural" | "expressive", language?: { mode: "follow" } | { mode: "fixed", code },
+ * aloud?: "all" | "short", words?: "chat" | "above" }
  * Saves the draft voice profile in place of the one there. Any part may be left out; publishing is what needs all of it.
  * Response: the same as GET /api/bots/:id/voice.
  *

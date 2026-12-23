@@ -24,12 +24,19 @@ A profile:
   "recognition": { "providerId": "…", "model": "…" },
   "speech": { "providerId": "…", "model": "…", "voiceId": "…", "voiceName": "…" },
   "expression": "restrained" | "natural" | "expressive",
-  "language": { "mode": "follow" } | { "mode": "fixed", "code": "ar-KW" }
+  "language": { "mode": "follow" } | { "mode": "fixed", "code": "ar-KW" },
+  "aloud": "all" | "short",
+  "words": "chat" | "above"
 }
 ```
 
 `voiceName` is optional. A draft may leave any part out. A published profile has `recognition` and `speech`; `expression`
 starts at `natural` and `language` at `follow`.
+
+`aloud` and `words` are how what it says reaches people. Both are optional and have no default: left out, the bot says its
+answer up to the longest spoken reply and the chat opens as it answers. `short`: it says the answer in a sentence or two
+(warnings, costs and questions are still said), and "read it all" has it read the whole answer. `above`: what it says shows
+above it and the chat stays closed. The chat has every word either way. The game reads both from `GET /voice/active`.
 
 ## People with Manage bots for the bot
 

@@ -37,14 +37,22 @@ const language = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('fixed'), code: z.string().trim().regex(/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/, 'language code looks wrong') }).strict(),
 ]);
 
+/**
+ * How the Brick's words reach people (approved items 59 and 60). Both are left out unless someone changes them, and left out means
+ * as before: it says the answer up to the longest spoken reply, and the chat opens as it answers. `aloud: "short"` says the answer
+ * in a sentence or two ("read it all" reads it all); `words: "above"` shows what it says above it and leaves the chat closed.
+ */
+const aloud = z.enum(['all', 'short']);
+const words = z.enum(['chat', 'above']);
+
 /** A finished profile: what a revision holds. */
 export const voiceProfileSchema = z
-  .object({ recognition: recognitionPart, speech: speechPart, expression: expression.default('natural'), language: language.default({ mode: 'follow' }) })
+  .object({ recognition: recognitionPart, speech: speechPart, expression: expression.default('natural'), language: language.default({ mode: 'follow' }), aloud: aloud.optional(), words: words.optional() })
   .strict();
 
 /** A draft: the same, with any part not chosen yet. */
 export const voiceDraftSchema = z
-  .object({ recognition: recognitionPart.partial().strict(), speech: speechPart.partial().strict(), expression, language })
+  .object({ recognition: recognitionPart.partial().strict(), speech: speechPart.partial().strict(), expression, language, aloud, words })
   .partial()
   .strict();
 

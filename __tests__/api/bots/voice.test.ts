@@ -259,6 +259,20 @@ describe('publishing', () => {
     expect(revisions[0].profile).toMatchObject({ expression: 'natural', language: { mode: 'follow' } });
   });
 
+  it('keeps how much is said and where the words show, only when someone chose them', async () => {
+    await saveAndPublish();
+    expect(revisions[0].profile).not.toHaveProperty('aloud');
+    expect(revisions[0].profile).not.toHaveProperty('words');
+    expect((await call(putDraft, 'PUT', { ...FINISHED, aloud: 'short', words: 'above' })).status).toBe(200);
+    await call(publish, 'POST');
+    expect((await call(putVoice, 'PUT', { enabled: true })).status).toBe(200);
+    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).profile).toEqual({ ...FINISHED, aloud: 'short', words: 'above' });
+  });
+
+  it.each([{ aloud: 'some' }, { words: 'beside' }])('refuses %o', async (change) => {
+    expect((await call(putDraft, 'PUT', { ...FINISHED, ...change })).status).toBe(400);
+  });
+
   it.each([
     ['a provider that doesn\'t exist', () => providers.splice(0, 1), 'The provider chosen for listening doesn\'t exist'],
     ['a provider that is off', () => (providers[0].enabled = false), 'Deepgram is off'],
