@@ -32,13 +32,14 @@ END;
 $$;
 SET LOCAL lock_timeout = 0;
 
-CREATE TEMPORARY TABLE "bot_email_ids" ("email" text PRIMARY KEY, "id" text NOT NULL, "user_id" text, "earlier_id" text NOT NULL);
+CREATE TEMPORARY TABLE "bot_email_ids" ("email" text PRIMARY KEY, "id" text NOT NULL, "user_id" text, "earlier_id" text NOT NULL, "apart_id" text NOT NULL);
 
-INSERT INTO "bot_email_ids" ("email", "id", "user_id", "earlier_id")
+INSERT INTO "bot_email_ids" ("email", "id", "user_id", "earlier_id", "apart_id")
 SELECT e."email",
        'unverified-' || left(encode(sha256(convert_to(e."email", 'UTF8')), 'hex'), 32),
        u."id",
-       'earlier-' || left(encode(sha256(convert_to(e."email", 'UTF8')), 'hex'), 32)
+       'earlier-' || left(encode(sha256(convert_to(e."email", 'UTF8')), 'hex'), 32),
+       'apart-' || left(encode(sha256(convert_to(e."email", 'UTF8')), 'hex'), 32)
 FROM (
   SELECT "user_uuid" AS "email" FROM "bots_conversations_recent"
   UNION SELECT "user_uuid" FROM "bots_memory"
@@ -52,8 +53,8 @@ LEFT JOIN LATERAL (
   SELECT "id" FROM "users" WHERE "email" = e."email" OR "uuid" = e."email" ORDER BY ("email" = e."email") DESC NULLS LAST LIMIT 1
 ) u ON true
 WHERE e."email" ~ '^[^@[:space:]]+@[^@[:space:]]+$'
-  -- Spaces Postgres does not count and the routes do (no-break spaces, U+FEFF): the routes do not take such an id for an email
-  AND e."email" !~ U&'[\00A0\2007\202F\FEFF]';
+  -- Spaces the routes count and Postgres may not (which ones depends on its locale): the routes do not take such an id for an email
+  AND e."email" !~ U&'[\00A0\1680\2000-\200A\2028\2029\202F\205F\3000\FEFF]';
 
 -- Only one chat per bot and person can be open, and one saved under an email will not be added to again: it is closed where
 -- it started, so it can never stand in the way of the next one
@@ -65,16 +66,18 @@ UPDATE "bots_conversations_recent" c SET "user_uuid" = e."id", "user_id" = COALE
 FROM "bot_email_ids" e WHERE c."user_uuid" = e."email";
 
 -- A whole Forget still on its way covers what was saved under the email meanwhile: it goes with any row under the person's
--- new id, and is not moved in (as lib/bot-memory-person does)
+-- new id, and is not moved in (as lib/bot-memory-person does). A Forget of one person never takes another account's row
 DELETE FROM "bots_memory" r
 USING (
-  SELECT m."bot_id", e."email", e."id" FROM "bots_memory" m JOIN "bot_email_ids" e ON m."user_uuid" = e."email"
+  SELECT m."bot_id", e."email", e."id", COALESCE(m."user_id", e."user_id") AS "owner",
+    EXISTS (SELECT 1 FROM "bot_memory_forgets" w WHERE w."bot_id" = m."bot_id" AND w."reported_at" IS NULL AND w."user_uuid" IS NULL) AS "everyone"
+  FROM "bots_memory" m JOIN "bot_email_ids" e ON m."user_uuid" = e."email"
   WHERE EXISTS (
     SELECT 1 FROM "bot_memory_forgets" w
     WHERE w."bot_id" = m."bot_id" AND w."reported_at" IS NULL AND (w."user_uuid" IS NULL OR w."user_uuid" IN (e."email", e."id"))
   )
 ) f
-WHERE r."bot_id" = f."bot_id" AND r."user_uuid" IN (f."email", f."id");
+WHERE r."bot_id" = f."bot_id" AND r."user_uuid" IN (f."email", f."id") AND (f."everyone" OR r."user_id" IS NULL OR r."user_id" = f."owner");
 
 -- Where the person has a row under each id and only one of them holds memories, the two become one: the newer mood and name,
 -- and the memories, so a save that carried only a mood never puts what was remembered aside. Rows of two different accounts
@@ -102,6 +105,27 @@ WHERE k."id" = p."kept" AND m."id" = p."late";
 
 DELETE FROM "bots_memory" m USING "bot_memory_pairs" p WHERE m."id" = p."late";
 DROP TABLE "bot_memory_pairs";
+
+-- Two accounts that had one address: where each has a row, the older is set aside under an "apart-" id. It takes the Forgets
+-- kept under the id it had with it, and nothing forgotten under the new id reaches it
+CREATE TEMPORARY TABLE "bot_memory_apart" AS
+SELECT CASE WHEN m."updated_at" > k."updated_at" THEN k."id" ELSE m."id" END AS "row_id", k."bot_id",
+  CASE WHEN m."updated_at" > k."updated_at" THEN e."id" ELSE e."email" END AS "from_id", e."apart_id",
+  CASE WHEN m."updated_at" > k."updated_at" THEN k."user_id" ELSE COALESCE(m."user_id", e."user_id") END AS "user_id"
+FROM "bot_email_ids" e
+JOIN "bots_memory" m ON m."user_uuid" = e."email"
+JOIN "bots_memory" k ON k."bot_id" = m."bot_id" AND k."user_uuid" = e."id"
+WHERE k."user_id" <> COALESCE(m."user_id", e."user_id");
+
+UPDATE "bots_memory" r SET "user_uuid" = a."apart_id", "user_id" = a."user_id" FROM "bot_memory_apart" a WHERE r."id" = a."row_id";
+
+-- The bot server never holds such a row: its Forgets count as dropped
+INSERT INTO "bot_memory_item_forgets" ("id", "bot_id", "user_uuid", "item_key", "kind", "created_at", "dropped_at")
+SELECT gen_random_uuid()::text, f."bot_id", a."apart_id", f."item_key", f."kind", f."created_at", COALESCE(f."dropped_at", f."created_at")
+FROM "bot_memory_item_forgets" f JOIN "bot_memory_apart" a ON f."bot_id" = a."bot_id" AND f."user_uuid" = a."from_id";
+
+DELETE FROM "bot_memory_item_forgets" f USING "bot_memory_apart" a WHERE f."bot_id" = a."bot_id" AND f."user_uuid" = a."from_id";
+DROP TABLE "bot_memory_apart";
 
 -- Where the person already has a memory row under the new id, the newer of the two stays in use. The older one is kept beside
 -- it, still theirs to see and forget (user_id), under an "earlier-" id: Orbit never hands one to a bot server, and what is

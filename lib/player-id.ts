@@ -35,9 +35,16 @@ export const isMadeFromEmail = (id: string): boolean => id.startsWith('unverifie
  * they can still see and forget, never handed to a bot server. What is forgotten for them holds for it too.
  */
 export const earlierIdOf = (id: string): string | null => (id.startsWith('unverified-') ? `earlier-${id.slice('unverified-'.length)}` : null);
-export const isEarlierId = (id: string): boolean => id.startsWith('earlier-');
+/**
+ * Where the row in the way is ANOTHER account's (two accounts that had one address), it is set aside under "apart-<hash>": its
+ * own account still sees and forgets it, it is never handed to a bot server, and nothing forgotten under the saved id reaches
+ * it. It takes the Forgets it had with it.
+ */
+export const apartIdOf = (id: string): string | null => (id.startsWith('unverified-') ? `apart-${id.slice('unverified-'.length)}` : null);
+/** A row kept beside the one in use, for people only: never handed to a bot server. */
+export const isSetAsideId = (id: string): boolean => id.startsWith('earlier-') || id.startsWith('apart-');
 // A second history row of one person carries its row number after the hash
-export const currentIdOf = (id: string): string => (isEarlierId(id) ? `unverified-${id.slice('earlier-'.length).split('-')[0]}` : id);
+export const currentIdOf = (id: string): string => (id.startsWith('earlier-') ? `unverified-${id.slice('earlier-'.length).split('-')[0]}` : id);
 
 /** Who is asking for what to forget: whether it matches saved ids, and the emails it sent in this very request, by saved id. */
 export interface BotServerAsker {

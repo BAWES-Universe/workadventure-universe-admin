@@ -6,7 +6,7 @@ import { corsHeaders } from '@/lib/cors';
 import { adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
-import { isEarlierId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
+import { isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -67,7 +67,7 @@ export async function GET(
     });
 
     // A row kept as history is shown to people, never handed to a bot server: it would come back as a second person
-    const inUse = isServiceToken ? rows.filter((row) => !isEarlierId(row.userUuid)) : rows;
+    const inUse = isServiceToken ? rows.filter((row) => !isSetAsideId(row.userUuid)) : rows;
     const restored = inUse.map((row) => {
       const rawEmotions = (row.emotions as Record<string, unknown> | null) || {};
       const lastEmotionMs = row.lastEmotionUpdate

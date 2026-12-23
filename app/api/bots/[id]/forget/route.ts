@@ -66,7 +66,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
     // A row the release before #505 left under their email is moved first, so the Forget is of the person, not of one row
     await adoptEmailRows(id);
-    const who = storedPlayerId(currentIdOf(person.userUuid));
+    // Read again: the move may have changed the id the picked row is kept under (it keeps it where it was folded into another)
+    const pickedAs = (await prisma.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true } }))?.userUuid ?? person.userUuid;
+    const who = storedPlayerId(currentIdOf(pickedAs));
     const history = earlierIdOf(who);
     const account = person.userId ? await prisma.user.findUnique({ where: { id: person.userId }, select: { email: true, uuid: true } }) : null;
     const forgotten = await prisma.$transaction(async (tx) => {
@@ -78,14 +80,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid }))];
       // Two accounts that had one address share these ids, and picking one person is never a Forget of the other
       const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { userUuid: true, userId: true } }) : [];
-      const accounts = new Set(family.flatMap((row) => row.userId ?? []));
       const holder = family.find((row) => row.userUuid === who)?.userId;
       // The saved id is in use by the other account: the bot server is not told to drop whoever it holds under it
-      const shared = !!holder && (person.userId ? holder !== person.userId : accounts.size > 1);
-      const ownRows = person.userId ? { OR: [{ userId: null }, { userId: person.userId }] } : accounts.size > 1 ? { userId: null } : {};
-      const ownFiles = person.userId ? { OR: [{ ownerId: null }, { ownerId: person.userId }] } : accounts.size > 1 ? { ownerId: null } : {};
+      const shared = !!holder && holder !== person.userId;
+      // Picking a row that names no account is never a Forget of an account's rows
+      const ownRows = { OR: [{ userId: null }, ...(person.userId ? [{ userId: person.userId }] : [])] };
+      const ownFiles = { OR: [{ ownerId: null }, ...(person.userId ? [{ ownerId: person.userId }] : [])] };
       // The id the row carried, their saved id and those addresses
-      const names = shared ? [person.userUuid] : [...new Set([person.userUuid, who, ...addresses])];
+      // A row set aside from another account's is held by no bot server: naming its address would drop the other account
+      const names = shared || pickedAs.startsWith('apart-') ? [pickedAs] : [...new Set([pickedAs, person.userUuid, who, ...addresses])];
       await lockPeople(tx, id, names);
       for (const userUuid of names) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });

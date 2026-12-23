@@ -2,7 +2,7 @@ import { clearOwnerCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
-import { currentIdOf, earlierIdOf, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, type BotServerAsker } from '@/lib/player-id';
+import { apartIdOf, currentIdOf, earlierIdOf, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, type BotServerAsker } from '@/lib/player-id';
 import { memoryItemsOf, withoutForgotten, withoutItems, MEMORY_ITEM_KINDS, type ForgottenKey, type MemoryItem, type MemoryItemKind } from '@/lib/bot-memory-items';
 
 /**
@@ -309,31 +309,46 @@ export const lockRowMoves = (tx: Pick<MemoryTx, '$executeRaw'>, botId: string) =
 /** Whether two rows may be one person's: not where each names its own, different account. */
 export const sameAccount = (a: { userId: string | null }, b: { userId: string | null }): boolean => !a.userId || !b.userId || a.userId === b.userId;
 
-/** One memory row written under `sentAs` moves to `userUuid`, the saved id. */
-async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string): Promise<void> {
+/** A row of another account that was set aside: the id it had, the id it has now, and the row. */
+interface SetApart {
+  from: string;
+  to: string;
+  rowId: number;
+}
+
+/** One memory row written under `sentAs` moves to `userUuid`, the saved id. Says which row was set apart, when one was. */
+async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string): Promise<SetApart | null> {
   const late = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
-  if (!late) return;
+  if (!late) return null;
   // Forgotten, and the bot server has not reported it yet: what arrived under their email goes, and is not moved in
-  const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid: null }, { userUuid: { in: [sentAs, userUuid] } }] }, select: { id: true } });
-  if (waiting) {
+  const everyone = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, userUuid: null }, select: { id: true } });
+  if (everyone) {
     await tx.botsMemory.deleteMany({ where: { botId, userUuid: { in: [sentAs, userUuid] } } });
-    return;
+    return null;
+  }
+  const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, userUuid: { in: [sentAs, userUuid] } }, select: { id: true } });
+  if (waiting) {
+    // A Forget of one person never takes another account's row: theirs is the account the row names, or else the one with that address
+    const owner = late.userId ?? (await tx.user.findFirst({ where: { OR: [{ email: sentAs }, { uuid: sentAs }] }, select: { id: true } }))?.id;
+    await tx.botsMemory.deleteMany({ where: { botId, userUuid: { in: [sentAs, userUuid] }, OR: [{ userId: null }, ...(owner ? [{ userId: owner }] : [])] } });
+    return null;
   }
   const kept = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } } });
   const userId = kept?.userId ?? late.userId ?? (await tx.user.findUnique({ where: { email: sentAs }, select: { id: true } }))?.id ?? null;
   const isGuest = userId ? false : late.isGuest;
   if (!kept) {
     await tx.botsMemory.update({ where: { id: late.id }, data: { userUuid, userId, isGuest, updatedAt: late.updatedAt } });
-    return;
+    return null;
   }
   const [newer, older] = late.updatedAt > kept.updatedAt ? [late, kept] : [kept, late];
   // Two accounts' rows are never made one: each keeps its own, the older as history
   const apart = !sameAccount(late, kept);
   if (apart || (newer.memories !== null && older.memories !== null)) {
-    const history = earlierIdOf(userUuid)!;
+    const history = (apart ? apartIdOf(userUuid) : earlierIdOf(userUuid))!;
     const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
+    const setAside = taken ? `${history}-${older.id}` : history;
     // The older one first: it may be the one that holds the id in use
-    await tx.botsMemory.update({ where: { id: older.id }, data: { userUuid: taken ? `${history}-${older.id}` : history, userId: apart ? older.userId : userId, isGuest: apart ? older.isGuest : isGuest, updatedAt: older.updatedAt } });
+    await tx.botsMemory.update({ where: { id: older.id }, data: { userUuid: setAside, userId: apart ? older.userId : userId, isGuest: apart ? older.isGuest : isGuest, updatedAt: older.updatedAt } });
     await tx.botsMemory.update({
       where: { id: newer.id },
       data: {
@@ -350,7 +365,7 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
         updatedAt: newer.updatedAt,
       },
     });
-    return;
+    return apart ? { from: older.id === late.id ? sentAs : userUuid, to: setAside, rowId: older.id } : null;
   }
   await tx.botsMemory.update({
     where: { id: kept.id },
@@ -365,6 +380,29 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
     },
   });
   await tx.botsMemory.delete({ where: { id: late.id } });
+  return null;
+}
+
+/**
+ * The Forgets of single things kept under `from` move to `to`, the newer where both have one. `tell`: the bot server hears
+ * them again under `to`; a row set apart is one it never holds, so there they count as dropped.
+ */
+async function moveItemForgets(tx: MemoryTx, botId: string, from: string, to: string, tell: boolean): Promise<void> {
+  await tx.$executeRaw`INSERT INTO "bot_memory_item_forgets" AS t ("id", "bot_id", "user_uuid", "item_key", "kind", "created_at", "dropped_at")
+    SELECT gen_random_uuid()::text, "bot_id", ${to}, "item_key", "kind", "created_at", CASE WHEN ${tell}::boolean THEN "dropped_at" ELSE COALESCE("dropped_at", "created_at") END
+    FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" = ${from}
+    ON CONFLICT ("bot_id", "user_uuid", "item_key") DO UPDATE SET "created_at" = GREATEST(t."created_at", EXCLUDED."created_at"), "dropped_at" = CASE WHEN ${tell}::boolean THEN NULL ELSE t."dropped_at" END`;
+  await tx.botMemoryItemForget.deleteMany({ where: { botId, userUuid: from } });
+}
+
+/** What was forgotten under `userUuid` is taken out of these rows, not only hidden when they are read. */
+async function stripForgotten(tx: MemoryTx, botId: string, userUuid: string, rows: Prisma.BotsMemoryWhereInput): Promise<void> {
+  const keys = await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } });
+  if (keys.length === 0) return;
+  for (const row of await tx.botsMemory.findMany({ where: { botId, ...rows }, select: { id: true, memories: true, updatedAt: true } })) {
+    if (!row.memories) continue;
+    await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutForgotten(row.memories, keys) ?? Prisma.DbNull) as Prisma.InputJsonValue, updatedAt: row.updatedAt } });
+  }
 }
 
 /**
@@ -387,20 +425,14 @@ export async function adoptEmailRows(botId: string): Promise<void> {
     await lockPeople(tx, botId, late.flatMap(({ id }) => [id, storedPlayerId(id)]));
     for (const { id: sentAs } of late) {
       const userUuid = storedPlayerId(sentAs);
-      // The newer Forget where both have one; told to the bot server again under the id in use
-      await tx.$executeRaw`INSERT INTO "bot_memory_item_forgets" AS t ("id", "bot_id", "user_uuid", "item_key", "kind", "created_at", "dropped_at")
-        SELECT gen_random_uuid()::text, "bot_id", ${userUuid}, "item_key", "kind", "created_at", "dropped_at" FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" = ${sentAs}
-        ON CONFLICT ("bot_id", "user_uuid", "item_key") DO UPDATE SET "created_at" = GREATEST(t."created_at", EXCLUDED."created_at"), "dropped_at" = NULL`;
-      await tx.botMemoryItemForget.deleteMany({ where: { botId, userUuid: sentAs } });
-      await moveLateRow(tx, botId, sentAs, userUuid);
-      // What is forgotten under the saved id is taken out of what was moved in, not only hidden when it is read
-      const keys = await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } });
-      if (keys.length === 0) continue;
-      const theirs = await tx.botsMemory.findMany({ where: { botId, OR: [{ userUuid }, { userUuid: { startsWith: earlierIdOf(userUuid)! } }] }, select: { id: true, memories: true, updatedAt: true } });
-      for (const row of theirs) {
-        if (!row.memories) continue;
-        await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutForgotten(row.memories, keys) ?? Prisma.DbNull) as Prisma.InputJsonValue, updatedAt: row.updatedAt } });
-      }
+      const aside = await moveLateRow(tx, botId, sentAs, userUuid);
+      // A row of another account keeps the Forgets it had, and they reach nobody else
+      if (aside) await moveItemForgets(tx, botId, aside.from, aside.to, false);
+      // Told to the bot server again under the id in use
+      if (aside?.from !== sentAs) await moveItemForgets(tx, botId, sentAs, userUuid, true);
+      // What is forgotten is taken out of what was moved in, not only hidden when it is read
+      await stripForgotten(tx, botId, userUuid, { OR: [{ userUuid }, { userUuid: { startsWith: earlierIdOf(userUuid)! } }] });
+      if (aside) await stripForgotten(tx, botId, aside.to, { id: aside.rowId });
     }
   });
 }
