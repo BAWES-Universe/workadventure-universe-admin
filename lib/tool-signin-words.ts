@@ -41,14 +41,14 @@ export function describeToolSignIn(data: ToolSignInNoticeData, formatTime?: (iso
   const where = data.universe ? `In ${data.universe}. ` : '';
   const one = rest.length === 1;
   const stopped = one
-    ? `${restNames[0]} stopped accepting this bot’s ${what}${formatTime ? ` at ${times[0]}` : ''}.`
-    : `${rest.length === 2 ? 'Both' : `All ${rest.length}`} stopped accepting this bot’s ${what}${formatTime ? ` (${listOf(times)})` : ''}.`;
+    ? `${restNames[0]} stopped accepting this Brick’s ${what}${formatTime ? ` at ${times[0]}` : ''}.`
+    : `${rest.length === 2 ? 'Both' : `All ${rest.length}`} stopped accepting this Brick’s ${what}${formatTime ? ` (${listOf(times)})` : ''}.`;
   const meanwhile = keysOnly
-    ? 'Tap to open this bot’s apps page, remove it there and add it again with a new key.'
+    ? 'Tap to open this Brick’s apps page, remove it there and add it again with a new key.'
     : one
-      ? 'Until it’s reconnected, this bot answers without its apps and tells people who ask for them.'
-      : 'Until they’re reconnected, this bot answers without them and tells people who ask.';
-  const keyHint = anyKey && !keysOnly ? ' Tap to open this bot’s apps page, where the ones that need a new key can be removed and added again.' : '';
+      ? 'Until it’s reconnected, this Brick answers without its apps and tells people who ask for them.'
+      : 'Until they’re reconnected, this Brick answers without them and tells people who ask.';
+  const keyHint = anyKey && !keysOnly ? ' Tap to open this Brick’s apps page, where the ones that need a new key can be removed and added again.' : '';
   return {
     title: `${data.bot} can’t use ${listOf(names)}`,
     badge: allKeys ? 'Key rejected' : 'Sign-in expired',

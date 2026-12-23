@@ -90,7 +90,7 @@ export async function listModelsForSavedKey(
 
 function withTools(list: { models: string[]; facts: ModelFactsById }, label: string): { ok: true; models: string[]; facts: ModelFactsById } | { ok: false; status: 400; message: string } {
   const kept = toolModels(list.models, list.facts);
-  if (kept.models.length === 0 && list.models.length > 0) return { ok: false, status: 400, message: `None of ${label}’s models here can use tools, which bots need.` };
+  if (kept.models.length === 0 && list.models.length > 0) return { ok: false, status: 400, message: `None of ${label}’s models here can use tools, which Bricks need.` };
   return { ok: true, ...kept };
 }
 

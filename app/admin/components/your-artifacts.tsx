@@ -140,9 +140,9 @@ function NoArtifactsYet() {
   return (
     <div className={styles.artifactEmpty} data-testid="no-artifacts">
       <div className={styles.artifactEmptyIntro}>
-        <strong>Pages and mini apps your bots make you</strong>
+        <strong>Pages and mini apps your Bricks make you</strong>
         <span>
-          Ask any bot in a chat for a page, a mini app, a doc or a drawing. It arrives in the chat as a card like this one, and
+          Ask any Brick in a chat for a page, a mini app, a doc or a drawing. It arrives in the chat as a card like this one, and
           every one you get is kept here.
         </span>
       </div>
@@ -162,7 +162,7 @@ function NoArtifactsYet() {
         </li>
         <li>
           <History size={18} aria-hidden="true" />
-          Ask the bot to change it. Every version is kept.
+          Ask the Brick to change it. Every version is kept.
         </li>
         <li>
           <Link2 size={18} aria-hidden="true" />
@@ -170,7 +170,7 @@ function NoArtifactsYet() {
         </li>
       </ul>
       <div className={styles.artifactTry}>
-        <span>Try asking a bot</span>
+        <span>Try asking a Brick</span>
         <q data-testid="artifact-example">{example}</q>
       </div>
     </div>

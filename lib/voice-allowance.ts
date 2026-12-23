@@ -105,7 +105,7 @@ export async function checkVoiceAllowance(
   const turnId = typeof input.turnId === 'string' && input.turnId ? input.turnId : null;
   if (!turnId || turnId.length > 255) throw new ReplyAllowanceError('turnId is required (up to 255 characters)', 400);
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true } });
-  if (!bot) throw new ReplyAllowanceError('Bot not found', 404);
+  if (!bot) throw new ReplyAllowanceError('Brick not found', 404);
 
   const userId = typeof input.userId === 'string' && input.userId ? input.userId.slice(0, 255) : null;
   if (!userId) {
@@ -168,7 +168,7 @@ export async function checkVoiceAllowance(
  */
 export async function voiceRepliesLeft(botId: string, input: { userId?: unknown; isGuest?: unknown }, now: Date = new Date()): Promise<VoiceLeft | null> {
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true } });
-  if (!bot) throw new ReplyAllowanceError('Bot not found', 404);
+  if (!bot) throw new ReplyAllowanceError('Brick not found', 404);
   const userId = typeof input.userId === 'string' && input.userId ? input.userId.slice(0, 255) : null;
   if (!userId) return null;
 
@@ -202,7 +202,7 @@ export async function releaseVoiceReply(botId: string, input: { turnId?: unknown
   const turnId = typeof input.turnId === 'string' && input.turnId ? input.turnId : null;
   if (!turnId || turnId.length > 255) throw new ReplyAllowanceError('turnId is required (up to 255 characters)', 400);
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true } });
-  if (!bot) throw new ReplyAllowanceError('Bot not found', 404);
+  if (!bot) throw new ReplyAllowanceError('Brick not found', 404);
   const { count } = await prisma.voiceReplyUse.deleteMany({ where: { botId, turnId } });
   return { released: count > 0 };
 }
