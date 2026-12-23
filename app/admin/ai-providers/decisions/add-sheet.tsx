@@ -74,19 +74,6 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
   const [added, setAdded] = useState<Extract<Added, { added: true }> | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  const clear = () => {
-    setCompany('');
-    setKey('');
-    setAddress('');
-    setUs(false);
-    setPrice('');
-    setModel('');
-    setModels([]);
-    setAmount('');
-    setAdded(null);
-    setFailure(null);
-  };
   const info = company ? companyOf(company) : null;
   // TypeSafe lists what a key may use; the others can be listed without one
   const listKey = info?.list === 'typesafe' && key.trim().length >= 8 ? key.trim() : undefined;
@@ -134,7 +121,8 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
       return;
     }
     if (!answer.data.added) {
-      setFailure(answer.data.test.problem === 'wrong_answer' ? w.wrong(answer.data.test.right) : w.noAnswer);
+      const { problem, right } = answer.data.test;
+      setFailure(problem === 'wrong_answer' ? w.wrong(right) : problem === 'overcharged' ? w.problems.overcharged : w.noAnswer);
       return;
     }
     setKey('');
@@ -147,7 +135,7 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
     <FormSheet open={open} onOpenChange={(next) => !next && !busy && onClose()} title={<span dir={dir} lang={lang}>{title}</span>} className="overflow-y-auto">
       <div dir={dir} lang={lang} className="grid min-w-0 gap-4">
         {added ? (
-          <Ready tests={added.tests} month={screen.month} onChanged={onChanged} onAddAnother={clear} onDone={onClose} />
+          <Ready tests={added.tests} month={screen.month} onChanged={onChanged} onDone={onClose} />
         ) : (
           <>
             <div className="grid gap-1.5">

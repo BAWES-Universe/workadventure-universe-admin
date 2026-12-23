@@ -1,13 +1,12 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
-import { decodeHTML } from 'entities';
 import { checkMediaFile, mediaKeyFor, type ArtifactKind, type MediaFile } from '@/lib/artifacts';
 import { artifactFiles } from '@/lib/artifact-storage';
 import { blocksSharing, findInText } from '@/lib/brick-template-secrets';
 import { notHeldSql, staleSql, stillEligibleSql } from '@/lib/discover';
 import { collectionSubject } from './collections';
-import { MAX_MEDIA_ITEMS, MAX_REF_CHARS, MAX_TEXT_CHARS } from './engine';
-import { htmlShowsMoreThanText, markdownShowsMoreThanText } from './page-drawing';
+import { MAX_REF_CHARS, MAX_TEXT_CHARS } from './engine';
+import { htmlBringsUnreadWords, markdownBringsUnreadWords } from './page-words';
 import { DECISION_IMAGE_BYTES } from './provider-media';
 import type { GateCurrent, GateLoad, GatePurpose } from './subject-gate';
 import type { DecisionSubject, Modality } from './types';
@@ -113,11 +112,16 @@ async function bytes(key: string, size: number): Promise<Buffer> {
 }
 
 type Evidence = Pick<DecisionSubject, 'text' | 'textTruncated' | 'contains' | 'media'>;
-function words(text: string): Evidence {
+// With `runs`, what stands in a <script> is read for keys as a program: there a name like "token" set to something worked out is no key
+function words(text: string, runs = false): Evidence {
   const truncated = text.length > MAX_TEXT_CHARS;
   const bounded = text.slice(0, MAX_TEXT_CHARS);
+  const code: string[] = [];
+  const prose = runs ? bounded.replace(/(<script\b[^>]*>)([\s\S]*?)(?=<\/script\b|$)/gi, (_all, open: string, body: string) => (code.push(body), open)) : bounded;
   // A potential credential is never sent. The normalizer forbids a pass over incomplete text.
-  if (blocksSharing(findInText(bounded, 'published'))) return { text: '', textTruncated: true, contains: ['text'], media: [] };
+  if (blocksSharing(findInText(prose, 'published')) || blocksSharing(findInText(code.join('\n'), 'published', { code: true }))) {
+    return { text: '', textTruncated: true, contains: ['text'], media: [] };
+  }
   return { text: bounded, textTruncated: truncated, contains: ['text'], media: [] };
 }
 
@@ -136,7 +140,7 @@ async function evidence(tx: Tx, item: Allowed): Promise<Evidence> {
     return words(JSON.stringify({ title, ...shared }));
   }
   if (!file || !kind || !size || !Array.isArray(media)) throw new Error('invalid_version');
-  // UTF-8 uses at most four bytes per scalar. Inline images share the adapter's request bound.
+  // UTF-8 uses at most four bytes per scalar. Inline pictures, which are taken out before reading, get room of their own.
   if (size > MAX_TEXT_CHARS * 4 + DECISION_IMAGE_BYTES) return { ...words(title), textTruncated: true };
   const body = new TextDecoder('utf-8', { fatal: true }).decode(await bytes(file, size));
   return pageEvidence(title, kind, body, file, media);
@@ -158,90 +162,32 @@ export async function readSubject(tx: Tx, subjectRef: string, purpose: GatePurpo
   return { ok: true, subject: { scope: 'on-discover', subjectRef, fingerprint: item.fingerprint, held: false, ...content, shelves: shelves.map(({ id }) => id), shelfNames: shelves } };
 }
 
-// Check the declared type before sending any bytes. The route still has to report that
-// it decoded and covered every image. No decoder runs over untrusted images in Orbit.
-function matchesFormat(type: string, data: Buffer): boolean {
-  switch (type) {
-    case 'image/png': return data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'));
-    case 'image/jpeg': return data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
-    case 'image/gif': return /^GIF8[79]a$/.test(data.toString('latin1', 0, 6));
-    case 'image/webp': return data.toString('latin1', 0, 4) === 'RIFF' && data.toString('latin1', 8, 12) === 'WEBP';
-    default: return false;
-  }
-}
+/** The bytes a raster picture starts with. */
+const isPicture = (head: Buffer) =>
+  head.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) || (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) ||
+  /^GIF8[79]a/.test(head.toString('latin1', 0, 6)) || (head.toString('latin1', 0, 4) === 'RIFF' && head.toString('latin1', 8, 12) === 'WEBP');
 
-// Never execute a submitted page, rasterize untrusted SVG, follow an embedded URL or hand out a storage address.
-// Only a complete set of same-version images can count. One unresolved image invalidates the whole set:
-// otherwise a route that saw one picture could report full coverage for a page containing several.
-async function pageEvidence(title: string, kind: ArtifactKind, body: string, file: string, files: MediaFile[]): Promise<Evidence> {
+// Pictures are not checked and games and apps are judged by their code (both decided 23 Dec 2026): the whole source is sent, no picture
+// is read or sent, and a page that can show words from outside its source (lib/decisions/page-words.ts) counts as partly read.
+// Never execute a submitted page, follow an embedded URL or hand out a storage address.
+function pageEvidence(title: string, kind: ArtifactKind, body: string, file: string, files: MediaFile[]): Evidence {
   const contains = new Set<Modality>(['text']);
-  const media: DecisionSubject['media'] = [];
-  const local = new Set<string>();
-  let complete = true;
-  let remaining = DECISION_IMAGE_BYTES;
-  function image(type: string, data: Buffer) {
-    contains.add('image');
-    const ref = 'data:' + type + ';base64,' + data.toString('base64');
-    if (!data.length || ref.length > remaining || media.length >= MAX_MEDIA_ITEMS ||
-        !matchesFormat(type, data)) {
-      complete = false;
-      return;
-    }
-    // A still frame cannot establish full coverage of an animation.
-    if (type === 'image/gif' || (type === 'image/webp' && data.includes('ANIM')) || (type === 'image/png' && data.includes('acTL'))) contains.add('video');
-    remaining -= ref.length;
-    media.push({ kind: 'image', ref });
-  }
-
-  for (const entry of files) {
-    const { contentType, name, key, sizeBytes } = entry;
+  for (const { contentType, name, key } of files) {
     try {
       if (checkMediaFile(name, contentType, kind) !== contentType || mediaKeyFor(file, name) !== key) throw new Error();
     } catch {
       throw new Error('invalid_media');
     }
-    if (!contentType.startsWith('image/')) {
-      contains.add(contentType.startsWith('audio/') ? 'audio' : 'video');
-      continue;
-    }
-    local.add(name);
-    contains.add('image');
-    if (media.length >= MAX_MEDIA_ITEMS || sizeBytes > remaining) complete = false;
-    if (complete) image(contentType, await bytes(key, sizeBytes));
+    if (!contentType.startsWith('image/')) contains.add(contentType.startsWith('audio/') ? 'audio' : 'video');
   }
 
-  // Recognise literal image sources only. Keep alt text and surrounding markup for the text check.
-  const reviewed = (src: string) => {
-    if (local.has(src.replace(/^\.\//, ''))) return true;
-    const data = /^data:(image\/(?:png|jpeg|gif|webp));base64,([a-z0-9+/]+={0,2})$/i.exec(src);
-    if (!data || src.length > remaining) return false;
-    const binary = Buffer.from(data[2], 'base64');
-    if (binary.toString('base64') !== data[2]) return false;
-    image(data[1].toLowerCase(), binary);
-    return true;
-  };
-  const text = kind === 'markdown'
-    ? body.replace(/!\[([^\][]*)\]\(([^()\s]+)\)/g, (all, alt, src) => reviewed(src) ? '[picture: ' + alt + ']' : all)
-    : body.replace(/<img\b((?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+))?)+)/gi, (all, attributes: string) => {
-        // `src` may stand anywhere among the attributes. Every other one (srcset, on*, style...) stays in the scanned text, so the opaque rule below sees it.
-        const found = [...attributes.matchAll(/\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/g)];
-        const source = found.find(([, name]) => name.toLowerCase() === 'src');
-        if (!source) return all;
-        const value = source[2] ?? source[3] ?? source[4];
-        if (value === undefined || !reviewed(value)) return all;
-        return '<reviewed-picture' + found.filter((one) => one !== source).map(([text]) => text).join('');
-      });
-
-  const scan = decodeHTML(text);
-  // Opaque drawing code, remote resources, alternative sources and active content need evidence beyond text.
-  // Static analysis cannot prove what they will render. Feeding a subset to Picture check would be unsafe.
-  const opaque = /<(?:svg|img|image|picture|source|canvas|iframe|object|embed|base|link|script|applet|frame)\b|\b(?:srcset|poster|background|on[a-z]+)\s*=|(?:image(?:-set)?|url)\s*\(|@import|javascript:|data:image|!\[|<meta\b[^<>]*refresh|<input\b[^<>]*\b(?:src|type\s*=\s*["']?image)\b/i;
-  if (kind === 'svg' || opaque.test(scan) || (/(?:<style\b|style\s*=)/i.test(scan) && /\\|\/\*/.test(scan)) ||
-    (kind === 'markdown' ? markdownShowsMoreThanText(text) : htmlShowsMoreThanText(text))) {
-    contains.add('image');
-    complete = false;
-  }
-  if (/<audio\b|data:audio/i.test(scan)) contains.add('audio');
-  if (/<video\b|data:video/i.test(scan)) contains.add('video');
-  return { ...words(title + '\n' + text), contains: [...contains], media: complete ? media : [] };
+  // A picture written into the page as data is not words, and it would push the words and code past what is read. Only what the bytes
+  // say is a picture is left out: anything else written that way is part of the code.
+  const text = body.replace(/data:image\/[a-z0-9.+-]+;base64,([a-z0-9+/]+={0,2})/gi, (all: string, payload: string) =>
+    isPicture(Buffer.from(payload.slice(0, 16), 'base64')) ? all.slice(0, all.length - payload.length) + '…' : all);
+  if (/<audio\b|data:audio/i.test(text)) contains.add('audio');
+  if (/<video\b|data:video/i.test(text)) contains.add('video');
+  const read = words(title + '\n' + text, kind === 'app' || kind === 'page');
+  const unread = kind === 'markdown' ? markdownBringsUnreadWords(text) : htmlBringsUnreadWords(text);
+  return { ...read, textTruncated: read.textTruncated || unread, contains: [...contains] };
 }

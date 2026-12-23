@@ -447,7 +447,8 @@ export function createEngine(deps: EngineDeps) {
             calibration: revision.calibration && 'passAt' in revision.calibration ? { ...revision.calibration, passAt: revision.calibration.secondPassAt ?? revision.calibration.passAt } : null }
         : null;
       // An unsure answer already paid for, under this same setting: only the second model is left to ask
-      const saved = second && job.firstAnswer?.revisionId === revision.id ? job.firstAnswer.result : null;
+      // (kept even when the second model was taken out since: what the first said still stands)
+      const saved = job.firstAnswer?.revisionId === revision.id ? job.firstAnswer.result : null;
       if (second && !saved && !subject.held && !(await roomForBoth(revision, second, input))) return waitForBudget('spending_limit_reached');
       const before = await stillAllowed(null);
       if ('kind' in before) return before;
@@ -461,7 +462,11 @@ export function createEngine(deps: EngineDeps) {
       if (beforeFallback && 'kind' in beforeFallback) return beforeFallback;
       if (primary.status === 'unsure' && second && !subject.held && !before.held && !beforeFallback?.held) {
         fallback = await callRoute(job.slot, second, input, true, revision.id);
-        if (refusedForSpend(fallback)) return waitForBudget(fallback?.error?.code ?? 'spending_unavailable');
+        if (refusedForSpend(fallback)) {
+          // The first model was paid on this pass and its kept answer carries no cost: put it on record before waiting
+          if (!saved) await record(job, revision.id, { verdict: 'wait', reasonCode: fallback?.error?.code ?? 'spending_unavailable', result: primary });
+          return waitForBudget(fallback?.error?.code ?? 'spending_unavailable');
+        }
       }
     }
 

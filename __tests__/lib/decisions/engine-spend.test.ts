@@ -241,6 +241,28 @@ describe('H1: no real call without a typed budget', () => {
     expect(m.calls.at(-1)?.model).toBe('model-b');
   });
 
+  it('a second model that may not be asked: the first is paid once, its cost is on record, and taking the second out does not pay it again', async () => {
+    const m = meter({ max: 10, cost: 7, body: 'unsure' });
+    const world = makeWorld();
+    world.gate.put(subjectOf('v1', TEXT));
+    await world.goLive(SLOT, 'prov-a', 'model-a', { fallback: { providerId: 'prov-b', protocol: 'decision', model: 'model-b' } });
+    install(m);
+    await world.store.markOvercharged('prov-b');
+    await budget(world, 1_000);
+    await ask(world);
+    await world.engine.runNext(SLOT);
+    later(world, 24 * 60 * 60_000);
+    await world.engine.runNext(SLOT);
+    expect(m.calls.map((call) => call.model)).toEqual(['model-a']);
+    expect(world.store.logs.filter((log) => log.usage?.costMicros === 7)).toHaveLength(1);
+    // Removing a second model only nulls it on the setting
+    const revision = await world.store.getRevision((await world.store.getSlot(SLOT)).liveRevisionId!);
+    world.store.revisions.find((item) => item.id === revision!.id)!.fallback = null;
+    later(world, 24 * 60 * 60_000);
+    await world.engine.runNext(SLOT);
+    expect(m.calls.map((call) => call.model)).toEqual(['model-a']);
+  });
+
   it('a model that charged more than its price allows is not asked again, under any setting that uses it', async () => {
     const m = meter({ max: 10, cost: 25 });
     const world = await live(m);

@@ -300,8 +300,15 @@ export function createConfigService(deps: {
     let outcome: Awaited<ReturnType<typeof validateWithFallback>>;
     const failed = (name: string, code: string) => ({ report: { passed: false, at: new Date().toISOString(), tests: [{ name, ok: false, code }] }, capabilities: null, calibration: null });
     try {
+      // A model that charged more than its price allows is not paid again, by a test either
+      let overcharged = false;
+      for (const [route, provider] of [[revision, main], [revision.fallback, second]] as const) {
+        if (route && provider && !usesFixture({ slot, protocol: route.protocol, model: route.model, provider })) overcharged ||= await store.isOvercharged(route.providerId);
+      }
       if (!main || (revision.fallback && !second)) {
         outcome = failed('provider', 'provider_unavailable');
+      } else if (overcharged) {
+        outcome = failed('provider', 'overcharged');
       } else if (slot === 'voice-check') {
         outcome = await validateVoiceRoute(revision, deps.askVoice ?? (async () => 'unavailable' as const), limit, stillOwnsRun, samples);
       } else {
@@ -317,6 +324,12 @@ export function createConfigService(deps: {
       }
     } catch {
       outcome = failed('validation', 'validation_error');
+    }
+    // One that does so during a test is stopped everywhere it is used
+    for (const test of outcome.report.tests) {
+      if (test.code !== 'charge_outside_ceiling') continue;
+      const connectionId = test.name.startsWith('fallback_') && revision.fallback ? revision.fallback.providerId : revision.providerId;
+      await store.markOvercharged(connectionId).catch(() => console.warn('[Decisions] overcharge_not_recorded', { slot }));
     }
     const spent = outcome.report.measuredUsage;
     if (spent) {

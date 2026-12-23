@@ -56,7 +56,7 @@ describe('Add and test', () => {
   it('tries both jobs within what is left of the one amount', async () => {
     const result = await addAndTry(body, '10', 'admin-1');
     expect(result).toMatchObject({ added: true, connectionId: 'conn-1' });
-    expect(passedIn()).toEqual([['discover-check', '9.999996'], ['picture-check', '9.999993'], ['voice-check', '9.999990']]);
+    expect(passedIn()).toEqual([['discover-check', '9.999996'], ['voice-check', '9.999993']]);
     expect(config.promote).not.toHaveBeenCalled();
   });
 
@@ -64,15 +64,12 @@ describe('Add and test', () => {
     config.validate.mockResolvedValueOnce(tried(null));
     const result = await addAndTry(body, '10', 'admin-1');
     expect(config.validate).toHaveBeenCalledTimes(1);
-    expect(result.added && result.tests.map((test) => test.problem)).toEqual([null, 'spending_limit_reached', 'spending_limit_reached']);
+    expect(result.added && result.tests.map((test) => test.problem)).toEqual([null, 'spending_limit_reached']);
   });
 
-  it('never tries pictures on a model that cannot read them', async () => {
-    (routeFor as jest.Mock).mockResolvedValue({ ...route, image: false, lines: 10 });
-    (targetOf as jest.Mock).mockResolvedValue(target('conn-1', { image: false }));
-    const result = await addAndTry(body, '10', 'admin-1');
+  it('tries no pictures: they are not checked', async () => {
+    await addAndTry(body, '10', 'admin-1');
     expect(passedIn().map(([slot]) => slot)).toEqual(['discover-check', 'voice-check']);
-    expect(result.added && result.tests.find((test) => test.slot === 'picture-check')).toMatchObject({ passed: false, problem: 'no_image_support', revisionId: null });
   });
 });
 
@@ -80,7 +77,7 @@ describe('Try and Use', () => {
   it('asks the second model only for community pages', async () => {
     await tryConnection({ connectionId: 'a', secondId: 'b', jobs: ['community', 'voice'], spendingLimit: '10' }, 'admin-1');
     expect(config.save.mock.calls.map(([slot, saved]) => [slot, saved.providerId, saved.fallback?.providerId ?? null])).toEqual([
-      ['discover-check', 'a', 'b'], ['picture-check', 'a', 'b'], ['voice-check', 'a', null],
+      ['discover-check', 'a', 'b'], ['voice-check', 'a', null],
     ]);
   });
 

@@ -11,8 +11,8 @@ import { MonthAmount, Spinner, callDecisions, jobPath, problemLine, scoreLine, t
 import { useDecisionWords } from './words';
 
 /** After the test: how each job went, Use for the ones that passed, and the one monthly amount. Nothing real is sent before Use. */
-export function Ready({ tests, month, onChanged, onAddAnother, onDone }: {
-  tests: SlotTest[]; month: DecisionScreen['month']; onChanged: () => void; onAddAnother: () => void; onDone: () => void;
+export function Ready({ tests, month, onChanged, onDone }: {
+  tests: SlotTest[]; month: DecisionScreen['month']; onChanged: () => void; onDone: () => void;
 }) {
   const { w, locale } = useDecisionWords();
   const [used, setUsed] = useState<JobId[]>([]);
@@ -38,20 +38,13 @@ export function Ready({ tests, month, onChanged, onAddAnother, onDone }: {
         if (!mine.length) return null;
         const passed = mine.some((test) => test.passed);
         const score = scoreLine(w, mine.map((test) => test.score));
-        const noPictures = mine.some((test) => test.slot === 'picture-check' && test.problem === 'no_image_support');
-        const stopped = mine.filter((test) => !test.passed && !(test.slot === 'picture-check' && test.problem === 'no_image_support'));
+        const stopped = mine.filter((test) => !test.passed);
         return (
           <section key={job} className="flex items-center gap-3 rounded-[14px] border border-border bg-card px-3.5 py-3" data-testid={'ready-' + job}>
             <div className="grid min-w-0 flex-1 gap-0.5">
               <strong className="text-[15px] font-semibold">{w.jobs[job].name}</strong>
               {score && <span className="text-sm text-muted-foreground"><bdi>{score}</bdi></span>}
               {stopped.map((test) => <span key={test.slot} className="text-sm text-destructive">{testProblem(w, test.problem)}</span>)}
-              {noPictures && (
-                <>
-                  <span className="text-sm text-muted-foreground">{w.picturesWait}</span>
-                  <button type="button" className="min-h-11 justify-self-start text-sm font-medium underline underline-offset-2" onClick={onAddAnother}>{w.addAnother}</button>
-                </>
-              )}
             </div>
             {passed && (used.includes(job)
               ? <span className="shrink-0 text-sm font-medium text-emerald-600 dark:text-emerald-400">{w.nowInUse}</span>

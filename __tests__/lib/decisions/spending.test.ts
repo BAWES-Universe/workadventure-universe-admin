@@ -117,6 +117,18 @@ describe('one explicit spending limit for one validation', () => {
     expect(result.state).toBe('saved');
   });
 
+  it('a model that overcharges in a test is stopped, and is not paid for another test', async () => {
+    const w = await metered(true);
+    w.settings.charge = 8;
+    await w.check(50);
+    const connectionId = w.store.revisions.at(-1)!.providerId;
+    expect(await w.store.isOvercharged(connectionId)).toBe(true);
+    w.settings.charge = 5;
+    const again = await w.check(50);
+    expect(again.validation?.tests).toContainEqual(expect.objectContaining({ ok: false, code: 'overcharged' }));
+    expect(w.seen).toHaveLength(1);
+  });
+
   it('partial coverage and an unexpected effective model cannot validate', async () => {
     const w = await metered();
     w.settings.coverage = 'partial';

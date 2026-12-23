@@ -143,7 +143,7 @@ export function MonthAmount({ month, onSaved }: { month: DecisionScreen['month']
   );
 }
 
-/** The right answers of a job's checks together: the text and the pictures of community pages are one test to a person. */
+/** The right answers of a job's checks together: to a person one job has one test. */
 export function scoreLine(w: Words, scores: Array<SlotTest['score']>): string | null {
   const counted = scores.filter((score): score is NonNullable<SlotTest['score']> => !!score);
   if (!counted.length) return null;

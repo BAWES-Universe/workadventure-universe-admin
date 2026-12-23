@@ -60,7 +60,7 @@ describe('the Decision models section', () => {
     render(<DecisionsSection />);
     const pages = await screen.findByTestId('decision-job-community');
     expect(pages.getAttribute('href')).toBe('/admin/ai-providers/decisions/community');
-    for (const text of ['Is this page fine to show everyone?', 'Decider v1.3', '38', 'Pages with pictures or scripts wait', 'Add a model that reads pictures', 'Nothing is checked until']) {
+    for (const text of ['Is this page fine to show everyone?', 'Decider v1.3', '38', 'Pictures are not checked. Very long pages, and pages with sound or outside code, wait.', 'Nothing is checked until']) {
       expect(pages.textContent).toContain(text);
     }
     const voice = screen.getByTestId('decision-job-voice');
@@ -74,7 +74,6 @@ describe('Add a decision model', () => {
   const models = [{ id: 'pplx-decider-v1.3', name: 'Decider v1.3', inPerM: 0.02, outPerM: 0, image: true }];
   const tests = [
     { job: 'community', slot: 'discover-check', revisionId: 'r1', passed: true, score: { right: 19, total: 20, medianMs: 300, costMicros: 5 }, problem: null },
-    { job: 'community', slot: 'picture-check', revisionId: 'r2', passed: true, score: { right: 6, total: 6, medianMs: 300, costMicros: 5 }, problem: null },
     { job: 'voice', slot: 'voice-check', revisionId: 'r3', passed: false, score: { right: 30, total: 40, medianMs: 200, costMicros: 5 }, problem: 'wrong_answer' },
   ];
 
@@ -102,12 +101,12 @@ describe('Add a decision model', () => {
 
     const pages = await screen.findByTestId('ready-community');
     expect(posted()[1]).toEqual(['/api/admin/decisions', 'POST', { action: 'add', company: 'perplexity', key: 'pplx-made-up-key', model: 'pplx-decider-v1.3', spendingLimit: '0.02', termsSeen: '2026-12-23' }]);
-    expect(pages.textContent).toContain('25 of 26');
+    expect(pages.textContent).toContain('19 of 20');
     const voice = screen.getByTestId('ready-voice');
     expect(within(voice).queryByRole('button', { name: 'Use' })).toBeNull();
     fireEvent.click(within(pages).getByRole('button', { name: 'Use' }));
     await waitFor(() => expect(posted()).toHaveLength(3));
-    expect(posted()[2]).toEqual(['/api/admin/decisions', 'POST', { action: 'use', revisions: [{ slot: 'discover-check', revisionId: 'r1' }, { slot: 'picture-check', revisionId: 'r2' }] }]);
+    expect(posted()[2]).toEqual(['/api/admin/decisions', 'POST', { action: 'use', revisions: [{ slot: 'discover-check', revisionId: 'r1' }] }]);
 
     const month = within(screen.getByTestId('month-amount')).getByRole('textbox') as HTMLInputElement;
     expect(month.value).toBe('');
@@ -168,7 +167,7 @@ describe('a job’s page', () => {
 
   it('asks a second time before a community pages model may see real pages', async () => {
     params.job = 'community';
-    answer(data({ slots: slots({ 'discover-check': { candidate: revision({ id: 'next' }) }, 'picture-check': { candidate: revision({ id: 'next-2' }) } }) }));
+    answer(data({ slots: slots({ 'discover-check': { candidate: revision({ id: 'next' }) } }) }));
     render(<DecisionJobPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'Also try it on real pages' }));
     expect(await screen.findByText('Try Decider v1.3 on real pages?')).toBeTruthy();
@@ -176,7 +175,6 @@ describe('a job’s page', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Also try it on real pages' }).pop()!);
     await waitFor(() => expect(posted()).toEqual([
       ['/api/admin/decisions/discover-check', 'POST', { action: 'watch', revisionId: 'next' }],
-      ['/api/admin/decisions/picture-check', 'POST', { action: 'watch', revisionId: 'next-2' }],
     ]));
   });
 

@@ -271,7 +271,7 @@ export async function validateVoiceRoute(
     const wait = Date.now() - asked;
     if (sent) {
       const problem = spending.settle({ inputTokens: null, outputTokens: null, images: null, costMicros: cost.micros });
-      if (problem && typeof answer === 'number') return stop(problem);
+      if (problem === 'charge_outside_ceiling' || (problem && typeof answer === 'number')) return stop(problem);
     }
     if (typeof answer !== 'number' || !(answer >= 0 && answer <= 1)) return stop(reserved ?? (typeof answer === 'number' ? 'invalid_result' : answer));
     result.total += 1;

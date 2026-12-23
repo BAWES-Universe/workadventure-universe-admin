@@ -14,7 +14,7 @@ import { useDecisionWords } from './words';
 function JobRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
   const { w, locale } = useDecisionWords();
   const words = w.jobs[job];
-  const [main, pictures] = JOBS[job].map((slot) => screen.slots.find((view) => view.slot === slot));
+  const [main] = JOBS[job].map((slot) => screen.slots.find((view) => view.slot === slot));
   const live = main?.live ?? null;
   const candidate = main?.candidate ?? null;
   const Icon = job === 'voice' ? Mic : Globe;
@@ -39,7 +39,7 @@ function JobRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
         )}
         {!live && !candidate && <span className="text-xs text-muted-foreground">{words.none}</span>}
         {live && screen.month.limitMicros === null && <span className="text-xs text-amber-600 dark:text-amber-400">{w.needMonth}</span>}
-        {job === 'community' && live && <span className="text-xs text-muted-foreground">{pictures?.live ? w.scriptsWait : `${w.picturesWait} ${w.addPicturesHint}`}</span>}
+        {job === 'community' && <span className="text-xs text-muted-foreground">{w.pageLimits}</span>}
       </span>
       <span className="shrink-0 rounded-full border border-border px-4 py-2 text-sm font-medium">{live || candidate ? w.change : w.choose}</span>
     </Link>

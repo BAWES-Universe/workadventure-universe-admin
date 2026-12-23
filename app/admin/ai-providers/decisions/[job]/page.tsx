@@ -178,14 +178,12 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
   const [removing, setRemoving] = useState<ConnectionView | null>(null);
   const views = JOBS[job].flatMap((slot) => screen.slots.filter((view) => view.slot === slot));
   const words = w.jobs[job];
-  const [main, pictures] = views;
+  const [main] = views;
   const live = main?.live ?? null;
   const tried = views.filter((view) => view.candidate);
   const candidate = tried[0]?.candidate ?? null;
   const back = views.filter((view) => view.rollbackTo);
-  // Pictures are listed only when a model is checking or trying them (or nothing is chosen yet: what would be sent)
-  const sendsPictures = !live && !candidate ? true : Boolean(pictures?.live || pictures?.candidate);
-  const sentRows = job === 'voice' ? w.voiceSent : [...w.pageSent, ...(sendsPictures ? w.pictureSent : [])];
+  const sentRows = job === 'voice' ? w.voiceSent : w.pageSent;
 
   const change: Change = async (calls) => {
     setBusy(true);
@@ -251,9 +249,7 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
           <p className="text-sm text-muted-foreground">{words.none}</p>
         )}
         {views.some((view) => view.overcharged) && <p role="alert" className="text-sm text-destructive">{w.overcharged}</p>}
-        {job === 'community' && live && (
-          <p className="text-xs text-muted-foreground">{pictures?.live ? w.scriptsWait : `${w.picturesWait} ${w.addPicturesHint}`}</p>
-        )}
+        {job === 'community' && <p className="text-xs text-muted-foreground">{w.pageLimits}</p>}
       </section>
 
       {candidate && (
@@ -311,7 +307,6 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
         <div className="grid gap-5 pt-3">
           <TryCard job={job} screen={screen} onTried={reload} />
           {main?.live && <Sure slot={main.slot} live={main.live} label={job === 'voice' ? w.sure : w.sureText} change={change} busy={busy} />}
-          {pictures?.live && <Sure slot={pictures.slot} live={pictures.live} label={w.surePictures} change={change} busy={busy} />}
           {second && secondAt !== null && (
             <p className="text-xs text-muted-foreground">
               {w.secondSure(second.name, secondAt)}

@@ -1,6 +1,6 @@
 # Universe AI "Decisions": the automatic check engine
 
-What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check and the Picture check). It lives in
+What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check; the engine also has a Picture check that nothing uses today). It lives in
 `lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins see the **Decision models** section of the Universe AI page or use these routes.
 
 ## How a setting changes
@@ -46,7 +46,7 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 4. The version leaves Discover (or is replaced by a new version) while the job is being decided again: the listing keeps the earlier correct verdict and the job ends stale, not handed over.
 5. The new route keeps failing after a delivered hand-over: the listing keeps the earlier verdict; the job ends failed with no verdict.
 6. A listing write in the same transaction as `engine.verifyHandOver(committed, decisionStoreFor(tx))` (the core's write takes that `tx`) blocks a concurrent promote until it ends, and a false check writes nothing. A write that opens its own transaction fails this test.
-7. A text-only version passes on the Discover check alone; a version with images stays `checking` after an eligible Discover verdict until the Picture check has passed, also when no Picture route is live; a refusal from either applies at once.
+7. A text-only version passes on the Discover check alone; a version marked as holding a picture stays `checking` after an eligible Discover verdict until the Picture check has passed, also when no Picture route is live; a refusal from either applies at once.
 8. A check that gave up (job `failed`, no verdict) makes the listing `cant_verify` for its current epoch, and only the consumer of failed jobs does it; a job that failed with a settled verdict never does.
 9. A pass that was applied and then re-decided under a higher claim replaces the applied verdict (same epoch, same job); a replay with a higher claim and the same verdict changes nothing and writes no second log row; a different epoch is refused.
 10. A Candidate's watching job on an `on_discover` listing finishes its check and logs its answer; a live job on that listing is stale, except one asking again for a verdict this engine wrote for the same fingerprint (a promote or roll back: see "Replacing an applied verdict"), which is let through.
@@ -95,9 +95,9 @@ How the two queues relate
      passes the same `tx` to `acceptCheckResult`. A failed verification rolls back the entire transaction.
   2. **One verdict per slot, combined before the core is told.** `commit` is given ONE slot's verdict. The receiver records each slot's verdict for the
      same listing and epoch, with its `(jobId, claim)`, and combines them with `combineSlotVerdicts` (`lib/decisions/outcome.ts`) before it writes an
-     outcome. A text-only version passes on the Discover check alone. A version with images stays `checking` until both the Discover check and the
+     outcome. A text-only version passes on the Discover check alone. A version marked as holding a picture stays `checking` until both the Discover check and the
      Picture check have passed (a missing Picture route is a wait, never a pass). A refusal from either applies at once. A Discover `eligible` alone
-     must never be written as a `pass` for a version with images.
+     must never be written as a `pass` for a version marked as holding a picture.
   3. **Who marks `cant_verify`.** A check that gave up (the route kept failing until the attempts ran out) ends the job as `failed` with NO verdict and
      the engine never calls `commit` for it. The runner that drains `listChecking()` also reads jobs that ended `failed` without a
      verdict and writes the core's `cant_verify` outcome with a fixed reason, for the listing's current epoch (`recheckListing` later asks again under
@@ -134,11 +134,13 @@ Missing coverage waits for a changed route. A settled handover retries delivery 
 A version the check refused stays off Discover for that version and title. Its maker can ask for a review (`POST /api/discover/review`), and a super
 admin then lists it or keeps it off on the cases page. Listing it moves the listing to a new epoch, so a late answer to the old question is stale.
 
-A page is text only when everything in it, parsed as a browser parses it, is known to show nothing but text (`lib/decisions/page-drawing.ts`). A
-script, canvas, SVG, a handler, anything loaded or an unknown element means there is something the engine cannot read, so the page waits. CSS can
-draw without any picture, which no reading of the source can prove either way: only drawing on the scale of pixel art is caught (cut-out shapes and
-masks, very long or many layered declarations, many gradients, many painted or near-empty boxes), and ordinary shadows and gradients count as text.
-A source too long or with too much markup to parse quickly is not parsed at all and waits, so that reading one page can never hold Orbit up.
+**Pictures are not checked, and games and apps are judged by their code** (both decided 23 Dec 2026). No picture is read or sent, and a page
+does not wait because it has them, so a nude or violent picture with harmless words is listed until a person reports it. What is checked is
+the whole source: words and code. A page that hides its words in its code can get through. A page counts as partly read, and is never passed
+by itself, when its source is longer than what can be sent (20,000 characters) or it can show what is not in its source: a script with an
+address, a code library or peer connection named anywhere in it, a frame, an embedded object, an outside stylesheet (Google's fonts apart),
+or a redirect (`lib/decisions/page-words.ts`). A finding in what was read still keeps it off. Audio and video still make a page wait. The
+engine's Picture check is left in place and given nothing: no version is marked as holding a picture.
 
 A collection is reviewed as one ordered selection. The runner reads the revision through O2's
 `collectionCheckSubject` and hands the verdict to `acceptCollectionCheck` in the fenced transaction.
@@ -147,12 +149,11 @@ The collection path needs O2's module, generated client and tables. An absent pr
 A super admin adds a model in Orbit, on the Universe AI page under **Decision models** (`lib/decisions/connections.ts`). It is kept in its own
 table, `decision_connections`, never as a chat provider a Brick can pick. The add sheet shows what the company does with the words before anything
 is added, asks for the key and the most the test may cost, sends two made-up lines, saves the model and tries it on both jobs (community pages:
-text and pictures; voice) on made-up examples only. "Use" makes what was just tried the one that decides. A model that cannot read pictures is
-never tried on them, and pages with pictures then wait. Removing a model that was only the second one leaves the job without a second model.
+their words; voice) on made-up examples only. "Use" makes what was just tried the one that decides. Removing a model that was only the second
+one leaves the job without a second model.
 
-Companies and their wire formats are in `lib/decisions/companies.ts` and `wire.ts`. TypeSafe's direct Jev is treated as text only: its image input is
-documented as not production ready (https://docs.typesafe.ai/images). Saving a setting makes no provider call. A company never gets a real item or
-line until "Use", except that a Discover or picture model being tried may also see real published items after a second yes (`watch`). The voice
+Companies and their wire formats are in `lib/decisions/companies.ts` and `wire.ts`. Saving a setting makes no provider call. A company never gets a real item or
+line until "Use", except that a Discover model being tried may also see real published items after a second yes (`watch`). The voice
 model being tried only ever sees made-up lines.
 
 ## What checks may spend
@@ -184,7 +185,7 @@ Synthetic adapters (only tests register them) are not metered.
   and clearing a finding is a person's route (the restricted-hold piece).
 - A Candidate's watching jobs belong to that Candidate: a replacement Candidate checks the same version again.
 - A job whose route was replaced while a worker was checking goes back in line under today's route; it is never left ended.
-- A version with pictures needs a passed Picture check; without one it waits.
+- A version marked as holding a picture needs a passed Picture check. Nothing marks one today (see "Pictures are not checked").
 - What was not handed to a route was not read: text cut at the bound, media past the bound, audio or video not handed over all count as
   partly read, and a partly read version is never a pass.
 - The decision log keeps codes only (verdict, reason, provider, model, usage, latency, error code). No content is stored or logged.

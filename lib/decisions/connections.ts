@@ -200,7 +200,7 @@ export interface KeyTest {
   right: number;
   total: number;
   /** A fixed word for what went wrong; nothing the company said. */
-  problem: 'none' | 'no_answer' | 'wrong_answer';
+  problem: 'none' | 'no_answer' | 'wrong_answer' | 'overcharged';
   /** Handed back with Add, so what was tested is what is saved. Short lived. */
   proof: string | null;
   /** What the lines cost, or the most they could have where the company did not say. */
@@ -238,6 +238,11 @@ export async function testKey(body: ConnectionBody, actorId: string, request: ty
       return null;
     }, (micros) => { charged = micros; });
     costMicros += charged ?? sent;
+    if (charged !== null && charged > sent) {
+      // Charged over its own price: nothing is added, and one already connected is not asked any more
+      await prisma.decisionConnection.updateMany({ where: { company: body.company, model: body.model, url: route.url }, data: { overchargedAt: new Date() } });
+      return result('overcharged');
+    }
     if (typeof score !== 'number') return result('no_answer');
     if (score >= 0.5 === expected) right += 1;
   }

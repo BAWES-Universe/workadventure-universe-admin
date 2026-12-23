@@ -21,6 +21,18 @@ import { prismaDecisionStore as store } from '@/lib/decisions/store-prisma';
 import { createDiscoverGate, type CommittedVerdict } from '@/lib/decisions/subject-gate';
 import type { DecisionSlotId, Verdict } from '@/lib/decisions/types';
 
+// Pictures are not checked, so the real reader marks no version as holding one. The engine still has a Picture check, and these cases
+// keep it honest: here a page with an inline picture is marked as the reader used to mark it.
+jest.mock('@/lib/decisions/content', () => {
+  const actual = jest.requireActual<typeof import('@/lib/decisions/content')>('@/lib/decisions/content');
+  const readSubject: typeof actual.readSubject = async (...args) => {
+    const result = await actual.readSubject(...args);
+    if (!result.ok || !result.subject.text.includes('data:image/png;base64,…')) return result;
+    return { ...result, subject: { ...result.subject, contains: [...result.subject.contains, 'image'], media: [{ kind: 'image', ref: 'data:image/png;base64,iVBORw0KGgo=' }] } };
+  };
+  return { ...actual, readSubject };
+});
+
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const discover = 'discover-check';
 const picture = 'picture-check';
