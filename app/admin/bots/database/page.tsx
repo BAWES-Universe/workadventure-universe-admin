@@ -286,8 +286,8 @@ export default function BotDatabasePage() {
     <div className="grid min-w-0 gap-6">
       <PageHeader
         kind="bot"
-        title="Bot database"
-        context={<span>How much each bot table holds, and cleanup.</span>}
+        title="Brick database"
+        context={<span>How much each Brick table holds, and cleanup.</span>}
         stats={
           stats ? (
             <Figures>
@@ -456,10 +456,10 @@ export default function BotDatabasePage() {
                     <SelectContent>
                       <SelectItem value="deleteAll">Delete all (start fresh)</SelectItem>
                       <SelectItem value="olderThanDays">Delete older than X days</SelectItem>
-                      {cleanupType === 'metrics' && <SelectItem value="maxRows">Keep last N rows per bot</SelectItem>}
+                      {cleanupType === 'metrics' && <SelectItem value="maxRows">Keep last N rows per Brick</SelectItem>}
                       {cleanupType === 'conversations' && (
                         <>
-                          <SelectItem value="maxPerBot">Keep last N per bot</SelectItem>
+                          <SelectItem value="maxPerBot">Keep last N per Brick</SelectItem>
                           <SelectItem value="maxTotal">Keep last N total</SelectItem>
                         </>
                       )}
@@ -483,7 +483,7 @@ export default function BotDatabasePage() {
 
                 {cleanupOptions.strategy === 'maxPerBot' && (
                   <div className="space-y-2">
-                    <Label htmlFor="maxPerBot">Keep the last N per bot</Label>
+                    <Label htmlFor="maxPerBot">Keep the last N per Brick</Label>
                     <Input
                       className="h-11"
                       id="maxPerBot"
@@ -511,7 +511,7 @@ export default function BotDatabasePage() {
 
                 {cleanupOptions.strategy === 'maxRows' && (
                   <div className="space-y-2">
-                    <Label htmlFor="maxRows">Keep the last N rows per bot</Label>
+                    <Label htmlFor="maxRows">Keep the last N rows per Brick</Label>
                     <Input
                       className="h-11"
                       id="maxRows"
@@ -578,7 +578,7 @@ export default function BotDatabasePage() {
                       )}
                       {cleanupPreview.willDelete?.botsAffected && (
                         <p>
-                          <strong>Bots affected:</strong> {cleanupPreview.willDelete.botsAffected}
+                          <strong>Bricks affected:</strong> {cleanupPreview.willDelete.botsAffected}
                         </p>
                       )}
                     </>

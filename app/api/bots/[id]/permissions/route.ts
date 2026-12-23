@@ -24,17 +24,17 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     if (brick) {
       if (brick.response) return brick.response;
       const own = await readBrickSettings(id);
-      return own ? json(request, own) : json(request, { error: 'Bot not found' }, 404);
+      return own ? json(request, own) : json(request, { error: 'Brick not found' }, 404);
     }
     const auth = await authorizeBotManager(request, id, { adminTokenReads: true });
     if (auth.response) return auth.response;
     const settings = await readBotSettings(id);
-    if (!settings) return json(request, { error: 'Bot not found' }, 404);
+    if (!settings) return json(request, { error: 'Brick not found' }, 404);
     return json(request, settings);
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-permissions' } });
     console.error('Error reading bot permissions:', error);
-    return json(request, { error: 'Failed to read bot permissions' }, 500);
+    return json(request, { error: 'Failed to read Brick permissions' }, 500);
   }
 }
 
@@ -60,17 +60,17 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if (brick) {
       await saveBotSettings(id, parsed.data);
       const own = await readBrickSettings(id);
-      return own ? json(request, own) : json(request, { error: 'Bot not found' }, 404);
+      return own ? json(request, own) : json(request, { error: 'Brick not found' }, 404);
     }
 
     await saveBotSettings(id, parsed.data);
     const settings = await readBotSettings(id);
-    if (!settings) return json(request, { error: 'Bot not found' }, 404);
+    if (!settings) return json(request, { error: 'Brick not found' }, 404);
     return json(request, settings);
   } catch (error) {
     if (error instanceof BotSettingsError) return json(request, { error: error.message }, error.status);
     Sentry.captureException(error, { tags: { area: 'bot-permissions' } });
     console.error('Error saving bot permissions:', error);
-    return json(request, { error: 'Failed to save bot permissions' }, 500);
+    return json(request, { error: 'Failed to save Brick permissions' }, 500);
   }
 }

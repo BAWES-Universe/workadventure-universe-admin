@@ -76,7 +76,7 @@ describe('DELETE /api/bots/:id', () => {
     const response = await DELETE(request(), params);
 
     expect(response.status).toBe(404);
-    await expect(response.json()).resolves.toEqual({ error: 'Bot not found' });
+    await expect(response.json()).resolves.toEqual({ error: 'Brick not found' });
     expect(syncToolSignInNotices).not.toHaveBeenCalled();
   });
 

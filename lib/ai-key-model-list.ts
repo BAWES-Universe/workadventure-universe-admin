@@ -171,7 +171,7 @@ export function allowedModels(list: string[], lend: string[] | null): string[] {
 export const canCallTools = (facts: { tools?: boolean } | undefined): boolean => facts?.tools !== false;
 
 /** The words for a model that can't be used because it calls no tools. */
-export const noToolsWords = (model: string) => `${model} can’t use tools, which bots need.`;
+export const noToolsWords = (model: string) => `${model} can’t use tools, which Bricks need.`;
 
 /** A list of models with the ones the provider says call no tools left out, and their facts kept to the ones left. */
 export function toolModels<T extends { tools?: boolean }>(models: string[], facts: Record<string, T>): { models: string[]; facts: Record<string, T> } {
