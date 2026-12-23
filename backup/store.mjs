@@ -47,12 +47,21 @@ export async function keepFolder(host, copy, path) {
   return { files: summary?.total_files_processed, bytes: summary?.total_bytes_processed };
 }
 
+/**
+ * Notes that the good copy made at `takenAt` turned out partial. A locked destination lets nothing be removed or
+ * renamed, so the copy stays and this note beside it keeps it from counting.
+ */
+export const setAside = (host, kind, name, takenAt) =>
+  restic(['backup', '--json', '--host', host, '--tag', `aside-${kind},name-${name}`, '--time', stamp(takenAt), '--stdin', '--stdin-filename', `${name}.aside`], { input: takenAt });
+
 /** Oldest first. `state` left out means good and held alike. */
 export async function snapshots(host, kind, name, state) {
-  const tags = [kind, `name-${name}`, ...(state ? [state] : [])].join(',');
-  const list = JSON.parse(await restic(['snapshots', '--json', '--host', host, '--tag', tags])) ?? [];
+  const tagged = async (tags) => JSON.parse(await restic(['snapshots', '--json', '--host', host, '--tag', tags])) ?? [];
+  const list = await tagged(`${kind},name-${name}`);
+  const aside = new Set(kind === 'dir' ? (await tagged(`aside-${kind},name-${name}`)).map((s) => s.time) : []);
   return list
-    .map((s) => ({ ...s, state: s.tags.includes('good') ? 'good' : 'held', count: Number(s.tags.find((tag) => tag.startsWith('count-'))?.slice(6)) }))
+    .map((s) => ({ ...s, state: s.tags.includes('good') && !aside.has(s.time) ? 'good' : 'held', count: Number(s.tags.find((tag) => tag.startsWith('count-'))?.slice(6)) }))
+    .filter((s) => !state || s.state === state)
     .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
 }
 
@@ -82,6 +91,7 @@ export async function prune(host, settings, sources, env, now = new Date()) {
     for (const kind of KINDS[source.kind]) {
       await forget(`${kind},name-${source.name},good`, kind.startsWith('keys') ? ['--keep-hourly', '48', ...keep] : keep);
       await forget(`${kind},name-${source.name},held`, aside);
+      if (kind === 'dir') await forget(`aside-${kind},name-${source.name}`, ['--keep-last', '1', '--keep-within', `${keptDays(settings)}d`]);
     }
     if (source.kind === 'bucket') await ageReplaced(host, source.name, env, new Date(now.getTime() - keptDays(settings) * 86_400_000));
   }

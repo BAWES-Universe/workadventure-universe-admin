@@ -45,7 +45,8 @@ Two volumes:
 - `/state` must last: it remembers the last run and that the copies exist.
 - `/work` holds readable copies while a run is going. It **must** be a volume of its own with a size limit, one that
   does not outlive the container. The job refuses to run when `/work` is on the system's disk, because a large dump
-  could fill that and stop the live databases. It needs room for the dump twice and for the database restored from
+  could fill that and stop the live databases. It tells the two apart by their sizes, so make it a different size from
+  the system's disk. It needs room for the dump twice and for the database restored from
   it, which can be many times the size Postgres reports when large text compresses well. Two ways to make one:
 
 ```sh
@@ -66,7 +67,8 @@ fail its test and be reported.
 - **A copy is good only once proven.** A database copy counts after it has been restored and every table counted.
 - **Held copies.** A source that suddenly has nothing, or far less, is reported and held. Its older good copies and
   lists stay, nothing is removed for it, and a bucket's copy only gains files. It clears when the source recovers, or
-  when an admin accepts it (`PATCH /api/admin/backups {"acceptDrops": true}`, with `seenAt` to cover only what a page had shown). Accepting covers what was held at that
+  when an admin accepts it (`PATCH /api/admin/backups {"acceptDrops": true}`, with `seenAt`, the latest `at` among all the held
+  items a page had shown, to cover no more than that). Accepting covers what was held at that
   moment only; a later fall is held again.
 - **Retention.** Old copies are removed only for sources with nothing wrong that night, never the newest good one.
 - **Schema changes.** The job gives way as soon as anything waits for a lock it holds, and tries again later.

@@ -133,10 +133,10 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
     };
     const node = (args, extra, base = env) => run('node', args, { env: { ...base, ...extra } });
     const script = (code, extra, base) => node(['--input-type=module', '-e', code], extra, base);
-    const listAgain = () =>
+    const listAgain = (base) =>
       script(`import { readConfig, DEFAULT_SETTINGS } from '${app}/config.mjs'; import { exportDeletions } from '${app}/run.mjs';
         import { settings } from '${app}/report.mjs';
-        const config = readConfig(); console.log(JSON.stringify(await exportDeletions(config, (await settings(config, '${dir}/state/settings.json')) ?? DEFAULT_SETTINGS)));`).then((out) => JSON.parse(out.trim().split('\n').at(-1)));
+        const config = readConfig(); console.log(JSON.stringify(await exportDeletions(config, (await settings(config, '${dir}/state/settings.json')) ?? DEFAULT_SETTINGS)));`, {}, base).then((out) => JSON.parse(out.trim().split('\n').at(-1)));
     const backupOnce = async (extra, base) => {
       await node([join(app, 'main.mjs'), 'once'], extra, base).catch(() => {});
       return reports.at(-1);
@@ -324,6 +324,8 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       const report = await backupOnce();
       assert.equal(item(report, 'dir', 'app').held, true);
       assert.equal(item(report, 'bucket', 'uploads').held, true);
+      // Accepting up to the bucket's own time covers the list it is judged on
+      assert.equal(item(report, 'bucket', 'uploads').at, report.items.find((i) => i.of === 'bucket' && i.name === 'uploads').at);
       await restore(['dir', 'app', join(dir, 'maps-after')]);
       assert.ok((await files(join(dir, 'maps-after'))).length >= 12);
       await restore(['bucket', 'uploads', join(dir, 'uploads-after')]);
@@ -343,6 +345,12 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.deepEqual(await files(join(dir, 'theirs-back')), ['theirs.jpg']);
       await restore(['bucket', 'uploads', join(dir, 'ours-back')]);
       assert.ok((await files(join(dir, 'ours-back'))).includes('upload-11'));
+      // A file added since the nightly copy is on the hourly list but in no copy: a warning, not a failed restore
+      await put(join(other, 'later.jpg'), 'later');
+      await listAgain(own);
+      assert.match(await restore(['bucket', 'uploads', join(dir, 'theirs-later')], {}, own), /WARNING: 1 listed files/);
+      assert.deepEqual(await files(join(dir, 'theirs-later')), ['theirs.jpg']);
+      await rm(join(other, 'later.jpg'));
       // Nothing is where a wrong destination points: that is a failed restore, not an empty success
       await assert.rejects(restore(['bucket', 'uploads', join(dir, 'theirs-none')], { BACKUP_FILES_DEST: join(dir, 'wrong') }, own));
     });
@@ -369,12 +377,21 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       const bin = await mkdtemp('/tmp/job-test-bin-');
       t.after(() => rm(bin, { recursive: true, force: true }));
       // restic ends with 3 when it could not read everything; as root a test cannot make a file unreadable
-      await writeFile(join(bin, 'restic'), '#!/bin/sh\nfor a in "$@"; do [ "$a" = "$PARTIAL" ] && { "$REAL" "$@"; exit 3; }; done\nexec "$REAL" "$@"\n', { mode: 0o755 });
+      const fake = [
+        '#!/bin/sh',
+        'for a in "$@"; do [ "$a" = "$PARTIAL" ] && folder=1; case "$a" in *,"$PASS",*) pass=1;; esac; done',
+        '[ "$folder$pass" = 11 ] && { "$REAL" "$@"; exit 3; }',
+        'exec "$REAL" "$@"',
+      ];
+      await writeFile(join(bin, 'restic'), `${fake.join('\n')}\n`, { mode: 0o755 });
       const REAL = (await run('sh', ['-c', 'command -v restic'])).trim();
-      const own = { ...common, BACKUP_NAME: 'partial', BACKUP_DIR_X: maps, BACKUP_STATE_DIR: join(dir, 'state-partial'), RESTIC_REPOSITORY: join(dir, 'repository-partial') };
-      const report = await backupOnce({ PATH: `${bin}:${process.env.PATH}`, PARTIAL: maps, REAL }, own);
-      assert.equal(item(report, 'dir', 'x').ok, false);
-      await assert.rejects(restore(['dir', 'x', join(dir, 'partial-back')], {}, own));
+      // Failing on the first read, and only on the second
+      for (const PASS of ['held', 'good']) {
+        const own = { ...common, BACKUP_NAME: `partial-${PASS}`, BACKUP_DIR_X: maps, BACKUP_STATE_DIR: join(dir, `state-partial-${PASS}`), RESTIC_REPOSITORY: join(dir, `repository-partial-${PASS}`) };
+        const report = await backupOnce({ PATH: `${bin}:${process.env.PATH}`, PARTIAL: maps, PASS, REAL }, own);
+        assert.equal(item(report, 'dir', 'x').ok, false);
+        await assert.rejects(restore(['dir', 'x', join(dir, `partial-back-${PASS}`)], {}, own));
+      }
     });
 
     await t.test('a file name with a line break restores like any other', async () => {
