@@ -155,7 +155,7 @@ export default function AiProvidersPage() {
         title="Universe AI"
         context={
           <span className="text-sm text-muted-foreground">
-            What bots run on unless their maker lends a key. People see one choice, Universe AI: it uses the default below.
+            What Bricks run on unless their maker lends a key. People see one choice, Universe AI: it uses the default below.
           </span>
         }
         actions={
@@ -203,7 +203,7 @@ export default function AiProvidersPage() {
           <EmptyCard
             kind="provider"
             title="No AI providers yet."
-            text="Add one so bots have a model to talk through."
+            text="Add one so Bricks have a model to talk through."
             href="/admin/ai-providers/new"
             action="New text provider"
           />
@@ -282,9 +282,9 @@ export default function AiProvidersPage() {
       >
         <p className="text-sm text-muted-foreground">
           {onUniverseAi > 0
-            ? `The ${count(onUniverseAi, 'bot')} on Universe AI switch to it on their next reply.`
-            : 'Bots on Universe AI switch to it on their next reply.'}{' '}
-          {pinned > 0 ? `The ${count(pinned, 'bot')} pinned to a provider` : 'Bots pinned to a provider'} keep theirs, and so do bots on
+            ? `The ${count(onUniverseAi, 'Brick')} on Universe AI switch to it on their next reply.`
+            : 'Bricks on Universe AI switch to it on their next reply.'}{' '}
+          {pinned > 0 ? `The ${count(pinned, 'Brick')} pinned to a provider` : 'Bricks pinned to a provider'} keep theirs, and so do Bricks on
           their makers’ keys.
         </p>
         {failure && (
@@ -309,7 +309,7 @@ export default function AiProvidersPage() {
 function botsLine(provider: AiProvider): string | null {
   const bots = (provider.pinnedBots ?? 0) + (provider.universeAiBots ?? 0);
   if (bots === 0) return null;
-  return `${count(bots, 'bot')}${provider.isDefault ? '' : ' pinned'}`;
+  return `${count(bots, 'Brick')}${provider.isDefault ? '' : ' pinned'}`;
 }
 
 /** Which provider Universe AI runs on: a neutral outline pill (the standard keeps gradient for "on" and violet for "picked"). */

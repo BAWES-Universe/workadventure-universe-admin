@@ -26,7 +26,7 @@ const UNIVERSE_AI = 'universe-ai';
  * Several Bricks each have their own run (and may be on different models), so no one count is told for them: "Replies for A and B keep being refused."
  */
 export function refusingText(key: Pick<AiKeySummary, 'refusedReplies' | 'bricks'>): string {
-  if (key.bricks.length === 0) return `The model refused the last ${Math.min(key.refusedReplies, 99)} replies. Nothing moves by itself: pick another model for the bots on this key.`;
+  if (key.bricks.length === 0) return `The model refused the last ${Math.min(key.refusedReplies, 99)} replies. Nothing moves by itself: pick another model for the Bricks on this key.`;
   if (key.bricks.length === 1) return `The model refused the last ${Math.min(key.refusedReplies, 99)} replies. Pick another model, or let this Brick use Universe AI. Nothing moves unless you press.`;
   return `Replies for ${names(key.bricks.map((brick) => brick.name))} keep being refused. Pick another model for each, or let any of them use Universe AI. Nothing moves unless you press.`;
 }

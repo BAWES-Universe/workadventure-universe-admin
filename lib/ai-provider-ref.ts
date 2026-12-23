@@ -100,7 +100,7 @@ export async function checkBotModel(
         select: { providerId: true, ownerId: true, endpoint: true, apiKeyEncrypted: true, settings: true, model: true },
       })
     : null;
-  if (!key || !key.ownerId) return 'A model can be picked only for a bot on your own AI key.';
+  if (!key || !key.ownerId) return 'A model can be picked only for a Brick on your own AI key.';
   if (!context.actorId || key.ownerId !== context.actorId) return ONLY_OWNER_PICKS_MODEL;
   const verdict = await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot: botOf(context) });
   if (!verdict.ok) return KEY_FOR_BOT_TEXT[verdict.reason];

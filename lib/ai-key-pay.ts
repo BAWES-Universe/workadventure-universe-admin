@@ -55,8 +55,8 @@ export async function checkKeyForBot(input: { keyId: string; keyOwnerId: string 
 /** What to tell the person saving a bot when its key can't run it, in plain words. */
 export const KEY_FOR_BOT_TEXT: Record<Exclude<KeyForBot, { ok: true }>['reason'], string> = {
   'no-owner': 'This key isn’t there anymore.',
-  'not-lent': 'That key isn’t lent to this bot’s universe. Lend it from AI keys first.',
-  'no-access': 'You need Manage bots here to run this bot on your key.',
+  'not-lent': 'That key isn’t lent to this Brick’s universe. Lend it from AI keys first.',
+  'no-access': 'You need Manage Bricks here to run this Brick on your key.',
   'no-room': 'That room isn’t there.',
 };
 

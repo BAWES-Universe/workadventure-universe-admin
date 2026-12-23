@@ -62,7 +62,7 @@ export const KIND_LABEL: Record<Kind, string> = {
   template: 'Template',
   category: 'Category',
   map: 'Map',
-  bot: 'Bot',
+  bot: 'Brick',
   provider: 'AI provider',
   avatar: 'Avatar set',
   role: 'Role',

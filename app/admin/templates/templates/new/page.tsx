@@ -3,6 +3,7 @@
 import { useState, useEffect, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
+import type { ZodIssue } from 'zod';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -172,7 +173,7 @@ function NewTemplatePageContent() {
         if (data.message) {
           errorMessage = `${errorMessage}: ${data.message}`;
         } else if (data.details && Array.isArray(data.details)) {
-          const details = data.details.map((issue: any) => 
+          const details = data.details.map((issue: ZodIssue) =>
             `${issue.path.join('.')}: ${issue.message}`
           ).join(', ');
           errorMessage = `${errorMessage} (${details})`;

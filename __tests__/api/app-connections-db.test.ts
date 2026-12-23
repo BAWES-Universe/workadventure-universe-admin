@@ -29,6 +29,7 @@ import {
   listConnections,
   markConnectionReconnected,
   newSignInNonce,
+  readConnection,
   removeGrant,
   takeSignInNonce,
   WITH_CONNECTION,
@@ -127,6 +128,35 @@ run('apps a person connects once, in a real database', () => {
       else process.env[key] = value;
     }
     await prisma.$disconnect();
+  });
+
+  /* ------------------------------ logos ------------------------------ */
+
+  it('sends each App from the list with its own logo address, and none for one added by its link, even under a listed name', async () => {
+    const listed = (key: string, logoUrl: string | null) =>
+      prisma.providerApp.create({ data: { key, name: key, nameKey: key, slugKey: key, blurb: '', categories: [], groups: [], connect: 'signIn', authSchemes: [], providerOrder: 0, logoUrl } });
+    const added = [] as string[];
+    if (!(await prisma.providerApp.findUnique({ where: { key: 'github' } }))) {
+      await listed('github', 'https://logos.composio.dev/api/github');
+      added.push('github');
+    }
+    const ready = `logo${tag}`;
+    const bare = `bare${tag}`;
+    await listed(ready, 'https://logos.composio.dev/api/x');
+    await listed(bare, null);
+    added.push(ready, bare);
+    try {
+      const base = { serverUrl: LINK, authType: 'none' as const, authConfig: null };
+      await createConnection(sara, { ...base, name: 'Ready', source: 'ready_made', providerToolkit: ready, connectKind: 'none' });
+      await createConnection(sara, { ...base, name: 'No picture', source: 'ready_made', providerToolkit: bare, connectKind: 'none' });
+      await createConnection(sara, { ...base, name: 'GitHub', source: 'github', catalogKey: '@github' });
+      await createConnection(sara, { ...base, name: ready, source: 'link' });
+      const views = await listConnections(sara);
+      expect(views.map((view) => view.logo)).toEqual([`/api/me/apps/logo/${ready}`, null, '/api/me/apps/logo/github', null]);
+      expect((await readConnection(views[0].id, sara))?.logo).toBe(`/api/me/apps/logo/${ready}`);
+    } finally {
+      await prisma.providerApp.deleteMany({ where: { key: { in: added } } });
+    }
   });
 
   /* ------------------------------ grants ------------------------------ */
