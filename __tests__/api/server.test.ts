@@ -118,6 +118,14 @@ describe('what a backup is shown as', () => {
     expect(backupCard(source({ full, deletions: broke }), NOW, at(5))).toMatchObject({ state: 'failed', accepted: false, problem: { code: 'deletion_list' } });
   });
 
+  it('goes by when a held copy was taken, so a retry that carries it on stays accepted', () => {
+    const copy = item({ ok: false, held: true, at: at(10), error: 'held, far less than before: 48200 then, 310 now' });
+    const retried = { startedAt: at(1), finishedAt: at(1), ok: false, items: [copy] };
+    expect(backupCard(source({ full: retried }), NOW, at(5))).toMatchObject({ state: 'held', accepted: true, heldAt: at(10) });
+    // One taken after the accept is asked about again
+    expect(backupCard(source({ full: { ...retried, items: [{ ...copy, at: at(2) }] } }), NOW, at(5)).accepted).toBe(false);
+  });
+
   it('shows the smaller number when a later list found even less than the nightly copy', () => {
     const copy = item({ kind: 'bucket', name: 'uploads', ok: false, held: true, error: 'held, far less than before: 1000 then, 400 now' });
     const list = item({ kind: 'deletions', of: 'bucket', name: 'uploads', ok: false, held: true, error: 'held, far less than before: 1000 then, 0 now' });

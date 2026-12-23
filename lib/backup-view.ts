@@ -96,9 +96,9 @@ function firstProblem(items: BackupItem[]): BackupProblem {
  * Everything held by the latest runs (the older first), once for each source. A copy says more than its list, unless a later list found
  * even less: accepting covers that too, so that is the number to show.
  */
-function heldIn(runs: BackupRun[]): { things: HeldThing[]; reportedAt: string | null } {
+function heldIn(runs: BackupRun[]): { things: HeldThing[]; takenAt: string | null } {
   const found = new Map<string, { thing: HeldThing; run: BackupRun }>();
-  let reportedAt: string | null = null;
+  let takenAt: string | null = null;
   for (const run of runs) {
     for (const item of run.items.filter((one) => !one.ok && one.held)) {
       const key = `${item.of ?? item.kind}:${item.name}`;
@@ -106,10 +106,12 @@ function heldIn(runs: BackupRun[]): { things: HeldThing[]; reportedAt: string | 
       const seen = found.get(key);
       const lower = !!seen && seen.run !== run && thing.now !== undefined && seen.thing.now !== undefined && thing.now < seen.thing.now;
       if (!seen || lower || COPIED.includes(item.kind)) found.set(key, { thing, run });
-      if (!reportedAt || run.finishedAt > reportedAt) reportedAt = run.finishedAt;
+      // The copy's own time, which a retry carries on unchanged; a report that names none is as old as its run
+      const at = item.at ?? run.finishedAt;
+      if (!takenAt || Date.parse(at) > Date.parse(takenAt)) takenAt = at;
     }
   }
-  return { things: [...found.values()].map((one) => one.thing), reportedAt };
+  return { things: [...found.values()].map((one) => one.thing), takenAt };
 }
 
 export function backupCard(source: BackupSource, now: Date, acceptedAt?: string): BackupCard {
@@ -141,7 +143,7 @@ export function backupCard(source: BackupSource, now: Date, acceptedAt?: string)
   const held = heldIn([full, deletions && (!full || deletions.finishedAt > full.finishedAt) ? deletions : undefined].filter((run): run is BackupRun => !!run));
   const lastTry = [full?.finishedAt, deletions?.finishedAt].filter((at): at is string => !!at);
   const heard = lastTry.some((at) => now.getTime() - Date.parse(at) <= HEARD);
-  const accepted = state === 'held' && !!held.reportedAt && !!acceptedAt && acceptedAt >= held.reportedAt;
+  const accepted = state === 'held' && !!held.takenAt && !!acceptedAt && Date.parse(acceptedAt) >= Date.parse(held.takenAt);
   // An accepted hold needs nothing more only while the job is there to clear it
   if (accepted && !heard) {
     state = 'late';
@@ -159,7 +161,7 @@ export function backupCard(source: BackupSource, now: Date, acceptedAt?: string)
     items: (full?.items ?? []).filter((item) => COPIED.includes(item.kind)).map(viewOf),
     held: held.things,
     accepted: accepted && heard,
-    heldAt: held.reportedAt,
+    heldAt: held.takenAt,
   };
 }
 

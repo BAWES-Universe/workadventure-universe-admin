@@ -81,7 +81,7 @@ export interface BackupCard {
   held: HeldThing[];
   /** Everything held here was accepted since it was reported: it clears at the next nightly backup. */
   accepted: boolean;
-  /** When what is held was last reported. Accepting covers up to here, and nothing reported after. */
+  /** When the newest thing held here was taken. Accepting covers up to here, and nothing taken after. */
   heldAt: string | null;
 }
 

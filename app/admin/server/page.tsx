@@ -159,7 +159,9 @@ function AcceptHeld({ view, ar, reading, close, accepted }: { view: ServerView; 
     setFailed(false);
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
-      const response = await authenticatedFetch('/api/admin/backups', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ acceptDrops: true }) });
+      // Only what is listed here: something taken after it has to be asked about on its own
+      const seenAt = cards.map((card) => card.heldAt).filter((at): at is string => !!at).sort().at(-1);
+      const response = await authenticatedFetch('/api/admin/backups', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ acceptDrops: true, seenAt }) });
       if (!response.ok) throw new Error('accept');
       accepted();
     } catch {
