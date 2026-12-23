@@ -73,6 +73,7 @@ describe('what a backup is shown as', () => {
     ['the copies that were here cannot be opened, and no new set is made in their place: x', 'run', 'The stored copies could not be opened.'],
     ['restic exited 1: could not connect', 'run', 'The place that keeps the copies didn’t answer.'],
     ['psql exited 2: could not connect', 'run', 'The backup stopped before it finished. No known cause was sent.'],
+    ['restic exited 1: sign-in refused', 'run', 'The backup did not finish: a sign-in was turned down.'],
     ['psql exited 2: could not connect', 'deletions', 'The hourly list of deleted items was not saved.'],
   ])('says what went wrong for %s', (error, kind, words) => {
     const card = failedWith([item({ kind, ok: false, error })]);
@@ -106,10 +107,23 @@ describe('what a backup is shown as', () => {
     const full = { startedAt: at(10), finishedAt: at(10), ok: false, items: [copy, list] };
     const card = backupCard(source({ full }), NOW);
     expect(card).toMatchObject({ state: 'held', accepted: false, held: [{ name: 'app', database: true, before: 48200, now: 310, unit: 'rows' }] });
-    expect(backupCard(source({ full }), NOW, at(5)).accepted).toBe(true);
+    const quiet = { startedAt: at(1), finishedAt: at(1), ok: true, items: [{ kind: 'deletions', name: 'app', ok: true }] };
+    expect(backupCard(source({ full, deletions: quiet }), NOW, at(5)).accepted).toBe(true);
     // Held again by a run after the accept: it has to be accepted again
     const deletions = { startedAt: at(1), finishedAt: at(1), ok: false, items: [list] };
-    expect(backupCard(source({ full, deletions }), NOW, at(5)).accepted).toBe(false);
+    expect(backupCard(source({ full, deletions }), NOW, at(5))).toMatchObject({ accepted: false, heldAt: at(1) });
+    // Silence since, or a list that really failed since, is not hidden by the accept
+    expect(backupCard(source({ full }), NOW, at(5))).toMatchObject({ state: 'late', accepted: false, problem: { code: 'silent' } });
+    const broke = { ...deletions, items: [{ kind: 'deletions', name: 'app', ok: false, error: 'psql exited 2: could not connect' }] };
+    expect(backupCard(source({ full, deletions: broke }), NOW, at(5))).toMatchObject({ state: 'failed', accepted: false, problem: { code: 'deletion_list' } });
+  });
+
+  it('shows the smaller number when a later list found even less than the nightly copy', () => {
+    const copy = item({ kind: 'bucket', name: 'uploads', ok: false, held: true, error: 'held, far less than before: 1000 then, 400 now' });
+    const list = item({ kind: 'deletions', of: 'bucket', name: 'uploads', ok: false, held: true, error: 'held, far less than before: 1000 then, 0 now' });
+    const full = { startedAt: at(10), finishedAt: at(10), ok: false, items: [copy] };
+    const deletions = { startedAt: at(1), finishedAt: at(1), ok: false, items: [list] };
+    expect(backupCard(source({ full, deletions }), NOW).held).toEqual([{ name: 'uploads', database: false, before: 1000, now: 0, unit: 'files' }]);
   });
 
   it('is failed when the hourly list failed after the last full run, and not when a later full run took the lists', () => {

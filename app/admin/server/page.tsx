@@ -113,7 +113,7 @@ function Backup({ card, ar, accept }: { card: BackupCard; ar: boolean; accept: (
           {line(say('Last good backup', 'آخر نسخة سليمة'), card.lastGoodAt ? whenWords(card.lastGoodAt, ar) : say('none yet', 'لا توجد بعد'))}
         </>
       )}
-      {card.held.length > 0 &&
+      {card.held.length > 0 && card.state !== 'late' &&
         (card.accepted ? (
           <p className={shared.note} data-testid="server-accepted">{say('Accepted. It clears at the next nightly backup.', 'تم القبول. يزول عند النسخة الليلية التالية.')}</p>
         ) : (
@@ -146,14 +146,15 @@ const RUN: FieldWords[] = [
 const FIELDS = [...KEPT, ...RUN];
 
 /** Says what accepting does before it is done: it covers everything held on every server, and ends in copies being removed. */
-function AcceptHeld({ view, ar, close, accepted }: { view: ServerView; ar: boolean; close: () => void; accepted: () => void }) {
+/** `reading`: what is held is being read again, so nothing can be accepted yet. */
+function AcceptHeld({ view, ar, reading, close, accepted }: { view: ServerView; ar: boolean; reading: boolean; close: () => void; accepted: () => void }) {
   const say = (en: string, arabic: string) => (ar ? arabic : en);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const cards = view.backups.filter((card) => card.held.length > 0 && !card.accepted);
 
   const accept = async () => {
-    if (busy) return;
+    if (busy || reading) return;
     setBusy(true);
     setFailed(false);
     try {
@@ -204,7 +205,7 @@ function AcceptHeld({ view, ar, close, accepted }: { view: ServerView; ar: boole
         <p className={`${styles.text} font-semibold`}>{say('Once the older copies are gone, this cannot be undone.', 'بعد حذف النسخ الأقدم لا يمكن التراجع.')}</p>
         {failed && <p role="alert">{say('Couldn’t accept it. Try again.', 'تعذر القبول. حاول مجددًا.')}</p>}
         <div className={shared.btns}>
-          <button type="button" disabled={busy || cards.length === 0} className={`${shared.tab} ${shared.go}`} data-testid="server-accept-yes" onClick={() => void accept()}>{say('Yes, accept it', 'نعم، اقبله')}</button>
+          <button type="button" disabled={busy || reading || cards.length === 0} className={`${shared.tab} ${shared.go}`} data-testid="server-accept-yes" onClick={() => void accept()}>{say('Yes, accept it', 'نعم، اقبله')}</button>
           <button type="button" className={shared.tab} onClick={close}>{say('Cancel', 'إلغاء')}</button>
         </div>
       </div>
@@ -299,7 +300,7 @@ export default function ServerPage() {
   const [view, setView] = useState<ServerView | null>(null);
   const [failed, setFailed] = useState(false);
   const [changing, setChanging] = useState(false);
-  const [accepting, setAccepting] = useState(false);
+  const [accepting, setAccepting] = useState<'no' | 'reading' | 'ready'>('no');
   const latest = useRef(0);
 
   const load = useCallback(async () => {
@@ -350,8 +351,8 @@ export default function ServerPage() {
                   ar={ar}
                   accept={() => {
                     // Read again, so the question lists what is held at this moment
-                    void load();
-                    setAccepting(true);
+                    setAccepting('reading');
+                    void load().then(() => setAccepting((now) => (now === 'reading' ? 'ready' : now)));
                   }}
                 />
               ))}
@@ -404,13 +405,14 @@ export default function ServerPage() {
               </section>
             </div>
           </div>
-          {accepting && (
+          {accepting !== 'no' && (
             <AcceptHeld
               view={view}
               ar={ar}
-              close={() => setAccepting(false)}
+              reading={accepting === 'reading'}
+              close={() => setAccepting('no')}
               accepted={() => {
-                setAccepting(false);
+                setAccepting('no');
                 void load();
               }}
             />

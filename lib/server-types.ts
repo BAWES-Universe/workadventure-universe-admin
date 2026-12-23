@@ -19,6 +19,8 @@ export type BackupProblemCode =
   | 'version'
   | 'busy'
   | 'stepped_aside'
+  /** Nothing from the job since a hold was accepted. */
+  | 'silent'
   | 'cannot_open'
   /** Far less than before: the older copies are kept until it recovers or is accepted. */
   | 'held'
@@ -79,6 +81,8 @@ export interface BackupCard {
   held: HeldThing[];
   /** Everything held here was accepted since it was reported: it clears at the next nightly backup. */
   accepted: boolean;
+  /** When what is held was last reported. Accepting covers up to here, and nothing reported after. */
+  heldAt: string | null;
 }
 
 export type ServiceName = 'game' | 'rooms' | 'maps';

@@ -67,6 +67,8 @@ export function backupSentence({ code, item, days = 0, hours = 0, before, now, u
       const counts = before === undefined || now === undefined || !unit ? '' : ar ? ` (كان ${before} ${UNITS[unit]} وصار ${now})` : ` (${before.toLocaleString('en-US')} ${unit} then, ${now.toLocaleString('en-US')} now)`;
       return say(`${the} suddenly has far less than before${counts}. Its older copies are kept.`, `${thing ?? 'جزء'} صار أقل بكثير من قبل فجأة${counts}. النسخ الأقدم محفوظة.`);
     }
+    case 'silent':
+      return say('Nothing has been heard from this backup since it was accepted.', 'لم يصل شيء من هذا النسخ منذ القبول.');
     case 'quiet':
       return say(`No backup for ${days} ${days === 1 ? 'day' : 'days'}, and no reason was sent.`, `لا نسخة احتياطية منذ ${daysAr(days)}، ولم يُرسل سبب.`);
     case 'never':

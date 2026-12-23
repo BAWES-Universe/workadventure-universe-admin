@@ -42,7 +42,7 @@ function namedCause(error: string): BackupProblemCode | null {
 }
 
 /** Causes that are about the copies or the place that keeps them, whichever step met them. */
-const OF_THE_STORE: BackupProblemCode[] = ['password', 'store_unreachable', 'cannot_open', 'busy'];
+const OF_THE_STORE: BackupProblemCode[] = ['password', 'sign_in', 'no_permission', 'store_unreachable', 'cannot_open', 'busy'];
 
 function causeOf(item: BackupItem): BackupProblemCode {
   if (item.held) return 'held';
@@ -92,18 +92,24 @@ function firstProblem(items: BackupItem[]): BackupProblem {
   return { code, item: about, ...(code === 'held' ? heldCounts(item) : {}) };
 }
 
-/** Everything held by the latest runs, once for each source: a copy says more than its list. */
-function heldIn(runs: BackupRun[]): { things: HeldThing[]; reportedAt: string } {
-  const found = new Map<string, HeldThing>();
-  let reportedAt = '';
+/**
+ * Everything held by the latest runs (the older first), once for each source. A copy says more than its list, unless a later list found
+ * even less: accepting covers that too, so that is the number to show.
+ */
+function heldIn(runs: BackupRun[]): { things: HeldThing[]; reportedAt: string | null } {
+  const found = new Map<string, { thing: HeldThing; run: BackupRun }>();
+  let reportedAt: string | null = null;
   for (const run of runs) {
     for (const item of run.items.filter((one) => !one.ok && one.held)) {
       const key = `${item.of ?? item.kind}:${item.name}`;
-      if (!found.has(key) || COPIED.includes(item.kind)) found.set(key, { ...named(item), ...heldCounts(item) });
-      if (run.finishedAt > reportedAt) reportedAt = run.finishedAt;
+      const thing = { ...named(item), ...heldCounts(item) };
+      const seen = found.get(key);
+      const lower = !!seen && seen.run !== run && thing.now !== undefined && seen.thing.now !== undefined && thing.now < seen.thing.now;
+      if (!seen || lower || COPIED.includes(item.kind)) found.set(key, { thing, run });
+      if (!reportedAt || run.finishedAt > reportedAt) reportedAt = run.finishedAt;
     }
   }
-  return { things: [...found.values()], reportedAt };
+  return { things: [...found.values()].map((one) => one.thing), reportedAt };
 }
 
 export function backupCard(source: BackupSource, now: Date, acceptedAt?: string): BackupCard {
@@ -115,11 +121,15 @@ export function backupCard(source: BackupSource, now: Date, acceptedAt?: string)
   let state: BackupCard['state'] = 'ok';
   let problem: BackupProblem | null = null;
   if (fullFailed || listFailed) {
-    const items = fullFailed ? full.items : deletions!.items;
-    const bad = items.filter((item) => !item.ok);
+    // A later list that failed counts beside the nightly run: a hold must not hide it
+    const bad = [...(fullFailed ? full.items : []), ...(listFailed ? deletions!.items : [])].filter((item) => !item.ok);
     state = bad.length > 0 && bad.every((item) => item.held) ? 'held' : 'failed';
+    const nightly = fullFailed ? full.items.filter((item) => !item.ok) : [];
+    const listBroke = listFailed && deletions!.items.some((item) => !item.ok && !item.held);
     // Whatever failed in an hourly run, it is the list that was not saved: the nightly copy is its own matter
-    problem = fullFailed || state === 'held' ? firstProblem(items) : { code: 'deletion_list', item: null };
+    if (state === 'held') problem = firstProblem(bad);
+    else if (nightly.some((item) => !item.held) || (nightly.length > 0 && !listBroke)) problem = firstProblem(nightly);
+    else problem = { code: 'deletion_list', item: null };
   } else if (source.overdue) {
     state = 'late';
     problem = source.lastGoodFullAt ? { code: 'quiet', item: null, days: since(source.lastGoodFullAt, DAY) } : { code: 'never', item: null };
@@ -130,6 +140,13 @@ export function backupCard(source: BackupSource, now: Date, acceptedAt?: string)
   // An hourly run older than the last full one says nothing that run did not
   const held = heldIn([full, deletions && (!full || deletions.finishedAt > full.finishedAt) ? deletions : undefined].filter((run): run is BackupRun => !!run));
   const lastTry = [full?.finishedAt, deletions?.finishedAt].filter((at): at is string => !!at);
+  const heard = lastTry.some((at) => now.getTime() - Date.parse(at) <= HEARD);
+  const accepted = state === 'held' && !!held.reportedAt && !!acceptedAt && acceptedAt >= held.reportedAt;
+  // An accepted hold needs nothing more only while the job is there to clear it
+  if (accepted && !heard) {
+    state = 'late';
+    problem = { code: 'silent', item: null };
+  }
   const lastTryAt = (fullFailed ? full.finishedAt : lastTry.sort().at(-1)) ?? null;
   return {
     source: source.source,
@@ -137,11 +154,12 @@ export function backupCard(source: BackupSource, now: Date, acceptedAt?: string)
     problem,
     lastTryAt,
     // The job tries what failed again after a growing wait, unless it has stopped saying anything
-    retrying: state === 'failed' && lastTry.some((at) => now.getTime() - Date.parse(at) <= HEARD),
+    retrying: state === 'failed' && heard,
     lastGoodAt: source.lastGoodFullAt ?? null,
     items: (full?.items ?? []).filter((item) => COPIED.includes(item.kind)).map(viewOf),
     held: held.things,
-    accepted: held.things.length > 0 && !!acceptedAt && acceptedAt >= held.reportedAt,
+    accepted: accepted && heard,
+    heldAt: held.reportedAt,
   };
 }
 
