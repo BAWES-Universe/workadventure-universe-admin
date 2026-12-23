@@ -11,6 +11,8 @@ import { corsHeaders } from '@/lib/cors';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
 import { isDefaultBrick } from '@/lib/brick-default';
+import { claimBans } from '@/lib/account/bans';
+import { isLeaving } from '@/lib/account/leaving-check';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -78,7 +80,10 @@ async function getUserIdFromRequest(request: NextRequest): Promise<{ userId: str
             isGuest: false,
           },
         });
+        await claimBans(user);
       }
+      // Asked to be deleted (Orbit #509): nothing is done in their name
+      if (await isLeaving(user.id)) return { userId: null, isAdminToken: false, userEmail: null };
       
       return { userId: user.id, isAdminToken: false, userEmail: user.email };
     }

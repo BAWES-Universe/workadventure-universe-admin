@@ -130,7 +130,7 @@ export interface ItemView {
   setBy: 'you' | 'brick';
   revision: number;
   parentId: string | null;
-  pausedBy: 'owner' | 'brick_deleted' | 'goal' | 'template' | null;
+  pausedBy: 'owner' | 'brick_deleted' | 'goal' | 'template' | 'leaving' | null;
   result: string | null;
   doneAt: string | null;
   lastRunAt: string | null;

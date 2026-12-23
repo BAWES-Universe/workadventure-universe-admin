@@ -1,0 +1,308 @@
+import * as Sentry from '@sentry/nextjs';
+import { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { storedPlayerId } from '@/lib/player-id';
+import { addNotice } from '@/lib/notices';
+import { deleteBrick } from '@/lib/brick-delete';
+import { purgeBrick, sweepPurges } from '@/lib/brick-purge';
+import { BOT_FILES_DELETE_LOCK, deleteWithBotData } from '@/lib/bot-privacy';
+import { stopComputerWork, stopJobFor } from '@/lib/computer';
+import { retireFiles } from '@/lib/artifact-service';
+import { retireLibraryFiles } from '@/lib/library-service';
+import { clearOffered } from '@/lib/ownership-offer-ends';
+import { retireDiscoverOf } from '@/lib/discover';
+import { artifactFiles } from '@/lib/artifact-storage';
+import { eraseFactsOfPerson } from '@/lib/artifact-analytics/facts';
+import { personHash } from '@/lib/artifact-analytics/identity';
+import { ACCOUNT_DATA, GONE } from '@/lib/account/registry';
+import { accountCode, personOf, signInCode, type Person } from '@/lib/account/ids';
+import { sharedThings, type Paused } from '@/lib/account/leaving';
+import { queueCleanups, type Cleanup } from '@/lib/account/cleanup';
+import { accountStore } from '@/lib/account/file-store';
+
+/**
+ * Erasing an account once its days to change one's mind are over (Orbit #509).
+ *
+ * Every step can be run again: a step that fails, or has to wait, leaves the account to be picked up by a later sweep, which
+ * starts from the top. Who the person was (every id their rows are kept under) is written on the request before the first row
+ * goes, so a second run finds the same rows. From the first run on, "Keep my account" is over.
+ */
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** How long one run holds an account before another may try it. */
+const HOLD_MS = 30 * 60_000;
+const ACTIVE_JOBS = ['queued', 'running', 'waiting'];
+
+export type Erased = 'erased' | 'held' | 'waiting' | 'skipped' | 'failed';
+
+interface Progress extends Paused {
+  person?: Person;
+  /** Whether what has to be called outside has been written down. */
+  queued?: boolean;
+}
+
+type Delegate = { deleteMany: (args: Record<string, unknown>) => Promise<unknown>; updateMany: (args: Record<string, unknown>) => Promise<unknown> };
+const delegate = (model: string): Delegate => (prisma as unknown as Record<string, Delegate>)[model[0].toLowerCase() + model.slice(1)];
+
+export async function eraseAccount(userId: string, now: Date = new Date()): Promise<Erased> {
+  // Claimed by moving its next try on, so two Orbits never erase the same account at once
+  const claimed = await prisma.accountDeletion.updateMany({
+    where: { userId, dueAt: { lte: now }, OR: [{ nextTryAt: null }, { nextTryAt: { lte: now } }] },
+    data: { nextTryAt: new Date(now.getTime() + HOLD_MS), attempts: { increment: 1 } },
+  });
+  if (claimed.count !== 1) return 'skipped';
+  try {
+    return await run(userId, now);
+  } catch (error) {
+    const message = error instanceof Error ? error.message.slice(0, 200) : 'unknown';
+    Sentry.captureException(error, { tags: { area: 'account', step: 'erase' } });
+    console.error('[Account] An account could not be erased, will try again:', message);
+    await prisma.accountDeletion.updateMany({ where: { userId }, data: { lastError: message } });
+    return 'failed';
+  }
+}
+
+async function run(userId: string, now: Date): Promise<Erased> {
+  const request = await prisma.accountDeletion.findUnique({ where: { userId } });
+  if (!request) return 'skipped';
+  if (request.status === 'waiting') {
+    // Checked again at the final step: somebody can have joined something of theirs during the wait
+    const shared = await sharedThings(userId);
+    if (shared.length > 0) return hold(userId, shared.map((thing) => thing.name), now);
+    const started = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${userId} FOR UPDATE`;
+      return tx.accountDeletion.updateMany({ where: { userId, status: 'waiting', dueAt: { lte: now } }, data: { status: 'erasing' } });
+    });
+    if (started.count !== 1) return 'skipped';
+  }
+
+  const progress = request.paused as unknown as Progress;
+  if (!progress.person) {
+    const found = await personOf(userId);
+    if (!found) return 'skipped';
+    progress.person = found;
+    await prisma.accountDeletion.update({ where: { userId }, data: { paused: progress as unknown as Prisma.InputJsonValue } });
+  }
+  const person = progress.person;
+  if (!progress.queued) await queueOutside(userId, progress, now);
+
+  const waiting: string[] = [];
+  await stopComputers(userId, now);
+  await eraseBricks(userId, now, waiting);
+  await eraseUniverses(userId);
+  await eraseChatsAndMemory(person);
+  await eraseSharedNames(person, request.messages);
+  await eraseSentFiles(person);
+  await eraseArtifacts(userId, now);
+  await eraseResults(userId);
+  await anonymiseJobs(person, now, waiting);
+  if (waiting.length > 0) {
+    await prisma.accountDeletion.updateMany({ where: { userId }, data: { lastError: `waiting: ${[...new Set(waiting)].join(', ')}`, nextTryAt: new Date(now.getTime() + HOLD_MS) } });
+    return 'waiting';
+  }
+  await keepBans(person);
+  await eraseRows(person);
+
+  await prisma.$transaction(async (tx) => {
+    const code = accountCode(userId);
+    await queueCleanups(tx, code, [{ kind: 'erased-list', payload: { messages: request.messages } }], now);
+    await tx.erasedAccount.upsert({ where: { code }, create: { code, messages: request.messages, erasedAt: now }, update: { erasedAt: now } });
+    await tx.user.delete({ where: { id: userId } });
+  }, { timeout: 120_000 });
+  await retireFiles({ files: artifactFiles, now });
+  await retireLibraryFiles();
+  return 'erased';
+}
+
+/** Something of theirs is in use by others: nothing is erased, they can still keep the account and hand it on. */
+async function hold(userId: string, names: string[], now: Date): Promise<Erased> {
+  await prisma.accountDeletion.updateMany({ where: { userId, status: 'waiting' }, data: { dueAt: new Date(now.getTime() + DAY_MS), lastError: `shared: ${names.length}`, nextTryAt: null } });
+  await addNotice({
+    userId,
+    kind: 'account_held',
+    dedupeKey: `account-held:${now.toISOString().slice(0, 7)}`,
+    title: 'Your account is not deleted yet',
+    body: `Other people use ${names.join(', ')}. Keep your account, hand these on or delete them, then ask again.`,
+    href: '/admin/you',
+  });
+  Sentry.captureMessage('An account deletion is held because other people use something of it', { level: 'warning', tags: { area: 'account', step: 'hold' } });
+  return 'held';
+}
+
+/** What has to be taken back at other companies is written down before the rows that say what it is are deleted. */
+async function queueOutside(userId: string, progress: Progress, now: Date): Promise<void> {
+  const universes = (await prisma.universe.findMany({ where: { ownerId: userId }, select: { id: true } })).map((row) => row.id);
+  const [connections, servers] = await Promise.all([
+    prisma.appConnection.findMany({ where: { OR: [{ ownerId: userId }, { universeId: { in: universes } }] }, select: { source: true, authType: true, authConfig: true, providerAccountId: true } }),
+    // A sign-in saved on the Brick itself (the old custom-App form), not through a connection
+    prisma.botMcpServer.findMany({ where: { connectionId: null, bot: { ownerId: userId } }, select: { authType: true, authConfig: true } }),
+  ]);
+  const tasks: Cleanup[] = [];
+  for (const row of [...connections, ...servers.map((server) => ({ ...server, source: 'link', providerAccountId: null }))]) {
+    if (row.providerAccountId) tasks.push({ kind: 'app-account', payload: { providerAccountId: row.providerAccountId } });
+    if (!row.authConfig) continue;
+    if (row.source === 'github') tasks.push({ kind: 'github-signin', payload: { authConfig: row.authConfig } });
+    else if (row.authType === 'oauth') tasks.push({ kind: 'app-signin', payload: { authType: row.authType, authConfig: row.authConfig } });
+  }
+  tasks.push({ kind: 'posthog', payload: { distinctIds: [userId, personHash(userId)] } });
+  progress.queued = true;
+  await prisma.$transaction(async (tx) => {
+    await queueCleanups(tx, accountCode(userId), tasks, now);
+    await tx.accountDeletion.update({ where: { userId }, data: { paused: progress as unknown as Prisma.InputJsonValue } });
+  });
+}
+
+async function stopComputers(userId: string, now: Date): Promise<void> {
+  const [bricks, elsewhere] = await Promise.all([
+    prisma.bot.findMany({ where: { ownerId: userId, computer: { isNot: null } }, select: { id: true } }),
+    prisma.computerJob.findMany({ where: { personId: userId, status: { in: ACTIVE_JOBS } }, select: { botId: true }, distinct: ['botId'] }),
+  ]);
+  for (const { id } of bricks) await stopComputerWork(id, 'off', now);
+  for (const { botId } of elsewhere) await stopJobFor(botId, userId, now);
+}
+
+/** Their own Bricks are deleted as a Brick is, with no days of Undo left. (A room's bot has no owner: it goes with its room.) */
+async function eraseBricks(userId: string, now: Date, waiting: string[]): Promise<void> {
+  const bricks = await prisma.bot.findMany({ where: { ownerId: userId, roomId: null }, select: { id: true, deletedAt: true } });
+  for (const brick of bricks) {
+    if (!brick.deletedAt) await deleteBrick(brick.id, userId, now);
+    await prisma.bot.updateMany({ where: { id: brick.id, ownerId: userId, deletedAt: { not: null } }, data: { goneAt: now } });
+    const purged = await purgeBrick(brick.id, now);
+    // What its computer ran is not in the books yet: money first, looked at again shortly
+    if (purged !== 'purged') waiting.push('a Brick’s computer');
+  }
+  // The machines and saved copies of what was just purged; what fails is retried by the purge sweep, which already exists
+  await sweepPurges(now, bricks.map((brick) => brick.id));
+}
+
+/** Universes only they use (one with other members was handed on or deleted before the request was taken). */
+async function eraseUniverses(userId: string): Promise<void> {
+  const universes = await prisma.universe.findMany({ where: { ownerId: userId }, select: { id: true, ownershipOffer: { select: { id: true, toUserId: true } } } });
+  for (const universe of universes) {
+    await deleteWithBotData({ room: { world: { universeId: universe.id } } }, () => prisma.universe.delete({ where: { id: universe.id, ownerId: userId } }));
+    if (universe.ownershipOffer) await clearOffered(universe.ownershipOffer.toUserId, universe.ownershipOffer.id);
+  }
+}
+
+/**
+ * What Bricks saved of them: transcripts and memory. A bot server that holds it could save it back, so each gets a Forget
+ * mark first (the same marks a person's own Forget leaves; the bot server removes them once it has dropped the person).
+ */
+async function eraseChatsAndMemory(person: Person): Promise<void> {
+  const mine = { OR: [{ userId: person.userId }, { userUuid: { in: person.refs }, userId: null }] };
+  const [talks, memories] = await Promise.all([
+    prisma.botsConversation.findMany({ where: mine, select: { botId: true, userUuid: true }, distinct: ['botId', 'userUuid'] }),
+    prisma.botsMemory.findMany({ where: mine, select: { botId: true, userUuid: true } }),
+  ]);
+  const refs = new Set(person.refs);
+  const always = [person.uuid, storedPlayerId(person.uuid)].filter((ref) => refs.has(ref));
+  const marks = new Map<string, Set<string>>();
+  for (const row of [...talks, ...memories]) {
+    const ids = marks.get(row.botId) ?? new Set(always);
+    if (row.userUuid && refs.has(row.userUuid)) ids.add(row.userUuid);
+    marks.set(row.botId, ids);
+  }
+  await prisma.$transaction([
+    prisma.botMemoryForget.createMany({ data: [...marks].flatMap(([botId, ids]) => [...ids].map((userUuid) => ({ botId, userUuid }))) }),
+    prisma.botsConversation.deleteMany({ where: mine }),
+    prisma.botsMemory.deleteMany({ where: mine }),
+  ]);
+}
+
+/** Other people's own lists of what was shared in chats name the sender. Erase: those entries go. Keep: the name goes. */
+async function eraseSharedNames(person: Person, messages: string): Promise<void> {
+  const chat = person.matrixChatId;
+  if (!chat) return;
+  const sent = { senderChatId: chat, userId: { not: person.userId } };
+  if (messages === 'erase') await prisma.nearbySharedItem.deleteMany({ where: sent });
+  else await prisma.nearbySharedItem.updateMany({ where: sent, data: { senderChatId: null, senderName: GONE } });
+  await prisma.$executeRaw`UPDATE "nearby_shared_items" SET "with_chat_ids" = array_remove("with_chat_ids", ${chat}) WHERE ${chat} = ANY("with_chat_ids")`;
+}
+
+/** Files they sent Bricks: the rows go, and a stored file nobody else has is listed for the bot server to remove. */
+async function eraseSentFiles(person: Person): Promise<void> {
+  const refs = Prisma.join(person.refs);
+  const theirs = Prisma.sql`(f."owner_id" = ${person.userId} OR (f."owner_id" IS NULL AND f."person_ref" IN (${refs})))`;
+  await prisma.$transaction([
+    prisma.$executeRaw(BOT_FILES_DELETE_LOCK),
+    prisma.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
+      SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" FROM "bot_files" f
+      WHERE ${theirs} AND f."source" = 'person' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM "nearby_shared_items" n WHERE n."file_id" = f."bucket" || '/' || f."file_id" AND n."user_id" <> ${person.userId})
+        AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id"
+          AND NOT (o."owner_id" IS NOT DISTINCT FROM ${person.userId} OR (o."owner_id" IS NULL AND o."person_ref" IN (${refs}))))
+      ON CONFLICT DO NOTHING`,
+    prisma.$executeRaw`DELETE FROM "bot_files" f WHERE ${theirs}`,
+    // Who was in the chat of someone else's file
+    prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = ARRAY(SELECT x FROM unnest("seen_by") AS x WHERE x NOT IN (${refs})) WHERE "seen_by" && ARRAY[${refs}]::text[]`,
+  ]);
+}
+
+/** Their artifacts, with their links, Discover listings and files. A copy somebody else made of one is theirs and stays. */
+async function eraseArtifacts(userId: string, now: Date): Promise<void> {
+  const artifacts = await prisma.artifact.findMany({ where: { ownerId: userId }, select: { id: true } });
+  for (const { id } of artifacts) {
+    await prisma.$transaction(async (tx) => {
+      const versions = await tx.artifactVersion.findMany({ where: { artifactId: id }, select: { fileKey: true, media: true } });
+      const keys = versions.flatMap((version) => [version.fileKey, ...((version.media as unknown as { key: string }[] | null) ?? []).map((file) => file.key)]);
+      await retireDiscoverOf(tx, { kind: 'artifact', id }, now);
+      // Listed with the delete, so a file the bucket will not remove now is still removed later
+      await tx.artifactRetiredFile.createMany({ data: keys.map((key) => ({ key })), skipDuplicates: true });
+      await tx.artifact.deleteMany({ where: { id } });
+    });
+  }
+  if ((await eraseFactsOfPerson(userId)) === null) throw new Error('The record of artifact openings could not be reached');
+}
+
+/** Files their jobs made for them, and their data file. */
+async function eraseResults(userId: string): Promise<void> {
+  const results = await prisma.ownedResult.findMany({ where: { ownerId: userId }, select: { id: true, storageKey: true } });
+  await prisma.$transaction([
+    prisma.computerJobFile.deleteMany({ where: { ownerId: userId } }),
+    prisma.artifactRetiredFile.createMany({ data: results.map((row) => ({ key: row.storageKey })), skipDuplicates: true }),
+    prisma.ownedResult.deleteMany({ where: { id: { in: results.map((row) => row.id) } } }),
+  ]);
+  const file = await prisma.accountFile.findUnique({ where: { userId } });
+  if (file?.storageKey) await accountStore().remove(file.storageKey);
+  await prisma.accountFile.deleteMany({ where: { userId } });
+}
+
+/** Jobs they started on Bricks that stay: the cost stays in the books, what they asked and saw goes. */
+async function anonymiseJobs(person: Person, now: Date, waiting: string[]): Promise<void> {
+  // Also one that ended a moment ago and is still being closed: its time goes into the books under the person first
+  const busy = { OR: [{ status: { in: ACTIVE_JOBS } }, { endClosedAt: null, endedAt: { gt: new Date(now.getTime() - HOLD_MS) } }] };
+  if (await prisma.computerJob.count({ where: { personId: person.userId, ...busy } })) {
+    waiting.push('a computer job that is still stopping');
+    return;
+  }
+  const jobs = (await prisma.computerJob.findMany({ where: { personId: person.userId }, select: { id: true } })).map((job) => job.id);
+  const jobId = { jobId: { in: jobs } };
+  await prisma.$transaction([
+    prisma.computerJobStep.deleteMany({ where: jobId }),
+    prisma.computerJobNote.deleteMany({ where: jobId }),
+    prisma.computerJobVisit.deleteMany({ where: jobId }),
+    prisma.computerJobInput.deleteMany({ where: jobId }),
+    prisma.computerJob.updateMany({ where: { id: { in: jobs }, endToldAt: null }, data: { endToldAt: now, handoverUntold: false } }),
+    prisma.computerJob.updateMany({
+      where: { id: { in: jobs } },
+      data: {
+        personId: person.token, title: 'A task', brief: null, stepLabel: null, readyWhat: null, readyWhere: null, restartWhat: null, restartWhere: null,
+        endNote: null, originKind: null, originRef: null, startKey: null, startFiles: Prisma.DbNull, endFiles: Prisma.DbNull,
+      },
+    }),
+  ]);
+}
+
+async function keepBans(person: Person): Promise<void> {
+  await prisma.ban.updateMany({ where: { userId: person.userId }, data: { userId: null, signInCode: signInCode(person.uuid) } });
+}
+
+/** Every table lib/account/registry.ts says to delete or to cut the person out of. */
+async function eraseRows(person: Person): Promise<void> {
+  for (const [model, entry] of Object.entries(ACCOUNT_DATA)) {
+    for (const part of entry.parts ?? []) {
+      if (part.erase === 'delete') await delegate(model).deleteMany({ where: part.mine(person) });
+      else if (typeof part.erase === 'function') await delegate(model).updateMany({ where: part.mine(person), data: part.erase(person) });
+    }
+  }
+}

@@ -139,13 +139,13 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | Tries on a key form | `app_key_requests` | `lib/app-direct/connect.ts` (and the purge) | the form row and its reserved epoch |
 | A checkout order and its moves | `app_page_orders`, `app_page_order_events` | `lib/app-direct/pay.ts` | unique (page, buyer, wish); every move written as an event |
 | A computer job's credit given back | `meter_events` of the job | `giveBackComputerCredit`, called only by `giveBackModelCalls` (the end of a job, a late call and the sweep all go through it) | advisory lock `computer:giveback:<person>`; the same draw under the same key is one draw |
-| A computer job | `computer_jobs` | eight files, one per kind of column: `lib/computer.ts` (state, ending, time), `lib/computer-job-controls.ts` (a person's pause, resume, do-this-first and cancel of one job, each one transaction under the job's cutoff lock with its row locked), `lib/computer-job-notes.ts` (a note's number and its sent mark, under the job's lock and owner epoch), `lib/computer-limit-pause.ts` (a paused job carried on by itself when more time arrives, a conditional flip under the job's locks), `lib/computer-broker.ts` (model calls, claims), `lib/computer-report.ts` (the report to the person), `lib/computer-visits.ts`, and `lib/computer-giveback.ts` for whether a failed job was given back (its ending mark and whether it counts against the person's bound, under the person's give-back lock) | one writer per running job (`computer_jobs_one_writer`), claim columns for key and turn, unique `run_id` per Brick |
+| A computer job | `computer_jobs` | eight files, one per kind of column (and `lib/account/erase.ts`, which only cuts an erased person out of a job that has ended and been closed): `lib/computer.ts` (state, ending, time), `lib/computer-job-controls.ts` (a person's pause, resume, do-this-first and cancel of one job, each one transaction under the job's cutoff lock with its row locked), `lib/computer-job-notes.ts` (a note's number and its sent mark, under the job's lock and owner epoch), `lib/computer-limit-pause.ts` (a paused job carried on by itself when more time arrives, a conditional flip under the job's locks), `lib/computer-broker.ts` (model calls, claims), `lib/computer-report.ts` (the report to the person), `lib/computer-visits.ts`, and `lib/computer-giveback.ts` for whether a failed job was given back (its ending mark and whether it counts against the person's bound, under the person's give-back lock) | one writer per running job (`computer_jobs_one_writer`), claim columns for key and turn, unique `run_id` per Brick |
 | Whether a failed computer job is given back, and why | `computer_give_back_decisions` | `lib/computer-giveback.ts` | one row per job (primary key); every write under the person's advisory lock `computer:giveback:<person>`; a held decision is decided again by the sweep with a growing wait |
 | What the game relay saw go wrong on a job's model calls | `computer_job_faults` | `lib/computer-faults.ts` | unique (job, call); an unsure row may be settled once |
 | A refund of credit a failed job drew, owed until the books acknowledge it | `computer_refund_obligations` | `lib/computer-refunds.ts` | unique hold key; the amount and the refund key are fixed when it is written, so every retry is the same refund; it outlives the job and the Brick |
 | An effect a job planned outside | `computer_effects` | `lib/computer.ts` | unique (job, effect), planned before it is sent and never repeated |
 | A stored copy and the deletion of its object | `computer_archives` | `lib/computer-archives.ts` (and `lib/computer-cold.ts`, which marks a proof that failed inside its own claim) | state guards on every update; the copy is taken for deletion (and its wait written down) before its object is touched; the pack-away claim on the Brick's computer |
-| What is left to delete outside for a deleted Brick | `brick_purges`, `bot_file_removals` | `lib/brick-purge.ts`; `lib/brick-files.ts`; `lib/bot-privacy.ts` (files of a deleted bot) | one row per Brick / per file (primary key, unique file); retried with a next-try time |
+| What is left to delete outside for a deleted Brick | `brick_purges`, `bot_file_removals` | `lib/brick-purge.ts`; `lib/brick-files.ts`; `lib/bot-privacy.ts` (files of a deleted bot); `lib/account/erase.ts` (files only an erased person had) | one row per Brick / per file (primary key, unique file); retried with a next-try time |
 | A voice note's files at the provider | `voice_note_cleanups` | `lib/voice-note-cleanups.ts` | unique (provider, kind, object), a lease per row |
 | A usage report | `bots_ai_usage` | `app/api/bots/ai-usage/route.ts` | one `report_key` per report, written once |
 | Extra usage granted; an App use counted | `meter_grants`, `app_uses` | `lib/meter-grants.ts`; `lib/app-uses.ts` | unique grant key; advisory lock per connection and universe |
@@ -417,11 +417,23 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261222120000_bot_rows_without_email`
 253. `20261222170000_brick_people`
 254. `20261223060000_brick_instructions_note`
+255. `20261223120000_account_data`
 <!-- migrations:end -->
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 
 The release before looks Brick memory, Forgets and files up by email, so once this migration has run it no longer finds them and may write them again under the email. Deploy Orbit first and the game right after. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving. After the deploy, check that no old Orbit instance is still running.
+
+### `20261223120000_account_data`: download my data and delete my account
+
+Five new tables and two nullable columns (`users.sessions_ended_at`, `bans.sign_in_code`); no row changes. It waits at most 5 s for `users` and `bans`, then gives up so sign-ins never queue behind it: run the deploy again.
+
+Before the release:
+
+- Add the redirect address `<Orbit's address>/api/me/account/confirm/callback` to Orbit's application at the identity provider. Without it, signing in again fails and neither step can be taken.
+- Set `POSTHOG_PERSONAL_API_KEY` and `POSTHOG_PROJECT_ID` on Orbit. Without them an erased account's PostHog record stays listed as failing (GET `/api/admin/account-deletions`) until they are set.
+
+After restoring a database backup, run `sh scripts/reapply-erasures.sh`: accounts erased since the backup are erased again.
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
 

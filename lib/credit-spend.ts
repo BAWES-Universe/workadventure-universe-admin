@@ -1,3 +1,4 @@
+import { isLeaving } from '@/lib/account/leaving-check';
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
@@ -141,6 +142,8 @@ export async function holdCredit(input: HoldInput, now: Date = new Date()): Prom
   const categories = await prisma.creditCategory.findMany({ select: { id: true, pays: true, status: true } });
   // The class decides who pays: anything the named category does not list is refused, so nested work is never charged as two things
   if (categoryFor(input.chargeClass, categories) !== input.category) return { ok: false, reason: 'wrong_class' };
+  // Nothing is spent for somebody whose account waits to be deleted (Orbit #509)
+  if (await isLeaving(input.personId)) return { ok: false, reason: 'closed' };
 
   const existing = await loadHold(prisma, input.holdKey);
   if (existing) return alreadyHeld(existing, input, now);

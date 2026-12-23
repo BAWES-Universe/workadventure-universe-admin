@@ -1,0 +1,194 @@
+import { randomBytes } from 'node:crypto';
+import * as Sentry from '@sentry/nextjs';
+import { prisma } from '@/lib/db';
+import { getBrickLimits } from '@/lib/bot-limits';
+import { addNotice } from '@/lib/notices';
+import { artifactFiles } from '@/lib/artifact-storage';
+import { getOutputStore } from '@/lib/workbench/store';
+import { ACCOUNT_DATA, SECRETS, type Entry } from '@/lib/account/registry';
+import { personOf, type Person } from '@/lib/account/ids';
+import { accountStore } from '@/lib/account/file-store';
+import { zip, type ZipEntry } from '@/lib/account/zip';
+
+/**
+ * "Download my data" (Orbit #508): one ZIP with everything Universe keeps about a person. `data.json` holds their rows, table by
+ * table; `files/` holds what they made. Never in it: keys, sign-ins, other people's emails or addresses, or who reported them.
+ */
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const PAGE = 1000;
+
+type Row = Record<string, unknown>;
+type Delegate = { findMany: (args: Record<string, unknown>) => Promise<Row[]> };
+
+const delegate = (model: string): Delegate => (prisma as unknown as Record<string, Delegate>)[model[0].toLowerCase() + model.slice(1)];
+
+/** Their rows of one table, without the columns that never leave. */
+async function rowsOf(model: string, entry: Entry, person: Person): Promise<Row[]> {
+  const parts = (entry.parts ?? []).filter((part) => part.file !== false);
+  if (parts.length === 0) return [];
+  const where = parts.length === 1 ? parts[0].mine(person) : { OR: parts.map((part) => part.mine(person)) };
+  const hidden = new Set([...SECRETS, ...(entry.omit ?? [])]);
+  const rows: Row[] = [];
+  for (let skip = 0; ; skip += PAGE) {
+    const page = await delegate(model).findMany({ where, skip, take: PAGE });
+    rows.push(...page.map((row) => Object.fromEntries(Object.entries(row).filter(([column]) => !hidden.has(column)))));
+    if (page.length < PAGE) return rows;
+  }
+}
+
+export async function personRows(person: Person): Promise<Record<string, Row[]>> {
+  const tables: Record<string, Row[]> = {};
+  for (const [model, entry] of Object.entries(ACCOUNT_DATA)) {
+    const rows = await rowsOf(model, entry, person);
+    if (rows.length > 0) tables[model] = rows;
+  }
+  return tables;
+}
+
+/** Friends and follows are kept by Orbit id: the names that go with them, and nothing else about those people. */
+async function namesOfFriends(tables: Record<string, Row[]>, userId: string): Promise<Record<string, string>> {
+  const ids = new Set<string>();
+  for (const row of [...(tables.Friendship ?? []), ...(tables.Follow ?? [])]) {
+    for (const column of ['user1Id', 'user2Id', 'followerId', 'followingId']) if (typeof row[column] === 'string' && row[column] !== userId) ids.add(row[column] as string);
+  }
+  const people = await prisma.user.findMany({ where: { id: { in: [...ids] } }, select: { id: true, name: true } });
+  return Object.fromEntries(people.map((person) => [person.id, person.name ?? '']));
+}
+
+const json = (value: unknown): string => JSON.stringify(value, (_key, item) => (typeof item === 'bigint' ? item.toString() : item), 2);
+
+/** A name that is safe inside a ZIP: no folders of its own, nothing that climbs out. */
+const safe = (name: string): string => name.replace(/[\\/\u0000-\u001f]+/g, '_').replace(/^\.+/, '_').slice(0, 120) || 'file';
+
+async function bytesOf(key: string): Promise<Uint8Array> {
+  const body = await artifactFiles.read(key);
+  if (body instanceof Uint8Array) return body;
+  return new Uint8Array(await new Response(body).arrayBuffer());
+}
+
+const ABOUT = `Your Universe data.
+
+data.json  Everything kept about you in Universe, table by table. "people" gives the names behind the ids of friends and follows.
+files/     Your artifacts, and files your jobs made for you.
+
+Not in this file:
+- Messages in chat rooms and direct chats between people. They are kept by the chat server, and encrypted chats cannot be read by Universe at all.
+- Files you sent in chats. data.json lists them.
+- Keys and passwords of any kind.
+- Other people's emails or addresses, and reports other people made.
+`;
+
+async function* contents(person: Person, now: Date): AsyncGenerator<ZipEntry> {
+  const tables = await personRows(person);
+  const missing: string[] = [];
+  const file = async function* (name: string, read: () => Promise<Uint8Array>): AsyncGenerator<ZipEntry> {
+    try {
+      yield { name, bytes: await read() };
+    } catch (error) {
+      missing.push(name);
+      console.error('[Account] A file could not be read for a data file:', error instanceof Error ? error.message : 'unknown');
+    }
+  };
+
+  const artifacts = await prisma.artifact.findMany({ where: { ownerId: person.userId }, select: { id: true, title: true, versions: { select: { number: true, fileKey: true, media: true } } } });
+  for (const artifact of artifacts) {
+    for (const version of artifact.versions) {
+      const folder = `files/artifacts/${safe(artifact.title)} (${artifact.id.slice(0, 8)})/${version.number}`;
+      yield* file(`${folder}/${safe(version.fileKey.split('/').pop() ?? 'page')}`, () => bytesOf(version.fileKey));
+      for (const media of (version.media as unknown as { name: string; key: string }[] | null) ?? []) yield* file(`${folder}/${safe(media.name)}`, () => bytesOf(media.key));
+    }
+  }
+  const results = await prisma.ownedResult.findMany({ where: { ownerId: person.userId }, select: { id: true, name: true, storageKey: true } });
+  for (const result of results) yield* file(`files/results/${result.id.slice(0, 8)}-${safe(result.name)}`, () => getOutputStore().get(result.storageKey));
+
+  yield { name: 'data.json', bytes: Buffer.from(json({ madeAt: now.toISOString(), people: await namesOfFriends(tables, person.userId), tables })) };
+  yield { name: 'about.txt', bytes: Buffer.from(missing.length ? `${ABOUT}\nThese files could not be read this time:\n${missing.join('\n')}\n` : ABOUT) };
+}
+
+export interface FileState {
+  status: 'none' | 'making' | 'ready' | 'failed';
+  bytes: number | null;
+  until: Date | null;
+}
+
+export async function fileState(userId: string, now: Date = new Date()): Promise<FileState> {
+  const row = await prisma.accountFile.findUnique({ where: { userId } });
+  if (!row || (row.expiresAt && row.expiresAt <= now)) return { status: 'none', bytes: null, until: null };
+  return { status: row.status as FileState['status'], bytes: row.bytes, until: row.expiresAt };
+}
+
+/** "Make my file". Asked while one is being made: that one. A ready one is made again. The sweep does the making. */
+export async function requestFile(userId: string, now: Date = new Date()): Promise<void> {
+  const row = await prisma.accountFile.findUnique({ where: { userId } });
+  if (row?.status === 'making') return;
+  await prisma.accountFile.upsert({
+    where: { userId },
+    create: { userId, status: 'making', requestedAt: now },
+    update: { status: 'making', requestedAt: now, expiresAt: null, attempts: 0, nextTryAt: null },
+  });
+}
+
+/** After this many failed tries the person is told it did not work, and can ask again. */
+const MAKE_TRIES = 5;
+const RETRY_MS = 10 * 60_000;
+
+export async function makeFile(userId: string, now: Date = new Date()): Promise<'ready' | 'failed' | 'skipped'> {
+  // Claimed by moving its next try on: two Orbits never make the same file at once
+  const claimed = await prisma.accountFile.updateMany({
+    where: { userId, status: 'making', OR: [{ nextTryAt: null }, { nextTryAt: { lte: now } }] },
+    data: { nextTryAt: new Date(now.getTime() + RETRY_MS), attempts: { increment: 1 } },
+  });
+  if (claimed.count !== 1) return 'skipped';
+  const row = await prisma.accountFile.findUniqueOrThrow({ where: { userId } });
+  const person = await personOf(userId);
+  if (!person) return 'skipped';
+  const key = `account-files/${randomBytes(24).toString('hex')}.uaf`;
+  try {
+    let bytes = 0;
+    await accountStore().put(key, (async function* () {
+      for await (const chunk of zip(contents(person, now))) {
+        bytes += chunk.length;
+        yield chunk;
+      }
+    })());
+    const { accountFileDays } = await getBrickLimits();
+    const expiresAt = new Date(now.getTime() + accountFileDays * DAY_MS);
+    const kept = await prisma.accountFile.updateMany({ where: { userId, status: 'making' }, data: { status: 'ready', storageKey: key, bytes, madeAt: now, expiresAt, nextTryAt: null } });
+    if (kept.count !== 1) {
+      await accountStore().remove(key);
+      return 'skipped';
+    }
+    if (row.storageKey) await accountStore().remove(row.storageKey);
+    await addNotice({ userId, kind: 'account_file', dedupeKey: `account-file:${key.slice(-24)}`, title: 'Your data file is ready', body: `You can download it for ${accountFileDays} days.`, href: '/admin/you' });
+    return 'ready';
+  } catch (error) {
+    Sentry.captureException(error, { tags: { area: 'account', step: 'make-file' } });
+    console.error('[Account] A data file could not be made:', error instanceof Error ? error.message : 'unknown');
+    await accountStore().remove(key).catch(() => undefined);
+    if (row.attempts >= MAKE_TRIES) await prisma.accountFile.updateMany({ where: { userId, status: 'making' }, data: { status: 'failed', nextTryAt: null } });
+    return 'failed';
+  }
+}
+
+/** The ready file, opened as it is read. Null when there is none any more. */
+export async function openFile(userId: string, now: Date = new Date()): Promise<{ body: AsyncIterable<Uint8Array>; bytes: number } | null> {
+  const row = await prisma.accountFile.findUnique({ where: { userId } });
+  if (!row || row.status !== 'ready' || !row.storageKey || !row.expiresAt || row.expiresAt <= now) return null;
+  return { body: await accountStore().get(row.storageKey), bytes: row.bytes ?? 0 };
+}
+
+/** Takes files whose days are over out of storage. A file that will not go stays listed and is tried again. */
+export async function removeExpiredFiles(now: Date = new Date()): Promise<number> {
+  const rows = await prisma.accountFile.findMany({ where: { expiresAt: { lte: now } }, take: 100 });
+  let removed = 0;
+  for (const row of rows) {
+    try {
+      if (row.storageKey) await accountStore().remove(row.storageKey);
+      removed += (await prisma.accountFile.deleteMany({ where: { userId: row.userId, expiresAt: { lte: now } } })).count;
+    } catch (error) {
+      console.error('[Account] An old data file could not be removed, will try again:', error instanceof Error ? error.message : 'unknown');
+    }
+  }
+  return removed;
+}

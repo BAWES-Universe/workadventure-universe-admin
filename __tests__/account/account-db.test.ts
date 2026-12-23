@@ -1,0 +1,321 @@
+/**
+ * "Download my data" and "Delete my account" against a real database (Orbit #508, #509). Runs only with ROLES_DB_TEST=yes and
+ * a DATABASE_URL to a migrated throwaway database:
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/account
+ */
+import { randomUUID } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
+
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn(), captureMessage: jest.fn() }));
+jest.mock('@/lib/artifact-storage', () => {
+  const stored = new Map<string, Uint8Array>();
+  return {
+    stored,
+    artifactFiles: {
+      put: async (key: string, body: Uint8Array) => void stored.set(key, Buffer.from(body)),
+      get: async (key: string) => Buffer.from(stored.get(key) ?? []).toString(),
+      read: async (key: string) => {
+        const found = stored.get(key);
+        if (!found) throw new Error('missing');
+        return found;
+      },
+      copy: async () => undefined,
+      remove: async (keys: string[]) => keys.forEach((key) => stored.delete(key)),
+      urlFor: (key: string) => `https://files.test/${key}`,
+    },
+    artifactBucket: () => {
+      throw new Error('no bucket in tests');
+    },
+  };
+});
+
+import { prisma } from '@/lib/db';
+import { storedPlayerId } from '@/lib/player-id';
+import { accountCode, signInCode } from '@/lib/account/ids';
+import { eraseAccount } from '@/lib/account/erase';
+import { keepAccount, requestDeletion, sharedThings } from '@/lib/account/leaving';
+import { fileState, makeFile, openFile, requestFile } from '@/lib/account/file';
+import { useAccountStore, type AccountStore } from '@/lib/account/file-store';
+import { runCleanups } from '@/lib/account/cleanup';
+import { reapplyErasures } from '@/lib/account/reapply';
+import { claimBans } from '@/lib/account/bans';
+import { ACCOUNT_DATA } from '@/lib/account/registry';
+import { seal } from '@/lib/workbench/store';
+import * as storage from '@/lib/artifact-storage';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const stored = (storage as unknown as { stored: Map<string, Uint8Array> }).stored;
+
+const files = new Map<string, Buffer>();
+const erasedList = new Map<string, string>();
+const memory: AccountStore = {
+  async put(key, body) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of body) chunks.push(Buffer.from(chunk));
+    files.set(key, Buffer.concat(chunks));
+  },
+  async get(key) {
+    const found = files.get(key);
+    if (!found) throw new Error('missing');
+    return (async function* () {
+      yield found;
+    })();
+  },
+  async remove(key) {
+    files.delete(key);
+  },
+  async noteErased(code, messages) {
+    erasedList.set(code, messages);
+  },
+  async erased() {
+    return [...erasedList].map(([code, messages]) => ({ code, messages }));
+  },
+};
+
+/** The entries of a ZIP, read from its central directory. */
+function unzip(zip: Buffer): Map<string, Buffer> {
+  const found = new Map<string, Buffer>();
+  const end = zip.length - 22;
+  expect(zip.readUInt32LE(end)).toBe(0x06054b50);
+  let at = zip.readUInt32LE(end + 16);
+  for (let i = 0; i < zip.readUInt16LE(end + 10); i++) {
+    const method = zip.readUInt16LE(at + 10);
+    const size = zip.readUInt32LE(at + 20);
+    const nameLength = zip.readUInt16LE(at + 28);
+    const local = zip.readUInt32LE(at + 42);
+    const name = zip.subarray(at + 46, at + 46 + nameLength).toString('utf8');
+    const start = local + 30 + zip.readUInt16LE(local + 26);
+    const data = zip.subarray(start, start + size);
+    found.set(name, method === 8 ? inflateRawSync(data) : Buffer.from(data));
+    at += 46 + nameLength;
+  }
+  return found;
+}
+
+/** Every text and JSON column of every table that still says one of these. */
+async function mentions(needles: string[]): Promise<string[]> {
+  const columns = await prisma.$queryRaw<{ table_name: string; column_name: string }[]>`
+    SELECT table_name::text, column_name::text FROM information_schema.columns
+    WHERE table_schema = 'public' AND data_type IN ('text', 'character varying', 'json', 'jsonb', 'ARRAY') AND table_name <> '_prisma_migrations'`;
+  const found: string[] = [];
+  for (const { table_name: table, column_name: column } of columns) {
+    const where = needles.map((_, i) => `strpos(lower("${column}"::text), lower($${i + 1})) > 0`).join(' OR ');
+    const [{ count }] = await prisma.$queryRawUnsafe<{ count: bigint }[]>(`SELECT count(*) AS count FROM "${table}" WHERE ${where}`, ...needles);
+    if (Number(count) > 0) found.push(`${table}.${column}`);
+  }
+  return found.sort();
+}
+
+async function world(ownerId: string, tag: string) {
+  const universe = await prisma.universe.create({ data: { slug: `u-${tag}`, name: `Universe ${tag}`, ownerId } });
+  const made = await prisma.world.create({ data: { universeId: universe.id, slug: 'w', name: 'World' } });
+  const room = await prisma.room.create({ data: { worldId: made.id, slug: 'r', name: 'Room' } });
+  return { universe, world: made, room };
+}
+
+/** A person who is in a bit of everything, and one who stays. */
+async function seed() {
+  const tag = randomUUID().slice(0, 8);
+  const email = `leaver-${tag}@example.com`;
+  const chat = `@leaver-${tag}_example.com:chat.test`;
+  const name = `Lina Leaver ${tag}`;
+  const leaver = await prisma.user.create({ data: { uuid: `sub-leaver-${tag}`, email, name, matrixChatId: chat, isGuest: false, lastIpAddress: '203.0.113.9' } });
+  const other = await prisma.user.create({ data: { uuid: `sub-other-${tag}`, email: `other-${tag}@example.com`, name: `Omar ${tag}`, matrixChatId: `@other-${tag}:chat.test`, isGuest: false } });
+
+  const solo = await world(leaver.id, `solo-${tag}`);
+  const theirs = await world(other.id, `theirs-${tag}`);
+  const soloBot = await prisma.bot.create({ data: { name: 'Solo helper', roomId: solo.room.id } });
+  const roomBot = await prisma.bot.create({ data: { name: 'Lobby helper', roomId: theirs.room.id } });
+  const brick = await prisma.bot.create({ data: { name: 'My Brick', ownerId: leaver.id } });
+  const otherBrick = await prisma.bot.create({ data: { name: 'Omar Brick', ownerId: other.id } });
+
+  const talk = (botId: string, user: { id: string; uuid: string; name: string | null }) =>
+    prisma.botsConversation.create({ data: { botId, userUuid: user.uuid, userId: user.id, userName: user.name, messages: [{ role: 'user', text: 'hello' }], startedAt: new Date(), endedAt: new Date(), messageCount: 1 } });
+  const remember = (botId: string, userUuid: string, userId: string | null, text: string) =>
+    prisma.botsMemory.create({ data: { botId, userUuid, userId, memories: { facts: [text] } } });
+  await talk(roomBot.id, leaver);
+  await talk(otherBrick.id, leaver);
+  await talk(roomBot.id, other);
+  await remember(roomBot.id, leaver.uuid, leaver.id, 'likes tea');
+  await remember(otherBrick.id, storedPlayerId(email), null, 'likes maps');
+  await remember(roomBot.id, other.uuid, other.id, 'likes coffee');
+  await remember(brick.id, other.uuid, other.id, 'told the Brick something');
+  await remember(soloBot.id, leaver.uuid, leaver.id, 'owner note');
+
+  await prisma.worldMember.create({ data: { userId: leaver.id, worldId: theirs.world.id } });
+  await prisma.userPreference.create({ data: { userId: leaver.id, key: 'language', value: 'ar' } });
+  await prisma.visitCard.create({ data: { userId: leaver.id, links: [{ url: `mailto:${email}` }] } });
+  await prisma.pushDevice.create({ data: { userId: leaver.id, endpoint: `https://push.test/${tag}`, p256dh: 'secret-p256dh', auth: 'secret-auth', label: 'Phone' } });
+  await prisma.userNotice.create({ data: { userId: leaver.id, kind: 'hello', dedupeKey: tag, title: 'Hi', body: 'Hi' } });
+  await prisma.follow.create({ data: { followerId: other.id, followingId: leaver.id } });
+  await prisma.friendship.create({ data: { user1Id: leaver.id, user2Id: other.id, requestedById: leaver.id } });
+  await prisma.favorite.create({ data: { userId: leaver.id, universeId: theirs.universe.id } });
+  await prisma.roomAccess.create({
+    data: { userId: leaver.id, userUuid: leaver.uuid, userEmail: email, userName: name, ipAddress: '203.0.113.9', universeId: theirs.universe.id, worldId: theirs.world.id, roomId: theirs.room.id, universeSlug: 'u', worldSlug: 'w', roomSlug: 'r', playUri: 'https://play.test/u/w/r' },
+  });
+  await prisma.report.create({ data: { worldId: theirs.world.id, reporterUserId: leaver.id, reporterUuid: leaver.uuid, reportedUuid: other.uuid, reportedUserId: other.id, comment: 'Rude' } });
+  await prisma.report.create({ data: { worldId: theirs.world.id, reporterUserId: other.id, reporterUuid: other.uuid, reportedUuid: leaver.uuid, reportedUserId: leaver.id, comment: 'Loud' } });
+  const ban = await prisma.ban.create({ data: { userId: leaver.id, worldId: theirs.world.id, reason: 'Loud', bannedById: other.id } });
+
+  await prisma.botFile.create({ data: { botId: roomBot.id, number: 1, ownerId: leaver.id, personRef: leaver.uuid, source: 'person', kind: 'image', name: 'cat.png', chatKind: 'dm', chatRef: chat, bucket: 'chat', fileId: `cat-${tag}`, seenBy: [leaver.uuid] } });
+  await prisma.botFile.create({ data: { botId: roomBot.id, number: 2, ownerId: other.id, personRef: other.uuid, source: 'person', kind: 'image', name: 'dog.png', chatKind: 'nearby', chatRef: 'bubble', bucket: 'chat', fileId: `dog-${tag}`, seenBy: [other.uuid, leaver.uuid] } });
+
+  const artifact = await prisma.artifact.create({ data: { ownerId: leaver.id, makerBotId: brick.id, makerName: 'My Brick', title: 'My page', kind: 'page' } });
+  const fileKey = `artifacts/${artifact.id}/1/index-${tag}.html`;
+  await prisma.artifactVersion.create({ data: { artifactId: artifact.id, number: 1, fileKey, sizeBytes: 12, askedById: leaver.id, askedByName: name } });
+  stored.set(fileKey, Buffer.from('<h1>mine</h1>'));
+
+  await prisma.nearbySharedItem.create({ data: { userId: leaver.id, itemKey: `k1-${tag}`, kind: 'link', name: 'a link', senderName: `Omar ${tag}`, senderChatId: `@other-${tag}:chat.test`, sentAt: new Date(), withChatIds: [`@other-${tag}:chat.test`] } });
+  await prisma.nearbySharedItem.create({ data: { userId: other.id, itemKey: `k2-${tag}`, kind: 'link', name: 'from Lina', senderName: name, senderChatId: chat, sentAt: new Date() } });
+  await prisma.nearbySharedItem.create({ data: { userId: other.id, itemKey: `k3-${tag}`, kind: 'link', name: 'to Lina', senderName: `Omar ${tag}`, senderChatId: `@other-${tag}:chat.test`, sentAt: new Date(), withChatIds: [chat] } });
+
+  const resultKey = `code-jobs/${tag}/result.ucj`;
+  stored.set(resultKey, seal(Buffer.from('ticket')));
+  const job = await prisma.computerJob.create({ data: { botId: otherBrick.id, personId: leaver.id, title: `Book a flight for ${name}`, status: 'done', brief: `my email is ${email}`, endedAt: new Date(), endClosedAt: new Date() } });
+  await prisma.computerJobStep.create({ data: { jobId: job.id, seq: 1, label: `typed ${email}` } });
+  await prisma.ownedResult.create({ data: { ownerId: leaver.id, sourceKind: 'computer_job', sourceId: job.id, makerBotId: otherBrick.id, makerName: 'Omar Brick', name: 'ticket.pdf', contentType: 'application/pdf', sizeBytes: 6, sha256: 'x'.repeat(64), storageKey: resultKey } });
+
+  await prisma.botsAiProvider.create({ data: { providerId: `key-${tag}`, name: 'My key', type: 'openai', enabled: true, ownerId: leaver.id, apiKeyEncrypted: 'very-secret-key' } });
+  await prisma.meterEvent.create({ data: { eventId: `e-${tag}`, kind: 'model_call', pool: 'chat', occurredAt: new Date(), personKey: `person:${leaver.id}`, personId: leaver.id, payerKind: 'person', quantity: BigInt(1), unit: 'tokens', basis: 'estimated' } });
+
+  return { tag, email, chat, name, leaver, other, solo, theirs, brick, otherBrick, roomBot, ban, fileKey, resultKey };
+}
+
+run('a person’s data file and account deletion', () => {
+  const realFetch = global.fetch;
+  beforeAll(() => {
+    useAccountStore(memory);
+    process.env.POSTHOG_PERSONAL_API_KEY = 'test-key';
+    process.env.POSTHOG_PROJECT_ID = '1';
+    global.fetch = jest.fn(async () => new Response('{}', { status: 202 })) as unknown as typeof fetch;
+  });
+  beforeEach(() => files.clear());
+  afterAll(async () => {
+    useAccountStore(null);
+    global.fetch = realFetch;
+    await prisma.$disconnect();
+  });
+
+  it('puts everything of theirs in the file, and no key, other person’s email or report about them', async () => {
+    const s = await seed();
+    await requestFile(s.leaver.id);
+    expect((await fileState(s.leaver.id)).status).toBe('making');
+    expect(await makeFile(s.leaver.id)).toBe('ready');
+    const opened = await openFile(s.leaver.id);
+    const chunks: Buffer[] = [];
+    for await (const chunk of opened!.body) chunks.push(Buffer.from(chunk));
+    expect(Buffer.concat(chunks).length).toBe(opened!.bytes);
+    const entries = unzip(Buffer.concat(chunks));
+    const text = entries.get('data.json')!.toString();
+    const data = JSON.parse(text) as { tables: Record<string, Record<string, unknown>[]>; people: Record<string, string> };
+
+    for (const table of ['User', 'BotsConversation', 'BotsMemory', 'BotFile', 'Artifact', 'ArtifactVersion', 'VisitCard', 'UserPreference', 'PushDevice', 'Follow', 'Friendship', 'Favorite', 'WorldMember', 'RoomAccess', 'Report', 'Ban', 'NearbySharedItem', 'OwnedResult', 'ComputerJob', 'ComputerJobStep', 'BotsAiProvider', 'MeterEvent', 'Universe']) {
+      expect([table, data.tables[table]?.length ?? 0]).not.toEqual([table, 0]);
+    }
+    expect(data.people[s.other.id]).toBe(`Omar ${s.tag}`);
+    expect(data.tables.Report).toHaveLength(1);
+    expect(data.tables.Report[0].comment).toBe('Rude');
+    expect(text).not.toContain(`other-${s.tag}@example.com`);
+    expect(text).not.toContain('very-secret-key');
+    expect(text).not.toContain('secret-p256dh');
+    expect(text).not.toContain('secret-auth');
+    expect([...entries.keys()].filter((name) => name.startsWith('files/artifacts/'))).toHaveLength(1);
+    expect(entries.get([...entries.keys()].find((name) => name.startsWith('files/results/'))!)!.toString()).toBe('ticket');
+  });
+
+  it('can read, delete and rewrite every table the list names', async () => {
+    const nobody = randomUUID();
+    const person = { userId: nobody, uuid: `sub-${nobody}`, email: `${nobody}@example.com`, matrixChatId: `@${nobody}:chat.test`, refs: [nobody, `sub-${nobody}`], keys: [`person:${nobody}`], token: `erased-${nobody.slice(0, 32)}` };
+    // Nobody has rows, so nothing changes; a column or a value the database would not take still throws
+    for (const [model, entry] of Object.entries(ACCOUNT_DATA)) {
+      const table = (prisma as unknown as Record<string, Record<'findMany' | 'updateMany' | 'deleteMany', (args: object) => Promise<unknown>>>)[model[0].toLowerCase() + model.slice(1)];
+      for (const part of entry.parts ?? []) {
+        await table.findMany({ where: part.mine(person), take: 1 });
+        if (part.erase === 'delete') await table.deleteMany({ where: part.mine(person) });
+        else if (typeof part.erase === 'function') await table.updateMany({ where: part.mine(person), data: part.erase(person) });
+      }
+    }
+  });
+
+  it('refuses while others use something of theirs', async () => {
+    const s = await seed();
+    await prisma.worldMember.create({ data: { userId: s.other.id, worldId: s.solo.world.id } });
+    expect(await sharedThings(s.leaver.id)).toEqual([{ id: s.solo.universe.id, kind: 'universe', name: s.solo.universe.name, people: 1 }]);
+    expect(await requestDeletion(s.leaver.id, 'erase')).toMatchObject({ ok: false });
+    expect(await prisma.accountDeletion.findUnique({ where: { userId: s.leaver.id } })).toBeNull();
+  });
+
+  it('switches their things off while they wait, and back on with "Keep my account"', async () => {
+    const s = await seed();
+    const asked = await requestDeletion(s.leaver.id, 'keep');
+    expect(asked.ok).toBe(true);
+    expect((await prisma.bot.findUniqueOrThrow({ where: { id: s.brick.id } })).enabled).toBe(false);
+    expect((await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId: `key-${s.tag}` } })).enabled).toBe(false);
+    expect(await eraseAccount(s.leaver.id)).toBe('skipped');
+    expect(await keepAccount(s.leaver.id)).toBe(true);
+    expect((await prisma.bot.findUniqueOrThrow({ where: { id: s.brick.id } })).enabled).toBe(true);
+    expect((await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId: `key-${s.tag}` } })).enabled).toBe(true);
+  });
+
+  it('holds an erasure when somebody joined something of theirs during the wait', async () => {
+    const s = await seed();
+    await requestDeletion(s.leaver.id, 'erase', new Date(Date.now() - 40 * 24 * 60 * 60 * 1000));
+    await prisma.worldMember.create({ data: { userId: s.other.id, worldId: s.solo.world.id } });
+    expect(await eraseAccount(s.leaver.id)).toBe('held');
+    expect(await prisma.universe.findUnique({ where: { id: s.solo.universe.id } })).not.toBeNull();
+    expect(await keepAccount(s.leaver.id)).toBe(true);
+  });
+
+  it('erases every trace of them, leaves other people’s things, and keeps a ban', async () => {
+    const s = await seed();
+    await requestFile(s.leaver.id);
+    await makeFile(s.leaver.id);
+    await requestDeletion(s.leaver.id, 'erase', new Date(Date.now() - 40 * 24 * 60 * 60 * 1000));
+    const outcome = await eraseAccount(s.leaver.id);
+    expect([outcome, (await prisma.accountDeletion.findUnique({ where: { userId: s.leaver.id } }))?.lastError ?? null]).toEqual(['erased', null]);
+    await runCleanups();
+
+    const needles = [s.leaver.id, s.leaver.uuid, s.email, s.email.replace('@', '_'), storedPlayerId(s.email), s.name];
+    // The one thing left is the mark that stops a bot server saving their memory back; the bot server removes it
+    expect(await mentions(needles)).toEqual(['bot_memory_forgets.user_uuid']);
+
+    expect(await prisma.user.findUnique({ where: { id: s.leaver.id } })).toBeNull();
+    expect(await prisma.universe.findUnique({ where: { id: s.solo.universe.id } })).toBeNull();
+    expect(await prisma.bot.findUnique({ where: { id: s.brick.id } })).toBeNull();
+    expect(stored.has(s.fileKey)).toBe(false);
+    expect(stored.has(s.resultKey)).toBe(false);
+    expect(files.size).toBe(0);
+    // Other people's things stay
+    expect(await prisma.botsMemory.count({ where: { botId: s.roomBot.id, userId: s.other.id } })).toBe(1);
+    expect(await prisma.botFile.count({ where: { botId: s.roomBot.id } })).toBe(1);
+    expect(await prisma.nearbySharedItem.count({ where: { userId: s.other.id } })).toBe(1);
+    expect(await prisma.report.count({ where: { worldId: s.theirs.world.id } })).toBe(2);
+    expect(await prisma.computerJob.count({ where: { botId: s.otherBrick.id, title: 'A task' } })).toBe(1);
+    // The ban is kept under a one-way code, and is theirs again if the same sign-in returns
+    expect(await prisma.ban.findUniqueOrThrow({ where: { id: s.ban.id } })).toMatchObject({ userId: null, signInCode: signInCode(s.leaver.uuid) });
+    const back = await prisma.user.create({ data: { uuid: s.leaver.uuid, email: s.email, isGuest: false } });
+    await claimBans(back);
+    expect((await prisma.ban.findUniqueOrThrow({ where: { id: s.ban.id } })).userId).toBe(back.id);
+
+    expect(erasedList.get(accountCode(s.leaver.id))).toBe('erase');
+    expect(await prisma.accountCleanup.count({ where: { code: accountCode(s.leaver.id) } })).toBe(0);
+  });
+
+  it('keeps their words without their name when they chose to', async () => {
+    const s = await seed();
+    await requestDeletion(s.leaver.id, 'keep', new Date(Date.now() - 40 * 24 * 60 * 60 * 1000));
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    const kept = await prisma.nearbySharedItem.findFirstOrThrow({ where: { userId: s.other.id, itemKey: `k2-${s.tag}` } });
+    expect(kept).toMatchObject({ senderChatId: null, senderName: 'Someone who left' });
+  });
+
+  it('erases an account again when an old backup brought it back', async () => {
+    const s = await seed();
+    erasedList.set(accountCode(s.leaver.id), 'erase');
+    expect((await reapplyErasures()).found).toBeGreaterThanOrEqual(1);
+    expect(await keepAccount(s.leaver.id)).toBe(false);
+    expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 1000))).toBe('erased');
+    expect(await prisma.user.findUnique({ where: { id: s.leaver.id } })).toBeNull();
+  });
+});

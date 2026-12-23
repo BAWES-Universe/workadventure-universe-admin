@@ -20,6 +20,7 @@ import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
 import { roleLabelsForViewer, type RoleLabel } from '@/lib/room-role-labels';
 import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
+import { claimBans } from '@/lib/account/bans';
 
 export async function GET(request: NextRequest) {
   try {
@@ -293,6 +294,10 @@ export async function GET(request: NextRequest) {
         return NextResponse.json(error, { status: 404 });
       }
       
+      // A ban that outlived an earlier account of this sign-in is theirs again (Orbit #509). Asked every time, so one that
+      // failed to be taken up is taken up at the next visit
+      if (user && isAuthenticated) await claimBans(user);
+
       // Check if user is banned (by userId if authenticated, or by IP)
       const ban = await prisma.ban.findFirst({
         where: {

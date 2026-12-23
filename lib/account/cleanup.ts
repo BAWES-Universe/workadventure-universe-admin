@@ -1,0 +1,98 @@
+import * as Sentry from '@sentry/nextjs';
+import { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { getAdapter } from '@/lib/app-adapter';
+import { readGitHubAuth, revokeGitHub } from '@/lib/github/connection';
+import { decryptApiKey } from '@/lib/encryption';
+import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
+import { revokeAtApp } from '@/lib/mcp/revoke';
+import { accountStore } from '@/lib/account/file-store';
+
+/**
+ * What an erased account leaves outside Orbit's database: sign-ins to take back at Apps, the person at PostHog, the list of
+ * erased accounts in storage. Each is written down before the rows go and tried again until it works, with growing waits. One
+ * that keeps failing stays listed for an admin (GET /api/admin/account-deletions) and is reported to Sentry, never dropped.
+ */
+export type Cleanup =
+  | { kind: 'app-signin'; payload: { authType: string; authConfig: string } }
+  | { kind: 'github-signin'; payload: { authConfig: string } }
+  | { kind: 'app-account'; payload: { providerAccountId: string } }
+  | { kind: 'posthog'; payload: { distinctIds: string[] } }
+  | { kind: 'erased-list'; payload: { messages: string } };
+
+const MINUTE = 60_000;
+const LONGEST_WAIT = 24 * 60 * MINUTE;
+/** From this many failed tries on, each failure is reported. */
+const LOUD_AFTER = 5;
+
+export function queueCleanups(tx: Prisma.TransactionClient, code: string, tasks: Cleanup[], now: Date) {
+  if (tasks.length === 0) return Promise.resolve({ count: 0 });
+  return tx.accountCleanup.createMany({ data: tasks.map((task) => ({ code, kind: task.kind, payload: task.payload as Prisma.InputJsonValue, nextTryAt: now })) });
+}
+
+/** PostHog's own API for erasing people and what was recorded of them. */
+async function erasePostHog(distinctIds: string[]): Promise<void> {
+  const key = process.env.POSTHOG_PERSONAL_API_KEY?.trim();
+  const project = process.env.POSTHOG_PROJECT_ID?.trim();
+  const host = (process.env.POSTHOG_HOST || process.env.POSTHOG_URL || 'https://us.i.posthog.com').replace(/\/+$/, '').replace('.i.posthog.com', '.posthog.com');
+  if (!key || !project) throw new Error('posthog_not_set_up: POSTHOG_PERSONAL_API_KEY and POSTHOG_PROJECT_ID are needed to erase a person there');
+  const response = await fetch(`${host}/api/projects/${encodeURIComponent(project)}/persons/bulk_delete/`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ distinct_ids: distinctIds, delete_events: true }),
+    signal: AbortSignal.timeout(30_000),
+    redirect: 'error',
+  });
+  if (!response.ok) throw new Error(`PostHog answered ${response.status}`);
+}
+
+/** Throws when it has to be tried again. Returns when it is done, or when there is nothing anyone could do there. */
+async function run(code: string, task: Cleanup): Promise<void> {
+  if (task.kind === 'app-signin') {
+    const config = parseOAuthConfig(decryptApiKey(task.payload.authConfig)) as { revocationUrl?: unknown; accessToken?: string; refreshToken?: string } | null;
+    // An App that named no way to take a sign-in back: there is nothing to call
+    if (task.payload.authType !== 'oauth' || typeof config?.revocationUrl !== 'string' || !(config.accessToken || config.refreshToken)) return;
+    if (!(await revokeAtApp(task.payload))) throw new Error('The App did not take the sign-in back');
+    return;
+  }
+  if (task.kind === 'github-signin') {
+    const auth = readGitHubAuth(task.payload);
+    // A key the person pasted is theirs: only they can delete it at GitHub
+    if (!auth?.accessToken || auth.ownKey) return;
+    if (!(await revokeGitHub({ source: 'github', authConfig: task.payload.authConfig }))) throw new Error('GitHub did not take the sign-in back');
+    return;
+  }
+  if (task.kind === 'app-account') {
+    const adapter = getAdapter();
+    if (!adapter?.endConnectedAccount) throw new Error('The App company is not set up on this Orbit');
+    if (!(await adapter.endConnectedAccount(task.payload.providerAccountId))) throw new Error('The App company did not end the connection');
+    return;
+  }
+  if (task.kind === 'posthog') return erasePostHog(task.payload.distinctIds);
+  await accountStore().noteErased(code, task.payload.messages);
+}
+
+export async function runCleanups(now: Date = new Date(), batch = 50): Promise<{ done: number; failed: number }> {
+  const rows = await prisma.accountCleanup.findMany({ where: { doneAt: null, nextTryAt: { lte: now } }, orderBy: { nextTryAt: 'asc' }, take: batch });
+  let done = 0;
+  let failed = 0;
+  for (const row of rows) {
+    const wait = Math.min(LONGEST_WAIT, MINUTE * 2 ** Math.min(row.attempts + 1, 11));
+    // Claimed by moving its next try on, so two Orbits do not make the same call
+    const claimed = await prisma.accountCleanup.updateMany({ where: { id: row.id, nextTryAt: row.nextTryAt, doneAt: null }, data: { nextTryAt: new Date(now.getTime() + wait), attempts: { increment: 1 } } });
+    if (claimed.count !== 1) continue;
+    try {
+      await run(row.code, { kind: row.kind, payload: row.payload } as Cleanup);
+      // Nothing of the person is kept once it is done: the whole row goes
+      await prisma.accountCleanup.deleteMany({ where: { id: row.id } });
+      done += 1;
+    } catch (error) {
+      failed += 1;
+      const message = error instanceof Error ? error.message.slice(0, 200) : 'unknown';
+      await prisma.accountCleanup.updateMany({ where: { id: row.id }, data: { lastError: message } });
+      console.error(`[Account] A clean-up (${row.kind}) failed and will be tried again:`, message);
+      if (row.attempts + 1 >= LOUD_AFTER) Sentry.captureException(new Error(`Account clean-up still failing: ${row.kind}`), { tags: { area: 'account', step: 'cleanup' }, extra: { attempts: row.attempts + 1, message } });
+    }
+  }
+  return { done, failed };
+}
