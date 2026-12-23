@@ -477,6 +477,44 @@ run('AI inside pages, in a real database', () => {
     }
   });
 
+  it('leaves the key as it was when the key check gets no answer', async () => {
+    const key = await ownKey('openai', 'openai', 'https://api.openai.com/v1');
+    try {
+      const page = await pageOnKey(key);
+      keyProvider(403, 503);
+      await checkedAfter(key, await useWithKey(page));
+      expect(checks()).toBe(1);
+      expect(await keyRow(key)).toMatchObject({ downSince: null, failedReplies: 0 });
+    } finally {
+      await prisma.botsAiProvider.delete({ where: { providerId: key } });
+    }
+  });
+
+  it.each([402, 403])('answers the visitor after a %i without waiting for a key check', async (status) => {
+    const key = await ownKey('openai', 'openai', 'https://api.openai.com/v1');
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    try {
+      const page = await pageOnKey(key);
+      keyProvider(status, 200);
+      (safeRequest as jest.Mock).mockImplementation(async (...call: unknown[]) => {
+        if (!isCheck(call)) return { ok: true, status, body: 'no' };
+        await held;
+        return good;
+      });
+      // The check does not answer until after this has returned
+      const at = await useWithKey(page);
+      release();
+      await until(async () => {
+        const row = await keyRow(key);
+        return row.downSince !== null || (row.healthCheckedAt?.getTime() ?? 0) > at.getTime();
+      });
+    } finally {
+      release();
+      await prisma.botsAiProvider.delete({ where: { providerId: key } });
+    }
+  });
+
   it('marks a Gemini key down when a 400 turns out to be the key itself', async () => {
     const key = await ownKey('gemini', 'openai', kindInfo('gemini')!.base!);
     try {

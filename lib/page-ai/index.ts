@@ -407,7 +407,9 @@ export async function runPageAi(input: UseInput, now: Date = new Date()): Promis
   const answer = await askModel(provider, { ...promptFor(serving, values), maxTokens }, reply.wait * 1000);
   const status = answer.ok ? undefined : answer.status;
   if (onOwnKey && (answer.ok || (status !== undefined && KEY_FAULTS.includes(status)))) {
-    await recordReply(provider.providerId, answer.ok ? { ok: true } : { ok: false, status }).catch(() => undefined);
+    const report = recordReply(provider.providerId, answer.ok ? { ok: true } : { ok: false, status }).catch(() => undefined);
+    // Not waited for on a 402: recording it may ask the provider about the key first, and this use has failed either way
+    if (status !== 402) await report;
   } else if (onOwnKey && status !== undefined && CHECK_KEY_ON.includes(status)) {
     // Not waited for: this use has failed either way
     void checkAfterRefusal(provider.providerId, now).catch((error) => console.error('[PageAi] Could not check the key:', error instanceof Error ? error.message : 'unknown'));
