@@ -99,6 +99,9 @@ model User {
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
 
+  brickMemberships   BrickMember[] @relation("BrickMemberOf")
+  brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
+  brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
   @@map("users")
 }
 
@@ -516,6 +519,7 @@ model Universe {
   libraryShelves LibraryShelf[]
   ownershipOffer OwnershipOffer?
 
+  brickTeams BrickTeam[]
   @@map("universes")
 }
 
@@ -1037,6 +1041,11 @@ model Bot {
   behaviorType        String   @default("idle") @map("behavior_type") @db.VarChar(20)
   behaviorConfig      Json     @default("{}") @map("behavior_config")
   chatInstructions    String?  @map("chat_instructions")
+  // Set once, the first time anyone else is in a Brick, and never cleared: from then on its holder's Apps ask first
+  sharedAt            DateTime? @map("shared_at")
+  // When someone last changed what the Brick is told to do, and who: the others in it are told once (lib/brick-people.ts)
+  instructionsChangedAt   DateTime? @map("instructions_changed_at")
+  instructionsChangedById String?   @map("instructions_changed_by_id")
   movementInstructions String?  @map("movement_instructions")
   aiProviderRef       String?  @map("ai_provider_ref") @db.VarChar(100)
   // The model the bot replies with when it runs on a person's own key (#575): one of that key's models, and one its lend
@@ -1134,12 +1143,62 @@ model Bot {
   // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
   sideBySideToldAt DateTime? @map("side_by_side_told_at")
 
+  // A shared Brick: the people it is shared with besides its holder (`ownerId`), and the universes everyone of which may join.
+  members        BrickMember[]
+  teams          BrickTeam[]
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
   @@index([ownerId])
   @@index([goneAt])
   @@index([madeByBrickId])
   @@map("bots")
+}
+
+// A shared Brick (game #1992 follow-up, "A Brick your team shares"): one row for each person a Brick is shared with, besides its holder
+// (`bots.owner_id`), who always runs it and has no row. `part` is `runs` (change it, add and remove people) or `uses` (chat with it,
+// share with it, leave). `state` is `invited` (they have not answered), `joined`, `declined`, `left` or `removed`: only `joined` gives
+// access. `universeId` says they came in through "everyone in <universe>": it then needs their membership there and the Brick still
+// being shared with that universe. Nothing of the holder's (Apps, files, computer, tasks, memory) is ever a member's (lib/brick-people.ts).
+model BrickMember {
+  botId       String    @map("bot_id")
+  userId      String    @map("user_id")
+  part        String    @db.VarChar(10)
+  state       String    @db.VarChar(10)
+  universeId  String?   @map("universe_id")
+  invitedById String?   @map("invited_by_id")
+  invitedAt   DateTime  @default(now()) @map("invited_at")
+  joinedAt    DateTime? @map("joined_at")
+  endedAt     DateTime? @map("ended_at")
+  // The holder is leaving and asked this person, who only uses it, to take it over
+  handOverAt  DateTime? @map("hand_over_at")
+  // The last change of instructions this person was told about, in their own chat with the Brick
+  instructionsToldAt DateTime? @map("instructions_told_at")
+
+  // `universeId` has no relation on purpose: a deleted universe must not erase that the person was in the Brick
+  bot       Bot   @relation(fields: [botId], references: [id], onDelete: Cascade)
+  user      User  @relation("BrickMemberOf", fields: [userId], references: [id], onDelete: Cascade)
+  invitedBy User? @relation("BrickInvitedBy", fields: [invitedById], references: [id], onDelete: SetNull)
+
+  @@id([botId, userId])
+  @@index([userId, state])
+  @@index([universeId])
+  @@map("brick_members")
+}
+
+// "Everyone in <universe>": each of its people is offered the Brick and uses it once they join. It follows membership.
+model BrickTeam {
+  botId      String   @map("bot_id")
+  universeId String   @map("universe_id")
+  addedById  String?  @map("added_by_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  bot      Bot      @relation(fields: [botId], references: [id], onDelete: Cascade)
+  universe Universe @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  addedBy  User?    @relation("BrickTeamAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@id([botId, universeId])
+  @@index([universeId])
+  @@map("brick_teams")
 }
 
 // The Brick every signed-in person gets (game #1995). One row per account, written the first time the Brick is made, so

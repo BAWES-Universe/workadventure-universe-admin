@@ -781,6 +781,9 @@ function LendSheet({
               ? 'Universes where you can manage Bricks. Lending moves no Brick: in a Brick you made there, pick this key under Voice.'
               : 'Universes where you can manage Bricks. Lending moves no Brick: in a Brick you manage there, pick this key under Runs on.'}
           </p>
+          <p className="text-sm text-muted-foreground" data-testid="lend-who">
+            {voice ? 'A Brick there on this key uses it for everyone it talks to, guests included.' : 'A Brick there on this key answers everyone it talks to on it, guests included.'}
+          </p>
           {universes === null && !loadFailed && <p className="text-sm text-muted-foreground">Loading your universes…</p>}
           {loadFailed && (
             <p role="alert" className="text-sm text-[#fca5a5]">

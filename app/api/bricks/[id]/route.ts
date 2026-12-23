@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { brickJson, brickOwner } from '@/lib/brick-api';
+import { changeSettings, instructionsChange, instructionsTooLong, readSettings, standingOf } from '@/lib/brick-people';
+import { bodyOf, peopleRoute } from '@/lib/brick-people-api';
 import { listBricks } from '@/lib/brick-default';
 import { deleteBrick } from '@/lib/brick-delete';
 import { ownsBrick } from '@/lib/brick';
@@ -67,8 +69,26 @@ const changeSchema = z
   .strict();
 
 /**
+ * GET /api/bricks/:id
+ * What a Brick is like, for someone who runs it: its name, line, what it is told to be like and its look. For anyone else
+ * the answer is the same as for a Brick that does not exist.
+ */
+export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  return peopleRoute(request, async (userId) => ({ brick: await readSettings(id, userId) }));
+}
+
+/** Someone who runs a Brick they do not hold changes what the team shares of it; anything else in the body is refused. */
+function changeShared(request: NextRequest, id: string) {
+  return peopleRoute(request, async (userId) => ({
+    brick: await changeSettings(id, userId, await bodyOf(request, changeSchema.pick({ name: true, description: true, chatInstructions: true, characterTextureId: true }).strict())),
+  }));
+}
+
+/**
  * PATCH /api/bricks/:id
- * A Brick's owner changes it. Only its owner: for anyone else, a super admin included, and for a bot that lives in a
+ * A Brick's owner changes it. Someone else who runs it (a shared Brick) can change its name, line, instructions and look,
+ * and gets those back (`changeShared`). For anyone else, a super admin included, and for a bot that lives in a
  * room, the answer is the same as for a Brick that does not exist. So is it for a Brick that waits deleted (game #1996):
  * nothing about it changes, its switch least of all, until Undo. Answers with the Brick's card as the Bricks page
  * shows it.
@@ -80,6 +100,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     if (owner.response) return owner.response;
 
     const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, createdById: true, aiProviderRef: true, aiModel: true, behaviorConfig: true } });
+    if (brick && !ownsBrick(brick, owner.userId) && (await standingOf(id, owner.userId)) === 'runs') return changeShared(request, id);
     if (!brick || !ownsBrick(brick, owner.userId)) return brickJson(request, { error: 'Brick not found' }, 404);
 
     const parsed = changeSchema.safeParse(await request.json().catch(() => null));
@@ -111,8 +132,9 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       // the same order, so a save here and an edit of its key at the same moment never wait on each other. Only a save that can move it needs them
       // A key a model was checked on is taken with them (before the Brick's row, in the same order): a save that moves the Brick onto it compares that key's row at commit, so an edit of that key waits here
       if (movesIt) await (probed ? lockKeysOfRun(id, tx, lockRef, owner.userId, probed.keyId) : lockKeysOfRun(id, tx, lockRef, owner.userId));
-      const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
+      const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null; chat_instructions: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model", "chat_instructions" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
       if (held.length === 0) return null;
+      if (instructionsTooLong(change.chatInstructions, held[0].chat_instructions)) return { tooLong: true as const };
       // A model picked on its own was checked against the key it was on when it was read: when another save moved it since, that model may not be on the key it is on now
       if (change.aiModel !== undefined && change.aiProviderRef === undefined && held[0].ai_provider_ref !== brick.aiProviderRef) return { conflict: true as const };
       // The model was approved by a live check of the key as it was read. The key is read again here, at the commit: when its address, its key or its kind
@@ -147,6 +169,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           ...(change.name !== undefined ? { name: change.name } : {}),
           ...(change.description !== undefined ? { description: change.description?.trim() || null } : {}),
           ...(change.chatInstructions !== undefined ? { chatInstructions: change.chatInstructions?.trim() || null } : {}),
+          ...instructionsChange(change.chatInstructions, held[0].chat_instructions, owner.userId),
           ...(change.enabled !== undefined ? { enabled: change.enabled } : {}),
           ...(change.characterTextureId !== undefined ? { characterTextureId: change.characterTextureId } : {}),
           ...(change.aiProviderRef !== undefined ? { aiProviderRef: change.aiProviderRef } : {}),
@@ -172,6 +195,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const changedWords = 'This Brick changed while it was saved. Open it again.';
     if (saved && ('conflict' in saved || 'keyChanged' in saved)) return brickJson(request, { error: changedWords }, 409);
     if (saved && 'again' in saved) saved = await attempt(saved.again ?? null);
+    if (saved && 'tooLong' in saved) return brickJson(request, { error: 'Instructions can be at most 4,000 characters' }, 400);
     if (saved && 'keyChanged' in saved) return brickJson(request, { error: changedWords }, 409);
     if (saved && ('again' in saved || 'conflict' in saved)) throw new Error('The Brick moved again while it was being saved');
     if (!saved) return brickJson(request, { error: 'Brick not found' }, 404);

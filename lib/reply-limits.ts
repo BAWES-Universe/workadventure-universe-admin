@@ -6,6 +6,7 @@ import { textReserve } from '@/lib/voice-limit-values';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { activeMember } from '@/lib/brick-people';
 
 /**
  * Reply limits (game #1159), decided by Khalid 19 Oct and 26 Oct 2026:
@@ -31,7 +32,7 @@ export type Asker = 'guest' | 'member' | 'maker';
 
 export type ReplyAllowance =
   | { allowed: true }
-  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker };
+  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; team?: boolean };
 
 /** Where the reply would run, as the bot's AI credentials said: anything but the maker's own key is Universe AI. */
 export type ReplySource = 'universe-ai' | 'provider' | 'own-key';
@@ -88,10 +89,18 @@ export interface ReplySlot {
   limit: number;
   resetsAt: string;
   who: Asker;
+  team?: boolean;
   usage: Prisma.BotsAiUsageWhereInput;
   pending: PendingNotes;
   /** What to write down when the slot is found full, as when the first check finds a limit reached. */
   hit: { botId: string; kind: LimitKind; talkedUserId: string; windowEndsAt: Date };
+}
+
+/** An ask for more replies is over once they are answered again, whether their window reset or their number was raised. */
+export async function closeRepliesAsk(personId: string, now: Date): Promise<void> {
+  await prisma.meterRequest
+    .updateMany({ where: { personId, what: 'replies', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } })
+    .catch((error) => console.error('Error closing an answered ask for more replies:', error));
 }
 
 /**
@@ -110,7 +119,7 @@ export async function checkReplyAllowance(
   if (source !== 'universe-ai' && source !== 'provider' && source !== 'own-key') {
     throw new ReplyAllowanceError('source must be universe-ai, provider or own-key', 400);
   }
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, dailyReplyCap: true, createdById: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, dailyReplyCap: true, createdById: true, roomId: true, ownerId: true } });
   if (!bot) throw new ReplyAllowanceError('Brick not found', 404);
 
   const userId = typeof input.userId === 'string' && input.userId ? input.userId.slice(0, 255) : null;
@@ -118,7 +127,12 @@ export async function checkReplyAllowance(
 
   const person = await resolveUsagePerson(userId, input.isGuest);
   const guest = !person.personId;
-  const who: Asker = guest ? 'guest' : person.personId === bot.createdById ? 'maker' : 'member';
+  // A Brick's "maker" is whoever holds it now: handing it on moves the holder, not who first made it
+  const holderId = bot.roomId === null && bot.ownerId ? bot.ownerId : bot.createdById;
+  const who: Asker = guest ? 'guest' : person.personId === holderId ? 'maker' : 'member';
+  // Someone in a Brick a team shares: where no key of the holder's is lent for them they are on their own allowance, and when
+  // that runs out the card offers them another way on
+  const team = who === 'member' && bot.roomId === null && !!(await activeMember(botId, person.personId));
   // A signed-in person is counted by their account, so it is the same pool on every device; a guest by their id
   const personKey = person.personId ? `person:${person.personId}` : `guest:${userId}`;
   const personRows: Prisma.BotsAiUsageWhereInput = person.personId
@@ -182,7 +196,7 @@ export async function checkReplyAllowance(
     const used = await prisma.botsAiUsage.count({ where: check.where(since) });
     if (used < check.limit) {
       const endsAt = new Date(since.getTime() + check.hours * HOUR);
-      collect?.push({ kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), who, usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
+      collect?.push({ kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), who, ...(team ? { team: true } : {}), usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
       continue;
     }
     const resetsAt = new Date(since.getTime() + check.hours * HOUR);
@@ -192,7 +206,9 @@ export async function checkReplyAllowance(
         .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
         .catch((error) => console.error('Error remembering a reached reply limit:', error));
     }
-    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who };
+    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(team ? { team: true } : {}) };
   }
+  // A caller that counts again under its own lock (`collect`) closes the ask itself, once the reply is really theirs
+  if (!collect && source !== 'own-key' && person.personId) await closeRepliesAsk(person.personId, now);
   return { allowed: true };
 }

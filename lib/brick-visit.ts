@@ -163,7 +163,7 @@ export async function startVisit(brickId: string, ownerId: string, roomUrl: stri
       const livesIn = await prisma.$transaction(async (tx) => {
         // The Brick's row is held while this decides, as placing it in a room does, so a home and a visit are never both
         // written for it by two requests at once; a Brick deleted a moment ago is not visited
-        const held = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${brickId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
+        const held = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
         if (held.length === 0) return { gone: true as const };
         const home = await tx.brickHome.findUnique({ where: { botId: brickId }, select: { room: { select: { name: true } } } });
         if (home) return { room: home.room.name };
