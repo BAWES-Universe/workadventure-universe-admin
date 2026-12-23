@@ -34,9 +34,12 @@ const mockSummaries = jest.fn();
 jest.mock('@/lib/activity-summaries', () => ({ MAX_SUMMARY_IDS: 100, activitySummaries: (...args: unknown[]) => mockSummaries(...args) }));
 const mockRank = jest.fn();
 jest.mock('@/lib/universe-rank', () => ({ rankThisWeek: (...args: unknown[]) => mockRank(...args) }));
+const mockAccessFor = jest.fn();
+jest.mock('@/lib/role-access', () => ({ ...jest.requireActual('@/lib/role-access'), accessFor: (...args: unknown[]) => mockAccessFor(...args) }));
 jest.mock('@/lib/contact', () => ({ reachableBy: (...args: unknown[]) => mockReachableBy(...args) }));
 
 import { prisma } from '@/lib/db';
+import { fromKeys } from '@/lib/permissions';
 import { myPlaces, placeAt, placesOfUniverse, RECENT_ROOMS, searchPlaces, starRoom, starUniverse, starWorld } from '@/lib/my-places';
 
 const db = prisma as unknown as Record<string, Record<string, jest.Mock>> & { $transaction: jest.Mock; $executeRaw: jest.Mock };
@@ -70,6 +73,7 @@ const universe = (id: string, ownerId: string, rooms = 1) => ({
 beforeEach(() => {
   jest.clearAllMocks();
   mockHidden.mockResolvedValue(null);
+  mockAccessFor.mockResolvedValue(null);
   mockFindAccount.mockResolvedValue(null);
   mockSummaries.mockResolvedValue({});
   mockRank.mockResolvedValue(null);
@@ -188,6 +192,7 @@ describe('placesOfUniverse', () => {
       runBy: 'Layla',
       visitsThisWeek: 0,
       rank: null,
+      canInvite: false,
     });
     expect(places?.worlds.map((world) => [world.id, world.rooms.map(({ id }) => id)])).toEqual([['w1', ['a', 'c']]]);
   });
@@ -203,6 +208,22 @@ describe('placesOfUniverse', () => {
     const places = await placesOfUniverse(ME, 'u1');
     expect(places?.universe).toMatchObject({ visitsThisWeek: 94, rank: { position: 3, of: 64 } });
     expect(places?.worlds[0]).toMatchObject({ members: 3, stars: 5, peakHourUtc: 14 });
+  });
+
+  it('says whether you may invite people, to all of it or to some of its worlds', async () => {
+    db.universe.findFirst.mockResolvedValue(found);
+    db.room.findMany.mockResolvedValue([]);
+    const nothing = { full: false, everywhere: BigInt(0), perWorld: new Map(), worldIds: ['w1'] };
+    const invites = fromKeys(['INVITE_AND_REMOVE']);
+    for (const [access, canInvite] of [
+      [nothing, false],
+      [{ ...nothing, everywhere: invites }, true],
+      [{ ...nothing, perWorld: new Map([['w1', invites]]) }, true],
+      [{ ...nothing, full: true }, true],
+    ]) {
+      mockAccessFor.mockResolvedValue(access);
+      expect((await placesOfUniverse(ME, 'u1'))?.universe.canInvite).toBe(canInvite);
+    }
   });
 
   it('says where you may make a room, and shows an empty world to who can fill it', async () => {

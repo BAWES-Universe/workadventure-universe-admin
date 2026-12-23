@@ -6,6 +6,7 @@ import type { SessionUser } from '@/lib/auth-session';
 import { reachableBy } from '@/lib/contact';
 import { prisma } from '@/lib/db';
 import { findAccount, SEARCH_MAX_LENGTH, SEARCH_MIN_LENGTH, searchPeople } from '@/lib/friends';
+import { accessFor, worldsAllowing } from '@/lib/role-access';
 import { canSeeRoom, canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { rankThisWeek } from '@/lib/universe-rank';
 import { hiddenSystemOwnerId, notSystemRoom, notSystemUniverse, NOT_SYSTEM_USER } from '@/lib/system-user';
@@ -66,6 +67,8 @@ export interface PlaceUniversePage extends PlaceUniverse {
   visitsThisWeek: number;
   /** Where it stands among the public universes by visits this week. Null for a private one, and for a week without visits. */
   rank: { position: number; of: number } | null;
+  /** You may invite people to it, or to some of its worlds. */
+  canInvite: boolean;
 }
 
 export interface PlacePerson {
@@ -397,14 +400,16 @@ export async function placesOfUniverse(viewer: SessionUser, universeId: string) 
     orderBy: [{ world: { createdAt: 'asc' } }, { createdAt: 'asc' }],
   });
   const worldIds = universe.worlds.map((world) => world.id);
-  const [visible, facts, worldNumbers, worldStars, numbers, rank] = await Promise.all([
+  const [visible, facts, worldNumbers, worldStars, numbers, rank, access] = await Promise.all([
     toRooms(rows, viewer),
     universeFacts(viewer, [universe]),
     numbersOf('worlds', worldIds, viewer),
     starsOfWorlds(worldIds),
     numbersOf('universes', [universe.id], viewer),
     rankThisWeek(universe),
+    accessFor(prisma, universe.id, viewer),
   ]);
+  const inviteTo = access ? worldsAllowing(access, 'INVITE_AND_REMOVE') : [];
   const worlds = universe.worlds.map(
     (world): PlaceWorld => ({
       id: world.id,
@@ -437,6 +442,7 @@ export async function placesOfUniverse(viewer: SessionUser, universeId: string) 
       runBy: universe.owner?.name ?? null,
       visitsThisWeek: numbers.get(universe.id)?.visitsThisWeek ?? 0,
       rank,
+      canInvite: inviteTo === 'all' || inviteTo.length > 0,
     } satisfies PlaceUniversePage,
     // An empty world shows only to who can make its first room.
     worlds: worlds.filter((world) => world.rooms.length > 0 || world.canBuild),
