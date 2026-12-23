@@ -263,9 +263,9 @@ async function eraseSharedNames(person: Person, messages: string): Promise<void>
 
 /**
  * Files they sent Bricks, and files Bricks made for them: the rows go, and a stored file that goes too is listed for the bot
- * server to remove. Only one known to be theirs (sent by them in a direct chat, or marked proven), and never one that
- * somebody else's file row still opens. "Erase" takes what they sent, wherever they sent it, so what other people listed
- * from a nearby chat does not keep it. "Keep" leaves what others saw and takes only what nobody but them ever saw: files in
+ * server to remove. Only one known to be theirs (sent by them in a direct chat, or marked proven). "Erase" takes what they sent, wherever they sent it, so what other people listed
+ * from a nearby chat does not keep it; one that another row still names is listed and waits until that row goes too
+ * (pendingFileRemovals). "Keep" leaves what others saw and takes only what nobody but them ever saw: files in
  * direct chats with a Brick. A file a Brick made is theirs alone only in a direct chat, whichever they chose.
  */
 async function eraseSentFiles(person: Person, messages: string): Promise<void> {
@@ -274,13 +274,14 @@ async function eraseSentFiles(person: Person, messages: string): Promise<void> {
   const proven = Prisma.sql`(f."upload_proven" OR (f."chat_kind" = 'dm' AND f."source" = 'person'))`;
   const privateChat = Prisma.sql`f."chat_kind" = 'dm'
         AND f."file_id" NOT IN (SELECT "id" FROM (${listedFileIds()} UNION ALL ${fileIdsInRows(Prisma.sql`"chat_kind" <> 'dm'`)}) AS "named" WHERE "id" IS NOT NULL)`;
+  const elsewhere = Prisma.sql`f."file_id" NOT IN (SELECT "id" FROM (${fileIdsInRows(Prisma.sql`NOT ${isTheirs}`)}) AS "named" WHERE "id" IS NOT NULL)`;
+  const free = messages === 'erase' ? Prisma.sql`(f."source" = 'person' OR ${elsewhere})` : elsewhere;
   const goes = messages === 'erase' ? Prisma.sql`(f."source" = 'person' OR (${privateChat}))` : Prisma.sql`(${privateChat})`;
   await prisma.$transaction([
     prisma.$executeRaw(BOT_FILES_DELETE_LOCK),
     prisma.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
       SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" FROM ${fileRowsWithCopy()} f
-      WHERE ${isTheirs} AND ${proven} AND ${goes} AND f."file_id" IS NOT NULL
-        AND f."file_id" NOT IN (SELECT "id" FROM (${fileIdsInRows(Prisma.sql`NOT ${isTheirs}`)}) AS "named" WHERE "id" IS NOT NULL)
+      WHERE ${isTheirs} AND ${proven} AND ${goes} AND f."file_id" IS NOT NULL AND ${free}
       ON CONFLICT DO NOTHING`,
     prisma.$executeRaw`DELETE FROM "bot_files" WHERE ${isTheirs}`,
     // Who was in the chat of someone else's file
