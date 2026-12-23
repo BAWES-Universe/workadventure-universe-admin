@@ -142,14 +142,14 @@ export default function MemoryBrowsePage() {
       <PageHeader
         kind="bot"
         title="Memory"
-        context={<span>What each bot remembers about the players it has met.</span>}
+        context={<span>What each Brick remembers about the players it has met.</span>}
       />
 
       <FilterRow label="Filter memory" className="lg:grid-cols-5">
         <ApplyFilter
           id="botId"
-          label="Bot ID"
-          placeholder="Bot ID"
+          label="Brick ID"
+          placeholder="Brick ID"
           value={botIdInput}
           onChange={setBotIdInput}
           onApply={() => setFilters({ ...filters, botId: botIdInput, page: 1 })}
@@ -178,7 +178,7 @@ export default function MemoryBrowsePage() {
 
       {hiddenCount > 0 && (
         <p className="text-sm text-muted-foreground" role="status">
-          {hiddenCount.toLocaleString()} {hiddenCount === 1 ? 'memory entry' : 'memory entries'} not shown: bot chat telemetry is off for {hiddenCount === 1 ? 'the bot' : 'their bots'}.
+          {hiddenCount.toLocaleString()} {hiddenCount === 1 ? 'memory entry' : 'memory entries'} not shown: Brick chat telemetry is off for {hiddenCount === 1 ? 'the Brick' : 'their Bricks'}.
         </p>
       )}
 
@@ -191,7 +191,7 @@ export default function MemoryBrowsePage() {
             No memory entries match these filters.
           </p>
         ) : (
-          <EmptyCard kind="bot" title="No memory yet." text="Bots remember players here once they have talked." />
+          <EmptyCard kind="bot" title="No memory yet." text="Bricks remember players here once they have talked." />
         ))
       ) : (
             <>
@@ -201,7 +201,7 @@ export default function MemoryBrowsePage() {
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead>Bot ID</TableHead>
+                      <TableHead>Brick ID</TableHead>
                       <TableHead>Player</TableHead>
                       <TableHead>Last Updated</TableHead>
                       <TableHead>Memories</TableHead>
@@ -278,7 +278,7 @@ export default function MemoryBrowsePage() {
                       <div className="space-y-3">
                         <div className="flex items-start justify-between">
                           <div className="space-y-1">
-                            <div className="text-sm font-medium text-muted-foreground">Bot ID</div>
+                            <div className="text-sm font-medium text-muted-foreground">Brick ID</div>
                             <AuthLink
                               href={`/admin/bots/${mem.botId}`}
                               className="text-primary hover:underline font-mono text-sm font-semibold"

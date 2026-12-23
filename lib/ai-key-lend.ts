@@ -147,13 +147,13 @@ export async function moveBotsOffKey(
         userId: universe.ownerId,
         kind: 'ai-key-moved',
         dedupeKey: `moved:${providerId}:${universe.id}:${names.length === 1 ? universe.botIds[0] : 'many'}:${moment}`,
-        title: names.length === 1 ? `${names[0]} moved to Universe AI` : `${names.length} bots moved to Universe AI`,
+        title: names.length === 1 ? `${names[0]} moved to Universe AI` : `${names.length} Bricks moved to Universe AI`,
         body: `${
           options.why === 'models-gone'
             ? `${who} no longer has any of the models an AI key was allowed to use in ${universe.name}`
             : `${who} ${options.why === 'revoked' ? 'revoked their AI key' : `pulled their AI key from ${universe.name}`}`
         }. ${
-          names.length === 1 ? 'The bot now replies' : `The ${names.length} bots now reply`
+          names.length === 1 ? 'The Brick now replies' : `The ${names.length} Bricks now reply`
         } on Universe AI.${
           universeAiMissing ? ' Universe AI has no provider switched on yet, so they stay quiet until a super admin enables one.' : ''
         }`,
@@ -227,9 +227,9 @@ export async function moveBotsToAllowedModel(
         userId: universe.ownerId,
         kind: 'ai-key-moved',
         dedupeKey: `models:${key.providerId}:${universe.id}:${moved.length === 1 ? moved[0].id : 'many'}:${new Date().toISOString()}`,
-        title: names.length === 1 ? `${names[0]} now replies with ${options.firstAllowed}` : `${names.length} bots now reply with ${options.firstAllowed}`,
-        body: `${options.actor.name || 'Someone'} changed which models of their AI key bots in ${universe.name} may use. ${
-          names.length === 1 ? 'The bot was on one they took out, so it now replies' : `The ${names.length} bots were on ones they took out, so they now reply`
+        title: names.length === 1 ? `${names[0]} now replies with ${options.firstAllowed}` : `${names.length} Bricks now reply with ${options.firstAllowed}`,
+        body: `${options.actor.name || 'Someone'} changed which models of their AI key Bricks in ${universe.name} may use. ${
+          names.length === 1 ? 'The Brick was on one they took out, so it now replies' : `The ${names.length} Bricks were on ones they took out, so they now reply`
         } with ${options.firstAllowed}.`,
         href: `/admin/universes/${universe.id}`,
       });

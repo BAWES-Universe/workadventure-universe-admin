@@ -141,7 +141,7 @@ export async function checkVisionPick(
   }
 }
 
-const OTHER_OWNER_TEXT = 'This bot runs on someone else’s key, so its images can’t go to your key. Move it to your key first.';
+const OTHER_OWNER_TEXT = 'This Brick runs on someone else’s key, so its images can’t go to your key. Move it to your key first.';
 
 /** The same check for a bot's whole behavior config as it arrives on a save: only a `vision` key in it is judged here. */
 export async function checkConfigVision(
