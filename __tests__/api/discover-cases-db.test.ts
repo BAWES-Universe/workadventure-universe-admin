@@ -235,7 +235,6 @@ db('Pages on Discover private cases', () => {
   it('distinguishes automatic rejections from holds and supports existing admin holds', async () => {
     const { ref, itemId, listingId } = await page(true);
     expect((await discoverStatus(ref)).held).toBeUndefined();
-    expect((await review(game({ itemId }, sara))).status).toBe(404);
     await holdListing(listingId, 'policy', huda.id);
     expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
     expect(await prisma.discoverCase.findFirst({ where: { itemId } })).toMatchObject({ reporterId: null, reason: 'review', text: null });
@@ -557,6 +556,42 @@ db('Pages on Discover private cases', () => {
     expect(warn).not.toHaveBeenCalled();
     // The queue offers Release for it: the case is about the hold there is.
     expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === first.number)).toMatchObject({ held: true });
+  });
+
+  it('lets the maker ask about a check that said no, and a person list it or keep it off', async () => {
+    const { itemId, listingId, ref } = await page(true);
+    expect((await review(game({ itemId }, omar))).status).toBe(404);
+    expect(await (await review(game({ itemId }, sara))).json()).toEqual({ requested: true });
+    const opened = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    expect(opened).toMatchObject({ reason: 'review', reporterId: null, listingId, closedAt: null });
+    const shown = async () => (await (await list()).json()).cases.find((row: { number: number }) => row.number === opened.number);
+    expect(await shown()).toMatchObject({ held: false, refused: 'policy', openPath: `/a/${ref.id}/v/1` });
+    // Keep it off: the case closes and nothing about the listing changes
+    expect((await change(opened.number, 'close')).status).toBe(200);
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes' });
+    // Asked again, and this time a person says yes
+    expect((await review(game({ itemId }, sara))).status).toBe(200);
+    const before = await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } });
+    expect((await change(opened.number, 'release')).status).toBe(200);
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'on_discover', reason: null });
+    const after = await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } });
+    expect(after).toMatchObject({ heldReason: null, epoch: before.epoch + 1, listedAt: expect.any(Date) });
+    expect((await read(opened.number)).closedAt).toBeInstanceOf(Date);
+    // A late answer to the old question cannot take it back
+    expect((await acceptCheckResult({ listingId, epoch: before.epoch, outcome: { kind: 'needs_changes', reason: 'policy' } })).accepted).toBe(false);
+    expect((await review(game({ itemId }, sara))).status).toBe(404); // nothing left to ask about
+  });
+
+  it('lists nothing when what the check refused is not what is there any more', async () => {
+    const { itemId, listingId, ref } = await page(true);
+    expect((await review(game({ itemId }, sara))).status).toBe(200);
+    const { number } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    await prisma.artifact.update({ where: { id: ref.id }, data: { publishedTitle: 'Another name' } });
+    const refused = await change(number, 'release');
+    expect(refused.status).toBe(409);
+    expect((await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } })).state).not.toBe('on_discover');
+    expect((await read(number)).closedAt).toBeNull();
+    expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toMatchObject({ refused: null });
   });
 
   it('serializes a review request with a report being written for the same listing', async () => {

@@ -18,6 +18,7 @@ const SERVER_A = `dec-a-${tag}`;
 const SERVER_B = `dec-b-${tag}`;
 const KEY_OF_A_BRICK_OWNER = `dec-own-${tag}`;
 let ownerId = '';
+const connection = (id: string, company: string) => ({ id, company, model: 'made-up-' + id, name: 'Made up', url: 'https://' + id + '.example.test', apiKeyEncrypted: 'sealed', keyLast4: 'fake', priceIn: 0, priceOut: 0, termsSeen: '2026-12-23' });
 
 run('Universe AI Decisions on the Prisma store', () => {
   const routes = new FakeRoutes();
@@ -30,13 +31,11 @@ run('Universe AI Decisions on the Prisma store', () => {
     routes.register();
     const owner = await prisma.user.create({ data: { uuid: randomUUID(), email: `dec-${tag}@example.test`, name: 'Dec' } });
     ownerId = owner.id;
-    await prisma.botsAiProvider.createMany({
-      data: [
-        { providerId: SERVER_A, name: 'fake-a', type: 'openai', enabled: true },
-        { providerId: SERVER_B, name: 'fake-b', type: 'openai', enabled: true },
-        { providerId: KEY_OF_A_BRICK_OWNER, name: 'fake-own', type: 'openai', enabled: true, ownerId },
-      ],
+    await prisma.decisionConnection.createMany({
+      data: [connection(SERVER_A, 'perplexity'), connection(SERVER_B, 'typesafe')],
     });
+    // A key someone typed for chatting is in another table altogether
+    await prisma.botsAiProvider.create({ data: { providerId: KEY_OF_A_BRICK_OWNER, name: 'fake-own', type: 'openai', enabled: true, ownerId } });
     // The slots are shared with the rest of the database: start from none
     await prisma.decisionJob.deleteMany({});
     await prisma.decisionLog.deleteMany({});
@@ -52,7 +51,8 @@ run('Universe AI Decisions on the Prisma store', () => {
     await prisma.decisionEvent.deleteMany({});
     await prisma.decisionRevision.deleteMany({});
     await prisma.decisionSlot.deleteMany({});
-    await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [SERVER_A, SERVER_B, KEY_OF_A_BRICK_OWNER] } } });
+    await prisma.decisionConnection.deleteMany({ where: { id: { in: [SERVER_A, SERVER_B] } } });
+    await prisma.botsAiProvider.deleteMany({ where: { providerId: KEY_OF_A_BRICK_OWNER } });
     await prisma.user.deleteMany({ where: { id: ownerId } });
     await prisma.$disconnect();
   });
@@ -65,7 +65,7 @@ run('Universe AI Decisions on the Prisma store', () => {
     expect(await engine.runNext('discover-check')).toBeNull();
   });
 
-  it('only a Universe AI server provider can be a route, never a key that belongs to someone', async () => {
+  it('only a connected decision model can be a route, never a key typed for chatting', async () => {
     await expect(config.save('discover-check', { providerId: KEY_OF_A_BRICK_OWNER, protocol: 'decision', model: 'm', policyVersion: 'p1' }, 'admin')).rejects.toMatchObject({ code: 'provider_not_allowed' });
     await expect(config.save('discover-check', { providerId: 'does-not-exist', protocol: 'decision', model: 'm', policyVersion: 'p1' }, 'admin')).rejects.toMatchObject({ code: 'provider_not_allowed' });
   });
@@ -80,7 +80,7 @@ run('Universe AI Decisions on the Prisma store', () => {
     expect(gate.commits).toHaveLength(1);
     const log = await prisma.decisionLog.findMany({});
     expect(log).toHaveLength(1);
-    expect(log[0]).toMatchObject({ verdict: 'eligible', provider: 'fake-a', model: 'model-a', revisionId: first.id });
+    expect(log[0]).toMatchObject({ verdict: 'eligible', provider: 'Perplexity', model: 'model-a', revisionId: first.id });
 
     const second = await config.save('discover-check', { providerId: SERVER_B, protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'admin');
     expect(second.number).toBe(2);
@@ -279,5 +279,91 @@ run('Universe AI Decisions on the Prisma store', () => {
       }),
     ).rejects.toThrow('stop');
     expect(await store.getSlot('picture-check')).toEqual(before);
+  });
+
+  describe('H1: the spending ledger', () => {
+    const slot = 'picture-check' as const;
+    const clear = async () => { await prisma.decisionSpend.deleteMany({}); await prisma.decisionMonth.deleteMany({}); };
+    beforeEach(clear);
+    afterAll(async () => { await clear(); await prisma.decisionLog.deleteMany({}); });
+    const spent = async () => (await store.getMonth()).spentMicros;
+    const reserve = async (on: 'picture-check' | 'voice-check', micros: number) => {
+      const taken = await store.reserveSpend(on, micros);
+      return 'refusal' in taken ? taken.refusal : taken.period;
+    };
+
+    it('starts empty: nothing is reserved until a monthly amount was typed', async () => {
+      expect(await store.getSpend(slot)).toEqual({ committedMicros: 0, paidRejectRetries: null });
+      expect(await store.getMonth()).toEqual({ limitMicros: null, spentMicros: 0 });
+      expect(await reserve(slot, 1)).toBe('spending_limit_required');
+      await store.setSpend(slot, { paidRejectRetries: 3 }); // a number of retries is not an amount
+      expect(await reserve(slot, 1)).toBe('spending_limit_required');
+      expect(await store.getSpend(slot)).toEqual({ committedMicros: 0, paidRejectRetries: 3 });
+    });
+
+    it('many reservations at once, over two jobs, never go past the one monthly amount', async () => {
+      await store.setMonthLimit(50);
+      const answers = await Promise.all(Array.from({ length: 20 }, (_, index) => reserve(index % 2 ? slot : 'voice-check', 10)));
+      expect(answers.filter((answer) => /^\d{4}-\d{2}$/.test(answer))).toHaveLength(5);
+      expect(answers.filter((answer) => answer === 'spending_limit_reached')).toHaveLength(15);
+      expect(await spent()).toBe(50);
+      expect((await store.getSpend(slot)).committedMicros + (await store.getSpend('voice-check')).committedMicros).toBe(50);
+    });
+
+    it('a settled call counts what it cost, an unreported one its reservation, and an over-charge what was charged', async () => {
+      await store.setMonthLimit(100);
+      const period = await reserve(slot, 10);
+      await store.settleSpend(slot, period, 10, 7);
+      expect(await spent()).toBe(7);
+      await reserve(slot, 10);
+      await store.settleSpend(slot, period, 10, null);
+      expect(await spent()).toBe(17);
+      await reserve(slot, 10);
+      await store.settleSpend(slot, period, 10, 12);
+      expect(await spent()).toBe(29);
+      expect((await store.getSpend(slot)).committedMicros).toBe(29);
+    });
+
+    it('a new month starts from nothing, and a late charge of the old month does not touch it', async () => {
+      await store.setMonthLimit(100);
+      await prisma.decisionMonth.update({ where: { id: 'all' }, data: { period: '2000-01', committedMicros: BigInt(100) } });
+      expect(await spent()).toBe(0);
+      const period = await reserve(slot, 60);
+      expect(period).not.toBe('2000-01');
+      await store.settleSpend(slot, '2000-01', 60, 1);
+      expect(await spent()).toBe(60);
+    });
+
+    it('lowering the amount below what was counted only means it is reached, and clearing it stops all spending', async () => {
+      await store.setMonthLimit(100);
+      await reserve(slot, 60);
+      await store.setMonthLimit(20);
+      expect(await reserve(slot, 1)).toBe('spending_limit_reached');
+      expect(await spent()).toBe(60);
+      await store.setMonthLimit(null);
+      expect(await reserve(slot, 1)).toBe('spending_limit_required');
+    });
+
+    it('the tables themselves refuse a zero or negative amount and a negative count', async () => {
+      await expect(prisma.$executeRaw`INSERT INTO decision_month (id, limit_micros) VALUES ('all', 0)`).rejects.toThrow();
+      await expect(prisma.$executeRaw`INSERT INTO decision_spend (slot, paid_reject_retries) VALUES ('discover-check', -1)`).rejects.toThrow();
+      await expect(prisma.$executeRaw`INSERT INTO decision_spend (slot, committed_micros) VALUES ('discover-check', -1)`).rejects.toThrow();
+    });
+
+    it('counts, per slot and subject, only answers that were paid for and rejected', async () => {
+      const log = (subjectRef: string, errorCode: string | null, logSlot: 'discover-check' | 'picture-check' = slot) => prisma.decisionLog.create({ data: {
+        jobId: 'j-' + randomUUID(), slot: logSlot, mode: 'live', subjectRef, verdict: 'wait', reasonCode: errorCode ?? 'ok', errorCode, usedFallback: false,
+      } });
+      await log('l:x', 'bad_schema');
+      await log('l:x', 'route_mismatch');
+      await log('l:x', 'provider_http_502');
+      await log('l:x', 'timeout');
+      await log('l:x', null);
+      await log('l:x', 'bad_schema', 'discover-check');
+      await log('l:y', 'bad_schema');
+      expect(await store.countPaidRejects(slot, 'l:x')).toBe(3);
+      expect(await store.countPaidRejects('discover-check', 'l:x')).toBe(1);
+      expect(await store.countPaidRejects(slot, 'l:none')).toBe(0);
+    });
   });
 });

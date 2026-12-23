@@ -23,6 +23,15 @@ export const caseWords = {
     release: 'Release',
     close: 'Close',
     more: 'More cases',
+    refused: {
+      policy: 'The check said no: it does not fit the Discover rules',
+      does_not_load: 'The check said no: it did not open',
+      cover_mismatch: 'The check said no: its picture does not match it',
+      details_missing: 'The check said no: its title or description is not clear',
+    },
+    approve: 'Show on Discover',
+    keepOff: 'Keep it off',
+    open: 'Open the page',
   },
   ar: {
     scam: 'تخدع الناس (تسجيل دخول مزيّف، احتيال)',
@@ -43,5 +52,14 @@ export const caseWords = {
     release: 'رفع التقييد',
     close: 'إغلاق',
     more: 'المزيد من البلاغات',
+    refused: {
+      policy: 'رفضها الفحص: لا تتوافق مع قواعد Discover',
+      does_not_load: 'رفضها الفحص: لم تُفتح',
+      cover_mismatch: 'رفضها الفحص: صورتها لا تطابق محتواها',
+      details_missing: 'رفضها الفحص: عنوانها أو وصفها غير واضح',
+    },
+    approve: 'اعرضها على Discover',
+    keepOff: 'أبقِها خارج Discover',
+    open: 'افتح الصفحة',
   },
 };

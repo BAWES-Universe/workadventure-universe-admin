@@ -2,7 +2,7 @@
  * The address of a private artifact's file holds its pass (game #1994). Nothing about a request for one is traced, and
  * an error that happens while serving one is reported without the pass.
  */
-import { isPrivateFileTrace, scrubPrivateAddress, tracesSamplerAt, withoutPass } from '@/lib/sentry-private';
+import { isPrivateFileTrace, scrubKeyRequest, scrubPrivateAddress, tracesSamplerAt, withoutPass } from '@/lib/sentry-private';
 
 const PASS = 'q3J8mZ0kV1xY2wT4uS6rP8oN0lK2jH4gF6dS8aQ0zX1';
 const ORIGIN = 'https://orbit.example.test';
@@ -29,6 +29,19 @@ describe('traces', () => {
     expect(inheritOrSampleWith).not.toHaveBeenCalled();
     expect(sampler({ name: 'GET /api/bots', inheritOrSampleWith })).toBe(0.25);
     expect(inheritOrSampleWith).toHaveBeenCalledWith(0.25);
+  });
+});
+
+describe('a decision model’s key', () => {
+  it('is in no trace of the requests it is typed into, and in no event about them', () => {
+    const sampler = tracesSamplerAt(1);
+    const inheritOrSampleWith = (fallback: number) => fallback;
+    for (const path of ['/api/admin/decisions', '/api/admin/decisions/connections', '/api/admin/decisions/voice-check']) {
+      expect(sampler({ name: 'POST ' + path, inheritOrSampleWith })).toBe(0);
+      expect(sampler({ normalizedRequest: { url: 'https://orbit.example' + path }, inheritOrSampleWith })).toBe(0);
+      const event = scrubKeyRequest({ request: { url: 'https://orbit.example' + path, data: '{"key":"SECRET"}', headers: { a: 'b' } } });
+      expect(JSON.stringify(event)).not.toContain('SECRET');
+    }
   });
 });
 
