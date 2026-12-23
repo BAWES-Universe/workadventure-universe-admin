@@ -291,6 +291,7 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.equal(lists.find((i) => i.of === 'postgres').held, true);
       const report = await backupOnce();
       assert.equal(item(report, 'postgres', 'app').held, true);
+      assert.ok(Date.parse(item(report, 'postgres', 'app').at));
       await createDatabase('after_loss');
       await restore(['database', 'app', urlOf('after_loss')]);
       assert.equal(await rows('after_loss', 'SELECT count(*) FROM events'), '39');

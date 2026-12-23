@@ -138,14 +138,22 @@ describe('settings', () => {
     expect(Date.parse(answer.dropsAcceptedAt)).toBeGreaterThanOrEqual(before);
   });
 
+  it('accepts only up to what the page had seen, and never moves that back', async () => {
+    const accept = async (seenAt: string) => (await (await PATCH(request('/api/admin/backups', 'PATCH', { acceptDrops: true, seenAt }))).json()).settings.dropsAcceptedAt;
+    expect(await accept('2026-01-01T12:00:00Z')).toBe('2026-01-01T12:00:00.000Z');
+    expect(await accept('2026-01-01T06:00:00Z')).toBe('2026-01-01T12:00:00.000Z');
+    expect(Date.parse(await accept('2999-01-01T00:00:00Z'))).toBeLessThanOrEqual(Date.now());
+  });
+
   it('keeps that a copy was held, so a page can say so without the raw text', async () => {
-    await send(report({ ok: false, items: [{ kind: 'deletions', of: 'postgres', name: 'app', ok: false, held: true, error: 'held, far less than before' }] }));
+    const at = '2026-01-01T03:00:00.000Z';
+    await send(report({ ok: false, items: [{ kind: 'deletions', of: 'postgres', name: 'app', ok: false, held: true, at, error: 'held, far less than before' }] }));
     const [source] = (await read()).sources;
-    expect(source.full.items).toEqual([{ kind: 'deletions', of: 'postgres', name: 'app', ok: false, held: true }]);
+    expect(source.full.items).toEqual([{ kind: 'deletions', of: 'postgres', name: 'app', ok: false, held: true, at }]);
   });
 
   it('refuses values that would keep nothing or make no sense', async () => {
-    for (const body of [{}, { keepDaily: 0 }, { hourUtc: 24 }, { keepWeekly: 1.5 }, { dropPercent: 100 }, { acceptDrops: false }, { dropsAcceptedAt: '2030-01-01' }, { constructor: 1 }, { other: 1 }]) {
+    for (const body of [{}, { keepDaily: 0 }, { hourUtc: 24 }, { keepWeekly: 1.5 }, { dropPercent: 100 }, { acceptDrops: false }, { seenAt: '2026-01-01T00:00:00Z' }, { acceptDrops: true, seenAt: 'soon' }, { dropsAcceptedAt: '2030-01-01' }, { constructor: 1 }, { other: 1 }]) {
       expect((await PATCH(request('/api/admin/backups', 'PATCH', body))).status).toBe(400);
     }
     expect(mockRows.size).toBe(0);

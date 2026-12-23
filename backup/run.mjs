@@ -18,7 +18,8 @@ async function attempt(item, work) {
 }
 
 // Held is a failure the person must see, and not one that trying again would mend
-const unless = (why, result) => (why ? { ...result, ok: false, held: true, error: why } : result);
+// `at` says when the held copy or list was taken, so an accept can tell what it had covered
+const unless = (why, at, result) => (why ? { ...result, ok: false, held: true, at, error: why } : result);
 
 async function database(config, source, settings) {
   await enoughSpace(await databaseBytes(source.value));
@@ -35,7 +36,7 @@ async function database(config, source, settings) {
     const { tables } = await restoreTest(back, taken);
     // Only now is it a good copy. The same bytes again cost next to nothing to store
     if (!why) await keepFile(config.name, { ...copy, state: 'good' }, back);
-    return unless(why, { bytes, rows: taken.rows, tablesRestored: tables });
+    return unless(why, taken.takenAt, { bytes, rows: taken.rows, tablesRestored: tables });
   });
 }
 
@@ -49,7 +50,7 @@ async function redis(config, source, settings) {
     // Keys come and go all day; only losing all of them says something
     const why = last?.count >= SMALL && keys === 0 ? judge(copies, keys, settings) : null;
     const { bytes } = await keepFile(config.name, { kind: 'redis', name: source.name, state: why ? 'held' : 'good', count: keys, takenAt }, file);
-    return unless(why, { bytes });
+    return unless(why, takenAt, { bytes });
   });
 }
 
@@ -57,13 +58,14 @@ async function folder(config, source, settings) {
   const takenAt = new Date().toISOString();
   const count = (await folderFiles(source.value)).length;
   const why = judge(await snapshots(config.name, 'dir', source.name), count, settings);
-  return unless(why, await keepFolder(config.name, { kind: 'dir', name: source.name, state: why ? 'held' : 'good', count, takenAt }, source.value));
+  return unless(why, takenAt, await keepFolder(config.name, { kind: 'dir', name: source.name, state: why ? 'held' : 'good', count, takenAt }, source.value));
 }
 
 async function bucket(config, source, settings, sealed) {
+  const takenAt = new Date().toISOString();
   const count = await withTempDir((dir) => bucketFiles(source.value, join(dir, 'files')));
   const why = judge(await snapshots(config.name, 'keys-bucket', source.name), count, settings);
-  return unless(why, await mirrorBucket(config.name, source.name, source.value, sealed, { additive: Boolean(why) }));
+  return unless(why, takenAt, await mirrorBucket(config.name, source.name, source.value, sealed, { additive: Boolean(why) }));
 }
 
 const COPY = { postgres: database, redis, dir: folder, bucket };
@@ -91,7 +93,7 @@ async function list(config, source, settings) {
     const kind = `keys-${source.kind}`;
     const why = judge(await snapshots(config.name, kind, source.name), count, settings);
     await keepFile(config.name, { kind, name: source.name, state: why ? 'held' : 'good', count, takenAt }, file);
-    return unless(why, { rows: count });
+    return unless(why, takenAt, { rows: count });
   });
 }
 
