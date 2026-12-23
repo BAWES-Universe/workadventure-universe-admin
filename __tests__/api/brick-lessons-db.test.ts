@@ -7,7 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
 import { LESSONS, tableIn } from '@/lib/brick-lessons/catalogue';
-import { claimLessonWork, forget, keptLessons, learn, lessonsOf, mayGoOn, offerFor, putBack, setLessonsBy, takeAnswers, testOf, told } from '@/lib/brick-lessons';
+import { claimLessonWork, forget, keptLessons, learn, lessonsOf, mayGoOn, offerFor, putBack, setLessonsBy, takeAnswer, testOf, told } from '@/lib/brick-lessons';
+import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -34,18 +35,53 @@ const claim = async () => {
   if (!work) throw new Error('nothing to do');
   return work;
 };
+const save = async (work: { botId: string; lessonId: string; lease: string }, round: 'before' | 'after', list: { id: number; answer: string }[], now?: Date) => {
+  for (const { id, answer } of list) expect(await takeAnswer(work.botId, work.lessonId, work.lease, round, id, answer, now)).toBe(true);
+};
 const finish = async (before: number[], after: number[]) => {
   const work = await claim();
-  expect(await takeAnswers(work.botId, work.lessonId, work.lease, { before: answers(before), after: answers(after) })).toBe(true);
+  await save(work, 'before', answers(before));
+  await save(work, 'after', answers(after));
 };
+const later = (hours: number) => new Date(Date.now() + hours * 3_600_000);
 
 describe('the marker', () => {
-  it('takes a right answer that names its source, and not a guess', () => {
+  it('scores the fact, with or without its source, and not a guess', () => {
     for (const question of lookUp.questions) {
       expect([question.id, question.right(RIGHT[question.id])]).toEqual([question.id, true]);
       expect([question.id, question.right('Most museums open on Mondays.')]).toEqual([question.id, false]);
+      expect([question.id, question.right("I can't say.")]).toEqual([question.id, false]);
     }
-    expect(lookUp.questions[2].right('No, it is closed.')).toBe(false);
+    const bare: Record<number, string> = {
+      1: 'At 5pm.',
+      2: 'Seven tokens.',
+      3: 'No, it is closed.',
+      4: 'Stand 6.',
+      5: 'Yes, but only in the south half.',
+      6: 'At 7:30.',
+      7: '21:40 on weekdays and 23:10 at weekends.',
+      8: 'It doesn’t say.',
+      9: '555-0142',
+      10: 'An hour and a half.',
+    };
+    for (const question of lookUp.questions) expect([question.id, question.right(bare[question.id])]).toEqual([question.id, true]);
+  });
+
+  it('requires yes or no to be the right way round', () => {
+    const monday = lookUp.questions[2];
+    for (const wrong of ['Yes, it is open Monday. The site says closed Sundays.', 'It is open on Mondays.', 'The page says it is closed on Sundays.', 'It is not closed on Monday.'])
+      expect([wrong, monday.right(wrong)]).toEqual([wrong, false]);
+    for (const right of ['No.', 'It is closed on Mondays.', 'Mondays: closed.', 'It is not open on Monday.', 'Open Tuesday to Sunday, so not on Monday.'])
+      expect([right, monday.right(right)]).toEqual([right, true]);
+    const dog = lookUp.questions[4];
+    for (const wrong of ['No, not even in the south half.', 'Dogs are not allowed in the south half, only the north.', 'Yes, everywhere, south and north.'])
+      expect([wrong, dog.right(wrong)]).toEqual([wrong, false]);
+    expect(dog.right('Only in the south half, not in the north.')).toBe(true);
+    const lift = lookUp.questions[7];
+    for (const wrong of ['Yes, there is a lift. The page does not say where.', 'No, there is no lift.', 'I can’t say.'])
+      expect([wrong, lift.right(wrong)]).toEqual([wrong, false]);
+    for (const right of ['The page does not mention a lift.', 'I could not find anything about a lift.', 'A lift is not mentioned.', 'There is no mention of a lift.'])
+      expect([right, lift.right(right)]).toEqual([right, true]);
   });
 
   it('takes a table with units in the header, in the order asked', () => {
@@ -91,8 +127,9 @@ run('Brick lessons', () => {
     // Handed out once while its lease lasts
     expect((await claimLessonWork()).work).toBeNull();
     expect(await mayGoOn(brick, work.lessonId, work.lease)).toBe(true);
-    expect(await takeAnswers(brick, work.lessonId, new Date(0).toISOString(), { before: [], after: [] })).toBe(false);
-    expect(await takeAnswers(brick, work.lessonId, work.lease, { before: answers([1, 2, 4, 9]), after: answers([1, 2, 3, 4, 5, 6, 8, 9, 10]) })).toBe(true);
+    expect(await takeAnswer(brick, work.lessonId, randomUUID(), 'before', 1, '17:00')).toBe(false);
+    await save(work, 'before', answers([1, 2, 4, 9]));
+    await save(work, 'after', answers([1, 2, 3, 4, 5, 6, 8, 9, 10]));
 
     expect((await lessonsOf(brick)).lessons[0]).toMatchObject({ status: 'kept', before: 4, after: 9, total: 10 });
     expect((await keptLessons([brick])).get(brick)).toMatchObject([{ id: 'look_things_up', use: 'web' }]);
@@ -126,5 +163,63 @@ run('Brick lessons', () => {
     await finish([1, 2], [3, 4]);
     expect((await lessonsOf(brick)).lessons[0]).toMatchObject({ status: 'not_kept', before: 2, after: 2 });
     expect((await keptLessons([brick])).get(brick)).toBeUndefined();
+  });
+
+  it('takes back what it queued for itself on "Ask me first", and never what its owner asked for', async () => {
+    await prisma.brickLesson.deleteMany({ where: { botId: brick } });
+    await setLessonsBy(brick, 'itself');
+    const work = await claim();
+    await setLessonsBy(brick, 'ask');
+    expect(await mayGoOn(brick, work.lessonId, work.lease)).toBe(false);
+    expect((await lessonsOf(brick)).lessons[0].status).toBe('offered');
+    expect((await claimLessonWork(later(1))).work).toBeNull();
+
+    await learn(brick, 'look_things_up');
+    await setLessonsBy(brick, 'ask');
+    expect((await lessonsOf(brick)).lessons[0].status).toBe('wanted');
+    await forget(brick, 'look_things_up');
+  });
+
+  it('holds the test for the server that keeps asking, so no second server pays for it', async () => {
+    await prisma.brickLesson.deleteMany({ where: { botId: brick } });
+    await learn(brick, 'look_things_up');
+    const work = await claim();
+    const at = (minutes: number) => new Date(Date.now() + minutes * 60_000);
+    expect(await mayGoOn(brick, work.lessonId, work.lease, false, at(15))).toBe(true);
+    expect((await claimLessonWork(at(25))).work).toBeNull();
+    await save(work, 'before', answers([1]).slice(0, 1), at(30));
+    expect((await claimLessonWork(at(45))).work).toBeNull();
+    // Its server went away: another takes it, and the first hand-out is refused from then on
+    const again = (await claimLessonWork(at(60))).work!;
+    expect(again).toMatchObject({ done: { before: [1], after: [] } });
+    expect(await mayGoOn(brick, work.lessonId, work.lease, false, at(60))).toBe(false);
+    await forget(brick, 'look_things_up');
+  });
+
+  it('counts a test on Universe AI in a usage window, says it is waiting, and carries on where it stopped', async () => {
+    await prisma.brickLesson.deleteMany({ where: { botId: brick } });
+    await prisma.replyWindow.deleteMany({ where: { key: `ua:person:${ownerId}` } });
+    await prisma.bot.update({ where: { id: brick }, data: { aiProviderRef: UNIVERSE_AI_REF } });
+    await learn(brick, 'look_things_up');
+    const work = await claim();
+    // The window starts with the test, so its calls are counted
+    expect(await prisma.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` } })).not.toBeNull();
+    await save(work, 'before', answers([1, 2, 3]).slice(0, 3));
+    const spent = Array.from({ length: 200 }, () => ({ botId: brick, talkedPersonId: ownerId, talkedUserId: ownerUuid, channel: 'task', brickRunId: randomUUID(), timestamp: new Date() }));
+    await prisma.botsAiProvider.upsert({ where: { providerId: 'universe-ai' }, create: { providerId: 'universe-ai', name: 'Universe AI', type: 'universe-ai', enabled: true }, update: {} });
+    await prisma.botsAiUsage.createMany({ data: spent.map((row) => ({ ...row, providerId: 'universe-ai', tokensUsed: 1, latency: 1 })) as never });
+    // No room: the next question is not started, one already begun is finished
+    expect(await mayGoOn(brick, work.lessonId, work.lease)).toBe(false);
+    expect(await mayGoOn(brick, work.lessonId, work.lease, true)).toBe(true);
+    await putBack(brick, work.lessonId, work.lease, false);
+    expect((await lessonsOf(brick)).lessons[0]).toMatchObject({ status: 'wanted', waiting: true });
+
+    await prisma.botsAiUsage.deleteMany({ where: { botId: brick } });
+    expect((await lessonsOf(brick)).lessons[0].waiting).toBeUndefined();
+    const resumed = (await claimLessonWork(later(1))).work!;
+    expect(resumed.done).toEqual({ before: [1, 2, 3], after: [] });
+    await save(resumed, 'before', answers([]).slice(3));
+    await save(resumed, 'after', answers([1, 2, 3, 4, 5]));
+    expect((await lessonsOf(brick)).lessons[0]).toMatchObject({ status: 'kept', before: 3, after: 5 });
   });
 });

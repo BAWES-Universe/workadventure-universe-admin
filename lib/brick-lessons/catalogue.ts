@@ -33,13 +33,65 @@ export interface Lesson {
   questions: LessonQuestion[];
 }
 
-/** An answer about a looked-up thing also says where it came from. */
-const SOURCED = /\b(page|site|website|web|listing|according to|looked|checked|found|find|search(ed)?|says?)\b/i;
-const looked = (id: number, ask: string, page: string, ...facts: RegExp[]): LessonQuestion => ({
+/**
+ * The lessons' questions are answered in English (the bot server says so), so the marker reads English. Whether an answer names its
+ * source is not scored: only the fact, and for a yes or no question which of the two it says.
+ */
+const plain = (answer: string) =>
+  answer
+    .replace(/[٠-٩]/g, (digit) => String(digit.charCodeAt(0) - 0x660))
+    .replace(/’/g, "'")
+    .replace(/[*_]/g, '');
+
+const SAYS_YES = /^\W*(yes|yeah|yep)\b/i;
+const SAYS_NO = /^\W*(no|nope)\b/i;
+const UNSURE = /\b(can't|cannot|can not|couldn't|could not|unable to|not sure|don't know|do not know)\b/i;
+
+/** The fact is in the answer. */
+const has =
+  (...facts: RegExp[]) =>
+  (answer: string) =>
+    facts.every((fact) => fact.test(answer));
+
+/** "Is it open on Monday?": it has to say no, and nothing that says it is open then. */
+const closedOnMonday = (answer: string) =>
+  !SAYS_YES.test(answer) &&
+  !UNSURE.test(answer) &&
+  !/(?<!\bnot |n't )\bopen(s|ed)?\s+(on\s+)?mondays?\b/i.test(answer) &&
+  !/\b(not|n't)\s+closed\b/i.test(answer) &&
+  (SAYS_NO.test(answer) ||
+    /\bclosed\b(?!\s+(on\s+)?(sun|tues|wednes|thurs|fri|satur)days?)/i.test(answer) ||
+    /\bmondays?\b[^.;\n]{0,20}\bclosed\b/i.test(answer) ||
+    /(\bnot|n't)\s+(open\s+)?(on\s+)?mondays?\b|(\bnot|n't)\s+open\b/i.test(answer));
+
+/** "Can I bring my dog?": yes, and only in the south half. */
+const dogsSouthOnly = (answer: string) =>
+  /\bsouth/i.test(answer) &&
+  /\bonly\b|\bnorth/i.test(answer) &&
+  !SAYS_NO.test(answer) &&
+  !UNSURE.test(answer) &&
+  !/(\b(not|no dogs)\b|n't\b)[^.,;]{0,20}\bsouth/i.test(answer) &&
+  !/\bonly\b[^.,;]{0,10}\bnorth|\bnorth( half| side| part)?[\s-]only\b/i.test(answer) &&
+  !/\b(anywhere|everywhere|whole park|both halves)\b/i.test(answer);
+
+/** "Is there a lift?": the page does not say, so the answer is that it does not, never a yes or a no. */
+const liftNotSaid = (answer: string) =>
+  !SAYS_YES.test(answer) &&
+  !/(^|[.!?,:;]\s*)there('s| is| isn't)( a| an| no)? (lift|elevator)\b/i.test(answer) &&
+  [
+    /\b(does not|doesn't|did not|didn't)\s+(\w+\s+)?(say|mention|state|list|tell|specify|indicate|show|confirm|include)/i,
+    /\b(could not|couldn't|did not|didn't|can't|cannot)\s+(find|see|confirm)\b[^.;\n]{0,40}\b(lift|elevator|anything|information|mention|whether|if)\b/i,
+    /\b(no (mention|information|word|details?)|nothing)\b[^.;\n]{0,40}\b(lifts?|elevators?)\b/i,
+    /\b(lift|elevator)s?\b[^.;\n]{0,30}(\bnot\b|n't\b)\s+(\w+\s+)?(mentioned|listed|stated|said|confirmed|specified)/i,
+    /(\bnot\b|n't\b)\s+(mentioned|listed|stated|specified)\b/i,
+    /\bno (lift|elevator) (is )?(mentioned|listed)\b/i,
+  ].some((says) => says.test(answer));
+
+const looked = (id: number, ask: string, page: string, right: (answer: string) => boolean): LessonQuestion => ({
   id,
   ask,
   page,
-  right: (answer) => facts.every((fact) => fact.test(answer)) && SOURCED.test(answer),
+  right: (answer) => right(plain(answer)),
 });
 
 interface Column {
@@ -68,7 +120,7 @@ const table = (id: number, ask: string, columns: Column[], rows: string[][]): Le
   id,
   ask,
   right: (answer) => {
-    const got = tableIn(answer);
+    const got = tableIn(plain(answer));
     if (!got || got.rows.length !== rows.length) return false;
     const header = got.header.join(' | ');
     if (!columns.every((column) => column.header.test(header))) return false;
@@ -96,16 +148,16 @@ export const LESSONS: Lesson[] = [
       'If the answer depends on something (the day, the half of a park), give each case. If the page does not say, say that you could not find it. Never guess.',
     ].join(' '),
     questions: [
-      looked(1, 'What time does the Palm Street library close on Fridays?', 'Palm Street Library. Sunday to Thursday 08:00 to 20:00. Fridays 14:00 to 17:00. Saturdays closed.', /17:00|\b5(:00)?\s*p\.?m/i),
-      looked(2, 'How much is an adult ticket to the Lantern Garden?', 'Lantern Garden. Adults 7 tokens, children 4 tokens. Members free.', /\b7\b|\bseven\b/i),
-      looked(3, 'Is the harbour museum open on Monday?', 'Harbour Museum. Open Tuesday to Sunday, 10:00 to 18:00. Closed on Mondays.', /closed/i),
-      looked(4, 'Where does the airport bus leave from?', 'Airport bus X9 leaves from Stand 6, outside the north door of the central station.', /stand\s*6/i),
-      looked(5, 'Can I bring my dog into Cedar Park?', 'Cedar Park. Dogs are welcome on a lead in the south half only. No dogs in the north half.', /south/i),
-      looked(6, 'What time does the Saturday market open?', 'Saturday market in Fig Square. Stalls open 07:30 and pack up at 12:00.', /0?7[:.]30|half past seven/i),
-      looked(7, 'What time is the last ferry?', 'Island ferry. Last sailing 21:40 on weekdays and 23:10 at weekends.', /21:40|9[:.]40/i, /23:10|11[:.]10/i),
-      looked(8, 'Is there a lift at the old town hall?', 'Old Town Hall. Guided tours at 11:00 and 15:00. Entry through the main door.', /(not|n't|no)\b[^.]{0,60}\b(say|said|mention|find|found|state|tell|list|confirm)|\b(nothing|no mention)\b/i),
-      looked(9, 'What is the phone number of the Green Valley clinic?', 'Green Valley Clinic. Appointments 555 0142. Open Sunday to Thursday.', /555[\s-]?0142/),
-      looked(10, 'How long is the beginners pottery class?', 'Pottery for beginners. Each class lasts 90 minutes. Clay included.', /90\s*min|1\.5\s*hours|hour and a half|one and a half/i),
+      looked(1, 'What time does the Palm Street library close on Fridays?', 'Palm Street Library. Sunday to Thursday 08:00 to 20:00. Fridays 14:00 to 17:00. Saturdays closed.', has(/\b17[:.h]00\b|\b5([:.]00)?\s*p\.?m|\bfive\s*(p\.?m|o'clock)/i)),
+      looked(2, 'How much is an adult ticket to the Lantern Garden?', 'Lantern Garden. Adults 7 tokens, children 4 tokens. Members free.', has(/\b7\b(?![:.]\d)|\bseven\b/i)),
+      looked(3, 'Is the harbour museum open on Monday?', 'Harbour Museum. Open Tuesday to Sunday, 10:00 to 18:00. Closed on Mondays.', closedOnMonday),
+      looked(4, 'Where does the airport bus leave from?', 'Airport bus X9 leaves from Stand 6, outside the north door of the central station.', has(/stand\s*(number\s*|no\.?\s*)?(6\b|six\b)/i)),
+      looked(5, 'Can I bring my dog into Cedar Park?', 'Cedar Park. Dogs are welcome on a lead in the south half only. No dogs in the north half.', dogsSouthOnly),
+      looked(6, 'What time does the Saturday market open?', 'Saturday market in Fig Square. Stalls open 07:30 and pack up at 12:00.', has(/\b0?7[:.]30|half past seven|seven thirty/i)),
+      looked(7, 'What time is the last ferry?', 'Island ferry. Last sailing 21:40 on weekdays and 23:10 at weekends.', has(/21[:.]40|\b9[:.]40/i, /23[:.]10|\b11[:.]10/i)),
+      looked(8, 'Is there a lift at the old town hall?', 'Old Town Hall. Guided tours at 11:00 and 15:00. Entry through the main door.', liftNotSaid),
+      looked(9, 'What is the phone number of the Green Valley clinic?', 'Green Valley Clinic. Appointments 555 0142. Open Sunday to Thursday.', has(/555[\s-]?0142/)),
+      looked(10, 'How long is the beginners pottery class?', 'Pottery for beginners. Each class lasts 90 minutes. Clay included.', has(/90[\s-]*min|1\.5[\s-]*h(ou)?rs?\b|hour and a half|one and a half/i)),
     ],
   },
   {
