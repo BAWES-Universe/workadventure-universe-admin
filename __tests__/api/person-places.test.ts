@@ -15,7 +15,6 @@ jest.mock('@/lib/db', () => ({
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/system-user', () => ({
   hiddenSystemOwnerId: jest.fn().mockResolvedValue(null),
-  notSystemUniverse: (ownerId: string | null) => (ownerId ? { ownerId: { not: ownerId } } : {}),
   notSystemWorld: () => ({}),
 }));
 
@@ -94,12 +93,11 @@ describe('a person’s places', () => {
     expect((await places()).body.universes).toBe(2);
   });
 
-  it('keeps the count to this person’s universes while System’s are hidden', async () => {
-    (hiddenSystemOwnerId as jest.Mock).mockResolvedValueOnce('system');
-    await places();
-    expect(db.universe.findMany).toHaveBeenLastCalledWith(
-      expect.objectContaining({ where: { AND: [{ ownerId: 'them' }, { ownerId: { not: 'system' } }] } }),
-    );
+  it('counts what this person owns, also while System’s spaces are hidden', async () => {
+    (hiddenSystemOwnerId as jest.Mock).mockResolvedValueOnce('them');
+    db.universe.findMany.mockResolvedValue([{ isPublic: true, ownerId: 'them', worlds: [] }]);
+    expect((await places()).body.universes).toBe(1);
+    expect(db.universe.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { ownerId: 'them' } }));
   });
 
   it('reads both people’s memberships from one snapshot', async () => {

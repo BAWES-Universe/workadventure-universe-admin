@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
-import { hiddenSystemOwnerId, notSystemUniverse, notSystemWorld } from '@/lib/system-user';
+import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
 
 export const dynamic = 'force-dynamic';
 
@@ -52,8 +52,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
           orderBy: { world: { name: 'asc' } },
         }),
         prisma.universe.findMany({
-          // Both filter on the owner, so they are combined: spreading one over the other drops the person
-          where: { AND: [{ ownerId: person.id }, notSystemUniverse(hidden)] },
+          // As on their Orbit page: everything they own, System's included when the person is System
+          where: { ownerId: person.id },
           select: { isPublic: true, ownerId: true, worlds: { select: { id: true } } },
         }),
       ],
