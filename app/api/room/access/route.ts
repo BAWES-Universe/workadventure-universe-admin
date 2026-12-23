@@ -19,6 +19,7 @@ import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
 import { roleLabelsForViewer, type RoleLabel } from '@/lib/room-role-labels';
+import { SHARING_KEYS, shareRoomFromRows, type Audience } from '@/lib/people-settings';
 import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
 
 export async function GET(request: NextRequest) {
@@ -618,6 +619,22 @@ export async function GET(request: NextRequest) {
         permissions = permissionsFromTags(verifiedTags);
       }
 
+      // Who may see from outside that they are in this room: their choice on the Sharing page. The game asks it for
+      // people who only look in. If it can't be read nobody outside sees them, which is the cautious answer.
+      let shareRoom: Audience = 'everyone';
+      if (verifiedUserId) {
+        try {
+          const rows = await prisma.userPreference.findMany({
+            where: { userId: verifiedUserId, key: { in: [...SHARING_KEYS] } },
+            select: { key: true, value: true },
+          });
+          shareRoom = shareRoomFromRows(rows);
+        } catch (error) {
+          Sentry.captureException(error);
+          shareRoom = 'nobody';
+        }
+      }
+
       // What the game calls each role, for the badge next to people. Badges are a nicety: entering never fails over them.
       let roleLabels: RoleLabel[] = [];
       try {
@@ -654,6 +671,7 @@ export async function GET(request: NextRequest) {
         roles: roleLabels,
         world: world,
         chatID: chatID || account?.matrixChatId || undefined,
+        shareRoom,
       };
       
       // Send Discord webhook notification (non-blocking)

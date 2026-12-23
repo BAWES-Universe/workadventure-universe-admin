@@ -17,6 +17,7 @@ jest.mock('@/lib/db', () => ({
     visitCard: { findUnique: jest.fn().mockResolvedValue(null) },
     bot: { findFirst: jest.fn() },
     roomAccess: { create: jest.fn().mockResolvedValue({}) },
+    userPreference: { findMany: jest.fn().mockResolvedValue([]) },
   },
 }));
 jest.mock('@/lib/oidc', () => ({ authenticateRequest: jest.fn() }));
@@ -163,5 +164,23 @@ describe('GET /api/room/access, permissions from roles', () => {
     expect(body.permissions).toBe('0');
     expect(body.tags).toEqual([]);
     expect(body.canEdit).toBe(false);
+  });
+
+  it('says who may see from outside that they are here, and nobody when that can\'t be read', async () => {
+    roles([], []);
+    expect((await enter()).shareRoom).toBe('everyone');
+
+    db.userPreference.findMany.mockResolvedValueOnce([{ key: 'people.shareRoom', value: 'friends' }]);
+    expect((await enter()).shareRoom).toBe('friends');
+    expect(db.userPreference.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: expect.objectContaining({ userId: PERSON.id }) }));
+
+    // Live now's older switch still counts
+    db.userPreference.findMany.mockResolvedValueOnce([{ key: 'people.hideLocation', value: true }]);
+    expect((await enter()).shareRoom).toBe('nobody');
+
+    db.userPreference.findMany.mockRejectedValueOnce(new Error('down'));
+    const body = await enter();
+    expect(body.status).toBe('ok');
+    expect(body.shareRoom).toBe('nobody');
   });
 });
