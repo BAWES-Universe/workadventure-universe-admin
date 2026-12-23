@@ -7,7 +7,7 @@ import { connectableForPerson } from '@/lib/provider-apps/directory';
 import { providerDetail } from '@/lib/provider-apps/detail';
 import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
-import { noteChatSignIn, queueAccountRemoval, removeAccountNow, thisServer } from '@/lib/app-account-removal';
+import { lockConnect, noteChatSignIn, queueAccountRemoval, removeAccountNow, thisServer } from '@/lib/app-account-removal';
 import { getMeterSettings } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
 import { personKeyOf } from '@/lib/meter-values';
@@ -69,7 +69,7 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
   try {
     return await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        await lockConnect(tx, ownerId, key);
         // How the App connects, read again here with its row of the list of Apps held: a read of that list that changes it waits for this
         // connect to be saved (and then clears what it must, lib/provider-apps/refresh.ts), and one that changed it first is seen here.
         // So a connection is never confirmed with no account once the App needs a sign-in. (An App a super admin added by hand has no row.)
@@ -202,7 +202,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
   try {
     const outcome = await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        await lockConnect(tx, ownerId, key);
         // How the App connects, read again now with its row of the list of Apps held (as connectReadyMade does): the App read above, before
         // this connect waited for its turn, may be older than a read of the list saved since. One that no longer takes a person's own key is
         // answered so before any field is sent anywhere. (An App a super admin added by hand has no row; a setup never makes an App a key App

@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { AdapterError, getAdapter } from '@/lib/app-adapter';
 
@@ -9,11 +10,14 @@ import { AdapterError, getAdapter } from '@/lib/app-adapter';
  * connection still names is left alone.
  *
  * An account is removed only by the server that made it. The connection records that server's public address
- * (`account_made_by`). Connections from before it was recorded, and accounts at the company older than that, count as made by the
- * first public server that ran this on this database (`accountHome`).
+ * (`account_made_by`). Connections from before it was recorded, and accounts at the company older than that, count as made by
+ * Universe's own Orbit (`PRODUCTION`), and no other server removes them.
  *
- * A sign-in made inside a chat has no connection row. So a disconnect also lists the person's accounts at that App, and removes
- * those no row names that this server made: one made at a moment it passed a chat's sign-in step on, or older than `accountHome`.
+ * A sign-in made inside a chat has no connection row. So a disconnect also lists the person's accounts at that App as they were when
+ * they disconnected, and removes those no row names that this server made: one made at a moment it passed a chat's sign-in step on,
+ * or older than `recordedSince`.
+ *
+ * What was made under another address stays written down, stopped as `other_server`, and is reported once.
  *
  * The waits double from a minute up to a day (capped exponential backoff, the usual way to retry a service that is down:
  * https://docs.cloud.google.com/storage/docs/retry-strategy). A request the company calls wrong (400) is not sent again: a person
@@ -29,7 +33,9 @@ const BATCH = 50;
 const NOW_WAIT_MS = 5_000;
 /** How far the company's clock and ours may differ: Kerberos' default allowed clock skew (RFC 4120, section 8.2). */
 const CLOCK_SKEW = 5 * MINUTE;
-const HOME_KEY = 'apps:account-home';
+const SINCE_KEY = 'apps:accounts-recorded-since';
+/** The public address of Universe's own Orbit (.env.example). */
+const PRODUCTION = 'https://orbit.bawes.net';
 const CHAT_SIGN_IN_TOOL = 'COMPOSIO_MANAGE_CONNECTIONS';
 
 /** This server's public address, or null when it does not know it. */
@@ -42,27 +48,24 @@ export function thisServer(): string | null {
   }
 }
 
-/** A server others can reach over https: only such a one can be the home of what was stored before addresses were recorded. */
-function isPublic(address: string): boolean {
-  const { protocol, hostname } = new URL(address);
-  return protocol === 'https:' && !/(^|\.)localhost$|^127\.|^\[::1\]$/.test(hostname);
+/**
+ * On Universe's own Orbit, since when accounts have had their server recorded: written once (at start, or the first time it is
+ * needed). Null on every other server, which takes nothing stored before that.
+ */
+export async function recordedSince(): Promise<Date | null> {
+  if (thisServer() !== PRODUCTION) return null;
+  await prisma.appSetting.createMany({ data: [{ key: SINCE_KEY, value: { since: new Date().toISOString() } }], skipDuplicates: true });
+  const row = await prisma.appSetting.findUnique({ where: { key: SINCE_KEY } });
+  const since = (row?.value as { since?: string } | undefined)?.since;
+  return since ? new Date(since) : null;
 }
 
-/** The first public server that ran this on this database, and when. Written once (at start, or the first time it is needed). */
-export async function accountHome(): Promise<{ address: string; since: Date } | null> {
-  const self = thisServer();
-  if (self && isPublic(self)) {
-    await prisma.appSetting.createMany({ data: [{ key: HOME_KEY, value: { address: self, since: new Date().toISOString() } }], skipDuplicates: true });
-  }
-  const row = await prisma.appSetting.findUnique({ where: { key: HOME_KEY } });
-  const value = row?.value as { address?: string; since?: string } | undefined;
-  return value?.address && value.since ? { address: value.address, since: new Date(value.since) } : null;
-}
-
-async function madeHere(madeBy: string | null): Promise<boolean> {
-  const self = thisServer();
-  if (!self) return false;
-  return madeBy !== null ? madeBy === self : (await accountHome())?.address === self;
+/**
+ * The lock connecting holds from before the account is made until the row naming it is saved (lib/app-adapter/ready-made.ts), held to
+ * the end of the transaction: one person's connect of one App at a time, and no removal of theirs while it is part-way.
+ */
+export async function lockConnect(tx: Prisma.TransactionClient, ownerId: string, toolkit: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${toolkit}`}, 0))`;
 }
 
 const nextTry = (attempts: number, now: Date) => new Date(now.getTime() + Math.min(LONGEST_WAIT, MINUTE * 2 ** Math.min(attempts, 11)));
@@ -79,6 +82,19 @@ function report(step: 'account-removal' | 'account-search', attempts: number, me
   Sentry.captureException(new Error('A stored App sign-in is still not removed'), { tags: { area: 'apps', step }, extra: { attempts, message, needsPerson } });
 }
 
+/** Reports a removal or a search once, however many times it fails or is looked at again. */
+async function reportRemoval(providerAccountId: string, now: Date, attempts: number, message: string, needsPerson: boolean): Promise<void> {
+  const { count } = await prisma.appAccountRemoval.updateMany({ where: { providerAccountId, reportedAt: null }, data: { reportedAt: now } });
+  if (count === 1) report('account-removal', attempts, message, needsPerson);
+}
+
+async function reportSearch(ownerId: string, toolkit: string, now: Date, attempts: number, message: string, needsPerson: boolean): Promise<void> {
+  const { count } = await prisma.appAccountSearch.updateMany({ where: { ownerId, toolkit, reportedAt: null }, data: { reportedAt: now } });
+  if (count === 1) report('account-search', attempts, message, needsPerson);
+}
+
+const ANOTHER_ADDRESS = 'Made under another server address; a person has to look';
+
 /** `removed`: gone at the company. `kept`: still named, or not this server's to remove. `waiting`: left for later. `none`: nothing to do. */
 export type RemovalOutcome = 'removed' | 'kept' | 'waiting' | 'none';
 
@@ -87,33 +103,39 @@ export async function removeQueuedAccount(providerAccountId: string, now: Date =
   if (!row) return 'none';
   if (row.stopped) return 'waiting';
   const adapter = getAdapter();
+  const self = thisServer();
   // Apps are off on this Orbit (no key), or it does not know its own address: kept as it is until that changes
-  if (!adapter?.endConnectedAccount || !thisServer()) return 'waiting';
+  if (!adapter?.endConnectedAccount || !self) return 'waiting';
   const nextTryAt = nextTry(row.attempts, now);
   // Claimed by moving its next try on, so two processes do not make the same call
   const claimed = await prisma.appAccountRemoval.updateMany({ where: { providerAccountId, nextTryAt: row.nextTryAt }, data: { nextTryAt, attempts: { increment: 1 } } });
   if (claimed.count !== 1) return 'waiting';
   // Only the row as claimed is changed: the database may have written the account down again since
   const asClaimed = { providerAccountId, nextTryAt };
-  const forget = () => prisma.appAccountRemoval.deleteMany({ where: asClaimed });
-  if (await prisma.appConnection.count({ where: { providerAccountId } })) {
-    await forget();
-    return 'kept';
-  }
-  if (!(await madeHere(row.madeBy))) {
-    await prisma.appAccountRemoval.updateMany({ where: asClaimed, data: { stopped: 'other_server' } });
-    return 'kept';
-  }
   try {
-    if (!(await adapter.endConnectedAccount(providerAccountId))) throw new Error('The App company did not remove the sign-in');
-    await forget();
-    return 'removed';
+    // Whether a row names it is asked, and it is removed, while no connect of theirs can be saving one that does
+    const outcome = await prisma.$transaction(
+      async (tx) => {
+        if (row.ownerId && row.toolkit) await lockConnect(tx, row.ownerId, row.toolkit);
+        if (await tx.appConnection.count({ where: { providerAccountId } })) return 'named' as const;
+        // Nothing recorded: stored before addresses were
+        if ((row.madeBy ?? PRODUCTION) !== self) return 'elsewhere' as const;
+        if (!(await adapter.endConnectedAccount!(providerAccountId))) throw new Error('The App company did not remove the sign-in');
+        return 'removed' as const;
+      },
+      { maxWait: 15_000, timeout: 90_000 },
+    );
+    if (outcome === 'elsewhere') {
+      await prisma.appAccountRemoval.updateMany({ where: asClaimed, data: { stopped: 'other_server' } });
+      await reportRemoval(providerAccountId, now, row.attempts + 1, ANOTHER_ADDRESS, true);
+      return 'kept';
+    }
+    await prisma.appAccountRemoval.deleteMany({ where: asClaimed });
+    return outcome === 'named' ? 'kept' : 'removed';
   } catch (error) {
     const failed = failure(error, row.attempts + 1);
     await prisma.appAccountRemoval.updateMany({ where: asClaimed, data: { lastError: failed.message, ...(failed.needsPerson ? { stopped: 'needs_person' } : {}) } });
-    if (failed.report && (await prisma.appAccountRemoval.updateMany({ where: { providerAccountId, reportedAt: null }, data: { reportedAt: now } })).count === 1) {
-      report('account-removal', row.attempts + 1, failed.message, failed.needsPerson);
-    }
+    if (failed.report) await reportRemoval(providerAccountId, now, row.attempts + 1, failed.message, failed.needsPerson);
     return 'waiting';
   }
 }
@@ -131,8 +153,10 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
   let found: string[];
   try {
     const accounts = await adapter.listAccounts({ person: ownerId, toolkit });
-    const home = await accountHome();
-    const chats = await prisma.appChatSignIn.findMany({ where: { ownerId, toolkit, madeBy: self }, select: { at: true } });
+    const since = await recordedSince();
+    // Only what was there when they disconnected: what they sign in to afterwards is in use
+    const upTo = row.createdAt;
+    const chats = await prisma.appChatSignIn.findMany({ where: { ownerId, toolkit, at: { lte: upTo } }, select: { at: true, madeBy: true } });
     const named = new Set(
       (await prisma.appConnection.findMany({ where: { providerAccountId: { in: accounts.map((account) => account.id) } }, select: { providerAccountId: true } })).map((connection) => connection.providerAccountId),
     );
@@ -142,21 +166,24 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
     );
     found = accounts
       .filter(({ id, createdAt }) => {
-        if (id === besides || named.has(id) || known.has(id) || createdAt === null) return false;
-        if (home?.address === self && createdAt < home.since.getTime()) return true;
-        return chats.some((chat) => Math.abs(createdAt - chat.at.getTime()) <= CLOCK_SKEW);
+        if (id === besides || named.has(id) || known.has(id) || createdAt === null || createdAt > upTo.getTime()) return false;
+        if (since && createdAt < since.getTime()) return true;
+        return chats.some((chat) => chat.madeBy === self && Math.abs(createdAt - chat.at.getTime()) <= CLOCK_SKEW);
       })
       .map((account) => account.id);
     // Written down before the search is forgotten, so a stop here loses nothing
-    await prisma.appAccountRemoval.createMany({ data: found.map((providerAccountId) => ({ providerAccountId, madeBy: self })), skipDuplicates: true });
-    await prisma.appChatSignIn.deleteMany({ where: { ownerId, toolkit, madeBy: self, at: { lte: row.createdAt } } });
-    await prisma.appAccountSearch.deleteMany({ where: asClaimed });
+    await prisma.appAccountRemoval.createMany({ data: found.map((providerAccountId) => ({ providerAccountId, madeBy: self, ownerId, toolkit })), skipDuplicates: true });
+    await prisma.appChatSignIn.deleteMany({ where: { ownerId, toolkit, madeBy: self, at: { lte: upTo } } });
+    if (chats.some((chat) => chat.madeBy !== self)) {
+      await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'other_server' } });
+      await reportSearch(ownerId, toolkit, now, row.attempts + 1, ANOTHER_ADDRESS, true);
+    } else {
+      await prisma.appAccountSearch.deleteMany({ where: asClaimed });
+    }
   } catch (error) {
     const failed = failure(error, row.attempts + 1);
     await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { lastError: failed.message, ...(failed.needsPerson ? { stopped: 'needs_person' } : {}) } });
-    if (failed.report && (await prisma.appAccountSearch.updateMany({ where: { ownerId, toolkit, reportedAt: null }, data: { reportedAt: now } })).count === 1) {
-      report('account-search', row.attempts + 1, failed.message, failed.needsPerson);
-    }
+    if (failed.report) await reportSearch(ownerId, toolkit, now, row.attempts + 1, failed.message, failed.needsPerson);
     return;
   }
   for (const providerAccountId of found) await removeQueuedAccount(providerAccountId);
@@ -223,7 +250,7 @@ const slot = globalThis as unknown as Record<symbol, ReturnType<typeof setInterv
 export function startAppAccountRemovalSweep(): void {
   if (slot[SLOT]) return;
   // Recorded at start, not only when first needed, so it is there before anything else reads this database
-  void accountHome().catch((error) => console.error('[Apps] Could not record this server for stored sign-ins:', error instanceof Error ? error.message : 'unknown'));
+  void recordedSince().catch((error) => console.error('[Apps] Could not record this server for stored sign-ins:', error instanceof Error ? error.message : 'unknown'));
   let running = false;
   const timer = setInterval(() => {
     if (running) return;

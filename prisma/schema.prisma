@@ -1767,6 +1767,9 @@ model AppConnection {
 model AppAccountRemoval {
   providerAccountId String    @id @map("provider_account_id") @db.VarChar(255)
   madeBy            String?   @map("made_by") @db.VarChar(255)
+  // Whose connection to which App it was, when a connection named it: it is removed only while that person is not part-way through connecting it
+  ownerId           String?   @map("owner_id")
+  toolkit           String?   @db.VarChar(255)
   attempts          Int       @default(0)
   nextTryAt         DateTime  @default(now()) @map("next_try_at")
   lastError         String?   @map("last_error") @db.VarChar(200)

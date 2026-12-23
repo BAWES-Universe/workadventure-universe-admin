@@ -155,7 +155,7 @@ export const fakePrisma: any = {
   botActionDecision: decisions,
   botActionAttempt: attempts,
   botActionGrant: grants,
-  // The one raw query: is the App's row still on the Brick (lib/bot-actions.ts holdConnectionRef)
+  // The raw queries of lib/bot-actions.ts hold rows. The one whose answer is read: is the App's row still on the Brick (holdConnectionRef)
   $queryRaw: async (_sql: TemplateStringsArray, serverId: string) => (db.removedServers.includes(serverId) ? [] : [{ id: serverId }]),
   // No rollback here: each rule under test is one conditional update, which is what the tests check.
   $transaction: async (run: (tx: any) => Promise<unknown>) => run(fakePrisma),

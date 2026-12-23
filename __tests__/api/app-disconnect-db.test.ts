@@ -14,7 +14,7 @@ import * as Sentry from '@sentry/nextjs';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { AdapterError, setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
-import { accountHome, noteChatSignIn, runAccountRemovals, searchAccounts } from '@/lib/app-account-removal';
+import { noteChatSignIn, recordedSince, runAccountRemovals, searchAccounts } from '@/lib/app-account-removal';
 import { createConnection, disconnect as disconnectConnection, grantToBrick, removeGrant } from '@/lib/app-connections';
 import { connectReadyMade, linkReadyMade } from '@/lib/app-adapter/ready-made';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
@@ -35,7 +35,8 @@ let saraBrick = '';
 let saraStudio = '';
 const keyBefore = process.env.ENCRYPTION_KEY;
 const addressBefore = process.env.NEXT_PUBLIC_API_URL;
-const HERE = 'https://orbit.example';
+// Universe's own Orbit, and another server
+const HERE = 'https://orbit.bawes.net';
 const ELSEWHERE = 'https://other-orbit.example';
 const HOUR = 60 * MINUTE;
 
@@ -62,11 +63,13 @@ async function disconnect(ownerId: string, connectionId: string): Promise<number
   return response.status;
 }
 
-/** Which server is taken to have made what was stored before addresses were recorded, and since when. */
-const home = async (address: string, since = later(-HOUR)) => {
-  await prisma.appSetting.deleteMany({ where: { key: 'apps:account-home' } });
-  await prisma.appSetting.create({ data: { key: 'apps:account-home', value: { address, since: since.toISOString() } } });
+/** Since when Universe's own Orbit has recorded which server made an account. */
+const recordedFrom = async (since = later(-HOUR)) => {
+  await prisma.appSetting.deleteMany({ where: { key: 'apps:accounts-recorded-since' } });
+  await prisma.appSetting.create({ data: { key: 'apps:accounts-recorded-since', value: { since: since.toISOString() } } });
 };
+/** How many reports of one kind went to Sentry. */
+const reports = (step: 'account-removal' | 'account-search') => jest.mocked(Sentry.captureException).mock.calls.filter(([, context]) => (context as { tags: { step: string } }).tags.step === step).length;
 const madeBy = (connectionId: string, accountMadeBy: string | null) => prisma.appConnection.update({ where: { id: connectionId }, data: { accountMadeBy } });
 
 const queued = () => prisma.appAccountRemoval.findMany({ where: { providerAccountId: { endsWith: tag } }, orderBy: { providerAccountId: 'asc' } });
@@ -104,7 +107,7 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     await prisma.appAccountRemoval.deleteMany({});
     await prisma.appAccountSearch.deleteMany({});
     await prisma.appChatSignIn.deleteMany({});
-    await home(HERE);
+    await recordedFrom();
   });
 
   afterEach(async () => {
@@ -117,7 +120,7 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     await prisma.botActionRequest.deleteMany({ where: { botId: { in: [saraBrick, saraStudio] } } });
     await prisma.botActionGrant.deleteMany({ where: { botId: { in: [saraBrick, saraStudio] } } });
     await prisma.appAccountRemoval.deleteMany({ where: { providerAccountId: { endsWith: tag } } });
-    await prisma.appSetting.deleteMany({ where: { key: { in: ['ready-made-apps', 'apps:account-home'] } } });
+    await prisma.appSetting.deleteMany({ where: { key: { in: ['ready-made-apps', 'apps:accounts-recorded-since'] } } });
   });
 
   afterAll(async () => {
@@ -197,11 +200,16 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
 
   it('does not keep the person waiting for a company that never answers', async () => {
     const adapter = fake();
-    adapter.endConnectedAccount.mockImplementation(() => new Promise<boolean>(() => undefined));
+    let answer = (_removed: boolean) => undefined as void;
+    adapter.endConnectedAccount.mockImplementation(() => new Promise<boolean>((resolve) => (answer = resolve)));
     setAdapterForTests(adapter);
     const connection = await connected(sara, account('silent'));
     expect(await disconnect(sara, connection.id)).toBe(204);
     expect(await queued()).toMatchObject([{ providerAccountId: account('silent'), attempts: 1 }]);
+    // The call ends (the real one after 30 seconds at most)
+    answer(true);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(await queued()).toEqual([]);
   });
 
   it('keeps it written down while Apps are off on this Orbit, and removes it when they are on again', async () => {
@@ -289,9 +297,10 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     await runAccountRemovals(later(48 * HOUR));
     expect(adapter.endConnectedAccount).not.toHaveBeenCalled();
     expect(await queued()).toMatchObject([{ providerAccountId: account('theirs'), madeBy: ELSEWHERE, stopped: 'other_server' }]);
+    expect(reports('account-removal')).toBe(1);
   });
 
-  it('takes a connection from before the server was recorded as made by the first server that ran on this database', async () => {
+  it('takes what was stored before addresses were recorded only at Universe’s own Orbit address', async () => {
     const adapter = fake();
     setAdapterForTests(adapter);
     const mine = await connected(sara, account('before'));
@@ -300,22 +309,27 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     expect(adapter.endConnectedAccount.mock.calls).toEqual([[account('before')]]);
 
     adapter.endConnectedAccount.mockClear();
-    await home(ELSEWHERE);
+    process.env.NEXT_PUBLIC_API_URL = ELSEWHERE;
     const theirs = await connected(sara, account('earlier'));
     await madeBy(theirs.id, null);
+    adapter.listAccounts.mockResolvedValue([{ id: account('old0'), createdAt: Date.now() - 2 * HOUR }]);
     expect(await disconnect(sara, theirs.id)).toBe(204);
+    await runAccountRemovals(later(48 * HOUR));
     expect(adapter.endConnectedAccount).not.toHaveBeenCalled();
+    // Kept on the books, and said once
+    expect(await queued()).toMatchObject([{ providerAccountId: account('earlier'), madeBy: null, stopped: 'other_server' }]);
+    expect(reports('account-removal')).toBe(1);
   });
 
-  it('records that first server once, and only one that is reachable over https', async () => {
-    await prisma.appSetting.deleteMany({ where: { key: 'apps:account-home' } });
-    process.env.NEXT_PUBLIC_API_URL = 'http://admin.bawes.localhost';
-    expect(await accountHome()).toBeNull();
-    process.env.NEXT_PUBLIC_API_URL = `${HERE}/`;
-    const first = await accountHome();
-    expect(first?.address).toBe(HERE);
+  it('records since when, once, and only at Universe’s own Orbit address', async () => {
+    await prisma.appSetting.deleteMany({ where: { key: 'apps:accounts-recorded-since' } });
     process.env.NEXT_PUBLIC_API_URL = ELSEWHERE;
-    expect(await accountHome()).toEqual(first);
+    expect(await recordedSince()).toBeNull();
+    expect(await prisma.appSetting.count({ where: { key: 'apps:accounts-recorded-since' } })).toBe(0);
+    process.env.NEXT_PUBLIC_API_URL = `${HERE}/`;
+    const first = await recordedSince();
+    expect(first).toBeInstanceOf(Date);
+    expect(await recordedSince()).toEqual(first);
   });
 
   it('removes sign-ins made inside a chat when the App is disconnected, and only those this server made that nothing names', async () => {
@@ -352,18 +366,98 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     expect(await prisma.appConnection.count({ where: { id: elsewhere.id } })).toBe(1);
   });
 
-  it('leaves the other sign-ins to the server that made them', async () => {
+  it('keeps what was made under another address on the books, and says so once', async () => {
     const adapter = fake();
     setAdapterForTests(adapter);
-    await home(ELSEWHERE);
     await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
-    await prisma.appChatSignIn.updateMany({ data: { madeBy: ELSEWHERE } });
     const connection = await connected(sara, account('far'));
-    await madeBy(connection.id, ELSEWHERE);
+    // The server's address changes
+    process.env.NEXT_PUBLIC_API_URL = ELSEWHERE;
     adapter.listAccounts.mockResolvedValue([{ id: account('chat2'), createdAt: Date.now() }, { id: account('old2'), createdAt: Date.now() - 2 * HOUR }]);
     expect(await disconnect(sara, connection.id)).toBe(204);
     await runAccountRemovals(later(48 * HOUR));
     expect(adapter.endConnectedAccount).not.toHaveBeenCalled();
+    expect(await queued()).toMatchObject([{ providerAccountId: account('far'), madeBy: HERE, stopped: 'other_server' }]);
+    expect(await prisma.appAccountSearch.findMany()).toMatchObject([{ ownerId: sara, toolkit: APP, stopped: 'other_server' }]);
+    expect(await prisma.appChatSignIn.count({ where: { ownerId: sara, madeBy: HERE } })).toBe(1);
+
+    // Looked at again at the next disconnect, and not reported a second time
+    const again = await connected(sara, account('far2'));
+    expect(await disconnect(sara, again.id)).toBe(204);
+    expect(reports('account-search')).toBe(1);
+    expect(await prisma.appAccountSearch.count()).toBe(1);
+  });
+
+  it('looks only at what was there at the disconnect, however late the look is made', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    const connection = await connected(sara, account('gone1'));
+    adapter.listAccounts.mockRejectedValueOnce(new Error('fetch failed'));
+    expect(await disconnect(sara, connection.id)).toBe(204);
+
+    // Signed in again, inside a chat, before the look could be made
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    adapter.listAccounts.mockResolvedValue([
+      { id: account('since'), createdAt: Date.now() + 50 },
+      { id: account('earlier1'), createdAt: Date.now() - 2 * HOUR },
+    ]);
+    await runAccountRemovals(later(HOUR));
+    expect(adapter.endConnectedAccount.mock.calls).toEqual([[account('gone1')], [account('earlier1')]]);
+    expect(await prisma.appAccountSearch.count()).toBe(0);
+    expect(await prisma.appChatSignIn.count({ where: { ownerId: sara } })).toBe(1);
+  });
+
+  it('looks up to the last disconnect when a second one lands while a look is pending', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    adapter.listAccounts.mockRejectedValue(new Error('fetch failed'));
+    const first = await connected(sara, account('one'));
+    expect(await disconnect(sara, first.id)).toBe(204);
+    const second = await connected(sara, account('two'));
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    const between = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await disconnect(sara, second.id)).toBe(204);
+
+    adapter.listAccounts.mockResolvedValue([{ id: account('between'), createdAt: between }]);
+    await runAccountRemovals(later(HOUR));
+    expect(adapter.endConnectedAccount.mock.calls.map(([id]) => id)).toContain(account('between'));
+    expect(await prisma.appAccountSearch.count()).toBe(0);
+  });
+
+  it('removes nothing that a connect under way is about to name', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    await saveReadyMadeApps({ apps: { [APP]: { name: 'Tracker', authConfigId: 'ac_1', enabled: true } } }, sara);
+    const earlier = await connected(sara, account('earlier2'));
+    adapter.listAccounts.mockRejectedValueOnce(new Error('fetch failed'));
+    expect(await disconnect(sara, earlier.id)).toBe(204);
+
+    // The account is made at the company, and the row naming it is not saved yet
+    let release = () => undefined as void;
+    let reached = () => undefined as void;
+    const holding = new Promise<void>((resolve) => (release = resolve));
+    const there = new Promise<void>((resolve) => (reached = resolve));
+    adapter.appLink.mockImplementationOnce(async () => {
+      reached();
+      await holding;
+      return { url: `https://mcp.example/${tag}/mcp` };
+    });
+    const connecting = connectReadyMade(sara, APP, 'https://game.example/return');
+    await there;
+    // The company's clock is behind: the new account seems to have been there before the disconnect
+    adapter.listAccounts.mockResolvedValue([{ id: account('new1'), createdAt: Date.now() - 2 * HOUR }]);
+    const looking = runAccountRemovals(later(HOUR));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(adapter.endConnectedAccount.mock.calls).toEqual([[account('earlier2')]]);
+    release();
+    await Promise.all([connecting, looking]);
+    expect(adapter.endConnectedAccount.mock.calls).toEqual([[account('earlier2')]]);
+    expect(await queued()).toEqual([]);
+    expect(await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara } })).toMatchObject({ providerAccountId: account('new1') });
   });
 
   it('looks for the other sign-ins again when the company cannot be reached', async () => {
@@ -426,7 +520,7 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
   });
 
   // A transaction of ours is left open at the step in question, so the other side really does arrive while it is under way
-  const heldOpen = async (inside: (tx: Prisma.TransactionClient) => Promise<unknown>, meanwhile: () => Promise<unknown>) => {
+  const heldOpen = async (inside: (tx: Prisma.TransactionClient) => Promise<unknown>, meanwhile: () => Promise<unknown>, after?: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
     let release = () => undefined as void;
     let reached = () => undefined as void;
     const holding = new Promise<void>((resolve) => (release = resolve));
@@ -435,6 +529,7 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
       await inside(tx);
       reached();
       await holding;
+      await after?.(tx);
     });
     await there;
     const second = meanwhile().then((value) => ({ value, error: null }), (error: unknown) => ({ value: null, error }));
@@ -510,5 +605,49 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     expect(await disconnect(sara, connection.id)).toBe(204);
     expect((await readRequest(saraBrick, id)).arguments).toEqual({});
     expect(await queued()).toEqual([]);
+  });
+
+  // Deleting a Brick holds the Brick's row first, and then the rows under it go
+  const whileBrickIsDeleted = async (botId: string, meanwhile: () => Promise<unknown>) => {
+    const result = await heldOpen((tx) => tx.$queryRaw`SELECT "id" FROM "bots" WHERE "id" = ${botId} FOR UPDATE`, meanwhile, (tx) => tx.bot.delete({ where: { id: botId } }));
+    expect(await prisma.bot.count({ where: { id: botId } })).toBe(0);
+    return result;
+  };
+
+  const onASpareBrick = async (name: string) => {
+    const botId = (await createBrick({ ownerId: sara, name })).id;
+    const connection = await connected(sara, account(name));
+    const grant = (await grantToBrick(sara, connection.id, botId))!;
+    return { botId, connection, grant };
+  };
+
+  it('saves a card and deletes its Brick at the same moment without either failing on the other', async () => {
+    setAdapterForTests(null);
+    const { botId, grant } = await onASpareBrick('saved');
+    const result = await whileBrickIsDeleted(botId, () => createRequest(botId, asked(grant.id, 'at the same moment')));
+    expect(result.error).toMatchObject({ code: 'connection_gone' });
+  });
+
+  it('records an unsent run and deletes its Brick at the same moment without either failing on the other', async () => {
+    setAdapterForTests(null);
+    const { botId, grant } = await onASpareBrick('unsent');
+    const { action } = await createRequest(botId, asked(grant.id, 'on its way'));
+    await decide(botId, action.id, { actorKey: `sara-${tag}`, revision: 1, decision: 'approve' });
+    const started = await claim(botId, action.id);
+    if (!started.claimed) throw new Error('not claimed');
+    const result = await whileBrickIsDeleted(botId, () => finishAttempt(botId, action.id, { attemptId: started.attemptId, outcome: 'notSent' }));
+    // The run went with the Brick
+    expect(result.error).toMatchObject({ status: 409, code: 'not_running' });
+  });
+
+  it.each([
+    ['takes an App off a Brick', (connectionId: string, botId: string) => removeGrant(sara, connectionId, botId)],
+    ['disconnects', (connectionId: string) => disconnectConnection(sara, connectionId)],
+  ])('%s and deletes the Brick at the same moment without either failing on the other', async (_what, act) => {
+    setAdapterForTests(null);
+    const { botId, connection, grant } = await onASpareBrick(`both${randomUUID().slice(0, 4)}`);
+    await card(botId, grant.id, 'still waiting');
+    const result = await whileBrickIsDeleted(botId, () => act(connection.id, botId));
+    expect(result.error).toBeNull();
   });
 });

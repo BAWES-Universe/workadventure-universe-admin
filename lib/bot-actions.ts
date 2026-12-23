@@ -219,8 +219,17 @@ async function closeOpenCards(db: Db, where: Prisma.BotActionRequestWhereInput, 
 /** How many times the cards still open are read again after some of them moved while they were being closed. */
 const CLOSE_TRIES = 4;
 
+/**
+ * Holds Bricks' rows against deletion until the transaction ends. Taken before any of the App rows under them: deleting a Brick takes
+ * the Brick first and those rows after it, so the other order can leave each waiting for the other.
+ */
+async function holdBricks(tx: Db, botIds: Prisma.Sql): Promise<void> {
+  await tx.$queryRaw`SELECT "id" FROM "bots" WHERE "id" IN (${botIds}) ORDER BY "id" FOR KEY SHARE`;
+}
+
 /** Whether the Brick still has the App's row a card names, holding it against removal until the transaction ends. */
 async function holdConnectionRef(tx: Db, botId: string, connectionRef: string): Promise<boolean> {
+  await holdBricks(tx, Prisma.sql`${botId}`);
   const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "bot_mcp_servers" WHERE "id" = ${connectionRef} AND "bot_id" = ${botId} FOR SHARE`;
   return rows.length > 0;
 }
@@ -871,6 +880,7 @@ export const ENDED_BY_APP_REMOVED = 'app_removed';
 export async function endApprovalsForServers(db: Db, serverIds: string[], now: Date = new Date()): Promise<{ grants: number; requests: number }> {
   if (serverIds.length === 0) return { grants: 0, requests: 0 };
   // Held until the removal commits: a card being saved for one of these rows either lands first (and is closed here) or is refused
+  await holdBricks(db, Prisma.sql`SELECT "bot_id" FROM "bot_mcp_servers" WHERE "id" = ANY(${serverIds})`);
   await db.$queryRaw`SELECT "id" FROM "bot_mcp_servers" WHERE "id" = ANY(${serverIds}) FOR UPDATE`;
   const grants = await db.botActionGrant.updateMany({ where: { connectionRef: { in: serverIds }, revokedAt: null }, data: { revokedAt: now, revokedReason: ENDED_BY_APP_REMOVED } });
   return { grants: grants.count, requests: await closeOpenCards(db, { connectionRef: { in: serverIds } }, 'revoked', 'revoke', now) };

@@ -510,7 +510,8 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
     if (!row) return false;
     await clearAppCheckReferences(tx, [{ id: row.id, botId }]);
     await endApprovalsForServers(tx, [row.id]);
-    await tx.botMcpServer.delete({ where: { id: row.id } });
+    // Gone already when the Brick was deleted while this waited for it
+    await tx.botMcpServer.deleteMany({ where: { id: row.id } });
     return true;
   });
   if (removed) await syncToolSignInNotices(botId);

@@ -643,7 +643,9 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       }
     },
     async endConnectedAccount(providerAccountId) {
-      const response = await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(30_000), redirect: 'error' }));
+      // One budget for the call, retries included: it is made while the person's connect of this App waits (lib/app-account-removal.ts)
+      const signal = AbortSignal.timeout(30_000);
+      const response = await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal, redirect: 'error' }));
       if (response.ok || response.status === 404) return true;
       throw new AdapterError('provider', `Provider answered ${response.status}`, response.status);
     },

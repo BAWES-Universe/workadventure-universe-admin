@@ -7,6 +7,8 @@ SET lock_timeout = '5s';
 CREATE TABLE "app_account_removals" (
     "provider_account_id" VARCHAR(255) NOT NULL,
     "made_by" VARCHAR(255),
+    "owner_id" TEXT,
+    "toolkit" VARCHAR(255),
     "attempts" INTEGER NOT NULL DEFAULT 0,
     "next_try_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "last_error" VARCHAR(200),
@@ -66,14 +68,15 @@ CREATE INDEX "bot_action_requests_app_connection_id_idx" ON "bot_action_requests
 CREATE FUNCTION "queue_app_account_removal"() RETURNS trigger AS $$
 BEGIN
     IF OLD."provider_account_id" IS NOT NULL AND (TG_OP = 'DELETE' OR NEW."provider_account_id" IS DISTINCT FROM OLD."provider_account_id") THEN
-        INSERT INTO "app_account_removals" ("provider_account_id", "made_by", "next_try_at", "created_at")
-        VALUES (OLD."provider_account_id", OLD."account_made_by", timezone('UTC', clock_timestamp()), timezone('UTC', clock_timestamp()))
-        ON CONFLICT ("provider_account_id") DO UPDATE SET "made_by" = EXCLUDED."made_by", "next_try_at" = EXCLUDED."next_try_at", "stopped" = NULL;
+        INSERT INTO "app_account_removals" ("provider_account_id", "made_by", "owner_id", "toolkit", "next_try_at", "created_at")
+        VALUES (OLD."provider_account_id", OLD."account_made_by", OLD."owner_id", OLD."provider_toolkit", timezone('UTC', clock_timestamp()), timezone('UTC', clock_timestamp()))
+        ON CONFLICT ("provider_account_id") DO UPDATE SET "made_by" = EXCLUDED."made_by", "owner_id" = EXCLUDED."owner_id", "toolkit" = EXCLUDED."toolkit", "next_try_at" = EXCLUDED."next_try_at", "stopped" = NULL;
     END IF;
     IF TG_OP = 'DELETE' AND OLD."source" = 'ready_made' AND OLD."provider_toolkit" IS NOT NULL THEN
         INSERT INTO "app_account_searches" ("owner_id", "toolkit", "next_try_at", "created_at")
         VALUES (OLD."owner_id", OLD."provider_toolkit", timezone('UTC', clock_timestamp()), timezone('UTC', clock_timestamp()))
-        ON CONFLICT ("owner_id", "toolkit") DO UPDATE SET "next_try_at" = EXCLUDED."next_try_at", "stopped" = NULL;
+        -- "created_at" is the last disconnect: the search looks at what was there up to then
+        ON CONFLICT ("owner_id", "toolkit") DO UPDATE SET "next_try_at" = EXCLUDED."next_try_at", "created_at" = EXCLUDED."created_at", "stopped" = NULL;
     END IF;
     RETURN NULL;
 END;
