@@ -1,4 +1,4 @@
-import { blocksSharing, findInText } from '@/lib/brick-template-secrets';
+import { blocksSharing, exampleRefusal, findInText } from '@/lib/brick-template-secrets';
 
 const kinds = (text: string) => findInText(text, 'instructions').map((finding) => `${finding.kind}:${finding.what}`);
 
@@ -93,5 +93,42 @@ describe('the secret check of the look before sharing', () => {
   it('blocks sharing only when a secret was found', () => {
     expect(blocksSharing([])).toBe(false);
     expect(blocksSharing(findInText('password: Summer2026!x', 'instructions'))).toBe(true);
+  });
+});
+
+describe('an example link a maker adds', () => {
+  it('may be an ordinary https page', () => {
+    for (const link of [
+      'https://github.com/ace-step/ACE-Step',
+      'https://github.com/ace-step/ACE-Step/blob/1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d/README.md#run-it',
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30s',
+      'https://example.com/guides/HowToRunACEStep15OnYourOwnGPUServer',
+      'https://example.com/search?keyword=songs',
+    ]) {
+      expect([link, exampleRefusal(link)]).toEqual([link, null]);
+    }
+  });
+
+  it('must start with https', () => {
+    for (const link of ['http://example.com', 'javascript:alert(1)', 'data:text/html,x', 'example.com/page', '']) {
+      expect(exampleRefusal(link)).toBe('a link that does not start with https://');
+    }
+  });
+
+  it('is refused with a sign-in or anything that looks like a key in it', () => {
+    expect(exampleRefusal('https://sara:hunter2@example.com/')).toBe('a link with a sign-in in it');
+    expect(exampleRefusal('https://sara@example.com/')).toBe('a link with a sign-in in it');
+    for (const link of [
+      'https://example.com/?key=abc123',
+      'https://example.com/run?user=1&access_token=x9',
+      'https://example.com/run?apiKey=short',
+      'https://example.com/cb#access_token=x9',
+      'https://example.com/?api%5Fkey=abc',
+      'https://example.com/hooks/T0AbCdEf12/Zq8RtY2uIoP4aSdF6gHjK8lZxCvBnM1qW',
+    ]) {
+      expect([link, exampleRefusal(link)]).toEqual([link, 'a link with a key in it']);
+    }
+    expect(exampleRefusal(`https://example.com/?x=ghp_${'a'.repeat(36)}`)).toBe('a GitHub token');
+    expect(exampleRefusal(`https://example.com/sk%2D${'a1'.repeat(12)}`)).toBe('an AI or API key');
   });
 });

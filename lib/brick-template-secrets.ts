@@ -38,14 +38,15 @@ const CREDENTIAL_WORDS = new Set(['key', 'apikey', 'accesskey', 'accesstoken', '
 /** The value of a link's query parameter that is named like a credential ("?key=", "&access_token=", "&sig="): that one is a key, not an address. */
 const afterCredentialParam = (head: string) => {
   const name = /[?&;]([A-Za-z0-9_.-]*)=$/.exec(head)?.[1];
-  if (name === undefined) return false;
-  // Split at separators and where a capital follows a small letter ("apiKey"), then every word is looked at on its own
-  return name
+  return name !== undefined && namesCredential(name);
+};
+/** Split at separators and where a capital follows a small letter ("apiKey"), then every word is looked at on its own */
+const namesCredential = (name: string) =>
+  name
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
     .toLowerCase()
     .split(/[_.-]+/)
     .some((word) => CREDENTIAL_WORDS.has(word));
-};
 const mixesCases = (value: string) => /[a-z]/.test(value) && /[A-Z]/.test(value) && /\d/.test(value);
 
 const PATTERNS: Pattern[] = [
@@ -107,3 +108,41 @@ export function findInText(text: string | null | undefined, where: string): Find
 
 /** Whether anything found must be taken out before sharing. */
 export const blocksSharing = (findings: Finding[]): boolean => findings.some((finding) => finding.kind === 'secret');
+
+/** A run this long with small letters, capitals and several digits, and no separator, is a token in a link and not a page's name. */
+const looksLikeToken = (run: string) => mixesCases(run) && run.replace(/\D/g, '').length >= 4;
+
+const decoded = (text: string) => {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+};
+
+/**
+ * The example link a maker adds for an app people must run themselves. It goes out with the template, so it is held to more
+ * than words are: https only, no sign-in in it, and nothing in it that looks like a key (in its path, its query or what
+ * follows a #). Says what is wrong with it in words, or null when it may be shared.
+ */
+export function exampleRefusal(link: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(link);
+  } catch {
+    return 'a link that does not start with https://';
+  }
+  if (url.protocol !== 'https:') return 'a link that does not start with https://';
+  if (url.username || url.password) return 'a link with a sign-in in it';
+  // As it is written and as a browser would read it: a key written as %2D is the same key
+  for (const text of [url.href, decoded(url.href)]) {
+    const secret = findInText(text, 'example').find((finding) => finding.kind === 'secret');
+    if (secret) return secret.what;
+    // Any value of a parameter named like a credential ("?key=", "#access_token="), however short
+    for (const [, name] of text.matchAll(/[?&#;]([A-Za-z0-9_.-]+)=[^&#;]/g)) {
+      if (namesCredential(name)) return 'a link with a key in it';
+    }
+    if (text.slice(url.origin.length).match(/[A-Za-z0-9]{32,}/g)?.some(looksLikeToken)) return 'a link with a key in it';
+  }
+  return null;
+}

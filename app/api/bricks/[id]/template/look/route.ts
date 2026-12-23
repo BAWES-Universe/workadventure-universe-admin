@@ -12,7 +12,7 @@ export async function OPTIONS(request: NextRequest) {
 }
 
 /**
- * POST /api/bricks/:id/template/look  { leaveOutLook?, firstThing?, optionalNeeds?, routines?, audience? }
+ * POST /api/bricks/:id/template/look  { leaveOutLook?, firstThing?, optionalNeeds?, examples?, routines?, audience? }
  * The look before sharing (game #2008): exactly what would go with the template (its name, its look, its instructions, its
  * first thing to try, what people will need and the routines the maker added), what never goes, and what the secret check
  * found. Writes nothing, and nothing is shared until PUT /api/bricks/:id/template carries the look's `token`. Only for the
