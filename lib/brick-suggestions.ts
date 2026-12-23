@@ -84,8 +84,9 @@ export interface SuggestionStatus {
   title: string;
   change: string;
   words: string;
-  /** Remembered as the asker's own. */
+  /** Remembered as the asker's own, and then what takes that back. */
   mine: boolean;
+  id?: string;
   /** Whether the person asking can be remembered: signed in, and the one the Brick drafted it with. */
   canRemember: boolean;
   canTakeBack: boolean;
@@ -115,6 +116,7 @@ export async function suggestionStatus(token: string, userUuid: string | null, n
     change: row.problem.detail,
     words: row.words,
     mine: canRemember && row.suggester === userUuid,
+    ...(canRemember && row.suggester === userUuid ? { id: row.id } : {}),
     canRemember,
     canTakeBack: now.getTime() - row.createdAt.getTime() <= TAKE_BACK_MS,
     progress: row.problem.state as ReportState,
