@@ -10,18 +10,20 @@ import { prisma } from '@/lib/db';
 /** `lookupFailed` is set when the account could not be looked up (the database failed): nothing is known, and a caller that writes it down asks again later instead of calling the person a guest. */
 export type UsagePerson = { personId: string | null; guest: boolean | null; lookupFailed?: true };
 
-export const USAGE_CHANNELS = ['dm', 'nearby', 'task'] as const;
+export const USAGE_CHANNELS = ['dm', 'nearby', 'task', 'website'] as const;
 export type UsageChannel = (typeof USAGE_CHANNELS)[number];
 
 /**
  * "dm" or "nearby"; the bot server's own word for nearby chat ("world") counts too. "task" is a model call a goal or task made on its
  * owner's behalf (game #2002): usage of the owner like any other, counted in the same window, and the part goals and tasks may use is
- * measured by it. Anything else is not recorded.
+ * measured by it. "website" is a reply to a visitor of the owner's site (item 73), counted as the owner's. Anything else is not recorded.
  */
 export function readUsageChannel(value: unknown): UsageChannel | null {
   if (value === 'dm') return 'dm';
   if (value === 'nearby' || value === 'world') return 'nearby';
   if (value === 'task') return 'task';
+  // A reply to a visitor of the owner's website (item 73): the owner's usage, and no person's own limit on the Brick
+  if (value === 'website') return 'website';
   return null;
 }
 

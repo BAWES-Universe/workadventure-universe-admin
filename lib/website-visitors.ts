@@ -1,0 +1,717 @@
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { isIPv6 } from 'node:net';
+import { DeleteObjectsCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { Prisma, type WebsiteBrick } from '@prisma/client';
+import { z } from 'zod';
+import { prisma } from '@/lib/db';
+import { derivedKey } from '@/lib/encryption';
+import { artifactBucket } from '@/lib/artifact-storage';
+import { providerPayload } from '@/lib/ai-provider-payload';
+import { resolveUniverseAiProvider } from '@/lib/universe-ai';
+import { getServerLimits, getUniverseAiReplyLimits, keyReplyLimits, servedLimits, type ServedLimits } from '@/lib/bot-limits';
+import { windowStart } from '@/lib/reply-limits';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { runningExtra } from '@/lib/meter-grants';
+import { kindInfo, isTypedEndpoint } from '@/lib/ai-key-kinds';
+import { recheckIfDue } from '@/lib/ai-key-health';
+import { modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
+import { WebsiteError, pagesOf, visitorLabel, websiteProblem, botServerUrl } from '@/lib/website-brick';
+
+/**
+ * The website Brick (item 73), its visitors' side. A visitor has no account. Their browser holds a random token and Orbit keeps
+ * only its hash. Unlike the Brick for guests (which keeps totals only, never what was said), what a website visitor writes IS
+ * kept here, so it follows them on Safari and the owner can read it, for the months the owner set, and they can delete it.
+ *
+ * The browser asks the bot server for a reply; the bot server asks this file first (`claimTurn`), which counts before any
+ * model runs, and tells it what came of it (`finishTurn`). The owner's chats, memory, files, Apps and instructions are never read
+ * here.
+ */
+
+/** The same caps as the Brick for guests (game `GuestBrickService`): files with one message, one file, all of them together. */
+export const FILES_MAX = 10;
+export const FILE_BYTES_MAX = 15 * 1024 * 1024;
+export const TURN_BYTES_MAX = 40 * 1024 * 1024;
+
+/** The bytes of chat one message to the team carries, newest lines first (the game's cap for a carried chat, a chat event's size). */
+const TEAM_CHAT_BYTES = 20_000;
+
+const HOUR = 3_600_000;
+const SEND_LEASE_MS = 60_000;
+
+export type Lang = 'en' | 'ar';
+export const langOf = (value: unknown): Lang => (typeof value === 'string' && value.toLowerCase().startsWith('ar') ? 'ar' : 'en');
+
+const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+
+/** The address a visitor came from, as limits keep it: keyed hash, and an IPv6 address by its /64 (one home or phone). */
+export function hashIp(ip: string): string {
+  let address = ip.trim().toLowerCase() || 'unknown';
+  if (isIPv6(address) && !address.includes('.')) {
+    const [head, tail = ''] = address.split('::');
+    const front = head ? head.split(':') : [];
+    const back = tail ? tail.split(':') : [];
+    const full = [...front, ...Array(Math.max(0, 8 - front.length - back.length)).fill('0'), ...back];
+    address = full.slice(0, 4).map((part) => part.replace(/^0+(?=.)/, '')).join(':');
+  }
+  return createHmac('sha256', derivedKey('website-visitor-address')).update(address).digest('hex');
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Visitors' files: private, encrypted before they reach the bucket
+// ---------------------------------------------------------------------------------------------------------------------
+
+export interface VisitorFiles {
+  put(id: string, bytes: Buffer): Promise<void>;
+  get(id: string): Promise<Buffer>;
+  remove(ids: string[]): Promise<void>;
+}
+
+const objectKey = (id: string) => `website-visitors/${id}`;
+
+export function sealBytes(bytes: Buffer): Buffer {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', derivedKey('website-visitor-file'), iv);
+  const sealed = Buffer.concat([cipher.update(bytes), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), sealed]);
+}
+
+export function openBytes(sealed: Buffer): Buffer {
+  const decipher = createDecipheriv('aes-256-gcm', derivedKey('website-visitor-file'), sealed.subarray(0, 12));
+  decipher.setAuthTag(sealed.subarray(12, 28));
+  return Buffer.concat([decipher.update(sealed.subarray(28)), decipher.final()]);
+}
+
+export const bucketFiles: VisitorFiles = {
+  async put(id, bytes) {
+    const { s3, bucket } = artifactBucket();
+    await s3.send(new PutObjectCommand({ Bucket: bucket, Key: objectKey(id), Body: sealBytes(bytes), ContentType: 'application/octet-stream' }));
+  },
+  async get(id) {
+    const { s3, bucket } = artifactBucket();
+    const found = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: objectKey(id) }));
+    if (!found.Body) throw new WebsiteError('That file is gone.', 404);
+    return openBytes(Buffer.from(await found.Body.transformToByteArray()));
+  },
+  async remove(ids) {
+    if (ids.length === 0) return;
+    const { s3, bucket } = artifactBucket();
+    for (let start = 0; start < ids.length; start += 1000) {
+      const result = await s3.send(new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects: ids.slice(start, start + 1000).map((id) => ({ Key: objectKey(id) })), Quiet: true } }));
+      if (result.Errors?.length) throw new Error(`The bucket would not remove ${result.Errors.length} visitor file(s)`);
+    }
+  },
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The bubble
+// ---------------------------------------------------------------------------------------------------------------------
+
+async function liveWebsite(siteKey: unknown) {
+  if (typeof siteKey !== 'string' || !/^pub_[A-Za-z0-9_-]{8,32}$/.test(siteKey)) return null;
+  const website = await prisma.websiteBrick.findUnique({
+    where: { siteKey },
+    include: { bot: { select: { id: true, name: true, enabled: true, deletedAt: true, ownerId: true, characterTextureId: true, aiProviderRef: true, aiModel: true, maxReplyTokens: true, maxSteps: true, owner: { select: { name: true, uuid: true, matrixChatId: true } } } } },
+  });
+  if (!website || (await websiteProblem(website, website.bot))) return null;
+  return website;
+}
+
+type Live = NonNullable<Awaited<ReturnType<typeof liveWebsite>>>;
+
+const companyOf = (website: Live) => website.companyName || website.bot.owner?.name || website.bot.name;
+
+/** What the loader and the panel need to draw, only for a site on the list. Anything else gets nothing. */
+export async function publicConfig(siteKey: unknown, site: unknown) {
+  const website = await liveWebsite(siteKey);
+  if (!website || typeof site !== 'string' || !website.sites.includes(site)) return null;
+  return {
+    name: website.bot.name,
+    company: companyOf(website),
+    hello: website.hello,
+    questions: website.questions,
+    link: website.linkLabel && website.linkUrl ? { label: website.linkLabel, url: website.linkUrl } : null,
+    privacyUrl: website.privacyUrl,
+    filesOn: website.filesOn,
+    keepMonths: website.keepMonths,
+    botServerUrl: botServerUrl(),
+  };
+}
+
+/** The sites whose pages may hold the panel: the response header of the panel's page (frame-ancestors). */
+export async function allowedSites(siteKey: unknown): Promise<string[]> {
+  const website = await liveWebsite(siteKey);
+  return website?.sites ?? [];
+}
+
+/** "Start chatting": the first thing kept about a visitor. */
+export async function startVisitor(input: { siteKey: unknown; site: unknown; lang: unknown; ip: string }, now: Date = new Date()): Promise<{ token: string }> {
+  const website = await liveWebsite(input.siteKey);
+  if (!website || typeof input.site !== 'string' || !website.sites.includes(input.site)) throw new WebsiteError('Not found', 404);
+  const ipHash = hashIp(input.ip);
+  // New chats from one address are limited like its replies, so a fresh chat is no way round the limit
+  const since = new Date(now.getTime() - website.perVisitorSeconds * 1000);
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:ip:${ipHash}`}))`);
+    if ((await tx.websiteVisitor.count({ where: { botId: website.botId, ipHash, createdAt: { gt: since } } })) >= website.perVisitorReplies) {
+      throw new WebsiteError('Try again later.', 429, 'slow_down');
+    }
+    const token = randomBytes(32).toString('base64url');
+    await tx.websiteVisitor.create({ data: { botId: website.botId, tokenHash: sha256(token), site: input.site as string, ipHash, lang: langOf(input.lang), createdAt: now, lastAt: now } });
+    return { token };
+  });
+}
+
+async function visitorFor(website: { botId: string }, token: unknown) {
+  if (typeof token !== 'string' || token.length < 20 || token.length > 100) return null;
+  const visitor = await prisma.websiteVisitor.findUnique({ where: { tokenHash: sha256(token) } });
+  return visitor && visitor.botId === website.botId ? visitor : null;
+}
+
+async function websiteAndVisitor(siteKey: unknown, token: unknown) {
+  const website = await liveWebsite(siteKey);
+  const visitor = website ? await visitorFor(website, token) : null;
+  if (!website || !visitor) throw new WebsiteError('That chat is gone.', 404, 'chat_gone');
+  return { website, visitor };
+}
+
+/** A visitor's own chat, for a panel opened again. Reading and deleting work while the website is off too. */
+async function ownChat(siteKey: unknown, token: unknown) {
+  const website = typeof siteKey === 'string' ? await prisma.websiteBrick.findUnique({ where: { siteKey }, select: { botId: true } }) : null;
+  const visitor = website ? await visitorFor(website, token) : null;
+  if (!visitor) throw new WebsiteError('That chat is gone.', 404, 'chat_gone');
+  return visitor;
+}
+
+export async function visitorChat(siteKey: unknown, token: unknown) {
+  const visitor = await ownChat(siteKey, token);
+  const [messages, handoffs] = await Promise.all([
+    prisma.websiteMessage.findMany({ where: { visitorId: visitor.id }, orderBy: { createdAt: 'asc' }, take: 500 }),
+    prisma.websiteHandoff.findMany({ where: { visitorId: visitor.id }, orderBy: { createdAt: 'desc' } }),
+  ]);
+  const latest = handoffs[0];
+  return {
+    messages: messages.map((message) => ({ from: message.sender, text: message.text, files: (message.files as { id: string; name: string }[] | null) ?? [], at: message.createdAt.toISOString() })),
+    handoff: latest ? { requestId: latest.requestId, state: latest.state, question: latest.question, at: latest.createdAt.toISOString() } : null,
+    sentToTeam: handoffs.some((one) => one.state === 'received'),
+    // Which of their files the team has too
+    sentFiles: handoffs.filter((one) => one.state === 'received').flatMap((one) => one.fileIds),
+  };
+}
+
+/** "Delete this chat": the chat, its files and Universe's copy of what was sent. What reached the team's chat stays there. */
+export async function deleteVisitorChat(siteKey: unknown, token: unknown, files: VisitorFiles = bucketFiles) {
+  const visitor = await ownChat(siteKey, token);
+  const kept = await prisma.websiteFile.findMany({ where: { visitorId: visitor.id }, select: { id: true } });
+  // The files go first: a row that is still there is deleted again on the next try, a file whose row is gone never would be
+  await files.remove(kept.map((file) => file.id));
+  await prisma.websiteVisitor.deleteMany({ where: { id: visitor.id } });
+  return { deleted: true };
+}
+
+export async function addVisitorFile(
+  input: { siteKey: unknown; token: unknown; name: string; type: string; bytes: Buffer; ip: string },
+  files: VisitorFiles = bucketFiles,
+  now: Date = new Date(),
+) {
+  const { website, visitor } = await websiteAndVisitor(input.siteKey, input.token);
+  if (!website.filesOn) throw new WebsiteError('Files are off here.', 403, 'files_off');
+  if (input.bytes.byteLength === 0 || input.bytes.byteLength > FILE_BYTES_MAX) throw new WebsiteError('That file is too large.', 413, 'too_big');
+  const ipHash = hashIp(input.ip);
+  const since = new Date(now.getTime() - website.perVisitorSeconds * 1000);
+  const id = randomUUID();
+  const row = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:ip:${ipHash}`}))`);
+    // One message's worth of files in each window from one address
+    const recent = await tx.websiteFile.count({ where: { visitor: { botId: website.botId, ipHash }, createdAt: { gt: since } } });
+    if (recent >= FILES_MAX) throw new WebsiteError('Try again later.', 429, 'slow_down');
+    return tx.websiteFile.create({
+      data: { id, visitorId: visitor.id, name: input.name.slice(0, 255) || 'file', type: (input.type || 'application/octet-stream').slice(0, 255), size: input.bytes.byteLength, createdAt: now },
+    });
+  });
+  try {
+    await files.put(id, input.bytes);
+  } catch (error) {
+    await prisma.websiteFile.deleteMany({ where: { id } });
+    if (error instanceof Error && 'code' in error && (error as { code?: string }).code === 'storage_not_configured') throw new WebsiteError('Files can’t be taken right now.', 503, 'no_storage');
+    throw error;
+  }
+  return { id: row.id, name: row.name, type: row.type, size: row.size };
+}
+
+/** The bytes of a visitor's file, for the bot server (to read it, or to put it in the team's chat). */
+export async function visitorFileBytes(id: string, files: VisitorFiles = bucketFiles) {
+  const row = await prisma.websiteFile.findUnique({ where: { id } });
+  if (!row) throw new WebsiteError('That file is gone.', 404);
+  return { name: row.name, type: row.type, bytes: await files.get(row.id) };
+}
+
+async function filesOfVisitor(visitorId: string, ids: string[]) {
+  if (ids.length === 0) return [];
+  const rows = await prisma.websiteFile.findMany({ where: { visitorId, id: { in: ids } } });
+  if (rows.length !== new Set(ids).size) throw new WebsiteError('One of those files is gone. Add it again.', 404, 'file_gone');
+  if (rows.reduce((sum, row) => sum + row.size, 0) > TURN_BYTES_MAX) throw new WebsiteError('Those files are too large together.', 413, 'too_big');
+  return ids.map((id) => rows.find((row) => row.id === id)!);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Replies
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Which limit stopped a visitor's reply. `resetsAt` only when that limit has a time to give. */
+export type WebsiteLimit = { kind: 'visitor' | 'total' | 'owner' | 'unavailable'; resetsAt: string | null };
+
+export const turnSchema = z
+  .object({
+    key: z.string().max(40),
+    token: z.string().max(100),
+    turnId: z.string().regex(/^[A-Za-z0-9._:-]{8,64}$/),
+    message: z.string().max(200_000),
+    files: z.array(z.string().uuid()).max(FILES_MAX).default([]),
+    ip: z.string().max(100).default(''),
+  })
+  .strict();
+
+/** The reply that would be `count + 1` of `limit` in the last `ms`: allowed, or when the oldest one leaves the window. */
+async function slidingLimit(tx: Prisma.TransactionClient, where: Prisma.WebsiteReplyWhereInput, limit: number, ms: number, now: Date): Promise<string | null> {
+  const since = new Date(now.getTime() - ms);
+  const counted = { ...where, failed: false, createdAt: { gt: since } };
+  const used = await tx.websiteReply.count({ where: counted });
+  if (used < limit) return null;
+  // The one whose leaving makes room again: the limit-th newest
+  const oldest = await tx.websiteReply.findMany({ where: counted, orderBy: { createdAt: 'desc' }, skip: limit - 1, take: 1, select: { createdAt: true } });
+  return new Date((oldest[0]?.createdAt ?? now).getTime() + ms).toISOString();
+}
+
+/**
+ * The owner's own Universe AI window, the same one their chats count in (lib/reply-limits.ts), with the website replies being
+ * written right now counted too, so many visitors at once never pass it. Null when one more fits.
+ */
+async function ownerAllowance(tx: Prisma.TransactionClient, ownerId: string, now: Date): Promise<string | null> {
+  const limits = await getUniverseAiReplyLimits();
+  const extra = await runningExtra(ownerId, now);
+  const perWindow = await repliesPerWindowFor(ownerId, limits.signedIn, now);
+  const since = await windowStart(`ua:person:${ownerId}`, limits.windowHours, now, tx);
+  if (extra?.noLimit) return null;
+  const [used, writing] = await Promise.all([
+    tx.botsAiUsage.count({ where: { talkedPersonId: ownerId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } } }),
+    tx.websiteReply.count({ where: { ownerId, payer: 'universe-ai', failed: false, finishedAt: null, createdAt: { gt: new Date(now.getTime() - 10 * 60_000) } } }),
+  ]);
+  return used + writing < perWindow * (extra?.multiplier ?? 1) ? null : new Date(since.getTime() + limits.windowHours * HOUR).toISOString();
+}
+
+type Credentials = ReturnType<typeof providerPayload> & {
+  source: 'universe-ai' | 'own-key';
+  limits: ServedLimits;
+  keyOwnerId?: string;
+  keyKind?: string | null;
+  keyGroup?: 'own-computer' | 'hosted' | null;
+  keyAddressTyped?: boolean;
+};
+
+async function universeCredentials(website: Live): Promise<Credentials | null> {
+  const provider = await resolveUniverseAiProvider();
+  if (!provider) return null;
+  const server = await getServerLimits();
+  const limits = servedLimits(server.universeAi, server, website.bot);
+  return { ...providerPayload(provider), maxTokens: limits.replyTokens, source: 'universe-ai', limits };
+}
+
+/**
+ * How this website's replies reach their AI: who the owner picked. Their own key follows its own "If this is down" setting
+ * (item 2): Universe AI then stands in, on their allowance, or nothing answers.
+ */
+export async function websiteCredentials(website: Live): Promise<Credentials | null> {
+  if (website.payer === 'universe-ai') return universeCredentials(website);
+  const key = website.keyId ? await prisma.botsAiProvider.findUnique({ where: { providerId: website.keyId } }) : null;
+  if (!key || !key.enabled || !key.ownerId || key.ownerId !== website.bot.ownerId) return null;
+  const health = await recheckIfDue(key);
+  if (health.downSince) return health.ifDown === 'stop' ? null : universeCredentials(website);
+  const onBot = website.bot.aiProviderRef === key.providerId;
+  // The Brick's own model when it already runs on this key, else the key's check model
+  const model = (onBot ? servedModel(website.bot, key, null) : null) ?? key.model;
+  const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
+  const server = await getServerLimits();
+  const limits = servedLimits(keyReplyLimits(key), server, website.bot);
+  return {
+    ...providerPayload({ ...key, model, supportsVision: model ? modelSupportsVision(key, model) : key.supportsVision }),
+    maxTokens: limits.replyTokens,
+    source: 'own-key',
+    limits,
+    keyOwnerId: key.ownerId,
+    keyKind: info?.kind ?? null,
+    keyGroup: info?.group ?? null,
+    keyAddressTyped: isTypedEndpoint(info, key.endpoint),
+  };
+}
+
+/** What steers a website reply: only what the owner wrote for visitors. */
+export function websiteSteering(website: Pick<WebsiteBrick, 'instructions' | 'notes' | 'pages'> & { name: string; company: string; linkLabel?: string | null; linkUrl?: string | null }, roomChars: number, readChars: number): string {
+  const knowledge = [
+    website.instructions ? `Instructions from ${website.company}:\n${website.instructions}` : '',
+    website.notes.length ? `Notes for visitors:\n${website.notes.map((note) => `- ${note}`).join('\n')}` : '',
+    ...pagesOf(website.pages).filter((page) => !page.failed).map((page) => `Public page ${page.url}${page.title ? ` (${page.title})` : ''}:\n${page.text.slice(0, readChars)}`),
+    website.linkLabel && website.linkUrl ? `${website.linkLabel}: ${website.linkUrl}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, roomChars);
+  return [
+    `You are ${website.name}, an AI helper for ${website.company}, answering a visitor on ${website.company}'s website. You are an AI, not a person, and say so if asked.`,
+    'Answer only from what is written below. If the answer is not there, say you can’t tell and that the visitor can tap “Talk to a person” to pass the question to the team. Never guess, and never promise a reply or a time.',
+    'You have no tools and cannot send, book, save or change anything. Never say you did.',
+    'Keep answers short and in plain words, in the visitor’s language.',
+    knowledge || 'Nothing has been written for visitors yet.',
+  ].join('\n\n');
+}
+
+export type TurnClaim =
+  | {
+      allowed: true;
+      turnId: string;
+      botId: string;
+      system: string;
+      history: { from: string; text: string }[];
+      message: string;
+      files: { id: string; name: string; type: string }[];
+      credentials: Credentials;
+      /** Who the usage report names: the owner, whose allowance or key pays. */
+      usageUserId: string;
+    }
+  | { allowed: false; limit: WebsiteLimit }
+  /** This very try was answered already: the kept answer, at no cost. */
+  | { allowed: false; answered: string }
+  | { allowed: false; busy: true };
+
+export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = new Date()): Promise<TurnClaim> {
+  const { website, visitor } = await websiteAndVisitor(input.key, input.token);
+  const text = input.message.trim();
+  if (input.files.length > 0 && !website.filesOn) throw new WebsiteError('Files are off here.', 403, 'files_off');
+  if (!text && input.files.length === 0) throw new WebsiteError('Write a message first.', 400);
+  const attached = await filesOfVisitor(visitor.id, input.files);
+  const ownerId = website.bot.ownerId!;
+
+  const credentials = await websiteCredentials(website);
+  if (!credentials) return { allowed: false, limit: { kind: 'unavailable', resetsAt: null } };
+  const message = text.slice(0, credentials.limits.readChars);
+  const ipHash = hashIp(input.ip);
+  const payer = credentials.source === 'own-key' ? 'own-key' : 'universe-ai';
+
+  const claim = await prisma.$transaction(async (tx) => {
+    // Always the same order (the website, then the owner's window), so two claims never wait on each other in a circle
+    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:bot:${website.botId}`}))`);
+    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:owner:${ownerId}`}))`);
+
+    const same = await tx.websiteReply.findUnique({ where: { turnId: input.turnId } });
+    if (same && same.visitorId !== visitor.id) throw new WebsiteError('That try belongs to another chat.', 409);
+    if (same && !same.failed) {
+      const kept = await tx.websiteMessage.findFirst({ where: { visitorId: visitor.id, turnId: input.turnId, sender: 'brick' } });
+      return kept ? ({ allowed: false, answered: kept.text } as const) : ({ allowed: false, busy: true } as const);
+    }
+
+    const perVisitor = await slidingLimit(tx, { botId: website.botId, OR: [{ visitorId: visitor.id }, { ipHash }] }, website.perVisitorReplies, website.perVisitorSeconds * 1000, now);
+    const total = website.totalReplies && website.totalHours ? await slidingLimit(tx, { botId: website.botId }, website.totalReplies, website.totalHours * HOUR, now) : null;
+    const owner = payer === 'universe-ai' ? await ownerAllowance(tx, ownerId, now) : null;
+    if (perVisitor || total || owner) {
+      // With more than one holding, the visitor is told the latest time, so the time shown is one that works
+      const held = [
+        ...(perVisitor ? [{ kind: 'visitor' as const, resetsAt: perVisitor }] : []),
+        ...(total ? [{ kind: 'total' as const, resetsAt: total }] : []),
+        ...(owner ? [{ kind: 'owner' as const, resetsAt: owner }] : []),
+      ].sort((a, b) => (a.resetsAt < b.resetsAt ? 1 : -1));
+      return { allowed: false, limit: held[0] } as const;
+    }
+
+    await tx.websiteReply.upsert({
+      where: { turnId: input.turnId },
+      create: { turnId: input.turnId, botId: website.botId, visitorId: visitor.id, ipHash, ownerId, payer, createdAt: now },
+      update: { failed: false, finishedAt: null, payer, createdAt: now },
+    });
+    const said = await tx.websiteMessage.findFirst({ where: { visitorId: visitor.id, turnId: input.turnId, sender: 'visitor' } });
+    if (!said) {
+      await tx.websiteMessage.create({
+        data: { visitorId: visitor.id, turnId: input.turnId, sender: 'visitor', text: message, ...(attached.length ? { files: attached.map((file) => ({ id: file.id, name: file.name })) } : {}), createdAt: now },
+      });
+    }
+    await tx.websiteVisitor.update({ where: { id: visitor.id }, data: { lastAt: now } });
+    return null;
+  });
+  if (claim) return claim;
+
+  const earlier = await prisma.websiteMessage.findMany({
+    where: { visitorId: visitor.id, OR: [{ turnId: null }, { turnId: { not: input.turnId } }] },
+    orderBy: { createdAt: 'desc' },
+    take: credentials.limits.messages,
+  });
+  return {
+    allowed: true,
+    turnId: input.turnId,
+    botId: website.botId,
+    system: websiteSteering({ ...website, name: website.bot.name, company: companyOf(website) }, credentials.limits.roomChars, credentials.limits.readChars),
+    history: earlier.reverse().map((one) => ({ from: one.sender, text: one.text.slice(0, credentials.limits.readChars) })),
+    message,
+    files: attached.map((file) => ({ id: file.id, name: file.name, type: file.type })),
+    credentials,
+    usageUserId: website.bot.owner!.uuid,
+  };
+}
+
+export const finishSchema = z.object({ failed: z.boolean().default(false), text: z.string().max(200_000).default('') }).strict();
+
+export async function finishTurn(turnId: string, input: z.infer<typeof finishSchema>, now: Date = new Date()) {
+  const reply = await prisma.websiteReply.findUnique({ where: { turnId } });
+  if (!reply) throw new WebsiteError('Reply not found', 404);
+  if (reply.finishedAt) return { turnId };
+  const failed = input.failed || !input.text.trim();
+  await prisma.websiteReply.update({ where: { turnId }, data: { failed, finishedAt: now } });
+  // A visitor who deleted the chat while it was being written keeps nothing of it
+  if (!failed && (await prisma.websiteVisitor.findUnique({ where: { id: reply.visitorId }, select: { id: true } }))) {
+    await prisma.websiteMessage.create({ data: { visitorId: reply.visitorId, turnId, sender: 'brick', text: input.text, createdAt: now } });
+  }
+  return { turnId };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// "Talk to a person"
+// ---------------------------------------------------------------------------------------------------------------------
+
+export const handoffSchema = z
+  .object({
+    key: z.string().max(40),
+    token: z.string().max(100),
+    requestId: z.string().regex(/^[A-Za-z0-9._:-]{8,64}$/),
+    question: z.string().trim().min(1).max(4000),
+    email: z.union([z.string().trim().email().max(254), z.literal('')]).default(''),
+    // Nothing is attached unless the visitor ticked it
+    includeChat: z.boolean().default(false),
+    files: z.array(z.string().uuid()).max(FILES_MAX).default([]),
+    ip: z.string().max(100).default(''),
+  })
+  .strict();
+
+export interface Delivery {
+  requestId: string;
+  botId: string;
+  matrixUserId: string;
+  text: string;
+  transactionId: string;
+  files: { id: string; name: string; type: string }[];
+}
+
+export type HandoffAnswer = { state: 'received' | 'refused' | 'pending' } | { state: 'deliver'; delivery: Delivery };
+
+const TEAM_WORDS = {
+  en: {
+    head: (site: string, who: string) => `A visitor on ${site} asked for a person (${who}).`,
+    question: 'Their question',
+    email: (email: string) => `Their email, to reply to them: ${email}`,
+    noEmail: 'They left no email, so there is no way to reply to them.',
+    chat: 'Their chat',
+    visitor: 'Visitor',
+    files: 'Files they sent',
+  },
+  ar: {
+    head: (site: string, who: string) => `زائر على ${site} طلب التحدث مع شخص (${who}).`,
+    question: 'سؤاله',
+    email: (email: string) => `بريده الإلكتروني للرد عليه: ${email}`,
+    noEmail: 'لم يترك بريدًا إلكترونيًا، فلا توجد طريقة للرد عليه.',
+    chat: 'محادثته',
+    visitor: 'الزائر',
+    files: 'ملفات أرسلها',
+  },
+} as const;
+
+/** The one message the team gets: the question, only what the visitor ticked, and their email when they left one. */
+export function teamMessage(input: { lang: Lang; site: string; visitorId: string; brick: string; question: string; email: string | null; chat: { from: string; text: string }[]; files: string[] }): string {
+  const words = TEAM_WORDS[input.lang];
+  const lines: string[] = [];
+  let bytes = 0;
+  for (let index = input.chat.length - 1; index >= 0; index--) {
+    const one = input.chat[index];
+    const line = `${one.from === 'visitor' ? words.visitor : input.brick}: ${one.text}`.slice(0, 2000);
+    bytes += Buffer.byteLength(line, 'utf8');
+    if (bytes > TEAM_CHAT_BYTES) break;
+    lines.unshift(line);
+  }
+  return [
+    words.head(new URL(input.site).host, visitorLabel(input.visitorId)),
+    `${words.question}: ${input.question}`,
+    input.email ? words.email(input.email) : words.noEmail,
+    lines.length ? `${words.chat}:\n${lines.join('\n')}` : '',
+    input.files.length ? `${words.files}: ${input.files.join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+async function deliveryFor(requestId: string): Promise<Delivery | null> {
+  const row = await prisma.websiteHandoff.findUnique({
+    where: { requestId },
+    include: { visitor: { include: { website: { include: { bot: { select: { id: true, name: true, enabled: true, deletedAt: true, owner: { select: { matrixChatId: true } } } } } } } } },
+  });
+  if (!row) return null;
+  const { visitor } = row;
+  const bot = visitor.website.bot;
+  if (!bot.owner?.matrixChatId || bot.deletedAt || !bot.enabled) return null;
+  const [chat, files] = await Promise.all([
+    row.includeChat ? prisma.websiteMessage.findMany({ where: { visitorId: visitor.id, createdAt: { lte: row.createdAt } }, orderBy: { createdAt: 'asc' }, take: 500 }) : [],
+    row.fileIds.length ? prisma.websiteFile.findMany({ where: { visitorId: visitor.id, id: { in: row.fileIds } } }) : [],
+  ]);
+  return {
+    requestId,
+    botId: bot.id,
+    matrixUserId: bot.owner.matrixChatId,
+    text: teamMessage({ lang: langOf(visitor.lang), site: visitor.site, visitorId: visitor.id, brick: bot.name, question: row.question, email: row.email, chat: chat.map((one) => ({ from: one.sender, text: one.text })), files: files.map((file) => file.name) }),
+    transactionId: `website-handoff:${requestId}`,
+    files: files.map((file) => ({ id: file.id, name: file.name, type: file.type })),
+  };
+}
+
+/** Holds a pending request for one sender. */
+async function lease(requestId: string, now: Date): Promise<boolean> {
+  const held = await prisma.websiteHandoff.updateMany({
+    where: { requestId, state: 'pending', OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }] },
+    data: { leaseUntil: new Date(now.getTime() + SEND_LEASE_MS) },
+  });
+  return held.count === 1;
+}
+
+async function refuse(requestId: string) {
+  // Nothing went, so none of what they typed is kept; the row stays so the same request answers the same way
+  await prisma.websiteHandoff.updateMany({ where: { requestId, state: 'pending' }, data: { state: 'refused', question: '', email: null, includeChat: false, fileIds: [], leaseUntil: null } });
+}
+
+/** Records the request (once under its id) and hands the bot server what to put in the team's chat. */
+export async function askForPerson(input: z.infer<typeof handoffSchema>, now: Date = new Date()): Promise<HandoffAnswer> {
+  const website = await prisma.websiteBrick.findUnique({ where: { siteKey: input.key } });
+  const visitor = website ? await visitorFor(website, input.token) : null;
+  if (!website || !visitor) throw new WebsiteError('That chat is gone.', 404, 'chat_gone');
+
+  const before = await prisma.websiteHandoff.findUnique({ where: { requestId: input.requestId } });
+  if (before && before.visitorId !== visitor.id) throw new WebsiteError('That request belongs to another chat.', 409);
+  if (before && before.state !== 'pending') return { state: before.state as 'received' | 'refused' };
+  if (!before) {
+    // A request the team's side turns down: the website is off, or the owner has no chat to get it in
+    if (!(await liveWebsite(input.key))) return { state: 'refused' };
+    await filesOfVisitor(visitor.id, input.files);
+    const ipHash = hashIp(input.ip);
+    const since = new Date(now.getTime() - website.perVisitorSeconds * 1000);
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:ip:${ipHash}`}))`);
+      if ((await tx.websiteHandoff.count({ where: { visitor: { botId: website.botId, OR: [{ id: visitor.id }, { ipHash }] }, state: { not: 'refused' }, createdAt: { gt: since } } })) >= website.perVisitorReplies) {
+        throw new WebsiteError('Try again later.', 429, 'slow_down');
+      }
+      await tx.websiteHandoff.createMany({
+        data: [{ requestId: input.requestId, visitorId: visitor.id, question: input.question, email: input.email || null, includeChat: input.includeChat, fileIds: input.files, createdAt: now }],
+        skipDuplicates: true,
+      });
+    });
+  }
+  if (!(await lease(input.requestId, now))) return { state: 'pending' };
+  const delivery = await deliveryFor(input.requestId);
+  if (!delivery) {
+    await refuse(input.requestId);
+    return { state: 'refused' };
+  }
+  return { state: 'deliver', delivery };
+}
+
+export const deliveredSchema = z.object({ outcome: z.enum(['sent', 'refused', 'unsure']), eventId: z.string().max(255).optional() }).strict();
+
+/** What the team's side said: the request is "received" only once its message is in their chat. */
+export async function reportDelivery(requestId: string, input: z.infer<typeof deliveredSchema>, now: Date = new Date()) {
+  const row = await prisma.websiteHandoff.findUnique({ where: { requestId }, select: { state: true, visitorId: true } });
+  if (!row) return { state: 'gone' as const };
+  if (row.state !== 'pending') return { state: row.state as 'received' | 'refused' };
+  if (input.outcome === 'sent') {
+    await prisma.$transaction([
+      prisma.websiteHandoff.update({ where: { requestId }, data: { state: 'received', deliveredAt: now, eventId: input.eventId ?? null, leaseUntil: null } }),
+      prisma.websiteVisitor.update({ where: { id: row.visitorId }, data: { lastAt: now } }),
+    ]);
+    return { state: 'received' as const };
+  }
+  if (input.outcome === 'refused') {
+    await refuse(requestId);
+    return { state: 'refused' as const };
+  }
+  await prisma.websiteHandoff.update({ where: { requestId }, data: { leaseUntil: null } });
+  return { state: 'pending' as const };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the bot server still has to say
+// ---------------------------------------------------------------------------------------------------------------------
+
+export interface MoreAdded {
+  botId: string;
+  matrixUserId: string;
+  text: string;
+  transactionId: string;
+}
+
+/** Requests whose first send never finished, and owners to tell that the replies they asked for were added. */
+export async function outbox(now: Date = new Date()): Promise<{ handoffs: Delivery[]; told: MoreAdded[] }> {
+  const waiting = await prisma.websiteHandoff.findMany({
+    where: { state: 'pending', createdAt: { lte: new Date(now.getTime() - SEND_LEASE_MS), gt: new Date(now.getTime() - 7 * 24 * HOUR) }, OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }] },
+    orderBy: { createdAt: 'asc' },
+    take: 20,
+    select: { requestId: true },
+  });
+  const handoffs: Delivery[] = [];
+  for (const { requestId } of waiting) {
+    if (!(await lease(requestId, now))) continue;
+    const delivery = await deliveryFor(requestId);
+    if (delivery) handoffs.push(delivery);
+    else await refuse(requestId);
+  }
+
+  const asked = await prisma.websiteBrick.findMany({
+    where: { askedRequestId: { not: null } },
+    include: { bot: { select: { name: true, deletedAt: true, owner: { select: { matrixChatId: true } } } } },
+    take: 200,
+  });
+  const told: MoreAdded[] = [];
+  for (const website of asked) {
+    const request = await prisma.meterRequest.findUnique({ where: { id: website.askedRequestId! }, select: { answeredAt: true } });
+    const chat = website.bot.owner?.matrixChatId;
+    if (!request || website.bot.deletedAt) {
+      await prisma.websiteBrick.update({ where: { botId: website.botId }, data: { askedRequestId: null } });
+      continue;
+    }
+    if (!request.answeredAt || !chat) continue;
+    told.push({
+      botId: website.botId,
+      matrixUserId: chat,
+      text: website.askedLang === 'ar' ? `أُضيف المزيد من ردود Universe AI. يعود ${website.bot.name} للرد على زوار موقعك.` : `More Universe AI replies were added. ${website.bot.name} answers visitors on your sites again.`,
+      transactionId: `website-more:${website.askedRequestId}`,
+    });
+  }
+  return { handoffs, told };
+}
+
+export async function toldMore(botId: string) {
+  await prisma.websiteBrick.updateMany({ where: { botId }, data: { askedRequestId: null } });
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Keeping
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Deletes what is older than each owner's "Keep visitor chats". Counting rows (no words) go after a year, the longest window. */
+export async function sweepWebsiteChats(now: Date = new Date(), files: VisitorFiles = bucketFiles): Promise<{ visitors: number }> {
+  let visitors = 0;
+  const websites = await prisma.websiteBrick.findMany({ select: { botId: true, keepMonths: true } });
+  for (const { botId, keepMonths } of websites) {
+    const cutoff = new Date(now);
+    cutoff.setUTCMonth(cutoff.getUTCMonth() - keepMonths);
+    await prisma.websiteMessage.deleteMany({ where: { createdAt: { lt: cutoff }, visitor: { botId } } });
+    await prisma.websiteHandoff.deleteMany({ where: { createdAt: { lt: cutoff }, visitor: { botId } } });
+    const oldFiles = await prisma.websiteFile.findMany({ where: { createdAt: { lt: cutoff }, visitor: { botId } }, select: { id: true }, take: 1000 });
+    await files.remove(oldFiles.map((file) => file.id));
+    await prisma.websiteFile.deleteMany({ where: { id: { in: oldFiles.map((file) => file.id) } } });
+    const empty = await prisma.websiteVisitor.deleteMany({ where: { botId, createdAt: { lt: cutoff }, messages: { none: {} }, handoffs: { none: {} }, files: { none: {} } } });
+    visitors += empty.count;
+  }
+  await prisma.websiteReply.deleteMany({ where: { createdAt: { lt: new Date(now.getTime() - 367 * 24 * HOUR) } } });
+  return { visitors };
+}

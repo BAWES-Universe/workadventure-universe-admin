@@ -54,6 +54,13 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // A website Brick's visitor chats are kept only for the months their owner set (item 73); older ones go once an hour.
+    try {
+      const { startWebsiteSweep } = await import("./lib/website-sweep");
+      startWebsiteSweep();
+    } catch (error) {
+      console.error("[WebsiteBrick] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");

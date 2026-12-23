@@ -31,5 +31,6 @@ export const config = {
   // larger than the body Next lets through a middleware (10 MB, cut off past that). Not a private artifact's files
   // either (/af, game #1994): that route sets every header itself, and its address is kept out of everything it can be.
   // Nor the git relay (/api/git, game #2041): git sends a push of up to 200 MB to it, and only git calls it.
-  matcher: ['/((?!_next/static|_next/image|favicon.ico|api/artifacts(?:/|$)|api/git(?:/|$)|af/|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)'],
+  // Nor a website visitor's file (item 73, up to 15 MB): that route checks its own size and token.
+  matcher: ['/((?!_next/static|_next/image|favicon.ico|api/artifacts(?:/|$)|api/git(?:/|$)|api/website/[^/]+/files$|af/|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)'],
 };

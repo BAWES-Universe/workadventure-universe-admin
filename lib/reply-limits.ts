@@ -110,7 +110,7 @@ export async function checkReplyAllowance(
   if (source !== 'universe-ai' && source !== 'provider' && source !== 'own-key') {
     throw new ReplyAllowanceError('source must be universe-ai, provider or own-key', 400);
   }
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, dailyReplyCap: true, createdById: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, dailyReplyCap: true, createdById: true, website: { select: { botId: true } } } });
   if (!bot) throw new ReplyAllowanceError('Brick not found', 404);
 
   const userId = typeof input.userId === 'string' && input.userId ? input.userId.slice(0, 255) : null;
@@ -172,7 +172,11 @@ export async function checkReplyAllowance(
       key: `bot:${bot.id}:${personKey}`,
       hours: BOT_LIMIT_WINDOW_HOURS,
       limit: bot.dailyReplyCap,
-      where: (since) => ({ ...personRows, botId: bot.id, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
+      where: (since) => ({
+        ...personRows, botId: bot.id, error: false, greeting: false, imageRead: false, timestamp: { gte: since },
+        // Replies to the owner's website visitors (item 73) are under the owner's name but are not the owner asking
+        ...(bot.website ? { OR: [{ channel: null }, { channel: { not: 'website' } }] } : {}),
+      }),
       pending: { personKey, botId: bot.id, notOwnKey: false },
     });
   }
