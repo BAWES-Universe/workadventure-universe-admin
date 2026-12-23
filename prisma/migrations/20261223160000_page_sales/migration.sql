@@ -2,5 +2,6 @@
 ALTER TABLE "app_page_orders" ADD COLUMN "sent_at" TIMESTAMP(3),
 ADD COLUMN "refunded_at" TIMESTAMP(3),
 ADD COLUMN "refund_checked_at" TIMESTAMP(3),
+ADD COLUMN "refund_partial" BOOLEAN,
 ADD COLUMN "note" VARCHAR(500),
 ADD COLUMN "contact" VARCHAR(200);

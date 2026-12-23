@@ -19,7 +19,10 @@ describe('leaving the seller a way to reach you', () => {
     expect(await made.leaveContact('maya@example.test', 'Reception, please')).toBe(true);
     expect(sent).toEqual([{ reach: { contact: 'maya@example.test', note: 'Reception, please' }, recoveryCode: 'k'.repeat(43) }]);
     expect(await made.leaveContact('', '  ')).toBe(true);
-    expect(sent[1]).toEqual({ reach: { contact: '' }, recoveryCode: 'k'.repeat(43) });
+    // A field left blank is not sent, so it never replaces what the order has
+    expect(sent[1]).toEqual({ reach: {}, recoveryCode: 'k'.repeat(43) });
+    expect(await made.leaveContact(' ', 'Ring twice')).toBe(true);
+    expect(sent[2]).toEqual({ reach: { note: 'Ring twice' }, recoveryCode: 'k'.repeat(43) });
     made.destroy();
   });
 
