@@ -145,6 +145,8 @@ export type Calibration = import('./voice').VoiceCalibration | CheckCalibration;
 export interface CheckCalibration {
   reportId: string;
   passAt: number;
+  /** The same for the second model, from its own answers on the test. */
+  secondPassAt?: number;
 }
 
 /** How a model did on the made-up test set it was tried on. */
@@ -159,6 +161,8 @@ export interface TestScore {
 
 export interface ValidationReport {
   score?: TestScore;
+  /** The second model's own score on the same items. */
+  secondScore?: TestScore;
   /** The one-run authorization and actual charges, never reused as the next run’s limit. */
   limitMicros?: number;
   measuredUsage?: Usage;
@@ -194,7 +198,7 @@ export interface SpendRecord {
 export const PAID_RETRIES = 2;
 
 /** Why a paid call was refused before it was made. The job waits; it is never a pass. */
-export type SpendRefusal = 'spending_limit_required' | 'spending_limit_reached' | 'unknown_ceiling' | 'spending_unavailable';
+export type SpendRefusal = 'spending_limit_required' | 'spending_limit_reached' | 'unknown_ceiling' | 'spending_unavailable' | 'overcharged';
 
 export type JobMode = 'live' | 'shadow';
 export type JobStatus = 'queued' | 'running' | 'waiting' | 'done' | 'stale' | 'failed';

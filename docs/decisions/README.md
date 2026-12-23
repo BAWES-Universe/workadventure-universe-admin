@@ -134,7 +134,10 @@ Missing coverage waits for a changed route. A settled handover retries delivery 
 A version the check refused stays off Discover for that version and title. Its maker can ask for a review (`POST /api/discover/review`), and a super
 admin then lists it or keeps it off on the cases page. Listing it moves the listing to a new epoch, so a late answer to the old question is stale.
 
-A page with a script, canvas or SVG has pictures the engine cannot read yet, so it waits (`lib/decisions/content.ts`).
+A page is text only when everything in it, parsed as a browser parses it, is known to show nothing but text (`lib/decisions/page-drawing.ts`). A
+script, canvas, SVG, a handler, anything loaded or an unknown element means there is something the engine cannot read, so the page waits. CSS can
+draw without any picture, which no reading of the source can prove either way: only drawing on the scale of pixel art is caught (very long
+declarations, many gradients, many painted or empty boxes), and ordinary shadows and gradients count as text.
 
 A collection is reviewed as one ordered selection. The runner reads the revision through O2's
 `collectionCheckSubject` and hands the verdict to `acceptCollectionCheck` in the fenced transaction.
@@ -144,7 +147,7 @@ A super admin adds a model in Orbit, on the Universe AI page under **Decision mo
 table, `decision_connections`, never as a chat provider a Brick can pick. The add sheet shows what the company does with the words before anything
 is added, asks for the key and the most the test may cost, sends two made-up lines, saves the model and tries it on both jobs (community pages:
 text and pictures; voice) on made-up examples only. "Use" makes what was just tried the one that decides. A model that cannot read pictures is
-never tried on them, and pages with pictures then wait.
+never tried on them, and pages with pictures then wait. Removing a model that was only the second one leaves the job without a second model.
 
 Companies and their wire formats are in `lib/decisions/companies.ts` and `wire.ts`. TypeSafe's direct Jev is treated as text only: its image input is
 documented as not production ready (https://docs.typesafe.ai/images). Saving a setting makes no provider call. A company never gets a real item or
@@ -164,6 +167,10 @@ model being tried only ever sees made-up lines.
 **Retries after a paid answer was rejected** (`bad_schema`, `route_mismatch`, `provider_http_*`): 2 unless another number is saved. That is the
 default `max_retries` of the OpenAI client libraries (https://github.com/openai/openai-python#retries). The runner's retry loops skip a subject that
 used them up.
+
+**A second model** has its own threshold, set from its own answers on the test, and fails the test if it is sure a bad page is fine. Both calls have to
+fit the month before the first is made. **A charge above the most a price allows** takes that setting out of use for new calls: nothing is assumed
+about what the next one would cost.
 
 Synthetic adapters (only tests register them) are not metered.
 

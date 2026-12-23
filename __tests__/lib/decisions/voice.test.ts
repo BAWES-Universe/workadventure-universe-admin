@@ -325,7 +325,7 @@ describe('fake transport only', () => {
         : { model: company === 'openrouter' ? model + '-20260917' : model, ...(company === 'openrouter' && { provider: 'TypeSafe' }), answers: { addressed: { type: 'noul', noul: .97 } }, usage: { input_tokens: 100 } });
     });
     const used = jest.fn();
-    const ask = createVoiceAdapter(async () => route, request);
+    const ask = createVoiceAdapter(async () => route, request, request);
     expect(await ask(revision, input, new AbortController().signal, allowSend, used)).toBe(.97);
     expect(request).toHaveBeenCalledWith(url, expect.objectContaining({ redirect: 'error', cache: 'no-store' }));
     expect(used).toHaveBeenCalledWith(company === 'own' ? 0 : 2);

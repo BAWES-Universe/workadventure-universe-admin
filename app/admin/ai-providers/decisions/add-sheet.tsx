@@ -67,6 +67,7 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
   const [key, setKey] = useState('');
   const [address, setAddress] = useState('');
   const [us, setUs] = useState(false);
+  const [price, setPrice] = useState('');
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [model, setModel] = useState('');
   const [amount, setAmount] = useState('');
@@ -79,6 +80,7 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
     setKey('');
     setAddress('');
     setUs(false);
+    setPrice('');
     setModel('');
     setModels([]);
     setAmount('');
@@ -109,7 +111,8 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
   }, [open, company, listKey, w, locale]);
 
   const typed = /^\d+(\.\d{1,6})?$/.test(amount.trim()) && Number(amount) > 0;
-  const ready = !!company && key.trim().length >= 8 && !!model.trim() && typed && (company !== 'own' || address.trim().startsWith('https://'));
+  const priced = /^\d+(\.\d{1,6})?$/.test(price.trim());
+  const ready = !!company && key.trim().length >= 8 && !!model.trim() && typed && (company !== 'own' || (address.trim().startsWith('https://') && priced));
   // OpenRouter passes the words on: the maker of the chosen model sees them too
   const vendor = company === 'openrouter' && model ? OPENROUTER_VENDORS[vendorOfModel(model)] : undefined;
 
@@ -117,14 +120,16 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
     setBusy(true);
     setFailure(null);
     const answer = await callDecisions<Added>('/api/admin/decisions', {
-      action: 'add', company, key: key.trim(), model: model.trim(), spendingLimit: amount.trim(),
-      ...(company === 'own' && { address: address.trim() }),
+      action: 'add', company, key: key.trim(), model: model.trim(), spendingLimit: amount.trim(), termsSeen: screen.termsChecked,
+      ...(company === 'own' && { address: address.trim(), price: price.trim() }),
       ...(info?.usUrl && { us }),
     });
     setBusy(false);
     onChanged();
     if (!answer.ok) {
-      setFailure(answer.code === 'bad_address' || answer.code === 'unknown_model' ? w.noAnswer : problemLine(w, answer, locale));
+      // A connection cut on the way says nothing about the test, which may still be spending: say so before it is run twice
+      if (answer.status === 0 || answer.status >= 500) setFailure(w.cutOff);
+      else setFailure(answer.code === 'bad_address' || answer.code === 'unknown_model' ? w.noAnswer : problemLine(w, answer, locale));
       return;
     }
     if (!answer.data.added) {
@@ -185,6 +190,11 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
                     <label className="grid gap-1.5 text-sm font-medium">
                       {w.modelName}
                       <Input className="h-11" dir="ltr" autoComplete="off" value={model} onChange={(event) => setModel(event.target.value)} />
+                    </label>
+                    <label className="grid gap-1.5 text-sm font-medium">
+                      {w.price}
+                      <Input className="h-11" dir="ltr" inputMode="decimal" placeholder={w.youType} value={price} onChange={(event) => setPrice(event.target.value)} />
+                      <span className="text-xs font-normal text-muted-foreground">{w.priceHint}</span>
                     </label>
                   </>
                 )}

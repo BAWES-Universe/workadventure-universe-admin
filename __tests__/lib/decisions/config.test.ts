@@ -150,7 +150,7 @@ describe('promote and roll back', () => {
     const world = makeWorld();
     await world.goLive('discover-check', 'prov-a', 'model-a');
     const view = await world.config.view('discover-check');
-    expect(Object.keys(view).sort()).toEqual(['candidate', 'chooseProvider', 'events', 'live', 'revisions', 'rollbackTo', 'slot', 'spend', 'watching']);
+    expect(Object.keys(view).sort()).toEqual(['candidate', 'chooseProvider', 'events', 'live', 'overcharged', 'revisions', 'rollbackTo', 'slot', 'spend', 'watching']);
     expect(view.revisions.map((revision) => revision.state).every((state) => ['saved', 'validating', 'candidate', 'live', 'retired'].includes(state))).toBe(true);
   });
 });

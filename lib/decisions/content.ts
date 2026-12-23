@@ -7,6 +7,7 @@ import { blocksSharing, findInText } from '@/lib/brick-template-secrets';
 import { notHeldSql, staleSql, stillEligibleSql } from '@/lib/discover';
 import { collectionSubject } from './collections';
 import { MAX_MEDIA_ITEMS, MAX_REF_CHARS, MAX_TEXT_CHARS } from './engine';
+import { htmlShowsMoreThanText, markdownShowsMoreThanText } from './page-drawing';
 import { DECISION_IMAGE_BYTES } from './provider-media';
 import type { GateCurrent, GateLoad, GatePurpose } from './subject-gate';
 import type { DecisionSubject, Modality } from './types';
@@ -235,7 +236,8 @@ async function pageEvidence(title: string, kind: ArtifactKind, body: string, fil
   // Opaque drawing code, remote resources, alternative sources and active content need evidence beyond text.
   // Static analysis cannot prove what they will render. Feeding a subset to Picture check would be unsafe.
   const opaque = /<(?:svg|img|image|picture|source|canvas|iframe|object|embed|base|link|script|applet|frame)\b|\b(?:srcset|poster|background|on[a-z]+)\s*=|(?:image(?:-set)?|url)\s*\(|@import|javascript:|data:image|!\[|<meta\b[^<>]*refresh|<input\b[^<>]*\b(?:src|type\s*=\s*["']?image)\b/i;
-  if (kind === 'svg' || opaque.test(scan) || (/(?:<style\b|style\s*=)/i.test(scan) && /\\|\/\*/.test(scan))) {
+  if (kind === 'svg' || opaque.test(scan) || (/(?:<style\b|style\s*=)/i.test(scan) && /\\|\/\*/.test(scan)) ||
+    (kind === 'markdown' ? markdownShowsMoreThanText(text) : htmlShowsMoreThanText(text))) {
     contains.add('image');
     complete = false;
   }

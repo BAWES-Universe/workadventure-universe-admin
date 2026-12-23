@@ -81,7 +81,8 @@ const toMicros = (tokensIn: number, tokensOut: number, route: WireRoute) =>
 export function upperMicros(route: WireRoute, ask: Ask): number {
   const bytes = Buffer.byteLength(JSON.stringify(requestBody(route, { ...ask, images: [] })));
   const tokens = bytes + OVERHEAD_TOKENS + (ask.images?.length ?? 0) * IMAGE_TOKENS;
-  return Math.max(1, toMicros(tokens, route.protocol === 'structured-chat' ? ask.maxOutputTokens : 0, route));
+  // Every company's answer is counted as the longest one allowed: a decision model that charges for what it writes is bounded too
+  return Math.max(1, toMicros(tokens, ask.maxOutputTokens, route));
 }
 
 const probability = z.number().min(0).max(1);

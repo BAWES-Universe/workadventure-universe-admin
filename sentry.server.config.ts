@@ -8,5 +8,7 @@ Sentry.init({
   // while serving one is sent without it
   tracesSampler: tracesSamplerAt(parseFloat(process.env.SENTRY_TRACES_SAMPLE_RATE || "0.1")),
   beforeSend: (event) => isVoiceEvent(event) ? null : scrubKeyRequest(scrubPrivateAddress(event)),
+  // A trace carries the request it is about, body included, and does not pass through beforeSend
+  beforeSendTransaction: (event) => isVoiceEvent(event) ? null : scrubKeyRequest(scrubPrivateAddress(event)),
   debug: false,
 });

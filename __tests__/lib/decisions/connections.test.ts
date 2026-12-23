@@ -1,8 +1,10 @@
 import { prisma } from '@/lib/db';
+import { resolveHost } from '@/lib/name-lookup';
 import { ADD_LINES, addConnection, addressOf, listConnections, listModels, removeConnection, testKey } from '@/lib/decisions/connections';
 
 /** Adding a decision model, with no network: only the two made-up lines ever leave, and the key is never read back. */
 
+jest.mock('@/lib/name-lookup', () => ({ resolveHost: jest.fn(async () => [{ address: '93.184.216.34', family: 4 }]) }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     decisionConnection: { findMany: jest.fn(), upsert: jest.fn(async () => ({ id: 'conn-1' })), deleteMany: jest.fn() },
@@ -111,4 +113,32 @@ it('leaves a job with no model when its model is removed, and says so if it is a
   db.decisionRevision.findMany.mockResolvedValue([]);
   db.decisionConnection.deleteMany.mockResolvedValue({ count: 0 });
   await expect(removeConnection('conn-1', 'admin-1')).rejects.toMatchObject({ code: 'not_found', status: 404 });
+});
+
+describe('your own server', () => {
+  const own = { company: 'own' as const, key: 'made-up-own-key', model: 'local', address: 'https://models.example.test' };
+
+  it('must be a public name, never an address inside our network or a company in the list', () => {
+    for (const address of ['https://169.254.169.254/latest', 'https://127.0.0.1:8443/x', 'https://localhost/x', 'https://10.0.0.5/', 'https://[::1]/x']) {
+      expect(() => addressOf({ company: 'own', address })).toThrow('private_address');
+    }
+    for (const address of ['https://api.perplexity.ai/v1/decisions', 'https://api.eu.typesafe.ai./v1', 'https://openrouter.ai/api/v1/decisions']) {
+      expect(() => addressOf({ company: 'own', address })).toThrow('listed_company');
+    }
+  });
+
+  it('is not added without a price, and a name that only gives a private address is refused before anything is sent', async () => {
+    const request = jest.fn();
+    await expect(testKey(own, 'admin-1', request as unknown as typeof fetch)).rejects.toMatchObject({ code: 'price_required' });
+    (resolveHost as jest.Mock).mockResolvedValueOnce([{ address: '10.1.2.3', family: 4 }]);
+    await expect(testKey({ ...own, price: '0' }, 'admin-1', request as unknown as typeof fetch)).rejects.toMatchObject({ code: 'private_address' });
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
+it('carries a job on without its second model when that model is removed', async () => {
+  db.decisionRevision.findMany.mockResolvedValue([]);
+  db.decisionConnection.deleteMany.mockResolvedValue({ count: 1 });
+  await removeConnection('conn-2', 'admin-1');
+  expect(db.decisionRevision.updateMany).toHaveBeenCalledWith({ where: { fallback: { path: ['providerId'], equals: 'conn-2' } }, data: { fallback: expect.anything() } });
 });

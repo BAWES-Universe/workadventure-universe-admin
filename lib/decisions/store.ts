@@ -91,6 +91,8 @@ export interface DecisionStore {
    */
   updateRevision(id: string, patch: RevisionPatch, from?: RevisionState, validatingSince?: Date | null): Promise<boolean>;
   addEvent(event: ChangeEvent): Promise<void>;
+  /** Whether a call under this setting was ever charged more than its price allows. */
+  wasOvercharged(slot: DecisionSlotId, revisionId: string): Promise<boolean>;
   listEvents(slot: DecisionSlotId, limit: number): Promise<Array<ChangeEvent & { id: string; createdAt: Date }>>;
   /** A connected decision model (its id and company), or null. Nothing else can be a route: never a Brick's or a person's key. */
   getConnection(connectionId: string): Promise<ProviderRef | null>;

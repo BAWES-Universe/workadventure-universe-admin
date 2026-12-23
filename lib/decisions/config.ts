@@ -107,6 +107,8 @@ export interface SlotView {
   candidate: RevisionView | null;
   /** The candidate may also see real published items (Discover and picture only). */
   watching: boolean;
+  /** The model in use once charged more than its price allows, so it is not asked any more. */
+  overcharged: boolean;
   /** Where Roll back would go, if anywhere. */
   rollbackTo: RevisionView | null;
   revisions: RevisionView[];
@@ -192,6 +194,7 @@ export function createConfigService(deps: {
       live: pick(record.liveRevisionId),
       candidate: pick(record.candidateRevisionId),
       watching: !!record.candidateRevisionId && record.watchRevisionId === record.candidateRevisionId,
+      overcharged: record.liveRevisionId ? await store.wasOvercharged(slot, record.liveRevisionId) : false,
       rollbackTo: pick(record.previousLiveRevisionId),
       revisions: rows,
       spend: { spentMicros: spend.committedMicros, paidRejectRetries: spend.paidRejectRetries },

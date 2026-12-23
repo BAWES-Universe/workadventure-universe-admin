@@ -9,6 +9,8 @@ jest.mock('@/lib/decisions/connections', () => ({
   addConnection: jest.fn(), routeFor: jest.fn(), targetOf: jest.fn(), testKey: jest.fn(),
 }));
 jest.mock('@/lib/decisions', () => ({ decisionConfig: { save: jest.fn(), validate: jest.fn(), promote: jest.fn() } }));
+const liveOf: Record<string, string> = {};
+jest.mock('@/lib/decisions/store-prisma', () => ({ prismaDecisionStore: { getSlot: jest.fn(async (slot: string) => ({ liveRevisionId: liveOf[slot] ?? null })) } }));
 
 const config = decisionConfig as unknown as Record<'save' | 'validate' | 'promote', jest.Mock>;
 const route = { company: 'perplexity', url: 'https://api.perplexity.ai/v1/decisions', model: 'pplx-decider-v1.3', inPerM: 0.02, outPerM: 0, image: true };
@@ -92,5 +94,12 @@ describe('Try and Use', () => {
   it('promotes exactly the versions the screen showed', async () => {
     await promoteTried({ revisions: [{ slot: 'discover-check', revisionId: 'r1' }, { slot: 'picture-check', revisionId: 'r2' }] }, 'admin-1');
     expect(config.promote.mock.calls).toEqual([['discover-check', '', 'admin-1', 'r1'], ['picture-check', '', 'admin-1', 'r2']]);
+  });
+
+  it('can be pressed again after the second of two checks failed: what is already in use is left alone', async () => {
+    liveOf['discover-check'] = 'r1';
+    await promoteTried({ revisions: [{ slot: 'discover-check', revisionId: 'r1' }, { slot: 'picture-check', revisionId: 'r2' }] }, 'admin-1');
+    expect(config.promote.mock.calls).toEqual([['picture-check', '', 'admin-1', 'r2']]);
+    delete liveOf['discover-check'];
   });
 });

@@ -27,8 +27,9 @@ const chatBody = z.object({
   policy: STRUCTURED_ANSWER.shape.policy,
   shelf: STRUCTURED_ANSWER.shape.shelf.unwrap(),
   coverage: z.object({ text: coverage, image: coverage }).strict(),
+  confidence: z.number().min(0).max(1),
 }).strict();
-const CHAT_SHAPE = 'Return only JSON: {"policy":"pass|flag|severe|unknown","shelf":{"id":string,"confidence":number from 0 to 1}|null,"coverage":{"text":"full|partial|none","image":"full|partial|none"}}. ' +
+const CHAT_SHAPE = 'Return only JSON: {"policy":"pass|flag|severe|unknown","confidence":number from 0 to 1 (how sure you are of the policy answer),"shelf":{"id":string,"confidence":number from 0 to 1}|null,"coverage":{"text":"full|partial|none","image":"full|partial|none"}}. ' +
   'Report what you examined for each format. Choose a supplied shelf id only if it fits, otherwise null. Only playable games belong in Games.';
 
 function pictures(input: DecisionInput, takesPictures: boolean): string[] {
@@ -79,7 +80,10 @@ export function checkBody(
       return null;
     }
     const answer = chatBody.safeParse(parsed);
-    return answer.success ? { ...answer.data, reason: reasonFor(answer.data.policy) } : null;
+    if (!answer.success) return null;
+    const { confidence, ...body } = answer.data;
+    const policy = body.policy === 'pass' && calibration && !(confidence >= calibration.passAt) ? 'unknown' : body.policy;
+    return { ...body, policy, uncertainty: 1 - confidence, reason: reasonFor(policy) };
   }
   const verdict = choiceOf(reply.answers, 'verdict');
   if (!verdict || !(verdict.choice in VERDICT)) return null;

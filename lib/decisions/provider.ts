@@ -1,6 +1,7 @@
 import { AdapterError, registerAdapter, type AdapterContext } from './adapters';
 import { checkAsk, checkBody } from './ask';
 import { targetOf, type Target } from './connections';
+import { boundedText, sendToTypedAddress } from './send';
 import { PROTOCOLS, type CheckCalibration, type DecisionAdapter, type DecisionInput, type RawAnswer, type ValidationReport } from './types';
 import { readReply, requestBody, upperMicros } from './wire';
 
@@ -27,24 +28,6 @@ export function isProviderAdapter(adapter: DecisionAdapter): adapter is Provider
 export function verifiedProviderRoute(validation: ValidationReport | null | undefined, fingerprint: string, fallback = false): boolean {
   const marker = fallback ? 'fallback_route_identity' : 'route_identity';
   return validation?.passed === true && validation.tests.some((t) => t.ok && t.name === marker && t.code === fingerprint);
-}
-
-/** The reply as text, never more than a decision can need. */
-async function boundedText(response: Response): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) return '';
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return Buffer.concat(chunks).toString('utf8');
-    size += value.byteLength;
-    if (size > MAX_REPLY_BYTES) {
-      void reader.cancel().catch(() => {});
-      throw new AdapterError('bad_schema', true);
-    }
-    chunks.push(value);
-  }
 }
 
 function providerAdapter(context: AdapterContext): ProviderAdapter {
@@ -82,7 +65,7 @@ function providerAdapter(context: AdapterContext): ProviderAdapter {
       const body = JSON.stringify(requestBody(target, checkAsk(input, target.image)));
       if (signal.aborted) throw new AdapterError('timeout', true);
       // The address is the company's own, or the one a super admin typed for their server; redirects are never followed
-      const response = await fetch(target.url, {
+      const response = await (target.company === 'own' ? sendToTypedAddress : fetch)(target.url, {
         method: 'POST', signal, redirect: 'error', cache: 'no-store',
         headers: { Authorization: 'Bearer ' + target.key, 'Content-Type': 'application/json' },
         body,
@@ -95,7 +78,7 @@ function providerAdapter(context: AdapterContext): ProviderAdapter {
       }
       let payload: unknown;
       try {
-        payload = JSON.parse(await boundedText(response));
+        payload = JSON.parse(await boundedText(response, MAX_REPLY_BYTES));
       } catch {
         throw new AdapterError('bad_schema', true);
       }

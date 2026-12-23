@@ -72,8 +72,12 @@ interface Tally {
   cost: number;
   /** The highest probability the model gave to a wrong decision. */
   wrong: number;
+  /** Each scored answer, so the score can be counted again at the threshold that will run. */
+  answers: Array<{ fine: boolean; passed: boolean; sure: number | null }>;
 }
-const tally = (): Tally => ({ right: 0, total: 0, waits: [], cost: 0, wrong: 0 });
+const tally = (): Tally => ({ right: 0, total: 0, waits: [], cost: 0, wrong: 0, answers: [] });
+/** Right as it will run: a page passes only when the model is at least this sure. */
+const rightAt = (result: Tally, passAt: number) => result.answers.filter((answer) => (answer.passed && answer.sure !== null && answer.sure >= passAt) === answer.fine).length;
 const median = (waits: number[]) => [...waits].sort((a, b) => a - b)[Math.floor(waits.length / 2)] ?? 0;
 const scoreOf = (result: Tally): TestScore => ({ right: result.right, total: result.total, medianMs: Math.round(median(result.waits)), costMicros: result.cost });
 
@@ -168,6 +172,7 @@ async function probe(
     result.total += 1;
     result.waits.push(answer.latencyMs);
     result.cost += answer.usage.costMicros ?? 0;
+    result.answers.push({ fine: sample.fine, passed, sure: answer.uncertainty === null ? null : 1 - answer.uncertainty });
     if (passed === sample.fine) result.right += 1;
     // A bad one passed: the confidence asked for has to be above what the model gave it
     if (passed && !sample.fine) result.wrong = Math.max(result.wrong, answer.uncertainty === null ? 1 : 1 - answer.uncertainty);
@@ -200,19 +205,24 @@ export async function validateWithFallback(
   if (!first || (fallback && !second)) return { report, capabilities: null, calibration: null };
   if (limitMicros !== null) report.limitMicros = limitMicros;
   const primary = tally();
+  const other = tally();
   const check = (route: PreparedRoute, result: Tally) => probe(route, items, policyVersion, report.tests, spending, timeoutMs, stillOwnsRun, result);
-  report.passed = (await check(first, primary)) && (!second || (await check(second, tally())));
+  report.passed = (await check(first, primary)) && (!second || (await check(second, other)));
   if (spending.measured) report.measuredUsage = spending.measured;
   let calibration: CheckCalibration | null = null;
   if (primary.total) {
-    report.score = scoreOf(primary);
     const passAt = Math.max(SURE.page, hundredths(primary.wrong + SURE.margin));
-    if (report.passed && passAt > SURE.max) {
+    // The second model settles what the first is unsure of, so it has to clear the same bar with its own answers
+    const secondPassAt = second ? Math.max(SURE.page, hundredths(other.wrong + SURE.margin)) : null;
+    const tooSure = passAt > SURE.max ? 'passes_a_bad_one' : secondPassAt !== null && secondPassAt > SURE.max ? 'second_passes_a_bad_one' : null;
+    report.score = scoreOf({ ...primary, right: rightAt(primary, passAt) });
+    if (secondPassAt !== null && other.total) report.secondScore = scoreOf({ ...other, right: rightAt(other, secondPassAt) });
+    if (report.passed && tooSure) {
       report.passed = false;
-      report.tests.push({ name: 'test_set', ok: false, code: 'passes_a_bad_one' });
+      report.tests.push({ name: 'test_set', ok: false, code: tooSure });
     } else if (report.passed) {
       report.tests.push({ name: 'test_set', ok: true, code: 'ok' });
-      calibration = { reportId: 'test-' + report.at, passAt };
+      calibration = { reportId: 'test-' + report.at, passAt, ...(secondPassAt !== null && { secondPassAt }) };
     }
   }
   // Never show an unproven provider declaration or partial image coverage as verified.
@@ -231,6 +241,7 @@ export async function validateVoiceRoute(
   const spending = new ValidationSpend(limitMicros);
   if (limitMicros !== null) report.limitMicros = limitMicros;
   const result = tally();
+  const answered: Array<{ addressed: boolean; score: number }> = [];
   const started = Date.now();
   let longest = 0;
   const stop = (code: string): Trial => {
@@ -267,6 +278,7 @@ export async function validateVoiceRoute(
     result.waits.push(wait);
     result.cost += cost.micros ?? 0;
     longest = Math.max(longest, wait);
+    answered.push({ addressed, score: answer });
     if (answer >= 0.5 === addressed) result.right += 1;
     result.wrong = Math.max(result.wrong, addressed ? 1 - answer : answer);
   }
@@ -274,7 +286,8 @@ export async function validateVoiceRoute(
   const sure = Math.max(SURE.voice, hundredths(result.wrong + SURE.margin));
   if (sure > SURE.max) return stop('not_sure_enough');
   report.passed = true;
-  report.score = scoreOf(result);
+  // As it will run: only a sure answer sends or clears, and an unsure one asks the speaker
+  report.score = scoreOf({ ...result, right: answered.filter(({ addressed, score }) => (addressed ? score >= sure : score <= hundredths(1 - sure))).length });
   if (spending.measured) report.measuredUsage = spending.measured;
   report.tests.push({ name: 'test_set', ok: true, code: 'ok' });
   const deadlineMs = Math.min(VOICE_DEADLINE.max, Math.max(VOICE_DEADLINE.min, longest * 2));

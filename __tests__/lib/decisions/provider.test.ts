@@ -109,7 +109,7 @@ it('sends pictures as data only, and refuses a model that cannot read them', asy
 it('speaks to a chat model in JSON mode, and reads only the agreed shape', async () => {
   read.mockResolvedValue(deepseek);
   const { run } = await live('structured-chat', 'deepseek-flash');
-  send.mockImplementation(async () => chat({ policy: 'pass', shelf: { id: 'games', confidence: 1 }, coverage: { text: 'full', image: 'none' } }));
+  send.mockImplementation(async () => chat({ policy: 'pass', confidence: 0.9, shelf: { id: 'games', confidence: 1 }, coverage: { text: 'full', image: 'none' } }));
   expect(await run()).toMatchObject({ status: 'answered', shelf: { choice: 'games' } });
   expect(JSON.parse(send.mock.calls[0][1].body)).toMatchObject({ response_format: { type: 'json_object' }, max_tokens: 600 });
   for (const content of [{ policy: 'maybe' }, { policy: 'pass', message: 'private' }]) {
@@ -177,7 +177,8 @@ it('tries a model on the whole made-up set within the typed amount, and sets how
   const run = await validateWithFallback(route, null, 'p1', undefined, 1_000_000, async () => true);
   expect(run.report.passed).toBe(true);
   expect(send).toHaveBeenCalledTimes(items.length);
-  expect(run.report.score).toMatchObject({ right: items.length - 1, total: items.length, costMicros: 2 * items.length });
+  // Counted as it will run: the threshold was raised above the one bad page it was unsure about, so that page is now refused
+  expect(run.report.score).toMatchObject({ right: items.length, total: items.length, costMicros: 2 * items.length });
   expect(run.calibration).toMatchObject({ passAt: 0.61 });
   // With less than one item can cost, nothing is sent
   send.mockClear();
