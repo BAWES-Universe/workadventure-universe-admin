@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
 import { addressesStillKept, adoptEmailRows, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
-import { currentIdOf, earlierIdOf, storedPlayerId } from '@/lib/player-id';
+import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
 
@@ -64,15 +64,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
-    // A row the release before #505 left under their email is moved first, so the Forget is of the person, not of one row
-    const folded = await adoptEmailRows(id);
-    // Read again: the move may have changed the id the picked row is kept under, or folded it into another row
+    // A row the release before #505 left under their email is moved first, so the Forget is of the person, not of one row.
+    // The picked row keeps its number, so a request cut off here can be sent again
+    await adoptEmailRows(id, person.id);
+    // Read again: the move may have changed the id the picked row is kept under
     const still = await prisma.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
-    const into = folded.get(person.id);
-    const holds = !still && into !== undefined ? await prisma.botsMemory.findFirst({ where: { id: into }, select: { userUuid: true, userId: true } }) : null;
-    const pickedAs = still?.userUuid ?? holds?.userUuid ?? person.userUuid;
-    // Moved onto an account, or folded into an account's row: the person picked is that account's
-    const pickedUserId = still?.userId ?? holds?.userId ?? person.userId;
+    const pickedAs = still?.userUuid ?? person.userUuid;
+    // Moved onto an account: the person picked is that account's
+    const pickedUserId = still?.userId ?? person.userId;
     const who = storedPlayerId(currentIdOf(pickedAs));
     const history = earlierIdOf(who);
     const addressOf = async (db: Pick<typeof prisma, 'user'>, userId: string | null) => {
@@ -88,7 +87,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // Taken before anything is read: a save waits, so the picked row is not set aside for a successor between here and the delete
       await lockPeople(tx, id, [pickedAs, person.userUuid, who, ...addresses]);
       // It may have been, a moment ago: it is the row they are kept in now that is forgotten, never whoever took its place
-      const now = await tx.botsMemory.findFirst({ where: { id: still ? person.id : (into ?? person.id) }, select: { userUuid: true, userId: true } });
+      const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
       const nowAs = now?.userUuid ?? pickedAs;
       // And whose it is now: a save may have named the account on a row that had none while this one waited
       const ownerId = now?.userId ?? pickedUserId;
@@ -110,7 +109,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // The id the row carried, their saved id and those addresses
       // A row set aside from another account's is held by no bot server: naming its address would drop the other account
       const names = shared || nowAs.startsWith('apart-') ? [nowAs].filter((name) => !shared || name !== who) : [...new Set([nowAs, person.userUuid, who, ...addresses])];
-      for (const userUuid of names) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
+      for (const userUuid of names) if (!isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
       for (const name of names) {

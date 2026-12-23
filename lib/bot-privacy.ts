@@ -216,14 +216,19 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
   return prisma.$transaction(
     async (tx) => {
       let removed = 0;
+      const reported = new Set(ids);
       // In parts: one report can carry every Forget a bot was sent, more than one statement takes
       for (let from = 0; from < ids.length; from += 500) {
         const part = ids.slice(from, from + 500);
         const told = (await tx.botMemoryForget.findMany({ where: { botId, id: { in: part } }, select: { userUuid: true, createdAt: true } })) ?? [];
         const { count } = await tx.botMemoryForget.deleteMany({ where: { botId, id: { in: part } } });
-        const twins = told.flatMap(({ userUuid, createdAt }) => (userUuid && isEmailId(userUuid) ? [{ userUuid: storedPlayerId(userUuid), createdAt: { lte: createdAt } }] : []));
-        if (twins.length > 0) await tx.botMemoryForget.deleteMany({ where: { botId, OR: twins } });
         removed += count;
+        const twins = told.flatMap(({ userUuid, createdAt }) => (userUuid && isEmailId(userUuid) ? [{ userUuid: storedPlayerId(userUuid), createdAt: { lte: createdAt } }] : []));
+        if (twins.length === 0) continue;
+        // A twin that was reported too, and would have gone with a later part, is counted here
+        const doubles = (await tx.botMemoryForget.findMany({ where: { botId, OR: twins }, select: { id: true } })) ?? [];
+        await tx.botMemoryForget.deleteMany({ where: { botId, OR: twins } });
+        removed += doubles.filter(({ id }) => reported.has(id)).length;
       }
       return removed;
     },

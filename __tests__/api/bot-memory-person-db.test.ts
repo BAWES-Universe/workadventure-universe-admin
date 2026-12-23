@@ -21,7 +21,7 @@ import { storedPlayerId } from '@/lib/player-id';
 import { passBotGate, seenByAll } from '@/lib/bot-files';
 import { adoptEmailRows, forgetKeys, ITEM_FORGET_BATCH, lockPeople, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
 import { findFiles } from '@/lib/bot-file-search';
-import { takeForgets } from '@/lib/bot-privacy';
+import { acknowledgeForgets, takeForgets } from '@/lib/bot-privacy';
 import { GET as listMine } from '@/app/api/bots/[id]/my-memory/route';
 import { POST as forgetMine } from '@/app/api/bots/[id]/my-memory/forget/route';
 import { GET as readSaved, POST as save } from '@/app/api/bots/memory/[id]/route';
@@ -814,8 +814,9 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
     expect(moved).toBe(true);
     expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
-    // The saved id has a Forget from setting his row apart, not from the manager's: whoever took his place keeps their row
-    expect(await noticed()).toEqual([`${saved.replace('unverified-', 'apart-')}-${people.omar.id}`, saved].sort());
+    // The saved id has a Forget from setting his row apart, not from the manager's: whoever took his place keeps their row.
+    // No bot server holds the row set apart, so none is told its id
+    expect(await noticed()).toEqual([saved]);
     expect((await rows(melodyId, saved))?.userId).toBe(people.sara.id);
   });
 
@@ -948,7 +949,8 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
     expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
     expect((await prisma.botsMemory.findMany({ where: { botId: melodyId, OR: [{ userUuid: email }, { userUuid: saved }, { userUuid: { startsWith: saved.replace('unverified-', 'apart-') } }] } })).map((one) => one.id)).toEqual([other.id]);
-    expect(await noticed()).toEqual([`${saved.replace('unverified-', 'apart-')}-${people.sara.id}`]);
+    // No bot server holds the row set apart, so none is told anything
+    expect(await noticed()).toEqual([]);
   });
 
   it('keeps one account’s single Forgets from the other’s row when a waiting Forget removed its own', async () => {
@@ -1095,8 +1097,8 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await rows(melodyId, history)).toBeNull();
     expect((await rows(melodyId, saved))?.id).toBe(theirs.id);
     expect((await prisma.botFile.findMany({ where: { botId: melodyId, number: { in: [9301, 9302] } }, select: { name: true } })).map((one) => one.name)).toEqual(['omars.txt']);
-    // The bot server holds the other account under the saved id: it is not told to drop that
-    expect(await noticed()).toEqual([history]);
+    // The bot server holds the other account under the saved id: it is not told to drop that, nor any id it never held
+    expect(await noticed()).toEqual([]);
 
     // Picking the account in use leaves the other one's history
     await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
@@ -1364,5 +1366,45 @@ run('what a bot remembers about a person (real database)', () => {
     // A row restored afterwards is as empty as this one
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: people.sara.uuid, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
     expect(await valuesOf('sara', melodyId)).toEqual([]);
+  });
+
+  it('never hands a bot server the id of a row kept as history, for one thing forgotten or for everything', async () => {
+    const saved = storedPlayerId(`sara-${tag}@example.test`);
+    const history = saved.replace('unverified-', 'earlier-');
+    const coffee = memoryItemKey('pref', null, COFFEE);
+    const told = async () => [
+      ...(await takeItemForgets(melodyId, { savedIds: true })).map((notice) => notice.userUuid),
+      ...[...(await takeForgets(melodyId)).userUuids],
+    ];
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: history, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
+    await forgetMine(as('sara', `/api/bots/${melodyId}/my-memory/forget`, { itemId: coffee }), params(melodyId));
+    expect((await told()).length).toBeGreaterThan(0);
+    expect(await told()).not.toContain(history);
+    // The marker under it is still kept, so a restored copy of that row loses the thing too
+    expect(await prisma.botMemoryItemForget.count({ where: { botId: melodyId, userUuid: history, itemKey: coffee, droppedAt: { not: null } } })).toBe(1);
+    expect(JSON.stringify((await rows(melodyId, history))?.memories)).not.toContain(COFFEE);
+    await forgetMine(as('sara', `/api/bots/${melodyId}/my-memory/forget`, { everything: true }), params(melodyId));
+    expect(await told()).not.toContain(history);
+    expect(await rows(melodyId, history)).toBeNull();
+  });
+
+  it('counts every report it was sent, where the twin of an address went with an earlier part', async () => {
+    const email = `twin-${tag}@example.test`;
+    const address = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: email, createdAt: new Date('2026-12-02') } });
+    const twin = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: storedPlayerId(email), createdAt: new Date('2026-12-01') } });
+    const filler = Array.from({ length: 499 }, () => randomUUID());
+    await prisma.botMemoryForget.createMany({ data: filler.map((id) => ({ id, botId: melodyId, userUuid: `filler-${id}` })) });
+    expect(await acknowledgeForgets(melodyId, [address.id, ...filler, twin.id])).toBe(501);
+    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId } })).toBe(0);
+  });
+
+  it('keeps the number of the row a manager picked when the move folds two rows into one, so the request can be sent again', async () => {
+    const email = `cut-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, emotions: { mood: 1 }, updatedAt: new Date('2026-12-01') } });
+    const late = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf(), updatedAt: new Date('2026-12-02') } });
+    await adoptEmailRows(melodyId, late.id);
+    expect(await prisma.botsMemory.findUnique({ where: { id: late.id }, select: { userUuid: true, emotions: true } })).toEqual({ userUuid: saved, emotions: { mood: 1 } });
+    expect(await prisma.botsMemory.count({ where: { botId: melodyId, userUuid: { in: [email, saved] } } })).toBe(1);
   });
 });

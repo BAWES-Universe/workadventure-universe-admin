@@ -311,12 +311,12 @@ run('bot data goes for good (real database)', () => {
     const botId = await newBot();
     await prisma.botMemoryForget.createMany({ data: Array.from({ length: FORGET_BATCH + 1 }, (_, index) => ({ botId, userUuid: `person-${index}` })) });
 
-    const first = forgetNotice(await takeForgets(botId))!;
+    const first = forgetNotice(await takeForgets(botId), { savedIds: true })!;
     expect(first.rows).toHaveLength(FORGET_BATCH);
     expect(first.userUuids).toHaveLength(FORGET_BATCH);
     const report = await reportDropped(request(SERVICE_TOKEN, `/api/bots/memory/${botId}/forgotten`, 'POST', { ids: first.rows.map((row) => row.id) }), params(botId));
 
     expect(report.status).toBe(200);
-    expect(forgetNotice(await takeForgets(botId))!.rows).toHaveLength(1);
+    expect(forgetNotice(await takeForgets(botId), { savedIds: true })!.rows).toHaveLength(1);
   });
 });
