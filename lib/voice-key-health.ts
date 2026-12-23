@@ -127,9 +127,10 @@ export async function reportVoiceKeyCall(id: string, part: VoicePart, outcome: V
   } else if (!key.downSince && (outcome.status === 402 || outcome.status === 403)) {
     await checkRefusedCall(id, part, key, outcome.status, now);
   } else if (key.downSince && (outcome.status === 402 || outcome.status === 403)) {
-    // A Down key's try that got one only starts its wait again. Taking the whole key Down for it would let the other job
-    // working mark it Working, though the job it is Down for still fails
-    await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: { not: null }, OR: [{ downPart: null }, { downPart: part }] }, data: { healthCheckedAt: now } });
+    // A Down key's try that got one starts its wait again, and a 402 says why it is Down now. It does not take the whole key
+    // Down: the other job working would then mark it Working, though the job it is Down for still fails
+    const data = { healthCheckedAt: now, ...(outcome.status === 402 ? { downReason: 'credit' } : {}) };
+    await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: { not: null }, OR: [{ downPart: null }, { downPart: part }] }, data });
   } else {
     // A speech call's 404 is the voice that bot named (the voice is chosen per bot), not the key: it never takes the key Down
     const verdict: ReplyVerdict = part === 'speech' && outcome.status === 404 && !outcome.rejected ? { counts: false } : judgeFailedReply(outcome.status, outcome.rejected);
