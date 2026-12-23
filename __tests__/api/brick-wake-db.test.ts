@@ -470,6 +470,34 @@ run('an App wakes a Brick, in a real database', () => {
     expect(heard(taim)).toHaveLength(1);
   });
 
+  it('runs once for one event, however often the provider refuses to end the subscription', async () => {
+    const nour = await person('nour');
+    const itemId = (await watch(nour, { maxPerDay: 6 })).body.item.id;
+    const usual = triggers.remove.getMockImplementation()!;
+    triggers.remove.mockImplementation(async () => {
+      throw new Error('refused');
+    });
+    try {
+      expect((await send(message(nour))).status).toBe(204);
+      expect((await itemOf(itemId)).wake).toMatchObject({ ending: true });
+      let runs = 0;
+      for (let round = 0; round < 8; round += 1) {
+        const at = later(round * 11 * MIN);
+        await wakeHousekeeping(at);
+        for (const claimed of await claim(itemId, at)) {
+          runs += 1;
+          await finish(claimed, at);
+        }
+      }
+      expect(runs).toBe(1);
+      expect(triggers.remove).toHaveBeenCalled();
+      expect(heard(nour)).toHaveLength(1);
+      expect((await itemOf(itemId)).wake).toMatchObject({ ending: false, unheard: false, arrivedAt: null });
+    } finally {
+      triggers.remove.mockImplementation(usual);
+    }
+  });
+
   /** Holds the account's lock, as another step for it would, until released. */
   const holdAccount = async (accountId: string) => {
     let release!: () => void;

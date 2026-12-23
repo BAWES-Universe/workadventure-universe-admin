@@ -34,6 +34,8 @@ import { viewOf, type ItemView } from '@/lib/brick-items';
  *
  * Ending a subscription is noted on the watch (`ending`) before the provider is asked, until its id is cleared: the answer
  * may never come back, so a saved id that is ending is not taken as listening. It is made again, with one catch-up look.
+ * Made again right after a run was claimed, no look is owed for that: the run reads all that is new, so a provider that
+ * keeps refusing to end one costs no extra runs.
  */
 
 const WAITING_FOR_MAX = 300;
@@ -360,8 +362,11 @@ export async function dueNow(tx: Prisma.TransactionClient | typeof prisma, itemI
 
 export type WakeState = 'gone' | 'idle' | 'listening' | 'no_room' | 'not_at_once' | 'failed';
 
-/** Puts the provider's subscription, and what the watch knows of being away or resting, in step with how things are now. */
-export async function reconcileWake(itemId: string, now: Date = new Date(), { wait = true }: { wait?: boolean } = {}): Promise<WakeState> {
+/**
+ * Puts the provider's subscription, and what the watch knows of being away or resting, in step with how things are now.
+ * `claimed`: a run of this watch was claimed this moment, so what an ending subscription missed is in what that run reads.
+ */
+export async function reconcileWake(itemId: string, now: Date = new Date(), { wait = true, claimed = false }: { wait?: boolean; claimed?: boolean } = {}): Promise<WakeState> {
   const wake = await prisma.brickWake.findUnique({ where: { itemId }, include: { item: { include: { bot: { select: { enabled: true, deletedAt: true, ownerId: true } } } } } });
   if (!wake) return 'gone';
   const { item } = wake;
@@ -427,10 +432,10 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
   if (!want) return able && !room ? 'no_room' : 'idle';
 
   try {
-    const heard = await subscribe(itemId, item.ownerId, wake.event, account!.accountId, wait);
+    const heard = await subscribe(itemId, item.ownerId, wake.event, account!.accountId, { wait, claimed });
     // It hears again: the one look at what it could not hear meanwhile. Not before, so a provider that keeps refusing costs no
     // runs. Only for what was already so on arriving here: an event noted while this call ran is left for its retry
-    if (heard === 'listening' && !resting && (wake.unheard || wake.ending) && (await noteCatchUp(itemId, now, { unheard: true }))) {
+    if (heard === 'listening' && !resting && (wake.unheard || (wake.ending && !claimed)) && (await noteCatchUp(itemId, now, { unheard: true }))) {
       await dueNow(prisma, itemId, now);
       if (!(await dropSubscription(itemId, wait))) return 'failed';
     }
@@ -442,7 +447,7 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
 }
 
 /** Makes the watch's subscription, if it has none or one that was ending. The provider is asked between two short transactions. */
-async function subscribe(itemId: string, person: string, event: string, accountId: string, wait: boolean): Promise<WakeState> {
+async function subscribe(itemId: string, person: string, event: string, accountId: string, { wait, claimed }: { wait: boolean; claimed: boolean }): Promise<WakeState> {
   const triggers = getAdapter()?.triggers;
   const marked = await whenFree(accountId, wait, async (tx): Promise<{ state: WakeState } | { token: string; again: boolean }> => {
     const current = await tx.brickWake.findUnique({ where: { itemId } });
@@ -450,7 +455,7 @@ async function subscribe(itemId: string, person: string, event: string, accountI
     if (current.triggerId && !current.ending) return { state: 'listening' };
     if (current.arrivedAt) return { state: 'idle' };
     if (!triggers) return { state: 'failed' };
-    return { token: await markCall(tx, accountId, 'making', itemId), again: current.ending };
+    return { token: await markCall(tx, accountId, 'making', itemId), again: current.ending && !claimed };
   });
   if (!marked) return 'failed';
   if ('state' in marked.value) return marked.value.state;
@@ -466,7 +471,7 @@ async function subscribe(itemId: string, person: string, event: string, accountI
     }
     return await withAccountLock(accountId, async (tx): Promise<WakeState> => {
       // The row went with its Brick while the provider was asked: the next event finds nothing holding it and ends it
-      // One that was ending may have been gone for a while: nothing was heard then
+      // One that was ending may have been gone for a while: nothing was heard then (unless a run has just been claimed)
       const kept = await tx.brickWake.updateMany({ where: { itemId }, data: { triggerId: made.triggerId, accountId, ending: false, ...(again ? { unheard: true } : {}) } });
       if (kept.count === 0) return 'gone';
       return made.atOnce ? 'listening' : 'not_at_once';
@@ -480,7 +485,7 @@ async function subscribe(itemId: string, person: string, event: string, accountI
 export async function listenAgain(runs: { itemId: string; wake?: unknown }[], now: Date = new Date()): Promise<void> {
   for (const run of runs) {
     if (!run.wake) continue;
-    await reconcileWake(run.itemId, now).catch((error) => console.error('[BrickWake] Could not put a watch in step:', error instanceof Error ? error.message : 'unknown'));
+    await reconcileWake(run.itemId, now, { claimed: true }).catch((error) => console.error('[BrickWake] Could not put a watch in step:', error instanceof Error ? error.message : 'unknown'));
   }
 }
 
