@@ -68,6 +68,14 @@ describe('the Decision models section', () => {
     expect(voice.textContent).toContain('214');
     expect(screen.getAllByTestId(/^decision-job-/)).toHaveLength(2);
   });
+
+  it('tells the super admin when the month’s amount no longer covers a voice check', async () => {
+    const live = { live: revision({ id: 'live' }) };
+    answer(data({ slots: slots({ 'voice-check': live }), month: { limitMicros: 5_000_000, spentMicros: 5_000_000 }, voiceOut: true }));
+    render(<DecisionsSection />);
+    expect((await screen.findByTestId('decision-job-voice')).textContent).toContain('The month’s amount is used up, so people in a group are asked about every line.');
+    expect(screen.getByTestId('decision-job-community').textContent).not.toContain('used up');
+  });
 });
 
 describe('Add a decision model', () => {

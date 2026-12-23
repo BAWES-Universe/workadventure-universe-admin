@@ -39,6 +39,7 @@ function JobRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
         )}
         {!live && !candidate && <span className="text-xs text-muted-foreground">{words.none}</span>}
         {live && screen.month.limitMicros === null && <span className="text-xs text-amber-600 dark:text-amber-400">{w.needMonth}</span>}
+        {job === 'voice' && live && screen.voiceOut && <span role="alert" className="text-xs text-amber-600 dark:text-amber-400">{w.monthOut}</span>}
         {job === 'community' && <span className="text-xs text-muted-foreground">{w.pageLimits}</span>}
       </span>
       <span className="shrink-0 rounded-full border border-border px-4 py-2 text-sm font-medium">{live || candidate ? w.change : w.choose}</span>
