@@ -36,6 +36,7 @@ import { prisma } from '@/lib/db';
 import { storedPlayerId } from '@/lib/player-id';
 import { accountCode, signInCode } from '@/lib/account/ids';
 import { eraseAccount } from '@/lib/account/erase';
+import { pendingFileRemovals } from '@/lib/brick-files';
 import { keepAccount, requestDeletion, sharedThings } from '@/lib/account/leaving';
 import { fileState, makeFile, openFile, requestFile } from '@/lib/account/file';
 import { useAccountStore, type AccountStore } from '@/lib/account/file-store';
@@ -493,6 +494,24 @@ run('a person’s data file and account deletion', () => {
       expect([messages, await removed(s.tag)]).toEqual([messages, [...gone]]);
       // Only the other person's own file keeps its row
       expect(await prisma.botFile.count({ where: { botId: s.roomBot.id } })).toBe(1);
+    }
+  });
+
+  it('takes a file another person’s row still names only once that row goes too, and only when they chose erase', async () => {
+    for (const [messages, asked] of [['keep', 0], ['erase', 1]] as const) {
+      const s = await seed();
+      const fileId = `${randomUUID()}.png`;
+      const row = (number: number, owner: { id: string; uuid: string }) =>
+        prisma.botFile.create({ data: { botId: s.roomBot.id, number, ownerId: owner.id, personRef: owner.uuid, source: 'person', kind: 'image', name: 'a.png', chatKind: 'nearby', chatRef: 'c', bucket: 'chat', fileId, uploadProven: true } });
+      await row(31, s.leaver);
+      const theirs = await row(32, s.other);
+      const handedOut = async () => (await pendingFileRemovals()).filter((removal) => removal.fileId === fileId).length;
+      await requestDeletion(s.leaver.id, messages, longAgo());
+      expect(await eraseAccount(s.leaver.id)).toBe('erased');
+      expect([messages, await handedOut()]).toEqual([messages, 0]);
+      await prisma.botFile.delete({ where: { id: theirs.id } });
+      expect([messages, await handedOut()]).toEqual([messages, asked]);
+      await prisma.botFileRemoval.deleteMany({ where: { fileId } });
     }
   });
 

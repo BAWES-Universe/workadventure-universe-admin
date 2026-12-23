@@ -263,9 +263,9 @@ async function eraseSharedNames(person: Person, messages: string): Promise<void>
 
 /**
  * Files they sent Bricks, and files Bricks made for them: the rows go, and a stored file that goes too is listed for the bot
- * server to remove. Only one known to be theirs (sent by them in a direct chat, or marked proven). "Erase" takes what they sent, wherever they sent it, so what other people listed
- * from a nearby chat does not keep it; one that another row still names is listed and waits until that row goes too
- * (pendingFileRemovals). "Keep" leaves what others saw and takes only what nobody but them ever saw: files in
+ * server to remove. Only one known to be theirs (sent by them in a direct chat, or marked proven). "Erase" takes what they
+ * sent, wherever they sent it, so what other people listed from a nearby chat does not keep it; one that another row still
+ * names is listed and waits until that row goes too (pendingFileRemovals). "Keep" leaves what others saw and takes only what nobody but them ever saw: files in
  * direct chats with a Brick. A file a Brick made is theirs alone only in a direct chat, whichever they chose.
  */
 async function eraseSentFiles(person: Person, messages: string): Promise<void> {
