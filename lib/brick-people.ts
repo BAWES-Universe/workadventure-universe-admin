@@ -8,7 +8,7 @@ import { endAllApprovals } from '@/lib/bot-actions';
 import { forgetKeyForms } from '@/lib/app-direct/connect';
 import { hasBeenShared } from '@/lib/brick-shared';
 import { clearBrickRefusals, lockKeysOfRun, whileKeyMoves, KeyMoved } from '@/lib/ai-key-refusals';
-import { clearBotRunsOnNotices } from '@/lib/notices';
+import { addNotice, clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { reconcileDiscover } from '@/lib/discover';
 import { dropOthersVisionKey } from '@/lib/bot-vision';
@@ -48,9 +48,11 @@ export type BrickPeopleCode =
   /** The holder took this person off the Brick: only the holder adds them back. */
   | 'taken_off'
   /** What the person said yes to is not how it is any more. */
-  | 'changed';
+  | 'changed'
+  /** Instructions longer than a Brick takes. */
+  | 'too_long';
 
-const STATUS: Record<BrickPeopleCode, number> = { not_found: 404, not_allowed: 403, holder: 403, needs_successor: 409, has_computer: 409, unknown_person: 400, taken_off: 403, changed: 409 };
+const STATUS: Record<BrickPeopleCode, number> = { not_found: 404, not_allowed: 403, holder: 403, needs_successor: 409, has_computer: 409, unknown_person: 400, taken_off: 403, changed: 409, too_long: 400 };
 const WORDS: Record<BrickPeopleCode, string> = {
   not_found: 'Brick not found',
   not_allowed: 'Only someone who runs this Brick can do that',
@@ -60,6 +62,7 @@ const WORDS: Record<BrickPeopleCode, string> = {
   unknown_person: 'You can only add friends and people in your universes',
   taken_off: 'They were taken off this Brick. Only whoever holds it can add them back',
   changed: 'This changed since you were asked. Look again',
+  too_long: 'Instructions can be at most 4,000 characters',
 };
 
 export class BrickPeopleError extends Error {
@@ -827,17 +830,73 @@ export async function readSettings(botId: string, userId: string): Promise<Brick
 /** Instructions as one short value, line ends and outer space aside. The bot server works out the same of what it read. */
 const asSeen = (instructions: string | null): string => createHash('sha256').update((instructions ?? '').replace(/\r\n/g, '\n').trim()).digest('hex');
 
+/** The longest instructions a Brick takes, on every way in (the same as one made in chat). */
+export const INSTRUCTIONS_MAX = 4000;
+
+/** Whether saving `next` over `current` would write longer instructions than a Brick takes. Saving back what is there already is fine. */
+export function instructionsTooLong(next: string | null | undefined, current: string | null): boolean {
+  const words = next?.trim() ?? '';
+  return words.length > INSTRUCTIONS_MAX && asSeen(words) !== asSeen(current);
+}
+
+/** What to write beside new instructions so the others in the Brick are told; nothing when they are what was there. */
+export function instructionsChange(next: string | null | undefined, current: string | null, actorId: string) {
+  if (next === undefined || asSeen(next) === asSeen(current)) return {};
+  return { instructionsChangedAt: new Date(), instructionsChangedById: actorId };
+}
+
+const clip = (text: string | null) => {
+  const words = text?.trim() || 'nothing';
+  return words.length > 440 ? `${words.slice(0, 440)}…` : words;
+};
+
+/** Tells whoever holds the Brick that someone else changed what it is told to do, with what was there and what is there now. */
+async function tellHolder(botId: string, holderId: string, actorId: string, name: string, before: string | null, after: string | null, at: Date) {
+  const actor = await prisma.user.findUnique({ where: { id: actorId }, select: { name: true } });
+  await addNotice({
+    userId: holderId,
+    kind: 'brick-instructions',
+    dedupeKey: `brick-instructions:${botId}:${at.toISOString()}`,
+    title: `${actor?.name || 'Someone'} changed what ${name} is told to do`,
+    body: `Was: ${clip(before)}\n\nNow: ${clip(after)}`,
+  });
+}
+
+/**
+ * The line a Brick says once to someone in it, when someone else changed its instructions since they joined or were last told.
+ * `at` is what to hand back once it was said (`instructionsTold`).
+ */
+export async function instructionsNote(botId: string, userId: string): Promise<{ line: string; at: string } | null> {
+  const member = await prisma.brickMember.findUnique({
+    where: { botId_userId: { botId, userId } },
+    select: { joinedAt: true, instructionsToldAt: true, bot: { select: { instructionsChangedAt: true, instructionsChangedById: true } } },
+  });
+  const at = member?.bot.instructionsChangedAt;
+  const by = member?.bot.instructionsChangedById;
+  if (!at || by === userId || !member.joinedAt || at <= member.joinedAt || (member.instructionsToldAt && at <= member.instructionsToldAt)) return null;
+  const changer = by ? await prisma.user.findUnique({ where: { id: by }, select: { name: true } }) : null;
+  return { line: `${changer?.name || 'Someone'} changed my instructions since we last talked.`, at: at.toISOString() };
+}
+
+/** The line was said to them. */
+export async function instructionsTold(botId: string, userId: string, at: Date): Promise<void> {
+  await prisma.brickMember.updateMany({ where: { botId, userId }, data: { instructionsToldAt: at } });
+}
+
 export async function changeSettings(botId: string, userId: string, change: SharedSettings): Promise<BrickSettings> {
-  return prisma.$transaction(async (tx) => {
+  const done = await prisma.$transaction(async (tx) => {
     const brick = await heldBrick(tx, botId);
     if (!runsIt(await actorOn(tx, brick, userId))) throw new BrickPeopleError('not_allowed');
-    if (change.chatInstructions !== undefined && change.instructionsSeen !== undefined) {
-      const now = await tx.bot.findUniqueOrThrow({ where: { id: botId }, select: { chatInstructions: true } });
-      if (asSeen(now.chatInstructions) !== change.instructionsSeen) throw new BrickPeopleError('changed');
+    const before = await tx.bot.findUniqueOrThrow({ where: { id: botId }, select: { chatInstructions: true } });
+    if (change.chatInstructions !== undefined && change.instructionsSeen !== undefined && asSeen(before.chatInstructions) !== change.instructionsSeen) {
+      throw new BrickPeopleError('changed');
     }
-    return tx.bot.update({
+    if (instructionsTooLong(change.chatInstructions, before.chatInstructions)) throw new BrickPeopleError('too_long');
+    const marked = instructionsChange(change.chatInstructions, before.chatInstructions, userId);
+    const saved = await tx.bot.update({
       where: { id: botId },
       data: {
+        ...marked,
         ...(change.name !== undefined ? { name: change.name } : {}),
         ...(change.description !== undefined ? { description: change.description?.trim() || null } : {}),
         ...(change.chatInstructions !== undefined ? { chatInstructions: change.chatInstructions?.trim() || null } : {}),
@@ -846,7 +905,14 @@ export async function changeSettings(botId: string, userId: string, change: Shar
       },
       select: SETTINGS,
     });
+    return { saved, holderId: brick.ownerId, before: before.chatInstructions, at: marked.instructionsChangedAt };
   });
+  // Told after the save: a notice that fails never undoes what was saved
+  if (done.at && done.holderId !== userId) {
+    await tellHolder(botId, done.holderId, userId, done.saved.name, done.before, done.saved.chatInstructions, done.at).catch((error: unknown) =>
+      console.error('Error telling a holder their Brick’s instructions changed:', error instanceof Error ? error.message : 'unknown'));
+  }
+  return done.saved;
 }
 
 /**

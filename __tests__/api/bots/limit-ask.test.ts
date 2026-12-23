@@ -6,9 +6,13 @@ import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/bots/[id]/limit-ask/route';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
+import { activeMember } from '@/lib/brick-people';
+import { askForMore } from '@/lib/meter-requests';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
+jest.mock('@/lib/brick-people', () => ({ activeMember: jest.fn() }));
+jest.mock('@/lib/meter-requests', () => ({ askForMore: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     user: { findUnique: jest.fn() },
@@ -26,6 +30,8 @@ beforeEach(() => {
   db.botReplyLimitHit.findFirst.mockReset().mockResolvedValue({ id: 'hit-1', askedAt: null });
   db.botReplyLimitHit.update.mockReset().mockResolvedValue({});
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  (activeMember as jest.Mock).mockReset().mockResolvedValue(null);
+  (askForMore as jest.Mock).mockReset();
 });
 afterEach(() => jest.restoreAllMocks());
 
@@ -37,6 +43,13 @@ it('records the ask on the limit they reached on this bot, by either of their id
     where: { botId: 'bot-1', kind: 'universe-ai', talkedUserId: { in: ['wa-sara', 'sara@example.com'] }, windowEndsAt: { gt: expect.any(Date) } },
   }));
   expect(db.botReplyLimitHit.update).toHaveBeenCalledWith({ where: { id: 'hit-1' }, data: { askedAt: expect.any(Date) } });
+  expect(askForMore).not.toHaveBeenCalled();
+});
+
+it('from someone in a shared Brick, asks where extra usage is given: their replies never run on the holder’s key', async () => {
+  (activeMember as jest.Mock).mockResolvedValue({ part: 'uses' });
+  expect((await ask()).status).toBe(200);
+  expect(askForMore).toHaveBeenCalledWith('u-sara', expect.any(Date), 'replies');
 });
 
 it('counts a second tap in the same window once', async () => {

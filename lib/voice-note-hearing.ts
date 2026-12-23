@@ -103,7 +103,7 @@ function ownerKeyCanHear(profile: VoiceProfile, row: VoiceProvider, lent: string
  * What this bot hears voice notes with now. Throws BotSettingsError(404) for a bot that isn't there (a deleted Brick, a room bot
  * with no room), as the voice routes do.
  */
-export async function botHearing(botId: string, adapters: Set<string>): Promise<NoteHearing> {
+export async function botHearing(botId: string, adapters: Set<string>, options: { forTeammate?: boolean } = {}): Promise<NoteHearing> {
   const home = await homeOf(botId);
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } });
   const revision = bot?.voiceRevision != null ? await prisma.botVoiceRevision.findUnique({ where: { botId_number: { botId, number: bot.voiceRevision } } }) : null;
@@ -118,6 +118,8 @@ export async function botHearing(botId: string, adapters: Set<string>): Promise<
     return fallback.route === 'none' ? fallback : { ...fallback, reason: 'own-key-unusable' as const };
   };
   if (row && row.ownerId !== null) {
+    // A teammate's note is never heard on the holder's key: Universe AI hears it, on the teammate's own allowance
+    if (options.forTeammate) return universeAiHearing(adapters, undefined, language);
     if (ownerKeyCanHear(profile, row, lent.get(row.id), adapters)) {
       return { v: 1, route: 'owner-key', reason: null, payer: 'owner', provider: served(row), model: profile.recognition.model, language };
     }

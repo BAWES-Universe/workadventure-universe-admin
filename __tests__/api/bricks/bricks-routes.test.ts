@@ -711,7 +711,8 @@ describe('PATCH /api/bricks/:id: what a Brick’s owner can change', () => {
     expect(await response.json()).toEqual({ brick: card });
     expect(db.bot.update).toHaveBeenCalledWith({
       where: { id: BRICK_ID },
-      data: { name: 'Helper', description: 'For recipes', chatInstructions: 'Be kind.', enabled: false, updatedById: SARA.id },
+      // Changed instructions are marked, so anybody else on the Brick can be told once
+      data: { name: 'Helper', description: 'For recipes', chatInstructions: 'Be kind.', instructionsChangedAt: expect.any(Date), instructionsChangedById: SARA.id, enabled: false, updatedById: SARA.id },
     });
   });
 

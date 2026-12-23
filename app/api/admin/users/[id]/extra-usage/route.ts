@@ -109,7 +109,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // left to answer. A new grant answers every ask made up to now (one made while it was being recorded waits for this lock); a replay
         // answers only what was asked before that grant began, never a newer ask.
         const answeredAt = new Date();
-        await answerRequests(id, key, answeredAt, result.recorded ? answeredAt : result.grant.startsAt, 'computer', tx);
+        const askedUntil = result.recorded ? answeredAt : result.grant.startsAt;
+        await answerRequests(id, key, answeredAt, askedUntil, 'computer', tx);
+        // Extra usage also raises their reply window (lib/reply-limits.ts), so it answers an ask for more replies too
+        await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
         return result;
       },
       { timeout: 30_000, maxWait: 10_000 },

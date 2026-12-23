@@ -4,14 +4,14 @@ import { memberUsage } from '@/lib/meter-usage';
 
 type Standing = 'ask' | 'not_used_up' | 'unreadable';
 
-function standing(usage: Awaited<ReturnType<typeof memberUsage>>, category: AskedFor): Standing {
+function standing(usage: Awaited<ReturnType<typeof memberUsage>>, category: Exclude<AskedFor, 'replies'>): Standing {
   const part = usage[category];
   if (part?.unavailable) return 'unreadable';
   return part?.canAskForMore === true ? 'ask' : 'not_used_up';
 }
 
 /** One decision for an owner's own tap and their Brick's request. Never return any part of the usage report. */
-export async function requestExtraUsage(personId: string, category: AskedFor, viaBrickId: string | null = null) {
+export async function requestExtraUsage(personId: string, category: Exclude<AskedFor, 'replies'>, viaBrickId: string | null = null) {
   const before = standing(await memberUsage(personId), category);
   if (before !== 'ask') return { status: before } as const;
   const { request: open, created } = await askForMore(personId, new Date(), category, viaBrickId);

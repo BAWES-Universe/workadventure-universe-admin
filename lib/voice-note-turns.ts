@@ -10,6 +10,7 @@ import { checkReplyAllowance, type ReplyAllowance, type ReplySlot } from '@/lib/
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { placeFor } from '@/lib/guest-brick';
 import { botHearing, universeAiHearing, type NoteHearing } from '@/lib/voice-note-hearing';
+import { activeMember } from '@/lib/brick-people';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 
 /**
@@ -271,6 +272,7 @@ export async function reserveVoiceNote(
   let personKey: string;
   let target: string;
   let botId: string | null = null;
+  let teammate = false;
   let universeKey: string | null = null;
   // An email is only ever a signed-in person's (lib/usage-person.ts), whatever the bot server said
   const signedIn = input.isGuest !== true || userId.includes('@');
@@ -282,6 +284,7 @@ export async function reserveVoiceNote(
     if (!person.personId && person.guest !== true) throw new VoiceNoteError('Who sent this note can\'t be looked up now', 503);
     personKey = person.personId ? `person:${person.personId}` : `guest:${userId}`;
     target = botId;
+    teammate = await isTeammate(botId, personKey);
   } else {
     universeKey = (await placeFor(input.roomUrl)).universeKey;
     personKey = `guest:${userId}`;
@@ -303,7 +306,7 @@ export async function reserveVoiceNote(
   if (seconds > limits.longestNoteSeconds + MEASURE_SLACK_SECONDS) return { ok: false, reason: 'too-long', longestSeconds: limits.longestNoteSeconds };
 
   // Who pays is fixed here, for this attempt. Throws BotSettingsError(404) for a bot that isn't there
-  const hearing = scope === 'bot' ? await botHearing(botId!, adapters) : await universeAiHearing(adapters);
+  const hearing = scope === 'bot' ? await botHearing(botId!, adapters, { forTeammate: teammate }) : await universeAiHearing(adapters);
   if (hearing.route === 'none' || !hearing.payer) return { ok: false, reason: 'no-hearing' };
 
   // The note and its answer are one reply, checked before anything is heard: the bot's own daily cap whatever it answers on, and
@@ -312,8 +315,10 @@ export async function reserveVoiceNote(
   const slots: ReplySlot[] = [];
   let replySource: 'universe-ai' | 'provider' | 'own-key' | null = null;
   if (scope === 'bot') {
-    const source = input.source;
-    if (source !== 'universe-ai' && source !== 'provider' && source !== 'own-key') throw new VoiceNoteError('source must be universe-ai, provider or own-key', 400);
+    if (input.source !== 'universe-ai' && input.source !== 'provider' && input.source !== 'own-key') throw new VoiceNoteError('source must be universe-ai, provider or own-key', 400);
+    // The bot server says what the Brick answers on for its holder. A teammate is answered on their own allowance whatever it
+    // says (lib/bot-ai-credentials.ts), so their note is checked and counted that way
+    const source = teammate ? 'universe-ai' : input.source;
     replySource = source;
     const allowance = await checkReplyAllowance(botId!, { userId, isGuest: input.isGuest, source }, now, slots);
     if (!allowance.allowed) return { ok: false, reason: 'reply-limit', allowance };
@@ -352,7 +357,7 @@ export async function reserveVoiceNote(
       const used = await tx.botsAiUsage.count({ where: slot.usage });
       if (used + onTheWay >= slot.limit) {
         await tx.botReplyLimitHit.createMany({ data: [slot.hit], skipDuplicates: true });
-        return { ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who } };
+        return { ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who, ...(slot.team ? { team: true } : {}) } };
       }
     }
 
@@ -451,6 +456,11 @@ async function failUnused(turn: VoiceNoteTurn) {
   });
 }
 
+/** Whether the sender is one of the Brick's team, not its holder (lib/brick-people.ts). */
+async function isTeammate(botId: string, personKey: string): Promise<boolean> {
+  return personKey.startsWith('person:') && !!(await activeMember(botId, personKey.slice('person:'.length)));
+}
+
 /**
  * The hearing for a turn now: the same payer and the same provider it was reserved with, or nothing. A key swapped since was never
  * checked against its own day, and a hearing being looked up is only ever looked up at the provider that took the note.
@@ -460,7 +470,7 @@ async function hearingFor(turn: VoiceNoteTurn, adapters: Set<string>): Promise<N
   // be asked again, never given up on
   const now =
     turn.scope === 'bot'
-      ? await botHearing(turn.botId!, adapters).catch((error: unknown) => {
+      ? await botHearing(turn.botId!, adapters, { forTeammate: await isTeammate(turn.botId!, turn.personKey) }).catch((error: unknown) => {
           if (error instanceof BotSettingsError && error.status === 404) return null;
           throw error;
         })

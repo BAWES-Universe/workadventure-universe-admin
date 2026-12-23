@@ -20,6 +20,10 @@ import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import {
   activeMember,
   answerInvite,
+  changeSettings,
+  instructionsNote,
+  instructionsTold,
+  readSettings,
   askFirstWhenShared,
   answerHandOver,
   candidates,
@@ -40,6 +44,10 @@ import { PATCH as patchBrick, GET as getBrick, DELETE as deleteBrickRoute } from
 import { POST as addPeople } from '@/app/api/bricks/[id]/people/route';
 import { POST as leaveRoute } from '@/app/api/bricks/[id]/leave/route';
 import { GET as readTeamRoute, POST as changeTeamRoute } from '@/app/api/bots/[id]/team/route';
+import { botHearing } from '@/lib/voice-note-hearing';
+import { checkReplyAllowance } from '@/lib/reply-limits';
+import { reserveVoiceNote } from '@/lib/voice-note-turns';
+import { saveMeterSettings } from '@/lib/meter';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -71,6 +79,7 @@ const join = async (botId: string, person: Person, part: 'runs' | 'uses') => {
 
 run('a Brick a team shares, in a real database', () => {
   beforeAll(async () => {
+    process.env.ENCRYPTION_KEY ??= 'a'.repeat(64);
     const person = async (name: string): Promise<Person> => {
       const user = await prisma.user.create({ data: { uuid: `${name}-${tag}`, email: `${name}-${tag}@example.test`, name } });
       return { id: user.id, uuid: user.uuid, email: user.email!, name };
@@ -91,6 +100,82 @@ run('a Brick a team shares, in a real database', () => {
     await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [serverProviderId, keyId] } } });
     await prisma.universe.deleteMany({ where: { id: universeId } });
     await prisma.user.deleteMany({ where: { id: { in: [sara.id, omar.id, lina.id, stranger.id] } } });
+  });
+
+  it('never hears a teammate’s voice note on the holder’s key, and checks their own replies first', async () => {
+    const botId = await newBrick('Ears');
+    await join(botId, omar, 'uses');
+    const listening = [{ id: 'stt', kind: 'recognition' }];
+    const defaults = (await prisma.voiceProvider.findMany({ where: { ownerId: null, defaultRecognition: true }, select: { id: true } })).map((row) => row.id);
+    await prisma.voiceProvider.updateMany({ where: { id: { in: defaults } }, data: { defaultRecognition: false } });
+    // The month's speech Limits are wide open, so only the reply allowance can stop the note
+    const meter = await prisma.appSetting.findUnique({ where: { key: 'meter' }, select: { value: true } });
+    await saveMeterSettings({ speechCeilingSeconds: 1_000_000_000, speechMemberCeilingSeconds: 100_000_000 }, sara.id);
+    const server = await prisma.voiceProvider.create({ data: { adapter: 'soniox', name: `Ears server ${tag}`, recognition: true, enabled: true, apiKeyEncrypted: 'iv:tag:ua', defaultRecognition: true, models: listening } });
+    const hers = await prisma.voiceProvider.create({ data: { adapter: 'soniox', name: `Ears Sara ${tag}`, recognition: true, enabled: true, apiKeyEncrypted: 'iv:tag:sara', ownerId: sara.id, models: listening } });
+    try {
+      await prisma.botVoiceRevision.create({
+        data: { botId, number: 1, profile: { recognition: { providerId: hers.id, model: 'stt' }, speech: { providerId: server.id, model: 'tts', voiceId: 'v' }, expression: 'natural', language: { mode: 'follow' } } },
+      });
+      await prisma.bot.update({ where: { id: botId }, data: { voiceRevision: 1 } });
+      const adapters = new Set(['soniox']);
+      expect((await botHearing(botId, adapters)).payer).toBe('owner');
+      expect(await botHearing(botId, adapters, { forTeammate: true })).toMatchObject({ payer: 'universe-ai', provider: { id: server.id } });
+
+      // The bot server asks as for the holder ("own-key"); the teammate's note is still Universe AI's, on their allowance
+      const note = () => reserveVoiceNote({ scope: 'bot', botId, userId: omar.uuid, isGuest: false, clientTurnId: randomUUID(), contentHash: randomUUID(), seconds: 5, adapters: ['soniox'], source: 'own-key' });
+      const first = await note();
+      expect(first).toEqual(expect.objectContaining({ ok: true }));
+      expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId } })).toMatchObject({ payer: 'universe-ai', replySource: 'universe-ai', providerId: server.id });
+
+      // With none of their replies left, the note is not heard at all
+      await prisma.botsAiUsage.createMany({ data: Array.from({ length: 200 }, () => ({ botId, providerId: serverProviderId, talkedPersonId: omar.id, talkedUserId: omar.uuid })) });
+      expect(await note()).toMatchObject({ ok: false, reason: 'reply-limit' });
+      expect(await prisma.voiceNoteTurn.count({ where: { botId, payer: 'owner' } })).toBe(0);
+    } finally {
+      await prisma.botsAiUsage.deleteMany({ where: { botId } });
+      await prisma.voiceNoteTurn.deleteMany({ where: { botId } });
+      await prisma.voiceProvider.deleteMany({ where: { id: { in: [server.id, hers.id] } } });
+      await prisma.voiceProvider.updateMany({ where: { id: { in: defaults } }, data: { defaultRecognition: true } });
+      if (meter) await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: meter.value as never } });
+      else await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
+    }
+  });
+
+  it('tells the others once when someone changes what it is told to do, and the holder what changed', async () => {
+    const botId = await newBrick('Told');
+    await join(botId, omar, 'runs');
+    await join(botId, lina, 'uses');
+    expect(await instructionsNote(botId, lina.id)).toBeNull();
+    await changeSettings(botId, omar.id, { chatInstructions: 'Talk like a pirate' });
+
+    const note = (await instructionsNote(botId, lina.id))!;
+    expect(note.line).toBe('omar changed my instructions since we last talked.');
+    expect(await instructionsNote(botId, omar.id)).toBeNull(); // they did it
+    expect((await checkBotAccess({ botId, action: 'dm', roomUrl: null, person: { signedIn: true, identifier: lina.email } }))!.note).toEqual(note);
+    await instructionsTold(botId, lina.id, new Date(note.at));
+    expect(await instructionsNote(botId, lina.id)).toBeNull();
+    expect(await prisma.userNotice.findFirstOrThrow({ where: { userId: sara.id, kind: 'brick-instructions', dedupeKey: { contains: botId } } })).toMatchObject({
+      title: 'omar changed what Told is told to do', body: 'Was: nothing\n\nNow: Talk like a pirate',
+    });
+
+    // Saving the same words again is no change
+    await changeSettings(botId, omar.id, { chatInstructions: '  Talk like a pirate ' });
+    expect(await instructionsNote(botId, lina.id)).toBeNull();
+    // Longer than a Brick takes is refused, and nothing changes
+    await expect(changeSettings(botId, omar.id, { chatInstructions: 'x'.repeat(4001) })).rejects.toMatchObject({ code: 'too_long' });
+    expect((await readSettings(botId, sara.id)).chatInstructions).toBe('Talk like a pirate');
+  });
+
+  it('offers someone in it who ran out another way on, never the holder’s key', async () => {
+    const botId = await newBrick('Ran out');
+    await join(botId, omar, 'uses');
+    await prisma.botsAiUsage.createMany({ data: Array.from({ length: 200 }, () => ({ botId, providerId: serverProviderId, talkedPersonId: omar.id, talkedUserId: omar.uuid })) });
+    try {
+      expect(await checkReplyAllowance(botId, { userId: omar.uuid, isGuest: false, source: 'universe-ai' })).toMatchObject({ allowed: false, who: 'member', team: true });
+    } finally {
+      await prisma.botsAiUsage.deleteMany({ where: { botId } });
+    }
   });
 
   it('asks before it lets anyone in, and shows them who is in it first', async () => {
