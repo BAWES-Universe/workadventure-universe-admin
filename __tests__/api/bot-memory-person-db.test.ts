@@ -779,10 +779,17 @@ run('what a bot remembers about a person (real database)', () => {
     await forgetThat();
     expect(await holds(people.omar.id)).toBe(false);
     // A second account's row from the same address: whose chat asks cannot be told, so neither loses it
+    await prisma.botsMemory.updateMany({ where: { botId: melodyId, userId: people.omar.id, userUuid: { startsWith: 'apart-' } }, data: { memories: memoryOf() } });
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
+    // While the second account's row is still under the id, the chat is theirs: the first account's row keeps the thing
+    await forgetThat();
+    expect(JSON.stringify((await rows(melodyId, saved))?.memories)).not.toContain(COFFEE);
+    expect(await holds(people.omar.id)).toBe(true);
+    await prisma.botsMemory.updateMany({ where: { botId: melodyId, userUuid: saved }, data: { memories: memoryOf() } });
     await saveMemoryRow(melodyId, saved, null, async () => null);
     await forgetThat();
     expect(await holds(people.sara.id)).toBe(true);
+    expect(await holds(people.omar.id)).toBe(true);
   });
 
   const poll = async (saved = false) => {
