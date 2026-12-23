@@ -2,22 +2,28 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 
 /** The reports table's foreign keys lock `users` while they are added, so the whole file runs inside the 5 s limit. */
-const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261222160000_library_reports/migration.sql'), 'utf8');
-const statements = sql.replace(/^\s*--.*$/gm, '').split(';').map((statement) => statement.trim()).filter(Boolean);
+const MIGRATIONS = [
+  { number: 252, name: '20261222160000_library_reports', table: 'library_reports' },
+  { number: 253, name: '20261223120000_library_platform_reports', table: 'library_platform_reports' },
+];
 
-describe('the Library reports migration (252)', () => {
+describe.each(MIGRATIONS)('the $table migration ($number)', ({ name, table }) => {
+  const sql = readFileSync(join(process.cwd(), 'prisma/migrations', name, 'migration.sql'), 'utf8');
+  const statements = sql.replace(/^\s*--.*$/gm, '').split(';').map((statement) => statement.trim()).filter(Boolean);
   it('sets the 5 s lock limit first, clears it last and never changes it between', () => {
     expect(statements[0]).toBe("SET lock_timeout = '5s'");
     expect(statements[statements.length - 1]).toBe('RESET lock_timeout');
     expect(statements.slice(1, -1).filter((statement) => /lock_timeout|^(SET|RESET)\b/i.test(statement))).toEqual([]);
   });
 
-  it('adds two new tables and alters nothing that already exists', () => {
-    expect(statements.filter((statement) => /^CREATE TABLE/i.test(statement))).toHaveLength(2);
-    expect(statements.filter((statement) => /^ALTER TABLE/i.test(statement) && !/^ALTER TABLE "library(_platform)?_reports" ADD CONSTRAINT/.test(statement))).toEqual([]);
+  it('adds one new table and alters nothing that already exists', () => {
+    const creates = statements.filter((statement) => /^CREATE TABLE/i.test(statement));
+    expect(creates).toHaveLength(1);
+    expect(creates[0].startsWith(`CREATE TABLE "${table}" (`)).toBe(true);
+    expect(statements.filter((statement) => /^ALTER TABLE/i.test(statement) && !statement.startsWith(`ALTER TABLE "${table}" ADD CONSTRAINT`))).toEqual([]);
   });
 
   it('tells the deployer how to roll it back', () => {
-    expect(sql).toContain('prisma migrate resolve --rolled-back 20261222160000_library_reports');
+    expect(sql).toContain(`prisma migrate resolve --rolled-back ${name}`);
   });
 });
