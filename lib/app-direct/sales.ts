@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { reportConnectionSignIn, reportKeyNoAnswer, reportKeyWorked } from '@/lib/tool-signin';
@@ -5,6 +6,7 @@ import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from 
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
 import { definitionOf, listPageJobs, minorToText, valueAt, type JobSummary } from '@/lib/app-direct/pay';
+import { cleanWords, CONTACT_CHARS, itemsOf, linesOf, NOTE_CHARS } from '@/lib/app-direct/items';
 
 /**
  * The seller's side of a page's sales (item 46): what each page sold, test payments apart, refunds as the payment service shows them, what
@@ -14,9 +16,7 @@ import { definitionOf, listPageJobs, minorToText, valueAt, type JobSummary } fro
 
 /** How many sales are sent at a time; earlier ones are asked for with `before`. */
 export const SALES_PAGE = 30;
-/** What a note and a way to reach someone may hold (the columns' own sizes). */
-export const NOTE_CHARS = 500;
-export const CONTACT_CHARS = 200;
+export { CONTACT_CHARS, NOTE_CHARS };
 
 export type SaleState = 'paid' | 'sent' | 'refunded' | 'checking' | 'cant_confirm';
 
@@ -30,6 +30,8 @@ export interface SaleView {
   /** What the buyer chose to tell the seller. */
   note: string | null;
   contact: string | null;
+  /** What was bought, on a page with items. */
+  lines: { name: string; qty: number }[] | null;
 }
 
 export interface SalesList {
@@ -48,7 +50,7 @@ export interface Sales {
   refundsReported: boolean;
 }
 
-type SaleRow = { id: string; status: string; amountMinor: number; currency: string; createdAt: Date; paidAt: Date | null; sentAt: Date | null; refundedAt: Date | null; note: string | null; contact: string | null };
+type SaleRow = { id: string; status: string; amountMinor: number; currency: string; createdAt: Date; paidAt: Date | null; sentAt: Date | null; refundedAt: Date | null; note: string | null; contact: string | null; items?: Prisma.JsonValue };
 
 function stateOfSale(order: SaleRow): SaleState {
   if (order.status === 'pending') return 'checking';
@@ -65,6 +67,7 @@ const saleView = (order: SaleRow): SaleView => ({
   at: (order.paidAt ?? order.createdAt).toISOString(),
   note: order.note,
   contact: order.contact,
+  lines: linesOf(order.items)?.map(({ name, qty }) => ({ name, qty })) ?? null,
 });
 
 async function listOf(ownerId: string, jobId: string, test: boolean, before?: Date): Promise<SalesList> {
@@ -103,8 +106,6 @@ export async function markSent(ownerId: string, orderId: string, sent: boolean):
   return moved.count === 1;
 }
 
-const clean = (text: string | undefined, max: number): string | null => (text ?? '').replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim().slice(0, max) || null;
-
 /**
  * A buyer tells the seller how to reach them, after paying: on their own newest paid order of this page, found by their own account or
  * recovery code (never by a receipt link). Empty words take it back. False when there is no such order.
@@ -118,8 +119,20 @@ export async function leaveContact(input: { artifactId: string; buyerKeys: strin
   });
   if (!order) return false;
   // A note left out keeps the one the order was made with
-  await prisma.appPageOrder.update({ where: { id: order.id }, data: { contact: clean(input.contact, CONTACT_CHARS), ...(input.note === undefined ? {} : { note: clean(input.note, NOTE_CHARS) }) } });
+  await prisma.appPageOrder.update({ where: { id: order.id }, data: { contact: cleanWords(input.contact, CONTACT_CHARS), ...(input.note === undefined ? {} : { note: cleanWords(input.note, NOTE_CHARS) }) } });
   return true;
+}
+
+/** The seller says an item is sold out (or back). The row is held, so a price change at the same moment never loses the mark. False when not theirs. */
+export async function setSoldOut(ownerId: string, jobId: string, itemId: string, soldOut: boolean): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "app_page_jobs" WHERE "id" = ${jobId} AND "owner_id" = ${ownerId} FOR UPDATE`;
+    const job = await tx.appPageJob.findFirst({ where: { id: jobId, ownerId }, select: { items: true } });
+    const items = itemsOf(job?.items);
+    if (!items?.some((item) => item.id === itemId)) return false;
+    await tx.appPageJob.update({ where: { id: jobId }, data: { items: items.map((item) => (item.id === itemId ? { ...item, soldOut } : item)) as unknown as Prisma.InputJsonValue } });
+    return true;
+  });
 }
 
 /** What the rows that count a refund look hold: a budget of their own, so these never use up the looks that confirm a buyer's payment. */

@@ -59,6 +59,7 @@ import { POST as notice } from '@/app/api/app-pay/notice/[orderId]/route';
 import { GET as salesList } from '@/app/api/me/apps/pages/[jobId]/sales/route';
 import { POST as salesRefunds } from '@/app/api/me/apps/pages/[jobId]/refunds/route';
 import { PATCH as saleMark } from '@/app/api/me/apps/sales/[orderId]/route';
+import { PATCH as itemMark } from '@/app/api/me/apps/pages/[jobId]/items/[itemId]/route';
 jest.mock('@/lib/app-direct/catalog', () => jest.requireActual('../helpers/example-gateway').catalogWithExample());
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -249,6 +250,54 @@ run('payments for pages, in a real database', () => {
       expect(body.refundsReported).toBe(true);
       mockUser.current = { id: omar };
       expect((await salesList(request(`/api/me/apps/pages/${jobId}/sales`), params({ jobId }))).status).toBe(404);
+    });
+
+    it('sells a few items at the owner’s prices: Orbit adds them up, a sold-out one is refused, and the sale keeps its lines', async () => {
+      gateway({ record: (order) => paidRecord(order, { amount: 12 }) });
+      const { artifactId, jobId } = await shop(false);
+      const serverId = (await prisma.botMcpServer.findFirstOrThrow({ where: { connectionId: (await prisma.appPageJob.findUniqueOrThrow({ where: { id: jobId } })).connectionId } })).id;
+      const sell = (items: unknown) => job(serverId, artifactId, { amount: undefined, items });
+      expect((await sell([{ name: 'Cedar', amount: '3' }, { name: 'cedar', amount: '4' }])).status).toBe(400);
+      expect((await sell([{ name: 'Cedar', amount: '0' }])).status).toBe(400);
+      expect((await sell([{ name: 'Cedar', amount: '3.000' }, { name: 'Sea salt', amount: '4.500' }, { name: 'Winter fig', amount: '5' }])).status).toBe(200);
+      const soldOut = async (itemId: string, value: boolean, who = sara) => {
+        mockUser.current = { id: who };
+        return (await itemMark(request(`/api/me/apps/pages/${jobId}/items/${itemId}`, { method: 'PATCH', body: { soldOut: value } }), params({ jobId, itemId }))).status;
+      };
+      expect(await soldOut('i3', true, omar)).toBe(404);
+      expect(await soldOut('i9', true)).toBe(404);
+      expect(await soldOut('i3', true)).toBe(200);
+      // Asking again with the same names keeps their ids, and what is sold out stays sold out
+      expect((await sell([{ name: 'Cedar', amount: '3.000' }, { name: 'Sea salt', amount: '4.500' }, { name: 'Winter fig', amount: '5' }])).status).toBe(200);
+
+      mockUser.current = null;
+      const menu = await (await publicGet(request(`/api/pay/${artifactId}`), params({ artifactId }))).json();
+      expect(menu.menu.items.map((item: { id: string; amount: string; soldOut: boolean }) => [item.id, item.amount, item.soldOut])).toEqual([['i1', '3.000', false], ['i2', '4.500', false], ['i3', '5.000', true]]);
+      expect(menu.menu.currency).toBe('KWD');
+
+      const start = async (intentId: string, basket?: Record<string, unknown>) => {
+        mockUser.current = null;
+        const response = await publicStart(request(`/api/pay/${artifactId}`, { method: 'POST', body: { shownVersion: await onLink(artifactId), intentId, recoveryCode: code, ...(basket ? { basket } : {}) } }), params({ artifactId }));
+        return { status: response.status, body: await response.json() };
+      };
+      // No basket, a sold-out item, a total the buyer was not shown, or a price sent along: nothing is made
+      expect((await start('wish-none-1')).status).toBe(409);
+      expect((await start('wish-fig-2', { items: [{ id: 'i3', qty: 1 }], total: 5000 })).body.code).toBe('sold_out');
+      expect((await start('wish-low-3', { items: [{ id: 'i1', qty: 1 }], total: 1 })).body.code).toBe('price_changed');
+      expect((await start('wish-bad-4', { items: [{ id: 'i1', qty: 1, amountMinor: 1 }], total: 1 })).status).toBe(400);
+      expect(await prisma.appPageOrder.count({ where: { jobId } })).toBe(0);
+
+      const made = await start('wish-two-5', { items: [{ id: 'i1', qty: 1 }, { id: 'i2', qty: 2 }], total: 12000, note: 'Leave it at reception', contact: 'maya@example.test' });
+      expect(made.status).toBe(200);
+      expect(made.body).toMatchObject({ amount: '12.000', currency: 'KWD' });
+      expect((await settle(made.body.orderId))?.status).toBe('paid');
+      const { body } = await list(jobId);
+      expect(body.test.orders[0]).toMatchObject({ state: 'paid', amount: '12.000', lines: [{ name: 'Cedar', qty: 1 }, { name: 'Sea salt', qty: 2 }], note: 'Leave it at reception', contact: 'maya@example.test' });
+      expect(body.page.items.map((item: { soldOut: boolean }) => item.soldOut)).toEqual([false, false, true]);
+      // Restore finds it, though the page has no one amount
+      mockUser.current = null;
+      const back = await (await publicStart(request(`/api/pay/${artifactId}`, { method: 'POST', body: { restore: true, recoveryCode: code } }), params({ artifactId }))).json();
+      expect(back).toMatchObject({ status: 'paid', orderId: made.body.orderId });
     });
 
     it('shows a refund only when the service’s own record of that order says so, and looks again only after a while', async () => {

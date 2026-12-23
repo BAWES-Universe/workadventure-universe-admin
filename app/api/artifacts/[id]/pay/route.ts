@@ -2,9 +2,10 @@ import { z } from 'zod';
 import { artifactRoute, viewerSchema } from '@/lib/artifact-http';
 import { requireMayOpen } from '@/lib/artifact-service';
 import { ArtifactError } from '@/lib/artifacts';
-import { askKeysOf, buyerKeysOf, checkPurchase, INTENT_ID, orderForArtifact, pageTakesPayments, restorePurchase, startCheckout } from '@/lib/app-direct/pay';
+import { askKeysOf, buyerKeysOf, checkPurchase, INTENT_ID, orderForArtifact, pageMenu, pageTakesPayments, restorePurchase, startCheckout } from '@/lib/app-direct/pay';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { CONTACT_CHARS, leaveContact, NOTE_CHARS } from '@/lib/app-direct/sales';
+import { basketSchema } from '@/lib/app-direct/basket';
 
 export const runtime = 'nodejs';
 
@@ -28,6 +29,8 @@ const schema = z
     shownVersion: z.number().int().positive().optional(),
     /** A buyer who has paid tells the seller how to reach them (item 46). Only the page's owner ever sees it. */
     reach: z.object({ contact: z.string().max(CONTACT_CHARS), note: z.string().max(NOTE_CHARS).optional() }).strict().optional(),
+    /** With a start, on a page with items: what the buyer picked and the total they were shown. */
+    basket: basketSchema.optional(),
   })
   .strict();
 
@@ -84,11 +87,16 @@ export const POST = artifactRoute('POST /api/artifacts/:id/pay', 'game', schema,
     if (!view) throw new ArtifactError('not_found', 404, 'No such order.');
     return { ...view, buyer };
   }
-  if (!body.start) return { enabled: await pageTakesPayments(params.id) };
+  if (!body.start) {
+    const menu = await pageMenu(params.id);
+    return { enabled: await pageTakesPayments(params.id), ...(menu ? { menu } : {}) };
+  }
   if (body.intentId && !buyerKey) throw new ArtifactError('buyer_required', 400, 'Say who is asking.');
   const visitor = person.signedIn ? `game:${person.identifier}` : `game-guest:${person.name ?? ''}:${body.viewer.chat?.ref ?? ''}`;
-  const outcome = await startCheckout({ artifactId: params.id, visitor, intentId: body.intentId, buyerKey: body.intentId ? buyerKey : null, alsoBuyerKeys, seesLatest, shownVersion: body.shownVersion ?? null });
+  const outcome = await startCheckout({ artifactId: params.id, visitor, intentId: body.intentId, buyerKey: body.intentId ? buyerKey : null, alsoBuyerKeys, seesLatest, shownVersion: body.shownVersion ?? null, basket: body.basket });
   if (outcome.status === 'ok') return { orderId: outcome.orderId, checkoutUrl: outcome.checkoutUrl, amount: outcome.amount, currency: outcome.currency, app: outcome.app, reused: outcome.reused, buyer };
+  if (outcome.status === 'sold_out') throw new ArtifactError('sold_out', 409, 'One of these is sold out now.');
+  if (outcome.status === 'price_changed') throw new ArtifactError('price_changed', 409, 'The prices changed. Look at the order again.');
   if (outcome.status === 'limit') throw new ArtifactError('limit', 429, 'Too many tries for now.');
   // This viewer is shown an older published version than the one the owner set these terms on: a definite answer, nothing was made
   if (outcome.status === 'not_published') throw new ArtifactError('not_published', 409, 'This page isn’t taking payments right now. Try again later.');

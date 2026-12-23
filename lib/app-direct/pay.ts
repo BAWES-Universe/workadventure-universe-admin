@@ -10,11 +10,13 @@ import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-dir
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
+import { basketLines, cleanWords, CONTACT_CHARS, itemsOf, LARGEST_MINOR, linesOf, linesStand, newItems, NOTE_CHARS, type OrderLine, type PageItem, type Picked } from '@/lib/app-direct/items';
 
 /**
- * Payments for pages (game #2044, step 3). A page the owner asked a Brick to make can ask for one fixed amount, through an app of theirs
- * whose definition has a payment contract. What holds on every path:
- *  - the amount and currency are the JOB's, frozen when the owner asked for it; the page and the visitor send neither;
+ * Payments for pages (game #2044, step 3). A page the owner asked a Brick to make can ask for one fixed amount, or sell a few items at
+ * fixed prices, through an app of theirs whose definition has a payment contract. What holds on every path:
+ *  - the amount and currency are the JOB's, frozen when the owner asked for it; the page and the visitor send neither. With items, the
+ *    buyer picks how many of each and Orbit adds the total up from the job's own prices;
  *  - the order is written on our side BEFORE the service is asked, and its id is the service's idempotency key and order reference, so a
  *    retry or a lost answer reconciles instead of making a second payment;
  *  - the buyer is only ever sent to a host the definition names for checkouts (never the host the key goes to);
@@ -27,9 +29,6 @@ const EXPONENTS: Record<string, number> = {
   JPY: 0, KRW: 0, VND: 0,
   USD: 2, EUR: 2, GBP: 2, AED: 2, SAR: 2, QAR: 2, EGP: 2, CAD: 2, AUD: 2, CHF: 2, INR: 2, TRY: 2, SGD: 2, HKD: 2, NZD: 2, SEK: 2, NOK: 2, DKK: 2, PLN: 2, MYR: 2,
 };
-
-/** The most a single order can be, in the currency's smallest units: well inside a 32-bit number. */
-const LARGEST_MINOR = 2_000_000_000;
 
 export const currencyExponent = (currency: unknown): number | null => (typeof currency === 'string' && Object.hasOwn(EXPONENTS, currency.toUpperCase()) ? EXPONENTS[currency.toUpperCase()] : null);
 
@@ -139,9 +138,21 @@ export interface JobView {
   description: string | null;
   status: 'active' | 'stopped';
   active: boolean;
+  /** Only for a page with items; `amount` is then its cheapest price, which no checkout takes by itself. */
+  items?: ItemView[];
 }
 
-const jobView = (job: { id: string; artifactId: string; connectionId: string; amountMinor: number; currency: string; description: string | null; status: string }, app: string): JobView => ({
+export interface ItemView {
+  id: string;
+  name: string;
+  amount: string;
+  amountMinor: number;
+  soldOut: boolean;
+}
+
+const itemViews = (items: PageItem[], currency: string): ItemView[] => items.map((item) => ({ ...item, amount: minorToText(item.amountMinor, currency) }));
+
+const jobView = (job: { id: string; artifactId: string; connectionId: string; amountMinor: number; currency: string; description: string | null; status: string; items?: Prisma.JsonValue }, app: string): JobView => ({
   id: job.id,
   artifactId: job.artifactId,
   connectionId: job.connectionId,
@@ -153,6 +164,7 @@ const jobView = (job: { id: string; artifactId: string; connectionId: string; am
   description: job.description,
   status: job.status === 'stopped' ? 'stopped' : 'active',
   active: job.status !== 'stopped',
+  ...(itemsOf(job.items) ? { items: itemViews(itemsOf(job.items)!, job.currency) } : {}),
 });
 
 export type CreateJobOutcome =
@@ -197,7 +209,9 @@ export interface CreateJob {
   requesterKey?: string;
   forOwner?: boolean;
   artifactId: string;
-  amount: unknown;
+  /** One price; or `items`, never both. */
+  amount?: unknown;
+  items?: { name: string; amount: unknown }[];
   currency: string;
   description?: string | null;
 }
@@ -222,7 +236,13 @@ export async function createPageJob(input: CreateJob): Promise<CreateJobOutcome>
   if (artifact.kind !== 'app' && artifact.kind !== 'page') return { status: 'bad_terms', message: 'Only a page that runs can take a payment' };
   const currency = String(input.currency ?? '').trim().toUpperCase();
   if (currencyExponent(currency) === null) return { status: 'bad_terms', message: 'That currency is not supported for payments yet' };
-  const amountMinor = amountToMinor(input.amount, currency);
+  if (input.items !== undefined && input.amount !== undefined) return { status: 'bad_terms', message: 'Give one amount, or items with their own prices, not both' };
+  const existing = await prisma.appPageJob.findUnique({ where: { artifactId: artifact.id }, select: { id: true, currency: true, items: true } });
+  const items = input.items === undefined ? null : newItems(input.items, itemsOf(existing?.items), (amount) => amountToMinor(amount, currency));
+  if (items && !Array.isArray(items)) return { status: 'bad_terms', message: items.message };
+  // With items there is no one amount to charge: the job holds its cheapest price (the column is always positive), and a checkout of a page
+  // with items only ever takes the total of what was picked
+  const amountMinor = items ? Math.min(...items.map((item) => item.amountMinor)) : amountToMinor(input.amount, currency);
   if (amountMinor === null) return { status: 'bad_terms', message: 'The amount must be more than zero, with no more decimals than the currency has' };
   const description = input.description ? fitWords(input.description.replace(/[\u0000-\u001f\u007f]/g, ' '), 200) : null;
   // A service that insists on a description, or only takes some currencies, says so now, to the one setting this up, instead of every
@@ -234,8 +254,7 @@ export async function createPageJob(input: CreateJob): Promise<CreateJobOutcome>
     const currencyField = made.params.find((param) => param.name === definition.payment?.create.currency);
     if (currencyField?.oneOf && !currencyField.oneOf.some((allowed) => allowed.toUpperCase() === currency)) return { status: 'bad_terms', message: `This payment service takes only ${currencyField.oneOf.join(', ')}` };
   }
-  const data = { ownerId: connection.ownerId, connectionId: connection.id, definitionHash: connection.definitionHash as string, artifactVersion: artifact.latestVersion, amountMinor, currency, description, madeByBot: row.bot.name.slice(0, 255), status: 'active', stoppedAt: null };
-  const existing = await prisma.appPageJob.findUnique({ where: { artifactId: artifact.id }, select: { id: true } });
+  const data = { ownerId: connection.ownerId, connectionId: connection.id, definitionHash: connection.definitionHash as string, artifactVersion: artifact.latestVersion, amountMinor, currency, items: items ? (items as unknown as Prisma.InputJsonValue) : Prisma.DbNull, description, madeByBot: row.bot.name.slice(0, 255), status: 'active', stoppedAt: null };
   const job = await prisma.appPageJob.upsert({ where: { artifactId: artifact.id }, create: { artifactId: artifact.id, ...data }, update: data });
   return { status: 'ok', job: jobView(job, connection.name), replaced: !!existing, waitsForPublish: waitsForPublish(job.artifactVersion, artifact.publishedVersion) };
 }
@@ -354,7 +373,21 @@ export type CheckoutOutcome =
   | { status: 'not_published' }
   /** The page the buyer has open shows an older version than the one these terms were set on, and a newer one is published: nothing was made; opening it again shows the terms. */
   | { status: 'page_changed' }
+  /** A page with items: one of them is sold out now, or the total is not the one the buyer was shown. Nothing was made. */
+  | { status: 'sold_out' }
+  | { status: 'price_changed' }
   | { status: 'limit' };
+
+/**
+ * What a buyer of a page with items picked, as the host that drew the list sends it. `total` is the sum the buyer was shown, in the
+ * currency's smallest units: it can only ever stop a checkout (prices changed since), never set what is charged.
+ */
+export interface Basket {
+  items: Picked[];
+  total: number;
+  note?: string;
+  contact?: string;
+}
 
 export interface StartCheckout {
   artifactId: string;
@@ -381,6 +414,8 @@ export interface StartCheckout {
    * it already made does not need it. It can only ever refuse a checkout, never allow one Orbit would refuse.
    */
   shownVersion: number | null;
+  /** Only for a page with items. */
+  basket?: Basket;
 }
 
 const HOUR = 3_600_000;
@@ -510,6 +545,20 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
       tx.appPageOrder.count({ where: { jobId: terms.job.id, visitorHash: hash, createdAt: { gte: since } } }),
       tx.appPageOrder.count({ where: { createdAt: { gte: since } } }),
     ]);
+    // What is charged is what the locked job holds: its one amount, or the picked items at its own prices
+    const menu = itemsOf(terms.job.items);
+    let amountMinor = terms.job.amountMinor;
+    let lines: OrderLine[] | null = null;
+    if (menu) {
+      if (!input.basket) return 'gone' as const;
+      const picked = basketLines(menu, input.basket.items);
+      if (picked === 'bad') return 'gone' as const;
+      if (picked === 'sold_out') return 'sold_out' as const;
+      if (picked.total !== input.basket.total) return 'price_changed' as const;
+      amountMinor = picked.total;
+      lines = picked.lines;
+    } else if (input.basket) return 'price_changed' as const;
+    if (amountMinor <= 0 || amountMinor > LARGEST_MINOR) return 'gone' as const;
     if (visitor >= limits.checkoutsPerVisitor || page >= limits.checkoutsPerPage || mine >= limits.checkoutsPerOwner || platform >= limits.keyCallsPlatform) return 'limit' as const;
     const made = await tx.appPageOrder.create({
       data: {
@@ -518,8 +567,11 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
         connectionId: terms.connection.id,
         artifactId: terms.job.artifactId,
         definitionHash: terms.job.definitionHash,
-        amountMinor: terms.job.amountMinor,
+        amountMinor,
         currency: terms.job.currency,
+        ...(lines ? { items: lines as unknown as Prisma.InputJsonValue } : {}),
+        note: cleanWords(input.basket?.note, NOTE_CHARS),
+        contact: cleanWords(input.basket?.contact, CONTACT_CHARS),
         mode: terms.connection.keyMode,
         status: 'creating',
         visitorHash: hash,
@@ -534,7 +586,7 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
   });
   if (started === 'gone') return { status: 'unavailable' };
   if (started === 'not_published' || started === 'page_changed') return { status: started };
-  if (started === 'limit') return { status: 'limit' };
+  if (started === 'limit' || started === 'sold_out' || started === 'price_changed') return { status: started };
   if (!('order' in started)) return carryOn(started.again, limits, { resume: true, wait: true }, deps);
   const { order, connection, definition, payment } = started;
   return runStart(order, { connection, definition, payment, origin }, { checkedAt: null }, deps);
@@ -704,7 +756,9 @@ async function carryOn(orderId: string, limits: Awaited<ReturnType<typeof getBri
     // The offer is the one the wish was made for: a price or currency the owner has changed since is a different offer, never started under
     // the old terms (the order is closed, and a new tap makes a new one at the new price). What is sent is what the order itself kept.
     if (terms.connection.id !== order.connectionId || terms.job.definitionHash !== order.definitionHash || terms.connection.keyMode !== order.mode) return fail('resume_terms_changed');
-    if (terms.job.amountMinor !== order.amountMinor || terms.job.currency !== order.currency) return fail('resume_offer_changed');
+    const lines = linesOf(order.items);
+    const stands = lines ? linesStand(itemsOf(terms.job.items), lines) : terms.job.amountMinor === order.amountMinor;
+    if (!stands || terms.job.currency !== order.currency) return fail('resume_offer_changed');
     return runStart(order, { connection: terms.connection, definition: terms.definition, payment: terms.payment, origin }, { checkedAt: tookAt }, deps);
   }
   return maybeMade;
@@ -1178,6 +1232,23 @@ export async function pageTakesPayments(artifactId: string): Promise<boolean> {
   return job?.status === 'active';
 }
 
+/** What a page with items sells, as anyone who may open it is shown; `seller` is the owner's name, when they have one that is a name. */
+export interface Menu {
+  currency: string;
+  exponent: number;
+  seller: string | null;
+  items: ItemView[];
+}
+
+export async function pageMenu(artifactId: string): Promise<Menu | null> {
+  const job = await prisma.appPageJob.findUnique({ where: { artifactId }, select: { status: true, currency: true, items: true, owner: { select: { name: true } } } });
+  const items = job?.status === 'active' ? itemsOf(job.items) : null;
+  if (!job || !items) return null;
+  // Never an address: an account named after its email is shown with no name at all
+  const name = cleanWords(job.owner.name, 60);
+  return { currency: job.currency, exponent: currencyExponent(job.currency) ?? 2, seller: name && !name.includes('@') ? name : null, items: itemViews(items, job.currency) };
+}
+
 // ---- Getting back to a purchase -----------------------------------------------------------------------------------
 
 /**
@@ -1271,8 +1342,9 @@ export async function restorePurchase(input: { artifactId: string; buyerKeys: st
   const limits = await getBrickLimits();
   const now = new Date();
   const due = new Date(now.getTime() - limits.paymentCheckSeconds * 1000);
-  const offer = await prisma.appPageJob.findUnique({ where: { artifactId: input.artifactId }, select: { amountMinor: true, currency: true } });
-  const forOffer = offer ? { amountMinor: offer.amountMinor, currency: offer.currency } : {};
+  const offer = await prisma.appPageJob.findUnique({ where: { artifactId: input.artifactId }, select: { amountMinor: true, currency: true, items: true } });
+  // A page with items has no one amount to match: any of the buyer's orders there in its currency is for what it sells
+  const forOffer = offer ? (itemsOf(offer.items) ? { currency: offer.currency } : { amountMinor: offer.amountMinor, currency: offer.currency }) : {};
   // The orders for what this page sells NOW are asked about first (the ones asked about longest ago first), so older orders at an old price, however many are still unresolved, can never use up every look
   // of a restore and leave the current offer's order handed back unchecked. What is left of the restore's looks goes to the older ones, which are also asked about in the background and by Check payment
   const ofBuyer = { artifactId: input.artifactId, buyerKey: { in: input.buyerKeys } };

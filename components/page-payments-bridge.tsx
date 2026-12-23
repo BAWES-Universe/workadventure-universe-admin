@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { BuyerContactForm } from '@/components/buyer-contact-form';
+import { OrderCheck } from '@/components/order-check';
 import { createPagePaymentsHost, NO_PAY_LINE, type PagePaymentsHost, type PayLine } from '@/lib/page-payments-host';
 import { describeLine, PAY_WORDS, type PayAction } from '@/components/page-payments-words';
 
@@ -72,6 +73,7 @@ export function PagePaymentsBridge({ artifactId, version }: { artifactId: string
   // Only a line that offers the copy (a purchase made in this browser) can show the link a failed copy leaves to select: a purchase found through
   // someone's receipt link is "back", and this browser's own link would not bring it back
   const failed = !!line.receipt && copyFailed === line.receipt && !!view?.actions.some((action) => action.kind === 'copy');
+  if (line.basket) return <OrderCheck basket={line.basket} onBack={() => host.current?.cancelBasket()} onPay={(note, contact) => host.current?.confirmBasket(note, contact)} />;
   if (!view) return null;
 
   const press = (action: PayAction) => {

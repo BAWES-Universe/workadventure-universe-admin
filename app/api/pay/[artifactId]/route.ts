@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { askKeysOf, buyerKeysOf, checkPurchase, INTENT_ID, isOpenByLink, orderForArtifact, pageTakesPayments, restorePurchase, startCheckout } from '@/lib/app-direct/pay';
+import { askKeysOf, buyerKeysOf, checkPurchase, INTENT_ID, isOpenByLink, orderForArtifact, pageMenu, pageTakesPayments, restorePurchase, startCheckout } from '@/lib/app-direct/pay';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed } from '@/lib/me-route';
 import { CONTACT_CHARS, leaveContact, NOTE_CHARS } from '@/lib/app-direct/sales';
+import { basketSchema } from '@/lib/app-direct/basket';
 
 export const runtime = 'nodejs';
 
@@ -29,7 +30,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const { artifactId } = await params;
   if (!meOriginAllowed(request) || !(await isOpenByLink(artifactId))) return respond({ error: 'Not found' }, 404);
   const order = request.nextUrl.searchParams.get('order');
-  if (!order) return respond({ enabled: await pageTakesPayments(artifactId) });
+  if (!order) {
+    const menu = await pageMenu(artifactId);
+    return respond({ enabled: await pageTakesPayments(artifactId), ...(menu ? { menu } : {}) });
+  }
   // Who is signed in now: an order made under an account is told only to that account (see `orderForArtifact`)
   const session = await getSessionUser(request).catch(() => null);
   const view = await orderForArtifact(order, artifactId, {}, { accountId: session?.id ?? null });
@@ -50,6 +54,8 @@ const bodySchema = z.object({
   shownVersion: z.number().int().positive().optional(),
   /** A buyer who has paid tells the seller how to reach them (item 46). Only the page's owner ever sees it. */
   reach: z.object({ contact: z.string().max(CONTACT_CHARS), note: z.string().max(NOTE_CHARS).optional() }).optional(),
+  /** With a start, on a page with items: what the buyer picked and the total they were shown. */
+  basket: basketSchema.optional(),
 });
 
 /**
@@ -103,8 +109,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return view ? respond({ ...view, buyer }) : respond({ error: 'Not found' }, 404);
   }
   if (body.intentId && !buyerKey) return respond({ error: 'Say who is asking', code: 'buyer_required' }, 400);
-  const outcome = await startCheckout({ artifactId, visitor: visitorOf(request), intentId: body.intentId, buyerKey: body.intentId ? buyerKey : null, alsoBuyerKeys: buyerKeys.slice(1), shownVersion: body.shownVersion ?? null });
+  const outcome = await startCheckout({ artifactId, visitor: visitorOf(request), intentId: body.intentId, buyerKey: body.intentId ? buyerKey : null, alsoBuyerKeys: buyerKeys.slice(1), shownVersion: body.shownVersion ?? null, basket: body.basket });
   if (outcome.status === 'ok') return respond({ orderId: outcome.orderId, checkoutUrl: outcome.checkoutUrl, amount: outcome.amount, currency: outcome.currency, app: outcome.app, reused: outcome.reused, buyer });
+  if (outcome.status === 'sold_out') return respond({ error: 'One of these is sold out now', code: 'sold_out' }, 409);
+  if (outcome.status === 'price_changed') return respond({ error: 'The prices changed. Look at the order again', code: 'price_changed' }, 409);
   if (outcome.status === 'limit') return respond({ error: 'Too many tries for now', code: 'limit' }, 429);
   // The link shows an older published version than the one the owner set these terms on: a definite answer, nothing was made. The words
   // never say a newer version exists (game #2115): only the owner is told why (their Brick, when they set the terms)

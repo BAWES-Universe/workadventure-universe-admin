@@ -1872,6 +1872,8 @@ model AppPageJob {
   amountMinor    Int      @map("amount_minor")
   currency       String   @db.VarChar(3)
   description    String?  @db.VarChar(200)
+  // A few items instead of one amount (item 46): [{ id, name, amountMinor, soldOut }]. `amountMinor` above is the cheapest of them then
+  items          Json?
   // The Brick that was asked (kept as a name only: the job belongs to the owner, not to the Brick)
   madeByBot      String?  @map("made_by_bot") @db.VarChar(255)
   status         String   @default("active") @db.VarChar(10)   // active | stopped
@@ -1931,6 +1933,9 @@ model AppPageOrder {
   reconciled     Boolean  @default(false)
   // When the next look is due for an order in that long wait (null: due now). Kept on the order so a restart never loses the schedule.
   nextLookAt     DateTime? @map("next_look_at")
+
+  // What was bought from a page with items: [{ id, name, qty, unitMinor }], at the prices of that moment
+  items        Json?
 
   // The seller's and the buyer's own marks on a sale (item 46). `sentAt`: the seller marked it as sent. `refundedAt`: the payment service's
   // own record showed money given back (never set by hand). `note` and `contact`: what the buyer chose to tell the seller, seen by the
