@@ -45,19 +45,23 @@ export function visitSettings(behaviorConfig: unknown): VisitSettings {
   return { homeInstructions: stored?.homeInstructions === true, orders: stored?.orders === 'walker' ? 'walker' : 'nobody' };
 }
 
-/** What a host is shown and says yes to: the words written for the place and the two settings. */
+/** What a host is shown and says yes to: the name and look it walks in with, the words written for the place and the two settings. */
 export interface VisitContent extends VisitSettings {
+  name: string;
+  look: string | null;
   text: string;
 }
 
 /** A short name for one version of that content, sent with a host's yes so it is never given to words they have not read. */
 export function visitVersion(content: VisitContent): string {
-  return createHash('sha256').update(JSON.stringify([content.text, content.homeInstructions, content.orders])).digest('base64url').slice(0, 16);
+  return createHash('sha256').update(JSON.stringify([content.name, content.look, content.text, content.homeInstructions, content.orders])).digest('base64url').slice(0, 16);
 }
 
-/** Whether a change brings something a yes did not cover: new words, home instructions too, or someone to take orders from. */
+/** Whether a change brings something a yes did not cover: another name or look, new words, home instructions too, or someone to take orders from. */
 export function widensVisit(before: VisitContent, after: VisitContent): boolean {
   return (
+    after.name !== before.name ||
+    after.look !== before.look ||
     (after.text !== '' && after.text !== before.text) ||
     (after.homeInstructions && !before.homeInstructions) ||
     (after.orders === 'walker' && before.orders !== 'walker')

@@ -100,6 +100,7 @@ model User {
   botFiles         BotFile[]         @relation("BotFileOwner")
   visitsAsked    RoomVisitPermit[] @relation("RoomVisitAsked")
   visitsAnswered RoomVisitPermit[] @relation("RoomVisitAnswered")
+  visitAsksSent  RoomVisitAsk[]
 
   @@map("users")
 }
@@ -1217,6 +1218,18 @@ model RoomVisitPermit {
   @@id([botId, worldId])
   @@index([worldId, state])
   @@map("room_visit_permits")
+}
+
+// One ask sent to a world's hosts, counted against the asker's daily Limit (lib/room-brick-visit.ts countAsk).
+model RoomVisitAsk {
+  id      String   @id @default(uuid())
+  userId  String   @map("user_id")
+  askedAt DateTime @map("asked_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, askedAt])
+  @@map("room_visit_asks")
 }
 
 // Someone who met a Brick that was visiting or standing in a place, and may keep writing to it after the visit is over (game

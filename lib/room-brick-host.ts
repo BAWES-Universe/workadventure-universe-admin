@@ -2,8 +2,8 @@ import { prisma } from '@/lib/db';
 import { canManageBots } from '@/lib/bot-permissions';
 import { mayReadRoomBots } from '@/lib/bot-room-access';
 import { placeOfRoomUrl, visitEndsAfterMs, type Place } from '@/lib/brick-visit';
-import { addNotice, clearNoticesEverywhere } from '@/lib/notices';
-import { holdHome, mayTakeOut, ROOM_BRICK_SELECT, visitSettings, visitVersion, type VisitSettings } from '@/lib/room-brick-stands';
+import { addNotice, clearNoticesEverywhere, reopenNotices } from '@/lib/notices';
+import { holdHome, mayTakeOut, ROOM_BRICK_SELECT, visitSettings, visitVersion, type VisitContent, type VisitSettings } from '@/lib/room-brick-stands';
 
 /**
  * The visited side of a room's Brick visiting another place (lib/room-brick-visit.ts). A world says yes before such a
@@ -38,20 +38,18 @@ export async function worldLabel(worldId: string): Promise<string> {
   return world.name === world.universe.name ? world.name : `${world.name} (${world.universe.name})`;
 }
 
-/** Tell the hosts that a Brick asks to visit. Best effort: the question is also in their Bricks list. */
+/**
+ * Tell the hosts that a Brick asks to visit. Best effort: the question is also in their Bricks list. `askedAt` names the
+ * ask: given again (taken back, then asked again the same day), the notice each host already has waits once more and no
+ * second one is sent.
+ */
 export async function askToVisit(ask: { recordId: string; worldId: string; roomId: string; askedById: string; name: string; askedAt: Date }): Promise<void> {
   const [asker, ids, label] = await Promise.all([prisma.user.findUnique({ where: { id: ask.askedById }, select: { name: true } }), hostsOf(ask.roomId), worldLabel(ask.worldId)]);
-  await Promise.all(
-    ids.map((userId) =>
-      addNotice({
-        userId,
-        kind: NOTICE_KIND,
-        dedupeKey: `${asksOf(ask.recordId, ask.worldId)}${ask.askedAt.getTime()}`,
-        title: `${ask.name} asks to visit ${label}`,
-        body: `${asker?.name?.trim() || 'Someone'} would like to bring ${ask.name}. Open Bricks in that world to say yes or no.`,
-      }).catch(() => false),
-    ),
-  );
+  const dedupeKey = `${asksOf(ask.recordId, ask.worldId)}${ask.askedAt.getTime()}`;
+  const title = `${ask.name} asks to visit ${label}`;
+  const body = `${asker?.name?.trim() || 'Someone'} would like to bring ${ask.name}. Open Bricks in that world to say yes or no.`;
+  await reopenNotices(NOTICE_KIND, dedupeKey, ids, { title, body }).catch(() => undefined);
+  await Promise.all(ids.map((userId) => addNotice({ userId, kind: NOTICE_KIND, dedupeKey, title, body }).catch(() => false)));
 }
 
 /** The ask to this world is settled: it stops waiting for everyone who was told, hosts who have since left included. */
@@ -105,6 +103,14 @@ const HOSTED_SELECT = {
 
 type HostedRow = { id: string; name: string; characterTextureId: string | null; chatInstructions: string | null; behaviorConfig: unknown; visitOf: { room: { world: { universe: { name: string } } } | null } | null };
 
+/** What a host is shown of a visiting record, as the content a yes is given to. */
+export const contentOf = (bot: { name: string; characterTextureId: string | null; chatInstructions: string | null; behaviorConfig: unknown }): VisitContent => ({
+  name: bot.name,
+  look: bot.characterTextureId,
+  text: bot.chatInstructions ?? '',
+  ...visitSettings(bot.behaviorConfig),
+});
+
 const hosted = (bot: HostedRow, by: string | null): HostedBrick => {
   const text = bot.chatInstructions ?? '';
   const settings = visitSettings(bot.behaviorConfig);
@@ -116,7 +122,7 @@ const hosted = (bot: HostedRow, by: string | null): HostedBrick => {
     by,
     text,
     settings,
-    version: visitVersion({ text, ...settings }),
+    version: visitVersion(contentOf(bot)),
   };
 };
 
@@ -167,11 +173,11 @@ export async function answerVisit(userId: string, recordId: string, roomUrl: str
   if (yes && before.state === 'asked' && !(before.askedById && home.enabled && (await mayTakeOut(before.askedById, home)))) return 'changed';
   const done = await prisma.$transaction(async (tx) => {
     if (!(await holdHome(tx, home.id))) return 'not_found' as const;
-    const permit = await tx.roomVisitPermit.findUnique({ where: key, select: { state: true, askedById: true, bot: { select: { name: true, chatInstructions: true, behaviorConfig: true } } } });
+    const permit = await tx.roomVisitPermit.findUnique({ where: key, select: { state: true, askedById: true, bot: { select: { name: true, characterTextureId: true, chatInstructions: true, behaviorConfig: true } } } });
     if (!permit) return 'not_found' as const;
     if (yes) {
       if (permit.state === 'yes') return 'ok' as const;
-      if (permit.state !== 'asked' || version !== visitVersion({ text: permit.bot.chatInstructions ?? '', ...visitSettings(permit.bot.behaviorConfig) })) return 'changed' as const;
+      if (permit.state !== 'asked' || version !== visitVersion(contentOf(permit.bot))) return 'changed' as const;
       await tx.roomVisitPermit.update({ where: key, data: { state: 'yes', answeredById: userId, answeredAt: now } });
       return { was: 'asked', gone: false, askedById: permit.askedById, name: permit.bot.name };
     }

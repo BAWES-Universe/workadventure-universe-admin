@@ -75,6 +75,14 @@ export async function clearNoticesEverywhere(kind: string, dedupePrefix: string)
   });
 }
 
+/** Puts a notice these people already have back among the waiting ones, with what it says now. Nothing new is sent. */
+export async function reopenNotices(kind: string, dedupeKey: string, userIds: string[], said: { title: string; body: string }): Promise<void> {
+  await prisma.userNotice.updateMany({
+    where: { kind, dedupeKey, userId: { in: userIds } },
+    data: { dismissedAt: null, title: said.title.slice(0, 200), body: said.body.slice(0, 1000) },
+  });
+}
+
 /**
  * Hides the open "moved / now replies" notices that name this one bot, once a save has changed what it runs on: they said
  * where it was, and that is no longer true. A notice naming several bots has no single bot to match and stays until dismissed.

@@ -2,9 +2,9 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { mayReadRoomBots } from '@/lib/bot-room-access';
 import { canManageBots } from '@/lib/bot-permissions';
-import { askToVisit, clearAsks, tellAsker, worldLabel } from '@/lib/room-brick-host';
+import { askToVisit, clearAsks, contentOf, tellAsker, worldLabel } from '@/lib/room-brick-host';
 import { placeOfRoomId, placeOfRoomUrl, visitEndsAfterMs, type Place } from '@/lib/brick-visit';
-import { holdHome, mayTakeOut, ROOM_BRICK_SELECT, visitSettings, widensVisit, type VisitSettings } from '@/lib/room-brick-stands';
+import { holdHome, mayTakeOut, ROOM_BRICK_SELECT, visitSettings, widensVisit, type VisitContent, type VisitSettings } from '@/lib/room-brick-stands';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 
@@ -196,10 +196,37 @@ async function writeRecord(
   });
 }
 
+/** What of a visiting record a yes was given to. */
+const SHOWN_SELECT = { name: true, characterTextureId: true, chatInstructions: true, behaviorConfig: true } as const;
+
+/**
+ * The record now brings something a yes may not have covered: every world that said yes is asked again (but `speaksFor`,
+ * the one the person writing speaks for), and the Brick goes home from them until they say yes. Returns those worlds.
+ */
+async function askAgain(tx: Prisma.TransactionClient, recordId: string, before: VisitContent, after: VisitContent, userId: string, speaksFor: string | null, now: Date): Promise<string[]> {
+  if (!widensVisit(before, after)) return [];
+  const yes = await tx.roomVisitPermit.findMany({ where: { botId: recordId, state: 'yes', ...(speaksFor ? { worldId: { not: speaksFor } } : {}) }, select: { worldId: true } });
+  const worlds = yes.map((permit) => permit.worldId);
+  if (worlds.length === 0) return [];
+  await tx.roomVisitPermit.updateMany({ where: { botId: recordId, worldId: { in: worlds } }, data: { state: 'asked', askedById: userId, askedAt: now, answeredById: null, answeredAt: null } });
+  // Its visit there is over, so nothing offers it as still walking about when it is not on the map
+  await tx.brickVisit.deleteMany({ where: { botId: recordId, room: { worldId: { in: worlds } } } });
+  return worlds;
+}
+
+/** Tell the hosts of each world asked again. */
+async function tellAskedAgain(worldIds: string[], recordId: string, userId: string, name: string, now: Date): Promise<void> {
+  for (const worldId of worldIds) {
+    const room = await prisma.room.findFirst({ where: { worldId }, select: { id: true }, orderBy: { id: 'asc' } });
+    if (room) await askToVisit({ recordId, worldId, roomId: room.id, askedById: userId, name, askedAt: now });
+  }
+}
+
 /**
  * What it may tell people in this place, and the settings of its visit there (those not named stay). Saving it never takes it
- * anywhere. A world that had said yes is asked again when this brings something that yes did not cover (`asked`), unless the
- * one saving speaks for that world: nothing a host has not seen is said there.
+ * anywhere. A world that had said yes is asked again when this brings something that yes did not cover, unless the one saving
+ * speaks for that world (`asked`: the world the person is in was asked again). Its home instructions, where they travel, are
+ * read as they are at home: a host is told that they come and is not shown them.
  */
 export async function saveVisitText(
   homeId: string,
@@ -215,31 +242,37 @@ export async function saveVisitText(
   if (!place) return { ok: false, reason: 'no_place' };
   if (!place.takesVisits) return { ok: false, reason: 'not_taken', place: place.name };
   if (await isHomeUniverse(home.roomId, place.universeId)) return { ok: false, reason: 'at_home' };
-  const hosts = await canManageBots(userId, place.roomId);
+  const worldId = place.room.world.id;
+  const speaksFor = (await canManageBots(userId, place.roomId)) ? worldId : null;
   const words = text.trim();
   const kept = await prisma.$transaction(async (tx) => {
     if (!(await holdHome(tx, homeId))) return null;
-    const before = await tx.bot.findUnique({ where: { visitOfBotId_visitUniverseId: { visitOfBotId: homeId, visitUniverseId: place.universeId } }, select: { chatInstructions: true, behaviorConfig: true } });
+    const before = await tx.bot.findUnique({ where: { visitOfBotId_visitUniverseId: { visitOfBotId: homeId, visitUniverseId: place.universeId } }, select: SHOWN_SELECT });
     const next = { ...visitSettings(before?.behaviorConfig), ...settings };
     const record = await writeRecord(tx, home, place, userId, { text: words, settings: next });
-    let again: string[] = [];
-    if (before && widensVisit({ text: before.chatInstructions ?? '', ...visitSettings(before.behaviorConfig) }, { text: words, ...next })) {
-      const yes = await tx.roomVisitPermit.findMany({ where: { botId: record.id, state: 'yes', ...(hosts ? { worldId: { not: place.room.world.id } } : {}) }, select: { worldId: true } });
-      again = yes.map((permit) => permit.worldId);
-      if (again.length > 0) await tx.roomVisitPermit.updateMany({ where: { botId: record.id, worldId: { in: again } }, data: { state: 'asked', askedById: userId, askedAt: now, answeredById: null, answeredAt: null } });
-    }
+    const again = before ? await askAgain(tx, record.id, contentOf(before), { name: home.name, look: home.characterTextureId, text: words, ...next }, userId, speaksFor, now) : [];
     return { next, recordId: record.id, again };
   });
   if (!kept) return { ok: false, reason: 'not_found' };
-  for (const worldId of kept.again) {
-    const room = await prisma.room.findFirst({ where: { worldId }, select: { id: true }, orderBy: { id: 'asc' } });
-    if (room) await askToVisit({ recordId: kept.recordId, worldId, roomId: room.id, askedById: userId, name: home.name, askedAt: now });
-  }
-  return { ok: true, place: place.name, text: words, recordId: kept.recordId, asked: kept.again.length > 0, ...kept.next };
+  await tellAskedAgain(kept.again, kept.recordId, userId, home.name, now);
+  return { ok: true, place: place.name, text: words, recordId: kept.recordId, asked: kept.again.includes(worldId), ...kept.next };
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
+
+/**
+ * Counts one ask sent to hosts against the person's Limit for 24 hours; false when they have none left. Kept apart from
+ * the worlds' answers, so asking the same place again, or deleting a Brick, gives nothing back.
+ */
+async function countAsk(tx: Prisma.TransactionClient, userId: string, perDay: number, now: Date): Promise<boolean> {
+  // The person's asks take turns, so the day's count holds however many are sent at once
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`visit-ask:${userId}`}))`;
+  await tx.roomVisitAsk.deleteMany({ where: { userId, askedAt: { lte: new Date(now.getTime() - DAY_MS) } } });
+  if ((await tx.roomVisitAsk.count({ where: { userId } })) >= perDay) return false;
+  await tx.roomVisitAsk.create({ data: { userId, askedAt: now } });
+  return true;
+}
 
 /**
  * Take a room bot along, to the room the person is in. Refused when it is not theirs to take (said as not found), is off,
@@ -273,9 +306,12 @@ export async function startRoomBrickVisit(homeId: string, userId: string, roomUr
   const worldId = place.room.world.id;
   const limits = await getBrickLimits();
   const waitMs = limits.visitAskWaitHours * HOUR_MS;
+  // An ask whose asker has since lost their say over the Brick waits for nobody: this person asks in their place
+  const waiting = await prisma.roomVisitPermit.findFirst({ where: { worldId, state: 'asked', bot: { visitOfBotId: homeId, visitUniverseId: place.universeId } }, select: { askedById: true } });
+  const stale = !!waiting && !(waiting.askedById && (await mayTakeOut(waiting.askedById, home)));
   type Done =
-    | { kind: 'visiting'; recordId: string; answered: string | null }
-    | { kind: 'asked'; recordId: string; tell: boolean }
+    | { kind: 'visiting'; recordId: string; answered: string | null; again: string[] }
+    | { kind: 'asked'; recordId: string; tellAt: Date | null; again: string[] }
     | { kind: 'out' | 'not_found' }
     | { kind: 'wait'; retryAt: Date }
     | { kind: 'too_many' };
@@ -288,30 +324,27 @@ export async function startRoomBrickVisit(homeId: string, userId: string, roomUr
         // Someone who took it between the look above and this lock keeps it
         const taken = await tx.brickVisit.findFirst({ where: { userId: { notIn: [userId, ...lost] }, seenAt: { gte: since }, bot: { visitOfBotId: homeId } }, select: { userId: true } });
         if (taken) return { kind: 'out' };
+        const before = await tx.bot.findUnique({ where: { visitOfBotId_visitUniverseId: { visitOfBotId: homeId, visitUniverseId: place.universeId } }, select: SHOWN_SELECT });
         const record = await writeRecord(tx, home, place, userId);
+        // Bringing it copies its name and look as they are now: a world that said yes to others is asked again
+        const again = before ? await askAgain(tx, record.id, contentOf(before), { ...contentOf(before), name: home.name, look: home.characterTextureId }, userId, hosts ? worldId : null, now) : [];
         const key = { botId_worldId: { botId: record.id, worldId } };
         const permit = await tx.roomVisitPermit.findUnique({ where: key, select: { state: true, askedById: true, askedAt: true, answeredAt: true } });
         let answered: string | null = null;
         if (permit?.state !== 'yes') {
           if (!hosts) {
             // One question at a time: asked again while it waits, the host is not told twice
-            if (permit?.state === 'asked') return { kind: 'asked', recordId: record.id, tell: false };
+            if (permit?.state === 'asked' && !(stale && permit.askedById === waiting!.askedById)) return { kind: 'asked', recordId: record.id, tellAt: null, again };
             if ((permit?.state === 'no' || permit?.state === 'home') && permit.answeredAt && now.getTime() - permit.answeredAt.getTime() < waitMs) {
               return { kind: 'wait', retryAt: new Date(permit.answeredAt.getTime() + waitMs) };
             }
-            // Asked, withdrawn and asked again within the wait: it waits again, quietly
-            const quiet = permit?.state === 'gone' && now.getTime() - permit.askedAt.getTime() < waitMs;
-            if (!quiet) {
-              // The person's asks take turns, so the day's count holds however many are sent at once
-              await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`visit-ask:${userId}`}))`;
-              const today = await tx.roomVisitPermit.count({
-                where: { askedById: userId, askedAt: { gt: new Date(now.getTime() - DAY_MS) }, OR: [{ answeredById: null }, { answeredById: { not: userId } }], NOT: { botId: record.id, worldId } },
-              });
-              if (today >= limits.visitAsksPerDay) return { kind: 'too_many' };
-            }
-            const asked = { state: 'asked', askedById: userId, askedAt: quiet ? permit!.askedAt : now, answeredById: null, answeredAt: null };
+            // Taken back and asked again the same day: the question the hosts already have waits again, and counts once
+            const reopened = permit?.state === 'gone' && now.getTime() - permit.askedAt.getTime() < DAY_MS;
+            const askedAt = reopened ? permit!.askedAt : now;
+            if (!reopened && !(await countAsk(tx, userId, limits.visitAsksPerDay, now))) return { kind: 'too_many' };
+            const asked = { state: 'asked', askedById: userId, askedAt, answeredById: null, answeredAt: null };
             await tx.roomVisitPermit.upsert({ where: key, create: { botId: record.id, worldId, ...asked }, update: asked });
-            return { kind: 'asked', recordId: record.id, tell: !quiet };
+            return { kind: 'asked', recordId: record.id, tellAt: askedAt, again };
           }
           answered = permit?.state === 'asked' && permit.askedById !== userId ? permit.askedById : null;
           const yes = { state: 'yes', askedById: userId, answeredById: userId, answeredAt: now };
@@ -319,15 +352,18 @@ export async function startRoomBrickVisit(homeId: string, userId: string, roomUr
         }
         await tx.brickVisit.deleteMany({ where: { OR: [{ userId }, { bot: { visitOfBotId: homeId } }] } });
         await tx.brickVisit.create({ data: { userId, botId: record.id, roomId: place.roomId, startedAt: now, seenAt: now } });
-        return { kind: 'visiting', recordId: record.id, answered };
+        return { kind: 'visiting', recordId: record.id, answered, again };
       });
       break;
     } catch (error) {
       if (attempt >= 2 || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
     }
   }
+  if (done.kind === 'asked' || done.kind === 'visiting') await tellAskedAgain(done.again.filter((id) => id !== worldId), done.recordId, userId, home.name, now);
   if (done.kind === 'asked') {
-    if (done.tell) await askToVisit({ recordId: done.recordId, worldId, roomId: place.roomId, askedById: userId, name: home.name, askedAt: now });
+    // Asked again just now because of its name or look: its hosts are told of that too
+    const tellAt = done.again.includes(worldId) ? now : done.tellAt;
+    if (tellAt) await askToVisit({ recordId: done.recordId, worldId, roomId: place.roomId, askedById: userId, name: home.name, askedAt: tellAt });
     return { ok: true, state: 'asked', place: place.name, recordId: done.recordId };
   }
   if (done.kind === 'visiting') {
@@ -357,7 +393,7 @@ export async function withdrawVisitAsk(homeId: string, userId: string, roomUrl: 
   if (!record) return true;
   await prisma.$transaction(async (tx) => {
     if (!(await holdHome(tx, homeId))) return;
-    // It still counts as an ask sent (`answeredById` stays empty), so taking it back is no way round the day's Limit
+    // The ask stays counted (countAsk), so taking it back is no way round the day's Limit
     await tx.roomVisitPermit.updateMany({ where: { botId: record.id, worldId, state: 'asked' }, data: { state: 'gone', answeredById: null, answeredAt: now } });
   });
   await clearAsks(record.id, worldId);

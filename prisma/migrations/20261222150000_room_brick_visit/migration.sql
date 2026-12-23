@@ -33,6 +33,28 @@ ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_world_id_fke
 ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_asked_by_id_fkey" FOREIGN KEY ("asked_by_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_answered_by_id_fkey" FOREIGN KEY ("answered_by_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 
+-- One row for each ask sent to hosts, for the day's Limit (lib/room-brick-visit.ts countAsk); older ones are removed as
+-- the person asks again.
+CREATE TABLE "room_visit_asks" (
+  "id" TEXT NOT NULL,
+  "user_id" TEXT NOT NULL,
+  "asked_at" TIMESTAMP(3) NOT NULL,
+  CONSTRAINT "room_visit_asks_pkey" PRIMARY KEY ("id")
+);
+CREATE INDEX "room_visit_asks_user_id_asked_at_idx" ON "room_visit_asks"("user_id", "asked_at");
+ALTER TABLE "room_visit_asks" ADD CONSTRAINT "room_visit_asks_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- A visiting record's owner is the visited universe's owner: when the universe changes hands, by any path, so does it.
+CREATE FUNCTION "room_brick_visit_owner"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE "bots" SET "owner_id" = NEW."owner_id" WHERE "visit_universe_id" = NEW."id";
+  RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER "universes_visit_record_owner" AFTER UPDATE OF "owner_id" ON "universes"
+  FOR EACH ROW WHEN (OLD."owner_id" IS DISTINCT FROM NEW."owner_id") EXECUTE FUNCTION "room_brick_visit_owner"();
+
 -- A record goes with its home bot, room, world or universe by cascade, and may still be standing on a map as it does. In the
 -- same transaction as that delete: take the lock a purge takes (lib/brick-purge-lock.ts, so a save that is under way finishes
 -- first), leave the marker a purged Brick leaves (nothing a bot server holds for it is written back), and remove what was kept
