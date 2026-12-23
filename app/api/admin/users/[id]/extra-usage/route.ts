@@ -76,6 +76,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (key.length > 255) return NextResponse.json({ error: 'grantKey is too long' }, { status: 400 });
   const { settlement } = body;
   try {
+    // Read before the transaction, so it never waits on a second connection while holding one
+    const repliesBase = amount.noLimit ? 1 : await repliesPerWindowFor(id, (await getUniverseAiReplyLimits()).signedIn, new Date());
     // One key is settled one at a time, from before anything about time is judged to the end: a try that got no answer and is sent
     // again waits for the first to finish, then finds what it saved. So "was it saved?" always has an answer before a new grant is
     // given, and a key that was saved answers as saved even when the end date has passed since. The write is made in the same
@@ -115,8 +117,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         await answerRequests(id, key, answeredAt, askedUntil, 'computer', tx);
         // Extra usage also raises their reply window (lib/reply-limits.ts), so it answers an ask for more replies too. Not for
         // someone whose exception gives them none: twice none is still none, and their ask keeps waiting
-        const replies = amount.noLimit ? 1 : await repliesPerWindowFor(id, (await getUniverseAiReplyLimits()).signedIn, now);
-        if (replies > 0) await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
+        if (repliesBase > 0) await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
         return result;
       },
       { timeout: 30_000, maxWait: 10_000 },

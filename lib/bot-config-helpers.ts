@@ -240,6 +240,8 @@ export function transformBrickToServerFormat(
     maxReplyTokens: bot.maxReplyTokens ?? null,
     maxSteps: bot.maxSteps ?? null,
     companionTextureId: null,
+    // Before this is ever true: live talk has no "who is asking", so a teammate on a shared Brick would be heard and answered on
+    // the holder's voice key. Recorded notes already handle it (lib/voice-note-hearing.ts, forTeammate)
     voiceEnabled: false,
   };
 }

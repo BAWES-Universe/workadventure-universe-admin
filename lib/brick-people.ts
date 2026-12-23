@@ -124,6 +124,19 @@ export async function activeMember(botId: string, userId: string | null | undefi
   return { part: row.part as BrickPart };
 }
 
+/**
+ * The Bricks this person holds that other people are in. Nothing in Orbit deletes an account today; whatever does must call this
+ * first and refuse while it returns any: the holder hands each one on (or deletes it) first, as with an organization on GitHub.
+ * Deleting the account row would otherwise take the whole team's Brick with it (`bots.owner_id` cascades).
+ */
+export async function sharedBricksToHandOn(userId: string, db: Db = prisma): Promise<{ id: string; name: string }[]> {
+  return db.bot.findMany({
+    where: { ownerId: userId, roomId: null, deletedAt: null, OR: [{ members: { some: { state: 'joined' } } }, { teams: { some: {} } }] },
+    select: { id: true, name: true },
+    orderBy: { createdAt: 'asc' },
+  });
+}
+
 /** Whether this person was in this Brick and no longer is: their own chat stays theirs to read, and says so. */
 export async function wasMember(botId: string, userId: string): Promise<boolean> {
   const row = await prisma.brickMember.findUnique({ where: { botId_userId: { botId, userId } }, select: { state: true, joinedAt: true } });

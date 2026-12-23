@@ -200,6 +200,11 @@ run('sharing a Brick as a template, in a real database', () => {
       const response = await look(brickId);
       expect(response.status).toBe(422);
       expect((await response.json()).error).toBe('Instructions can be at most 4,000 characters');
+      // The maker's own page still shows what they would share
+      await prisma.bot.update({ where: { id: brickId }, data: { chatInstructions: 'Short' } });
+      await share(brickId);
+      await prisma.bot.update({ where: { id: brickId }, data: { chatInstructions: 'x'.repeat(4001) } });
+      expect((await group(brickId)).latest.instructions).toHaveLength(4001);
     });
 
     it('shares nothing unless the token is the look just read: a changed Brick gets 409 and the new look', async () => {

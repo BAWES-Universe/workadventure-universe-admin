@@ -6,7 +6,7 @@ import { checkSpeechCap } from '@/lib/speech-cap';
 import { lockSpeech, speechReserved, SPEECH_LOCK, NOTE_START_MS } from '@/lib/speech-reserved';
 import { getVoiceLimits } from '@/lib/voice-limits';
 import { VOICE_RANGES, savedVoiceKeyLimits } from '@/lib/voice-limit-values';
-import { checkReplyAllowance, type ReplyAllowance, type ReplySlot } from '@/lib/reply-limits';
+import { checkReplyAllowance, closeRepliesAsk, type ReplyAllowance, type ReplySlot } from '@/lib/reply-limits';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { placeFor } from '@/lib/guest-brick';
 import { botHearing, universeAiHearing, type NoteHearing } from '@/lib/voice-note-hearing';
@@ -410,7 +410,10 @@ export async function reserveVoiceNote(
     });
     return { ok: true, turn: view(turn), replay: false };
   }, SPEECH_LOCK);
-  return reserved === AGAIN ? reserveVoiceNote(input, now, true) : reserved;
+  if (reserved === AGAIN) return reserveVoiceNote(input, now, true);
+  // Only a note that got its reply slot shows they are being answered again
+  if (reserved.ok && replySource !== null && replySource !== 'own-key' && personKey.startsWith('person:')) await closeRepliesAsk(personKey.slice('person:'.length), now);
+  return reserved;
 }
 
 /** Gives back a reservation that was never used: its seconds stop counting, on the bot's day too. */

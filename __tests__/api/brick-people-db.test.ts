@@ -33,6 +33,7 @@ import {
   leaveBrick,
   peopleView,
   removePerson,
+  sharedBricksToHandOn,
   removeTeam,
   sharedWithMe,
 } from '@/lib/brick-people';
@@ -125,13 +126,19 @@ run('a Brick a team shares, in a real database', () => {
 
       // The bot server asks as for the holder ("own-key"); the teammate's note is still Universe AI's, on their allowance
       const note = () => reserveVoiceNote({ scope: 'bot', botId, userId: omar.uuid, isGuest: false, clientTurnId: randomUUID(), contentHash: randomUUID(), seconds: 5, adapters: ['soniox'], source: 'own-key' });
+      // Their ask for more is over once a note of theirs is taken
+      await askForMore(omar.id, new Date(), 'replies');
       const first = await note();
       expect(first).toEqual(expect.objectContaining({ ok: true }));
+      expect(await openRequestFor(omar.id, 'replies')).toBeNull();
       expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId } })).toMatchObject({ payer: 'universe-ai', replySource: 'universe-ai', providerId: server.id });
 
       // With none of their replies left, the note is not heard at all
       await prisma.botsAiUsage.createMany({ data: Array.from({ length: 200 }, () => ({ botId, providerId: serverProviderId, talkedPersonId: omar.id, talkedUserId: omar.uuid })) });
+      await askForMore(omar.id, new Date(), 'replies');
       expect(await note()).toMatchObject({ ok: false, reason: 'reply-limit' });
+      // A refused note closes nothing
+      expect(await openRequestFor(omar.id, 'replies')).not.toBeNull();
       expect(await prisma.voiceNoteTurn.count({ where: { botId, payer: 'owner' } })).toBe(0);
     } finally {
       await prisma.botsAiUsage.deleteMany({ where: { botId } });
@@ -181,6 +188,16 @@ run('a Brick a team shares, in a real database', () => {
     // Once they are answered again, the ask is over
     expect(await checkReplyAllowance(botId, { userId: omar.uuid, isGuest: false, source: 'universe-ai' })).toEqual({ allowed: true });
     expect(await openRequestFor(omar.id, 'replies')).toBeNull();
+  });
+
+  it('names the Bricks a holder has to hand on before their account could be deleted', async () => {
+    const botId = await newBrick('Kept');
+    const ids = async () => (await sharedBricksToHandOn(sara.id)).map((brick) => brick.id);
+    expect(await ids()).not.toContain(botId);
+    await join(botId, omar, 'uses');
+    expect(await ids()).toContain(botId);
+    await removePerson(botId, sara.id, omar.uuid);
+    expect(await ids()).not.toContain(botId);
   });
 
   it('asks before it lets anyone in, and shows them who is in it first', async () => {

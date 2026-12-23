@@ -96,6 +96,13 @@ export interface ReplySlot {
   hit: { botId: string; kind: LimitKind; talkedUserId: string; windowEndsAt: Date };
 }
 
+/** An ask for more replies is over once they are answered again, whether their window reset or their number was raised. */
+export async function closeRepliesAsk(personId: string, now: Date): Promise<void> {
+  await prisma.meterRequest
+    .updateMany({ where: { personId, what: 'replies', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } })
+    .catch((error) => console.error('Error closing an answered ask for more replies:', error));
+}
+
 /**
  * May this person get one more reply from this bot now? Asked by the bot server before each reply, after it knows what
  * the reply would run on. A person the bot can't name yet (no id) is never stopped: there is nobody to count.
@@ -200,11 +207,7 @@ export async function checkReplyAllowance(
     }
     return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(team ? { team: true } : {}) };
   }
-  // An ask for more replies is over once they are answered again, whether their window reset or their number was raised
-  if (source !== 'own-key' && person.personId) {
-    await prisma.meterRequest
-      .updateMany({ where: { personId: person.personId, what: 'replies', answeredAt: null }, data: { answeredAt: now } })
-      .catch((error) => console.error('Error closing an answered ask for more replies:', error));
-  }
+  // A caller that counts again under its own lock (`collect`) closes the ask itself, once the reply is really theirs
+  if (!collect && source !== 'own-key' && person.personId) await closeRepliesAsk(person.personId, now);
   return { allowed: true };
 }
