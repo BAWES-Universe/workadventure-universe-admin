@@ -185,12 +185,31 @@ async function publishedCopies(botId: string): Promise<string[]> {
   return (await listSealed(copyPrefix(botId), Number.MAX_SAFE_INTEGER)).map((object) => object.key).sort();
 }
 
+/**
+ * Whether the one older name holds a newer copy than the newest published name: a server from before each save had its own name wrote it after that save was asked
+ * for (the two run side by side during a deploy, and only the old one runs after a roll back). It is judged by when it landed, the only time it says.
+ */
+async function legacyIsNewer(botId: string, newest: string): Promise<boolean> {
+  const legacy = await sealedInfo(legacyCopyKey(botId));
+  return !!legacy && legacy.savedAt.getTime() > Number(newest.slice(copyPrefix(botId).length).split('.')[0]);
+}
+
+/**
+ * The time on the database's clock that `at`, a time on this server's clock, stands for. Names are compared across servers, so they are all
+ * told by one clock: a server whose own runs ahead would otherwise beat every save made after it.
+ */
+async function onTheDatabaseClock(at: Date): Promise<Date> {
+  const [{ ms }] = await prisma.$queryRaw<Array<{ ms: number }>>`SELECT (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS ms`;
+  return new Date(Math.round(at.getTime() + (ms - Date.now())));
+}
+
 /** Takes away every copy but the newest. A delete the bucket will not do is left to the next save, or to the Brick's purge. */
 async function dropOlderCopies(botId: string): Promise<void> {
   const published = await publishedCopies(botId);
   if (published.length === 0) return;
   const { s3, bucket } = artifactBucket();
-  for (const key of [...published.slice(0, -1), legacyCopyKey(botId)]) {
+  const legacy = (await legacyIsNewer(botId, published[published.length - 1])) ? [] : [legacyCopyKey(botId)];
+  for (const key of [...published.slice(0, -1), ...legacy]) {
     await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), bounded()).catch(() => undefined);
   }
 }
@@ -213,7 +232,7 @@ export async function storeSavedCopy(botId: string, archive: ReadableStream<Uint
       throw new Error('The Brick was deleted while its files were being saved');
     }
     // Published only while this save is still the live one: inside its window, with its row still there (a purge that settled it deleted it)
-    const key = copyKey(botId, askedAt);
+    const key = copyKey(botId, await onTheDatabaseClock(askedAt));
     await storeSealed(key, stagingKey(botId, randomUUID()), archive, () => (settled = true), async () => Date.now() < expiresAt.getTime() && (await prisma.savedCopyWrite.count({ where: { id: write.id } })) === 1);
     // A Brick purged while this save was running: the purge wrote its marker before it deleted anything in the bucket, so a marker seen now (after
     // the copy) means the delete either already ran and missed this copy, or will run after it and take it. Either way this copy must not stay
@@ -355,7 +374,7 @@ export async function savedCopyOf(botId: string): Promise<SavedCopyInfo | null> 
   // Looked at twice before it is called gone: a save that finishes between the list and the look takes away the name that was found
   for (let look = 0; look < 2; look++) {
     const newest = (await publishedCopies(botId)).pop();
-    const info = await sealedInfo(newest ?? legacyCopyKey(botId));
+    const info = await sealedInfo(newest && !(await legacyIsNewer(botId, newest)) ? newest : legacyCopyKey(botId));
     if (info) return info;
   }
   return null;

@@ -3,6 +3,10 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { Readable } from 'node:stream';
 
 const stored = new Map<string, Buffer>();
+// When the bucket says an object was written, where a test sets it
+const writtenAt = new Map<string, Date>();
+// The database's clock, where a test holds it apart from this server's
+let databaseNow: number | null = null;
 // The signal each copy into place was sent with (a copy that is not bounded could land after the row that names it was taken)
 const copySignals: Array<AbortSignal | undefined> = [];
 const deleteSignals: Array<AbortSignal | undefined> = [];
@@ -20,6 +24,7 @@ let copyTimesOut = false;
 let failGet: false | 'unavailable' | 'bucket' = false;
 jest.mock('@/lib/db', () => ({
   prisma: {
+    $queryRaw: async () => [{ ms: databaseNow ?? Date.now() }],
     brickPurge: { count: async () => (purged ? 1 : 0) },
     savedCopyWrite: {
       create: async ({ data }: { data: { botId: string; expiresAt: Date } }) => {
@@ -66,7 +71,7 @@ jest.mock('@/lib/artifact-storage', () => ({
         }
         const file = stored.get(command.input.Key);
         if (!file) throw Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } });
-        return { ContentLength: file.length, LastModified: new Date('2026-11-14T12:00:00Z') };
+        return { ContentLength: file.length, LastModified: writtenAt.get(command.input.Key) ?? new Date('2026-11-14T12:00:00Z') };
       },
     },
   }),
@@ -104,6 +109,8 @@ beforeAll(() => {
 });
 beforeEach(() => {
   stored.clear();
+  writtenAt.clear();
+  databaseNow = null;
   copySignals.length = 0;
   deleteSignals.length = 0;
   getSignals.length = 0;
@@ -359,6 +366,56 @@ describe('the saved copy of a Brick computer’s files', () => {
     expect(stored.has(legacyCopyKey('bot-1'))).toBe(false);
     expect(stored.has(legacyCopyKey('bot-10'))).toBe(true);
     expect((await savedCopyOf('bot-1'))?.bytes).toBe(archive.length);
+  });
+
+  /** As a server from before each save had its own name writes its copy. */
+  const saveUnderTheOldName = (botId: string, bytes: number, when: Date) => {
+    stored.set(legacyCopyKey(botId), Buffer.alloc(COPY_OVERHEAD + bytes));
+    writtenAt.set(legacyCopyKey(botId), when);
+  };
+
+  it('keeps a copy an older server saved while this save was running, and reads it as the saved one', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const slow = Readable.from(
+      (async function* () {
+        await gate;
+        yield archive;
+      })(),
+    );
+    const mine = storeSavedCopy('bot-1', Readable.toWeb(slow) as unknown as ReadableStream<Uint8Array>, at(1));
+    saveUnderTheOldName('bot-1', 7, at(2));
+    release();
+    expect((await mine).bytes).toBe(7);
+    expect(stored.has(legacyCopyKey('bot-1'))).toBe(true);
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
+  });
+
+  it('reads a copy saved under the old name after a roll back, and takes it away at the next save', async () => {
+    await storeSavedCopy('bot-1', webStream(archive), at(1));
+    saveUnderTheOldName('bot-1', 7, at(3));
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
+    await storeSavedCopy('bot-1', webStream(archive), at(4));
+    expect(stored.has(legacyCopyKey('bot-1'))).toBe(false);
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(archive.length);
+  });
+
+  it('tells the names by the database’s clock, so a server whose own runs ahead does not beat the saves made after it', async () => {
+    const real = Date.now();
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      // This server is ten minutes ahead of the database
+      jest.setSystemTime(real + 10 * 60_000);
+      databaseNow = real;
+      await storeSavedCopy('bot-1', webStream(gzipSync(Buffer.from('older'))));
+      // A minute later, from a server whose clock agrees with the database
+      jest.setSystemTime(real + 60_000);
+      databaseNow = real + 60_000;
+      await storeSavedCopy('bot-1', webStream(gzipSync(Buffer.from('newer'))));
+      expect(savedText('bot-1')).toBe('newer');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('says nothing is saved for a Brick that has no copy', async () => {
