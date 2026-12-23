@@ -1699,6 +1699,8 @@ model AppConnection {
   // A ready-made app made through the adapter (source = ready_made, OFF until Khalid says): which app, and the adapter's id for this person's sign-in
   providerToolkit    String? @map("provider_toolkit") @db.VarChar(60)
   providerAccountId  String? @map("provider_account_id") @db.VarChar(255)
+  // The public address of the server that made that account (lib/app-account-removal.ts); null on rows from before it was kept
+  accountMadeBy      String? @map("account_made_by") @db.VarChar(255)
   // How it was connected when it was made: none | signIn | key | setup. The App's kind can change at the provider; what a use is priced at
   // and whether it counts toward the monthly ceiling follow how THIS connection was made. Null on older rows (the App's kind then).
   connectKind        String? @map("connect_kind") @db.VarChar(10)
@@ -1760,15 +1762,50 @@ model AppConnection {
 
 // A connected account at the App company that no connection names any more, waiting to be removed there (lib/app-account-removal.ts).
 // Written by a trigger on app_connections in the same step that lets go of it; the row goes once the company says the account is gone.
+// `madeBy` is the public address of the server that made the account (only that one removes it). `stopped` is set when it is not
+// tried again: `needs_person` (the company says the request is wrong) or `other_server`.
 model AppAccountRemoval {
-  providerAccountId String   @id @map("provider_account_id") @db.VarChar(255)
-  attempts          Int      @default(0)
-  nextTryAt         DateTime @default(now()) @map("next_try_at")
-  lastError         String?  @map("last_error") @db.VarChar(200)
-  createdAt         DateTime @default(now()) @map("created_at")
+  providerAccountId String    @id @map("provider_account_id") @db.VarChar(255)
+  madeBy            String?   @map("made_by") @db.VarChar(255)
+  attempts          Int       @default(0)
+  nextTryAt         DateTime  @default(now()) @map("next_try_at")
+  lastError         String?   @map("last_error") @db.VarChar(200)
+  stopped           String?   @db.VarChar(20)
+  reportedAt        DateTime? @map("reported_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
 
   @@index([nextTryAt])
   @@map("app_account_removals")
+}
+
+// A connection went: the person's accounts at that App are still to be looked through for sign-ins no connection names (those made
+// inside a chat). Written by the same trigger; the row goes once they were looked through.
+model AppAccountSearch {
+  ownerId    String    @map("owner_id")
+  toolkit    String    @db.VarChar(255)
+  attempts   Int       @default(0)
+  nextTryAt  DateTime  @default(now()) @map("next_try_at")
+  lastError  String?   @map("last_error") @db.VarChar(200)
+  stopped    String?   @db.VarChar(20)
+  reportedAt DateTime? @map("reported_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  @@id([ownerId, toolkit])
+  @@index([nextTryAt])
+  @@map("app_account_searches")
+}
+
+// A time this server passed a chat's sign-in step to the App company: an account made at that moment, which no connection names, was
+// made by it.
+model AppChatSignIn {
+  id      String   @id @default(uuid())
+  ownerId String   @map("owner_id")
+  toolkit String   @db.VarChar(255)
+  madeBy  String   @map("made_by") @db.VarChar(255)
+  at      DateTime @default(now())
+
+  @@index([ownerId, toolkit])
+  @@map("app_chat_sign_ins")
 }
 
 // A key for one GitHub repository (Brick permission card, mock approved 7 Dec 2026): a token the person made on GitHub for just this

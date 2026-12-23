@@ -7,7 +7,7 @@ import { connectableForPerson } from '@/lib/provider-apps/directory';
 import { providerDetail } from '@/lib/provider-apps/detail';
 import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
-import { queueAccountRemoval, removeAccountNow } from '@/lib/app-account-removal';
+import { noteChatSignIn, queueAccountRemoval, removeAccountNow, thisServer } from '@/lib/app-account-removal';
 import { getMeterSettings } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
 import { personKeyOf } from '@/lib/meter-values';
@@ -229,7 +229,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           if (existing.providerAccountId && existing.providerAccountId !== made.providerAccountId) replacedAccount = existing.providerAccountId;
           await tx.appConnection.update({
             where: { id: existing.id },
-            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
+            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, accountMadeBy: thisServer(), providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
           });
           return { status: 'done' as const, id: existing.id, created: false };
         }
@@ -272,7 +272,7 @@ async function restartIfNotSignedIn(
     const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
     await db.appConnection.update({
       where: { id: existing.id },
-      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+      data: { serverUrl: link.url, providerAccountId: null, accountMadeBy: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
     });
     return { id: existing.id, redirectUrl: null, created: false };
   }
@@ -288,7 +288,7 @@ async function restartIfNotSignedIn(
   const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
   await db.appConnection.update({
     where: { id: existing.id },
-    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, accountMadeBy: thisServer(), providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
   });
   return { id: existing.id, redirectUrl: start.redirectUrl, created: false };
 }
@@ -470,6 +470,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
     if (!written.recorded) return { status: 'already_asked' };
   }
+  if (callParams) await noteChatSignIn(input.ownerId, toolkit, toolsOfCall(callParams.name, callParams.arguments));
   try {
     const sent =
       route.provider === 'universe' && route.own
@@ -636,6 +637,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
+  await noteChatSignIn(input.ownerId, toolkit, toolsOfCall(input.tool, input.arguments));
   try {
     const request = { person: input.ownerId, tool: input.tool, arguments: input.arguments, providerAccountId: connection.providerAccountId, callId: input.callId };
     const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount });

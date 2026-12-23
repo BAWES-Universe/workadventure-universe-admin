@@ -19,7 +19,10 @@ export const db = {
   decisions: [] as Row[],
   attempts: [] as Row[],
   grants: [] as Row[],
+  /** Server ids taken off their Brick: every other id a card names is still there. */
+  removedServers: [] as string[],
   reset() {
+    this.removedServers.length = 0;
     this.bots.length = 0;
     this.users.length = 0;
     this.tools.length = 0;
@@ -152,6 +155,8 @@ export const fakePrisma: any = {
   botActionDecision: decisions,
   botActionAttempt: attempts,
   botActionGrant: grants,
+  // The one raw query: is the App's row still on the Brick (lib/bot-actions.ts holdConnectionRef)
+  $queryRaw: async (_sql: TemplateStringsArray, serverId: string) => (db.removedServers.includes(serverId) ? [] : [{ id: serverId }]),
   // No rollback here: each rule under test is one conditional update, which is what the tests check.
   $transaction: async (run: (tx: any) => Promise<unknown>) => run(fakePrisma),
 };

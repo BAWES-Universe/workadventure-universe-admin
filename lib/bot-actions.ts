@@ -219,6 +219,15 @@ async function closeOpenCards(db: Db, where: Prisma.BotActionRequestWhereInput, 
 /** How many times the cards still open are read again after some of them moved while they were being closed. */
 const CLOSE_TRIES = 4;
 
+/** Whether the Brick still has the App's row a card names, holding it against removal until the transaction ends. */
+async function holdConnectionRef(tx: Db, botId: string, connectionRef: string): Promise<boolean> {
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "bot_mcp_servers" WHERE "id" = ${connectionRef} AND "bot_id" = ${botId} FOR SHARE`;
+  return rows.length > 0;
+}
+
+/** In a card's digest once its words are cleared: the digest of what was written is not kept either, and nothing matches this. */
+export const FORGOTTEN_DIGEST = '';
+
 /* --------------------------------- creating --------------------------------- */
 
 export const createRequestSchema = z
@@ -272,14 +281,15 @@ export async function createRequest(
   const existing = await prisma.botActionRequest.findUnique({ where: { botId_proposalKey: { botId, proposalKey: input.proposalKey } }, include: { attempts: true } });
   const again = (row: NonNullable<typeof existing>) => {
     // The same card: what is asked, by whom, in which conversation, under which heading and policy, and what may be remembered
+    // A card whose words were cleared is what it was saved as: there is nothing left to compare them with
     const same =
-      row.argumentsDigest === digest &&
+      (row.argumentsDigest === digest || row.argumentsDigest === FORGOTTEN_DIGEST) &&
       row.requesterKey === input.requesterKey &&
       row.conversationKey === input.conversationKey &&
       row.heading === input.heading &&
       row.toolFingerprint === input.toolFingerprint &&
       row.policyRevision === input.policyRevision &&
-      canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null) &&
+      (row.argumentsDigest === FORGOTTEN_DIGEST || canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null)) &&
       row.coversWorkflows === (input.coversWorkflows === true);
     if (!same) {
       throw new BotActionError(409, 'proposal_key_reused', 'That key was used for a different action');
@@ -327,24 +337,31 @@ export async function createRequest(
   }
 
   try {
-    const row = await prisma.botActionRequest.create({
-      data: {
-        botId,
-        proposalKey: input.proposalKey,
-        requesterKey: input.requesterKey,
-        conversationKey: input.conversationKey,
-        connectionRef,
-        toolName: input.toolName,
-        heading: input.heading,
-        toolFingerprint: input.toolFingerprint,
-        policyRevision: input.policyRevision,
-        arguments: encryptApiKey(encoded),
-        argumentsDigest: digest,
-        rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
-        coversWorkflows: input.coversWorkflows === true,
-        reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
-      },
-      include: { attempts: true },
+    const row = await prisma.$transaction(async (tx) => {
+      // The App's row on this Brick is held while the card is saved: a removal or disconnect either ends this card with the others,
+      // or has already finished, and then no card (and none of its words) is saved for it
+      if (connectionRef && !(await holdConnectionRef(tx, botId, connectionRef))) {
+        throw new BotActionError(409, 'connection_gone', 'That App is no longer on this Brick');
+      }
+      return tx.botActionRequest.create({
+        data: {
+          botId,
+          proposalKey: input.proposalKey,
+          requesterKey: input.requesterKey,
+          conversationKey: input.conversationKey,
+          connectionRef,
+          toolName: input.toolName,
+          heading: input.heading,
+          toolFingerprint: input.toolFingerprint,
+          policyRevision: input.policyRevision,
+          arguments: encryptApiKey(encoded),
+          argumentsDigest: digest,
+          rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
+          coversWorkflows: input.coversWorkflows === true,
+          reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
+        },
+        include: { attempts: true },
+      });
     });
     return { action: toView(row), created: true };
   } catch (error) {
@@ -617,7 +634,8 @@ export const finishSchema = z
  *
  *   succeeded  a valid response confirms it            → done
  *   failed     a response confirms it did not happen   → failed (never replayed on its own)
- *   notSent    proven not to have been dispatched      → approved again, while it is still inside its start window
+ *   notSent    proven not to have been dispatched      → approved again, while it is still inside its start window and the
+ *                                                        App is still on the Brick (else closed as revoked)
  *   uncertain  delivery or effect cannot be established → couldn't confirm; never claimed again by itself
  *
  * An HTTP status alone does not decide this; the caller's reading of the tool's own contract does.
@@ -635,6 +653,8 @@ export async function finishAttempt(
     if (row.status !== 'running' || attempt.state !== 'claimed') {
       throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
     }
+    // Held before anything is written, in the same order as a removal takes it. Gone: nothing is left to run this through
+    const appGone = input.outcome === 'notSent' && !!row.connectionRef && !(await holdConnectionRef(tx, botId, row.connectionRef));
 
     const marked = await tx.botActionAttempt.updateMany({
       where: { id: attempt.id, state: 'claimed' },
@@ -650,7 +670,9 @@ export async function finishAttempt(
           ? { status: 'failed', finishedAt: now }
           : input.outcome === 'uncertain'
             ? { status: 'couldntConfirm' }
-            : lapsed
+            : appGone
+              ? { status: 'closed', closedReason: 'revoked', finishedAt: now }
+              : lapsed
               ? { status: 'closed', closedReason: 'stale', finishedAt: now }
               : { status: 'approved' };
     if (!(await move(tx, row, ['running'], next, input.outcome === 'notSent' ? 'unsent' : 'finish', null))) {
@@ -848,19 +870,21 @@ export const ENDED_BY_APP_REMOVED = 'app_removed';
  */
 export async function endApprovalsForServers(db: Db, serverIds: string[], now: Date = new Date()): Promise<{ grants: number; requests: number }> {
   if (serverIds.length === 0) return { grants: 0, requests: 0 };
+  // Held until the removal commits: a card being saved for one of these rows either lands first (and is closed here) or is refused
+  await db.$queryRaw`SELECT "id" FROM "bot_mcp_servers" WHERE "id" = ANY(${serverIds}) FOR UPDATE`;
   const grants = await db.botActionGrant.updateMany({ where: { connectionRef: { in: serverIds }, revokedAt: null }, data: { revokedAt: now, revokedReason: ENDED_BY_APP_REMOVED } });
   return { grants: grants.count, requests: await closeOpenCards(db, { connectionRef: { in: serverIds } }, 'revoked', 'revoke', now) };
 }
 
 /**
  * An app is disconnected: its cards keep who decided what and how each ended, but no longer the words written on them (the
- * arguments: a message's text, who it was for) nor the values a remembered approval held. That includes the cards of a Brick that
+ * arguments: a message's text, who it was for, and their digest) nor the values a remembered approval held. That includes the cards of a Brick that
  * was taken off the app earlier (`appConnectionId`, kept by the database). `serverIds` are the Bricks' rows for the app now.
  */
 export async function forgetAppCardWords(db: Db, connectionId: string, serverIds: string[]): Promise<void> {
   const where: Prisma.BotActionRequestWhereInput = { OR: [{ appConnectionId: connectionId }, { connectionRef: { in: serverIds } }] };
   const cards = await db.botActionRequest.findMany({ where, select: { connectionRef: true }, distinct: ['connectionRef'] });
-  if (cards.length > 0) await db.botActionRequest.updateMany({ where, data: { arguments: encryptApiKey('{}'), rememberScope: Prisma.DbNull } });
+  if (cards.length > 0) await db.botActionRequest.updateMany({ where, data: { arguments: encryptApiKey('{}'), argumentsDigest: FORGOTTEN_DIGEST, rememberScope: Prisma.DbNull } });
   const refs = [...serverIds, ...cards.flatMap((card) => (card.connectionRef ? [card.connectionRef] : []))];
   await db.botActionGrant.updateMany({ where: { connectionRef: { in: refs } }, data: { scope: { fixed: {}, varies: [] } } });
 }

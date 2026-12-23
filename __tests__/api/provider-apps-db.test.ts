@@ -83,7 +83,7 @@ let sara = '';
 let omar = '';
 let boss = '';
 let saraBrick = '';
-const envBefore = { service: process.env.BOT_SERVICE_TOKEN, key: process.env.ENCRYPTION_KEY };
+const envBefore = { service: process.env.BOT_SERVICE_TOKEN, key: process.env.ENCRYPTION_KEY, address: process.env.NEXT_PUBLIC_API_URL };
 const keyOf = (item: unknown) => (item as { slug: string }).slug;
 // What the provider sends, and what Orbit keeps of it (the provider's own App about itself is not one for people)
 const everything = sample as unknown[];
@@ -125,6 +125,8 @@ run('every App the provider lists, in a real database', () => {
   beforeAll(async () => {
     settingsBefore = (await prisma.appSetting.findMany({ where: { key: { in: SHARED_SETTINGS } } })).map((row) => ({ key: row.key, value: row.value as Prisma.InputJsonValue, updatedById: row.updatedById }));
     process.env.BOT_SERVICE_TOKEN = SERVICE_TOKEN;
+    // A server removes only the accounts it made, so it has to know its own address
+    process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example';
     process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
     const person = (name: string, email?: string) => prisma.user.create({ data: { uuid: `${name}-${tag}`, email: email ?? `${name}-${tag}@example.test`, name } });
     sara = (await person('sara')).id;
@@ -157,6 +159,7 @@ run('every App the provider lists, in a real database', () => {
   afterAll(async () => {
     if (envBefore.service === undefined) delete process.env.BOT_SERVICE_TOKEN; else process.env.BOT_SERVICE_TOKEN = envBefore.service;
     if (envBefore.key === undefined) delete process.env.ENCRYPTION_KEY; else process.env.ENCRYPTION_KEY = envBefore.key;
+    if (envBefore.address === undefined) delete process.env.NEXT_PUBLIC_API_URL; else process.env.NEXT_PUBLIC_API_URL = envBefore.address;
     await prisma.providerApp.deleteMany({});
     await prisma.providerAppSync.deleteMany({});
     await prisma.appSetting.deleteMany({ where: { key: { in: SHARED_SETTINGS } } });

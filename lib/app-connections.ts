@@ -8,7 +8,7 @@ import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { endApprovalsForServers, forgetAppCardWords } from '@/lib/bot-actions';
-import { removeAccountNow } from '@/lib/app-account-removal';
+import { removeAfterDisconnect, thisServer } from '@/lib/app-account-removal';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
 import { botUniverseId, recordUse } from '@/lib/app-uses';
@@ -268,6 +268,7 @@ export async function createConnection(ownerId: string, input: NewConnection, db
       requestKey: input.requestKey ?? null,
       providerToolkit: input.providerToolkit ?? null,
       providerAccountId: input.providerAccountId ?? null,
+      accountMadeBy: input.providerAccountId ? thisServer() : null,
       connectKind: input.connectKind ?? null,
     },
   });
@@ -518,8 +519,8 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
 
 /**
  * "Disconnect": the app is taken away from every Brick at once. The connection and every grant of it are deleted, every approval
- * for them ends, and the words on their approval cards are cleared. A ready-made app's stored sign-in is removed at the App company
- * too (lib/app-account-removal.ts tries again until it is). Nothing the person has inside the app is touched. False when it is not
+ * for them ends, and the words on their approval cards are cleared. A ready-made app's stored sign-in, and any the person made at it
+ * inside a chat, are removed at the App company too, each by the server that made it (lib/app-account-removal.ts). Nothing the person has inside the app is touched. False when it is not
  * theirs.
  */
 export async function disconnect(ownerId: string, connectionId: string): Promise<boolean> {
@@ -552,8 +553,8 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
   // Best effort, after everything above: the app takes the sign-in back when it said where (never throws)
   if (connection.source === 'github') await revokeGitHub(connection);
   else await revokeAtApp(connection);
-  // Written down by the database with the delete above, so it is tried again if the company cannot be reached now
-  if (providerAccountId) await removeAccountNow(providerAccountId);
+  // Both were written down by the database with the delete above, so they are tried again if the company cannot be reached now
+  if (connection.source === 'ready_made') await removeAfterDisconnect(ownerId, connection.providerToolkit, providerAccountId);
   return true;
 }
 
