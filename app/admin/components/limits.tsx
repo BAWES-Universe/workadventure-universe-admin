@@ -652,6 +652,19 @@ export function brickLimits(values: BrickLimits): Limit[] {
       ],
     },
     {
+      id: 'guideWaitSeconds',
+      label: 'Seconds a Brick waits for someone it is guiding',
+      hint: 'When a Brick takes someone somewhere and they fall behind, it stops and waits this long. Then it says it is heading back and offers them the way.',
+      unit: 'seconds',
+      value: values.guideWaitSeconds,
+      recommended: recommended.guideWaitSeconds,
+      options: [
+        { value: 15, label: '15 seconds', meaning: 'Heads back quickly.' },
+        { value: 30, label: '30 seconds', meaning: 'Time to catch up.' },
+        { value: 60, label: '1 minute', meaning: 'Waits out a short distraction.' },
+      ],
+    },
+    {
       id: 'metExpiresDays',
       label: 'Days someone who only met a Brick can still start a message to it',
       hint: 'Meeting a Brick, in a place it visits or lives in, lets a person message it afterwards, wherever it is. Once they have written to it, that stays until its owner or a host changes it, whatever this says.',
