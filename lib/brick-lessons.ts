@@ -63,7 +63,8 @@ export async function setLessonsBy(botId: string, by: LessonsBy): Promise<void> 
 /** The owner's yes. A test already running or a lesson already kept is left as it is. */
 export async function learn(botId: string, lessonId: string): Promise<boolean> {
   if (!lessonById(lessonId)) return false;
-  const fresh = { status: 'wanted', before: null, after: null, attempts: 0, claimedUntil: null, toldAt: null };
+  // `createdAt` names this taking of the lesson, so its result is its own message
+  const fresh = { status: 'wanted', before: null, after: null, attempts: 0, claimedUntil: null, toldAt: null, createdAt: new Date() };
   const row = await prisma.brickLesson.upsert({
     where: { botId_lessonId: { botId, lessonId } },
     create: { botId, lessonId, ...fresh },
@@ -136,6 +137,8 @@ export interface LessonTell {
   botId: string;
   lessonId: string;
   matrixUserId: string;
+  /** Names this taking of the lesson, so the same result is never said twice and a new one always is. */
+  key: number;
   title: Words;
   school: Words;
   status: 'kept' | 'not_kept' | 'failed';
@@ -228,7 +231,7 @@ async function claimTells(now: Date): Promise<LessonTell[]> {
       where: { botId_lessonId: { botId: row.botId, lessonId: row.lessonId } },
       data: { claimedUntil: new Date(now.getTime() + TELL_AGAIN_MS) },
     });
-    tells.push({ botId: row.botId, lessonId: row.lessonId, matrixUserId, title: lesson.title, school: SCHOOL, status: row.status as LessonTell['status'], before: row.before, after: row.after, total: lesson.questions.length });
+    tells.push({ botId: row.botId, lessonId: row.lessonId, matrixUserId, key: row.createdAt.getTime(), title: lesson.title, school: SCHOOL, status: row.status as LessonTell['status'], before: row.before, after: row.after, total: lesson.questions.length });
   }
   return tells;
 }
