@@ -77,8 +77,10 @@ export async function settleWarnings(state: BudgetState, settings: WarnSettings,
     let current = open.find((warning) => warning.item === row.item);
     const worked = factsOf(row, now);
     const facts = worked as unknown as Prisma.InputJsonValue;
-    // A new month, a new plan period or money added ends the old warning: running short again is news again
-    if (current && (periodOver(current, 'renewsAt' in row ? row : {}, now) || (current.urgentAt && toppedUp(row.outlook, settings, current.facts as unknown as WarningFacts, worked)))) {
+    // A new month, a new plan period or money added ends the old warning: running short again is news again. A first warning that is past
+    // its line also ends on added room when some use has no price, since `recovered` never closes one on such a figure
+    const unpriced = !!row.outlook.atMost || row.outlook.why === 'unpriced';
+    if (current && (periodOver(current, 'renewsAt' in row ? row : {}, now) || ((current.urgentAt || (level === null && unpriced)) && toppedUp(row.outlook, settings, current.facts as unknown as WarningFacts, worked)))) {
       await close(current.id, now);
       current = undefined;
     }

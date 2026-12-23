@@ -141,8 +141,9 @@ export async function servicesInUse(env: NodeJS.ProcessEnv = process.env): Promi
     counts.set(job, (counts.get(job) ?? 0) + 1);
     services.push({ ...made, nth: counts.get(job) });
   };
-  for (const provider of paidDeepSeek) addOther('chat_ai_other', provider.providerId, (item) => deepSeekRow(item, provider.apiKeyEncrypted as string));
+  for (const provider of paidDeepSeek) if (provider.providerId !== main?.providerId) addOther('chat_ai_other', provider.providerId, (item) => deepSeekRow(item, provider.apiKeyEncrypted as string));
   for (const voice of voices) {
+    if (voice.id === speaker?.id || voice.id === listener?.id) continue;
     const job: OtherJob = voice.speech && voice.recognition ? 'voice_other' : voice.speech ? 'speaking_other' : 'listening_other';
     addOther(job, voice.id, (item) => voiceRow(item, voice));
   }

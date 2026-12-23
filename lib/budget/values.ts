@@ -124,15 +124,16 @@ export function recovered(outlook: Outlook, settings: WarnSettings, now: Date, r
 }
 
 /**
- * Whether what is left has grown enough to end an urgent warning: money was added, a billing block was lifted or a limit was raised, and
- * there is real room above the urgent line. The next fall is then a new warning and is said again. A pace that only slowed never does this.
+ * Whether what is left has grown enough to end a warning: money was added, a billing block was lifted or a limit was raised, and there is
+ * real room above the urgent line. The next fall is then a new warning and is said again. A pace that only slowed never does this. Asked for
+ * an urgent warning, and for a first one that `recovered` cannot close because some use has no price.
  */
 export function toppedUp(outlook: Outlook, settings: WarnSettings, before: { room?: number | null; blocked?: boolean }, after: { room?: number | null; blocked?: boolean }): boolean {
   // A row that could not be read says nothing: not that a block was lifted, nor that anything was added
-  if (outlook.out || outlook.why === 'unknown' || outlook.atMost) return false;
+  if (outlook.out || outlook.why === 'unknown') return false;
   if (before.blocked && !after.blocked) return true;
   if (typeof before.room !== 'number' || typeof after.room !== 'number' || after.room <= before.room) return false;
-  return outlook.lasts !== null || (outlook.days !== null && outlook.days > settings.urgentDays + Math.max(2, Math.ceil(settings.urgentDays / 2)));
+  return outlook.lasts !== null || outlook.why === 'unpriced' || (outlook.days !== null && outlook.days > settings.urgentDays + Math.max(2, Math.ceil(settings.urgentDays / 2)));
 }
 
 // ---------- Words ----------

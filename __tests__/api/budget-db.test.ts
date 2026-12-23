@@ -479,10 +479,48 @@ run('the Budget page and its warnings', () => {
     await look(now);
     expect((await openWarnings())[0]).toContain('limit_computers');
     expect((await say(now))[0]).toContain('Computers: at most about');
-    // Nothing closes it while the unpriced use is in the window, even once the priced days look comfortable
+    // A slower pace alone never closes it while some use has no price
+    await look(at(3));
+    expect(await openWarnings()).toHaveLength(1);
+    expect(await say(at(3))).toEqual([]);
+  });
+
+  it('ends the warning when room is really added, whatever the prices, and says the next shortage', async () => {
+    await meter({ poolCeilingMicros: 30_000_000 });
+    for (let index = -8; index < 0; index++) await used('computer_time', 'computer', null, 3_000_000, at(index + 0.01));
+    await used('model_call', 'computer', 'universe-ai', null, at(-1));
+    await look(now);
+    expect(await openWarnings()).toEqual(['limit_computers:urgent']);
+    await say(now);
+    await meter({ poolCeilingMicros: 48_000_000 });
+    await look(at(0.1));
+    expect(await openWarnings()).toEqual([]);
+    await used('computer_time', 'computer', null, 18_000_000, at(0.15));
+    await look(at(0.2));
+    expect((await say(at(0.2)))[0]).toContain('Computers: at most about');
+  });
+
+  it('ends a first warning too when the limit is raised and one use has no price', async () => {
+    await meter({ poolCeilingMicros: 42_000_000 });
+    for (let index = -8; index < 0; index++) await used('computer_time', 'computer', null, 3_000_000, at(index + 0.01));
+    await used('model_call', 'computer', 'universe-ai', null, at(-1));
+    await look(now);
+    expect(await openWarnings()).toEqual(['limit_computers:soon']);
     await meter({ poolCeilingMicros: 300_000_000 });
     await look(at(0.1));
-    expect(await openWarnings()).toHaveLength(1);
+    expect(await openWarnings()).toEqual([]);
+  });
+
+  it('shows a service whose key cannot be opened once, not again as another', async () => {
+    const voice = await prisma.voiceProvider.create({ data: { name: `broken-${tag}`, adapter: 'elevenlabs', enabled: true, ownerId: null, speech: true, recognition: false, defaultSpeech: true, apiKeyEncrypted: 'not-a-key' } as never });
+    const account = await prisma.botsAiProvider.create({ data: { providerId: `broken-${tag}`, name: `broken-${tag}`, type: 'openai', endpoint: 'https://api.deepseek.com', enabled: true, ownerId: null, isDefault: true, apiKeyEncrypted: 'not-a-key' } as never });
+    try {
+      const rows = (await servicesInUse({} as NodeJS.ProcessEnv)).filter((entry) => entry.source);
+      expect(rows.map((entry) => entry.item)).toEqual(['speaking', 'chat_ai']);
+    } finally {
+      await prisma.voiceProvider.delete({ where: { id: voice.id } });
+      await prisma.botsAiProvider.delete({ where: { providerId: account.providerId } });
+    }
   });
 
   it('keeps no figure for a service billed by invoice, and calls an empty account used up', async () => {
