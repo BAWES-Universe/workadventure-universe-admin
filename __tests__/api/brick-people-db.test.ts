@@ -32,10 +32,12 @@ import {
   leaveBrick,
   peopleView,
   removePerson,
+  setMyKey,
   sharedBricksToHandOn,
   removeTeam,
   sharedWithMe,
 } from '@/lib/brick-people';
+import { listAiKeys } from '@/lib/ai-keys';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { grantToBrick } from '@/lib/app-connections';
 import { allowMet, revokeMet } from '@/lib/brick-met';
@@ -46,6 +48,8 @@ import { POST as addPeople } from '@/app/api/bricks/[id]/people/route';
 import { POST as leaveRoute } from '@/app/api/bricks/[id]/leave/route';
 import { GET as readTeamRoute, POST as changeTeamRoute } from '@/app/api/bots/[id]/team/route';
 import { botHearing } from '@/lib/voice-note-hearing';
+import { memberUsage } from '@/lib/meter-usage';
+import { POST as healthRoute } from '@/app/api/bots/[id]/ai-health/route';
 import { askForMore, openRequestFor } from '@/lib/meter-requests';
 import { checkReplyAllowance } from '@/lib/reply-limits';
 import { reserveVoiceNote } from '@/lib/voice-note-turns';
@@ -140,9 +144,23 @@ run('a Brick a team shares, in a real database', () => {
       // A refused note closes nothing
       expect(await openRequestFor(omar.id, 'replies')).not.toBeNull();
       expect(await prisma.voiceNoteTurn.count({ where: { botId, payer: 'owner' } })).toBe(0);
+
+      // On a key of their own the allowance does not count: working, or down and set to stop (the reply then rests, never "Ask for more")
+      await prisma.botsAiProvider.create({ data: { providerId: `key-omar-ears-${tag}`, name: 'Omar ears', type: 'openai', enabled: true, ownerId: omar.id, model: 'm' } });
+      await setMyKey(botId, omar.id, `key-omar-ears-${tag}`);
+      for (const down of [{}, { downSince: new Date(), healthCheckedAt: new Date(), ifDown: 'stop' }]) {
+        await prisma.botsAiProvider.update({ where: { providerId: `key-omar-ears-${tag}` }, data: down });
+        const heard = await note();
+        expect(heard).toMatchObject({ ok: true });
+        expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId }, orderBy: { createdAt: 'desc' } })).toMatchObject({ replySource: 'own-key' });
+      }
+      // Down and set to let Universe AI stand in: their allowance counts again
+      await prisma.botsAiProvider.update({ where: { providerId: `key-omar-ears-${tag}` }, data: { ifDown: 'universe-ai' } });
+      expect(await note()).toMatchObject({ ok: false, reason: 'reply-limit' });
     } finally {
       await prisma.botsAiUsage.deleteMany({ where: { botId } });
       await prisma.voiceNoteTurn.deleteMany({ where: { botId } });
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: `key-omar-ears-${tag}` } });
       await prisma.voiceProvider.deleteMany({ where: { id: { in: [server.id, hers.id] } } });
       await prisma.voiceProvider.updateMany({ where: { id: { in: defaults } }, data: { defaultRecognition: true } });
       if (meter) await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: meter.value as never } });
@@ -531,6 +549,167 @@ run('a Brick a team shares, in a real database', () => {
     }
   });
 
+  it('runs a teammate’s chats on the AI key they choose, and never moves them back to the holder’s by itself', async () => {
+    const botId = await newBrick(`Own keys ${tag}`);
+    const theirs = `key-omar-${tag}`;
+    const server = { status: 200, body: { source: 'universe-ai' } };
+    const served = () => credentialsForBot(botId, { asker: omar.uuid });
+    const listed = async () => (await peopleView(botId, omar.id)).myKey;
+    try {
+      await prisma.botsAiProvider.create({ data: { providerId: theirs, name: 'Omar key', type: 'openai', enabled: true, ownerId: omar.id, model: 'omar-model' } });
+      await prisma.bot.update({ where: { id: botId }, data: { aiProviderRef: keyId } });
+      await join(botId, omar, 'uses');
+      await prisma.brickTeam.create({ data: { botId, universeId } });
+      await prisma.aiKeyLend.create({ data: { providerId: keyId, universeId } });
+      expect(await listed()).toEqual({ chosen: null, gone: false, options: [{ id: theirs, name: 'Omar key' }] });
+      expect((await peopleView(botId, sara.id)).myKey).toBeNull();
+      expect(await served()).toMatchObject({ body: { source: 'own-key', model: 'key-model', keyOwnerId: sara.id } });
+
+      // Only a member, and only a key of their own
+      await expect(setMyKey(botId, sara.id, null)).rejects.toMatchObject({ code: 'holder' });
+      await expect(setMyKey(botId, lina.id, null)).rejects.toMatchObject({ code: 'not_found' });
+      await expect(setMyKey(botId, omar.id, keyId)).rejects.toMatchObject({ code: 'unknown_key' });
+      expect((await setMyKey(botId, omar.id, theirs)).myKey).toMatchObject({ chosen: theirs });
+      expect(await served()).toMatchObject({ status: 200, body: { source: 'own-key', model: 'omar-model', keyOwnerId: omar.id, forOthers: true, member: { part: 'uses' } } });
+      expect(await credentialsForBot(botId, { asker: sara.uuid })).toMatchObject({ body: { keyOwnerId: sara.id } });
+
+      // A key that is down does what its owner set for it: stop, or their own allowance. Never the holder's key, lent or not
+      await prisma.botsAiProvider.update({ where: { providerId: theirs }, data: { downSince: new Date(), healthCheckedAt: new Date(), ifDown: 'stop' } });
+      expect(await served()).toMatchObject({ body: { source: 'resting', keyOwnerId: omar.id } });
+      await prisma.botsAiProvider.update({ where: { providerId: theirs }, data: { ifDown: 'universe-ai' } });
+      expect(await served()).toMatchObject({ body: { source: 'universe-ai', standingInFor: theirs } });
+      await prisma.botsAiProvider.delete({ where: { providerId: theirs } });
+      expect(await served()).toMatchObject({ body: { source: 'universe-ai', standingInFor: theirs } });
+      expect(await listed()).toEqual({ chosen: theirs, gone: true, options: [] });
+      await setMyKey(botId, omar.id, null);
+      expect(await served()).toMatchObject({ body: { source: 'own-key', keyOwnerId: sara.id } });
+
+      // Removed and asked back: the choice made before does not come back
+      await prisma.botsAiProvider.create({ data: { providerId: theirs, name: 'Omar key', type: 'openai', enabled: true, ownerId: omar.id, model: 'omar-model' } });
+      await setMyKey(botId, omar.id, theirs);
+      await removeTeam(botId, sara.id, universeId);
+      await removePerson(botId, sara.id, omar.uuid);
+      expect(await served()).not.toMatchObject({ body: { keyOwnerId: omar.id } });
+      await join(botId, omar, 'uses');
+      expect(await listed()).toMatchObject({ chosen: null });
+    } finally {
+      await prisma.aiKeyLend.deleteMany({ where: { providerId: keyId } });
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: theirs } });
+    }
+    expect(await served()).toMatchObject(server);
+    // Gone again: the hourly limit on new Bricks counts the ones still there
+    await prisma.bot.delete({ where: { id: botId } });
+  });
+
+  it('shows each person their own replies on each shared Brick, by what paid for them', async () => {
+    const botId = await newBrick(`Counted ${tag}`);
+    await join(botId, omar, 'uses');
+    const row = (talkedPersonId: string, keyOwnerId: string | null, extra: Record<string, unknown> = {}) => ({ botId, providerId: serverProviderId, talkedPersonId, keyOwnerId, ...extra });
+    await prisma.botsAiUsage.createMany({
+      data: [
+        row(omar.id, null),
+        row(omar.id, null),
+        row(omar.id, sara.id),
+        row(omar.id, omar.id),
+        row(omar.id, null, { error: true }),
+        row(omar.id, null, { timestamp: new Date(Date.now() - 31 * 86_400_000) }),
+        row(sara.id, sara.id),
+        row(omar.id, null, { channel: 'task' }),
+      ],
+    });
+    const gone = `key-omar-gone-${tag}`;
+    await prisma.botsAiProvider.create({ data: { providerId: gone, name: 'Removed later', type: 'openai', enabled: true, ownerId: omar.id, model: 'm' } });
+    await prisma.botsAiUsage.create({ data: row(omar.id, omar.id, { providerId: gone }) });
+    await prisma.botsAiProvider.delete({ where: { providerId: gone } });
+    try {
+      expect((await memberUsage(omar.id)).shared).toContainEqual({ id: botId, name: `Counted ${tag}`, replies: { allowance: 2, lent: 1, own: 2 } });
+      expect((await memberUsage(sara.id)).shared).toContainEqual({ id: botId, name: `Counted ${tag}`, replies: { allowance: 0, lent: 0, own: 1 } });
+      expect((await memberUsage(lina.id)).shared?.some((one) => one.id === botId) ?? false).toBe(false);
+    } finally {
+      await prisma.botsAiUsage.deleteMany({ where: { botId } });
+      await prisma.bot.delete({ where: { id: botId } });
+    }
+  });
+
+  it('tells a teammate who ran out about their own-key Bricks only when one answers on their key now', async () => {
+    const botId = await newBrick(`Ran out ${tag}`);
+    await join(botId, omar, 'uses');
+    const mine = `key-omar-own-${tag}`;
+    const ask = () => checkReplyAllowance(botId, { userId: omar.uuid, source: 'universe-ai' });
+    try {
+      await ask();
+      await prisma.botsAiUsage.createMany({ data: Array.from({ length: 200 }, () => ({ botId, providerId: serverProviderId, talkedPersonId: omar.id, talkedUserId: omar.uuid })) });
+      const without = await ask();
+      expect(without).toMatchObject({ allowed: false, limit: 'universe-ai', team: true });
+      expect(without).not.toHaveProperty('ownKey');
+      // A key alone is not a Brick that answers on it
+      await prisma.botsAiProvider.create({ data: { providerId: mine, name: 'Unused', type: 'openai', enabled: true, ownerId: omar.id, model: 'm' } });
+      expect(await ask()).not.toHaveProperty('ownKey');
+      await setMyKey(botId, omar.id, mine);
+      expect(await ask()).toMatchObject({ allowed: false, team: true, ownKey: true });
+      // On that key they are not stopped at all
+      expect(await checkReplyAllowance(botId, { userId: omar.uuid, source: 'own-key' })).toMatchObject({ allowed: true });
+      // Down, it answers nothing
+      await prisma.botsAiProvider.update({ where: { providerId: mine }, data: { downSince: new Date() } });
+      expect(await ask()).not.toHaveProperty('ownKey');
+      // Nor does a choice on a Brick they are no longer in, though the row remembers it
+      await prisma.botsAiProvider.update({ where: { providerId: mine }, data: { downSince: null } });
+      const other = await newBrick(`Ran out other ${tag}`);
+      await join(other, omar, 'uses');
+      await setMyKey(other, omar.id, mine);
+      await setMyKey(botId, omar.id, null);
+      // (they came in through a universe the Brick is no longer shared with)
+      await prisma.brickMember.update({ where: { botId_userId: { botId: other, userId: omar.id } }, data: { universeId } });
+      expect(await ask()).not.toHaveProperty('ownKey');
+      await prisma.bot.delete({ where: { id: other } });
+    } finally {
+      await prisma.botsAiUsage.deleteMany({ where: { botId } });
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: mine } });
+      await prisma.bot.delete({ where: { id: botId } });
+    }
+  });
+
+  it('forgets the chosen key when they leave, and offers none on a Brick set to a provider of its own', async () => {
+    const botId = await newBrick(`Left ${tag}`);
+    const mine = `key-omar-left-${tag}`;
+    try {
+      await prisma.botsAiProvider.create({ data: { providerId: mine, name: 'Omar key', type: 'openai', enabled: true, ownerId: omar.id, model: 'm' } });
+      await join(botId, omar, 'uses');
+      await setMyKey(botId, omar.id, mine);
+      expect((await listAiKeys(omar.id)).find((key) => key.id === mine)?.yourChats).toEqual([`Left ${tag}`]);
+      await leaveBrick(botId, omar.id);
+      expect((await listAiKeys(omar.id)).find((key) => key.id === mine)?.yourChats).toEqual([]);
+      await join(botId, omar, 'uses');
+      expect((await peopleView(botId, omar.id)).myKey).toMatchObject({ chosen: null });
+      // A choice made before the Brick was moved to a provider of its own stops counting everywhere, not only on the page
+      await setMyKey(botId, omar.id, mine);
+      await prisma.bot.update({ where: { id: botId }, data: { aiProviderRef: serverProviderId } });
+      expect((await peopleView(botId, omar.id)).myKey).toBeNull();
+      expect((await listAiKeys(omar.id)).find((key) => key.id === mine)?.yourChats).toEqual([]);
+      expect(await credentialsForBot(botId, { asker: omar.uuid })).not.toMatchObject({ body: { keyOwnerId: omar.id } });
+      await expect(setMyKey(botId, omar.id, mine)).rejects.toMatchObject({ code: 'fixed_provider', status: 409 });
+    } finally {
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: mine } });
+      await prisma.bot.delete({ where: { id: botId } });
+    }
+  });
+
+  it('looks at images on their own key, with that key’s model that sees', async () => {
+    const botId = await newBrick(`Eyes ${tag}`);
+    const mine = `key-omar-eyes-${tag}`;
+    try {
+      await prisma.botsAiProvider.create({ data: { providerId: mine, name: 'Omar DeepSeek', type: 'openai', enabled: true, ownerId: omar.id, model: 'deepseek-v4-flash', endpoint: 'https://api.deepseek.com', apiKeyEncrypted: 'iv:tag:omar', settings: { kind: 'deepseek' } } });
+      await join(botId, omar, 'uses');
+      await setMyKey(botId, omar.id, mine);
+      const served = await credentialsForBot(botId, { asker: omar.uuid });
+      expect(served).toMatchObject({ status: 200 });
+      expect((served as { body: unknown }).body).toMatchObject({ source: 'own-key', keyOwnerId: omar.id, vision: { choice: 'another', credentials: { keyOwnerId: omar.id, model: expect.stringContaining('vision') } } });
+    } finally {
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: mine } });
+      await prisma.bot.delete({ where: { id: botId } });
+    }
+  });
+
   it('keeps an old chat listed after someone is asked back, or the universe they came through is gone', async () => {
     const botId = await newBrick();
     const other = await prisma.universe.create({ data: { slug: `gone-${tag}`, name: 'Gone', ownerId: sara.id, members: { create: [{ userId: omar.id }] } } });
@@ -756,6 +935,28 @@ run('a Brick a team shares, in a real database', () => {
       expect((await change(botId, omar, { brickId: botId, leave: {} })).status).toBe(404);
       // A stranger's chat with someone's Brick is nothing to ask from
       expect((await change(botId, stranger, { brickId: botId, leave: {} })).status).toBe(404);
+    });
+
+    it('lets a teammate pick their own AI key by asking, and counts how its replies go on that key', async () => {
+      const botId = await newBrick(`Asked key ${tag}`);
+      const theirs = `key-omar-asked-${tag}`;
+      try {
+        await prisma.botsAiProvider.create({ data: { providerId: theirs, name: 'Omar key', type: 'openai', enabled: true, ownerId: omar.id, model: 'omar-model' } });
+        await join(botId, omar, 'uses');
+        const picked = await change(botId, omar, { brickId: botId, myKey: { keyId: theirs } });
+        expect(picked.body).toMatchObject({ done: [{ step: 'myKey' }], failed: [] });
+        const read = await (await readTeamRoute(service('GET', `/api/bots/${botId}/team?userId=${omar.uuid}&brickId=${botId}`), ids(botId))).json();
+        expect(read.brick.myKey).toMatchObject({ chosen: theirs });
+        expect((await change(botId, omar, { brickId: botId, myKey: { keyId: keyId } })).body.failed).toEqual([{ step: 'myKey', code: 'unknown_key' }]);
+        // A refused reply on that key counts against it, though the Brick itself is on another
+        const report = await healthRoute(service('POST', `/api/bots/${botId}/ai-health`, { ok: false, rejected: true, status: 401, providerId: theirs, model: 'omar-model' }), ids(botId));
+        expect(report.status).toBe(204);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect((await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId: theirs } })).downSince).not.toBeNull();
+        expect((await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId: keyId } })).downSince).toBeNull();
+      } finally {
+        await prisma.botsAiProvider.deleteMany({ where: { providerId: theirs } });
+      }
     });
 
     it('tells a runner who is in it and who can be added, and someone who uses it no instructions', async () => {

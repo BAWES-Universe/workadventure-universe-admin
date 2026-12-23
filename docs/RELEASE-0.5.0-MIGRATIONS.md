@@ -417,7 +417,9 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261222120000_bot_rows_without_email`
 253. `20261222170000_brick_people`
 254. `20261223060000_brick_instructions_note`
-255. `20261223120000_account_data`
+255. `20261223110000_brick_member_key`
+256. `20261223110100_brick_member_key_validate`
+257. `20261223120000_account_data`
 <!-- migrations:end -->
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key

@@ -12,6 +12,7 @@ import { placeFor } from '@/lib/guest-brick';
 import { botHearing, universeAiHearing, type NoteHearing } from '@/lib/voice-note-hearing';
 import { activeMember } from '@/lib/brick-people';
 import { lendUniversesFor, lentUniverseFor } from '@/lib/brick-lend';
+import { chosenKey } from '@/lib/brick-own-key';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 
 /**
@@ -325,7 +326,13 @@ export async function reserveVoiceNote(
     // The bot server says what the Brick answers on for its holder. A teammate is answered on the holder's key only where it is
     // lent for them (lib/bot-ai-credentials.ts), and on their own allowance otherwise, so their note is checked and counted that way
     let source: 'universe-ai' | 'provider' | 'own-key' = input.source;
-    if (teammate) {
+    const mine = teammate ? await chosenKey(botId!, teammate) : null;
+    if (mine) {
+      // On a key of their own, unless it is gone, or down and set to let Universe AI stand in. One set to stop rests: nothing
+      // of the reply is Universe AI's, so it is never counted there or met with "Ask for more"
+      const key = await prisma.botsAiProvider.findFirst({ where: { providerId: mine.keyId, ownerId: mine.ownerId }, select: { downSince: true, ifDown: true } });
+      source = key && (!key.downSince || key.ifDown === 'stop') ? 'own-key' : 'universe-ai';
+    } else if (teammate) {
       const bot = input.source === 'own-key' ? await prisma.bot.findUnique({ where: { id: botId! }, select: { id: true, ownerId: true, aiProviderRef: true } }) : null;
       source = bot && (await lentUniverseFor(bot, teammate, where)) ? 'own-key' : 'universe-ai';
     }
@@ -367,7 +374,7 @@ export async function reserveVoiceNote(
       const used = await tx.botsAiUsage.count({ where: slot.usage });
       if (used + onTheWay >= slot.limit) {
         await tx.botReplyLimitHit.createMany({ data: [slot.hit], skipDuplicates: true });
-        return { ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who, ...(slot.team ? { team: true } : {}) } };
+        return { ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who, ...(slot.team ? { team: true, ...(slot.ownKey ? { ownKey: true } : {}) } : {}) } };
       }
     }
 

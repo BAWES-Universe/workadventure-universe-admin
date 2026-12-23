@@ -7,6 +7,7 @@ import { resolveUsagePerson } from '@/lib/usage-person';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { activeMember } from '@/lib/brick-people';
+import { takesMyKey } from '@/lib/brick-own-key';
 
 /**
  * Reply limits (game #1159), decided by Khalid 19 Oct and 26 Oct 2026:
@@ -22,6 +23,20 @@ import { activeMember } from '@/lib/brick-people';
  */
 export const BOT_LIMIT_WINDOW_HOURS = 24;
 
+/** Whether any Brick answers this person on a key of their own now: one they hold, or their choice on a shared one. A key that is down answers none. */
+async function answeredOnOwnKey(userId: string): Promise<boolean> {
+  const mine = await prisma.botsAiProvider.findMany({ where: { ownerId: userId, downSince: null }, select: { providerId: true } });
+  if (mine.length === 0) return false;
+  const ids = mine.map((key) => key.providerId);
+  if (await prisma.bot.findFirst({ where: { ownerId: userId, deletedAt: null, aiProviderRef: { in: ids } }, select: { id: true } })) return true;
+  const chosen = await prisma.brickMember.findMany({ where: { userId, state: 'joined', aiKeyId: { in: ids } }, select: { botId: true, bot: { select: { aiProviderRef: true } } } });
+  for (const one of chosen) {
+    // A choice on a Brick they have lost their place in, or that no longer takes one, answers nobody
+    if (takesMyKey(one.bot.aiProviderRef) && (await activeMember(one.botId, userId))) return true;
+  }
+  return false;
+}
+
 const HOUR = 60 * 60 * 1000;
 
 /** Which limit stopped a reply: a signed-in person's Universe AI replies, a guest's, the bot's guest pool, or the bot's own. */
@@ -32,7 +47,7 @@ export type Asker = 'guest' | 'member' | 'maker';
 
 export type ReplyAllowance =
   | { allowed: true }
-  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; team?: boolean };
+  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; team?: boolean; ownKey?: boolean };
 
 /** Where the reply would run, as the bot's AI credentials said: anything but the maker's own key is Universe AI. */
 export type ReplySource = 'universe-ai' | 'provider' | 'own-key';
@@ -90,6 +105,8 @@ export interface ReplySlot {
   resetsAt: string;
   who: Asker;
   team?: boolean;
+  /** With `team`: some Brick answers this person on a key of their own, so the card may say those still do. */
+  ownKey?: boolean;
   usage: Prisma.BotsAiUsageWhereInput;
   pending: PendingNotes;
   /** What to write down when the slot is found full, as when the first check finds a limit reached. */
@@ -133,6 +150,7 @@ export async function checkReplyAllowance(
   // Someone in a Brick a team shares: where no key of the holder's is lent for them they are on their own allowance, and when
   // that runs out the card offers them another way on
   const team = who === 'member' && bot.roomId === null && !!(await activeMember(botId, person.personId));
+  const ownKey = team && (await answeredOnOwnKey(person.personId!));
   // A signed-in person is counted by their account, so it is the same pool on every device; a guest by their id
   const personKey = person.personId ? `person:${person.personId}` : `guest:${userId}`;
   const personRows: Prisma.BotsAiUsageWhereInput = person.personId
@@ -196,7 +214,7 @@ export async function checkReplyAllowance(
     const used = await prisma.botsAiUsage.count({ where: check.where(since) });
     if (used < check.limit) {
       const endsAt = new Date(since.getTime() + check.hours * HOUR);
-      collect?.push({ kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), who, ...(team ? { team: true } : {}), usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
+      collect?.push({ kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}), usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
       continue;
     }
     const resetsAt = new Date(since.getTime() + check.hours * HOUR);
@@ -206,7 +224,7 @@ export async function checkReplyAllowance(
         .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
         .catch((error) => console.error('Error remembering a reached reply limit:', error));
     }
-    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(team ? { team: true } : {}) };
+    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}) };
   }
   // A caller that counts again under its own lock (`collect`) closes the ask itself, once the reply is really theirs
   if (!collect && source !== 'own-key' && person.personId) await closeRepliesAsk(person.personId, now);
