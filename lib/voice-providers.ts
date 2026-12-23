@@ -1,15 +1,19 @@
 import { Prisma, type VoiceProvider } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { encryptApiKey } from '@/lib/encryption';
+import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { modelChange } from '@/lib/voice-hidden-models';
 import { fixedVoiceModel, voicesTiedToModels } from '@/lib/voice-key-companies';
+import { checkOwnSpeechEndpoint, isOwnSpeechAdapter, movedOwnSpeechAddress, ownSpeechEndpoint, ownSpeechKey } from '@/lib/voice-own-server';
 
 /**
  * Voice providers (#740): the speech companies a super admin sets up for the whole server. Each can listen (recognition),
  * speak (speech) or both, and has the models it can be used with. Which adapter runs one is the bot server's business: Orbit
  * keeps what to call it, where to reach it and with which key. The key is encrypted, never sent to a browser, and never
  * tested here (nothing paid is called from Orbit).
+ *
+ * One of them may be a speech server the super admin runs (adapter `openai-compatible`, lib/voice-own-server.ts): its
+ * address is held to the same rule as a person's own (https, public, checked on every change), and its key is optional.
  *
  * At most one provider is the default for listening and one for speaking. A bot on Universe AI follows them.
  */
@@ -40,8 +44,8 @@ const fields = {
     .max(2000)
     .nullable(),
   region: z.string().trim().min(1).max(50).nullable(),
-  // A new key replaces the saved one; null takes it away
-  apiKey: z.string().trim().min(8, 'apiKey looks too short').max(2000).nullable(),
+  // A new key replaces the saved one; null takes it away. A company's is at least 8 characters (companyKeyProblem); an own server's may be short
+  apiKey: z.string().trim().min(1, 'apiKey looks too short').max(2000).nullable(),
   models: z.array(modelSchema).max(200, 'A provider can list up to 200 models'),
   defaultRecognition: z.boolean(),
   defaultSpeech: z.boolean(),
@@ -118,7 +122,27 @@ export function readModels(value: unknown): VoiceModel[] {
   return parsed.success ? parsed.data : [];
 }
 
+/** Whether a provider holds what it needs to be called: its key, or none for a speech server that asks for none. */
+export const providerReady = (row: Pick<VoiceProvider, 'adapter' | 'apiKeyEncrypted'>) => Boolean(row.apiKeyEncrypted) || isOwnSpeechAdapter(row.adapter);
+
+/** Why a pasted key can't be saved for this adapter, or null. */
+function keyProblem(adapter: string, key: string): string | null {
+  if (!isOwnSpeechAdapter(adapter)) return key.length < 8 ? 'apiKey looks too short' : null;
+  const checked = ownSpeechKey(key);
+  return checked.ok ? null : checked.message;
+}
+
+/** An own server's address as it is saved (`<origin>/v1`), looked up and checked public. Private addresses are refused. */
+async function ownServerAddress(address: string | null | undefined): Promise<string> {
+  const typed = ownSpeechEndpoint(address);
+  if (!typed.ok) throw new VoiceProviderRefused(typed.message);
+  const target = await checkOwnSpeechEndpoint(typed.endpoint);
+  if (!target.ok) throw new VoiceProviderRefused(target.message);
+  return typed.endpoint;
+}
+
 type Draft = Pick<VoiceProvider, 'recognition' | 'speech' | 'enabled' | 'defaultRecognition' | 'defaultSpeech'> & {
+  adapter?: string;
   models: VoiceModel[];
   hasKey: boolean;
   endpoint?: string | null;
@@ -144,7 +168,7 @@ export function voiceProviderProblem(draft: Draft): string | null {
     if (!isDefault) continue;
     if (!can) return `Only a provider that does ${job} can be the default for it`;
     if (!draft.enabled) return `The default for ${job} must be on`;
-    if (!draft.hasKey) return `The default for ${job} needs its key`;
+    if (!draft.hasKey && !isOwnSpeechAdapter(draft.adapter)) return `The default for ${job} needs its key`;
   }
   return null;
 }
@@ -155,6 +179,10 @@ export const listVoiceProviders = () => prisma.voiceProvider.findMany({ where: {
 export async function createVoiceProvider(input: z.infer<typeof createVoiceProviderSchema>, userId: string): Promise<VoiceProvider> {
   const problem = voiceProviderProblem({ ...input, endpoint: input.endpoint ?? null, defaultRecognition: false, defaultSpeech: false, hasKey: Boolean(input.apiKey) });
   if (problem) throw new VoiceProviderRefused(problem);
+  const badKey = input.apiKey ? keyProblem(input.adapter, input.apiKey) : null;
+  if (badKey) throw new VoiceProviderRefused(badKey);
+  const own = isOwnSpeechAdapter(input.adapter);
+  const endpoint = own ? await ownServerAddress(input.endpoint) : (input.endpoint ?? null);
   return prisma.voiceProvider.create({
     data: {
       adapter: input.adapter,
@@ -162,9 +190,10 @@ export async function createVoiceProvider(input: z.infer<typeof createVoiceProvi
       recognition: input.recognition,
       speech: input.speech,
       enabled: input.enabled,
-      endpoint: input.endpoint ?? null,
+      endpoint,
       region: input.region ?? null,
-      ...(input.apiKey ? { apiKeyEncrypted: encryptApiKey(input.apiKey), apiKeyLast4: input.apiKey.slice(-4) } : {}),
+      // An own server's key may be a few characters, so none of it is kept to show
+      ...(input.apiKey ? { apiKeyEncrypted: encryptApiKey(input.apiKey), apiKeyLast4: own ? null : input.apiKey.slice(-4) } : {}),
       models: input.models as Prisma.InputJsonValue,
       ...(input.hiddenModels?.length ? { hiddenModels: input.hiddenModels as Prisma.InputJsonValue } : {}),
       createdById: userId,
@@ -174,6 +203,8 @@ export async function createVoiceProvider(input: z.infer<typeof createVoiceProvi
 
 /** Changes only what is named. Making one the default takes it from the one that had it, in one transaction. */
 export async function updateVoiceProvider(id: string, input: z.infer<typeof updateVoiceProviderSchema>): Promise<VoiceProvider> {
+  // An own server's new address is checked outside the save: a slow server never holds the database
+  const endpoint = input.endpoint !== undefined || input.adapter !== undefined ? await changedOwnAddress(id, input) : undefined;
   return prisma.$transaction(async (tx) => {
     // The row is held until this is saved, as model discovery holds it: one waits for the other, so neither saves over the other's models
     await tx.$queryRaw`SELECT 1 FROM "voice_providers" WHERE "id" = ${id} FOR UPDATE`;
@@ -200,7 +231,7 @@ export async function updateVoiceProvider(id: string, input: z.infer<typeof upda
       defaultRecognition: input.defaultRecognition ?? row.defaultRecognition,
       defaultSpeech: input.defaultSpeech ?? row.defaultSpeech,
       models: changed?.models ?? readModels(row.models),
-      endpoint: input.endpoint === undefined ? row.endpoint : input.endpoint,
+      endpoint: endpoint !== undefined ? endpoint : input.endpoint === undefined ? row.endpoint : input.endpoint,
       // The name goes with its voice: a new voice id without a name drops the old name, and no voice has no name
       // A voice belongs to its company: a provider moved to another adapter loses it unless a new one comes with the change
       defaultVoiceId: input.defaultVoiceId === undefined ? (dropsVoice ? null : row.defaultVoiceId) : input.defaultVoiceId,
@@ -211,7 +242,10 @@ export async function updateVoiceProvider(id: string, input: z.infer<typeof upda
             ? null
             : row.defaultVoiceName,
       hasKey: input.apiKey === undefined ? Boolean(row.apiKeyEncrypted) : input.apiKey !== null,
+      adapter: input.adapter ?? row.adapter,
     };
+    const badKey = input.apiKey ? keyProblem(next.adapter, input.apiKey) : null;
+    if (badKey) throw new VoiceProviderRefused(badKey);
     const problem = voiceProviderProblem(next);
     if (problem) throw new VoiceProviderRefused(problem, row.defaultRecognition || row.defaultSpeech ? 409 : 400);
     if (next.defaultRecognition && !row.defaultRecognition) await tx.voiceProvider.updateMany({ where: { defaultRecognition: true }, data: { defaultRecognition: false } });
@@ -221,9 +255,9 @@ export async function updateVoiceProvider(id: string, input: z.infer<typeof upda
       data: {
         ...(input.adapter !== undefined ? { adapter: input.adapter } : {}),
         ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.endpoint !== undefined ? { endpoint: input.endpoint } : {}),
+        ...(input.endpoint !== undefined || endpoint !== undefined ? { endpoint: next.endpoint } : {}),
         ...(input.region !== undefined ? { region: input.region } : {}),
-        ...(input.apiKey === undefined ? {} : input.apiKey === null ? { apiKeyEncrypted: null, apiKeyLast4: null } : { apiKeyEncrypted: encryptApiKey(input.apiKey), apiKeyLast4: input.apiKey.slice(-4) }),
+        ...(input.apiKey === undefined ? {} : input.apiKey === null ? { apiKeyEncrypted: null, apiKeyLast4: null } : { apiKeyEncrypted: encryptApiKey(input.apiKey), apiKeyLast4: isOwnSpeechAdapter(next.adapter) ? null : input.apiKey.slice(-4) }),
         // A model taken off by hand stays off when the company's list is read again; one added back by hand comes back
         ...(changed ? { models: changed.models as Prisma.InputJsonValue, hiddenModels: (changed.hidden ?? Prisma.DbNull) as Prisma.InputJsonValue } : {}),
         recognition: next.recognition,
@@ -237,6 +271,24 @@ export async function updateVoiceProvider(id: string, input: z.infer<typeof upda
       },
     });
   });
+}
+
+/**
+ * The address to save when a change makes or moves an own speech server, or undefined when it does neither. A server already
+ * saved must answer at the new address and have the models it had (movedOwnSpeechAddress); one only becoming an own server
+ * is checked public.
+ */
+async function changedOwnAddress(id: string, input: z.infer<typeof updateVoiceProviderSchema>): Promise<string | undefined> {
+  const row = await prisma.voiceProvider.findUnique({ where: { id } });
+  if (!row || row.ownerId !== null || !isOwnSpeechAdapter(input.adapter ?? row.adapter)) return undefined;
+  const address = input.endpoint === undefined ? row.endpoint : input.endpoint;
+  if (!address) throw new VoiceProviderRefused('Paste the https address of your server.');
+  if (!isOwnSpeechAdapter(row.adapter) || address === row.endpoint) return ownServerAddress(address);
+  let key = input.apiKey ?? '';
+  if (input.apiKey === undefined && row.apiKeyEncrypted) key = decryptApiKey(row.apiKeyEncrypted);
+  const moved = await movedOwnSpeechAddress(address, key, readModels(row.models).map((model) => model.id));
+  if (!moved.ok) throw new VoiceProviderRefused(moved.message.replace('add it as a new key', 'add it as a new provider'), moved.unreachable ? 409 : 400);
+  return moved.endpoint;
 }
 
 /**
@@ -304,7 +356,7 @@ export async function universeAiDefaults() {
   const rows = await prisma.voiceProvider.findMany({ where: { enabled: true, ownerId: null }, orderBy: [{ name: 'asc' }, { id: 'asc' }] });
   const part = (kind: 'recognition' | 'speech') => {
     const row = rows.find((candidate) => (kind === 'recognition' ? candidate.defaultRecognition : candidate.defaultSpeech));
-    if (!row || !row.apiKeyEncrypted) return null;
+    if (!row || !providerReady(row)) return null;
     const models = readModels(row.models).filter((model) => model.kind === kind);
     if (models.length === 0) return null;
     return {

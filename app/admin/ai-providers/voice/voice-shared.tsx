@@ -13,6 +13,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { VOICE_KEY_COMPANIES, companyJobs, voiceKeyCompanyInfo, voicesTiedToModels, type VoiceCompanyJobName } from '@/lib/voice-key-companies';
 import type { VoiceModel } from '@/lib/voice-providers';
+import { OWN_SERVER_CARD, OWN_SPEECH_ADAPTER } from '@/lib/voice-own-constants';
 import { ProviderLogo } from '../../components/ds/provider-logo';
 
 /** The jobs a server provider is set up for. Talking models (game #1910) run on people's own keys; Universe AI on one comes later. */
@@ -48,8 +49,23 @@ export const JOBS: { job: VoiceJob; word: string; ing: string }[] = [
   { job: 'speech', word: 'Speaks', ing: 'speaking' },
 ];
 
-export const logoOf = (adapter: string) => ({ logo: voiceKeyCompanyInfo(adapter)?.logo });
-export const companyLabel = (adapter: string) => voiceKeyCompanyInfo(adapter)?.label ?? adapter;
+/** A speech server the super admin runs, not a company (lib/voice-own-server.ts). */
+export const isOwnServer = (provider: Pick<ServerVoiceProvider, 'adapter'>) => provider.adapter === OWN_SPEECH_ADAPTER;
+export const logoOf = (adapter: string) => (adapter === OWN_SPEECH_ADAPTER ? { plainIcon: 'plug' as const } : { logo: voiceKeyCompanyInfo(adapter)?.logo });
+export const companyLabel = (adapter: string) => (adapter === OWN_SPEECH_ADAPTER ? OWN_SERVER_CARD : (voiceKeyCompanyInfo(adapter)?.label ?? adapter));
+/** Whether a provider holds what it needs to be called: an own server may have no key. */
+export const isReady = (provider: Pick<ServerVoiceProvider, 'adapter' | 'hasKey'>) => provider.hasKey || isOwnServer(provider);
+/** What a provider is reached with, in a row: the end of its key, or an own server's address. */
+export function keyLine(provider: Pick<ServerVoiceProvider, 'adapter' | 'hasKey' | 'apiKeyLast4' | 'endpoint'>): string {
+  if (!isOwnServer(provider)) return provider.hasKey ? `key ••••${provider.apiKeyLast4 ?? ''}` : 'No key yet';
+  try {
+    return new URL(provider.endpoint ?? '').host;
+  } catch {
+    return 'No address';
+  }
+}
+/** What happens while an own server can't be reached, said where it is set up and on its page. */
+export const OWN_SERVER_DOWN = 'If your server stops answering, Bricks on it answer in text and can’t hear anyone until it answers again. Nothing else takes over.';
 
 /** "Listens", "Speaks" or "Listens and speaks". */
 export const doesLine = (provider: Pick<ServerVoiceProvider, 'recognition' | 'speech'>) =>
@@ -124,7 +140,7 @@ export function offJobs(provider: Pick<ServerVoiceProvider, 'id' | 'name' | 'bot
     const count = provider.bots[job];
     if (count === 0) return [];
     const one = count === 1;
-    const now = providers.find((other) => other.id !== provider.id && other.enabled && other.hasKey && (job === 'recognition' ? other.defaultRecognition : other.defaultSpeech) && startingModel(other, job));
+    const now = providers.find((other) => other.id !== provider.id && other.enabled && isReady(other) && (job === 'recognition' ? other.defaultRecognition : other.defaultSpeech) && startingModel(other, job));
     const voice = job === 'speech' ? (now?.defaultVoiceId ? (now.defaultVoiceName ?? 'its starting voice') : null) : null;
     const lead = `${bots(count)} ${job === 'recognition' ? (one ? 'listens' : 'listen') : one ? 'speaks' : 'speak'} with ${provider.name}.`;
     if (!now || (job === 'speech' && !voice)) {

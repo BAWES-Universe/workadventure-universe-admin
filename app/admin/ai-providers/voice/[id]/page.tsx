@@ -20,6 +20,7 @@ import {
   DefaultPills,
   FIELD_HINT,
   ModelRows,
+  OWN_SERVER_DOWN,
   OffJobRows,
   Refused,
   bots,
@@ -27,6 +28,7 @@ import {
   callOrbit,
   companyLabel,
   doesLine,
+  isOwnServer,
   logoOf,
   modelName,
   offJobs,
@@ -171,6 +173,8 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
   const isDefault = provider.defaultRecognition || provider.defaultSpeech;
   const company = companyLabel(provider.adapter);
   const own = companyHost(provider.adapter, provider.recognition ? 'recognition' : 'speech');
+  // A speech server the super admin runs: asked at its own address, with a key or none
+  const server = isOwnServer(provider);
   // What turning it off does to its bots, as the Disable sheet on the list says (#840)
   const offLines = offJobs(provider, all);
   const jobs: VoiceJob[] = [...(provider.recognition ? (['recognition'] as const) : []), ...(provider.speech ? (['speech'] as const) : [])];
@@ -215,7 +219,7 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
   const ownAddressNote = `This provider uses its own address, so ${company} can’t check its key.`;
 
   async function check() {
-    if (provider!.endpoint) {
+    if (provider!.endpoint && !server) {
       setChecked({ ok: 'note', message: ownAddressNote });
       return;
     }
@@ -231,8 +235,11 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
     // A key is asked about before it replaces the saved one, so a typo never takes a working key away. The check goes to the
     // company's own address only, so a provider with its own address would have a key made for that address turned away: it is
     // not asked there.
-    const ownAddress = Boolean(provider!.endpoint);
-    if (!ownAddress) {
+    const ownAddress = Boolean(provider!.endpoint) && !server;
+    if (server) {
+      const asked = await callOrbit('POST', '/api/admin/voice-providers/check', { adapter: provider!.adapter, address: provider!.endpoint, apiKey: key });
+      if (!asked.ok) return asked.error;
+    } else if (!ownAddress) {
       // A company whose keys are made per region (AWS, Azure AI Speech) is asked in the provider's saved region, as Check key does
       const region = provider!.region;
       const asked = await callOrbit('POST', '/api/admin/voice-providers/check', { adapter: provider!.adapter, apiKey: key, ...(region ? { region } : {}) });
@@ -297,18 +304,19 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
         ) : (
           <p className="text-[15px]">{botsOn(provider) > 0 ? `${bots(botsOn(provider))} ${verbFor(provider)} with it because their maker picked it.` : 'No Bricks use it yet.'}</p>
         )}
+        {server && <p className={FIELD_HINT} data-testid="own-server-down">{OWN_SERVER_DOWN}</p>}
       </section>
       <section className="grid gap-2">
         <Caption>Key</Caption>
         {editing === 'key' ? (
-          <EditField label="New key" initial="" type="password" placeholder="Paste the new key" hint={provider.endpoint ? `Replaces the saved one. ${company} can’t check a key for this provider’s own address. Stored encrypted.` : `Asks ${company} if it knows the key first, then replaces the saved one. Stored encrypted.`} save={replaceKey} onCancel={() => setEditing(null)} go={provider.endpoint ? 'Replace' : 'Check and replace'} />
+          <EditField label="New key" initial="" type="password" placeholder="Paste the new key" hint={server ? 'Asks your server with it first, then replaces the saved one. Stored encrypted.' : provider.endpoint ? `Replaces the saved one. ${company} can’t check a key for this provider’s own address. Stored encrypted.` : `Asks ${company} if it knows the key first, then replaces the saved one. Stored encrypted.`} save={replaceKey} onCancel={() => setEditing(null)} go={provider.endpoint && !server ? 'Replace' : 'Check and replace'} />
         ) : (
           <div className="flex flex-wrap items-center gap-2 rounded-xl bg-foreground/[.04] py-1 pl-3 pr-1">
-            <span className="min-w-0 flex-1 text-[15px]">{provider.hasKey ? `••••${provider.apiKeyLast4 ?? ''}` : 'No key yet'}</span>
-            {provider.hasKey && (
+            <span className="min-w-0 flex-1 text-[15px]">{provider.hasKey ? `••••${provider.apiKeyLast4 ?? ''}` : server ? 'No key' : 'No key yet'}</span>
+            {(provider.hasKey || server) && (
               <Button variant="outline" className="h-11 shrink-0 px-4" disabled={checking} onClick={() => void check()}>
                 <ShieldCheck aria-hidden="true" />
-                {checking ? 'Checking…' : 'Check key'}
+                {checking ? 'Checking…' : server ? 'Check it answers' : 'Check key'}
               </Button>
             )}
             <Button variant="outline" className="h-11 shrink-0 px-4" onClick={() => setEditing('key')}>
@@ -317,7 +325,7 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
             </Button>
           </div>
         )}
-        {checked?.ok === true && <Answered>{company} knows this key. Checked just now, nothing paid.</Answered>}
+        {checked?.ok === true && <Answered>{server ? 'It answered.' : `${company} knows this key.`} Checked just now, nothing paid.</Answered>}
         {checked?.ok === false && <Refused>{checked.message}</Refused>}
         {checked?.ok === 'note' && <p className="text-[13px] text-muted-foreground">{checked.message}</p>}
       </section>
@@ -325,7 +333,7 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
         <Caption>Models</Caption>
         <p className="-mt-1 text-[13px] text-muted-foreground">
           {listedModelJobs(provider).length > 0 && provider.hasKey ? `${company} lists these for this key, and new ones show up by themselves. A model you take off stays off. ` : ''}
-          Bricks on Universe AI, and people’s own {company} keys, can use only these.
+          {server ? 'Bricks on Universe AI can use only these.' : `Bricks on Universe AI, and people’s own ${company} keys, can use only these.`}
         </p>
         <ModelRows models={provider.models} jobs={jobs} onChange={changeModels} disabled={busy} />
       </section>
@@ -336,9 +344,10 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
             label="Address"
             type="url"
             initial={provider.endpoint ?? ''}
-            placeholder={`${provider.speech ? 'https' : 'wss'}://${own}`}
-            hint={`Leave empty to use ${company}’s own. Must start with ${provider.speech ? 'https://' : 'https:// or wss://'}.`}
+            placeholder={server ? 'https://speech.example.com' : `${provider.speech ? 'https' : 'wss'}://${own}`}
+            hint={server ? 'Checked before it is saved. Must start with https:// and be reachable from the internet. Private network addresses are refused.' : `Leave empty to use ${company}’s own. Must start with ${provider.speech ? 'https://' : 'https:// or wss://'}.`}
             save={async (value) => {
+              if (server && value === '') return 'Paste the https address of your server.';
               const refused = await change({ endpoint: value === '' ? null : value });
               if (!refused) setEditing(null);
               return refused;

@@ -30,6 +30,9 @@ import {
   OffJobRows,
   offJobs,
   doesLine,
+  isOwnServer,
+  isReady,
+  keyLine,
   logoOf,
   modelName,
   startingModel,
@@ -96,7 +99,7 @@ function ModelSelect({ label, models, value, onChange }: { label: string; models
 /** Why a provider can't be picked as the default for a job, or null. */
 function whyNot(provider: ServerVoiceProvider, job: VoiceJob): string | null {
   if (!provider.enabled) return 'Disabled. Enable it to pick it.';
-  if (!provider.hasKey) return 'It has no key yet.';
+  if (!isReady(provider)) return 'It has no key yet.';
   if (!startingModel(provider, job)) return `It lists no ${job === 'recognition' ? 'listening' : 'speaking'} model yet.`;
   return null;
 }
@@ -170,7 +173,7 @@ function ListenSheet({ open, providers, onClose, onSaved }: SheetProps) {
               indicator={<ProviderLogo info={logoOf(provider.adapter)} />}
               trailing={<Radio checked={isPicked} />}
               title={provider.name}
-              description={reason ?? `${modelName(startingModel(provider, 'recognition')!)} · key ••••${provider.apiKeyLast4 ?? ''}`}
+              description={reason ?? `${modelName(startingModel(provider, 'recognition')!)} · ${keyLine(provider)}`}
             />
           );
         })}
@@ -316,7 +319,10 @@ function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
   const all = voices.status === 'ready' ? voices.voices : [];
   const needle = find.trim().toLowerCase();
   const matching = needle === '' ? all : all.filter((voice) => `${voice.name} ${voice.description}`.toLowerCase().includes(needle));
-  const pickedVoice = all.find((voice) => voice.voiceId === voiceId) ?? null;
+  // An own speech server that lists no voices (or can't be asked now) has the starting voice's name typed
+  const typesVoice = Boolean(picked && isOwnServer(picked) && voices.status === 'failed');
+  const pickedVoice =
+    all.find((voice) => voice.voiceId === voiceId) ?? (typesVoice && voiceId?.trim() ? { voiceId: voiceId.trim(), name: voiceId.trim(), description: '', languages: [], previewUrl: null } : null);
   const shown = matching.slice(0, SHOWN_VOICES);
   // The voice that is picked stays on screen however the list is searched
   const rows = pickedVoice && !shown.includes(pickedVoice) ? [pickedVoice, ...shown] : shown;
@@ -352,7 +358,7 @@ function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
               indicator={<ProviderLogo info={logoOf(provider.adapter)} />}
               trailing={<Radio checked={isPicked} />}
               title={provider.name}
-              description={reason ?? `key ••••${provider.apiKeyLast4 ?? ''}`}
+              description={reason ?? keyLine(provider)}
             />
           );
         })}
@@ -363,6 +369,7 @@ function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
         <div className="grid gap-2">
           <span className="text-sm font-medium">Starting voice</span>
           {voices.status === 'loading' && <LoadingRows label="the voices" rows={2} />}
+          {typesVoice && <Input aria-label="Voice name" placeholder="Voice name, as your server writes it" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={255} value={voiceId ?? ''} onChange={(event) => setVoiceId(event.target.value === '' ? null : event.target.value)} className="h-11 rounded-xl" />}
           {voices.status === 'failed' && (
             <p className={FIELD_HINT} role="status">
               {voices.message} Without a voice picked, Bricks start with the first voice {company} lists.
@@ -566,7 +573,7 @@ export function VoiceSection() {
                   title={provider.name}
                   chevron={isDefault}
                   titleAside={isDefault && <DefaultPills provider={provider} />}
-                  context={<StatLine items={[doesLine(provider), provider.models.map(modelName).join(', ') || 'No models yet', provider.hasKey ? `key ••••${provider.apiKeyLast4 ?? ''}` : 'No key yet', botsOn(provider) > 0 && bots(botsOn(provider))]} />}
+                  context={<StatLine items={[doesLine(provider), provider.models.map(modelName).join(', ') || 'No models yet', keyLine(provider), botsOn(provider) > 0 && bots(botsOn(provider))]} />}
                   aside={<EnabledPill enabled={provider.enabled} />}
                   // The default can't be turned off: Universe AI always has one to listen or speak with
                   trailing={

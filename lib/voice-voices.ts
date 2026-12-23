@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 import { lendAccess } from '@/lib/ai-key-lend';
-import { readModels } from '@/lib/voice-providers';
+import { providerReady, readModels } from '@/lib/voice-providers';
 import { lendModelId, readLendModels } from '@/lib/voice-keys';
 import { accountRegion, voiceKeyCompanyInfo, type VoiceKeyCompanyInfo, type VoiceListSpec } from '@/lib/voice-key-companies';
 import { signAwsGet } from '@/lib/aws-sign';
@@ -427,7 +427,7 @@ async function sourceFor(botId: string, source: string, part: VoicePart = 'speec
   let provider: (VoiceProvider & { lends?: { models: unknown }[] }) | null;
   if (source === UNIVERSE_AI_SOURCE) {
     provider = await prisma.voiceProvider.findFirst({ where: { ownerId: null, enabled: true, speech: true, defaultSpeech: true } });
-    if (!provider || !provider.apiKeyEncrypted) throw new VoiceListRefused('Universe AI has no voice set up on this server.', 409);
+    if (!provider || !providerReady(provider)) throw new VoiceListRefused('Universe AI has no voice set up on this server.', 409);
   } else {
     provider = keysOf
       ? await prisma.voiceProvider.findFirst({

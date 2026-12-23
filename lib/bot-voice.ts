@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 import { lendAccess } from '@/lib/ai-key-lend';
-import { readModels, universeAiDefaults } from '@/lib/voice-providers';
+import { providerReady, readModels, universeAiDefaults } from '@/lib/voice-providers';
 import { discoverVoiceModels } from '@/lib/voice-discovery';
 import { fixedVoiceModel, modelDoes, talksLive, voicesTiedToModels } from '@/lib/voice-key-companies';
 import { lendModelId, readLendModels } from '@/lib/voice-keys';
@@ -108,7 +108,7 @@ export function borrowUniverseAi(profile: VoiceProfile, providers: Map<string, V
     const own = providers.get(choice.providerId);
     if (!own || own.ownerId !== null || own.enabled) return choice;
     const now = [...providers.values()].find((row) => row.ownerId === null && row.enabled && row[part] && (part === 'recognition' ? row.defaultRecognition : row.defaultSpeech));
-    const models = now?.apiKeyEncrypted ? readModels(now.models).filter((entry) => entry.kind === part) : [];
+    const models = now && providerReady(now) ? readModels(now.models).filter((entry) => entry.kind === part) : [];
     if (!now || !models.length) return choice;
     if (part === 'recognition') return { providerId: now.id, model: models[0].id } as VoiceProfile[P];
     if (!now.defaultVoiceId) return choice;
