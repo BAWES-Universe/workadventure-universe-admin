@@ -15,6 +15,24 @@ ALTER TABLE "bots" ADD CONSTRAINT "bots_visit_record" CHECK (
   OR ("visit_of_bot_id" IS NOT NULL AND "visit_universe_id" IS NOT NULL AND "room_id" IS NULL AND "owner_id" IS NOT NULL)
 );
 
+-- Whether a world lets a room's Brick visit it (see schema.prisma, RoomVisitPermit): it stands there only after a yes.
+CREATE TABLE "room_visit_permits" (
+  "bot_id" TEXT NOT NULL,
+  "world_id" TEXT NOT NULL,
+  "state" VARCHAR(5) NOT NULL,
+  "asked_by_id" TEXT,
+  "asked_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "answered_by_id" TEXT,
+  "answered_at" TIMESTAMP(3),
+  CONSTRAINT "room_visit_permits_pkey" PRIMARY KEY ("bot_id", "world_id"),
+  CONSTRAINT "room_visit_permits_state" CHECK ("state" IN ('asked', 'yes', 'no'))
+);
+CREATE INDEX "room_visit_permits_world_id_state_idx" ON "room_visit_permits"("world_id", "state");
+ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_bot_id_fkey" FOREIGN KEY ("bot_id") REFERENCES "bots"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_world_id_fkey" FOREIGN KEY ("world_id") REFERENCES "worlds"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_asked_by_id_fkey" FOREIGN KEY ("asked_by_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_answered_by_id_fkey" FOREIGN KEY ("answered_by_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+
 -- A record goes with its home bot, room, world or universe by cascade, and may still be standing on a map as it does. In the
 -- same transaction as that delete: take the lock a purge takes (lib/brick-purge-lock.ts, so a save that is under way finishes
 -- first), leave the marker a purged Brick leaves (nothing a bot server holds for it is written back), and remove what was kept

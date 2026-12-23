@@ -30,17 +30,37 @@ export async function mayTakeOut(userId: string, brick: RoomBrick, memo?: Manage
   return canManageThisBot(userId, user.email, brick, { creatorPasses: false, memo });
 }
 
+/** What a room's Brick takes on a visit and whom it listens to there: its manager's settings (kept on the visiting record). */
+export interface VisitSettings {
+  /** Its home instructions go too. Off to start: only the text written for the place. */
+  homeInstructions: boolean;
+  /** `walker`: it follows what the person it walks with tells it. Nobody to start. */
+  orders: 'nobody' | 'walker';
+}
+
+export function visitSettings(behaviorConfig: unknown): VisitSettings {
+  const stored = (behaviorConfig as { visit?: { homeInstructions?: unknown; orders?: unknown } } | null)?.visit;
+  return { homeInstructions: stored?.homeInstructions === true, orders: stored?.orders === 'walker' ? 'walker' : 'nobody' };
+}
+
+/** The place as this question needs it (lib/brick-visit.ts `Place`). */
+export interface StandingPlace {
+  universeId: string;
+  room: { world: { id: string } };
+}
+
 /**
  * Whether a visiting record may stand in this room, taken out by this person: only in the universe its text was written
- * for, never in its home Brick's own universe (it is at home there, under its own rules), only while the home Brick is on, and only while the
- * person may still take it out.
+ * for, never in its home Brick's own universe (it is at home there, under its own rules), only in a world that said yes,
+ * only while the home Brick is on, and only while the person may still take it out.
  */
 export async function visitRecordStands(
-  record: { visitOfBotId: string | null; visitUniverseId: string | null },
+  record: { id: string; visitOfBotId: string | null; visitUniverseId: string | null },
   userId: string,
-  place: { roomId: string; universeId: string },
+  place: StandingPlace,
 ): Promise<boolean> {
   if (record.visitOfBotId === null || record.visitUniverseId !== place.universeId) return false;
+  if ((await prisma.roomVisitPermit.count({ where: { botId: record.id, worldId: place.room.world.id, state: 'yes' } })) === 0) return false;
   const home = await prisma.bot.findUnique({ where: { id: record.visitOfBotId }, select: { ...ROOM_BRICK_SELECT, room: { select: { world: { select: { universeId: true } } } } } });
   if (!home || !home.enabled || home.room?.world.universeId === place.universeId) return false;
   return mayTakeOut(userId, home);

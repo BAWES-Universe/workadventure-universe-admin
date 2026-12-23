@@ -28,6 +28,8 @@ import { ruleOwnerFor } from '@/lib/spend-rules';
 import { payerOf } from '@/lib/paid-by';
 import { startVisit } from '@/lib/brick-visit';
 import { startRoomBrickVisit } from '@/lib/room-brick-visit';
+import { answerVisit } from '@/lib/room-brick-host';
+import { POST as hostRoute } from '@/app/api/room-bricks/host/[id]/route';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { GET as listRoute } from '@/app/api/room-bricks/route';
 import { GET as getSetup, PUT as putSetup } from '@/app/api/room-bricks/[id]/setup/route';
@@ -67,7 +69,18 @@ const as = (user: Person | null) => session.mockResolvedValue(user ? { id: user.
 const ids = (id: string) => ({ params: Promise.resolve({ id }) });
 const call = (method: string, url: string, body?: unknown, headers: Record<string, string> = {}) =>
   new NextRequest(`http://localhost${url}`, { method, headers: { 'content-type': 'application/json', ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-const take = (roomUrl: string, id = halaId) => postVisit(call('POST', `/api/room-bricks/${id}/visit`, { roomUrl }), ids(id));
+/** What the app does: one tap. */
+const tap = (roomUrl: string, id = halaId) => postVisit(call('POST', `/api/room-bricks/${id}/visit`, { roomUrl }), ids(id));
+/** A tap, and where the world has not answered yet, its owner's yes and the tap again: what most tests here start from. */
+const take = async (roomUrl: string, id = halaId) => {
+  const first = await tap(roomUrl, id);
+  if (first.status !== 200 || (await first.clone().json()).state !== 'asked') return first;
+  const asked = await prisma.roomVisitPermit.findFirstOrThrow({ where: { state: 'asked', bot: { visitOfBotId: id } } });
+  expect(await answerVisit(host.id, asked.botId, roomUrl, true)).toBe(true);
+  return tap(roomUrl, id);
+};
+const answer = (recordId: string, roomUrl: string, yes: boolean) => hostRoute(call('POST', `/api/room-bricks/host/${recordId}`, { roomUrl, yes }), ids(recordId));
+const notices = async (person: Person) => (await prisma.userNotice.findMany({ where: { userId: person.id, kind: 'room-visit', dismissedAt: null }, orderBy: { createdAt: 'asc' } })).map((notice) => notice.title);
 const bringBack = (id = halaId) => deleteVisit(call('DELETE', `/api/room-bricks/${id}/visit`), ids(id));
 const write = (roomUrl: string, text: string) => putSetup(call('PUT', `/api/room-bricks/${halaId}/setup`, { roomUrl, text }), ids(halaId));
 const read = (roomUrl: string) => getSetup(call('GET', `/api/room-bricks/${halaId}/setup?roomUrl=${encodeURIComponent(roomUrl)}`), ids(halaId));
@@ -75,7 +88,7 @@ const list = async (roomUrl: string) => (await listRoute(call('GET', `/api/room-
 const feed = async (roomUrl: string, people: Person[]) => {
   const response = await roomFeed(call('POST', '/api/brick-visits/room', { roomUrl, people: people.map((person) => person.uuid) }, { Authorization: `Bearer ${SERVICE_TOKEN}` }));
   expect(response.status).toBe(200);
-  return (await response.json()) as { botId: string; name: string; chatInstructions: string | null; aiProviderRef: string | null; brick: { visiting?: { ownerUuid: string; roomBrickFrom?: string } } }[];
+  return (await response.json()) as { botId: string; name: string; chatInstructions: string | null; aiProviderRef: string | null; brick: { visiting?: { ownerUuid: string; roomBrickFrom?: string; orders?: string } } }[];
 };
 const stillAlive = async (botId: string, owner: Person, roomUrl: string) => {
   const response = await seenFeed(call('POST', '/api/brick-visits/seen', { botId, ownerUuid: owner.uuid, roomUrl }, { Authorization: `Bearer ${SERVICE_TOKEN}` }));
@@ -139,6 +152,7 @@ run('a room’s Brick visits another place, in a real database', () => {
   beforeEach(async () => {
     await prisma.brickVisit.deleteMany({ where: { userId: { in: [sara.id, omar.id, host.id] } } });
     await prisma.bot.deleteMany({ where: { visitOfBotId: halaId } });
+    await prisma.userNotice.deleteMany({ where: { userId: { in: [sara.id, omar.id, host.id] } } });
     await prisma.bot.update({ where: { id: halaId }, data: { enabled: true } });
     await manages(sara, home);
     as(sara);
@@ -149,7 +163,7 @@ run('a room’s Brick visits another place, in a real database', () => {
       expect((await write(away.roomUrl, '  We open at nine.\n\nAsk about the demo.  ')).status).toBe(200);
       expect((await take(away.roomUrl)).status).toBe(200);
       const made = await record(away.universeId);
-      expect(made).toMatchObject({ name: 'Hala', characterTextureId: 'male1', chatInstructions: 'We open at nine.\n\nAsk about the demo.', aiProviderRef: UNIVERSE_AI_REF, roomId: null, behaviorConfig: {} });
+      expect(made).toMatchObject({ name: 'Hala', characterTextureId: 'male1', chatInstructions: 'We open at nine.\n\nAsk about the demo.', aiProviderRef: UNIVERSE_AI_REF, roomId: null, behaviorConfig: { visit: { homeInstructions: false, orders: 'nobody' } } });
       const here = await feed(away.roomUrl, [sara]);
       expect(here).toHaveLength(1);
       expect(here[0]).toMatchObject({ botId: made.id, name: 'Hala', chatInstructions: made.chatInstructions, aiProviderRef: UNIVERSE_AI_REF });
@@ -161,13 +175,13 @@ run('a room’s Brick visits another place, in a real database', () => {
 
     it('knows its name only where nothing was written, and one place’s words never show in another', async () => {
       await write(away.roomUrl, 'Only for away.');
-      expect(await (await read(further.roomUrl)).json()).toEqual({ place: 'further place', text: '' });
+      expect(await (await read(further.roomUrl)).json()).toEqual({ place: 'further place', text: '', homeInstructions: false, orders: 'nobody' });
       expect((await take(further.roomUrl)).status).toBe(200);
       const here = await feed(further.roomUrl, [sara]);
       expect(here[0].chatInstructions).toBeNull();
       expect(JSON.stringify(here)).not.toContain('Only for away.');
       expect(JSON.stringify(here)).not.toContain(HOME_SECRET);
-      expect(await (await read(away.roomUrl)).json()).toEqual({ place: 'away place', text: 'Only for away.' });
+      expect(await (await read(away.roomUrl)).json()).toEqual({ place: 'away place', text: 'Only for away.', homeInstructions: false, orders: 'nobody' });
       // Saving words takes it nowhere, and there is one record a place however often it is saved
       await write(away.roomUrl, 'Changed.');
       expect((await records()).length).toBe(2);
@@ -213,10 +227,98 @@ run('a room’s Brick visits another place, in a real database', () => {
     });
   });
 
+  describe('what the manager lets it do there', () => {
+    it('brings the home instructions only while the setting is on, and keeps no copy of them', async () => {
+      const save = (body: Record<string, unknown>) => putSetup(call('PUT', `/api/room-bricks/${halaId}/setup`, { roomUrl: away.roomUrl, ...body }), ids(halaId));
+      expect(await (await save({ text: 'We open at nine.', homeInstructions: true, orders: 'walker' })).json()).toEqual({ place: 'away place', text: 'We open at nine.', homeInstructions: true, orders: 'walker' });
+      await take(away.roomUrl);
+      let here = await feed(away.roomUrl, [sara]);
+      expect(here[0].chatInstructions).toBe(`We open at nine.\n\n${HOME_SECRET}`);
+      expect(here[0].brick.visiting).toMatchObject({ orders: 'walker' });
+      expect((await record(away.universeId)).chatInstructions).toBe('We open at nine.');
+      // Its host is shown the words written for them, never home's
+      as(host);
+      const hosting = (await list(away.roomUrl)).hosting;
+      expect(hosting.visitors).toMatchObject([{ name: 'Hala', from: 'home place', by: 'sara', text: 'We open at nine.', settings: { homeInstructions: true, orders: 'walker' } }]);
+      expect(JSON.stringify(hosting)).not.toContain(HOME_SECRET);
+      // Saving the words alone leaves the settings as they were
+      as(sara);
+      expect(await (await save({ text: 'Closed today.' })).json()).toMatchObject({ homeInstructions: true, orders: 'walker' });
+      await save({ text: 'Closed today.', homeInstructions: false, orders: 'nobody' });
+      here = await feed(away.roomUrl, [sara]);
+      expect(here[0].chatInstructions).toBe('Closed today.');
+      expect(here[0].brick.visiting).toMatchObject({ orders: 'nobody' });
+      expect(JSON.stringify(here)).not.toContain(HOME_SECRET);
+    });
+  });
+
+  describe('the world visited says yes first', () => {
+    it('only asks until someone who manages Bricks there says yes, and tells them once', async () => {
+      await write(away.roomUrl, 'We open at nine.');
+      for (let i = 0; i < 2; i++) expect(await (await tap(away.roomUrl)).json()).toEqual({ state: 'asked', place: 'away place' });
+      const { id } = await record(away.universeId);
+      expect(await prisma.brickVisit.count({ where: { userId: sara.id } })).toBe(0);
+      expect(await notices(host)).toEqual(['Hala asks to visit']);
+      expect((await list(away.roomUrl)).bricks[0]).toMatchObject({ permit: 'asked', visit: null });
+      // Only a host of this world sees the question or answers it: not the asker, and not someone who is merely here
+      expect((await list(away.roomUrl)).hosting).toBeNull();
+      expect((await answer(id, away.roomUrl, true)).status).toBe(404);
+      as(omar);
+      expect((await answer(id, away.roomUrl, true)).status).toBe(404);
+      as(host);
+      expect((await list(away.roomUrl)).hosting).toEqual({
+        asks: [{ id, name: 'Hala', look: 'male1', from: 'home place', by: 'sara', text: 'We open at nine.', settings: { homeInstructions: false, orders: 'nobody' } }],
+        visitors: [],
+      });
+      // A world that was never asked has nothing to answer
+      expect((await answer(id, further.roomUrl, true)).status).toBe(404);
+      for (let i = 0; i < 2; i++) expect((await answer(id, away.roomUrl, true)).status).toBe(200);
+      expect(await notices(host)).toEqual([]);
+      expect(await notices(sara)).toEqual(['Hala can visit away place']);
+      as(sara);
+      expect(await (await tap(away.roomUrl)).json()).toEqual({ state: 'visiting', place: 'away place' });
+      expect((await feed(away.roomUrl, [sara])).map((one) => one.botId)).toEqual([id]);
+    });
+
+    it('can be sent home at any time, and then has to ask again', async () => {
+      await take(away.roomUrl);
+      const { id } = await record(away.universeId);
+      as(host);
+      expect((await answer(id, away.roomUrl, false)).status).toBe(200);
+      expect(await prisma.brickVisit.count({ where: { userId: sara.id } })).toBe(0);
+      expect(await feed(away.roomUrl, [sara])).toEqual([]);
+      expect(await access(id, omar, 'chat', away.roomUrl)).toBe(false);
+      expect(JSON.stringify(await stillAlive(id, sara, away.roomUrl))).toContain('false');
+      expect(await notices(sara)).toContain('Hala was sent home from away place');
+      as(sara);
+      expect((await list(away.roomUrl)).bricks[0]).toMatchObject({ permit: 'no', visit: null });
+      expect(await (await tap(away.roomUrl)).json()).toMatchObject({ state: 'asked' });
+    });
+
+    it('is a yes for one world only, and at once for the one who would be asked', async () => {
+      const second = await prisma.world.create({ data: { universeId: away.universeId, slug: 'annex', name: 'Annex' } });
+      await prisma.room.create({ data: { worldId: second.id, slug: 'lobby', name: 'Lobby' } });
+      const annex = away.roomUrl.replace('/hq/lobby', '/annex/lobby');
+      await take(away.roomUrl);
+      const { id } = await record(away.universeId);
+      // Its person walks on into the next world of the same place: it waits off the map until that one says yes too
+      expect(await feed(annex, [sara])).toEqual([]);
+      expect(await access(id, omar, 'chat', annex)).toBe(false);
+      expect(await (await tap(annex)).json()).toMatchObject({ state: 'asked' });
+      await prisma.world.delete({ where: { id: second.id } });
+      await bringBack();
+      // The host taking it somewhere of their own is not asked whether they agree
+      as(host);
+      const before = await notices(host);
+      expect(await (await tap(further.roomUrl)).json()).toEqual({ state: 'visiting', place: 'further place' });
+      expect(await notices(host)).toEqual(before);
+    });
+  });
+
   describe('who takes it out, and for how long', () => {
     it('is offered to those who manage it, and is "not found" to everyone else', async () => {
       expect((await list(away.roomUrl)).bricks).toEqual([
-        { id: halaId, name: 'Hala', look: 'male1', home: { universe: 'home place', room: 'Lobby' }, atHome: false, knows: 0, visit: null },
+        { id: halaId, name: 'Hala', look: 'male1', home: { universe: 'home place', room: 'Lobby' }, atHome: false, knows: 0, settings: { homeInstructions: false, orders: 'nobody' }, permit: null, visit: null },
       ]);
       expect((await list(home.roomUrl)).bricks[0].atHome).toBe(true);
       as(omar);
@@ -255,6 +357,8 @@ run('a room’s Brick visits another place, in a real database', () => {
     });
 
     it('lets only one of two people who tap at once have it', async () => {
+      await take(away.roomUrl);
+      await bringBack();
       const answers = await Promise.all([startRoomBrickVisit(halaId, sara.id, away.roomUrl), startRoomBrickVisit(halaId, host.id, further.roomUrl)]);
       expect(answers.filter((answer) => answer.ok)).toHaveLength(1);
       expect(await prisma.brickVisit.count({ where: { bot: { visitOfBotId: halaId } } })).toBe(1);
@@ -262,6 +366,10 @@ run('a room’s Brick visits another place, in a real database', () => {
 
     it('ends as one visit when the same person takes two Bricks at the same moment', async () => {
       const nora = (await prisma.bot.create({ data: { roomId: home.roomId, name: 'Nora', behaviorConfig: {} } })).id;
+      for (const id of [halaId, nora]) {
+        await take(away.roomUrl, id);
+        await bringBack(id);
+      }
       for (let round = 0; round < 3; round++) {
         const answers = await Promise.all([startRoomBrickVisit(halaId, sara.id, away.roomUrl), startRoomBrickVisit(nora, sara.id, away.roomUrl), startVisit(ownBrickId, sara.id, away.roomUrl)]);
         expect(answers.every((answer) => answer.ok)).toBe(true);

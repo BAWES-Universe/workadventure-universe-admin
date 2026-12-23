@@ -249,15 +249,16 @@ export function transformBrickToServerFormat(
  * in, and `brick.visiting` saying whose it walks beside, so the bot server can put it next to that person. It stays with
  * them: no space of its own, no roaming and no greeting. Its voice stays off, as for every Brick.
  *
- * `roomBrickFrom` is set for a room's Brick on a visit (lib/room-brick-visit.ts): the person it walks beside is not its
- * owner, so the bot server answers them as it answers anyone else.
+ * `roomBrick` is set for a room's Brick on a visit (lib/room-brick-visit.ts): the person it walks beside is not its
+ * owner, so the bot server answers them as it answers anyone else, and follows their word only where its manager said so
+ * (`orders`).
  */
 export function transformVisitingBrickToServerFormat(
   bot: Parameters<typeof transformBrickToServerFormat>[0],
   isDefault: boolean,
   where: { roomUrl: string },
   owner: { uuid: string; name: string | null },
-  roomBrickFrom: string | null = null
+  roomBrick: { from: string; orders: 'nobody' | 'walker' } | null = null
 ) {
   const base = transformBrickToServerFormat(bot, isDefault);
   const url = new URL(where.roomUrl);
@@ -266,7 +267,7 @@ export function transformVisitingBrickToServerFormat(
   const worldUrl = `${url.origin}/${parts.slice(0, 3).join('/')}`;
   return {
     ...base,
-    brick: { ...base.brick, visiting: { ownerUuid: owner.uuid, ownerName: owner.name, ...(roomBrickFrom === null ? {} : { roomBrickFrom }) } },
+    brick: { ...base.brick, visiting: { ownerUuid: owner.uuid, ownerName: owner.name, ...(roomBrick === null ? {} : { roomBrickFrom: roomBrick.from, orders: roomBrick.orders }) } },
     roomUrl: where.roomUrl,
     worldUrl,
     universeUrl,

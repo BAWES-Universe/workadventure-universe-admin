@@ -4,7 +4,7 @@ import { getBrickLimits } from '@/lib/bot-limits';
 import { mayReadRoomBots, whoMayReadRoomBots } from '@/lib/bot-room-access';
 import { canManageBots } from '@/lib/bot-permissions';
 import { ownsBrick } from '@/lib/brick';
-import { visitRecordStands } from '@/lib/room-brick-stands';
+import { visitRecordStands, visitSettings } from '@/lib/room-brick-stands';
 import { parsePlayUri } from '@/lib/utils';
 
 /**
@@ -215,7 +215,7 @@ export async function keepVisitAlive(botId: string, ownerUuid: string, roomUrl: 
   const place = await placeOfRoomUrl(roomUrl);
   if (!place || !place.takesVisits || !(await mayReadRoomBots(place.room, visit.userId))) return false;
   // A room's Brick on a visit stays off the map anywhere its record may not stand
-  if (visit.bot.visitOfBotId !== null && !(await visitRecordStands(visit.bot, visit.userId, place))) return false;
+  if (visit.bot.visitOfBotId !== null && !(await visitRecordStands({ ...visit.bot, id: botId }, visit.userId, place))) return false;
   // A sighting only counts in the room the visit is in: an owner who has already walked on to another room is not seen by the
   // Brick they left, and a late sighting from there must not pull the visit back (nor end it: the Brick is alive, elsewhere)
   // The row is only touched while it is still live and still in this room, so a visit that ran out or moved between the read
@@ -259,7 +259,7 @@ export async function whereIsBrick(botId: string, roomUrl: string | null, now: D
     const place = await placeOfRoomId(visit.roomId);
     // Its owner's access is checked now, not only when the visit began: where they may no longer open the room, the Brick is
     // nowhere other people can reach it
-    const stands = !!place?.takesVisits && (visit.bot.visitOfBotId === null || (await visitRecordStands(visit.bot, visit.userId, place)));
+    const stands = !!place?.takesVisits && (visit.bot.visitOfBotId === null || (await visitRecordStands({ ...visit.bot, id: botId }, visit.userId, place)));
     if (stands && (await mayReadRoomBots(place!.room, visit.userId))) candidates.push({ kind: 'visiting', roomId: visit.roomId, ownerId: visit.userId });
   }
   if (candidates.length === 0) return null;
@@ -358,11 +358,20 @@ export async function bricksForRoom(roomUrl: string, peopleUuids: string[], now:
   const stands = await Promise.all(inRoom.map((row) => row.bot.visitOfBotId === null ? true : visitRecordStands(row.bot, row.userId, place)));
   const standing = inRoom.filter((_, at) => stands[at]);
   const late = seen.filter((row) => !inThisRoom.has(row.userId)).map((row) => row.user.uuid);
-  // A room's Brick on a visit says where it is from, for its card
+  // A room's Brick on a visit says where it is from, for its card, and takes what its manager's settings say
   const homes = standing.flatMap((row) => row.bot.visitOfBotId ?? []);
-  const from = homes.length === 0 ? [] : await prisma.bot.findMany({ where: { id: { in: homes } }, select: { id: true, room: { select: { world: { select: { universe: { select: { name: true } } } } } } } });
-  const homeName = new Map(from.map((home) => [home.id, home.room?.world.universe.name ?? null]));
-  return { place, visiting: standing.map((row) => ({ ownerUuid: row.user.uuid, ownerName: row.user.name, bot: row.bot, roomBrickFrom: row.bot.visitOfBotId === null ? null : homeName.get(row.bot.visitOfBotId) ?? '' })), late };
+  const from = homes.length === 0 ? [] : await prisma.bot.findMany({ where: { id: { in: homes } }, select: { id: true, chatInstructions: true, room: { select: { world: { select: { universe: { select: { name: true } } } } } } } });
+  const homeOf = new Map(from.map((home) => [home.id, home]));
+  const visiting = standing.map((row): VisitingBrickRow => {
+    const who = { ownerUuid: row.user.uuid, ownerName: row.user.name };
+    if (row.bot.visitOfBotId === null) return { ...who, bot: row.bot, roomBrick: null };
+    const home = homeOf.get(row.bot.visitOfBotId);
+    const settings = visitSettings(row.bot.behaviorConfig);
+    // Read from the home Brick as it is now, never copied: switching the setting off leaves nothing of it behind
+    const words = [row.bot.chatInstructions, settings.homeInstructions ? home?.chatInstructions : null].filter(Boolean).join('\n\n');
+    return { ...who, bot: { ...row.bot, chatInstructions: words || null }, roomBrick: { from: home?.room?.world.universe.name ?? '', orders: settings.orders } };
+  });
+  return { place, visiting, late };
 }
 
 export const VISITING_BOT_SELECT = {
@@ -384,10 +393,15 @@ export const VISITING_BOT_SELECT = {
   visitUniverseId: true,
 } satisfies Prisma.BotSelect;
 
+export interface RoomBrickCompany {
+  from: string;
+  orders: 'nobody' | 'walker';
+}
+
 export interface VisitingBrickRow {
   ownerUuid: string;
   ownerName: string | null;
   bot: Prisma.BotGetPayload<{ select: typeof VISITING_BOT_SELECT }>;
-  /** The home universe's name for a room's Brick on a visit (lib/room-brick-visit.ts); null for a person's own Brick. */
-  roomBrickFrom: string | null;
+  /** For a room's Brick on a visit (lib/room-brick-visit.ts), its home universe's name and whom it listens to; null for a person's own Brick. */
+  roomBrick: RoomBrickCompany | null;
 }

@@ -41,7 +41,7 @@ export async function POST(request: NextRequest) {
     if (!withLate && visiting.length === 0 && late.length > 0) return NextResponse.json({ error: 'Late: the person is in another room now' }, { status: 409 });
     const defaults = visiting.length > 0 ? await prisma.defaultBrick.findMany({ where: { botId: { in: visiting.map((row) => row.bot.id) } }, select: { botId: true } }) : [];
     const defaultIds = new Set(defaults.map((row) => row.botId));
-    const bricks = visiting.map((row) => transformVisitingBrickToServerFormat(row.bot, defaultIds.has(row.bot.id), { roomUrl }, { uuid: row.ownerUuid, name: row.ownerName }, row.roomBrickFrom));
+    const bricks = visiting.map((row) => transformVisitingBrickToServerFormat(row.bot, defaultIds.has(row.bot.id), { roomUrl }, { uuid: row.ownerUuid, name: row.ownerName }, row.roomBrick));
     return NextResponse.json(withLate ? { bricks, late } : bricks);
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') {

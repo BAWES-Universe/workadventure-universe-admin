@@ -98,6 +98,8 @@ model User {
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
+  visitsAsked    RoomVisitPermit[] @relation("RoomVisitAsked")
+  visitsAnswered RoomVisitPermit[] @relation("RoomVisitAnswered")
 
   @@map("users")
 }
@@ -544,6 +546,7 @@ model World {
   roomAccesses RoomAccess[]
   membershipInvitations MembershipInvitation[]
   avatarScopes AvatarSetScope[]
+  visitPermits  RoomVisitPermit[]
 
   @@unique([universeId, slug]) // Slug unique within universe
   @@map("worlds")
@@ -1142,6 +1145,7 @@ model Bot {
 
   // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
   sideBySideToldAt DateTime? @map("side_by_side_told_at")
+  visitPermits  RoomVisitPermit[]
 
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
@@ -1191,6 +1195,28 @@ model BrickVisit {
 
   @@index([roomId, seenAt])
   @@map("brick_visits")
+}
+
+// Whether a world lets a room's Brick visit it (lib/room-brick-host.ts): one row per visiting record and world. The
+// Brick stands in a world only while this says `yes`, which someone who manages Bricks there answers.
+model RoomVisitPermit {
+  botId        String    @map("bot_id")
+  worldId      String    @map("world_id")
+  // asked | yes | no
+  state        String    @db.VarChar(5)
+  askedById    String?   @map("asked_by_id")
+  askedAt      DateTime  @default(now()) @map("asked_at")
+  answeredById String?   @map("answered_by_id")
+  answeredAt   DateTime? @map("answered_at")
+
+  bot        Bot   @relation(fields: [botId], references: [id], onDelete: Cascade)
+  world      World @relation(fields: [worldId], references: [id], onDelete: Cascade)
+  askedBy    User? @relation("RoomVisitAsked", fields: [askedById], references: [id], onDelete: SetNull)
+  answeredBy User? @relation("RoomVisitAnswered", fields: [answeredById], references: [id], onDelete: SetNull)
+
+  @@id([botId, worldId])
+  @@index([worldId, state])
+  @@map("room_visit_permits")
 }
 
 // Someone who met a Brick that was visiting or standing in a place, and may keep writing to it after the visit is over (game
