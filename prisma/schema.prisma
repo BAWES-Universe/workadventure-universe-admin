@@ -95,6 +95,7 @@ model User {
   artifactPasses   ArtifactPass[]    @relation("ArtifactPassHolder")
   libraryItemsAdded    LibraryItem[]        @relation("LibraryItemAdder")
   libraryItemsWithdrawn LibraryItem[]       @relation("LibraryItemWithdrawer")
+  libraryReports LibraryReport[] @relation("LibraryReporter")
   libraryVersionsAdded LibraryItemVersion[] @relation("LibraryVersionAdder")
   libraryPasses        LibraryPass[]        @relation("LibraryPassHolder")
   nearbySharedItems NearbySharedItem[]
@@ -383,6 +384,7 @@ model LibraryItem {
   versions   LibraryItemVersion[]
   shelfItems LibraryShelfItem[]
   passes     LibraryPass[]
+  reports    LibraryReport[]
 
   @@unique([universeId, sourceArtifactId])
   @@index([universeId, createdAt])
@@ -420,6 +422,20 @@ model LibraryItemVersion {
 
 // "Start here" (kind start_here, one per Universe) and the named collections. A shelf only says where a copy is shown: taking a
 // copy off a shelf never changes who may open it.
+// A member's report of a team copy to that team's admins: one per member and copy, gone with either of them.
+model LibraryReport {
+  itemId     String   @map("item_id")
+  reporterId String   @map("reporter_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  item     LibraryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  reporter User        @relation("LibraryReporter", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@id([itemId, reporterId])
+  @@index([reporterId])
+  @@map("library_reports")
+}
+
 model LibraryShelf {
   id         String   @id @default(uuid())
   universeId String   @map("universe_id")

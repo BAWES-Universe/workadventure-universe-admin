@@ -43,6 +43,9 @@ import {
   updateTeamCopy,
   withdrawTeamCopy,
 } from '@/lib/library-service';
+import { clearTeamCopyReports, listLibraryTeams, reportTeamCopy } from '@/lib/library-game';
+import { POST as teamsRoute } from '@/app/api/library/teams/route';
+import { POST as reportRoute } from '@/app/api/library/items/[id]/report/route';
 import { servePassFile } from '@/lib/pass-files';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
 import { hashOf } from '@/lib/artifact-pass';
@@ -2143,6 +2146,17 @@ run('the team Library (real database)', () => {
       expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('owner'), name: `Route ${tag}` })).status).toBe(200);
     });
 
+    test('add and update record the zone the game sends, so the day is the person’s own', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const person = personOf('maker');
+      const added = await call(addRoute, { universeId: universes.a, person, artifactId: source.id, version: 1, timeZone: 'Pacific/Kiritimati' });
+      expect(added.status).toBe(200);
+      const itemId = (added.body.item as { id: string }).id;
+      expect((await call(updateRoute, { person, version: 2, timeZone: 'Pacific/Midway' }, { id: itemId })).status).toBe(200);
+      const rows = await prisma.dailyPublication.findMany({ where: { artifactId: source.id }, orderBy: { teamCopyVersion: 'asc' } });
+      expect(rows.map((row) => row.timeZone)).toEqual(['Pacific/Kiritimati', 'Pacific/Midway']);
+    });
+
     test('the check route: 401 without the token, 400 for a shape that does not fit, and the same answers as the service', async () => {
       const source = await makeArtifact('maker', { versions: 2 });
       const body = { universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 };
@@ -2494,6 +2508,138 @@ run('the team Library (real database)', () => {
         expect((await deleteAs(people.owner.id, id)).status).toBe(200);
         expect(await prisma.universe.count({ where: { id } })).toBe(0);
       });
+    });
+  });
+
+  describe('what the game screens ask: teams, teams left, and reports to the admins', () => {
+    let id: string;
+    let mine: { id: string; latest: number };
+    let itemId: string;
+
+    beforeAll(async () => {
+      id = await makeUniverse('screens', 'owner');
+      for (const who of ['maker', 'member', 'editor']) await join('screens', who, who === 'editor' ? 'editor' : undefined);
+      mine = await makeArtifact('maker', { versions: 2 });
+      itemId = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: mine.id, version: 1 }, ctx())).item.id;
+    });
+
+    test('a team is listed with its number of people, and the team copy of the artifact asked about', async () => {
+      const team = (await listLibraryTeams({ person: personOf('maker'), artifactId: mine.id })).teams.find((row) => row.id === id);
+      // The owner and three members
+      expect(team).toMatchObject({ name: 'Team screens', members: 4, copy: { itemId, latestVersion: 1, sourceVersion: 1, mine: true } });
+      expect(Date.parse(team?.copy?.updatedAt ?? '')).not.toBeNaN();
+    });
+
+    test('someone else never hears of a team copy through an artifact that is not theirs, and a withdrawn copy is not named', async () => {
+      const theirs = (await listLibraryTeams({ person: personOf('member'), artifactId: mine.id })).teams.find((row) => row.id === id);
+      expect(theirs).toBeDefined();
+      expect(theirs).not.toHaveProperty('copy');
+      await withdrawTeamCopy(itemId, personOf('owner'), ctx());
+      try {
+        expect((await listLibraryTeams({ person: personOf('maker'), artifactId: mine.id })).teams.find((row) => row.id === id)).not.toHaveProperty('copy');
+      } finally {
+        await restoreTeamCopy(itemId, personOf('owner'), ctx());
+      }
+    });
+
+    test('outsiders, world-only people and banned members are not given a team; a guest is asked to sign in', async () => {
+      for (const who of ['outsider', 'worldonly']) {
+        expect((await listLibraryTeams({ person: personOf(who) })).teams.map((row) => row.id)).not.toContain(id);
+      }
+      const ban = await prisma.ban.create({ data: { userId: people.member.id, universeId: id, isActive: true, reason: 'test', bannedById: people.owner.id } });
+      try {
+        const answer = await listLibraryTeams({ person: personOf('member') });
+        expect(answer.teams.map((row) => row.id)).not.toContain(id);
+        // A ban is not leaving
+        expect(answer.left.map((row) => row.id)).not.toContain(id);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      expect(await refused(listLibraryTeams({ person: personOf('guest') }))).toBe('sign_in_required');
+    });
+
+    test('someone who left is told the team keeps what they added: the name and how many, nothing else', async () => {
+      const leaver = 'second';
+      await join('screens', leaver);
+      const theirs = await makeArtifact(leaver);
+      await addTeamCopy({ universeId: id, person: personOf(leaver), artifactId: theirs.id }, ctx());
+      expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).not.toContain(id);
+      await leaveUniverse(prisma, id, people[leaver].id);
+      const answer = await listLibraryTeams({ person: personOf(leaver) });
+      expect(answer.teams.map((row) => row.id)).not.toContain(id);
+      expect(answer.left.find((row) => row.id === id)).toEqual({ id, name: 'Team screens', items: 1 });
+    });
+
+    test('someone banned and then removed is not told of the team as one they left', async () => {
+      const leaver = 'second';
+      const theirs = await makeArtifact(leaver);
+      await join('screens', leaver);
+      await addTeamCopy({ universeId: id, person: personOf(leaver), artifactId: theirs.id }, ctx());
+      await leaveUniverse(prisma, id, people[leaver].id);
+      const ban = await prisma.ban.create({ data: { userId: people[leaver].id, universeId: id, isActive: true } });
+      try {
+        expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).not.toContain(id);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).toContain(id);
+    });
+
+    test('a member reports once however often they say it; only arrangers see the count, and they can clear it', async () => {
+      expect(await reportTeamCopy(itemId, personOf('member'))).toEqual({ reported: true });
+      await reportTeamCopy(itemId, personOf('member'));
+      expect(await prisma.libraryReport.count({ where: { itemId } })).toBe(1);
+      const seen = async (who: string) => (await listTeamLibrary({ universeId: id, person: personOf(who) }, ctx())).items.find((row) => row.id === itemId);
+      expect(await seen('owner')).toMatchObject({ reports: 1, mine: false });
+      expect(await seen('editor')).toMatchObject({ reports: 1 });
+      expect(await seen('member')).not.toHaveProperty('reports');
+      expect(await seen('maker')).toMatchObject({ mine: true });
+      expect((await openTeamCopy(itemId, personOf('owner'), null, ctx())).item.reports).toBe(1);
+      expect(await refused(clearTeamCopyReports(itemId, personOf('member')))).toBe('organize_required');
+      await clearTeamCopyReports(itemId, personOf('editor'));
+      expect(await seen('owner')).not.toHaveProperty('reports');
+    });
+
+    test('nobody outside the team can report, and reports go with the copy', async () => {
+      expect(await refused(reportTeamCopy(itemId, personOf('outsider')))).toBe('not_found');
+      await reportTeamCopy(itemId, personOf('member'));
+      await deleteTeamCopy(itemId, personOf('owner'), ctx());
+      expect(await prisma.libraryReport.count({ where: { itemId } })).toBe(0);
+    });
+
+    test('adding and updating a team copy write the daily publishing record, and say whether it completed the day', async () => {
+      const who = 'member';
+      const work = await makeArtifact(who, { versions: 2 });
+      const added = await addTeamCopy({ universeId: id, person: personOf(who), artifactId: work.id, version: 1 }, ctx());
+      const updated = await updateTeamCopy({ itemId: added.item.id, person: personOf(who), version: 2 }, ctx());
+      const rows = await prisma.dailyPublication.findMany({ where: { userId: people[who].id, artifactId: work.id }, orderBy: { version: 'asc' } });
+      expect(rows.map((row) => [row.action, row.destination, row.teamId, row.teamCopyId, row.teamCopyVersion, row.version])).toEqual([
+        ['publish', 'library', id, added.item.id, 1, 1],
+        ['publish', 'library', id, added.item.id, 2, 2],
+      ]);
+      expect(added.dayEarned).toBe(rows[0].dayEarned);
+      expect(added.localDate).toBe(rows[0].localDate);
+      // One earned day however many publishes
+      expect(updated.dayEarned).toBe(false);
+    });
+
+    test('the two routes ask for the game server’s token and keep to their bodies', async () => {
+      const call = (route: typeof teamsRoute, body: unknown, token: string | null) =>
+        route(new NextRequest('http://orbit.test/api/library', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } }), {
+          params: Promise.resolve({ id: 'nothing' }),
+        });
+      const before = process.env.ADMIN_API_TOKEN;
+      process.env.ADMIN_API_TOKEN = 'game-token';
+      try {
+        expect((await call(teamsRoute, { person: personOf('maker') }, null)).status).toBe(401);
+        expect((await call(teamsRoute, { person: personOf('maker'), extra: 1 }, 'game-token')).status).toBe(400);
+        expect((await call(teamsRoute, { person: personOf('maker') }, 'game-token')).status).toBe(200);
+        expect((await call(reportRoute, { person: personOf('maker') }, null)).status).toBe(401);
+        expect((await call(reportRoute, { person: personOf('maker') }, 'game-token')).status).toBe(404);
+      } finally {
+        if (before === undefined) delete process.env.ADMIN_API_TOKEN;
+        else process.env.ADMIN_API_TOKEN = before;
+      }
     });
   });
 });

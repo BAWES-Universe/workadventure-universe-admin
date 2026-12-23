@@ -211,8 +211,11 @@ export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
 export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional() }).strict();
 
+/** The person's IANA zone, for the daily publishing record. Optional: without it the saved one applies. */
+export const sentZone = z.string().max(100).optional();
+
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
-export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
+export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish(), timeZone: sentZone }).strict();
 
 /** `shelf`: "auto" (Universe chooses), "none" (New only) or a shelf id. */
 export const discoverSchema = z.object({ viewer: viewerSchema, ...discoverFields }).strict();
