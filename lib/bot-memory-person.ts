@@ -2,7 +2,7 @@ import { clearOwnerCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
-import { apartIdOf, currentIdOf, earlierIdOf, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, unverifiedGuestId, type BotServerAsker } from '@/lib/player-id';
+import { apartIdOf, currentIdOf, earlierIdOf, isSetAsideId, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, unverifiedGuestId, type BotServerAsker } from '@/lib/player-id';
 import { memoryItemsOf, withoutForgotten, withoutItems, MEMORY_ITEM_KINDS, type ForgottenKey, type MemoryItem, type MemoryItemKind } from '@/lib/bot-memory-items';
 
 /**
@@ -138,6 +138,8 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     const asked = new Map<string, Map<string, Date>>();
     for (const userUuid of people) {
       asked.set(userUuid, new Map());
+      // No bot server holds a row set aside: its marker is for what Orbit keeps and shows, and counts as dropped
+      const droppedAt = isSetAsideId(userUuid) ? now : null;
       for (const [itemKey, kind] of keys) {
         // A Forget kept as newer, by a late report or by another Forget that took its turn first, is never made older
         const kept = await tx.botMemoryItemForget.findUnique({ where: { botId_userUuid_itemKey: { botId, userUuid, itemKey } }, select: { createdAt: true } });
@@ -146,8 +148,8 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
         await tx.botMemoryItemForget.upsert({
           where: { botId_userUuid_itemKey: { botId, userUuid, itemKey } },
           // Forgotten again after it was said again: the Forget is as new as the second one (never older than one already kept)
-          update: newer ? { droppedAt: null } : { createdAt: now, droppedAt: null },
-          create: { botId, userUuid, itemKey, kind, createdAt: now },
+          update: newer ? { droppedAt } : { createdAt: now, droppedAt },
+          create: { botId, userUuid, itemKey, kind, createdAt: now, ...(droppedAt && { droppedAt }) },
         });
       }
     }
@@ -200,12 +202,13 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     for (const row of rows) {
       const items = memoryItemsOf(row.memories);
       count = Math.max(count, items.length);
+      const droppedAt = isSetAsideId(row.userUuid) ? now : null;
       for (const item of items) {
         const kept = await tx.botMemoryItemForget.findUnique({ where: { botId_userUuid_itemKey: { botId, userUuid: row.userUuid, itemKey: item.id } }, select: { createdAt: true } });
         await tx.botMemoryItemForget.upsert({
           where: { botId_userUuid_itemKey: { botId, userUuid: row.userUuid, itemKey: item.id } },
-          update: kept && kept.createdAt > now ? { droppedAt: null } : { createdAt: now, droppedAt: null },
-          create: { botId, userUuid: row.userUuid, itemKey: item.id, kind: item.kind, createdAt: now },
+          update: kept && kept.createdAt > now ? { droppedAt } : { createdAt: now, droppedAt },
+          create: { botId, userUuid: row.userUuid, itemKey: item.id, kind: item.kind, createdAt: now, ...(droppedAt && { droppedAt }) },
         });
       }
       await tx.botsMemory.deleteMany({ where: { id: row.id } });
@@ -213,8 +216,8 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     // The person as a whole, by every id the bot server may name them by, saved or not: it drops them from memory, and
     // Orbit skips their saves until it says it did. A row's own id is one of them too.
     for (const userUuid of new Set([...(await refsNotHeldByOthers(tx, botId, who)), ...rows.map((row) => row.userUuid)])) {
-      // Not a second one for an id that just got its Forget by being set apart
-      if (!moved.has(userUuid)) await tx.botMemoryForget.create({ data: { botId, userUuid } });
+      // Not a second one for an id that just got its Forget by being set apart, and none for a row no bot server holds
+      if (!moved.has(userUuid) && !isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId, userUuid } });
     }
     // What the Brick kept of a long file review (notes it wrote about their files) is something it remembers about them too: it goes with the rest. The files themselves stay
     await tx.fileReview.deleteMany({ where: { botId, personId: who.userId } });
@@ -332,10 +335,9 @@ interface SetApart {
   rowId: number;
 }
 
-/** What a move did: the row of another account that was set apart, and the row folded into the person's other one. */
+/** What a move did: the row of another account that was set apart. */
 interface Moved {
   aside?: SetApart;
-  folded?: { from: number; into: number };
 }
 
 /**
@@ -479,7 +481,7 @@ async function keepAsHistory(tx: MemoryTx, botId: string, userUuid: string, form
 }
 
 /** One memory row written under `sentAs`, whose account is `owner`, moves to `userUuid`, the saved id. */
-async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string, late: Prisma.BotsMemoryGetPayload<object> | null, owner: string | null): Promise<Moved> {
+async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string, late: Prisma.BotsMemoryGetPayload<object> | null, owner: string | null, keep?: number): Promise<Moved> {
   if (!late) return {};
   // Forgotten, and the bot server has not reported it yet: what arrived under their email goes, and is not moved in
   const everyone = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, userUuid: null }, select: { id: true } });
@@ -528,9 +530,14 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
     });
     return apart ? { aside: { from: older.id === late.id ? sentAs : userUuid, to: setAside, rowId: older.id } } : {};
   }
+  // One row of the two is left. Where somebody picked the late one, it is the one, so picking it again finds it
+  const [stays, goes] = late.id === keep ? [late.id, kept.id] : [kept.id, late.id];
+  // The one that goes is removed first: it may be the one that holds the id in use
+  await tx.botsMemory.delete({ where: { id: goes } });
   await tx.botsMemory.update({
-    where: { id: kept.id },
+    where: { id: stays },
     data: {
+      userUuid,
       userId,
       isGuest,
       userName: newer.userName ?? older.userName,
@@ -540,8 +547,7 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
       updatedAt: newer.updatedAt,
     },
   });
-  await tx.botsMemory.delete({ where: { id: late.id } });
-  return { folded: { from: late.id, into: kept.id } };
+  return {};
 }
 
 /**
@@ -571,17 +577,15 @@ async function stripForgotten(tx: MemoryTx, botId: string, userUuid: string, row
  * saved id, before anything is read or written for the Brick. Somebody with a whole Forget still on its way keeps no row.
  * Where both ids have a row with memory, the newer is used and the older is kept as history; where only one has, it is kept
  * with the newer mood, so an emotions-only save never hides what was remembered. It throws when it cannot: whoever is about to write
- * or forget must not go on as if the rows had moved. Answers the rows folded into another: the one that went to the one that
- * holds it now.
+ * or forget must not go on as if the rows had moved. `keep` is a row somebody picked: where two become one, it is the one.
  */
-export async function adoptEmailRows(botId: string): Promise<Map<number, number>> {
+export async function adoptEmailRows(botId: string, keep?: number): Promise<void> {
   const email = '^[^@[:space:]]+@[^@[:space:]]+$';
   const found = await prisma.$queryRaw<{ id: string }[]>`SELECT "user_uuid" AS "id" FROM "bots_memory" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}
     UNION SELECT "user_uuid" FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}`;
   // Only what the routes take for an email: the database counts fewer kinds of space, and an id that is not moved must not fail the rest
   const late = (found ?? []).filter(({ id }) => storedPlayerId(id) !== id);
-  const folded = new Map<number, number>();
-  if (late.length === 0) return folded;
+  if (late.length === 0) return;
   await prisma.$transaction(async (tx) => {
     if (await purgedUnderLock(tx, botId)) return;
     await lockRowMoves(tx, botId);
@@ -590,9 +594,7 @@ export async function adoptEmailRows(botId: string): Promise<Map<number, number>
       const userUuid = storedPlayerId(sentAs);
       const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
       const owner = await ownerOf(tx, sentAs, row);
-      const moved = await moveLateRow(tx, botId, sentAs, userUuid, row, owner);
-      if (moved.folded) folded.set(moved.folded.from, moved.folded.into);
-      const { aside } = moved;
+      const { aside } = await moveLateRow(tx, botId, sentAs, userUuid, row, owner, keep);
       // A row of another account keeps the Forgets it had, and they reach nobody else
       if (aside) await moveItemForgets(tx, botId, aside.from, aside.to, false);
       if (aside?.from !== sentAs) {
@@ -612,7 +614,6 @@ export async function adoptEmailRows(botId: string): Promise<Map<number, number>
       if (aside) await stripForgotten(tx, botId, aside.to, { id: aside.rowId });
     }
   });
-  return folded;
 }
 
 /**
