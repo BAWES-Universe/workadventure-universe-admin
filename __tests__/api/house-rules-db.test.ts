@@ -183,6 +183,10 @@ run('house rules against a real database', () => {
       worldName: 'Bawes',
       universeName: 'Nebula',
       setBy: 'world',
+      ringsBy: 'room',
+      friendRequestsBy: 'room',
+      findByNameBy: null,
+      hideRoomNameBy: null,
       rings: 'off',
       ringsMembersOf: '',
       friendRequests: 'members',
@@ -197,6 +201,29 @@ run('house rules against a real database', () => {
     expect(card?.setBy).toBe('universe');
     // The whole universe is quiet: nothing to say about elsewhere
     expect(card?.elsewhere).toBeNull();
+  });
+
+  it('says which level each rule on the card comes from', async () => {
+    await call(patchUniverse, 'owner', universeId, { friendRequests: 'members', findByName: 'off' });
+    await call(patchWorld, 'owner', worldId, { rings: 'members', hideRoomName: true });
+    await call(patchRoom, 'owner', libraryId, { rings: 'off', findByName: 'off' });
+    expect(await houseRulesHere(uuids.member, link('library'))).toMatchObject({
+      ringsBy: 'room',
+      friendRequestsBy: 'universe',
+      // The wider level is the one the room cannot loosen
+      findByNameBy: 'universe',
+      hideRoomNameBy: 'world',
+      friendRequestsMembersOf: 'Nebula',
+      // What an older game reads is as before
+      setBy: 'world',
+    });
+    // A world's members are fewer than its universe's, so theirs is the rule that holds
+    await call(patchRoom, 'owner', libraryId, { rings: null, friendRequests: 'members' });
+    expect(await houseRulesHere(uuids.member, link('library'))).toMatchObject({
+      ringsBy: 'world',
+      friendRequestsBy: 'room',
+      friendRequestsMembersOf: 'Bawes',
+    });
   });
 
   it('holds friend requests to the rules where the person is now', async () => {

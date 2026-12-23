@@ -1,15 +1,24 @@
 /** What the game asks about house rules, on behalf of the person it names: the rules where they are, and whether a ring may go through. */
 import { findAccount, loadPeopleSettings } from '@/lib/friends';
 import type { RingFrom } from '@/lib/people-settings';
-import { effectiveRules, placesAt, reach, strictest, type Limit, type LimitKind, type Place } from '@/lib/house-rules';
+import { effectiveRules, placesAt, reach, strictest, type HouseRules, type Limit, type LimitKind, type Place, type PlaceLevel } from '@/lib/house-rules';
+import { ruleSource } from '@/lib/house-rules-levels';
 
 /** The card for the room someone is in. */
 export interface HouseRulesHere {
   roomName: string;
   worldName: string;
   universeName: string;
-  /** Whose admins the card names: the world's when the world or the room sets the rule, else the universe's. */
+  /**
+   * Whose admins the card names: the world's when the world or the room sets the rule, else the universe's. Kept for
+   * games from before each rule said its own level.
+   */
   setBy: 'universe' | 'world';
+  /** Which level each rule comes from; null where there is no such rule. */
+  ringsBy: PlaceLevel | null;
+  friendRequestsBy: PlaceLevel | null;
+  findByNameBy: PlaceLevel | null;
+  hideRoomNameBy: PlaceLevel | null;
   rings: Limit | null;
   /** For `members`: the world or universe whose members may. Empty otherwise. */
   ringsMembersOf: string;
@@ -48,11 +57,18 @@ export async function houseRulesHere(userUuid: string | null, playUri: string): 
     if (ringFrom !== 'nobody') elsewhere = ringFrom;
   }
 
+  const levels = (['universe', 'world', 'room'] as const).map((level) => ({ level, rules: place[level].rules }));
+  const by = (kind: keyof HouseRules): PlaceLevel | null => ruleSource(kind, levels)?.level ?? null;
+
   return {
     roomName: place.room.name,
     worldName: place.world.name,
     universeName: place.universe.name,
     setBy,
+    ringsBy: by('rings'),
+    friendRequestsBy: by('friendRequests'),
+    findByNameBy: by('findByName'),
+    hideRoomNameBy: by('hideRoomName'),
     rings: rules.rings ?? null,
     ringsMembersOf: membersOf(place, 'rings', rules.rings),
     friendRequests: rules.friendRequests ?? null,

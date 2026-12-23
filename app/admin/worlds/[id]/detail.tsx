@@ -29,6 +29,7 @@ import { useCanInvite } from '../../components/universe-people';
 import MemberList from '../../components/member-list';
 import MembersRow from '../../components/members-row';
 import { AddButton, BrowseButton, Crumb, PlaceHero, RoomRows, SectionHead, StarButton, playPathOf, type RoomRowData } from '../../components/place-hero';
+import { HouseRulesButton, useMaySetHouseRules } from '../../components/house-rules';
 import WorldSafety, { useWorldSafety, waitingCount } from '../../components/world-safety';
 import RecentVisitors from '../../components/recent-visitors';
 import { VisitorPeople } from '../../components/visitor-people';
@@ -114,6 +115,7 @@ function WorldDetail({ view }: { view: WorldView }) {
   }, [view, searchParams, id, replacePage]);
   // Reports and bans, only for the people who run this world; everyone else gets no Safety tab
   const safety = useWorldSafety(id);
+  const maySetRules = useMaySetHouseRules('world', id);
   const waiting = waitingCount(safety.data);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   // Each room's activity for its card, asked for once per room (a failure offers a retry, never a request loop).
@@ -354,13 +356,16 @@ function WorldDetail({ view }: { view: WorldView }) {
         }
         manageLine={!isEditing && world.manages === true ? 'You run this world' : undefined}
         manage={
-          !isEditing && world.canEdit === true ? (
+          !isEditing && (world.canEdit === true || maySetRules) ? (
             <>
-              <Button variant="outline" onClick={() => setIsEditing(true)}>
-                <Pencil aria-hidden="true" />
-                Edit
-              </Button>
-              {(safety.data || safety.failed) && (
+              {world.canEdit === true && (
+                <Button variant="outline" onClick={() => setIsEditing(true)}>
+                  <Pencil aria-hidden="true" />
+                  Edit
+                </Button>
+              )}
+              {maySetRules && <HouseRulesButton level="world" id={id} />}
+              {world.canEdit === true && (safety.data || safety.failed) && (
                 <Button variant="outline" asChild>
                   <Link href={`/admin/worlds/${id}/safety`}>
                     <ShieldCheck aria-hidden="true" />

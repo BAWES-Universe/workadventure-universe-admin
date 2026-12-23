@@ -7,6 +7,7 @@ import { useHere } from '../../hooks/use-place-data';
 import RecentVisitors from '../../components/recent-visitors';
 import { VisitorPeople } from '../../components/visitor-people';
 import RoomMembers from '../../components/room-members';
+import { HouseRulesButton, useMaySetHouseRules } from '../../components/house-rules';
 
 import { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
@@ -109,6 +110,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
   const [currentRoomPath, setCurrentRoomPath] = useState<string | null>(null);
   const [togglingStar, setTogglingStar] = useState(false);
   const { here, known: hereKnown, byRoom } = useHere('room', id);
+  const maySetRules = useMaySetHouseRules('room', id);
   // The other rooms of this world, for "Also in <world>".
   const [siblings, setSiblings] = useState<{ id: string; slug: string; name: string; description: string | null; _count: { favorites: number } }[]>([]);
   const siblingIds = useMemo(() => siblings.map((sibling) => sibling.id), [siblings]);
@@ -645,11 +647,16 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
         }
         manageLine={canEdit && room.manages !== false ? 'You run this room’s world' : undefined}
         manage={
-          canEdit ? (
-            <Button variant="outline" onClick={() => setIsEditing(true)}>
-              <Pencil aria-hidden="true" />
-              Edit
-            </Button>
+          canEdit || maySetRules ? (
+            <>
+              {canEdit && (
+                <Button variant="outline" onClick={() => setIsEditing(true)}>
+                  <Pencil aria-hidden="true" />
+                  Edit
+                </Button>
+              )}
+              {maySetRules && <HouseRulesButton level="room" id={id} />}
+            </>
           ) : undefined
         }
       />

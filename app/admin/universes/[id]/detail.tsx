@@ -6,6 +6,7 @@ import RecentVisitors from '../../components/recent-visitors';
 import UniverseMembersRow from '../../components/universe-members-row';
 import { VisitorPeople } from '../../components/visitor-people';
 import { AddButton, BrowseButton, By, PlaceHero, Rank, SectionHead, StarButton, WorldGroups, playPathOf, type WorldGroupData } from '../../components/place-hero';
+import { HouseRulesButton, useMaySetHouseRules } from '../../components/house-rules';
 
 import { useState, useEffect, useMemo } from 'react';
 import { useRouter, useParams } from 'next/navigation';
@@ -93,6 +94,7 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
   const worldIds = useMemo(() => universe?.worlds?.map((world) => world.id) ?? [], [universe]);
   const universeSummaries = useEntitySummaries('universes', useMemo(() => [id], [id]));
   const { here, known: hereKnown, byRoom } = useHere('universe', id);
+  const maySetRules = useMaySetHouseRules('universe', id);
   const worldRooms = useWorldRooms(worldIds);
   const rank = useUniverseRank(id, universe?.isPublic === true);
   const star = useStarToggle(
@@ -339,11 +341,16 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
         }
         manageLine={`${isOwner ? 'You own this universe · c' : 'C'}reated ${new Date(universe.createdAt).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}`}
         manage={
-          !isEditing && universe.canEdit === true ? (
-            <Button variant="outline" onClick={() => setIsEditing(true)}>
-              <Edit className="mr-2 h-4 w-4" />
-              Edit
-            </Button>
+          !isEditing && (universe.canEdit === true || maySetRules) ? (
+            <>
+              {universe.canEdit === true && (
+                <Button variant="outline" onClick={() => setIsEditing(true)}>
+                  <Edit className="mr-2 h-4 w-4" />
+                  Edit
+                </Button>
+              )}
+              {maySetRules && <HouseRulesButton level="universe" id={id} />}
+            </>
           ) : undefined
         }
       />
