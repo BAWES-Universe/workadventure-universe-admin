@@ -426,3 +426,19 @@ export function capabilitySet(request: JobRequest, toolkit: string | null) {
     network: 'provider-default',
   };
 }
+
+/** Every code job limit with its value (null when empty), range, suggested value and words. */
+export function codeJobLimitViews(limits: CodeJobLimits) {
+  return Object.fromEntries(
+    (Object.keys(CODE_JOB_LIMIT_RANGES) as (keyof CodeJobLimits)[]).map((key) => [
+      key,
+      {
+        value: limits[key],
+        range: CODE_JOB_LIMIT_RANGES[key],
+        recommended: CODE_JOB_LIMITS_RECOMMENDED[key] ?? null,
+        ...CODE_JOB_LIMIT_LABELS[key],
+        required: CODE_JOB_NEEDED.includes(key),
+      },
+    ]),
+  );
+}

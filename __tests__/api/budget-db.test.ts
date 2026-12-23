@@ -1,0 +1,246 @@
+/**
+ * @jest-environment node
+ *
+ * The Budget page and its warnings, against a real database: a warning opens once, again at the urgent line, and closes when there is room
+ * again; only super admins see the page or are told; a balance that cannot be read is "Unknown", never zero; the month's total is its rows;
+ * a lost acknowledgement never makes a second message; every saved limit change is written down.
+ * ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database. It clears the meter's books and the budget's own tables.
+ */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+import { prisma } from '@/lib/db';
+import { GET, PATCH, PUT } from '@/app/api/admin/budget/route';
+import { POST as chatRoute } from '@/app/api/bricks/budget-warnings/route';
+import { checkBudget, superAdmins } from '@/lib/budget/check';
+import { claimMessages, LEASE_MS, messageSent } from '@/lib/budget/chat';
+import { recentChanges } from '@/lib/budget/changes';
+import { readBudgetState } from '@/lib/budget/state';
+import type { Service } from '@/lib/budget/providers';
+
+const mockUser: { current: { id: string; email: string } | null } = { current: null };
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+
+run('the Budget page and its warnings', () => {
+  const day = 24 * 60 * 60 * 1000;
+  const now = new Date('2031-03-15T10:00:00.000Z');
+  const at = (days: number) => new Date(now.getTime() + days * day);
+  const envBefore = { admins: process.env.SUPER_ADMINS, service: process.env.BOT_SERVICE_TOKEN, url: process.env.NEXT_PUBLIC_API_URL, key: process.env.ENCRYPTION_KEY };
+  const tag = randomUUID().slice(0, 8);
+  const people: Record<'boss' | 'quiet' | 'other', { id: string; email: string; matrix: string | null }> = {
+    boss: { id: '', email: `boss-${tag}@example.test`, matrix: `@boss-${tag}:example.test` },
+    quiet: { id: '', email: `quiet-${tag}@example.test`, matrix: null },
+    other: { id: '', email: `other-${tag}@example.test`, matrix: `@other-${tag}:example.test` },
+  };
+  let bossBrick = '';
+
+  /** A service that says what is left, as dollars. */
+  let left = 25;
+  const service: Service = { item: 'machines', source: 'agent37', key: () => 'secret-key', base: 'https://api.agent37.com', kind: 'balance' };
+  const fetchImpl = async () => new Response(JSON.stringify({ balance_usd: left }), { status: 200 });
+  const check = (when: Date) => checkBudget({ now: when, force: true, read: (options) => readBudgetState({ ...options, services: [service], fetchImpl }) });
+  const reading = (when: Date, dollars: number) => prisma.budgetReading.create({ data: { source: 'agent37', readAt: when, ok: true, unit: 'usd', remaining: BigInt(dollars * 1_000_000) } });
+  const notices = (userId: string) => prisma.userNotice.findMany({ where: { userId, kind: 'budget' }, orderBy: { createdAt: 'asc' } });
+  const openNotices = async (userId: string) => (await notices(userId)).filter((notice) => !notice.dismissedAt);
+
+  const clear = async () => {
+    await prisma.userNotice.deleteMany({ where: { kind: 'budget' } });
+    await prisma.budgetWarningMessage.deleteMany();
+    await prisma.budgetWarning.deleteMany();
+    await prisma.budgetReading.deleteMany();
+    await prisma.meterEvent.deleteMany();
+    await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'budget-check', 'budget-soniox-key'] } } });
+    await prisma.appSetting.upsert({ where: { key: 'budget-warnings' }, create: { key: 'budget-warnings', value: { warnDays: 7, urgentDays: 2 } }, update: { value: { warnDays: 7, urgentDays: 2 } } });
+    await prisma.budgetChange.deleteMany();
+  };
+
+  beforeAll(async () => {
+    process.env.SUPER_ADMINS = `${people.boss.email.toUpperCase()}, ${people.quiet.email}`;
+    process.env.BOT_SERVICE_TOKEN = 'service-token';
+    process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example.test/';
+    process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (const person of Object.values(people)) person.id = (await prisma.user.create({ data: { uuid: randomUUID(), email: person.email, name: person.email.split('-')[0], matrixChatId: person.matrix } })).id;
+    bossBrick = (await prisma.bot.create({ data: { ownerId: people.boss.id, createdById: people.boss.id, name: 'Brick', behaviorConfig: {} } })).id;
+    await prisma.bot.create({ data: { ownerId: people.other.id, createdById: people.other.id, name: 'Brick', behaviorConfig: {} } });
+  });
+  beforeEach(async () => {
+    left = 25;
+    mockUser.current = null;
+    await clear();
+  });
+  afterAll(async () => {
+    await clear();
+    await prisma.bot.deleteMany({ where: { ownerId: { in: [people.boss.id, people.other.id] } } });
+    await prisma.user.deleteMany({ where: { id: { in: Object.values(people).map((person) => person.id) } } });
+    for (const [name, value] of [['SUPER_ADMINS', envBefore.admins], ['BOT_SERVICE_TOKEN', envBefore.service], ['NEXT_PUBLIC_API_URL', envBefore.url], ['ENCRYPTION_KEY', envBefore.key]] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await prisma.$disconnect();
+  });
+
+  it('warns once when something is running out, once more when urgent, and clears when there is room again', async () => {
+    // 5 dollars a day over three days, 25 left: about 5 days
+    await reading(at(-3), 40);
+    await check(now);
+    await check(at(0.01));
+    let boss = await openNotices(people.boss.id);
+    expect(boss).toHaveLength(1);
+    expect(boss[0].title).toBe('Computer machines: about 5 days left');
+    expect(boss[0].body).toContain('Tap to top up.');
+    expect(boss[0].href).toBe('/admin/ai-providers/costs');
+    expect(await openNotices(people.quiet.id)).toHaveLength(1);
+    expect(await openNotices(people.other.id)).toHaveLength(0);
+
+    // Dismissed stays dismissed while it is the same step
+    await prisma.userNotice.updateMany({ where: { userId: people.boss.id }, data: { dismissedAt: now } });
+    await check(at(0.02));
+    expect(await openNotices(people.boss.id)).toHaveLength(0);
+
+    left = 6;
+    await check(at(1));
+    await check(at(1.01));
+    boss = await openNotices(people.boss.id);
+    expect(boss).toHaveLength(1);
+    expect(boss[0].dedupeKey.endsWith(':urgent')).toBe(true);
+    // The first warning of the other admin, never dismissed, gives way to the urgent one
+    expect((await openNotices(people.quiet.id)).map((notice) => notice.dedupeKey.split(':')[2])).toEqual(['urgent']);
+    expect(await prisma.budgetWarning.count()).toBe(1);
+
+    // A top-up: the pace is unchanged, the room is far past the line
+    left = 500;
+    await check(at(2));
+    expect(await openNotices(people.boss.id)).toHaveLength(0);
+    expect(await openNotices(people.quiet.id)).toHaveLength(0);
+    expect((await prisma.budgetWarning.findFirstOrThrow()).closedAt).not.toBeNull();
+  });
+
+  it('says nothing and closes nothing when the balance cannot be read, and never calls it zero', async () => {
+    await reading(at(-3), 40);
+    await check(now);
+    const failing = async () => new Response('no', { status: 500 });
+    const later = at(1);
+    const state = await readBudgetState({ now: later, services: [service], fetchImpl: failing });
+    expect(state.services[0]).toMatchObject({ state: 'unknown', remaining: null, percentLeft: null });
+    await checkBudget({ now: later, force: true, read: (options) => readBudgetState({ ...options, services: [service], fetchImpl: failing }) });
+    expect((await prisma.budgetWarning.findFirstOrThrow()).closedAt).toBeNull();
+    expect(await openNotices(people.boss.id)).toHaveLength(1);
+  });
+
+  it('says "not enough data" rather than guessing from too little history', async () => {
+    left = 1;
+    const state = await readBudgetState({ now, services: [service], fetchImpl });
+    expect(state.services[0].outlook).toMatchObject({ days: null, why: 'not_enough' });
+    await check(at(0.1));
+    expect(await prisma.budgetWarning.count()).toBe(0);
+  });
+
+  it('gives the chat message only to a super admin with a chat address, from their own Brick, and never twice', async () => {
+    await reading(at(-3), 40);
+    await check(now);
+    const [message, ...rest] = await claimMessages(now);
+    expect(rest).toEqual([]);
+    expect(message.botId).toBe(bossBrick);
+    expect(message.address).toBe(people.boss.matrix);
+    expect(message.text).toContain('**Computer machines: about 5 days left.**');
+    expect(message.text).toContain('أجهزة الكمبيوتر السحابية');
+    expect(message.text).toContain('](https://orbit.example.test/admin/ai-providers/costs)');
+    expect(message.text).not.toContain('secret-key');
+    // Held by whoever claimed it
+    expect(await claimMessages(at(0))).toEqual([]);
+    // The acknowledgement was lost: the same key comes back, so the bot server knows it said it
+    const again = await claimMessages(new Date(now.getTime() + LEASE_MS + 1));
+    expect(again.map((entry) => entry.key)).toEqual([message.key]);
+    expect(await messageSent(message.key, now)).toBe(true);
+    expect(await claimMessages(at(1))).toEqual([]);
+
+    // The urgent step is one more message, with its own key
+    left = 6;
+    await check(at(1));
+    const urgent = await claimMessages(at(1));
+    expect(urgent).toHaveLength(1);
+    expect(urgent[0].key).not.toBe(message.key);
+  });
+
+  it('keeps the chat route for the bot server alone', async () => {
+    const ask = (token: string | null, body: unknown) =>
+      chatRoute(new NextRequest('https://orbit.example.test/api/bricks/budget-warnings', { method: 'POST', headers: token ? { authorization: `Bearer ${token}` } : {}, body: JSON.stringify(body) }));
+    expect((await ask(null, { action: 'claim' })).status).toBe(401);
+    expect((await ask('wrong', { action: 'claim' })).status).toBe(401);
+    const answer = await ask('service-token', { action: 'claim' });
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toEqual({ messages: [] });
+  });
+
+  it('tells only super admins', async () => {
+    expect((await superAdmins()).map((user) => user.id).sort()).toEqual([people.boss.id, people.quiet.id].sort());
+  });
+
+  it('gives the page to super admins only, and never gives a key back', async () => {
+    const request = (method: string, body?: unknown) => new NextRequest('https://orbit.example.test/api/admin/budget', { method, ...(body ? { body: JSON.stringify(body) } : {}) });
+    for (const user of [null, { id: people.other.id, email: people.other.email }]) {
+      mockUser.current = user;
+      expect((await GET(request('GET'))).status).toBe(403);
+      expect((await PATCH(request('PATCH', { warnDays: 3, urgentDays: 1 }))).status).toBe(403);
+      expect((await PUT(request('PUT', { listeningKey: 'org-key-1234567890' }))).status).toBe(403);
+    }
+    mockUser.current = { id: people.boss.id, email: people.boss.email };
+    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('{}', { status: 401 }));
+    try {
+      const turnedDown = await PUT(request('PUT', { listeningKey: 'org-key-1234567890' }));
+      expect(turnedDown.status).toBe(400);
+      expect(await prisma.appSetting.findUnique({ where: { key: 'budget-soniox-key' } })).toBeNull();
+      fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ available_balance_usd: 12 }), { status: 200 }));
+      const saved = await PUT(request('PUT', { listeningKey: 'org-key-1234567890' }));
+      expect(saved.status).toBe(200);
+      const text = await saved.text();
+      expect(text).not.toContain('org-key-1234567890');
+      expect(JSON.parse(text).listeningKey).toEqual({ last4: '7890' });
+      const stored = await prisma.appSetting.findUniqueOrThrow({ where: { key: 'budget-soniox-key' } });
+      expect(JSON.stringify(stored.value)).not.toContain('org-key-1234567890');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    expect((await PATCH(request('PATCH', { warnDays: 2, urgentDays: 5 }))).status).toBe(400);
+    const changed = await PATCH(request('PATCH', { warnDays: 10, urgentDays: 3 }));
+    expect(changed.status).toBe(200);
+    expect((await changed.json()).warn).toEqual({ warnDays: 10, urgentDays: 3 });
+  });
+
+  it('adds up the month to the sum of its rows, and says where it ends only with enough history', async () => {
+    const event = (kind: string, pool: string, route: string | null, costMicros: number, when: Date) =>
+      prisma.meterEvent.create({
+        data: {
+          eventId: randomUUID(), kind, pool, occurredAt: when, personKey: `person:${people.other.id}`, personId: people.other.id, botId: 'brick-1', brick: true,
+          payerKind: 'universe', route, quantity: 60, unit: kind === 'speech' ? 'second' : 'use', costMicros, basis: kind === 'model_call' ? 'measured' : 'estimated', detail: {},
+        },
+      });
+    await event('model_call', 'chat', 'key', 1_000_000, at(-1));
+    let state = await readBudgetState({ now, services: [] });
+    expect(state.month.forecastMicros).toBeNull();
+    await event('app_use', 'chat', 'app', 2_000_000, at(-4));
+    await event('app_use', 'chat', 'instant', 500_000, at(-2));
+    await event('speech', 'chat', null, 700_000, at(-1));
+    await event('computer_time', 'computer', null, 3_000_000, at(-1));
+    state = await readBudgetState({ now, services: [] });
+    const rows = Object.fromEntries(state.month.areas.map((area) => [area.key, area.micros]));
+    expect(rows).toEqual({ chat: 1_000_000, computers: 3_000_000, apps: 2_000_000, instant: 500_000, speech: 700_000, files: 0 });
+    expect(state.month.spentMicros).toBe(7_200_000);
+    expect(state.month.forecastMicros).toBeGreaterThan(state.month.spentMicros);
+  });
+
+  it('writes down every saved limit change, with who made it, whatever saved it', async () => {
+    const save = (value: object) => prisma.appSetting.upsert({ where: { key: 'meter' }, create: { key: 'meter', value, updatedById: people.boss.id }, update: { value, updatedById: people.boss.id } });
+    await save({ poolCeilingMicros: 25_000_000 });
+    await save({ poolCeilingMicros: 30_000_000 });
+    // Saving the same thing again is not a change
+    await save({ poolCeilingMicros: 30_000_000 });
+    // Other settings are not limits
+    await prisma.appSetting.upsert({ where: { key: 'budget-check' }, create: { key: 'budget-check', value: { at: 'x' } }, update: { value: { at: 'y' } } });
+    const changes = await recentChanges();
+    expect(changes).toHaveLength(2);
+    expect(changes[0]).toMatchObject({ setting: 'meter', by: 'boss', before: { poolCeilingMicros: 25_000_000 }, after: { poolCeilingMicros: 30_000_000 } });
+  });
+});

@@ -525,3 +525,19 @@ export const UNCONFIRMED_WORDS = 'We couldnâ€™t confirm this one, so you werenâ€
 export function failedWords(reason: InstantReason): string {
   return reason === 'unclear' ? UNCONFIRMED_WORDS : REASON_WORDS[reason];
 }
+
+/** Every limit with its value (null when empty), range, recommended value (null when there is none: the number is the super admin's) and words. */
+export function instantLimitViews(limits: InstantLimits) {
+  return Object.fromEntries(
+    (Object.keys(INSTANT_LIMIT_RANGES) as (keyof InstantLimits)[]).map((key) => [
+      key,
+      {
+        value: limits[key],
+        range: INSTANT_LIMIT_RANGES[key],
+        recommended: key in INSTANT_LIMITS_RECOMMENDED ? INSTANT_LIMITS_RECOMMENDED[key as keyof typeof INSTANT_LIMITS_RECOMMENDED] : null,
+        ...INSTANT_LIMIT_LABELS[key],
+        required: INSTANT_NEEDED.includes(key),
+      },
+    ]),
+  );
+}

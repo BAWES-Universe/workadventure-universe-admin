@@ -175,7 +175,7 @@ export default function AiProvidersPage() {
             <Button asChild variant="outline" className="h-11">
               <Link href="/admin/ai-providers/costs">
                 <Coins className="mr-2 h-4 w-4" />
-                Costs
+                Budget
               </Link>
             </Button>
             <Button asChild variant="outline" className="h-11">

@@ -155,7 +155,7 @@ describe('giving extra usage', () => {
     render(<ExtraUsage userId="sara" name="Sara" />);
     fireEvent.click(await screen.findByTestId('extra-usage-give'));
     fireEvent.click(screen.getByRole('radio', { name: 'I’ll bill for it' }));
-    expect(screen.getByText('Nothing is charged here. It stays marked “To bill” on the Costs page until you mark it billed.')).toBeTruthy();
+    expect(screen.getByText('Nothing is charged here. It stays marked “To bill” on the Budget page until you mark it billed.')).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Note for the bill'), { target: { value: 'Agreed with Sara on 11 Nov' } });
     fireEvent.click(screen.getByTestId('extra-usage-confirm'));
     await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));

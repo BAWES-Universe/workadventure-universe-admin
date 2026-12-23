@@ -1,0 +1,71 @@
+import { createHash, randomUUID } from 'crypto';
+import { prisma } from '@/lib/db';
+import { BUDGET_PATH, superAdmins } from './check';
+import { warningMessage, type WarningFacts } from './values';
+
+/**
+ * The same warnings, said in the super admin's Universe chat by their own Brick. Orbit cannot send chat: the bot server asks for what is
+ * waiting, says it in the Brick's direct chat with that person (never a room or a group), and reports it sent.
+ *
+ * One message per warning, person and step. The key is stable, and the bot server remembers what it has said by it, so an answer that is
+ * lost on the way back never says a thing twice.
+ */
+
+/** How long a claimed message is left with one bot server before another may try it. */
+export const LEASE_MS = 5 * 60 * 1000;
+
+export interface BudgetMessage {
+  key: string;
+  botId: string;
+  /** The person's chat address. */
+  address: string;
+  text: string;
+}
+
+const keyOf = (warningId: string, level: string, userId: string) => `budget-${createHash('sha256').update(`${warningId}|${level}|${userId}`).digest('hex').slice(0, 40)}`;
+
+/** The person's own Brick: "Your Brick", or else the oldest Brick of their own. Never somebody else's. */
+async function brickOf(userId: string): Promise<string | null> {
+  const usable = { ownerId: userId, roomId: null, deletedAt: null, goneAt: null, enabled: true };
+  const chosen = await prisma.defaultBrick.findUnique({ where: { userId }, select: { botId: true } });
+  if (chosen?.botId) {
+    const bot = await prisma.bot.findFirst({ where: { id: chosen.botId, ...usable }, select: { id: true } });
+    if (bot) return bot.id;
+  }
+  const own = await prisma.bot.findFirst({ where: usable, orderBy: { createdAt: 'asc' }, select: { id: true } });
+  return own?.id ?? null;
+}
+
+export function budgetUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  const base = (env.NEXT_PUBLIC_API_URL || env.ADMIN_API_URL || '').replace(/\/+$/, '');
+  return base ? `${base}${BUDGET_PATH}` : null;
+}
+
+/** What is waiting to be said. A person with no Brick or no chat address still has the warning on Orbit home. */
+export async function claimMessages(now = new Date()): Promise<BudgetMessage[]> {
+  const open = await prisma.budgetWarning.findMany({ where: { closedAt: null }, orderBy: { openedAt: 'asc' } });
+  if (!open.length) return [];
+  const lease = randomUUID();
+  const out: BudgetMessage[] = [];
+  for (const admin of await superAdmins()) {
+    if (!admin.matrixChatId) continue;
+    const botId = await brickOf(admin.id);
+    if (!botId) continue;
+    for (const warning of open) {
+      const level = warning.urgentAt ? 'urgent' : 'soon';
+      const key = keyOf(warning.id, level, admin.id);
+      await prisma.budgetWarningMessage.createMany({ data: [{ key, warningId: warning.id, userId: admin.id, level }], skipDuplicates: true });
+      const claimed = await prisma.budgetWarningMessage.updateMany({
+        where: { key, sentAt: null, OR: [{ leasedAt: null }, { leasedAt: { lte: new Date(now.getTime() - LEASE_MS) } }] },
+        data: { leasedAt: now, lease },
+      });
+      if (claimed.count) out.push({ key, botId, address: admin.matrixChatId, text: warningMessage(warning.facts as unknown as WarningFacts, budgetUrl()) });
+    }
+  }
+  return out;
+}
+
+export async function messageSent(key: string, now = new Date()): Promise<boolean> {
+  const result = await prisma.budgetWarningMessage.updateMany({ where: { key, sentAt: null }, data: { sentAt: now } });
+  return result.count > 0;
+}

@@ -3,7 +3,7 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
-/** The Costs page (game #1999): what Universe AI costs us, from the meter's books, in the words the mock uses. */
+/** The detail behind the Budget page's "By person, Brick and day" (game #1999, the former Costs page): what Universe AI costs us, from the meter's books. */
 
 const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
@@ -11,7 +11,7 @@ const replace = jest.fn();
 jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
 jest.mock('next/link', () => ({ __esModule: true, default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => <a href={href} {...rest}>{children}</a> }));
 
-import CostsPage from '@/app/admin/ai-providers/costs/page';
+import { CostsDetail as CostsPage } from '@/app/admin/components/costs-detail';
 import type { CostsReport } from '@/lib/meter-costs';
 
 // A day at midday where the reader is: it shows as that day in any time zone (the page shows days in the reader's own time)
