@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { digestOf, isDeviceSecret, isDigest, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
-import { deviceRefused, tooMany, type Refusal } from './errors';
+import { badRequest, deviceRefused, oldFirmware, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
 import { endDevice, lockDevice, seatsOf, type SeatView } from './seats';
 import { tellCopied } from './told';
@@ -18,7 +18,7 @@ type Tx = Prisma.TransactionClient;
 /** A challenge for this key to sign, good once. */
 export async function issueChallenge(publicKey: unknown, address: string | null | undefined, now: Date = new Date()): Promise<{ ok: true; challenge: string; expiresAt: Date } | Refusal> {
   const read = readPublicKey(publicKey);
-  if (!read) return deviceRefused;
+  if (!read) return badRequest;
   if (!(await withinLimits([['deviceKey', read.text], ['deviceAddress', address]], now))) return tooMany;
   await prisma.brickDeviceChallenge.deleteMany({ where: { expiresAt: { lte: now } } });
   const challenge = randomSecret();
@@ -73,19 +73,20 @@ export async function signIn(
 ): Promise<SignedIn> {
   const read = readPublicKey(input.publicKey);
   const version = typeof input.firmwareVersion === 'string' && /^[\x21-\x7e]+$/.test(input.firmwareVersion) && input.firmwareVersion.length <= FIRMWARE_MAX ? input.firmwareVersion : null;
-  if (!read || !version || typeof input.challenge !== 'string' || !isDeviceSecret(input.secret) || !isDigest(input.nextDigest)) return deviceRefused;
+  if (!read || !version || typeof input.challenge !== 'string' || !isDeviceSecret(input.secret) || !isDigest(input.nextDigest)) return badRequest;
   const given = digestOf(input.secret);
   const next = input.nextDigest;
   // A next secret that is the same one again would not change anything, and a copy would go unnoticed
-  if (next === given) return deviceRefused;
+  if (next === given) return badRequest;
   if (!signedBy(read.key, 'signin', [input.challenge, read.text, version, given, next], input.signature)) return deviceRefused;
   if (!(await withinLimits([['deviceKey', read.text], ['deviceAddress', input.address]], now))) return tooMany;
-  if (!(await takeChallenge(read.text, input.challenge, now))) return deviceRefused;
+  if (!(await takeChallenge(read.text, input.challenge, now))) return staleChallenge;
   await keepLastSeenToTheDay(now);
 
   type Outcome =
-    | { copied: { ownerId: string; deviceId: string; name: string; linkNumber: number } }
-    | { copied?: undefined; signedIn: { token: string; expiresAt: Date; linkNumber: number; name: string; seats: SeatView[] } };
+    | { outdated: true; copied?: undefined; signedIn?: undefined }
+    | { outdated?: undefined; copied: { ownerId: string; deviceId: string; name: string; linkNumber: number } }
+    | { outdated?: undefined; copied?: undefined; signedIn: { token: string; expiresAt: Date; linkNumber: number; name: string; seats: SeatView[] } };
   const done = await prisma.$transaction(async (tx): Promise<Outcome | null> => {
     const found = await tx.brickDevice.findUnique({ where: { publicKey: read.text }, select: { id: true } });
     if (!found) return null;
@@ -93,7 +94,8 @@ export async function signIn(
     await lockDevice(tx, found.id);
     const device = await tx.brickDevice.findUnique({ where: { id: found.id } });
     if (!device || device.revokedAt) return null;
-    if (device.minFirmwareVersion && !atLeast(version, device.minFirmwareVersion)) return null;
+    // Before the secrets are touched: an old board keeps its link and what it holds, and needs an update
+    if (device.minFirmwareVersion && !atLeast(version, device.minFirmwareVersion)) return { outdated: true };
     const current = sameText(given, device.secretDigest);
     const repeated = !current && !!device.previousSecretDigest && sameText(given, device.previousSecretDigest) && sameText(next, device.secretDigest);
     if (!current && !repeated) {
@@ -108,6 +110,7 @@ export async function signIn(
     return { signedIn: { ...minted, name: device.name, seats: await seatsOf(tx, device.id, device.ownerId) } };
   });
   if (!done) return deviceRefused;
+  if (done.outdated) return oldFirmware;
   if (done.copied) {
     await tellCopied(done.copied.ownerId, done.copied.deviceId, done.copied.name, done.copied.linkNumber);
     return deviceRefused;

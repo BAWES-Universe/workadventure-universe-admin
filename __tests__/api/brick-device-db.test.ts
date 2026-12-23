@@ -51,13 +51,17 @@ function device() {
   // What the board keeps: the secret Orbit knows of, and the one it stored before sending
   let secret = newSecret();
   let pending: string | null = null;
-  /** One sign-in as sent, with no bookkeeping: what a copy of the storage, or a lost answer, amounts to. */
-  const send = async (held: string, nextSecret: string, version = '0.6.0', now?: Date) => {
-    const nonce = await challenge(now);
+  /** A sign-in over a given challenge, well signed. */
+  const sendWith = (nonce: string, held: string, nextSecret: string, version = '0.6.0', now?: Date) => {
     const nextDigest = digestOf(nextSecret);
     return signIn({ publicKey, challenge: nonce, firmwareVersion: version, secret: held, nextDigest, signature: signed('signin', [nonce, publicKey, version, digestOf(held), nextDigest]) }, now);
   };
+  /** One sign-in as sent, with no bookkeeping: what a copy of the storage, or a lost answer, amounts to. */
+  const send = async (held: string, nextSecret: string, version = '0.6.0', now?: Date) => sendWith(await challenge(now), held, nextSecret, version, now);
   return {
+    sendWith,
+    startWith: (nonce: string) =>
+      startPairing({ publicKey, algorithm: 'ES256', model: 'Test Brick', firmwareVersion: '0.6.0', challenge: nonce, signature: signed('start', [nonce, publicKey, 'Test Brick', '0.6.0']) }),
     publicKey,
     newSecret,
     send,
@@ -380,7 +384,7 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     await expect(who.start()).rejects.toThrow('Refused');
     expect(await verifyDeviceToken(linked.token, new Date(Date.now() + 61 * 60_000))).toMatchObject({ ok: false });
     await prisma.brickDevice.update({ where: { id: deviceId }, data: { minFirmwareVersion: '0.7.0' } });
-    expect(await who.signIn('0.6.9')).toMatchObject({ ok: false });
+    expect(await who.signIn('0.6.9')).toMatchObject({ ok: false, status: 426 });
     expect(await who.signIn('0.10.0')).toMatchObject({ ok: true });
   });
 
@@ -472,11 +476,45 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       const answer = await issueChallenge(who.publicKey, null);
       if (!answer.ok) throw new Error(answer.error);
       const request = { publicKey: who.publicKey, challenge: answer.challenge, firmwareVersion: '0.6.0', secret: who.newSecret(), nextDigest: digestOf(who.newSecret()), signature: 'AAAA' };
-      expect(await signIn(request)).toMatchObject({ ok: false });
-      expect(await who.send(who.secret, who.secret)).toMatchObject({ ok: false });
+      expect(await signIn(request)).toMatchObject({ ok: false, status: 401 });
+      expect(await who.send(who.secret, who.secret)).toMatchObject({ ok: false, status: 400 });
       expect(await who.signIn()).toMatchObject({ ok: true });
       expect(await kinds(deviceId)).toEqual(['linked']);
     });
+  });
+
+  it('a stale challenge, old firmware and a malformed request are not the refusal, and change nothing', async () => {
+    const owner = await person('rana');
+    const { who, linked, deviceId } = await link(owner, [await brick(owner.id)]);
+    const kept = async () => {
+      const { secretDigest, previousSecretDigest, linkNumber, revokedAt } = await prisma.brickDevice.findUniqueOrThrow({ where: { id: deviceId } });
+      return { secretDigest, previousSecretDigest, linkNumber, revokedAt };
+    };
+    const before = await kept();
+
+    // A challenge already used, and one that has run out: the request itself is good
+    const [held, next] = [who.secret, who.newSecret()];
+    const nonce = async () => {
+      const answer = await issueChallenge(who.publicKey, null);
+      if (!answer.ok) throw new Error(answer.error);
+      return answer.challenge;
+    };
+    const used = await nonce();
+    expect(await who.startWith(used)).toMatchObject({ ok: false });
+    expect(await who.sendWith(used, held, next)).toMatchObject({ ok: false, status: 409 });
+    const late = await nonce();
+    expect(await who.sendWith(late, held, next, '0.6.0', new Date(Date.now() + 3 * 60_000))).toMatchObject({ ok: false, status: 409 });
+    expect(await who.startWith(used)).toMatchObject({ ok: false, status: 409 });
+
+    expect(await who.sendWith(await nonce(), 'short', next)).toMatchObject({ ok: false, status: 400 });
+    expect(await who.send(held, held)).toMatchObject({ ok: false, status: 400 });
+
+    await prisma.brickDevice.update({ where: { id: deviceId }, data: { minFirmwareVersion: '0.7.0' } });
+    expect(await who.send(held, next)).toMatchObject({ ok: false, status: 426 });
+
+    expect(await kept()).toEqual(before);
+    expect(await deviceByToken(linked.token)).toMatchObject({ ok: true });
+    expect(await who.send(held, next, '0.7.0')).toMatchObject({ ok: true });
   });
 
   it('what a connected device shows: its name and seats, until a Brick leaves and it signs in again', async () => {

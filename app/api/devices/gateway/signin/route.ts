@@ -6,8 +6,8 @@ export const runtime = 'nodejs';
 
 /**
  * POST { publicKey, challenge, firmwareVersion, secret, nextDigest, signature, address? } →
- * { token, expiresAt, linkNumber, name, seats }. A linked device signs in again. Disconnected, unknown, copied and
- * wrong all get the same refusal. Gateway only.
+ * { token, expiresAt, linkNumber, name, seats }. A linked device signs in again. 401 only when the link is over, the
+ * key is unknown or the signature is wrong; 409 for a challenge run out or used; 426 for firmware too old. Gateway only.
  */
 export async function POST(request: NextRequest) {
   return gatewayRoute(request, 'sign-in', async (body) =>

@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { PLAY_URL } from '@/lib/play-origin';
 import { mayLinkDevice } from './allowed';
 import { ALGORITHM, digestOf, isDigest, randomDigits, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
-import { badCode, deviceRefused, notAllowed, tooMany, type Refusal } from './errors';
+import { badCode, badRequest, deviceRefused, notAllowed, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
 import { holdOwnBricks, lockDevice, seatsOf, type SeatView } from './seats';
 import { tellLinked } from './told';
@@ -60,10 +60,10 @@ export async function startPairing(
   const read = readPublicKey(input.publicKey);
   const model = plain(input.model, MODEL_MAX);
   const firmwareVersion = plain(input.firmwareVersion, FIRMWARE_MAX);
-  if (!read || input.algorithm !== ALGORITHM || !model || !firmwareVersion || typeof input.challenge !== 'string') return deviceRefused;
+  if (!read || input.algorithm !== ALGORITHM || !model || !firmwareVersion || typeof input.challenge !== 'string') return badRequest;
   if (!signedBy(read.key, 'start', [input.challenge, read.text, model, firmwareVersion], input.signature)) return deviceRefused;
   if (!(await withinLimits([['start', read.text], ['deviceAddress', input.address]], now))) return tooMany;
-  if (!(await takeChallenge(read.text, input.challenge, now))) return deviceRefused;
+  if (!(await takeChallenge(read.text, input.challenge, now))) return staleChallenge;
   await forgetOldPairings(now);
 
   const deviceCode = randomSecret();
@@ -141,10 +141,11 @@ export async function confirmPairing(
   const read = readPublicKey(pairing.publicKey);
   const answer = input.answer === 'link' || input.answer === 'refuse' ? input.answer : null;
   const approval = typeof input.approval === 'string' ? input.approval : '';
+  if (!answer) return badRequest;
   // Link carries the digest of the device's first secret; No carries none
   const nextDigest = answer === 'link' && isDigest(input.nextDigest) ? input.nextDigest : '';
-  if (answer === 'link' ? !nextDigest : (input.nextDigest ?? '') !== '') return deviceRefused;
-  if (!read || !answer || !signedBy(read.key, 'confirm', [input.deviceCode as string, answer, approval, nextDigest], input.signature)) return deviceRefused;
+  if (answer === 'link' ? !nextDigest : (input.nextDigest ?? '') !== '') return badRequest;
+  if (!read || !signedBy(read.key, 'confirm', [input.deviceCode as string, answer, approval, nextDigest], input.signature)) return deviceRefused;
 
   if (answer === 'refuse') {
     const { count } = await prisma.brickDevicePairing.updateMany({ where: { id: pairing.id, state: { in: ['open', 'claimed', 'approved'] } }, data: { state: 'refused' } });

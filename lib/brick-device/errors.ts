@@ -1,7 +1,7 @@
 /** The one set of words for a code that is wrong, used, old or ended: nobody learns which it was. */
 export const BAD_CODE = 'That didn’t work. Check the digits on the device, or start again on the device.';
 export const TOO_MANY = 'Too many tries. Wait a few minutes.';
-/** The one answer a device gets for anything Orbit will not do for it. */
+/** The one answer a device gets when its link is over or was never there. A device forgets its link on it. */
 export const DEVICE_REFUSED = 'Refused';
 
 export type Refusal = { ok: false; status: number; error: string; code?: 'sign_in_again' | 'not_allowed' | 'bad_code' | 'too_many' };
@@ -16,4 +16,8 @@ export const deviceRefused: Refusal = { ok: false, status: 401, error: DEVICE_RE
  */
 export const notGateway: Refusal = { ok: false, status: 403, error: 'Not the gateway' };
 export const badRequest: Refusal = { ok: false, status: 400, error: 'Bad request' };
+/** A challenge that ran out or was used: nothing is wrong with the link, the device signs a new one. */
+export const staleChallenge: Refusal = { ok: false, status: 409, error: 'Challenge used or run out' };
+/** Firmware older than the device's lowest allowed one: the link stays, the device needs an update. */
+export const oldFirmware: Refusal = { ok: false, status: 426, error: 'Update needed' };
 export const noDevice: Refusal = { ok: false, status: 404, error: 'Device not found' };

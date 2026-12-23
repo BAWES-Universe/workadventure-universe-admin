@@ -39,8 +39,16 @@ with `\n`:
 number; it stops working when that number goes up (disconnect, a new link, a Brick leaving the device or its owner).
 A refused token is not the end of the link: the device signs in again, and only a refused sign-in means it is over.
 
-Only `401 Refused` is an answer for the device. A wrong gateway token is `403`, a body that is not a JSON object `400`,
-and limits `429`; none of those may make a device forget its link.
+A device forgets its link when it is refused, so `401 Refused` is answered only when the link is over, the key is
+unknown or the signature is wrong. Everything else leaves the link as it was:
+
+| Status | Meaning                                                                                          |
+| ------ | ------------------------------------------------------------------------------------------------ |
+| `409`  | The challenge ran out or was used: sign a new one                                                |
+| `426`  | The firmware is older than this device's lowest allowed version: the device needs an update      |
+| `400`  | A malformed body or value, or a next digest equal to the secret's own                            |
+| `403`  | The gateway's own token is wrong or missing                                                      |
+| `429`  | Too many tries                                                                                   |
 
 ## The changing secret
 
