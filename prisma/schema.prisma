@@ -5462,6 +5462,9 @@ model BrickDevice {
   // Older firmware than this may not sign in; null lets any in
   minFirmwareVersion String?   @map("min_firmware_version") @db.VarChar(32)
   linkNumber         Int       @default(1) @map("link_number")
+  // The changing secret next to the key: digests of the current one and the one before. No secret is kept
+  secretDigest       String    @map("secret_digest") @db.VarChar(64)
+  previousSecretDigest String? @map("previous_secret_digest") @db.VarChar(64)
   createdAt          DateTime  @default(now()) @map("created_at")
   lastSeenAt         DateTime? @map("last_seen_at")
   revokedAt          DateTime? @map("revoked_at")

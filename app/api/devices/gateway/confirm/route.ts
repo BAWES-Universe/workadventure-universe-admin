@@ -5,11 +5,11 @@ import { confirmPairing } from '@/lib/brick-device/pairing';
 export const runtime = 'nodejs';
 
 /**
- * POST { deviceCode, answer: 'link' | 'refuse', approval, signature } → the press on the device, signed by its key.
+ * POST { deviceCode, answer: 'link' | 'refuse', approval, nextDigest, signature } → the press on the device, signed by its key.
  * 'link' answers { linked: true, token, expiresAt, linkNumber, name, seats }. Gateway only.
  */
 export async function POST(request: NextRequest) {
   return gatewayRoute(request, 'confirm', async (body) =>
-    answerOf(await confirmPairing({ deviceCode: body.deviceCode, answer: body.answer, approval: body.approval, signature: body.signature })),
+    answerOf(await confirmPairing({ deviceCode: body.deviceCode, answer: body.answer, approval: body.approval, nextDigest: body.nextDigest, signature: body.signature })),
   );
 }

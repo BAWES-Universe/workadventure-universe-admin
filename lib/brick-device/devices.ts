@@ -2,7 +2,7 @@ import { prisma } from '@/lib/db';
 import { mayLinkDevice } from './allowed';
 import { randomSecret } from './crypto';
 import { noDevice, type Refusal } from './errors';
-import { holdOwnBricks, lockDevice } from './seats';
+import { endDevice, holdOwnBricks, lockDevice } from './seats';
 import { clearLinkedNotice } from './told';
 import { keepLastSeenToTheDay } from './tokens';
 import { LIMIT_WINDOW_MS, ON_NOW_MS } from './values';
@@ -89,11 +89,7 @@ export async function disconnectDevice(userId: string, deviceId: string, now: Da
   const done = await prisma.$transaction(async (tx) => {
     await lockDevice(tx, deviceId);
     if ((await tx.brickDevice.count({ where: { id: deviceId, ownerId: userId, revokedAt: null } })) === 0) return false;
-    // The seats first, then the device's row: the order a Brick delete takes them in
-    await tx.brickDeviceSeat.deleteMany({ where: { deviceId } });
-    await tx.brickDevice.update({ where: { id: deviceId }, data: { revokedAt: now, linkNumber: { increment: 1 } } });
-    await tx.brickDeviceToken.updateMany({ where: { deviceId, revokedAt: null }, data: { revokedAt: now } });
-    await tx.brickDeviceEvent.create({ data: { deviceId, kind: 'disconnected', byUserId: userId, at: now } });
+    await endDevice(tx, deviceId, userId, 'disconnected', now);
     return true;
   });
   if (!done) return noDevice;

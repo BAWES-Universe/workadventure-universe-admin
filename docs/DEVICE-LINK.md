@@ -20,24 +20,44 @@ A link lasts ten minutes, is used once, and ends after five wrong tries. Wrong, 
 
 ## Device routes
 
-`POST /api/devices/gateway/{challenge,start,state,confirm,signin}`, called by the device gateway only, with
+`POST /api/devices/gateway/{challenge,start,state,confirm,signin,device}`, called by the device gateway only, with
 `Authorization: Bearer <BRICK_DEVICE_GATEWAY_TOKEN>`. That token opens these routes and nothing else. Every body is JSON;
 `address` is the device's network address as the gateway saw it, for rate limits.
 
 The key is ECDSA P-256. `publicKey` is its SPKI DER in base64url. A signature is DER, base64url, over these lines joined
 with `\n`:
 
-| Call      | Lines signed                                                                     |
-| --------- | -------------------------------------------------------------------------------- |
-| `start`   | `universe-device:v1`, `start`, challenge, publicKey, model, firmwareVersion      |
-| `confirm` | `universe-device:v1`, `confirm`, deviceCode, answer (`link`/`refuse`), approval  |
-| `signin`  | `universe-device:v1`, `signin`, challenge, publicKey, firmwareVersion            |
+| Call      | Lines signed                                                                                            |
+| --------- | ------------------------------------------------------------------------------------------------------- |
+| `start`   | `universe-device:v1`, `start`, challenge, publicKey, model, firmwareVersion                             |
+| `confirm` | `universe-device:v1`, `confirm`, deviceCode, answer (`link`/`refuse`), approval, nextDigest             |
+| `signin`  | `universe-device:v1`, `signin`, challenge, publicKey, firmwareVersion, digest of `secret`, nextDigest   |
 
-A device whose `confirm` answer got lost asks `state`, sees `linked`, and signs in with its key (`signin`), which gives
-it its token and seats. After the ten minutes `state` says `ended`; signing in still works if it was linked.
+`device` takes `{ token }` and answers `{ name, linkNumber, seats }`: what a connected device shows now.
 
 `approval` comes from `state` and stands for what the screen shows. A token lasts an hour and carries the device's link
 number; it stops working when that number goes up (disconnect, a new link, a Brick leaving the device or its owner).
+A refused token is not the end of the link: the device signs in again, and only a refused sign-in means it is over.
+
+Only `401 Refused` is an answer for the device. A wrong gateway token is `403`, a body that is not a JSON object `400`,
+and limits `429`; none of those may make a device forget its link.
+
+## The changing secret
+
+A second proof next to the key, so that a copied key is noticed. It finds a copy; it does not prevent one, and the first
+use of a copy is not stopped.
+
+- The device makes each secret itself: 32 random bytes in base64url (43 characters). A digest is the lowercase hex
+  SHA-256 of that text. Orbit keeps the digests of the current and the previous secret, never a secret.
+- The device stores the next secret **before** it sends `confirm` or `signin`, and drops the old one only after the
+  answer.
+- `confirm` with `link` sends `nextDigest`, which becomes the current one. With `refuse`, `nextDigest` is empty.
+- `signin` sends `secret` and `nextDigest`. The current secret rotates. The previous secret with the same `nextDigest`
+  as before is a lost answer and gets the same result, at any later time. Anything else with a good signature means two
+  holders of one key: the link ends and the owner is told.
+
+A device whose `confirm` answer got lost asks `state`, sees `linked`, and signs in with its key and that secret. After
+the ten minutes `state` says `ended`; signing in still works if it was linked.
 
 ## Owner routes
 

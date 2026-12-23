@@ -12,6 +12,8 @@ CREATE TABLE "brick_devices" (
     "firmware_version" VARCHAR(32) NOT NULL,
     "min_firmware_version" VARCHAR(32),
     "link_number" INTEGER NOT NULL DEFAULT 1,
+    "secret_digest" VARCHAR(64) NOT NULL,
+    "previous_secret_digest" VARCHAR(64),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "last_seen_at" TIMESTAMP(3),
     "revoked_at" TIMESTAMP(3),

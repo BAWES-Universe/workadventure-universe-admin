@@ -5,6 +5,12 @@ export const ALGORITHM = 'ES256';
 
 export const digestOf = (value: string): string => createHash('sha256').update(value).digest('hex');
 
+/** What a device sends of its next secret: the lowercase hex SHA-256 of that secret's text. */
+export const isDigest = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+
+/** A device's secret: 32 random bytes in base64url. */
+export const isDeviceSecret = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
+
 /** A long random secret, safe in a link. */
 export const randomSecret = (): string => randomBytes(32).toString('base64url');
 

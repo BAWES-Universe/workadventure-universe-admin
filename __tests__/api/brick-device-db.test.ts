@@ -6,7 +6,7 @@
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/brick-device-db.test.ts
  */
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
@@ -14,7 +14,7 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 import { prisma } from '@/lib/db';
 import { signedText, digestOf } from '@/lib/brick-device/crypto';
 import { approvePairing, cancelPairing, confirmPairing, openPairing, pairingState, pairingStatus, sendDigits, startPairing, type Started } from '@/lib/brick-device/pairing';
-import { issueChallenge, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
+import { deviceByToken, issueChallenge, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
 import { changeDevice, disconnectDevice, listDevices } from '@/lib/brick-device/devices';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 
@@ -47,8 +47,23 @@ function device() {
     if (!answer.ok) throw new Error(answer.error);
     return answer.challenge;
   };
+  const newSecret = () => randomBytes(32).toString('base64url');
+  // What the board keeps: the secret Orbit knows of, and the one it stored before sending
+  let secret = newSecret();
+  let pending: string | null = null;
+  /** One sign-in as sent, with no bookkeeping: what a copy of the storage, or a lost answer, amounts to. */
+  const send = async (held: string, nextSecret: string, version = '0.6.0', now?: Date) => {
+    const nonce = await challenge(now);
+    const nextDigest = digestOf(nextSecret);
+    return signIn({ publicKey, challenge: nonce, firmwareVersion: version, secret: held, nextDigest, signature: signed('signin', [nonce, publicKey, version, digestOf(held), nextDigest]) }, now);
+  };
   return {
     publicKey,
+    newSecret,
+    send,
+    get secret() {
+      return secret;
+    },
     async start(now?: Date): Promise<Started> {
       const nonce = await challenge(now);
       const answer = await startPairing(
@@ -61,11 +76,14 @@ function device() {
     async press(deviceCode: string, answer: 'link' | 'refuse' = 'link', now?: Date, approval?: string) {
       const state = await pairingState(deviceCode, now);
       const seen = approval ?? (state.state === 'confirm' ? state.approval : '');
-      return confirmPairing({ deviceCode, answer, approval: seen, signature: signed('confirm', [deviceCode, answer, seen]) }, now);
+      const nextDigest = answer === 'link' ? digestOf(secret) : '';
+      return confirmPairing({ deviceCode, answer, approval: seen, nextDigest, signature: signed('confirm', [deviceCode, answer, seen, nextDigest]) }, now);
     },
     async signIn(version = '0.6.0', now?: Date) {
-      const nonce = await challenge(now);
-      return signIn({ publicKey, challenge: nonce, firmwareVersion: version, signature: signed('signin', [nonce, publicKey, version]) }, now);
+      pending ??= newSecret();
+      const answer = await send(secret, pending, version, now);
+      if (answer.ok) [secret, pending] = [pending, null];
+      return answer;
     },
   };
 }
@@ -371,10 +389,107 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     const other = device();
     const answer = await issueChallenge(who.publicKey, null);
     if (!answer.ok) throw new Error(answer.error);
-    const forged = await signIn({ publicKey: who.publicKey, challenge: answer.challenge, firmwareVersion: '0.6.0', signature: 'AAAA' });
+    const forged = await signIn({ publicKey: who.publicKey, challenge: answer.challenge, firmwareVersion: '0.6.0', secret: who.secret, nextDigest: digestOf('next'), signature: 'AAAA' });
     expect(forged).toMatchObject({ ok: false, status: 401 });
     const wrongKey = await startPairing({ publicKey: other.publicKey, algorithm: 'ES256', model: 'Test Brick', firmwareVersion: '0.6.0', challenge: answer.challenge, signature: 'AAAA' });
     expect(wrongKey).toMatchObject({ ok: false, status: 401 });
+  });
+
+  describe('the changing secret (check D)', () => {
+    const notices = (userId: string) => prisma.userNotice.findMany({ where: { userId, kind: 'brick-device', dismissedAt: null }, select: { title: true, body: true } });
+    const kinds = async (deviceId: string) => (await prisma.brickDeviceEvent.findMany({ where: { deviceId }, orderBy: { at: 'asc' } })).map((event) => event.kind);
+
+    async function linkedOne(name: string) {
+      const owner = await person(name);
+      const own = await brick(owner.id);
+      return { owner, own, ...(await link(owner, [own])) };
+    }
+
+    it('rotates, and keeps only digests', async () => {
+      const { who, deviceId } = await linkedOne('iman');
+      const [first, second] = [who.secret, who.newSecret()];
+      expect(await who.send(first, second)).toMatchObject({ ok: true });
+      const row = await prisma.brickDevice.findUniqueOrThrow({ where: { id: deviceId } });
+      expect(row).toMatchObject({ secretDigest: digestOf(second), previousSecretDigest: digestOf(first) });
+      expect(await who.send(second, who.newSecret())).toMatchObject({ ok: true });
+    });
+
+    it('a lost answer can be repeated, also twice and days later, and changes nothing', async () => {
+      const { who, deviceId } = await linkedOne('jamal');
+      const [first, second] = [who.secret, who.newSecret()];
+      expect(await who.send(first, second)).toMatchObject({ ok: true });
+      const before = await prisma.brickDevice.findUniqueOrThrow({ where: { id: deviceId } });
+      expect(await who.send(first, second)).toMatchObject({ ok: true });
+      expect(await who.send(first, second, '0.6.0', new Date(Date.now() + 3 * 24 * 60 * 60_000))).toMatchObject({ ok: true });
+      const after = await prisma.brickDevice.findUniqueOrThrow({ where: { id: deviceId } });
+      expect([after.secretDigest, after.previousSecretDigest, after.linkNumber]).toEqual([before.secretDigest, before.previousSecretDigest, before.linkNumber]);
+      expect(await who.send(second, who.newSecret())).toMatchObject({ ok: true });
+    });
+
+    it('a copy used first ends the link when the real one signs in', async () => {
+      const { owner, who, deviceId, linked } = await linkedOne('khalil');
+      const held = who.secret;
+      const copy = await who.send(held, who.newSecret());
+      expect(copy).toMatchObject({ ok: true });
+      expect(await who.send(held, who.newSecret())).toMatchObject({ ok: false, status: 401 });
+      // Both are out: the copy's token too, the seats, and any further sign-in
+      if (!copy.ok) throw new Error('unreachable');
+      for (const token of [linked.token, copy.token]) expect(await deviceByToken(token)).toMatchObject({ ok: false });
+      expect(await who.signIn()).toMatchObject({ ok: false, status: 401 });
+      expect(await prisma.brickDeviceSeat.count({ where: { deviceId } })).toBe(0);
+      expect((await listDevices(owner)).devices).toEqual([]);
+      expect(await kinds(deviceId)).toEqual(['linked', 'copied']);
+      expect(await notices(owner.id)).toEqual([{ title: 'A device was disconnected', body: 'Pocket Brick was disconnected. Someone may have copied it. Link it again to use it.' }]);
+    });
+
+    it('the real one first, then a copy, ends the link as well, and it can be linked again', async () => {
+      const { owner, own, who, deviceId } = await linkedOne('lulwa');
+      const copied = who.secret;
+      expect(await who.signIn()).toMatchObject({ ok: true });
+      expect(await who.send(copied, who.newSecret())).toMatchObject({ ok: false, status: 401 });
+      expect(await kinds(deviceId)).toEqual(['linked', 'copied']);
+      const again = await link(owner, [own], who);
+      expect(await deviceByToken(again.linked.token)).toMatchObject({ ok: true, name: 'Pocket Brick' });
+      // The old warning goes with the new link
+      expect((await notices(owner.id)).map((notice) => notice.title)).toEqual(['A device was linked']);
+    });
+
+    it('two sign-ins at once: the same request twice is one device, two different ones end the link', async () => {
+      const same = await linkedOne('majid');
+      const next = same.who.newSecret();
+      const both = await Promise.all([same.who.send(same.who.secret, next), same.who.send(same.who.secret, next)]);
+      expect(both.map((answer) => answer.ok)).toEqual([true, true]);
+      expect(await kinds(same.deviceId)).toEqual(['linked']);
+
+      const two = await linkedOne('noura');
+      const raced = await Promise.all([two.who.send(two.who.secret, two.who.newSecret()), two.who.send(two.who.secret, two.who.newSecret())]);
+      expect(raced.map((answer) => answer.ok).sort()).toEqual([false, true]);
+      expect(await kinds(two.deviceId)).toEqual(['linked', 'copied']);
+    });
+
+    it('a bad signature, a used challenge or a secret that does not change never ends a link', async () => {
+      const { who, deviceId } = await linkedOne('omar');
+      const answer = await issueChallenge(who.publicKey, null);
+      if (!answer.ok) throw new Error(answer.error);
+      const request = { publicKey: who.publicKey, challenge: answer.challenge, firmwareVersion: '0.6.0', secret: who.newSecret(), nextDigest: digestOf(who.newSecret()), signature: 'AAAA' };
+      expect(await signIn(request)).toMatchObject({ ok: false });
+      expect(await who.send(who.secret, who.secret)).toMatchObject({ ok: false });
+      expect(await who.signIn()).toMatchObject({ ok: true });
+      expect(await kinds(deviceId)).toEqual(['linked']);
+    });
+  });
+
+  it('what a connected device shows: its name and seats, until a Brick leaves and it signs in again', async () => {
+    const owner = await person('qais');
+    const [first, second] = [await brick(owner.id), await brick(owner.id, 'Dot')];
+    const { who, linked, deviceId } = await link(owner, [first, second]);
+    const later = new Date(Date.now() + 5 * 60_000);
+    expect(await deviceByToken(linked.token, later)).toMatchObject({ ok: true, name: 'Pocket Brick', linkNumber: linked.linkNumber, seats: linked.seats });
+    expect((await prisma.brickDevice.findUniqueOrThrow({ where: { id: deviceId } })).lastSeenAt).toEqual(later);
+    await changeDevice(owner.id, deviceId, { botIds: [second] });
+    expect(await deviceByToken(linked.token)).toMatchObject({ ok: false, status: 401 });
+    const again = await who.signIn();
+    expect(again).toMatchObject({ ok: true, seats: [linked.seats[1]] });
   });
 
   it('deleting the account takes its devices with it', async () => {

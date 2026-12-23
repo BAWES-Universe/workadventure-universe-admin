@@ -5,7 +5,7 @@ import { brickOwner } from '@/lib/brick-api';
 import { getSessionId, getSessionData } from '@/lib/auth-token';
 import { getClientIp } from '@/lib/utils';
 import { sameText } from './crypto';
-import { deviceRefused, type Refusal } from './errors';
+import { badRequest, notGateway, type Refusal } from './errors';
 import type { Linker } from './pairing';
 import { FRESH_SIGN_IN_MS } from './values';
 
@@ -65,10 +65,10 @@ export function fromGateway(request: NextRequest): boolean {
 
 /** A device-side route: the gateway's credential, a small JSON body, and nothing of it in any report. */
 export async function gatewayRoute(request: NextRequest, what: string, handle: (body: Record<string, unknown>) => Promise<NextResponse>): Promise<NextResponse> {
-  if (!fromGateway(request)) return refuse(deviceRefused);
+  if (!fromGateway(request)) return refuse(notGateway);
   try {
     const body = (await request.json().catch(() => null)) as unknown;
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return refuse(deviceRefused);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return refuse(badRequest);
     return await handle(body as Record<string, unknown>);
   } catch (error) {
     return failed(what, error);

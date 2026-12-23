@@ -10,4 +10,10 @@ export const badCode: Refusal = { ok: false, status: 404, error: BAD_CODE, code:
 export const tooMany: Refusal = { ok: false, status: 429, error: TOO_MANY, code: 'too_many' };
 export const notAllowed: Refusal = { ok: false, status: 403, error: 'Devices can’t be linked on this account yet.', code: 'not_allowed' };
 export const deviceRefused: Refusal = { ok: false, status: 401, error: DEVICE_REFUSED };
+/**
+ * The caller is not the gateway, or did not send what the gateway sends. Deliberately not `deviceRefused`: a device
+ * forgets its link when it is refused, so a gateway with a wrong setting must never be able to look like that.
+ */
+export const notGateway: Refusal = { ok: false, status: 403, error: 'Not the gateway' };
+export const badRequest: Refusal = { ok: false, status: 400, error: 'Bad request' };
 export const noDevice: Refusal = { ok: false, status: 404, error: 'Device not found' };

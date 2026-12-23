@@ -2,7 +2,7 @@ import type { BrickDevicePairing } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { PLAY_URL } from '@/lib/play-origin';
 import { mayLinkDevice } from './allowed';
-import { ALGORITHM, digestOf, randomDigits, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
+import { ALGORITHM, digestOf, isDigest, randomDigits, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
 import { badCode, deviceRefused, notAllowed, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
 import { holdOwnBricks, lockDevice, seatsOf, type SeatView } from './seats';
@@ -132,13 +132,19 @@ export type Confirmed =
   | Refusal;
 
 /** The press on the device: Link or No. Signed, and Link makes the device, its seats, its first key and the log line in one go. */
-export async function confirmPairing(input: { deviceCode: unknown; answer: unknown; approval: unknown; signature: unknown }, now: Date = new Date()): Promise<Confirmed> {
+export async function confirmPairing(
+  input: { deviceCode: unknown; answer: unknown; approval: unknown; nextDigest?: unknown; signature: unknown },
+  now: Date = new Date(),
+): Promise<Confirmed> {
   const pairing = await byDeviceCode(input.deviceCode);
   if (!pairing || pairing.expiresAt <= now) return deviceRefused;
   const read = readPublicKey(pairing.publicKey);
   const answer = input.answer === 'link' || input.answer === 'refuse' ? input.answer : null;
   const approval = typeof input.approval === 'string' ? input.approval : '';
-  if (!read || !answer || !signedBy(read.key, 'confirm', [input.deviceCode as string, answer, approval], input.signature)) return deviceRefused;
+  // Link carries the digest of the device's first secret; No carries none
+  const nextDigest = answer === 'link' && isDigest(input.nextDigest) ? input.nextDigest : '';
+  if (answer === 'link' ? !nextDigest : (input.nextDigest ?? '') !== '') return deviceRefused;
+  if (!read || !answer || !signedBy(read.key, 'confirm', [input.deviceCode as string, answer, approval, nextDigest], input.signature)) return deviceRefused;
 
   if (answer === 'refuse') {
     const { count } = await prisma.brickDevicePairing.updateMany({ where: { id: pairing.id, state: { in: ['open', 'claimed', 'approved'] } }, data: { state: 'refused' } });
@@ -162,7 +168,7 @@ export async function confirmPairing(input: { deviceCode: unknown; answer: unkno
 
     const before = await tx.brickDevice.findUnique({ where: { publicKey: row.publicKey }, select: { id: true, ownerId: true, linkNumber: true, revokedAt: true } });
     if (before && before.revokedAt === null) return null;
-    const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, lastSeenAt: now, revokedAt: null };
+    const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, lastSeenAt: now, revokedAt: null, secretDigest: nextDigest, previousSecretDigest: null };
     let deviceId: string;
     if (before && before.ownerId === ownerId) {
       await lockDevice(tx, before.id);

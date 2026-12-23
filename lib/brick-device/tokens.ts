@@ -1,9 +1,10 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { digestOf, randomSecret, readPublicKey, signedBy } from './crypto';
+import { digestOf, isDeviceSecret, isDigest, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
 import { deviceRefused, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
-import { seatsOf, type SeatView } from './seats';
+import { endDevice, lockDevice, seatsOf, type SeatView } from './seats';
+import { tellCopied } from './told';
 import { CHALLENGE_LIFE_MS, FIRMWARE_MAX, LAST_SEEN_EXACT_MS, TOKEN_LIFE_MS } from './values';
 
 /**
@@ -55,27 +56,74 @@ export function atLeast(have: string, lowest: string): boolean {
 
 export type SignedIn = { ok: true; token: string; expiresAt: Date; linkNumber: number; name: string; seats: SeatView[] } | Refusal;
 
-/** A linked device signs in again with its key: a new token for the current link number, and its seats. */
+/**
+ * A linked device signs in again with its key and its changing secret: a new token for the current link number, and its
+ * seats. It sends the secret and the digest of the next one, which it has already stored.
+ *
+ *  the current secret                                → rotate, and give a token
+ *  the one before, with the same next digest as then → the answer was lost: the same result, nothing changes
+ *  anything else, with a good signature              → two holders of one key: the link ends and the owner is told
+ *
+ * The second line has no time limit: only the maker of that next secret can send it, and an honest board may be off for
+ * days. A bad signature or a used challenge never ends a link.
+ */
 export async function signIn(
-  input: { publicKey: unknown; challenge: unknown; firmwareVersion: unknown; signature: unknown; address?: string | null },
+  input: { publicKey: unknown; challenge: unknown; firmwareVersion: unknown; secret: unknown; nextDigest: unknown; signature: unknown; address?: string | null },
   now: Date = new Date(),
 ): Promise<SignedIn> {
   const read = readPublicKey(input.publicKey);
   const version = typeof input.firmwareVersion === 'string' && /^[\x21-\x7e]+$/.test(input.firmwareVersion) && input.firmwareVersion.length <= FIRMWARE_MAX ? input.firmwareVersion : null;
-  if (!read || !version || typeof input.challenge !== 'string') return deviceRefused;
-  if (!signedBy(read.key, 'signin', [input.challenge, read.text, version], input.signature)) return deviceRefused;
+  if (!read || !version || typeof input.challenge !== 'string' || !isDeviceSecret(input.secret) || !isDigest(input.nextDigest)) return deviceRefused;
+  const given = digestOf(input.secret);
+  const next = input.nextDigest;
+  // A next secret that is the same one again would not change anything, and a copy would go unnoticed
+  if (next === given) return deviceRefused;
+  if (!signedBy(read.key, 'signin', [input.challenge, read.text, version, given, next], input.signature)) return deviceRefused;
   if (!(await withinLimits([['deviceKey', read.text], ['deviceAddress', input.address]], now))) return tooMany;
   if (!(await takeChallenge(read.text, input.challenge, now))) return deviceRefused;
   await keepLastSeenToTheDay(now);
 
-  const done = await prisma.$transaction(async (tx) => {
-    const [held] = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "brick_devices" WHERE "public_key" = ${read.text} FOR UPDATE`;
-    const device = held ? await tx.brickDevice.findUnique({ where: { id: held.id } }) : null;
+  type Outcome =
+    | { copied: { ownerId: string; deviceId: string; name: string; linkNumber: number } }
+    | { copied?: undefined; signedIn: { token: string; expiresAt: Date; linkNumber: number; name: string; seats: SeatView[] } };
+  const done = await prisma.$transaction(async (tx): Promise<Outcome | null> => {
+    const found = await tx.brickDevice.findUnique({ where: { publicKey: read.text }, select: { id: true } });
+    if (!found) return null;
+    // One sign-in of a device at a time, so each reads the secrets the one before it left
+    await lockDevice(tx, found.id);
+    const device = await tx.brickDevice.findUnique({ where: { id: found.id } });
     if (!device || device.revokedAt) return null;
     if (device.minFirmwareVersion && !atLeast(version, device.minFirmwareVersion)) return null;
-    await tx.brickDevice.update({ where: { id: device.id }, data: { lastSeenAt: now, firmwareVersion: version } });
+    const current = sameText(given, device.secretDigest);
+    const repeated = !current && !!device.previousSecretDigest && sameText(given, device.previousSecretDigest) && sameText(next, device.secretDigest);
+    if (!current && !repeated) {
+      const linkNumber = await endDevice(tx, device.id, device.ownerId, 'copied', now);
+      return { copied: { ownerId: device.ownerId, deviceId: device.id, name: device.name, linkNumber } };
+    }
+    await tx.brickDevice.update({
+      where: { id: device.id },
+      data: { lastSeenAt: now, firmwareVersion: version, ...(current ? { secretDigest: next, previousSecretDigest: given } : {}) },
+    });
     const minted = await mintToken(tx, device.id, now);
-    return { ...minted, name: device.name, seats: await seatsOf(tx, device.id, device.ownerId) };
+    return { signedIn: { ...minted, name: device.name, seats: await seatsOf(tx, device.id, device.ownerId) } };
+  });
+  if (!done) return deviceRefused;
+  if (done.copied) {
+    await tellCopied(done.copied.ownerId, done.copied.deviceId, done.copied.name, done.copied.linkNumber);
+    return deviceRefused;
+  }
+  return { ok: true, ...done.signedIn };
+}
+
+export type DeviceNow = { ok: true; name: string; linkNumber: number; seats: SeatView[] } | Refusal;
+
+/** What a connected device shows now, asked by the gateway with the device's token. Also says it was heard from. */
+export async function deviceByToken(token: unknown, now: Date = new Date()): Promise<DeviceNow> {
+  const done = await prisma.$transaction(async (tx) => {
+    const held = await holdByToken(tx, token, now);
+    if (!held) return null;
+    const { name } = await tx.brickDevice.update({ where: { id: held.deviceId }, data: { lastSeenAt: now }, select: { name: true } });
+    return { name, linkNumber: held.linkNumber, seats: await seatsOf(tx, held.deviceId, held.ownerId) };
   });
   return done ? { ok: true, ...done } : deviceRefused;
 }

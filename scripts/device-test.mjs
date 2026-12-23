@@ -5,7 +5,7 @@
 //
 // It starts a link, prints the address and the six digits, waits while you approve it in Orbit, asks you to press Link or
 // No, and then signs in again with its key. The key lives only in this run. For a test server and a test account.
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
 
 const base = (process.env.ORBIT_URL ?? 'http://localhost:3000').replace(/\/$/, '');
@@ -18,6 +18,8 @@ if (!credential) {
 const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
 const publicKey = pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64url');
 const signed = (purpose, values) => sign('sha256', Buffer.from(['universe-device:v1', purpose, ...values].join('\n')), pair.privateKey).toString('base64url');
+const digest = (secret) => createHash('sha256').update(secret).digest('hex');
+const newSecret = () => randomBytes(32).toString('base64url');
 const model = 'Test device (script)';
 const firmwareVersion = '0.0.0';
 
@@ -52,13 +54,24 @@ const input = createInterface({ input: process.stdin, output: process.stdout });
 const answer = (await input.question('Press Link? [y/N] ')).trim().toLowerCase() === 'y' ? 'link' : 'refuse';
 input.close();
 
-const confirmed = await call('confirm', { deviceCode: started.deviceCode, answer, approval: state.approval, signature: signed('confirm', [started.deviceCode, answer, state.approval]) });
+const secret = newSecret();
+const nextDigest = answer === 'link' ? digest(secret) : '';
+const confirmed = await call('confirm', {
+  deviceCode: started.deviceCode,
+  answer,
+  approval: state.approval,
+  nextDigest,
+  signature: signed('confirm', [started.deviceCode, answer, state.approval, nextDigest]),
+});
 if (!confirmed.linked) {
   console.log('Not linked.');
   process.exit(0);
 }
 console.log(`Linked as “${confirmed.name}”: ${confirmed.seats.map((seat) => seat.name).join(', ')}`);
 
-const next = (await call('challenge', { publicKey })).challenge;
-const again = await call('signin', { publicKey, challenge: next, firmwareVersion, signature: signed('signin', [next, publicKey, firmwareVersion]) });
+const nonce = (await call('challenge', { publicKey })).challenge;
+const following = digest(newSecret());
+const again = await call('signin', { publicKey, challenge: nonce, firmwareVersion, secret, nextDigest: following, signature: signed('signin', [nonce, publicKey, firmwareVersion, digest(secret), following]) });
 console.log(`Signed in again (link number ${again.linkNumber}, ${again.seats.length} on it).`);
+const now = await call('device', { token: again.token });
+console.log(`On it now: ${now.seats.map((seat) => seat.name).join(', ')}`);

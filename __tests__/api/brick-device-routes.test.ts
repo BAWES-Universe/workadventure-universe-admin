@@ -39,7 +39,8 @@ describe('the device side', () => {
     expect(fromGateway(request({ authorization: 'Bearer gateway-secret' }))).toBe(true);
     for (const header of ['Bearer admin-secret', 'Bearer bot-secret', 'Bearer nope', 'gateway-secret']) expect(fromGateway(request({ authorization: header }))).toBe(false);
     const refused = await gatewayRoute(request(), 'x', async () => answer({ reached: true }));
-    expect(refused.status).toBe(401);
+    // Not the device's refusal: a gateway with a wrong setting must never make a device forget its link
+    expect(refused.status).toBe(403);
   });
 
   it('is closed when the credential is not set, or is one of the general tokens', () => {
