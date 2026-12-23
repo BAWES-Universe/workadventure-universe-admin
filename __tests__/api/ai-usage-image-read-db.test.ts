@@ -182,4 +182,20 @@ run('a look Universe AI takes at an image, in a real database', () => {
     const page = await botUsageReport({ id: omar.brickId, createdById: omar.id }, { range: '7d', timeZone: 'UTC' });
     expect(page.totals.replies).toBe(1);
   });
+
+  it('shows what a failed reply cost on a person’s own key, without counting it as a reply or a person’s reply', async () => {
+    const lina = await person('lina');
+    // Universe AI: a failed reply costs the Brick's owner nothing and adds nothing to the page
+    await report(lina, { costMicros: 90, costBasis: 'priced', inputTokens: 40, outputTokens: 5, error: true });
+    await settle();
+    const before = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
+    expect(before.totals).toMatchObject({ replies: 0, tokens: 0, people: 0 });
+    expect(before.ranOn).toEqual([]);
+    // The same failed reply on a key of their own was paid for by them
+    await prisma.botsAiUsage.updateMany({ where: { botId: lina.brickId }, data: { keyOwnerId: lina.id } });
+    const after = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
+    expect(after.totals).toMatchObject({ replies: 0, people: 0 });
+    expect(after.people).toEqual([]);
+    expect(after.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, costMicros: 90 })]);
+  });
 });

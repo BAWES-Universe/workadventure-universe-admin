@@ -34,6 +34,7 @@ type Group = {
   unpriced: number;
   first_at: Date;
   last_at: Date;
+  last_reply_at: Date | null;
 };
 
 type Split = { dm: number; nearby: number; notSplit: number };
@@ -81,13 +82,14 @@ export async function botUsageReport(
              "channel", "talked_person_id" AS person_id, "talked_guest" AS guest,
              CASE WHEN "talked_guest" THEN "talked_user_id" END AS guest_id,
              "provider_id", "key_owner_id",
-             count(*)::int AS replies,
+             (count(*) FILTER (WHERE "error" = false))::int AS replies,
              coalesce(sum("tokens_used"), 0)::float8 AS tokens,
              sum("cost_micros") FILTER (WHERE "cost_basis" IN (${Prisma.join(PRICED)}))::float8 AS cost_micros,
-             (count(*) FILTER (WHERE "cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join(PRICED)})))::int AS unpriced,
-             min("timestamp") AS first_at, max("timestamp") AS last_at
+             (count(*) FILTER (WHERE "error" = false AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join(PRICED)}))))::int AS unpriced,
+             min("timestamp") AS first_at, max("timestamp") AS last_at,
+             max("timestamp") FILTER (WHERE "error" = false) AS last_reply_at
         FROM "bots_ai_usage"
-       WHERE "bot_id" = ${bot.id} AND "error" = false AND "image_read" = false AND "timestamp" >= ${roughSince}
+       WHERE "bot_id" = ${bot.id} AND "image_read" = false AND "timestamp" >= ${roughSince}
          AND to_char(("timestamp" AT TIME ZONE 'UTC') AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') >= ${first}
        GROUP BY 1, 2, 3, 4, 5, 6, 7`),
     // A look Universe AI's vision took at an image is not a reply, so this page of replies leaves it out (Universe's books keep its cost)
@@ -116,18 +118,20 @@ export async function botUsageReport(
   for (const g of groups) {
     const split = perDay.get(g.day);
     if (!split) continue;
+    // A failed reply is nobody's reply. What its finished calls cost is still shown where a person's own key paid for them
+    if (!g.replies && !(g.key_owner_id && (g.cost_micros ?? 0) > 0)) continue;
     addTo(split, g.channel, g.replies);
     addTo(channels, g.channel, g.replies);
     replies += g.replies;
     tokens += g.tokens;
 
-    if (g.person_id) {
-      const person = people.get(g.person_id) ?? { ...emptySplit(), replies: 0, lastAt: g.last_at };
+    if (g.person_id && g.last_reply_at) {
+      const person = people.get(g.person_id) ?? { ...emptySplit(), replies: 0, lastAt: g.last_reply_at };
       person.replies += g.replies;
       addTo(person, g.channel, g.replies);
-      if (g.last_at > person.lastAt) person.lastAt = g.last_at;
+      if (g.last_reply_at > person.lastAt) person.lastAt = g.last_reply_at;
       people.set(g.person_id, person);
-    } else if (g.guest) {
+    } else if (g.guest && g.replies) {
       guests.replies += g.replies;
       addTo(guests, g.channel, g.replies);
       if (g.guest_id) guestIds.add(g.guest_id);
@@ -198,8 +202,8 @@ export async function botUsageReport(
           keyType: line.kind === 'own-key' ? (key?.type ?? null) : null,
           replies: line.replies,
           tokens: line.tokens,
-          // Only a personal key costs its owner anything; Universe AI is free to them. Null when no reply had a price.
-          costMicros: line.kind === 'own-key' && line.replies > line.unpricedReplies ? line.costMicros : null,
+          // Only a personal key costs its owner anything; Universe AI is free to them. Null when nothing on it had a price.
+          costMicros: line.kind === 'own-key' && (line.replies > line.unpricedReplies || line.costMicros > 0) ? line.costMicros : null,
           unpricedReplies: line.kind === 'own-key' ? line.unpricedReplies : 0,
           firstAt: line.firstAt.toISOString(),
           lastAt: line.lastAt.toISOString(),
