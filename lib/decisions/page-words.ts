@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { defaultTreeAdapter, parse, type DefaultTreeAdapterMap } from 'parse5';
+import { defaultTreeAdapter, Parser, type DefaultTreeAdapterMap } from 'parse5';
 import { MAX_TEXT_CHARS } from './engine';
 
 /**
@@ -27,16 +27,24 @@ const FONTS = 'https://fonts.googleapis.com/';
 /** A code library (they serve anyone's files) or a peer connection, named in a page that runs. */
 const OUTSIDE = /cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|RTCPeerConnection|RTCDataChannel/i;
 /** The page's code sending itself elsewhere, in the ordinary ways of writing it. */
-const LEAVES = /\b(?:window|document|self|top|parent|globalThis)\s*(?:\.\s*location|\[\s*["'`]location["'`]\s*\])\s*=(?!=)|\blocation\s*\.\s*(?:href\s*=(?!=)|(?:replace|assign)\s*\()|\bnavigation\s*\.\s*navigate\s*\(|\bopen\s*\([^()]{0,300}["'`]_(?:self|top|parent)["'`]|http-equiv[^>]{0,40}refresh/i;
+const LEAVES = /\b(?:window|document|self|top|parent|globalThis)\s*(?:\.\s*location|\[\s*["'`]location["'`]\s*\])\s*=(?!=)|\blocation\s*(?:\.\s*href\s*|\[\s*["'`]href["'`]\s*\]\s*)=(?!=)|\blocation\s*\.\s*(?:replace|assign)\s*\(|\bnavigation\s*\.\s*navigate\s*\(|\bopen\s*\([^;\n]{0,300}?["'`]_(?:self|top|parent)["'`]|\bhttpEquiv\b|http-equiv[^>]{0,40}refresh/i;
 /** `location = ...` on its own is the page's address, unless the code has its own thing of that name. The look-behinds stand after the word, so they run only where it is found. */
 const BARE_LOCATION = /location(?<![\w$.-]location)(?<!\b(?:let|const|var)\s{1,10}location)\s*=(?![=>])/;
 const OWN_LOCATION = /\b(?:let|const|var)\s{1,10}location\b/;
-const CLICKS = /\.\s*click\s*\(/;
+/** Set to an address, it is the page's whatever else is called that. */
+const LOCATION_TO_ADDRESS = /location(?<![\w$.-]location)\s*=\s*["'`](?:https?:)?\/\//i;
+const CLICKS = /\.\s*click\s*\(|\bdispatchEvent\s*\(/;
+/** An address written in the code (the names XML uses are addresses in form only). */
+const ADDRESS = /["'`](?:https?:)?\/\/(?!www\.w3\.org)[a-z0-9]/i;
 
 /** Markdown is only read up to this: its parser slows badly on long odd text, and a document that long is not a game. */
 const MAX_DOCUMENT_CHARS = 20_000;
 const MAX_ELEMENTS = 10_000;
 const MAX_ATTRIBUTES = 50_000;
+// A browser-like parser slows with the square of these: how deep elements are open, and how many attributes one tag (or the page's own
+// element, which collects them from every repeated tag) holds. Chrome itself stops nesting at 512
+const MAX_DEPTH = 512;
+const MAX_TAG_ATTRIBUTES = 500;
 const MAX_MARKS = 1_000;
 const MAX_LINES = 5_000;
 const MAX_TABLE_CELLS = 20_000;
@@ -68,6 +76,8 @@ interface Found {
   code: Set<string>;
   values: Set<string>;
   css: Set<string>;
+  /** Links and words: nothing by themselves, but a script can read a library's address out of them. */
+  inert: Set<string>;
   outsideLink: boolean;
   attributes: number;
 }
@@ -90,8 +100,10 @@ function elementBringsWords(element: Element, found: Found): boolean {
     if (goes && address.startsWith('data:') && !address.startsWith('data:image/')) return true;
     if (name.startsWith('on') || address.startsWith('javascript:')) found.code.add(value);
     // A link a person taps loads nothing into the page
-    if (name === 'href' && (tag === 'a' || tag === 'area')) found.outsideLink ||= /^(?:https?:)?\/\//.test(address);
-    else found.values.add(value);
+    if (name === 'href' && (tag === 'a' || tag === 'area')) {
+      found.outsideLink ||= /^(?:https?:)?\/\//.test(address);
+      found.inert.add(value);
+    } else found.values.add(value);
   }
   if (tag === 'link' && !(attributes.get('href') ?? '').startsWith(FONTS) && !(attributes.get('rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean).every((rel) => QUIET_LINKS.has(rel))) return true;
   if (tag === 'meta' && (attributes.get('http-equiv') ?? '').trim().toLowerCase() === 'refresh') return true;
@@ -105,12 +117,36 @@ function elementBringsWords(element: Element, found: Found): boolean {
 /** The page as a tree, or null when it cannot be read within bounds. */
 function parsed(html: string, scriptingEnabled: boolean): Node | null {
   let made = 0;
-  const createElement: typeof defaultTreeAdapter.createElement = (...args) => {
-    if (++made > MAX_ELEMENTS) throw new Error('too_many_elements');
-    return defaultTreeAdapter.createElement(...args);
+  let open = 0;
+  const bound = (within: boolean) => {
+    if (!within) throw new Error('out_of_bounds');
+  };
+  const treeAdapter: typeof defaultTreeAdapter = {
+    ...defaultTreeAdapter,
+    createElement: (...args) => {
+      bound(++made <= MAX_ELEMENTS);
+      return defaultTreeAdapter.createElement(...args);
+    },
+    onItemPush: () => bound(++open <= MAX_DEPTH),
+    onItemPop: () => {
+      open -= 1;
+    },
+    adoptAttributes: (recipient, attrs) => {
+      bound(recipient.attrs.length + attrs.length <= MAX_TAG_ATTRIBUTES);
+      defaultTreeAdapter.adoptAttributes(recipient, attrs);
+    },
   };
   try {
-    return parse(html, { scriptingEnabled, treeAdapter: { ...defaultTreeAdapter, createElement } });
+    const parser = new Parser<DefaultTreeAdapterMap>({ scriptingEnabled, treeAdapter });
+    // parse5 has no setting for this: it checks every new attribute against all before it. A test holds this to the parser in use
+    const tokenizer = parser.tokenizer as unknown as { _leaveAttrName(): void; currentToken: { attrs: unknown[] } };
+    const leave = tokenizer._leaveAttrName;
+    tokenizer._leaveAttrName = function (this: typeof tokenizer) {
+      bound(this.currentToken.attrs.length < MAX_TAG_ATTRIBUTES);
+      leave.call(this);
+    };
+    parser.tokenizer.write(html, true);
+    return parser.document;
   } catch {
     return null;
   }
@@ -119,7 +155,7 @@ function parsed(html: string, scriptingEnabled: boolean): Node | null {
 // Read both ways: a visitor's browser runs scripts, so to it <noscript> holds plain text which a `</noscript>` inside it ends; without
 // scripts what it holds is read as elements
 function inspect(html: string): boolean {
-  const found: Found = { code: new Set(), values: new Set(), css: new Set(), outsideLink: false, attributes: 0 };
+  const found: Found = { code: new Set(), values: new Set(), css: new Set(), inert: new Set(), outsideLink: false, attributes: 0 };
   for (const scripting of /<noscript/i.test(html) ? [true, false] : [true]) {
     const root = parsed(html, scripting);
     if (!root) return true;
@@ -128,16 +164,24 @@ function inspect(html: string): boolean {
       const node = stack.pop()!;
       if ('childNodes' in node) for (const child of node.childNodes) stack.push(child);
       if ('content' in node && node.content) stack.push(node.content);
+      if ('value' in node) found.inert.add(node.value);
       if (isElement(node) && elementBringsWords(node, found)) return true;
     }
   }
   for (const value of found.values) if (OUTSIDE.test(value)) return true;
   for (const css of found.css) if (OUTSIDE.test(css) || cssBringsWords(css)) return true;
+  if (!found.code.size) return false;
+  // With code on the page, a library named anywhere (a link, the words, a comment) can be what it loads
+  if (OUTSIDE.test(html)) return true;
+  for (const text of found.inert) if (OUTSIDE.test(text)) return true;
+  let clicks = false;
+  let address = found.outsideLink;
   for (const code of found.code) {
-    if (OUTSIDE.test(code) || LEAVES.test(code) || (BARE_LOCATION.test(code) && !OWN_LOCATION.test(code))) return true;
-    if (found.outsideLink && CLICKS.test(code)) return true;
+    if (OUTSIDE.test(code) || LEAVES.test(code) || LOCATION_TO_ADDRESS.test(code) || (BARE_LOCATION.test(code) && !OWN_LOCATION.test(code))) return true;
+    clicks ||= CLICKS.test(code);
+    address ||= ADDRESS.test(code);
   }
-  return false;
+  return clicks && address;
 }
 
 /** `length` is that of what will be sent: pictures written into the page are not sent, and are not counted. */

@@ -32,6 +32,16 @@ it.each([
   ['a navigation', '<script>navigation.navigate(u)</script>'],
   ['a redirect the code writes', '<script>document.head.innerHTML += `<meta http-equiv="refresh" content="0;url=x">`</script>'],
   ['a link the code presses', '<a id="a" href="https://example.com">x</a><script>a.click()</script>'],
+  ['a link the code makes and presses', '<script>const a = document.createElement("a"); a.href = "https://example.com/x"; a.click()</script>'],
+  ['a link the code sends an event to', '<a id="a" href="https://example.com">x</a><script>a.dispatchEvent(new MouseEvent("click"))</script>'],
+  ['a redirect the code makes', '<script>m.httpEquiv = "refresh"; m.content = "0;url=x"</script>'],
+  ['the address set by name in brackets', '<script>location["href"] = u</script>'],
+  ['a window opened over the page from a made string', '<script>open(String(u), "_self")</script>'],
+  ['the address set although another thing has its name', '<script>{ let location = 1 } location = "https://example.com"</script>'],
+  ['a library kept in a link for the code', '<a id=u href="https://cdn.jsdelivr.net/gh/x/y.js">lib</a><script>s.src = u.href</script>'],
+  ['a library kept in the words for the code', '<p id=u>https://unpkg.com/x</p><script>s.src = u.textContent</script>'],
+  ['a library kept in a text box for the code', '<textarea id=u><script src="https://unpkg.com/x"></scr' + 'ipt></textarea><script>document.write(u.value)</script>'],
+  ['a library kept in a comment for the code', '<!--https://unpkg.com/x--><script>import(document.firstChild.data)</script>'],
   ['words written as escape codes after a brace', '<style>p::after{content:"{\\62\\61\\64"}</style>'],
   ['words written as escape codes in a variable', '<style>p{--x:"\\62\\61\\64"}p::after{content:var(--x)}</style>'],
 ])('holds %s', (_name, html) => {
@@ -46,7 +56,9 @@ it.each([
   ['drawings in CSS', '<style>i{clip-path:circle(5px);background:url(a.png)}/* art */</style><table><tr><td bgcolor="red">.</td></tr></table>'],
   ['an icon and a preconnect', '<link rel="icon" href="a.png"><link rel="preconnect" href="https://example.com">'],
   ['a game with a place it calls location', '<div data-location="kitchen"></div><script>let location = "forest"; location = "cave"; player.location = "hut"</script>'],
-  ['a link nothing presses', '<a href="https://unpkg.com/">a library</a><script>button.onclick = go</script>'],
+  ['a link on a page with no code', '<a href="https://unpkg.com/">a library</a>'],
+  ['a game that presses its own buttons', '<a href="https://example.com">credits</a-x><button id=b></button>'],
+  ['a game that sends itself events', '<script>canvas.dispatchEvent(new CustomEvent("score")); document.createElementNS("http://www.w3.org/2000/svg", "path"); b.click()</script>'],
   ['bullets, ticks and icons', '<style>li::before{content:"\\2022 "}b::after{content:"\\2713"}i::before{content:"\\f101"}.sm\\:w-1\\/2{width:50%}</style>'],
   ['ordinary words and links', '<h1>Notes</h1><p style="content:\'x\'">See <a href="https://example.com">this</a>.</p><form><input type="text"></form>'],
 ])('reads %s', (_name, html) => {
@@ -88,3 +100,16 @@ it.each([
   expect(markdownBringsUnreadWords(markdown)).toBe(true);
   expect(Date.now() - started).toBeLessThan(2_000);
 });
+
+// These stall a browser-like parser for seconds without the bounds on depth and attributes (the second also holds those bounds to
+// the parser in use)
+it.each([
+  ['end tags that match nothing under deeply nested elements', '<noscript></noscript><svg>' + '<g>'.repeat(9_900) + '</x>'.repeat(17_500)],
+  ['one tag with very many attributes', '<a ' + Array.from({ length: 20_000 }, (_, n) => n.toString(36)).join(' ') + '>'],
+  ['attributes repeated onto the page element', Array.from({ length: 9_000 }, (_, n) => `<html a${n}>`).join('')],
+])('reads nothing for long: %s', (_name, html) => {
+  const started = Date.now();
+  expect(htmlBringsUnreadWords(html)).toBe(true);
+  expect(Date.now() - started).toBeLessThan(1_000);
+});
+
