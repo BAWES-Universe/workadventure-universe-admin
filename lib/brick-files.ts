@@ -296,23 +296,21 @@ interface StoredFile {
   botId: string;
   bucket: string;
   fileId: string;
-  /** The account the row belonged to, or null for a guest's. */
-  ownerId: string | null;
 }
 
 /**
  * Lists these stored files for the bot server to take out of the uploader, each only when nobody else may still open it. The
  * uploader removes a file by its id alone, so a row or nearby shared item naming that id in any way keeps it: under this or
- * another bucket, or at the end of a link. `ownListGoes` is for a person deleting what they sent, or their Brick being
- * deleted: then their own list of what was shared nearby does not keep it, only other people's do.
+ * another bucket, or at the end of a link. `listsGo` is for a person deleting what they sent, or their Brick being
+ * deleted: what they sent is then removed, so the lists of what was shared nearby do not keep it (only file rows do).
  */
-async function queueUnnamed(tx: Prisma.TransactionClient, files: StoredFile[], ownListGoes = false): Promise<void> {
+async function queueUnnamed(tx: Prisma.TransactionClient, files: StoredFile[], listsGo = false): Promise<void> {
   if (files.length === 0) return;
   const ids = files.map((file) => file.fileId);
   const [rows, links] = await Promise.all([tx.botFile.findMany({ where: { fileId: { in: ids } }, select: { fileId: true } }), linksNaming(tx, ids)]);
   const inRows = new Set(rows.map((row) => row.fileId));
-  const kept = (file: StoredFile) => inRows.has(file.fileId) || links.some((link) => link.id === file.fileId && !(ownListGoes && file.ownerId !== null && link.user_id === file.ownerId));
-  const data = files.filter((file) => !kept(file)).map(({ botId, bucket, fileId }) => ({ botId, bucket, fileId }));
+  const kept = (file: StoredFile) => inRows.has(file.fileId) || links.some((link) => link.id === file.fileId && !(listsGo && link.user_id !== null));
+  const data = files.filter((file) => !kept(file));
   if (data.length > 0) await tx.botFileRemoval.createMany({ data, skipDuplicates: true });
 }
 
@@ -324,10 +322,9 @@ interface StoredRow {
   source: string;
   chatKind: string;
   uploadProven: boolean;
-  ownerId: string | null;
 }
 
-const STORED_SELECT = { id: true, botId: true, bucket: true, fileId: true, url: true, source: true, chatKind: true, uploadProven: true, ownerId: true } as const;
+const STORED_SELECT = { id: true, botId: true, bucket: true, fileId: true, url: true, source: true, chatKind: true, uploadProven: true } as const;
 
 /**
  * The stored file a row may take with it: its bucket and id, or the id its link ends in. Only one known to be theirs: what a
@@ -336,7 +333,7 @@ const STORED_SELECT = { id: true, botId: true, bucket: true, fileId: true, url: 
  */
 function storedOf(row: StoredRow): StoredFile | null {
   if (!row.uploadProven && (row.chatKind !== 'dm' || row.source !== 'person')) return null;
-  const of = { botId: row.botId, ownerId: row.ownerId };
+  const of = { botId: row.botId };
   if (row.bucket && row.fileId) return { ...of, bucket: row.bucket, fileId: row.fileId };
   const linked = linkedFileId(row.url);
   return linked ? { ...of, bucket: LINK, fileId: linked } : null;

@@ -6,6 +6,8 @@
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/brick-files-db.test.ts
  */
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 
@@ -508,18 +510,32 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFile.deleteMany({ where: { id: victim.id } });
   });
 
-  it('takes a nearby file when the person deletes it only with proof that they uploaded it, and leaves it while somebody else keeps it', async () => {
+  it('takes a nearby file when the person deletes it only with proof that they uploaded it, whoever was shown it, and leaves it while another file row names it', async () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     const unproven = await file(brickId, people.sara.id, { chatKind: 'nearby' });
     const proven = await file(brickId, people.sara.id, { chatKind: 'nearby', uploadProven: true });
-    const seen = await file(brickId, people.sara.id, { chatKind: 'nearby', uploadProven: true });
-    // Their own list of what was shared nearby does not keep what they delete; somebody else's does
+    const elsewhere = await file(brickId, people.sara.id, { chatKind: 'nearby', uploadProven: true });
+    const other = await file(otherBrickId, people.sara.id, { chatKind: 'nearby', uploadProven: true, bucket: elsewhere.bucket, fileId: elsewhere.fileId });
+    // Lists of what was shared nearby, theirs or somebody else's, do not keep what they delete
     await keptNearby(people.sara.id, proven.fileId!);
-    await keptNearby(people.omar.id, seen.fileId!);
-    for (const row of [unproven, proven, seen]) await press(row);
+    await keptNearby(people.omar.id, proven.fileId!);
+    for (const row of [unproven, proven, elsewhere]) await press(row);
     expect(await listed()).toEqual([proven.fileId]);
+    await prisma.botFile.deleteMany({ where: { id: other.id } });
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     await prisma.nearbySharedItem.deleteMany({ where: { userId: { in: [people.sara.id, people.omar.id] } } });
+  });
+
+  it('the migration marks what people sent nearby before the column, and nothing else', async () => {
+    const sql = readFileSync(path.join(__dirname, '../../prisma/migrations/20261224090000_bot_file_upload_proven/migration.sql'), 'utf8');
+    const before = [
+      await file(brickId, people.sara.id, { chatKind: 'nearby' }),
+      await file(brickId, people.sara.id),
+      await file(brickId, people.sara.id, { chatKind: 'nearby', source: 'bot' }),
+    ];
+    await prisma.$executeRawUnsafe(sql.slice(sql.indexOf('UPDATE ')));
+    const rows = await prisma.botFile.findMany({ where: { id: { in: before.map((row) => row.id) } }, orderBy: { number: 'asc' } });
+    expect(rows.map((row) => row.uploadProven)).toEqual([true, false, false]);
   });
 
   it('leaves a nearby file in the uploader when a row is forgotten, proof or not', async () => {

@@ -3,3 +3,6 @@
 SET lock_timeout = '5s';
 ALTER TABLE "bot_files" ADD COLUMN "upload_proven" BOOLEAN NOT NULL DEFAULT false;
 RESET lock_timeout;
+-- What people sent nearby before this column keeps being removed with its row, as before. Only rows added from here on need the
+-- mark.
+UPDATE "bot_files" SET "upload_proven" = true WHERE "chat_kind" = 'nearby' AND "source" = 'person';
