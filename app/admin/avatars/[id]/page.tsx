@@ -980,7 +980,7 @@ export default function AvatarSetDetailPage() {
                   <SelectTrigger id="policy-action" className="h-11"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="select">Select</SelectItem>
-                    <SelectItem value="assign_to_bot">Assign to bot</SelectItem>
+                    <SelectItem value="assign_to_bot">Assign to Brick</SelectItem>
                     <SelectItem value="manage">Manage</SelectItem>
                   </SelectContent>
                 </Select>

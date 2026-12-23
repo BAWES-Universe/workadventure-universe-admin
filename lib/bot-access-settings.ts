@@ -292,7 +292,7 @@ async function resolveSubject(
     if (role.key === ADMIN_KEY) throw new BotSettingsError(400, "Admin always passes, so a rule for it would do nothing");
     // Everyone includes people who never joined, so a Yes there would hand the bot to anyone with an account
     if (role.key === EVERYONE_KEY && body.manage === 'yes') {
-      throw new BotSettingsError(400, 'Everyone cannot be given "Manage this bot". Give it to a role or to a person');
+      throw new BotSettingsError(400, 'Everyone cannot be given "Manage this Brick". Give it to a role or to a person');
     }
     return { roleId: role.id };
   }
@@ -302,7 +302,7 @@ async function resolveSubject(
   // Only the owner, who is already known to every manager. A super admin is saved like anyone else (their rule changes
   // nothing, as they always pass), so refusing them would tell a manager who is one
   if (user.id === place.universeOwnerId) {
-    throw new BotSettingsError(400, "The bot's owner always passes, so a rule for them would do nothing");
+    throw new BotSettingsError(400, "The Brick's owner always passes, so a rule for them would do nothing");
   }
   // The creator always chats with, messages, calls and summons their own bot, and has it change, delete and send, but manages
   // it only while they hold Manage bots, so Manage this bot is the one thing a rule can still change for them
@@ -312,7 +312,7 @@ async function resolveSubject(
   ) {
     throw new BotSettingsError(
       400,
-      'The bot\'s creator always chats with it, messages it, calls it, summons it, and has it change things, delete and send. Only "Manage this bot" can be set for them',
+      'The Brick\'s creator always chats with it, messages it, calls it, summons it, and has it change things, delete and send. Only "Manage this Brick" can be set for them',
     );
   }
   return { userId: user.id };
@@ -342,7 +342,7 @@ export async function saveBotRule(place: BotPlace, body: z.infer<typeof ruleSche
     }
 
     if ((await prisma.botAccessRule.count({ where: { botId: place.id } })) >= MAX_RULES_PER_BOT) {
-      throw new BotSettingsError(400, `A bot can have at most ${MAX_RULES_PER_BOT} rules`);
+      throw new BotSettingsError(400, `A Brick can have at most ${MAX_RULES_PER_BOT} rules`);
     }
     try {
       const created = await prisma.botAccessRule.create({

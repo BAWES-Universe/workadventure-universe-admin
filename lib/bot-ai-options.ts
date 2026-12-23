@@ -82,7 +82,7 @@ export async function botAiOptions(input: {
         select: { id: true, roomId: true, ownerId: true, deletedAt: true, visitOfBotId: true, aiProviderRef: true, aiModel: true, behaviorConfig: true, createdById: true, createdBy: { select: { id: true, name: true } } },
       })
     : null;
-  if (input.botId && !bot) return { ok: false, status: 404, error: 'Bot not found' };
+  if (input.botId && !bot) return { ok: false, status: 404, error: 'Brick not found' };
   // A Brick (game #1992) has no room, so no universe lends it keys and no room's rules say who may choose. Only its owner
   // chooses, and only from their own keys, all of them, with all of each key's models. To anyone else, a super admin
   // included, it is a bot that does not exist.
@@ -106,7 +106,7 @@ export async function botAiOptions(input: {
       ? await canManageThisBot(input.viewer.id, null, { id: bot.id, createdById: bot.createdById, roomId: roomId ?? null, ownerId: null, deletedAt: null, visitOfBotId: null }, { creatorPasses: false })
       : await canManageBots(input.viewer.id, roomId as string));
   if (!allowed) {
-    return { ok: false, status: 403, error: 'You do not have permission to manage bots in this room' };
+    return { ok: false, status: 403, error: 'You do not have permission to manage Bricks in this room' };
   }
   // A Brick stands in no universe: its keys are not lent anywhere, and nothing is limited by a lend
   const universe = room ? room.world.universe : null;

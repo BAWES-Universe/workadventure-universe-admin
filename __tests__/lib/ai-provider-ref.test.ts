@@ -75,7 +75,7 @@ describe('checkAiProviderRef', () => {
     it('tells the owner why when it is not lent there', async () => {
       findUnique.mockResolvedValueOnce(key);
       (checkKeyForBot as jest.Mock).mockResolvedValue({ ok: false, reason: 'not-lent' });
-      await expect(checkAiProviderRef('key-1', null, ctx)).resolves.toBe('That key isn’t lent to this bot’s universe. Lend it from AI keys first.');
+      await expect(checkAiProviderRef('key-1', null, ctx)).resolves.toBe('That key isn’t lent to this Brick’s universe. Lend it from AI keys first.');
     });
 
     it('lets anyone who manages someone else’s bot put it on their own key (#709): the maker stays the maker', async () => {
@@ -88,7 +88,7 @@ describe('checkAiProviderRef', () => {
     it('refuses their own key when they can’t manage the bot', async () => {
       findUnique.mockResolvedValueOnce(key);
       (checkKeyForBot as jest.Mock).mockResolvedValue({ ok: false, reason: 'no-access' });
-      await expect(checkAiProviderRef('key-1', null, { ...ctx, makerId: 'sara' })).resolves.toBe('You need Manage bots here to run this bot on your key.');
+      await expect(checkAiProviderRef('key-1', null, { ...ctx, makerId: 'sara' })).resolves.toBe('You need Manage Bricks here to run this Brick on your key.');
     });
 
     it('never puts a bot on someone else’s key, not even for its maker', async () => {
@@ -152,7 +152,7 @@ describe('checkBotModel (#575)', () => {
 
   it('refuses a model the provider says calls no tools: every bot reply offers them (#706)', async () => {
     findUnique.mockResolvedValue({ ...key, settings: { kind: 'claude', modelFacts: { 'claude-haiku-5-5': { tools: false } } } });
-    await expect(checkBotModel('claude-haiku-5-5', context)).resolves.toBe('claude-haiku-5-5 can’t use tools, which bots need.');
+    await expect(checkBotModel('claude-haiku-5-5', context)).resolves.toBe('claude-haiku-5-5 can’t use tools, which Bricks need.');
     await expect(checkBotModel('claude-opus-5-5', context)).resolves.toBeNull();
   });
 
@@ -163,14 +163,14 @@ describe('checkBotModel (#575)', () => {
 
   it('refuses a model for a bot on Universe AI or a server provider', async () => {
     findUnique.mockResolvedValueOnce(null);
-    await expect(checkBotModel('deepseek-v4-pro', { ...context, ref: 'universe-ai' })).resolves.toBe('A model can be picked only for a bot on your own AI key.');
+    await expect(checkBotModel('deepseek-v4-pro', { ...context, ref: 'universe-ai' })).resolves.toBe('A model can be picked only for a Brick on your own AI key.');
     findUnique.mockResolvedValue({ ...key, ownerId: null });
-    await expect(checkBotModel('deepseek-v4-pro', { ...context, ref: 'deepseek' })).resolves.toBe('A model can be picked only for a bot on your own AI key.');
+    await expect(checkBotModel('deepseek-v4-pro', { ...context, ref: 'deepseek' })).resolves.toBe('A model can be picked only for a Brick on your own AI key.');
   });
 
   it('says why the key can’t run the bot, or its list can’t be loaded', async () => {
     (checkKeyForBot as jest.Mock).mockResolvedValue({ ok: false, reason: 'not-lent' });
-    await expect(checkBotModel('claude-haiku-5-5', context)).resolves.toBe('That key isn’t lent to this bot’s universe. Lend it from AI keys first.');
+    await expect(checkBotModel('claude-haiku-5-5', context)).resolves.toBe('That key isn’t lent to this Brick’s universe. Lend it from AI keys first.');
     (checkKeyForBot as jest.Mock).mockResolvedValue({ ok: true, lendModels: null });
     (keyModels as jest.Mock).mockResolvedValue({ ok: false, message: 'Claude didn’t accept this key.' });
     await expect(checkBotModel('claude-haiku-5-5', context)).resolves.toBe('Claude didn’t accept this key.');

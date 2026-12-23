@@ -59,7 +59,7 @@ export function VisionConfigSection({ value, onChange }: VisionConfigSectionProp
         <h3 className="text-sm font-semibold">Vision &amp; image support</h3>
         <p className="text-xs text-muted-foreground mt-1">
           Controls how this provider handles images — seeing them directly with its main model, or
-          describing them for bots whose main model can&apos;t see.
+          describing them for Bricks whose main model can&apos;t see.
         </p>
       </div>
 
@@ -104,7 +104,7 @@ export function VisionConfigSection({ value, onChange }: VisionConfigSectionProp
             placeholder="e.g., deepseek-v4-flash-vision-exp"
           />
           <p className="text-xs text-muted-foreground">
-            Alternate model used to describe images for bots whose main model can&apos;t see them.
+            Alternate model used to describe images for Bricks whose main model can&apos;t see them.
             Leave empty to disable.
           </p>
         </div>
@@ -119,7 +119,7 @@ export function VisionConfigSection({ value, onChange }: VisionConfigSectionProp
         label="Use as default vision provider"
         hint={
           isVisionEligible
-            ? 'Bots with text-only models automatically use this provider to describe images.'
+            ? 'Bricks with text-only models automatically use this provider to describe images.'
             : 'This provider can\u2019t see or describe images yet — set a vision model or enable vision support first.'
         }
         checked={value.defaultVision}
@@ -129,12 +129,12 @@ export function VisionConfigSection({ value, onChange }: VisionConfigSectionProp
 
       {!isVisionEligible && (
         <p className="text-xs text-muted-foreground">
-          Bots using this provider get image URLs as text (no image descriptions).
+          Bricks using this provider get image URLs as text (no image descriptions).
         </p>
       )}
       {hasDescriptionModel && (
         <p className="text-xs text-muted-foreground">
-          Bots with text-only models will use this model to describe images.
+          Bricks with text-only models will use this model to describe images.
         </p>
       )}
       {value.defaultVision && isVisionEligible && (
