@@ -5056,6 +5056,7 @@ model DecisionLog {
 
   @@index([jobId])
   @@index([slot, createdAt])
+  @@index([slot, subjectRef])
   @@map("decision_logs")
 }
 
@@ -5440,4 +5441,79 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// Discover galleries. A maker handle survives opting out. No avatar or personal
+// details are copied. The migration removes a person's rows on account deletion.
+model DiscoverMaker {
+  userId   String  @id @map("user_id")
+  handle   String  @unique @db.VarChar(39)
+  name     String  @db.VarChar(100)
+  bio      String  @default("") @db.VarChar(280)
+  enabled  Boolean @default(false)
+
+  @@map("discover_makers")
+}
+
+model DiscoverCollection {
+  id        String   @id @default(uuid())
+  ownerId   String   @map("owner_id")
+  title     String   @db.VarChar(120)
+  intro     String   @default("") @db.VarChar(280)
+  state     String   @default("private") @db.VarChar(20)
+  curated   Boolean  @default(false)
+  pinned    Boolean  @default(false)
+  // Check subject = id + revision. Every edit, withdrawal and replacement
+  // invalidates the previous decision, even if the same text comes back.
+  revision  Int      @default(1)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  entries   DiscoverCollectionEntry[]
+
+  @@index([ownerId, curated])
+  @@index([state, pinned, updatedAt])
+  @@map("discover_collections")
+}
+
+// Save opaque references only. Never keep a copy of someone else's content.
+// The listing and its epoch identify the exact selection across D13 rollback.
+model DiscoverCollectionEntry {
+  collectionId String  @map("collection_id")
+  kind         String  @db.VarChar(20)
+  subjectId    String  @map("subject_id")
+  position     Int
+  version      Int
+  listingId    String? @map("listing_id")
+  epoch        Int?
+  collection   DiscoverCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@id([collectionId, kind, subjectId])
+  @@unique([collectionId, position])
+  @@map("discover_collection_entries")
+}
+
+// What Live and watching checks may spend, per slot, and how often a paid answer that was rejected may be asked for again. Both are typed by a super
+// admin and empty until then (no row, or null: no paid check is made and a rejected paid answer is never asked for again). No code holds a number.
+model DecisionSpend {
+  slot              String   @id @db.VarChar(30)
+  limitMicros       BigInt?  @map("limit_micros")
+  committedMicros   BigInt   @default(0) @map("committed_micros")
+  paidRejectRetries Int?     @map("paid_reject_retries")
+  updatedAt         DateTime @default(now()) @map("updated_at")
+
+  @@map("decision_spend")
+}
+
+// One live handover per slot and exact question. No content, titles or credentials.
+// The last claim survives worker retries, job repinning and lost acknowledgments.
+model DecisionReceipt {
+  jobId       String  @id @map("job_id")
+  slot        String  @db.VarChar(30)
+  subjectRef  String  @map("subject_ref") @db.VarChar(120)
+  fingerprint String  @db.VarChar(120)
+  claim       Int
+  verdict     Json
+  applied     Boolean @default(false)
+
+  @@unique([subjectRef, fingerprint, slot])
+  @@map("decision_receipts")
 }

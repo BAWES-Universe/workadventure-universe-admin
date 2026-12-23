@@ -244,7 +244,10 @@ describe('L8: the listing side gets a deadline, shorter than the lease', () => {
 
   it('a re-check that hangs keeps the paid answer for the next pass', async () => {
     const world = await live({ gateTimeoutMs: 30 });
-    world.gate.recheck = () => new Promise(() => undefined);
+    // The check before the call answers; the one after it (the permission check before anything is committed) hangs
+    const first = world.gate.recheck.bind(world.gate);
+    let asked = 0;
+    world.gate.recheck = (ref, purpose) => (++asked === 1 ? first(ref, purpose) : new Promise(() => undefined));
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
     expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'retry', verdict: { reasonCode: 'gate_timeout' } });
     expect(await world.store.getJob('job-1')).toMatchObject({ status: 'queued', verdict: { kind: 'eligible' } });
@@ -406,7 +409,8 @@ describe('N2: a paid answer is on the log even when the permission check could n
   it('logs the answer (with its usage) when the check-in times out, and does not log it twice on the next pass', async () => {
     const world = await live({ gateTimeoutMs: 30 });
     const original = world.gate.recheck.bind(world.gate);
-    world.gate.recheck = () => new Promise(() => undefined);
+    let asked = 0;
+    world.gate.recheck = (ref, purpose) => (++asked === 1 ? original(ref, purpose) : new Promise(() => undefined));
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
     expect(await world.engine.runNext('discover-check')).toMatchObject({ kind: 'retry', verdict: { reasonCode: 'gate_timeout' } });
     expect(world.store.logs).toHaveLength(1);

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ChangeEvent, DecisionStore, JobPatch, NewJob, NewRevision, RevisionPatch, SlotPatch } from '@/lib/decisions/store';
-import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord } from '@/lib/decisions/types';
+import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord, SpendRecord, SpendRefusal } from '@/lib/decisions/types';
 
 /** The same contract as the Prisma store, in memory, for the engine and settings tests (no database needed). */
 export class MemoryDecisionStore implements DecisionStore {
@@ -111,6 +111,7 @@ export class MemoryDecisionStore implements DecisionStore {
     if (patch.revisionId !== undefined) found.revisionId = patch.revisionId;
     if (patch.runAfter) found.runAfter = patch.runAfter;
     if (patch.resetAttempts) found.attempts = 0;
+    else if (patch.undoAttempt) found.attempts = Math.max(0, found.attempts - 1);
     if (claim === undefined) found.claim += 1;
     found.updatedAt = this.now();
     return true;
@@ -143,5 +144,31 @@ export class MemoryDecisionStore implements DecisionStore {
   }
   async addLog(entry: DecisionLogEntry) {
     this.logs.push(entry);
+  }
+  spend = new Map<DecisionSlotId, SpendRecord>();
+  /** Test seam: make the budget unreadable. */
+  spendBroken = false;
+  async getSpend(slot: DecisionSlotId): Promise<SpendRecord> {
+    if (this.spendBroken) throw new Error('ledger down');
+    return { ...(this.spend.get(slot) ?? { limitMicros: null, committedMicros: 0, paidRejectRetries: null }) };
+  }
+  async reserveSpend(slot: DecisionSlotId, micros: number): Promise<SpendRefusal | null> {
+    const row = await this.getSpend(slot);
+    if (row.limitMicros === null) return 'spending_limit_required';
+    if (row.committedMicros + micros > row.limitMicros) return 'spending_limit_reached';
+    this.spend.set(slot, { ...row, committedMicros: row.committedMicros + micros });
+    return null;
+  }
+  async settleSpend(slot: DecisionSlotId, reserved: number, actual: number | null) {
+    if (actual === null) return;
+    const row = await this.getSpend(slot);
+    this.spend.set(slot, { ...row, committedMicros: Math.max(0, row.committedMicros - reserved + actual) });
+  }
+  async setSpend(slot: DecisionSlotId, patch: { limitMicros?: number | null; paidRejectRetries?: number | null }) {
+    const row = await this.getSpend(slot);
+    this.spend.set(slot, { ...row, ...(patch.limitMicros !== undefined ? { limitMicros: patch.limitMicros } : {}), ...(patch.paidRejectRetries !== undefined ? { paidRejectRetries: patch.paidRejectRetries } : {}) });
+  }
+  async countPaidRejects(slot: DecisionSlotId, subjectRef: string) {
+    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && (log.errorCode === 'bad_schema' || log.errorCode === 'route_mismatch' || (log.errorCode?.startsWith('provider_http_') ?? false))).length;
   }
 }

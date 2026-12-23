@@ -1,7 +1,7 @@
 # Universe AI "Decisions": the automatic check engine
 
 What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check and the Picture check). It lives in
-`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. It has no screens and no switch of any kind.
+`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins can open the Decisions screen at `/admin/decisions` or use these routes.
 
 ## How a setting changes
 
@@ -25,8 +25,7 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
   answer was lost can arrive twice. The listing side must make `commit` idempotent on `(jobId, claim)`.
 - **Which verdict wins.** A job can be decided more than once: a promote or roll back right after a delivered hand-over sends the job back
   in line, and the new route decides it again under a higher claim. The verdict with the HIGHER claim for the same job replaces the older
-  one. A lower or equal claim changes nothing. This is only enforced once the listing side implements `commit` (see the acceptance tests below, and
-  "Replacing an applied verdict" for what the listing core needs for it).
+  one. A lower or equal claim changes nothing. The receiver stores each claim with the applied verdict in the same transaction.
   The job record ends with the same verdict as the listing only when the new decision actually commits. If the version left Discover in the
   meantime, or the new route keeps failing, the listing keeps the earlier (correct) verdict while the job ends stale or failed with no verdict.
 - **Fence at the write.** `commit` must call `engine.verifyHandOver(committed, decisionStoreFor(tx))` inside the SAME Prisma transaction
@@ -78,31 +77,29 @@ title or a new epoch gives another fingerprint and so a no. Which of two claims 
 
 Everything else the gate refuses is the refusals above (`team_library`, `private`, `gone`, `not_authorized`).
 
-How the two queues relate (nothing here is wired yet, `denyAllGate` still is):
+How the two queues relate
 
 - The listing core owns the **question**: a listing in `checking` with an `epoch`, a `check_queued_at` (when it may be asked: now for a new
   version, later for one that keeps coming back, `recheckDelayMs`) and `asked_gen`/`gate_gen` (what it was asked at). It is read with
   `listChecking()`. The core never calls a model.
 - The engine owns the **work**: one `decision_jobs` row per live `(slot, subjectRef, fingerprint)` (a Candidate's watching job also per
-  Candidate), with its own claim, retries and growing wait after a failure. Whatever drains `listChecking()` (the next piece) calls
+  Candidate), with its own claim, retries and growing wait after a failure. The runner in `lib/decisions/runner.ts` calls
   `engine.enqueue` with a `subjectRef` that names the listing, and a fingerprint that covers the version, the shown title and the epoch, so
   a new epoch is a new job and an old one goes stale. The engine's wait for retries is the engine's; `check_queued_at` stays the core's and
   is not moved by the engine.
 - The answer goes back through the core only: `commit` maps the verdict to the core's outcome (eligible to a `pass`, not_listed to
   `needs_changes` with a fixed reason). The core accepts it for the open question (same epoch, still `checking`, still allowed), or as a replacement
   of a verdict this engine wrote earlier for the same fingerprint ("Replacing an applied verdict" below), and drops anything else as stale. So the engine's claim makes a hand-over idempotent and ordered, and the core's epoch decides whether the answer still
-  belongs to a question that is open; both must hold. Four things the listing work must add to the core for this to be safe, each with a test:
-  1. **A write that takes the caller's transaction.** `acceptCheckResult` opens its own `prisma.$transaction` (`lib/discover.ts`), so awaiting it
-     from inside the fence transaction would be two transactions that commit or roll back separately, and the fence would protect nothing. The core
-     needs a form that takes the caller's `tx` (the same one given to `decisionStoreFor(tx)`), and `commit` calls `verifyHandOver` and that write
-     with that one `tx`.
+  belongs to a question that is open; both must hold. The receiver enforces four conditions.
+  1. **A write that takes the caller's transaction.** The receiver calls `verifyHandOver` with `decisionStoreFor(tx)` and
+     passes the same `tx` to `acceptCheckResult`. A failed verification rolls back the entire transaction.
   2. **One verdict per slot, combined before the core is told.** `commit` is given ONE slot's verdict. The receiver records each slot's verdict for the
      same listing and epoch, with its `(jobId, claim)`, and combines them with `combineSlotVerdicts` (`lib/decisions/outcome.ts`) before it writes an
      outcome. A text-only version passes on the Discover check alone. A version with images stays `checking` until both the Discover check and the
      Picture check have passed (a missing Picture route is a wait, never a pass). A refusal from either applies at once. A Discover `eligible` alone
      must never be written as a `pass` for a version with images.
   3. **Who marks `cant_verify`.** A check that gave up (the route kept failing until the attempts ran out) ends the job as `failed` with NO verdict and
-     the engine never calls `commit` for it. The consumer that drains `listChecking()` (the next piece) also reads jobs that ended `failed` without a
+     the engine never calls `commit` for it. The runner that drains `listChecking()` also reads jobs that ended `failed` without a
      verdict and writes the core's `cant_verify` outcome with a fixed reason, for the listing's current epoch (`recheckListing` later asks again under
      a new epoch). A job that ended `failed` WITH a settled verdict is a hand-over that gave up: that is not `cant_verify`; asking for the version again
      (`engine.enqueue`) hands the same verdict over again without asking the route.
@@ -126,7 +123,45 @@ first one, and how a replay is told from a new decision:
   changes nothing else (no second listing log row, no second shelf write).
 - If the version left Discover in the meantime, the listing keeps the earlier correct verdict and the job ends stale (the gate refuses it).
 
-In production `denyAllGate` is wired, so the engine reads nothing (and its hand-over refuses) until the listing work (brief 3) replaces it.
+## Runtime and provider setup
+
+Orbit instrumentation starts one non-overlapping timer per process. The engine claims the work in PostgreSQL.
+The runner exits each pass before reading a submission if both slots have neither a Live route nor a Candidate.
+An outage leaves a version in Checking through the engine retries. When retries are exhausted, the runner
+records `cant_verify` only for a still-open question with no applied verdict. The listing core sets the retry delay.
+Missing coverage waits for a changed route. A settled handover retries delivery without another provider call.
+
+A collection is reviewed as one ordered selection. The runner reads the revision through O2's
+`collectionCheckSubject` and hands the verdict to `acceptCollectionCheck` in the fenced transaction.
+The collection path needs O2's module, generated client and tables. An absent prerequisite cannot publish a collection.
+
+Use an enabled, ownerless Universe AI provider. Its settings may include a `decisionRoutes` array whose entries
+specify `protocol`, `model`, the effective `provider`, optional `upstreamModel` and explicit `image` capability.
+Only configure `maxCostMicros` if the provider guarantees that upper bound for every validation probe, including
+its entire input and permitted output. Both protocols require effective provider and model metadata, precise
+coverage and usage reporting for validation. A changed route must be validated again.
+
+Saving a setting makes no provider call. A super admin enters a fresh limit for a single validation run.
+The server reserves the upper bound before each call across both routes. An unknown charge, an overrun or
+insufficient balance stops further calls. An estimate cannot guarantee an external bill. In-process test
+fixtures never contact a provider. The limit covers only the synthetic validation run. Passing validation
+starts Candidate watching on real content as described below. Watching and Live work have separate usage.
+
+## What real checks may spend (the budget and the retries are a super admin's to type)
+
+Watching and Live checks on a real route cost money, and **no number for them lives in code or is pre-filled**. Per slot the Decisions screen
+has two fields, both empty at first (`decision_spend`, migration `20261217131000`):
+
+- **Budget** (US dollars). Empty: no real check is ever made. Listings wait in Checking and a job only waits (no attempt used, no log row, no
+  verdict). Before every call, including the fallback, the route's own guaranteed maximum (`maxCostMicros`) is reserved against the budget in one
+  conditional update; afterwards the reservation is replaced by the measured charge (an unreported charge, or a crash, leaves it counted at the
+  maximum). A route that states no maximum, a budget that would be passed, or a ledger that cannot be read refuses the call, so the check fails closed.
+  The budget is ONE lifetime total per slot, shared by the Live and the watching Candidate checks: it is not per day or month, what is counted never resets, and raising the budget is how more is allowed (whether it should reset each period is Khalid's call). A real route with no budget (or none left) is not even read: the version is not loaded while the job waits. Lowering the budget below what is counted only means it is reached. The maximum is also passed to the call, so a charge above it is refused by the adapter.
+- **Retries after a paid answer was rejected.** An answer that was paid for and then rejected (`bad_schema`, `route_mismatch`, `provider_http_*`) is asked
+  for again only that many times; empty (or 0) means never. The runner's retry loops for `cant_verify` listings and collections skip a subject that used
+  them up.
+
+Synthetic adapters (only tests register them) are not metered. The validation run keeps its own limit, typed for each run.
 
 ## What the engine will not do
 
@@ -150,12 +185,12 @@ Live route would see. This entry stays in the consent and data record until a pe
 
 ## Merge order
 
-This PR carries a migration (`20261217060000_decisions_check_engine`). Merge it last among the Orbit PRs for the release, or regenerate
-`prisma/migration-manifest.json` and `docs/RELEASE-0.5.0-MIGRATIONS.md` with `node scripts/migration-manifest.mjs --write` after the
-others.
+Apply `20261217060000_decisions_check_engine` before `20261217130000_discover_decision_receipts`.
+When combining branches that add migrations, keep their schema additions and regenerate the manifest and
+release list with `node scripts/migration-manifest.mjs --write`.
 
 ## Tests
 
 `__tests__/lib/decisions/`, `__tests__/api/admin/decisions.test.ts`, and the real-database suite
-`__tests__/api/decisions-store-db.test.ts` (run with `ROLES_DB_TEST=yes`). The labelled sets are in `__tests__/fixtures/decisions/`;
+`__tests__/api/decisions-*-db.test.ts` (run with `ROLES_DB_TEST=yes`). The labelled sets are in `__tests__/fixtures/decisions/`;
 the pass bars were committed before any run.
