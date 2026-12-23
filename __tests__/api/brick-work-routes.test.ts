@@ -41,6 +41,7 @@ it.each([
   { op: 'check', ...proof, action: 'file' }, { op: 'check', ...proof, action: 'model' },
   { op: 'check', ...proof, action: 'app', fileId: 'brief' }, { op: 'check', ...proof, action: 'answer', route },
   { op: 'end', ...proof, reason: 'generated text' }, { op: 'claim', userId: 'fig' },
+  { op: 'cleared', fromId: id }, { op: 'cleared', fromId: id, roomId: 'elsewhere' }, { op: 'cleared', fromId: id, roomId: '!origin:test', userId: 'fig' },
 ])('declines malformed or extended claims %# before dispatch', async body => {
   expect((await post(body)).status).toBe(400);
   expect(workCardCommand).not.toHaveBeenCalled();
