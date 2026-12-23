@@ -5,7 +5,6 @@ import { computerTimeInBooks, providerFor } from '@/lib/computer';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { coldHoldKey, coldProofPendingKey, deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
-import { BOT_FILES_DELETE_LOCK } from '@/lib/bot-privacy';
 import { clearBrickRefusals, KeyMoved, lockKeysOfRun, whileKeyMoves } from '@/lib/ai-key-refusals';
 
 /**
@@ -79,12 +78,7 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       // while it is read: a machine asked for at this moment either has its mark written before it (and is looked for) or finds the row gone and makes none
       await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${id} FOR UPDATE`;
       const computer = await tx.brickComputer.findUnique({ where: { botId: id }, select: { provider: true, providerRef: true, machine: true, makeTriedAt: true } });
-      // Takes turns with every other delete that can share a stored copy (a bot, another Brick, one file), so the later one sees the earlier one's rows gone
-      await tx.$executeRaw(BOT_FILES_DELETE_LOCK);
-      // Every file people sent it, in any chat, unless another bot's list opens the same stored copy (two bots in one nearby chat both keep it)
-      const sent = await tx.$queryRaw<{ bucket: string; fileId: string }[]>`SELECT f."bucket", f."file_id" AS "fileId" FROM "bot_files" f
-        WHERE f."bot_id" = ${id} AND f."source" = 'person' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id" AND o."bot_id" <> f."bot_id")`;
+      const sent = await tx.botFile.findMany({ where: { botId: id, source: 'person', bucket: { not: null }, fileId: { not: null } }, select: { bucket: true, fileId: true } });
       // The delete itself decides: a Brick Undo took back at this moment is not touched (nothing below runs for it)
       const { count } = await tx.bot.deleteMany({ where });
       if (count === 0) return false;
@@ -117,7 +111,7 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       await tx.codeJob.updateMany({ where: botId, data: { result: Prisma.DbNull } });
       // Files people sent it are taken out of the uploader by the bot server, from the list that already exists for it (a restart never forgets one)
       if (sent.length > 0) {
-        await tx.botFileRemoval.createMany({ data: sent.map((file) => ({ botId: id, ...file })), skipDuplicates: true });
+        await tx.botFileRemoval.createMany({ data: sent.map((file) => ({ botId: id, bucket: file.bucket as string, fileId: file.fileId as string })), skipDuplicates: true });
       }
       // What is left outside Orbit. A computer record means a machine may exist (also one made and never written down) and a saved copy may be in the bucket;
       // a save under way (its row is written before it starts) means a copy may land whatever the record says

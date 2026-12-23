@@ -13,6 +13,10 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 
 import { prisma } from '@/lib/db';
 import { deleteWithBotData, FORGET_BATCH, forgetNotice, takeForgets } from '@/lib/bot-privacy';
+import { createBrick } from '@/lib/brick-create';
+import { deleteBrick } from '@/lib/brick-delete';
+import { purgeBrick } from '@/lib/brick-purge';
+import { pendingFileRemovals } from '@/lib/brick-files';
 import { forgetItemKey, saveMemoryRow } from '@/lib/bot-memory-person';
 import { POST as saveMemory } from '@/app/api/bots/memory/[id]/route';
 import { POST as saveConversation } from '@/app/api/bots/[id]/conversations/route';
@@ -168,6 +172,28 @@ run('bot data goes for good (real database)', () => {
     expect(await queuedFor([gone])).toEqual([sent]);
     await prisma.botFileRemoval.deleteMany({ where: { botId: gone } });
     await prisma.user.delete({ where: { id: someone.id } });
+  });
+
+  it.each(['the Brick', 'the room bot'])('takes a nearby file a Brick and a room bot share once both are gone, %s going first', async (first) => {
+    const roomBot = await newBot();
+    const brick = (await createBrick({ ownerId, name: 'Shared' })).id;
+    const shared = `both-kinds-${randomUUID()}`;
+    await file(roomBot, shared, 'person', 'nearby');
+    await file(brick, shared, 'person', 'nearby');
+    const handedOut = async () => (await pendingFileRemovals()).filter((removal) => removal.fileId === shared).length;
+    const dropBrick = async () => {
+      await deleteBrick(brick, ownerId, new Date(Date.now() - 30 * DAY));
+      expect(await purgeBrick(brick)).toBe('purged');
+    };
+    const dropRoomBot = () => deleteWithBotData({ id: roomBot }, () => prisma.bot.deleteMany({ where: { id: roomBot } }));
+
+    await (first === 'the Brick' ? dropBrick() : dropRoomBot());
+    expect(await handedOut()).toBe(0);
+    await (first === 'the Brick' ? dropRoomBot() : dropBrick());
+    expect(await handedOut()).toBe(1);
+
+    await prisma.botFileRemoval.deleteMany({ where: { fileId: shared } });
+    await prisma.brickPurge.deleteMany({ where: { botId: brick } });
   });
 
   it('asks for a file two bots share to leave when both are deleted at the same moment', async () => {

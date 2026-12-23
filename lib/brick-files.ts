@@ -1,6 +1,5 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { BOT_FILES_DELETE_LOCK } from '@/lib/bot-privacy';
 import type { FileLimits } from '@/lib/bot-files';
 import { resultTotalsOf, resultsOf, type ResultDelivery } from '@/lib/computer-file-cards';
 
@@ -239,24 +238,17 @@ export async function listBrickFilesPage(
  * Delete a file the person sent their Brick. False when it is not one of theirs to delete: someone else's, one the Brick
  * made (those are the person's to keep, and are deleted from Your artifacts), or one that is gone. The Brick can no
  * longer find, read or send it, the text kept from it goes with it, and an uploader file waits in the removal list until
- * the bot server has taken it out of the uploader (see lib/bot-file-removals.ts), unless another row still opens the same stored file.
+ * the bot server has taken it out of the uploader (see pendingFileRemovals for when it is asked to).
  */
 export async function deleteSentFile(botId: string, userId: string, fileId: string): Promise<boolean> {
   const row = await prisma.botFile.findFirst({ where: { id: fileId, botId, ownerId: userId, source: 'person' }, select: { id: true, bucket: true, fileId: true } });
   if (!row) return false;
   const { bucket, fileId: stored } = row;
   return prisma.$transaction(async (tx) => {
-    // The same stored file can be named by more than one row. Deletes of files take turns, so of two that delete
-    // the last two rows at the same moment, the second sees the first one gone and queues the removal; neither leaves the file behind
-    // The same turn a bot delete and a Brick purge take, so one of those at the same moment sees this row gone, or this sees theirs
-    if (bucket && stored) await tx.$executeRaw(BOT_FILES_DELETE_LOCK);
     const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
     if (deleted.count === 0) return false;
-    if (bucket && stored) {
-      // The uploader's file goes only when no other row still opens it
-      const stillUsed = await tx.botFile.count({ where: { bucket, fileId: stored } });
-      if (stillUsed === 0) await tx.botFileRemoval.upsert({ where: { bucket_fileId: { bucket, fileId: stored } }, update: {}, create: { botId, bucket, fileId: stored } });
-    }
+    // Written down even while another row still opens the same stored file: it waits there until none does
+    if (bucket && stored) await tx.botFileRemoval.createMany({ data: [{ botId, bucket, fileId: stored }], skipDuplicates: true });
     return true;
   });
 }
@@ -267,9 +259,16 @@ export interface FileRemoval {
   fileId: string;
 }
 
-/** What the bot server still has to take out of the uploader, the oldest first. */
+/**
+ * What the bot server still has to take out of the uploader, the oldest first. One whose stored file a bot's list still
+ * names waits (two bots in one nearby chat keep the same upload): however that last row goes (deleted, its bot or room
+ * deleted, a Forget, its days up), the file is handed out then. The uploader takes a file out by its id alone.
+ */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
-  return prisma.botFileRemoval.findMany({ where: botId ? { botId } : {}, select: { id: true, bucket: true, fileId: true }, orderBy: { createdAt: 'asc' }, take });
+  return prisma.$queryRaw<FileRemoval[]>`SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "bot_file_removals" r
+    WHERE NOT EXISTS (SELECT 1 FROM "bot_files" f WHERE f."file_id" = r."file_id")
+    ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
+    ORDER BY r."created_at" LIMIT ${take}`;
 }
 
 /** The bot server confirms it removed these (or that they were gone already). Unknown ids are ignored. */
