@@ -50,7 +50,15 @@ export async function personOf(userId: string): Promise<Person | null> {
     ...pending.map((row) => row.guestKey),
     ...visits.map((row) => row.userUuid as string),
   ];
-  const all = [...new Set([user.id, ...made, ...made.flatMap((id) => earlierIdOf(id) ?? [])])].filter(Boolean);
+  // Their rows that were set aside when another account took over the address (#505): "apart-<hash>-<their id>", with a row number for a second one
+  const apart = { userUuid: { startsWith: 'apart-', contains: userId } };
+  const held = await Promise.all([
+    prisma.botsMemory.findMany({ where: apart, select: { userUuid: true }, distinct: ['userUuid'] }),
+    prisma.botMemoryItemForget.findMany({ where: apart, select: { userUuid: true }, distinct: ['userUuid'] }),
+    prisma.botMemoryForget.findMany({ where: apart, select: { userUuid: true }, distinct: ['userUuid'] }),
+  ]);
+  const setAside = held.flat().flatMap((row) => (row.userUuid && new RegExp(`-${userId}(-[0-9]+)?$`).test(row.userUuid) ? [row.userUuid] : []));
+  const all = [...new Set([user.id, ...made, ...made.flatMap((id) => earlierIdOf(id) ?? []), ...setAside])].filter(Boolean);
   // "Each account to its own rows": an id another account answers to is left to that account
   const others = await prisma.user.findMany({
     where: { id: { not: userId }, OR: [{ uuid: { in: all } }, { email: { in: all } }, { id: { in: all } }] },

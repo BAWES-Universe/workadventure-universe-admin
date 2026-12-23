@@ -282,6 +282,12 @@ run('a person’s data file and account deletion', () => {
 
   it('erases every trace of them, leaves other people’s things, and keeps a ban', async () => {
     const s = await seed();
+    // A row set aside when another account took over their address, a Forget kept under a second one, and another account's own set-aside row
+    const apart = `apart-${'a'.repeat(32)}-${s.leaver.id}`;
+    const theirApart = `apart-${'a'.repeat(32)}-${s.other.id}`;
+    await prisma.botsMemory.create({ data: { botId: s.roomBot.id, userUuid: apart, userId: s.leaver.id, memories: { facts: ['set aside'] } } });
+    await prisma.botMemoryItemForget.create({ data: { botId: s.otherBrick.id, userUuid: `${apart}-12`, itemKey: 'b'.repeat(32), kind: 'fact' } });
+    await prisma.botsMemory.create({ data: { botId: s.otherBrick.id, userUuid: theirApart, userId: s.other.id, memories: { facts: ['not theirs'] } } });
     await requestFile(s.leaver.id);
     await makeFile(s.leaver.id);
     await requestDeletion(s.leaver.id, 'erase', new Date(Date.now() - 40 * 24 * 60 * 60 * 1000));
@@ -301,6 +307,7 @@ run('a person’s data file and account deletion', () => {
     expect(files.size).toBe(0);
     // Other people's things stay
     expect(await prisma.botsMemory.count({ where: { botId: s.roomBot.id, userId: s.other.id } })).toBe(1);
+    expect(await prisma.botsMemory.count({ where: { botId: s.otherBrick.id, userUuid: theirApart } })).toBe(1);
     expect(await prisma.botFile.count({ where: { botId: s.roomBot.id } })).toBe(1);
     expect(await prisma.nearbySharedItem.count({ where: { userId: s.other.id } })).toBe(1);
     expect(await prisma.report.count({ where: { worldId: s.theirs.world.id } })).toBe(2);

@@ -3,10 +3,10 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { adoptEmailRows, botServerAsker, forgetFormerHolders, holdsAddress, sameAccount, saveMemoryRow, setFormerRowsApart, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
-import { isEarlierId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
+import { isMadeFromEmail, isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -59,6 +59,8 @@ export async function GET(
     }
     // A restore that fails would have the bot server start everybody afresh, so this one answers from what is there
     if (isServiceToken) await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
+    // The row of an account that has another address by now is set aside; one that could not be is still left out below
+    if (isServiceToken) await setFormerRowsApart(botId).catch((error: unknown) => console.error('Error setting a former account’s memory aside:', error instanceof Error ? error.message : 'unknown'));
 
     const rows = await prisma.botsMemory.findMany({
       where,
@@ -67,7 +69,8 @@ export async function GET(
     });
 
     // A row kept as history is shown to people, never handed to a bot server: it would come back as a second person
-    const inUse = isServiceToken ? rows.filter((row) => !isEarlierId(row.userUuid)) : rows;
+    // Nor the row of an account that has another address by now: whoever has its old one would be handed it
+    const inUse = isServiceToken ? rows.filter((row) => !isSetAsideId(row.userUuid) && !(row.user && isMadeFromEmail(row.userUuid) && !holdsAddress(row.user, row.userUuid))) : rows;
     const restored = inUse.map((row) => {
       const rawEmotions = (row.emotions as Record<string, unknown> | null) || {};
       const lastEmotionMs = row.lastEmotionUpdate
@@ -209,6 +212,11 @@ export async function POST(
     // What the release before #505 wrote under an email is moved first, so a save that carries only a part keeps the rest
     await adoptEmailRows(botId);
 
+    // Saved under an id that is never their email (#505); `sentAs` finds their account
+    const sent = (Array.isArray(memories) ? memories : []).map((memory: any) => ({ ...memory, sentAs: memory.userUuid, userUuid: storedPlayerId(String(memory.userUuid)) }));
+    // Memory an address's former account left in the bot server is dropped, not written; its Forget is read just below
+    await forgetFormerHolders(botId, [...sent, ...(body.userUuid ? [{ userId: body.userId, userUuid: storedPlayerId(String(body.userUuid)) }] : [])]);
+
     // People the owner asked the bot to forget (#435): their entries are not saved, and the bot server is told to drop
     // them from what it keeps in memory. A bot that nobody asked to forget anything has no rows here, so this changes
     // nothing for it. If the rows cannot be read, the save fails and the bot server tries again, rather than saving
@@ -218,8 +226,6 @@ export async function POST(
 
     // Process each memory entry
     // What a person forgot one thing at a time is taken out of what is saved (game #2003): the bot server may still hold it
-    // Saved under an id that is never their email (#505); `sentAs` finds their account
-    const sent = (Array.isArray(memories) ? memories : []).map((memory: any) => ({ ...memory, sentAs: memory.userUuid, userUuid: storedPlayerId(String(memory.userUuid)) }));
     const memoryEntries = await withoutForgottenFor(
       botId,
       sent.filter((memory) => !forgets(memory.sentAs) && !forgets(memory.userUuid)),
