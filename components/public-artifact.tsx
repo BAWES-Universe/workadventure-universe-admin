@@ -4,7 +4,7 @@ import type { PublicView } from '@/lib/artifact-service';
 import { PublicArtifactRender, type PublicOpening } from '@/components/public-artifact-render';
 import { PagePaymentsBridge } from '@/components/page-payments-bridge';
 import { DocumentFrame } from '@/components/document-frame';
-import { TakenBackOr } from '@/components/public-artifact-gone';
+import { RememberSeenPage, TakenBackOr } from '@/components/public-artifact-gone';
 import { DownloadPill } from '@/components/artifact-download';
 import { hasTable } from '@/lib/artifact-download';
 
@@ -91,10 +91,12 @@ export function ArtifactBox({ view }: { view: PublicView }) {
  * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with only the small "Made with Universe"
  * badge floating in the bottom right corner. The name, maker and version header stays in the game's window.
  */
-export function PublicArtifact({ view, universeUrl, artifactId, opening }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening }) {
+export function PublicArtifact({ view, universeUrl, artifactId, opening, seenProof }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening; seenProof?: string }) {
   return (
     <main data-shared-page className="fixed inset-0 bg-[#0A0814] print:relative print:inset-auto" data-testid="publicArtifact">
       <ArtifactFrame view={view} className="block size-full border-0" />
+      {/* So this browser can be told later if the owner takes the page back */}
+      {artifactId && seenProof ? <RememberSeenPage artifactId={artifactId} proof={seenProof} /> : null}
       {artifactId && opening ? <PublicArtifactRender artifactId={artifactId} opening={opening} markdown={view.content !== null} /> : null}
       {artifactId && view.url !== null ? <PagePaymentsBridge artifactId={artifactId} version={view.version} /> : null}
       {/* Never on paper: the pills sit over the page only on screen */}
