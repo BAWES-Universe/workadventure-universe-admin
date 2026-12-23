@@ -225,6 +225,59 @@ describe('contents that are left out, whatever the file is called', () => {
     expect(await holds(path, content, 7)).toBe(true);
   });
 
+  // After a password's label a link is listed only when it is clearly harmless
+  const link = (rest: string) => `https://host.test${rest}`;
+  it.each([
+    ['a password in the query', '/in?user=sara&password=sunflower'],
+    ['a PIN', '/in?pin=482913'],
+    ['a short code', '/in?code=Ab3x9Q'],
+    ['a reset path that is a token', '/reset/MQ/c8abcd-1234efgh5678ijkl'],
+    ...['pass', 'passwd', 'passcode', 'passphrase', 'pwd', 'otp', 'token', 'key', 'secret'].map((key) => [`a ${key} of any value`, `/in?${key}=a`]),
+    ['a key nobody listed', '/in?lang=en&u=sara'],
+    ['a long value under a harmless key', '/in?page=correcthorsebattery'],
+    ['a harmless key beside an escaped one', '/in?lang=en\\u0026password=sunflower'],
+    ['a value written in the path', '/in&password=sunflower'],
+    ['a fragment that is not a word', '/help#Sunflower7'],
+    ['a fragment that carries a query', '/#/in?password=sunflower'],
+  ])('leaves out a password’s link with %s', async (_what, rest) => {
+    for (const [path, content] of [
+      ['guide.md', `password: ${link(rest)}\n`],
+      ['app.json', JSON.stringify({ password: link(rest) })],
+    ]) {
+      expect(await holds(path, content)).toBe(true);
+      expect(await holds(path, content, 7)).toBe(true);
+    }
+  });
+
+  it.each([
+    ['a login with no password', 'guide.md', 'password: https://sara@host.test/forgot\n'],
+    ['a login, in settings', 'app.json', '{"password": "https://sara@host.test/forgot"}'],
+    ['an address that is not a web one', 'app.json', '{"password": "ftp://host.test/in?password=sunflower"}'],
+    ['escaped slashes', 'app.json', '{"password": "https:\\/\\/host.test\\/in?password=sunflower"}'],
+    ['a link in angle brackets', 'guide.md', 'password: <https://host.test/in?password=sunflower>\n'],
+    ['a markdown link', 'guide.md', 'password: [sign in](https://host.test/in?pin=482913)\n'],
+    ['a link in program code', 'db.py', 'PASSWORD = "https://host.test/in?user=sara&password=sunflower"\n'],
+    ['a long link in program code', 'db.ts', `const password = 'https://host.test/${'help/'.repeat(60)}?pin=482913';\n`],
+  ])('leaves out a password’s link: %s', async (_what, path, content) => {
+    expect(await holds(path, content)).toBe(true);
+    expect(await holds(path, content, 7)).toBe(true);
+  });
+
+  it.each([
+    ['a language and a step', 'guide.md', `password: ${link('/forgot?lang=en&step=2')}\n`],
+    ['a plain anchor', 'guide.md', `password: ${link('/help#reset')}\n`],
+    ['a plain path', 'guide.md', `password: ${link('/forgot')}\n`],
+    ['a language and a step, in settings', 'app.json', JSON.stringify({ password: link('/forgot?lang=en&step=2') })],
+    ['a plain anchor, in settings', 'app.json', JSON.stringify({ password: link('/#reset') })],
+    ['a plain path, in settings', 'app.json', '{"password": "https:\\/\\/host.test\\/forgot"}'],
+    ['a markdown link', 'guide.md', `Forgot password: [reset it](${link('/forgot?lang=en&amp;step=2')}).\n`],
+    ['a plain link in program code', 'routes.ts', `const routes = { password: '${link('/forgot')}', page: 1 };\n`],
+    ['a link with no password label', 'guide.md', `Sign up: ${link('/join?code=Ab3x9Q&ref=sara')}\n`],
+  ])('keeps a link with %s', async (_what, path, content) => {
+    expect(await holds(path, content)).toBe(false);
+    expect(await holds(path, content, 7)).toBe(false);
+  });
+
   it('reads the text of a Word file as notes, a word split into runs read whole', async () => {
     const run = (text: string) => `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${text}</w:t></w:r>`;
     const word = (...paragraphs: string[]) => zipOf({ '[Content_Types].xml': '<Types/>', 'word/document.xml': `<?xml version="1.0"?><w:document><w:body>${paragraphs.map((p) => `<w:p>${p}</w:p>`).join('')}</w:body></w:document>` });

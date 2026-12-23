@@ -170,24 +170,52 @@ const SAID_OF_A_PASSWORD = new Set(
     'مهمة مهم ضرورية ضروري سرية سري طويلة قصيرة قوية ضعيفة جديدة قديمة'
   ).split(' '),
 );
-/** A web address with no login in it: the page where a password is reset, unless what it carries reads as a secret. */
-const WEB_ADDRESS = /^(?:https?:\/\/|www\.)[^\s@]*$/i;
+/** A link written where a password goes: a web address, or an address of any other kind. */
+const LINK = /^(?:(?:[a-z][a-z0-9+.-]{0,30}:)?\/\/(?=[^/])|www\.)/i;
+/** What may stand before a link and is not part of it: `<…>`, `(…)`, `[words](…)`. */
+const BEFORE_LINK = /^(?:[<(]|\[[^\]\r\n]{0,80}\]\()?/;
+/** A link given as a quoted value to a password, also in program code. */
+const QUOTED_PASSWORD_LINK =
+  /(?:password|passwd|passphrase|(?<![a-z])pwd)["'`]?\]?[ \t]{0,8}(?::[ \t]{0,8}[A-Za-z_][\w.[\]]{0,40}[ \t]{0,8})?(?:===?|!==?|=>|:=|=|:)[ \t]{0,8}["'`](?=(?:[a-z][a-z0-9+.-]{0,30}:)?\/\/[^/]|www\.)/gi;
 /** The longest address looked through, the usual limit for a URL. A longer one cannot be judged. */
 const ADDRESS_MAX = 2048;
+/** A web address taken apart: a host with no login before it, then its path, query and fragment. */
+const WEB_PARTS = /^(?:(?:https?:)?\/\/|(?=www\.))(?:[\p{L}\p{N}.-]+|\[[\da-f:.]+\])(?::\d{1,5})?(\/[^?#]*)?(?:\?([^#]*))?(?:#(.*))?$/iu;
+/** The only parts of a query that are plainly harmless: the language and the place in a form, each with a short value. */
+const HARMLESS_QUERY = /^(?:lang|language|locale|hl|step|page)(?:=[A-Za-z0-9_-]{0,10})?$/i;
+/** A fragment that names a place on the page in plain words: `#reset`, `#forgot-password`. */
+const PLAIN_ANCHOR = /^(?:\p{L}{1,15}(?:[-_]\p{L}{1,15}){0,10})?$/u;
+/** The punctuation of the sentence or markup around a link. */
+const AFTER_LINK = /(?<![.,;:!?)\]}'*_|…»”’،؛؟])[.,;:!?)\]}'*_|…»”’،؛؟]+$/u;
 
 /**
- * Whether the address that starts at `from` may carry a secret: a part of its query or fragment that reads as a token (16 characters or more, or 8
- * or more with a digit), or a `pass=` value. An ordinary `/forgot?lang=en` or `/help#reset` carries none. The whole address is read, past where the
- * shape that found it stopped.
+ * Whether a link is clearly harmless: a web address with no login in it, no query but the harmless parts above, no fragment but a plain word, and
+ * no part of its path that writes out a value (`name=…`) or reads as a token (16 characters or more, letters and digits mixed).
  */
-function addressCarriesSecret(text: string, from: number): boolean {
-  const link = /^[^\s"<>`]*/.exec(text.slice(from, from + ADDRESS_MAX + 1))![0];
+function harmlessLink(link: string): boolean {
+  const parts = WEB_PARTS.exec(link.replace(/&amp;/g, '&').replace(AFTER_LINK, ''));
+  if (!parts) return false;
+  const [, path = '', query = '', fragment = ''] = parts;
+  if (path.split('/').some((part) => part.includes('=') || (part.length >= 16 && /\p{L}/u.test(part) && /\p{N}/u.test(part)))) return false;
+  return query.split('&').every((pair) => pair === '' || HARMLESS_QUERY.test(pair)) && PLAIN_ANCHOR.test(fragment);
+}
+
+/** Where the link written at `from` starts, or -1 when none is written there. */
+function linkAt(text: string, from: number): number {
+  const start = from + BEFORE_LINK.exec(text.slice(from, from + 100))![0].length;
+  return LINK.test(text.slice(start, start + 40)) ? start : -1;
+}
+
+/**
+ * Whether the link that starts at `from`, after a password's label, may carry a secret: every link does unless it is clearly harmless. The whole
+ * link is read, past where the shape that found it stopped. One that runs to the edge of a piece is judged with the next, when it is whole.
+ */
+function addressCarriesSecret(text: string, from: number, final: boolean): boolean {
+  let link = /^[^\s"<>`]*/.exec(text.slice(from, from + ADDRESS_MAX + 1))![0];
   if (link.length > ADDRESS_MAX) return true;
-  const at = link.search(/[?#]/);
-  if (at < 0) return false;
-  const carried = link.slice(at);
-  if (/[?#&]pass=[^&#]{4}/i.test(carried)) return true;
-  return carried.split(/[?#&=]/).some((part) => (part.length >= 16 || (part.length >= 8 && /\d/.test(part))) && !PLACEHOLDER.test(part));
+  if (!final && from + link.length === text.length) return false;
+  if (text[from - 1] === "'") link = link.split("'")[0];
+  return !harmlessLink(link);
 }
 
 /** What a check, a job or a mark came to: after a bare "Pass:" one of these is not a password, and any other word is taken as one. */
@@ -222,8 +250,9 @@ function notedPassword(text: string, final: boolean): boolean {
       const sentence = shape === ARABIC_PASSWORD ? /[ \t](هي|هو)[ \t]/u.test(found[0]) : said;
       // A bare "pass" also labels counts, times, marks and results: there a password has a letter in it and is none of those words
       if (shape === SHORT_PASSWORD && (!/\p{L}/u.test(found[1]) || RESULTS.has(found[1].replace(/[.,;:!?،؛؟]+$/u, '').toLowerCase()))) continue;
-      if (WEB_ADDRESS.test(found[1])) {
-        if (addressCarriesSecret(text, end - found[1].length)) return true;
+      const link = linkAt(text, end - found[1].length);
+      if (link >= 0) {
+        if (addressCarriesSecret(text, link, final)) return true;
         continue;
       }
       if (looksLikePassword(found[1], ends, sentence)) return true;
@@ -232,11 +261,11 @@ function notedPassword(text: string, final: boolean): boolean {
   return false;
 }
 
-function writtenSecret(text: string): boolean {
+function writtenSecret(text: string, final: boolean): boolean {
   for (const found of text.matchAll(WRITTEN_SECRET)) {
     const value = found[1];
-    if (/^(pass|pwd)/i.test(found[0]) && WEB_ADDRESS.test(value)) {
-      if (addressCarriesSecret(text, found.index + found[0].length - value.length)) return true;
+    if (/^(pass|pwd)/i.test(found[0]) && LINK.test(value)) {
+      if (addressCarriesSecret(text, found.index + found[0].length - value.length, final)) return true;
       continue;
     }
     if (/\d/.test(value) && /[A-Za-z]/.test(value) && !PLACEHOLDER.test(value)) return true;
@@ -253,6 +282,16 @@ function quotedSecret(text: string): boolean {
   }
   return false;
 }
+
+function quotedPasswordLink(text: string, final: boolean): boolean {
+  for (const found of text.matchAll(QUOTED_PASSWORD_LINK)) {
+    if (addressCarriesSecret(text, found.index + found[0].length, final)) return true;
+  }
+  return false;
+}
+
+/** JSON may write an address's slashes escaped (`https:\/\/…`): read as the address it is. */
+const plainSlashes = (text: string): string => (text.includes('\\/') ? text.replace(/\\{1,4}\//g, '/') : text);
 
 /** Scripts and notebooks, where a name ending in PASSWORD given a plain word holds a password. */
 const SCRIPTS = /\.(sh|bash|zsh|py|ipynb)$/i;
@@ -280,8 +319,9 @@ export function textHoldsSecret(text: string, name: string, final = true): boole
   // A value may hold a quote of its own, escaped: so also read as written, and with such a quote as one more of its characters
   const readings = code === text ? [text] : [text, code, text.replace(/(?<!\\)\\["'`]/g, '_')];
   if (readings.some(quotedSecret) || (SCRIPTS.test(name) && scriptPassword(code, name))) return true;
-  if (WRITTEN_IN.test(name) && writtenSecret(text)) return true;
-  return NOTES_OR_SETTINGS.test(name) && notedPassword(text, final);
+  if (quotedPasswordLink(plainSlashes(code), final)) return true;
+  if (WRITTEN_IN.test(name) && writtenSecret(plainSlashes(text), final)) return true;
+  return NOTES_OR_SETTINGS.test(name) && notedPassword(plainSlashes(text), final);
 }
 
 /** A cookie or saved-password database under another name. */
