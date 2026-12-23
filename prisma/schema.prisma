@@ -1098,6 +1098,9 @@ model Bot {
   // The Brick of the same owner that made this Brick when its owner asked for it in their chat with it ("made by" in its hello). Written only by makeBrickFromChat, from the Brick that asked, never from a request body. Null for every
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
+  // Brick schools: whether this Brick asks before taking a lesson ('ask', the start) or takes lessons by itself ('itself')
+  lessonsBy           String   @default("ask") @map("lessons_by") @db.VarChar(8)
+  brickLessons        BrickLesson[]
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
   madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
@@ -5440,4 +5443,25 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// A free lesson of one Brick (approved item 43): offered, being tested, kept or not. The test's questions and marker are in
+// lib/brick-lessons/catalogue.ts; `results` holds what was answered to them, before and after.
+model BrickLesson {
+  botId        String    @map("bot_id")
+  lessonId     String    @map("lesson_id") @db.VarChar(40)
+  status       String    @db.VarChar(12)
+  before       Int?
+  after        Int?
+  results      Json      @default("[]")
+  attempts     Int       @default(0)
+  claimedUntil DateTime? @map("claimed_until")
+  toldAt       DateTime? @map("told_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+  bot          Bot       @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@id([botId, lessonId])
+  @@index([status, claimedUntil])
+  @@map("brick_lessons")
 }
