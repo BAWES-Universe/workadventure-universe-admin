@@ -149,6 +149,8 @@ export interface VoiceListSpec {
   description: (string | { join: string[] })[];
   /** Fields holding language codes or locales ("en", "ar-KW"). */
   languages: string[];
+  /** The field saying man or woman, for a company with one: what matching voices reads before the description (item 63). */
+  gender?: string;
   /** The field holding a sample's address. */
   preview?: string;
   /** The sample is served only with the key: then it must be at the company's own address, and is fetched through Orbit. */
@@ -170,6 +172,11 @@ export interface FixedVoice {
 /** One job a company does: its own address for it, the models a key starts with, and where it lists models and voices. */
 export interface VoiceCompanyJob {
   /** The company's own host for this job, as the bot server calls it when no address is typed. */
+  /**
+   * Every voice speaks every language, so the company names none with its voices (xAI, Google, Soniox). Matching voices (item 63)
+   * then takes any of them for any language; a company without this and without languages is never matched on its own.
+   */
+  everyLanguage?: boolean;
   host: string;
   /** The models a key starts with, checked against the company's own docs on 7 Nov 2026. The first is the one a bot starts on. */
   models: { id: string; label: string }[];
@@ -497,6 +504,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'name',
           description: ['description', { join: ['gender', 'language'] }],
           languages: ['language'],
+          gender: 'gender',
         },
       },
     },
@@ -536,6 +544,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'Name',
           description: [{ join: ['Gender', 'LanguageName'] }],
           languages: ['LanguageCode', 'AdditionalLanguageCodes[]'],
+          gender: 'Gender',
           // Each voice works with some engines only (Joanna with all four, Danielle without standard…)
           model: 'SupportedEngines[]',
         },
@@ -609,6 +618,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'DisplayName',
           description: [{ join: ['Gender', 'LocaleName'] }],
           languages: ['Locale', 'SecondaryLocaleList[]'],
+          gender: 'Gender',
         },
       },
     },
@@ -784,6 +794,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'name',
           description: ['description', 'tagline'],
           languages: ['language', 'accents[].locale'],
+          gender: 'gender',
           preview: 'preview_file_url',
           previewNeedsKey: true,
         },
@@ -856,7 +867,8 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'name',
           // The company's own description, else what it labels the voice with
           description: ['description', { join: ['labels.descriptive', 'labels.accent', 'labels.gender', 'labels.age'] }],
-          languages: ['verified_languages[].language', 'verified_languages[].locale', 'labels.language'],
+          languages: ['labels.language', 'verified_languages[].language', 'verified_languages[].locale'],
+          gender: 'labels.gender',
           preview: 'preview_url',
         },
       },
@@ -940,6 +952,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
     label: 'Google',
     jobs: {
       speech: {
+        everyLanguage: true,
         // Gemini text to speech on the Gemini API, one streamed request per reply (POST /v1beta/models/{model}:streamGenerateContent),
         // as Pipecat's GeminiTTSService does with an API key. These are the two Gemini 3.8 models Pipecat names for the Gemini API;
         // the 3.1 preview shuts on 17 Nov 2026 (#1891)
@@ -1189,6 +1202,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'name',
           description: ['description', { join: ['gender', 'tags[]'] }],
           languages: ['languages[]'],
+          gender: 'gender',
         },
       },
     },
@@ -1361,6 +1375,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           model: 'modelId',
           description: ['description', { join: ['gender', 'age', 'country'] }],
           languages: ['lang'],
+          gender: 'gender',
         },
       },
     },
@@ -1479,6 +1494,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
         modelList: { url: 'https://api.soniox.com/v1/models', list: 'models', id: 'id', label: 'name', where: { transcription_mode: 'real_time' }, aliasOf: 'aliased_model_id', languages: 'languages' },
       },
       speech: {
+        everyLanguage: true,
         host: 'tts-rt.soniox.com',
         // tts-rt-v2: the model Pipecat's Soniox service starts on
         models: [{ id: 'tts-rt-v2', label: 'Soniox TTS v2' }],
@@ -1493,6 +1509,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'id',
           description: ['description', 'gender'],
           languages: [],
+          gender: 'tags.gender',
         },
       },
     },
@@ -1526,6 +1543,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'display_name',
           description: [{ join: ['tags[]'] }],
           languages: ['locale', 'models[].languages[].locale'],
+          gender: 'gender',
           preview: 'preview_audio',
         },
       },
@@ -1644,6 +1662,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
         models: [{ id: 'grok-voice-transcribe-2.0', label: 'Grok Voice Transcribe 2.0' }],
       },
       speech: {
+        everyLanguage: true,
         // Text to speech, one request per reply (POST /v1/tts), as Pipecat's XAIHttpTTSService does. xAI names no model for it:
         // this id only tells it apart from the talking models
         host: 'api.x.ai',

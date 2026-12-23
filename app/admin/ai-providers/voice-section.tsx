@@ -5,9 +5,9 @@
  * companies people can add their own voice key for.
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import Link from 'next/link';
-import { AudioLines, Ear, Info, Loader2, Pause, Play, Plus, Search } from 'lucide-react';
+import { AudioLines, Ear, Info, Loader2, Mic, Pause, Play, Plus, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PickCard, Radio } from '@/components/ui/choice';
@@ -17,6 +17,9 @@ import { EntityRow, LoadError, LoadingRows, SectionHeader, StatLine } from '../c
 import { ProviderLogo } from '../components/ds/provider-logo';
 import { FormSheet } from '../components/form-sheet';
 import { EnabledPill } from './components/provider-state';
+import { OffBody, useOffMatches } from './voice/voice-matches';
+import { useSamples } from './voice/voice-samples';
+import { LiveSheet, useLiveVoice } from './voice/voice-live-sheet';
 import {
   Caption,
   DefaultPills,
@@ -27,9 +30,11 @@ import {
   callOrbit,
   companyLabel,
   defaultChangeLine,
-  OffJobRows,
   offJobs,
   doesLine,
+  isOwnServer,
+  isReady,
+  keyLine,
   logoOf,
   modelName,
   startingModel,
@@ -40,7 +45,7 @@ import {
 } from './voice/voice-shared';
 
 /** One "Universe AI listens / speaks with" row: what it is now and a Change button. */
-function DefaultRow({ icon, label, value, hint, onChange, testId, disabled }: { icon: ReactNode; label: string; value: ReactNode; hint: ReactNode; onChange: () => void; testId: string; disabled?: boolean }) {
+function DefaultRow({ icon, label, value, hint, onChange, testId, disabled, go = 'Change' }: { icon: ReactNode; label: string; value: ReactNode; hint: ReactNode; onChange: () => void; testId: string; disabled?: boolean; go?: string }) {
   return (
     <div className="flex min-h-16 w-full items-center gap-3.5 rounded-[14px] border border-border bg-card px-3.5 py-3" data-testid={testId}>
       <span className="shrink-0 text-foreground/85">{icon}</span>
@@ -50,7 +55,7 @@ function DefaultRow({ icon, label, value, hint, onChange, testId, disabled }: { 
         <span className="text-xs leading-snug text-muted-foreground">{hint}</span>
       </span>
       <Button variant="outline" className="h-11 shrink-0 px-4" disabled={disabled} onClick={onChange}>
-        Change
+        {go}
       </Button>
     </div>
   );
@@ -96,7 +101,7 @@ function ModelSelect({ label, models, value, onChange }: { label: string; models
 /** Why a provider can't be picked as the default for a job, or null. */
 function whyNot(provider: ServerVoiceProvider, job: VoiceJob): string | null {
   if (!provider.enabled) return 'Disabled. Enable it to pick it.';
-  if (!provider.hasKey) return 'It has no key yet.';
+  if (!isReady(provider)) return 'It has no key yet.';
   if (!startingModel(provider, job)) return `It lists no ${job === 'recognition' ? 'listening' : 'speaking'} model yet.`;
   return null;
 }
@@ -170,7 +175,7 @@ function ListenSheet({ open, providers, onClose, onSaved }: SheetProps) {
               indicator={<ProviderLogo info={logoOf(provider.adapter)} />}
               trailing={<Radio checked={isPicked} />}
               title={provider.name}
-              description={reason ?? `${modelName(startingModel(provider, 'recognition')!)} · key ••••${provider.apiKeyLast4 ?? ''}`}
+              description={reason ?? `${modelName(startingModel(provider, 'recognition')!)} · ${keyLine(provider)}`}
             />
           );
         })}
@@ -217,60 +222,6 @@ const languageName = (code: string) => {
 /** At most this many voices are drawn at once; searching narrows the rest. */
 const SHOWN_VOICES = 100;
 
-/** Plays one voice's free sample, one at a time. A sample that needs the key is fetched through Orbit. */
-function useSamples() {
-  const audio = useRef<HTMLAudioElement | null>(null);
-  const link = useRef<string | null>(null);
-  // Goes up with every start and stop: a sample that is still being fetched when it changes is dropped, never played
-  const turn = useRef(0);
-  const [playing, setPlaying] = useState<string | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
-  function stop() {
-    turn.current += 1;
-    audio.current?.pause();
-    audio.current = null;
-    if (link.current) URL.revokeObjectURL(link.current);
-    link.current = null;
-    setPlaying(null);
-  }
-  useEffect(() => stop, []);
-  async function play(voice: Voice) {
-    if (playing === voice.voiceId) return stop();
-    stop();
-    if (!voice.previewUrl) return;
-    const mine = turn.current;
-    setFailed(null);
-    setPlaying(voice.voiceId);
-    let fetched: string | null = null;
-    try {
-      let src = voice.previewUrl;
-      if (src.startsWith('/')) {
-        const { authenticatedFetch } = await import('@/lib/client-auth');
-        const response = await authenticatedFetch(src);
-        if (!response.ok) throw new Error('sample');
-        const blob = await response.blob();
-        if (mine !== turn.current) return;
-        fetched = URL.createObjectURL(blob);
-        src = fetched;
-      }
-      const element = new Audio(src);
-      element.onended = stop;
-      audio.current = element;
-      link.current = fetched;
-      await element.play();
-    } catch {
-      // Stopped, or another sample started, while this one was loading: nothing to say
-      if (mine !== turn.current) {
-        if (fetched && link.current !== fetched) URL.revokeObjectURL(fetched);
-        return;
-      }
-      stop();
-      setFailed(`Couldn’t play ${voice.name}’s sample.`);
-    }
-  }
-  return { playing, failed, play, stop };
-}
-
 function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
   const candidates = providers.filter((provider) => provider.speech);
   const start = opensOn(candidates, 'speech');
@@ -316,7 +267,10 @@ function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
   const all = voices.status === 'ready' ? voices.voices : [];
   const needle = find.trim().toLowerCase();
   const matching = needle === '' ? all : all.filter((voice) => `${voice.name} ${voice.description}`.toLowerCase().includes(needle));
-  const pickedVoice = all.find((voice) => voice.voiceId === voiceId) ?? null;
+  // An own speech server that lists no voices (or can't be asked now) has the starting voice's name typed
+  const typesVoice = Boolean(picked && isOwnServer(picked) && voices.status === 'failed');
+  const pickedVoice =
+    all.find((voice) => voice.voiceId === voiceId) ?? (typesVoice && voiceId?.trim() ? { voiceId: voiceId.trim(), name: voiceId.trim(), description: '', languages: [], previewUrl: null } : null);
   const shown = matching.slice(0, SHOWN_VOICES);
   // The voice that is picked stays on screen however the list is searched
   const rows = pickedVoice && !shown.includes(pickedVoice) ? [pickedVoice, ...shown] : shown;
@@ -352,7 +306,7 @@ function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
               indicator={<ProviderLogo info={logoOf(provider.adapter)} />}
               trailing={<Radio checked={isPicked} />}
               title={provider.name}
-              description={reason ?? `key ••••${provider.apiKeyLast4 ?? ''}`}
+              description={reason ?? keyLine(provider)}
             />
           );
         })}
@@ -363,6 +317,7 @@ function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
         <div className="grid gap-2">
           <span className="text-sm font-medium">Starting voice</span>
           {voices.status === 'loading' && <LoadingRows label="the voices" rows={2} />}
+          {typesVoice && <Input aria-label="Voice name" placeholder="Voice name, as your server writes it" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={255} value={voiceId ?? ''} onChange={(event) => setVoiceId(event.target.value === '' ? null : event.target.value)} className="h-11 rounded-xl" />}
           {voices.status === 'failed' && (
             <p className={FIELD_HINT} role="status">
               {voices.message} Without a voice picked, Bricks start with the first voice {company} lists.
@@ -460,11 +415,12 @@ function OffSheet({ provider, providers, onClose, onSaved }: { provider: ServerV
   const [failure, setFailure] = useState<string | null>(null);
   const { addToast } = useToast();
   const jobs = provider ? offJobs(provider, providers) : [];
+  const matches = useOffMatches(provider && provider.bots.speech > 0 ? provider.id : null);
   async function disable() {
     if (!provider) return;
     setBusy(true);
     setFailure(null);
-    const answer = await callOrbit('PATCH', `/api/admin/voice-providers/${encodeURIComponent(provider.id)}`, { enabled: false });
+    const answer = await callOrbit('PATCH', `/api/admin/voice-providers/${encodeURIComponent(provider.id)}`, { enabled: false, ...matches.body });
     setBusy(false);
     if (!answer.ok) {
       setFailure(answer.error);
@@ -476,9 +432,9 @@ function OffSheet({ provider, providers, onClose, onSaved }: { provider: ServerV
   }
   return (
     <FormSheet open={provider !== null} onOpenChange={(next) => !next && !busy && onClose()} title={provider ? `Disable ${provider.name}?` : 'Disable?'}>
-      <OffJobRows jobs={jobs} />
+      <OffBody name={provider?.name ?? ''} jobs={jobs} matches={matches} />
       {failure && <Refused>{failure}</Refused>}
-      <SheetButtons go="Disable" busy={busy} onClose={onClose} onGo={() => void disable()} />
+      <SheetButtons go="Disable" busy={busy} disabled={matches.loading} onClose={onClose} onGo={() => void disable()} />
     </FormSheet>
   );
 }
@@ -487,7 +443,9 @@ function OffSheet({ provider, providers, onClose, onSaved }: { provider: ServerV
 export function VoiceSection() {
   const { providers, failed, loading, reload } = useVoiceProviders();
   const { addToast } = useToast();
-  const [sheet, setSheet] = useState<'listen' | 'speak' | null>(null);
+  const [sheet, setSheet] = useState<'listen' | 'speak' | 'live' | null>(null);
+  const liveVoice = useLiveVoice();
+  const live = liveVoice.view?.live ?? null;
   const [off, setOff] = useState<ServerVoiceProvider | null>(null);
   const [toggling, setToggling] = useState<string | null>(null);
 
@@ -552,6 +510,18 @@ export function VoiceSection() {
               disabled={loading}
               onChange={() => setSheet('speak')}
             />
+            {liveVoice.view && (
+              <DefaultRow
+                testId="default-live"
+                icon={<Mic size={22} aria-hidden="true" />}
+                label="Universe AI talks live with"
+                value={live ? [live.voiceName, live.name, live.modelName].join(' · ') : 'Nothing yet'}
+                hint={live ? (live.problem ?? `One voice that listens and speaks. It takes over from the two above. ${live.price ?? 'Price not set'}`) : 'One voice that listens and speaks. If you pick one, it takes over from the two above.'}
+                go={live ? 'Change' : 'Choose'}
+                disabled={loading}
+                onChange={() => setSheet('live')}
+              />
+            )}
           </div>
           <Caption>Voice providers</Caption>
           <div className="grid min-w-0 gap-0.5">
@@ -566,7 +536,7 @@ export function VoiceSection() {
                   title={provider.name}
                   chevron={isDefault}
                   titleAside={isDefault && <DefaultPills provider={provider} />}
-                  context={<StatLine items={[doesLine(provider), provider.models.map(modelName).join(', ') || 'No models yet', provider.hasKey ? `key ••••${provider.apiKeyLast4 ?? ''}` : 'No key yet', botsOn(provider) > 0 && bots(botsOn(provider))]} />}
+                  context={<StatLine items={[doesLine(provider), provider.models.map(modelName).join(', ') || 'No models yet', keyLine(provider), botsOn(provider) > 0 && bots(botsOn(provider))]} />}
                   aside={<EnabledPill enabled={provider.enabled} />}
                   // The default can't be turned off: Universe AI always has one to listen or speak with
                   trailing={
@@ -593,6 +563,7 @@ export function VoiceSection() {
       )}
       <ListenSheet open={sheet === 'listen'} providers={providers ?? []} onClose={() => setSheet(null)} onSaved={reload} />
       <SpeakSheet open={sheet === 'speak'} providers={providers ?? []} onClose={() => setSheet(null)} onSaved={reload} />
+      <LiveSheet open={sheet === 'live'} view={liveVoice.view} providers={providers ?? []} onClose={() => setSheet(null)} onSaved={liveVoice.reload} />
       <OffSheet key={off?.id ?? 'none'} provider={off} providers={providers ?? []} onClose={() => setOff(null)} onSaved={reload} />
     </section>
   );

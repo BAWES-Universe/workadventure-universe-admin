@@ -1,7 +1,7 @@
 import { ADDRESS_PROBLEM_TEXT, AddressError, checkPublicHttpsUrl, parsePublicHttpsUrl, safeGet, type CheckedAddress } from '@/lib/ai-key-fetch';
 import { KEY_CHARACTERS, KEY_LOOKS_WRONG } from '@/lib/ai-key-models';
 import type { VoiceModel } from '@/lib/voice-providers';
-import { OWN_SPEECH_ADAPTER, OWN_SPEECH_LABEL, OWN_SPEECH_NAME } from '@/lib/voice-own-constants';
+import { OWN_SPEECH_ADAPTER, OWN_SPEECH_LABEL, OWN_SPEECH_NAME, OWN_SPEECH_STEPS } from '@/lib/voice-own-constants';
 
 /**
  * A speech server a person runs on their own computer (game #1874), reached through an https address such as a cloudflared tunnel,
@@ -29,14 +29,7 @@ export const OWN_SPEECH_ENTRY = {
   adapter: OWN_SPEECH_ADAPTER,
   label: OWN_SPEECH_LABEL,
   benefit: 'Speaches, Kokoro-FastAPI, your own Whisper: anything that answers /v1/audio.',
-  steps: [
-    {
-      text: 'Start the server. Speaches listens and speaks (port 8000); Kokoro-FastAPI speaks (port 8880). For Speaches:',
-      code: 'docker run -p 8000:8000 ghcr.io/speaches-ai/speaches:latest-cpu',
-    },
-    { text: 'Make it reachable from the web. Run (use 8880 for Kokoro-FastAPI):', code: 'cloudflared tunnel --url http://localhost:8000' },
-    { text: 'Paste the https address it prints below, and a key if the server asks for one.' },
-  ],
+  steps: OWN_SPEECH_STEPS,
 } as const;
 
 export type OwnSpeechStep = { text: string; code?: string };
@@ -228,4 +221,18 @@ export async function listOwnSpeechVoices(endpoint: string, apiKey: string): Pro
   }
   const found = readVoices(answer.body);
   return { ok: true, voices: found && found.length > 0 ? found.map((voiceId) => ({ voiceId })) : null };
+}
+
+/**
+ * A saved own server's new address (a cloudflared tunnel gets a new one when it restarts): public, answering its model list
+ * with the key, and listing every model already saved. Used for a person's key and for a server provider alike; a different
+ * server is added anew, so the Bricks on the old one carry on with the same models.
+ */
+export async function movedOwnSpeechAddress(address: string, key: string, modelIds: string[]): Promise<{ ok: true; endpoint: string } | { ok: false; unreachable: boolean; message: string }> {
+  const loaded = await loadOwnSpeechServer(address, key);
+  if (!loaded.ok) return { ok: false, unreachable: loaded.reason === 'unreachable', message: loaded.message };
+  const missing = modelIds.find((id) => !loaded.listed.has(id));
+  if (missing) return { ok: false, unreachable: false, message: `That address doesn’t have ${missing}. If it is another server, add it as a new key.` };
+  const typed = ownSpeechEndpoint(address);
+  return typed.ok ? { ok: true, endpoint: typed.endpoint } : { ok: false, unreachable: false, message: typed.message };
 }

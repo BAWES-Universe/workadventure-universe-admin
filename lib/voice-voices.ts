@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 import { lendAccess } from '@/lib/ai-key-lend';
-import { readModels } from '@/lib/voice-providers';
+import { providerReady, readModels } from '@/lib/voice-providers';
 import { lendModelId, readLendModels } from '@/lib/voice-keys';
 import { accountRegion, voiceKeyCompanyInfo, type VoiceKeyCompanyInfo, type VoiceListSpec } from '@/lib/voice-key-companies';
 import { signAwsGet } from '@/lib/aws-sign';
@@ -56,6 +56,8 @@ interface Listed {
   languages: string[];
   preview: string | null;
   previewNeedsKey: boolean;
+  /** Man or woman in the company's own word, for a company with a field for it. */
+  gender?: string;
   /** The speaking models this voice belongs to, when the company ties voices to models (Groq's Orpheus, Rime, Amazon Polly's engines): one of them is used. */
   models?: string[];
 }
@@ -255,6 +257,7 @@ async function listFromSpec(call: Call, spec: VoiceListSpec, speechModels: strin
           // A sample served with the key must be at the company's own address: the key never goes to one a listing names
           preview: sample && (!spec.previewNeedsKey || new URL(sample).host === host) ? sample : null,
           previewNeedsKey: spec.previewNeedsKey === true,
+          ...(spec.gender && textAt(voice, spec.gender, 30) ? { gender: textAt(voice, spec.gender, 30) } : {}),
           ...(models.length ? { models } : {}),
         });
       }
@@ -427,7 +430,7 @@ async function sourceFor(botId: string, source: string, part: VoicePart = 'speec
   let provider: (VoiceProvider & { lends?: { models: unknown }[] }) | null;
   if (source === UNIVERSE_AI_SOURCE) {
     provider = await prisma.voiceProvider.findFirst({ where: { ownerId: null, enabled: true, speech: true, defaultSpeech: true } });
-    if (!provider || !provider.apiKeyEncrypted) throw new VoiceListRefused('Universe AI has no voice set up on this server.', 409);
+    if (!provider || !providerReady(provider)) throw new VoiceListRefused('Universe AI has no voice set up on this server.', 409);
   } else {
     provider = keysOf
       ? await prisma.voiceProvider.findFirst({
@@ -598,4 +601,46 @@ export async function listServerVoices(providerId: string, startingModel?: strin
 /** One voice's free sample from a server provider that keeps it behind its key. */
 export async function fetchServerVoiceSample(providerId: string, voiceId: string): Promise<VoiceSample> {
   return sampleFor(await serverSpeaker(providerId), voiceId);
+}
+
+/** A server provider's speaking voice as item 63 compares them, with the model it speaks in. */
+export interface MatchVoice {
+  voiceId: string;
+  name: string;
+  description: string;
+  languages: string[];
+  gender?: string;
+  /** Its company's voices speak every language. */
+  everyLanguage?: boolean;
+  previewUrl: string | null;
+  model: string;
+}
+
+/**
+ * Every speaking voice of a server provider, each with the model it would speak in: the first one listed it speaks, and a voice
+ * that speaks none listed is left out. Free, like the lists above, and served from the same cache.
+ */
+export async function matchVoices(providerId: string): Promise<MatchVoice[]> {
+  const provider = await serverSpeaker(providerId);
+  const models = readModels(provider.models).filter((entry) => entry.kind === 'speech').map((entry) => entry.id);
+  const everyLanguage = voiceJobOf(voiceKeyCompanyInfo(provider.adapter), 'speech')?.everyLanguage === true;
+  return (await listedFor(provider, 'speech')).flatMap((voice) => {
+    const model = voice.models ? models.find((id) => voice.models!.includes(id)) : models[0];
+    if (!model) return [];
+    const previewUrl = !voice.preview ? null : voice.previewNeedsKey ? serverPreviewPath(provider.id, voice.voiceId) : voice.preview;
+    return [{ voiceId: voice.voiceId, name: voice.name, description: voice.description, languages: voice.languages, ...(voice.gender ? { gender: voice.gender } : {}), ...(everyLanguage ? { everyLanguage } : {}), previewUrl, model }];
+  });
+}
+
+/** A server provider's talking voices (item 65), from its company's free list or the catalog. No provider row needs to speak. */
+export async function talkVoices(providerId: string): Promise<ServerVoiceChoice[]> {
+  const provider = await prisma.voiceProvider.findUnique({ where: { id: providerId } });
+  if (!provider || provider.ownerId !== null || !voiceKeyCompanyInfo(provider.adapter)?.jobs.talk) throw new VoiceListRefused('That company doesn’t talk live.', 404);
+  return (await listedFor(provider, 'talk')).map((voice) => ({
+    voiceId: voice.voiceId,
+    name: voice.name,
+    description: voice.description,
+    languages: voice.languages,
+    previewUrl: !voice.preview || voice.previewNeedsKey ? null : voice.preview,
+  }));
 }
