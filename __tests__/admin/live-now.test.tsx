@@ -31,6 +31,7 @@ const person = (name: string, extra: Partial<LivePlace['people'][number]> = {}) 
   woka: [],
   you: false,
   friend: false,
+  reachable: false,
   ...extra,
 });
 const place = (

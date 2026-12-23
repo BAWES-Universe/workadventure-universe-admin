@@ -10,6 +10,9 @@ jest.mock('@/lib/db', () => ({
   },
 }));
 
+const mockReachableBy = jest.fn();
+jest.mock('@/lib/contact', () => ({ reachableBy: (...args: unknown[]) => mockReachableBy(...args) }));
+
 import { prisma } from '@/lib/db';
 import type { SessionUser } from '@/lib/auth-session';
 import { buildLiveView, fetchPresenceSnapshot, resetPresenceCache, type PresenceSnapshot } from '@/lib/live-presence';
@@ -67,6 +70,7 @@ beforeEach(() => {
   db.room.findMany.mockResolvedValue(ROOMS);
   db.worldMember.findMany.mockResolvedValue([]);
   db.friendship.findMany.mockResolvedValue([]);
+  mockReachableBy.mockResolvedValue(new Set());
   db.user.findMany.mockImplementation(({ where }: { where: { uuid: { in: string[] } } }) =>
     Promise.resolve(
       [
@@ -127,6 +131,14 @@ describe('buildLiveView', () => {
     const [lobby] = view.places;
     // Me, Sara and 2 guests; the friends-only stranger is in neither the faces nor the count.
     expect(lobby.count).toBe(4);
+  });
+
+  it('says who you may write to without asking, never yourself', async () => {
+    mockReachableBy.mockResolvedValue(new Set(['u-sara']));
+    const view = await buildLiveView(snapshot(), viewer);
+    const lobby = view.places.find((place) => place.roomId === 'r-lobby')!;
+    expect(lobby.people.map((person) => [person.uuid, person.reachable])).toEqual([['sara', true], ['me', false]]);
+    expect(mockReachableBy).toHaveBeenCalledWith('u-me', expect.not.arrayContaining(['u-me']));
   });
 
   it('marks the people who are your friends, whoever they share with', async () => {

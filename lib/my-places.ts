@@ -1,10 +1,11 @@
 import { Prisma } from '@prisma/client';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import type { SessionUser } from '@/lib/auth-session';
+import { reachableBy } from '@/lib/contact';
 import { prisma } from '@/lib/db';
+import { findAccount, SEARCH_MAX_LENGTH, SEARCH_MIN_LENGTH, searchPeople } from '@/lib/friends';
 import { canSeeRoom, canSeeUniverse } from '@/lib/room-visibility';
 import { hiddenSystemOwnerId, notSystemRoom, notSystemUniverse, NOT_SYSTEM_USER } from '@/lib/system-user';
-import { wokaLayersForMany } from '@/lib/woka-avatar';
 
 /**
  * Your places, for the game's Space tab: the universes you belong to with your role in each, the rooms you starred, the
@@ -39,6 +40,9 @@ export interface PlacePerson {
   uuid: string;
   name: string;
   woka: string[];
+  friend: boolean;
+  /** Whether you may write to them or invite them over without asking first (lib/contact.ts). */
+  reachable: boolean;
 }
 
 export interface PlaceWorld {
@@ -258,23 +262,15 @@ export async function searchPlaces(viewer: SessionUser, query: string) {
       orderBy: { name: 'asc' },
       take: FOUND_READ,
     }),
-    prisma.user.findMany({
-      // By name only: an email address or an account id finds nobody here.
-      where: { AND: [{ isGuest: false, name: contains(text) }, NOT_SYSTEM_USER] },
-      select: { id: true, uuid: true, name: true },
-      orderBy: { name: 'asc' },
-      take: FOUND_LIMIT,
-    }),
+    findPeople(viewer, text),
   ]);
-  const [memberWorldIds, joined, rooms, wokas] = await Promise.all([
+  const [memberWorldIds, joined, rooms] = await Promise.all([
     memberWorldIdsOf(viewer.id, universeRows.flatMap((universe) => universe.worlds.map((world) => world.id))),
     prisma.universeMember.findMany({
       where: { userId: viewer.id, universeId: { in: universeRows.map((universe) => universe.id) } },
       select: { universeId: true },
     }),
     toRooms(roomRows, viewer),
-    // Decoration: never costs the search.
-    wokaLayersForMany(people.map((person) => person.id)).catch(() => new Map<string, string[]>()),
   ]);
   const joinedIds = new Set(joined.map((row) => row.universeId));
   return {
@@ -291,8 +287,36 @@ export async function searchPlaces(viewer: SessionUser, query: string) {
         rooms: roomsIn(universe, viewer, memberWorldIds),
       })),
     rooms: byWhatMatched(rooms, text).slice(0, FOUND_LIMIT),
-    people: people.map((person) => ({ id: person.id, uuid: person.uuid, name: person.name ?? '', woka: wokas.get(person.id) ?? [] })),
+    people,
   };
+}
+
+/**
+ * People by name, as Friends finds them: not someone who turned that off, nor anyone you blocked or who blocked you. An
+ * email address or an account id finds nobody.
+ */
+async function findPeople(viewer: SessionUser, text: string): Promise<PlacePerson[]> {
+  const me = await findAccount(viewer.uuid);
+  if (!me || text.length < SEARCH_MIN_LENGTH || text.length > SEARCH_MAX_LENGTH) return [];
+  const found = (await searchPeople(me, text)).slice(0, FOUND_LIMIT);
+  const accounts = await prisma.user.findMany({
+    where: { AND: [{ uuid: { in: found.map((person) => person.uuid) } }, NOT_SYSTEM_USER] },
+    select: { id: true, uuid: true },
+  });
+  const idOf = new Map(accounts.map((account) => [account.uuid, account.id]));
+  const reachable = await reachableBy(me.id, [...idOf.values()]);
+  return found.flatMap((person) => {
+    const id = idOf.get(person.uuid);
+    if (id === undefined) return [];
+    return {
+      id,
+      uuid: person.uuid,
+      name: person.name ?? '',
+      woka: person.characterTextures.map((layer) => layer.url),
+      friend: person.relationship === 'friends',
+      reachable: reachable.has(id),
+    };
+  });
 }
 
 /** A room called what was typed comes before one whose world or universe is. */

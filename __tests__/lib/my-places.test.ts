@@ -20,7 +20,16 @@ jest.mock('@/lib/system-user', () => ({
   ...jest.requireActual('@/lib/system-user'),
   hiddenSystemOwnerId: () => mockHidden(),
 }));
-jest.mock('@/lib/woka-avatar', () => ({ wokaLayersForMany: jest.fn().mockResolvedValue(new Map([['p1', ['layer']]])) }));
+const mockFindAccount = jest.fn();
+const mockSearchPeople = jest.fn();
+jest.mock('@/lib/friends', () => ({
+  SEARCH_MIN_LENGTH: 2,
+  SEARCH_MAX_LENGTH: 64,
+  findAccount: (...args: unknown[]) => mockFindAccount(...args),
+  searchPeople: (...args: unknown[]) => mockSearchPeople(...args),
+}));
+const mockReachableBy = jest.fn();
+jest.mock('@/lib/contact', () => ({ reachableBy: (...args: unknown[]) => mockReachableBy(...args) }));
 
 import { prisma } from '@/lib/db';
 import { myPlaces, placesOfUniverse, RECENT_ROOMS, searchPlaces, starRoom } from '@/lib/my-places';
@@ -55,6 +64,7 @@ const universe = (id: string, ownerId: string, rooms = 1) => ({
 beforeEach(() => {
   jest.clearAllMocks();
   mockHidden.mockResolvedValue(null);
+  mockFindAccount.mockResolvedValue(null);
   for (const [table, methods] of Object.entries(db)) {
     if (table.startsWith('$')) continue;
     for (const method of Object.values(methods)) method.mockResolvedValue([]);
@@ -147,13 +157,28 @@ describe('searchPlaces', () => {
     expect(found.rooms.map(({ name }) => name)).toEqual(['Town square', 'The town hall', 'Quiet corner']);
   });
 
-  it('finds people by name only, never guests, and never sends an address', async () => {
-    db.user.findMany.mockResolvedValue([{ id: 'p1', uuid: 'p1-uuid', name: 'Sara' }]);
-    const { people } = await searchPlaces(ME, 'sara');
-    expect(people).toEqual([{ id: 'p1', uuid: 'p1-uuid', name: 'Sara', woka: ['layer'] }]);
-    const { where, select } = db.user.findMany.mock.calls[0][0];
-    expect(where.AND[0]).toEqual({ isGuest: false, name: { contains: 'sara', mode: 'insensitive' } });
-    expect(Object.keys(select)).toEqual(['id', 'uuid', 'name']);
+  it('finds people as Friends does, and says who you may write to without asking', async () => {
+    mockFindAccount.mockResolvedValue({ id: 'me', uuid: 'me-uuid', name: 'Me', matrixChatId: null });
+    const found = (uuid: string, name: string, relationship: string) => ({ uuid, name, relationship, chatId: null, universes: [], characterTextures: [{ id: 'l', url: 'layer' }] });
+    mockSearchPeople.mockResolvedValue([found('p1-uuid', 'Sara', 'friends'), found('p2-uuid', 'Sarah', 'none'), found('system-uuid', 'Sar', 'none')]);
+    db.user.findMany.mockResolvedValue([{ id: 'p1', uuid: 'p1-uuid' }, { id: 'p2', uuid: 'p2-uuid' }]);
+    mockReachableBy.mockResolvedValue(new Set(['p1']));
+    const { people } = await searchPlaces(ME, 'sar');
+    expect(people).toEqual([
+      { id: 'p1', uuid: 'p1-uuid', name: 'Sara', woka: ['layer'], friend: true, reachable: true },
+      { id: 'p2', uuid: 'p2-uuid', name: 'Sarah', woka: ['layer'], friend: false, reachable: false },
+    ]);
+    // Someone who can't be found by name, or a block, is that search's to leave out.
+    expect(mockSearchPeople).toHaveBeenCalledWith(expect.objectContaining({ id: 'me' }), 'sar');
+    expect(mockReachableBy).toHaveBeenCalledWith('me', ['p1', 'p2']);
+  });
+
+  it('finds nobody for a guest, or by one letter', async () => {
+    mockFindAccount.mockResolvedValue(null);
+    expect((await searchPlaces(ME, 'sar')).people).toEqual([]);
+    mockFindAccount.mockResolvedValue({ id: 'me', uuid: 'me-uuid', name: 'Me', matrixChatId: null });
+    expect((await searchPlaces(ME, 's')).people).toEqual([]);
+    expect(mockSearchPeople).not.toHaveBeenCalled();
   });
 });
 

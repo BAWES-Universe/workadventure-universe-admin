@@ -21,6 +21,8 @@ export function meRespond(request: NextRequest, body: unknown, status: number, m
     result.headers.set('Access-Control-Allow-Origin', origin);
     result.headers.set('Access-Control-Allow-Methods', methods);
     result.headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    // The browser asks once whether it may call, not before every call.
+    result.headers.set('Access-Control-Max-Age', '7200');
   }
   return result;
 }

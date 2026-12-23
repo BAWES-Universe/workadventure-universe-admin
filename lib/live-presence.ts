@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import type { SessionUser } from '@/lib/auth-session';
 import { memberWorldIdsOf } from '@/lib/access-scope';
+import { reachableBy } from '@/lib/contact';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { parsePlayUri } from '@/lib/utils';
 import { HIDE_LOCATION_KEY, SHARING_KEYS, shareRoomFromRows } from '@/lib/people-settings';
@@ -42,6 +43,8 @@ export interface LivePerson {
   you: boolean;
   /** Whether they are the viewer's friend (accepted); what the Friends chip on Live now filters by. */
   friend: boolean;
+  /** Whether the viewer may write to them or invite them over without asking first (lib/contact.ts). */
+  reachable: boolean;
 }
 
 export interface LivePlace {
@@ -233,6 +236,7 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
           })
         ).map((row) => (row.user1Id === viewer.id ? row.user2Id : row.user1Id)),
   );
+  const reachable = await reachableBy(viewer.id, others);
   const snapshotByUuid = new Map(snapshot.users.map((user) => [user.uuid, user]));
   const shown = new Map<string, LivePerson>();
   for (const person of people) {
@@ -249,6 +253,7 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
       woka: wokaLayers(live.woka, base),
       you,
       friend: !you && friendIds.has(person.id),
+      reachable: reachable.has(person.id),
     });
   }
 

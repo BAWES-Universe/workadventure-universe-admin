@@ -46,6 +46,7 @@ function place(roomId: string, universeId: string, count: number, bots = 0, here
     woka: [],
     you: here && index === 0,
     friend: false,
+    reachable: false,
   })) as LivePlace['people'];
   return { roomId, name: roomId, world: { id: 'w', name: 'World' }, universe: { id: universeId, name: universeId }, playPath: '/@/x', count, guests: 0, bots, here, people };
 }
@@ -120,7 +121,7 @@ describe('Your universes on Orbit', () => {
 
   it('counts someone in two rooms of one universe at once only once', async () => {
     route({ '/api/admin/universes': { universes: [{ id: 'u1', name: 'BAWES', isPublic: true }] } });
-    const sara = { uuid: 'sara', userId: 's', name: 'Sara', status: 'online', woka: [], you: false, friend: false } as LivePlace['people'][number];
+    const sara = { uuid: 'sara', userId: 's', name: 'Sara', status: 'online', woka: [], you: false, friend: false, reachable: false } as LivePlace['people'][number];
     const me = { ...sara, uuid: 'me', userId: 'm', name: 'Khalid', you: true };
     const lobby = { ...place('r1', 'u1', 2, 0, true), people: [sara, me] };
     const studio = { ...place('r2', 'u1', 2), guests: 1, people: [sara] };

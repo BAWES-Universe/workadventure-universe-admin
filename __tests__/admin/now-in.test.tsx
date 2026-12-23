@@ -14,7 +14,7 @@ jest.mock('next/link', () => ({
   ),
 }));
 
-const person = (uuid: string, you = false) => ({ uuid, userId: `u-${uuid}`, name: uuid, status: 'online' as const, woka: [], you, friend: true });
+const person = (uuid: string, you = false) => ({ uuid, userId: `u-${uuid}`, name: uuid, status: 'online' as const, woka: [], you, friend: true, reachable: true });
 const place = (roomId: string, name: string, here: boolean): LivePlace => ({
   roomId,
   name,
